@@ -1,4 +1,4 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 import type { SearchResponseDto, SearchScopeDto } from "./search-types";
 
 export interface SearchProjectPagesByTitleInputDto extends Record<
@@ -14,7 +14,7 @@ export interface SearchProjectPagesByTitleInputDto extends Record<
 export function searchProjectPagesByTitle(
   input: SearchProjectPagesByTitleInputDto,
 ): Promise<SearchResponseDto> {
-  return invokeCommand<SearchResponseDto>(
+  return invokeRuntime<SearchResponseDto>(
     "search_project_pages_by_title",
     input,
   );

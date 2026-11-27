@@ -1,6 +1,7 @@
 import { listenFileSignal, updateSpaceWatch } from "@/platform/runtime/signals";
 import type { VariableSourceDto } from "@/platform/settings/app-variables-api";
 import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 import { listenCurrentAppWindowEvent } from "@/platform/native/window";
 import {
   listen,
@@ -398,9 +399,9 @@ export function listenSpaceDirty(
 }
 
 export function reindexProject(projectPath: string): Promise<void> {
-  return invokeCommand<void>("reindex_project", { projectPath });
+  return invokeRuntime<void>("reindex_project", { projectPath });
 }
 
 export function countBrokenLinks(projectPath: string): Promise<number> {
-  return invokeCommand<number>("count_broken_links", { projectPath });
+  return invokeRuntime<number>("count_broken_links", { projectPath });
 }

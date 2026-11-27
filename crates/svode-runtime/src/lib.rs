@@ -2,6 +2,7 @@
 
 pub mod collections;
 pub mod error;
+pub mod index;
 pub mod pages;
 mod registry;
 pub mod signals;
@@ -35,6 +36,7 @@ impl Connection {
 pub enum Capability {
     Pages,
     Collections,
+    Index,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,4 +113,5 @@ pub enum Request {
 register_operations! {
     pages: [PageOperations, StructureOperations, LinkOperations, WatchOperations],
     collections: [CollectionOperations, SchemaOperations],
+    index: [IndexOperations],
 }

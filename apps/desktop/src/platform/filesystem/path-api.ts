@@ -1,5 +1,6 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 
 export function pathExists(path: string): Promise<boolean> {
   return invokeCommand<boolean>("path_exists", { path });
@@ -32,7 +33,7 @@ export function searchProjectFiles(
   query: string,
   limit: number,
 ): Promise<string[]> {
-  return invokeCommand<string[]>("search_project_files", {
+  return invokeRuntime<string[]>("search_project_files", {
     projectPath,
     query,
     limit,

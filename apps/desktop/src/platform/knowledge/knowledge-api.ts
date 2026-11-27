@@ -1,4 +1,4 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 import type {
   KnowledgeEdgeKindDto,
   KnowledgeNodeKindDto,
@@ -30,9 +30,9 @@ export function getKnowledgeSnapshot(
   input: GetKnowledgeSnapshotInputDto,
 ): Promise<KnowledgeResponseDto> {
   // The command name is app-private compatibility; the wire projection is canonical Page/Collection knowledge.
-  return invokeCommand<KnowledgeResponseDto>("get_knowledge_documents", input);
+  return invokeRuntime<KnowledgeResponseDto>("get_knowledge_documents", input);
 }
 
 export function repairKnowledgeIndex(projectPath: string): Promise<void> {
-  return invokeCommand<void>("reindex_project", { projectPath });
+  return invokeRuntime<void>("reindex_project", { projectPath });
 }

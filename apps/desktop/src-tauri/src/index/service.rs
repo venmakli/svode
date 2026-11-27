@@ -9,7 +9,7 @@ use crate::index::update::IndexUpdateState;
 use crate::index::{IndexKey, IndexState};
 use crate::project_sessions::{ProjectSessions, RequestSession};
 use svode_core::index::knowledge::{KnowledgeFilters, KnowledgeResponse, KnowledgeScope};
-pub use svode_core::index::service::{SearchResponse, SearchScope};
+use svode_core::index::service::{SearchResponse, SearchScope};
 
 const REINDEX_PARALLELISM: usize = 4;
 
