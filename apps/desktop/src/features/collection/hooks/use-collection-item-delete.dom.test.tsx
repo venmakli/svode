@@ -1,3 +1,4 @@
+import { mockNativeIpc } from "@/platform/native/testing";
 import * as bunTest from "bun:test";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -55,19 +56,18 @@ if (process.env.SVODE_COLLECTION_ITEM_DELETE_DOM !== "1") {
 
   const commands: [string, Record<string, unknown>][] = [];
   let backlinks: unknown[] = [];
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      transformCallback: () => 0,
-      invoke: async (command: string, args: Record<string, unknown> = {}) => {
-        commands.push([command, args]);
-        if (command === "get_backlinks") return backlinks;
-        if (command === "list_tree_children") return [];
-        if (command === "get_page_detail_state")
-          return { form: "folder", subpageCount: 2, otherFileCount: 1 };
-        return null;
-      },
+  mockNativeIpc(
+    (command, input) => {
+      const args = (input ?? {}) as Record<string, unknown>;
+      commands.push([command, args]);
+      if (command === "get_backlinks") return backlinks;
+      if (command === "list_tree_children") return [];
+      if (command === "get_page_detail_state")
+        return { form: "folder", subpageCount: 2, otherFileCount: 1 };
+      return null;
     },
-  });
+    { shouldMockEvents: true },
+  );
 
   // Deletions this Desktop runs must be known to open Pages they remove.
   const deleted: [string, string][] = [];

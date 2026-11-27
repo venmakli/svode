@@ -1,3 +1,4 @@
+import { mockNativeIpc } from "@/platform/native/testing";
 import * as bunTest from "bun:test";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -144,26 +145,24 @@ if (process.env.SVODE_VIRTUAL_FILE_TREE_DOM !== "1") {
     );
   };
 
-  let callbackId = 0;
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      transformCallback: () => ++callbackId,
-      invoke: async (command: string, args: Record<string, unknown> = {}) => {
-        switch (command) {
-          case "navigation_read":
-            return { pinned: [], kept: [] };
-          case "get_backlinks":
-            return [];
-          case "list_tree_children":
-            return listing(args.parentPath as string | null);
-          case "get_page_detail_state":
-            return { form: "leaf", subpageCount: 0, otherFileCount: 0 };
-          default:
-            return command.includes("expan") ? [] : null;
-        }
-      },
+  mockNativeIpc(
+    (command, input) => {
+      const args = (input ?? {}) as Record<string, unknown>;
+      switch (command) {
+        case "navigation_read":
+          return { pinned: [], kept: [] };
+        case "get_backlinks":
+          return [];
+        case "list_tree_children":
+          return listing(args.parentPath as string | null);
+        case "get_page_detail_state":
+          return { form: "leaf", subpageCount: 0, otherFileCount: 0 };
+        default:
+          return command.includes("expan") ? [] : null;
+      }
     },
-  });
+    { shouldMockEvents: true },
+  );
 
   // Every render of a row renders its Git indicator once.
   const renders = new Map<string, number>();

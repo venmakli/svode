@@ -1,3 +1,4 @@
+import { mockNativeIpc } from "@/platform/native/testing";
 import * as bunTest from "bun:test";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -71,45 +72,43 @@ if (process.env.SVODE_SIDEBAR_CONTENT_MENUS_DOM !== "1") {
   let folderContents = { subpageCount: 0, otherFileCount: 0 };
   let backlinks: unknown[] = [];
   const pageDto = (path: string) => ({ path, meta: { title: path }, body: "" });
-  let callbackId = 0;
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      transformCallback: () => ++callbackId,
-      invoke: async (command: string, args: Record<string, unknown> = {}) => {
-        commands.push([command, args]);
-        switch (command) {
-          case "navigation_read":
-            return { pinned: [], kept: [] };
-          case "get_page_detail_state":
-            return { form: "folder", ...folderContents };
-          case "duplicate_page":
-            return pageDto("doc copy.md");
-          case "convert_page_to_leaf":
-            return pageDto("guide.md");
-          case "get_backlinks":
-            return backlinks;
-          case "list_tree_children":
-            return [];
-          case "create_page":
-            return pageDto("tasks/Untitled.md");
-          case "create_folder":
-            return "attic/New folder";
-          case "update_page_field":
-            return {
-              path: args.filePath,
-              meta: { title: args.value },
-              body: "",
-            };
-          case "rename_content":
-            return [];
-          case "get_space_config":
-            return { name: "Docs" };
-          default:
-            return command.includes("expan") ? [] : null;
-        }
-      },
+  mockNativeIpc(
+    (command, input) => {
+      const args = (input ?? {}) as Record<string, unknown>;
+      commands.push([command, args]);
+      switch (command) {
+        case "navigation_read":
+          return { pinned: [], kept: [] };
+        case "get_page_detail_state":
+          return { form: "folder", ...folderContents };
+        case "duplicate_page":
+          return pageDto("doc copy.md");
+        case "convert_page_to_leaf":
+          return pageDto("guide.md");
+        case "get_backlinks":
+          return backlinks;
+        case "list_tree_children":
+          return [];
+        case "create_page":
+          return pageDto("tasks/Untitled.md");
+        case "create_folder":
+          return "attic/New folder";
+        case "update_page_field":
+          return {
+            path: args.filePath,
+            meta: { title: args.value },
+            body: "",
+          };
+        case "rename_content":
+          return [];
+        case "get_space_config":
+          return { name: "Docs" };
+        default:
+          return command.includes("expan") ? [] : null;
+      }
     },
-  });
+    { shouldMockEvents: true },
+  );
 
   const opened: string[] = [];
   const pageNavigation = await import("@/features/page/navigation");

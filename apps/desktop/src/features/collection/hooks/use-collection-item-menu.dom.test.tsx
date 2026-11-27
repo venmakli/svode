@@ -1,3 +1,4 @@
+import { mockNativeIpc } from "@/platform/native/testing";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -51,23 +52,21 @@ if (process.env.SVODE_COLLECTION_ITEM_MENU_HOOK_DOM !== "1") {
   }
   const leaf = page("Tasks/Roadmap.md");
   const commands: string[] = [];
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      transformCallback: () => 0,
-      invoke: async (command: string) => {
-        commands.push(command);
-        if (command === "convert_page_to_folder")
-          return page("Tasks/Roadmap/README.md");
-        if (command === "create_page")
-          return page("Tasks/Roadmap/Untitled.md", "Untitled");
-        if (command === "create_folder") return "Tasks/Roadmap/New folder";
-        if (command === "convert_page_to_leaf") return page("Tasks/Launch.md");
-        if (command === "convert_to_collection")
-          return { page: page("Tasks/Roadmap/README.md") };
-        return [];
-      },
+  mockNativeIpc(
+    (command) => {
+      commands.push(command);
+      if (command === "convert_page_to_folder")
+        return page("Tasks/Roadmap/README.md");
+      if (command === "create_page")
+        return page("Tasks/Roadmap/Untitled.md", "Untitled");
+      if (command === "create_folder") return "Tasks/Roadmap/New folder";
+      if (command === "convert_page_to_leaf") return page("Tasks/Launch.md");
+      if (command === "convert_to_collection")
+        return { page: page("Tasks/Roadmap/README.md") };
+      return [];
     },
-  });
+    { shouldMockEvents: true },
+  );
 
   const { createRoot } = await import("react-dom/client");
   const { useCollectionItemMenu } = await import("./use-collection-item-menu");

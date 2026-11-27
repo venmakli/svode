@@ -1,3 +1,4 @@
+import { mockNativeIpc } from "@/platform/native/testing";
 import * as bunTest from "bun:test";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -68,37 +69,31 @@ if (process.env.SVODE_SPACE_HOME_ACTIONS_DOM !== "1") {
   });
 
   const commands: [string, Record<string, unknown>][] = [];
-  let callbackId = 0;
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      transformCallback: () => ++callbackId,
-      invoke: async (command: string, args: Record<string, unknown> = {}) => {
-        commands.push([command, args]);
-        switch (command) {
-          case "navigation_read":
-            return { pinned: [], kept: [] };
-          case "get_backlinks":
-          case "list_tree_children":
-          case "list_content_tree":
-            return [];
-          case "create_page":
-            return {
-              path: `${String(args.parentPath)}/Untitled.md`,
-              body: "",
-              meta: { title: "Untitled" },
-            };
-          case "get_space_config":
-            return { name: "Docs" };
-          default:
-            return command.includes("expan") ? [] : null;
-        }
-      },
+  mockNativeIpc(
+    (command, input) => {
+      const args = (input ?? {}) as Record<string, unknown>;
+      commands.push([command, args]);
+      switch (command) {
+        case "navigation_read":
+          return { pinned: [], kept: [] };
+        case "get_backlinks":
+        case "list_tree_children":
+        case "list_content_tree":
+          return [];
+        case "create_page":
+          return {
+            path: `${String(args.parentPath)}/Untitled.md`,
+            body: "",
+            meta: { title: "Untitled" },
+          };
+        case "get_space_config":
+          return { name: "Docs" };
+        default:
+          return command.includes("expan") ? [] : null;
+      }
     },
-  });
-
-  Object.defineProperty(dom.window, "__TAURI_EVENT_PLUGIN_INTERNALS__", {
-    value: { unregisterListener() {} },
-  });
+    { shouldMockEvents: true },
+  );
 
   const opened: string[] = [];
   const pageNavigation = await import("@/features/page/navigation");

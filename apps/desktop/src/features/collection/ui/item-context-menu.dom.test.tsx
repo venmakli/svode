@@ -1,3 +1,4 @@
+import { mockNativeIpc } from "@/platform/native/testing";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -80,17 +81,15 @@ if (process.env.SVODE_COLLECTION_ITEM_MENU_DOM !== "1") {
 
   let detail = { form: "folder", subpageCount: 0, otherFileCount: 0 };
   let items: Page[] = [];
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      transformCallback: () => 0,
-      invoke: async (command: string) => {
-        if (command === "get_page_detail_state") return detail;
-        if (command === "navigation_read") return { pinned: [], kept: [] };
-        if (command === "list_collection_view_items") return items;
-        return null;
-      },
+  mockNativeIpc(
+    (command) => {
+      if (command === "get_page_detail_state") return detail;
+      if (command === "navigation_read") return { pinned: [], kept: [] };
+      if (command === "list_collection_view_items") return items;
+      return null;
     },
-  });
+    { shouldMockEvents: true },
+  );
 
   const { createRoot } = await import("react-dom/client");
   const { DndContext } = await import("@dnd-kit/core");
