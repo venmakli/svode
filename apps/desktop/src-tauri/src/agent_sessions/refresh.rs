@@ -589,7 +589,7 @@ mod tests {
                     .await
             })
         };
-        tokio::task::yield_now().await;
+        wait_until(|| coordinator.inner.coalesced_reads.load(Ordering::Relaxed) == 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         release(&gate);
