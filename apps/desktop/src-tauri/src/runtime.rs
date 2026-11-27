@@ -1,12 +1,12 @@
 //! Desktop's embedded placement and IPC adapter for the runtime registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use svode_runtime::pages::WatchOperations;
-use svode_runtime::signals::Signal;
+use svode_runtime::signals::{Signal, SignalScope, SignalTarget};
 use svode_runtime::stream::Stream;
 use svode_runtime::{Address, AddressResolver, Capability, Connection, Request, RuntimeError};
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId, Response};
@@ -25,6 +25,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Collections,
     Capability::Index,
     Capability::AgentSessions,
+    Capability::Routines,
 ];
 
 pub(crate) struct LocalRuntime<'a> {
@@ -195,6 +196,23 @@ pub(crate) async fn runtime_request(
             )
             .await?
         }
+        Request::SetSignalInterest { scope, enabled } => {
+            let subscriber = connection_id
+                .and_then(|id| signals.subscriber(label, id))
+                .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
+            if enabled {
+                LocalRuntime {
+                    app,
+                    webview_label: label,
+                    stream: None,
+                    subscriber: None,
+                }
+                .admit(scope.address())
+                .await?;
+            }
+            subscriber.set_signal_interest(scope, enabled)?;
+            "null".to_owned()
+        }
         Request::ConnectSignals => {
             let channel = channel.ok_or_else(|| RuntimeError::InvalidParameters {
                 message: "A runtime signal channel is required".into(),
@@ -213,6 +231,7 @@ struct Subscriber {
     /// Interest may be passive: a detached peek receives signals from
     /// existing watchers without starting a background watcher of its own.
     spaces: Mutex<Option<HashMap<String, bool>>>,
+    scopes: Mutex<Option<HashSet<SignalScope>>>,
     /// Serialize each connection's watcher changes and their refcounts.
     updates: Mutex<()>,
 }
@@ -270,15 +289,52 @@ impl Subscriber {
         Ok(())
     }
 
-    fn interested(&self, space: &str) -> bool {
-        self.spaces
+    fn set_signal_interest(&self, scope: SignalScope, enabled: bool) -> Result<(), AppError> {
+        let mut state = self
+            .scopes
             .lock()
-            .expect("runtime interest mutex poisoned")
-            .as_ref()
-            .is_some_and(|spaces| spaces.contains_key(space))
+            .expect("runtime signal interest mutex poisoned");
+        let scopes = state
+            .as_mut()
+            .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
+        if enabled {
+            scopes.insert(scope);
+        } else {
+            scopes.remove(&scope);
+        }
+        Ok(())
     }
 
-    fn release(self: Arc<Self>, app: &AppHandle) {
+    fn interested(&self, target: SignalTarget<'_>) -> bool {
+        match target {
+            SignalTarget::FileWatch(space) => self
+                .spaces
+                .lock()
+                .expect("runtime interest mutex poisoned")
+                .as_ref()
+                .is_some_and(|spaces| spaces.contains_key(space)),
+            SignalTarget::ProjectSpace { project, space } => self
+                .scopes
+                .lock()
+                .expect("runtime signal interest mutex poisoned")
+                .as_ref()
+                .is_some_and(|scopes| {
+                    scopes.iter().any(|scope| match scope {
+                        SignalScope::Project { project: observed } => project == observed,
+                        SignalScope::Space {
+                            project: observed_project,
+                            space: observed_space,
+                        } => project == observed_project && space == observed_space,
+                    })
+                }),
+        }
+    }
+
+    fn release<R: tauri::Runtime>(self: Arc<Self>, app: &AppHandle<R>) {
+        self.scopes
+            .lock()
+            .expect("runtime signal interest mutex poisoned")
+            .take();
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let _update = self.updates.lock().expect("runtime watch mutex poisoned");
@@ -303,12 +359,18 @@ pub(crate) struct RuntimeSignals {
 }
 
 impl RuntimeSignals {
-    fn connect(&self, app: &AppHandle, label: &str, channel: Channel<Signal>) -> u64 {
+    fn connect<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        label: &str,
+        channel: Channel<Signal>,
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let subscriber = Arc::new(Subscriber {
             id,
             channel,
             spaces: Mutex::new(Some(HashMap::new())),
+            scopes: Mutex::new(Some(HashSet::new())),
             updates: Mutex::new(()),
         });
         let previous = self
@@ -342,13 +404,28 @@ impl RuntimeSignals {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn subscribe_for_test<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        label: &str,
+        scope: SignalScope,
+        callback: impl Fn(InvokeResponseBody) -> tauri::Result<()> + Send + Sync + 'static,
+    ) {
+        let id = self.connect(app, label, Channel::new(callback));
+        self.subscriber(label, id)
+            .expect("runtime subscriber")
+            .set_signal_interest(scope, true)
+            .expect("runtime signal interest");
+    }
+
     pub(crate) fn publish(&self, signal: &Signal) {
         let subscribers: Vec<_> = self
             .windows
             .lock()
             .expect("runtime subscription mutex poisoned")
             .values()
-            .filter(|subscriber| subscriber.interested(signal.space()))
+            .filter(|subscriber| subscriber.interested(signal.target()))
             .cloned()
             .collect();
         for subscriber in subscribers {
@@ -370,6 +447,7 @@ mod tests {
             id: 2,
             channel: Channel::new(|_| Ok(())),
             spaces: Mutex::new(Some(HashMap::new())),
+            scopes: Mutex::new(Some(HashSet::new())),
             updates: Mutex::new(()),
         });
         signals
@@ -384,6 +462,75 @@ mod tests {
             &signals.subscriber("main", 2).unwrap(),
             &subscriber
         ));
+    }
+
+    #[test]
+    fn routine_signals_follow_project_and_space_interests() {
+        use svode_core::routines::model::{RoutineInvalidationPayload, RoutineOwnerKind};
+
+        let app = tauri::test::mock_app();
+        let signals = RuntimeSignals::default();
+        let (delivered, received) = std::sync::mpsc::channel();
+        let project_delivered = delivered.clone();
+        signals.subscribe_for_test(
+            app.handle(),
+            "project",
+            SignalScope::Project {
+                project: "/project".into(),
+            },
+            move |_| {
+                project_delivered.send("project").unwrap();
+                Ok(())
+            },
+        );
+        signals.subscribe_for_test(
+            app.handle(),
+            "space",
+            SignalScope::Space {
+                project: "/project".into(),
+                space: "/project/space".into(),
+            },
+            move |_| {
+                delivered.send("space").unwrap();
+                Ok(())
+            },
+        );
+        let announce = |project: &str, space: &str| {
+            signals.publish(&Signal::routine(RoutineInvalidationPayload {
+                project_path: project.into(),
+                space_path: space.into(),
+                owner_kind: RoutineOwnerKind::Collection,
+                owner_path: "Tasks".into(),
+            }));
+            let mut windows = received.try_iter().collect::<Vec<_>>();
+            windows.sort_unstable();
+            windows
+        };
+
+        assert!(announce("/other", "/project/space").is_empty());
+        assert_eq!(announce("/project", "/project/other"), ["project"]);
+        assert_eq!(announce("/project", "/project/space"), ["project", "space"]);
+
+        let (space_id, space_subscriber) = {
+            let windows = signals.windows.lock().unwrap();
+            (windows["space"].id, windows["space"].clone())
+        };
+        space_subscriber
+            .set_signal_interest(
+                SignalScope::Space {
+                    project: "/project".into(),
+                    space: "/project/space".into(),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(announce("/project", "/project/space"), ["project"]);
+
+        // A replacement channel starts with an empty set and old requests
+        // cannot set interest on the replacement.
+        signals.connect(app.handle(), "space", Channel::new(|_| Ok(())));
+        assert!(signals.subscriber("space", space_id).is_none());
+        assert_eq!(announce("/project", "/project/space"), ["project"]);
     }
 
     #[cfg(windows)]

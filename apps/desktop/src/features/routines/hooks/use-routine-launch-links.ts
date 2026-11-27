@@ -67,17 +67,20 @@ export function useRoutineLaunchLinks(
         },
       );
     };
-    load();
     let unlisten: (() => void) | null = null;
-    void listenRoutineCatalogInvalidated((event) => {
-      if (event.projectPath === projectPath) load();
-    }).then(
-      (stop) => {
-        if (disposed) stop();
-        else unlisten = stop;
-      },
-      () => undefined,
-    );
+    let started = false;
+    const start = () => {
+      if (disposed) return;
+      started = true;
+      load();
+    };
+    void listenRoutineCatalogInvalidated({ projectPath }, () => {
+      if (started && !disposed) load();
+    }).then((stop) => {
+      unlisten = stop;
+      if (disposed) stop();
+      else start();
+    }, start);
     return () => {
       disposed = true;
       unlisten?.();

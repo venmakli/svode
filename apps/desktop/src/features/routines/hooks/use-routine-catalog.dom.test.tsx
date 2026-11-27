@@ -3,8 +3,11 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 
-import { emit as emitNativeEvent } from "@/platform/native/events";
-import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
+import {
+  clearNativeMocks,
+  emitNativeTestEvent,
+  mockNativeIpc,
+} from "@/platform/native/testing";
 
 import { useRoutineCatalog } from "./use-routine-catalog";
 
@@ -42,13 +45,13 @@ test("routine invalidation matches the resolved owner before refreshing", async 
     ).toBe("one");
 
     await act(async () => {
-      await emitNativeEvent("routines:invalidated", {
+      await emitNativeTestEvent("routines:invalidated", {
         ownerKind: "project",
         ownerPath: "/other",
         projectPath: "/project",
         spacePath: "/repo",
       });
-      await emitNativeEvent("agent-actors:invalidated", {
+      await emitNativeTestEvent("agent-actors:invalidated", {
         ownerPath: "/project",
       });
       await waitForDebounce();
@@ -58,7 +61,7 @@ test("routine invalidation matches the resolved owner before refreshing", async 
     ).toBe(0);
 
     await act(async () => {
-      await emitNativeEvent("routines:invalidated", {
+      await emitNativeTestEvent("routines:invalidated", {
         ownerKind: "project",
         ownerPath: "/project",
         projectPath: "/project",

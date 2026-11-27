@@ -19,7 +19,8 @@ export function mockNativeIpc(
     const input = args as {
       request:
         | { type: "call"; operation: string; params: Record<string, unknown> }
-        | { type: "connect_signals" };
+        | { type: "connect_signals" }
+        | { type: "set_signal_interest" };
       channel?: { onmessage: (signal: RuntimeSignal) => void };
     };
     if (input.request.type === "connect_signals") {
@@ -27,6 +28,7 @@ export function mockNativeIpc(
       runtimeSignals.set(window, input.channel.onmessage);
       return 1;
     }
+    if (input.request.type === "set_signal_interest") return null;
     if (
       input.request.operation === "watch_space" ||
       input.request.operation === "unwatch_space"
@@ -56,7 +58,11 @@ export async function emitNativeTestEvent<T>(
   name: string,
   payload?: T,
 ): Promise<void> {
-  if (name.startsWith("file:") || name === "content:relocation") {
+  if (
+    name.startsWith("file:") ||
+    name === "content:relocation" ||
+    name === "routines:invalidated"
+  ) {
     runtimeSignals.get(window)?.({ name, payload });
     return;
   }

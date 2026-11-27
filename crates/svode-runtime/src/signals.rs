@@ -1,7 +1,35 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use svode_core::routines::model::RoutineInvalidationPayload;
 use svode_tools::host::ContentRelocation;
 
-use crate::Capability;
+use crate::{Address, Capability};
+
+/// Declared interest in changes rooted at an issued project or Space.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignalScope {
+    Project { project: String },
+    Space { project: String, space: String },
+}
+
+impl SignalScope {
+    pub fn address(&self) -> Address<'_> {
+        match self {
+            Self::Project { project } => Address::Project(project),
+            Self::Space { project, space } => Address::Space {
+                space,
+                project: Some(project),
+            },
+        }
+    }
+}
+
+/// A Space file watch is addressed as it was registered with the watcher.
+/// Other scoped invalidations identify both their project and their Space.
+pub enum SignalTarget<'a> {
+    FileWatch(&'a str),
+    ProjectSpace { project: &'a str, space: &'a str },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FileChange {
@@ -52,6 +80,10 @@ pub enum Signal {
         name: &'static str,
         payload: RelocationSignal,
     },
+    Routine {
+        name: &'static str,
+        payload: RoutineInvalidationPayload,
+    },
 }
 
 impl Signal {
@@ -68,17 +100,31 @@ impl Signal {
         }
     }
 
-    pub fn capability(&self) -> Capability {
-        Capability::Pages
+    pub fn routine(payload: RoutineInvalidationPayload) -> Self {
+        Self::Routine {
+            name: "routines:invalidated",
+            payload,
+        }
     }
 
-    pub fn space(&self) -> &str {
+    pub fn capability(&self) -> Capability {
         match self {
-            Self::File { payload, .. } => &payload.space,
+            Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
+            Self::Routine { .. } => Capability::Routines,
+        }
+    }
+
+    pub fn target(&self) -> SignalTarget<'_> {
+        match self {
+            Self::File { payload, .. } => SignalTarget::FileWatch(&payload.space),
             Self::Relocation { payload, .. } => match payload {
                 RelocationSignal::Started { space } | RelocationSignal::Finished { space, .. } => {
-                    space
+                    SignalTarget::FileWatch(space)
                 }
+            },
+            Self::Routine { payload, .. } => SignalTarget::ProjectSpace {
+                project: &payload.project_path,
+                space: &payload.space_path,
             },
         }
     }

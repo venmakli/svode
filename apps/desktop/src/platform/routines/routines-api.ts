@@ -1,12 +1,12 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 import {
-  listen,
-  type EventCallback,
-  type UnlistenFn,
-} from "@/platform/native/events";
+  listenScopedSignal,
+  type RoutineInvalidationSignal,
+  type SignalScope,
+} from "@/platform/runtime/signals";
 
 export type RoutineOwnerKindDto = "registered_space" | "collection_directory";
-export type RoutineResolvedOwnerKindDto = "project" | "space" | "collection";
+export type RoutineResolvedOwnerKindDto = RoutineInvalidationSignal["ownerKind"];
 export type RoutineTriggerTypeDto = "manual" | "schedule" | "event";
 export type RoutineActionTypeDto = "run_agent" | "update_properties";
 export type RoutineEventTypeDto =
@@ -147,12 +147,7 @@ export interface RoutineAutomaticConsentDto {
   storageResetPending: boolean;
 }
 
-export interface RoutineInvalidatedEventDto {
-  ownerKind: RoutineResolvedOwnerKindDto;
-  ownerPath: string;
-  projectPath: string;
-  spacePath: string;
-}
+export type RoutineInvalidatedEventDto = RoutineInvalidationSignal;
 
 export type RoutineMutationResultDto =
   | {
@@ -211,13 +206,13 @@ interface RoutineOwnerCommandInput {
 }
 
 export function listRoutines(input: RoutineOwnerCommandInput) {
-  return invokeCommand<RoutineCatalogSnapshotDto>("routines_list", {
+  return invokeRuntime<RoutineCatalogSnapshotDto>("routines_list", {
     ...input,
   });
 }
 
 export function refreshRoutines(input: RoutineOwnerCommandInput) {
-  return invokeCommand<RoutineCatalogSnapshotDto>("routines_refresh", {
+  return invokeRuntime<RoutineCatalogSnapshotDto>("routines_refresh", {
     ...input,
   });
 }
@@ -252,15 +247,25 @@ export function resolveRoutineLaunches(input: {
   launchIds: readonly string[];
   sessionIds: readonly string[];
 }) {
-  return invokeCommand<RoutineLaunchLinkDto[]>("routines_resolve_launches", {
+  return invokeRuntime<RoutineLaunchLinkDto[]>("routines_resolve_launches", {
     ...input,
   });
 }
 
 export function listenRoutinesInvalidated(
-  handler: EventCallback<RoutineInvalidatedEventDto>,
-): Promise<UnlistenFn> {
-  return listen<RoutineInvalidatedEventDto>("routines:invalidated", handler);
+  { projectPath, spacePath }: { projectPath: string; spacePath?: string },
+  handler: (payload: RoutineInvalidatedEventDto) => void,
+): Promise<() => void> {
+  const scope: SignalScope = spacePath
+    ? { kind: "space", project: projectPath, space: spacePath }
+    : { kind: "project", project: projectPath };
+  return listenScopedSignal(scope, (signal) => {
+    if (signal.name !== "routines:invalidated") return;
+    const { payload } = signal;
+    if (payload.projectPath !== projectPath) return;
+    if (spacePath && payload.spacePath !== spacePath) return;
+    handler(payload);
+  });
 }
 
 export function createRoutine(
@@ -268,7 +273,7 @@ export function createRoutine(
     definition: RoutineDefinitionDto;
   },
 ) {
-  return invokeCommand<RoutineMutationResultDto>("routines_create", {
+  return invokeRuntime<RoutineMutationResultDto>("routines_create", {
     ...input,
   });
 }
@@ -281,7 +286,7 @@ export function updateRoutine(
     materializeFilename: boolean;
   },
 ) {
-  return invokeCommand<RoutineMutationResultDto>("routines_update", {
+  return invokeRuntime<RoutineMutationResultDto>("routines_update", {
     ...input,
   });
 }
@@ -292,7 +297,7 @@ export function deleteRoutine(
     expectedFingerprint: string;
   },
 ) {
-  return invokeCommand<RoutineMutationResultDto>("routines_delete", {
+  return invokeRuntime<RoutineMutationResultDto>("routines_delete", {
     ...input,
   });
 }
@@ -300,14 +305,14 @@ export function deleteRoutine(
 export function dispatchManualRoutine(
   input: RoutineOwnerCommandInput & { routineId: string },
 ) {
-  return invokeCommand<RoutineManualDispatchResultDto>(
+  return invokeRuntime<RoutineManualDispatchResultDto>(
     "routines_dispatch_manual",
     { ...input },
   );
 }
 
 export function getRoutineAutomaticConsent(input: RoutineOwnerCommandInput) {
-  return invokeCommand<RoutineAutomaticConsentDto>(
+  return invokeRuntime<RoutineAutomaticConsentDto>(
     "routines_get_automatic_consent",
     { ...input },
   );
@@ -316,14 +321,14 @@ export function getRoutineAutomaticConsent(input: RoutineOwnerCommandInput) {
 export function setRoutineAutomaticConsent(
   input: RoutineOwnerCommandInput & { enabled: boolean },
 ) {
-  return invokeCommand<RoutineAutomaticConsentDto>(
+  return invokeRuntime<RoutineAutomaticConsentDto>(
     "routines_set_automatic_consent",
     { ...input },
   );
 }
 
 export function acknowledgeRoutineStorageRecovery(spacePath: string) {
-  return invokeCommand<void>("routines_acknowledge_storage_recovery", {
+  return invokeRuntime<void>("routines_acknowledge_storage_recovery", {
     spacePath,
   });
 }

@@ -68,9 +68,10 @@ export async function loadRoutineLaunchLinks(
 }
 
 export function listenRoutineCatalogInvalidated(
+  scope: { projectPath: string; spacePath?: string },
   handler: (event: RoutineInvalidatedEventDto) => void,
 ) {
-  return listenRoutinesInvalidatedCommand((event) => handler(event.payload));
+  return listenRoutinesInvalidatedCommand(scope, handler);
 }
 
 export async function createRoutine(

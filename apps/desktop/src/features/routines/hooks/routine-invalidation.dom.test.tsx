@@ -2,8 +2,11 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { act } from "react";
 
-import { emit as emitNativeEvent } from "@/platform/native/events";
-import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
+import {
+  clearNativeMocks,
+  emitNativeTestEvent,
+  mockNativeIpc,
+} from "@/platform/native/testing";
 import type {
   RoutineCatalogSnapshotDto,
   RoutineInvalidatedEventDto,
@@ -76,8 +79,8 @@ test.each([projectEvent, spaceEvent, collectionEvent])(
     try {
       await dom.render(<CatalogHarness owner={owner} />);
       await act(async () => {
-        await emitNativeEvent("routines:invalidated", event);
-        await emitNativeEvent("routines:invalidated", event);
+        await emitNativeTestEvent("routines:invalidated", event);
+        await emitNativeTestEvent("routines:invalidated", event);
         expect(refreshes).toBe(0);
         initial.resolve(snapshot(event, "Before"));
       });
@@ -105,7 +108,7 @@ test.each([projectEvent, spaceEvent, collectionEvent])(
           },
           { ...event, ownerPath: "Neighbor" },
         ]) {
-          await emitNativeEvent("routines:invalidated", unrelated);
+          await emitNativeTestEvent("routines:invalidated", unrelated);
         }
         await Bun.sleep(150);
       });
@@ -124,16 +127,51 @@ test("a Routine file event refreshes open session links by project", async () =>
   const dom = await createTestDom();
   const renamed = deferred<RoutineLaunchLinkDto[]>();
   const late = deferred<RoutineLaunchLinkDto[]>();
+  const registration = Promise.withResolvers<void>();
+  const interests: Array<{ project: string; enabled: boolean }> = [];
+  let deliver: ((message: unknown) => void) | undefined;
+  const emitRoutineSignal = (payload: RoutineInvalidatedEventDto) =>
+    deliver?.({ name: "routines:invalidated", payload });
   const calls: string[] = [];
   mockNativeIpc(
     (command, args) => {
-      if (command !== "routines_resolve_launches")
-        throw new Error(`Unexpected command: ${command}`);
-      const { projectPath, launchIds, sessionIds } = args as {
-        projectPath: string;
-        launchIds: string[];
-        sessionIds: string[];
+      expect(command).toBe("runtime_request");
+      const { request, channel, connectionId } = args as {
+        request:
+          | { type: "connect_signals" }
+          | {
+              type: "set_signal_interest";
+              scope: { kind: string; project: string };
+              enabled: boolean;
+            }
+          | {
+              type: "call";
+              operation: string;
+              params: {
+                projectPath: string;
+                launchIds: string[];
+                sessionIds: string[];
+              };
+            };
+        channel?: { onmessage: (message: unknown) => void };
+        connectionId?: number;
       };
+      if (request.type === "connect_signals") {
+        deliver = channel?.onmessage;
+        return 42;
+      }
+      if (request.type === "set_signal_interest") {
+        expect(connectionId).toBe(42);
+        expect(request.scope.kind).toBe("project");
+        const { project } = request.scope;
+        interests.push({ project, enabled: request.enabled });
+        if (project === collectionEvent.projectPath && request.enabled) {
+          return registration.promise;
+        }
+        return null;
+      }
+      expect(request.operation).toBe("routines_resolve_launches");
+      const { projectPath, launchIds, sessionIds } = request.params;
       expect(launchIds).toEqual([session.launchId]);
       expect(sessionIds).toEqual([]);
       calls.push(projectPath);
@@ -141,7 +179,7 @@ test("a Routine file event refreshes open session links by project", async () =>
       if (calls.length === 1) return [link("Before")];
       return calls.length === 2 ? renamed.promise : late.promise;
     },
-    { shouldMockEvents: true },
+    { rawRuntimeRequests: true },
   );
   const name = () => dom.document.querySelector("[data-link]")?.textContent;
 
@@ -149,9 +187,14 @@ test("a Routine file event refreshes open session links by project", async () =>
     await dom.render(
       <LaunchLinkHarness projectPath={collectionEvent.projectPath} />,
     );
+    expect(interests).toEqual([
+      { project: collectionEvent.projectPath, enabled: true },
+    ]);
+    expect(calls).toEqual([]);
+    await act(async () => registration.resolve());
     expect(name()).toBe("Before");
     await act(async () => {
-      await emitNativeEvent("routines:invalidated", {
+      emitRoutineSignal({
         ...collectionEvent,
         projectPath: otherProject,
       });
@@ -159,7 +202,7 @@ test("a Routine file event refreshes open session links by project", async () =>
     expect(calls).toEqual([collectionEvent.projectPath]);
 
     await act(async () => {
-      await emitNativeEvent("routines:invalidated", collectionEvent);
+      emitRoutineSignal(collectionEvent);
     });
     expect(calls).toHaveLength(2);
     expect(name()).toBe("Before");
@@ -169,16 +212,21 @@ test("a Routine file event refreshes open session links by project", async () =>
     expect(name()).toBe("After");
 
     await act(async () => {
-      await emitNativeEvent("routines:invalidated", projectEvent);
+      emitRoutineSignal(projectEvent);
     });
     expect(calls).toHaveLength(3);
     await dom.render(<LaunchLinkHarness projectPath={otherProject} />);
     expect(name()).toBe("Other Project");
+    expect(interests).toContainEqual({
+      project: collectionEvent.projectPath,
+      enabled: false,
+    });
     await act(async () => {
       late.resolve([link("Late previous project")]);
     });
     expect(name()).toBe("Other Project");
   } finally {
+    registration.resolve();
     await dom.render(null);
     clearNativeMocks();
     await dom.dispose();

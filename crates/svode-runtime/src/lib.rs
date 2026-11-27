@@ -6,6 +6,7 @@ pub mod error;
 pub mod index;
 pub mod pages;
 mod registry;
+pub mod routines;
 pub mod signals;
 pub mod stream;
 
@@ -40,6 +41,7 @@ pub enum Capability {
     Collections,
     Index,
     AgentSessions,
+    Routines,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,8 +113,15 @@ impl From<error::AppError> for RuntimeError {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
-    Call { operation: String, params: Value },
+    Call {
+        operation: String,
+        params: Value,
+    },
     ConnectSignals,
+    SetSignalInterest {
+        scope: signals::SignalScope,
+        enabled: bool,
+    },
 }
 
 register_operations! {
@@ -120,4 +129,5 @@ register_operations! {
     collections: [CollectionOperations, SchemaOperations],
     index: [IndexOperations],
     agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
+    routines: [RoutineOperations],
 }

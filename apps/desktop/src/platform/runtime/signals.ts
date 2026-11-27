@@ -25,9 +25,21 @@ export type ContentRelocationSignal =
   | { space: string; phase: "started" }
   | { space: string; phase: "finished"; relocations: ContentRelocationDto[] };
 
+export interface RoutineInvalidationSignal {
+  ownerKind: "project" | "space" | "collection";
+  ownerPath: string;
+  projectPath: string;
+  spacePath: string;
+}
+
+export type SignalScope =
+  | { kind: "project"; project: string }
+  | { kind: "space"; project: string; space: string };
+
 type RuntimeSignal =
   | { name: FileSignalName; payload: FileSignal }
-  | { name: "content:relocation"; payload: ContentRelocationSignal };
+  | { name: "content:relocation"; payload: ContentRelocationSignal }
+  | { name: "routines:invalidated"; payload: RoutineInvalidationSignal };
 
 type SignalListener = (signal: RuntimeSignal) => void;
 
@@ -35,6 +47,11 @@ class RuntimeSignals {
   private connection: Promise<number> | undefined;
   private listeners = new Set<SignalListener>();
   private watchUpdates = new Map<string, Promise<void>>();
+  private scopedInterests = new Map<
+    string,
+    { count: number; ready: Promise<void> }
+  >();
+  private scopeUpdates = new Map<string, Promise<void>>();
   private watching = new Set<string>();
   private observing = new Map<string, number>();
 
@@ -72,6 +89,51 @@ class RuntimeSignals {
     };
   }
 
+  async listenScoped(scope: SignalScope, listener: SignalListener) {
+    const stop = await this.listen(listener);
+    const key = JSON.stringify(
+      scope.kind === "project"
+        ? [scope.kind, scope.project]
+        : [scope.kind, scope.project, scope.space],
+    );
+    const interest = this.scopedInterests.get(key) ?? {
+      count: 0,
+      ready: this.setSignalInterest(key, scope, true),
+    };
+    interest.count += 1;
+    this.scopedInterests.set(key, interest);
+
+    let active = true;
+    const dispose = () => {
+      if (!active) return;
+      active = false;
+      stop();
+      interest.count -= 1;
+      if (interest.count > 0) return;
+      this.scopedInterests.delete(key);
+      void this.setSignalInterest(key, scope, false).catch((error) => {
+        console.warn("Failed to release runtime signal interest:", error);
+      });
+    };
+    try {
+      await interest.ready;
+      return dispose;
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
+
+  private setSignalInterest(key: string, scope: SignalScope, enabled: boolean) {
+    return this.queueInterestUpdate(this.scopeUpdates, key, async () => {
+      const connectionId = await this.connect();
+      await invokeCommand<void>("runtime_request", {
+        request: { type: "set_signal_interest", scope, enabled },
+        connectionId,
+      });
+    });
+  }
+
   watchReady(space: string): Promise<void> | undefined {
     // A watch failure already has its own error handling. The Space's
     // last-known source can still be read if watching is unavailable.
@@ -105,22 +167,29 @@ class RuntimeSignals {
   ): Promise<void> {
     const interest = this.interest(space);
     if (interest === before) return this.watchReady(space) ?? Promise.resolve();
-    const previous = this.watchUpdates.get(space) ?? Promise.resolve();
+    return this.queueInterestUpdate(this.watchUpdates, space, async () => {
+      const connectionId = await this.connect();
+      await invokeRuntime<void>(
+        interest === undefined ? "unwatch_space" : "watch_space",
+        interest === undefined ? { space } : { space, watchFiles: interest },
+        connectionId,
+      );
+    });
+  }
+
+  private queueInterestUpdate(
+    updates: Map<string, Promise<void>>,
+    key: string,
+    change: () => Promise<void>,
+  ): Promise<void> {
+    const previous = updates.get(key) ?? Promise.resolve();
     const update = previous
       .catch(() => {})
-      .then(async () => {
-        const connectionId = await this.connect();
-        await invokeRuntime<void>(
-          interest === undefined ? "unwatch_space" : "watch_space",
-          interest === undefined ? { space } : { space, watchFiles: interest },
-          connectionId,
-        );
-      })
+      .then(change)
       .finally(() => {
-        if (this.watchUpdates.get(space) === update)
-          this.watchUpdates.delete(space);
+        if (updates.get(key) === update) updates.delete(key);
       });
-    this.watchUpdates.set(space, update);
+    updates.set(key, update);
     return update;
   }
 }
@@ -190,4 +259,8 @@ export function listenRelocationSignal(
   return runtimeSignals().listen((signal) => {
     if (signal.name === "content:relocation") handler(signal.payload);
   });
+}
+
+export function listenScopedSignal(scope: SignalScope, listener: SignalListener) {
+  return runtimeSignals().listenScoped(scope, listener);
 }

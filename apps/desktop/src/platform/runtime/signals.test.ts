@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import { listContentTreeChildren } from "@/platform/space/content-tree-api";
-import { listenFileSignal, updateSpaceWatch } from "./signals";
+import { listenFileSignal, listenScopedSignal, updateSpaceWatch } from "./signals";
 
 test("the runtime establishes Space interest before taking the tree snapshot", async () => {
   const dom = new JSDOM("", { url: "http://localhost/" });
@@ -68,6 +68,75 @@ test("the runtime establishes Space interest before taking the tree snapshot", a
     expect(calls.at(-1)).toBe("unwatch_space");
   } finally {
     releaseWatch.resolve();
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: previousWindow,
+    });
+    dom.window.close();
+  }
+});
+
+
+test("a scoped signal interest survives until its last consumer leaves", async () => {
+  const dom = new JSDOM("", { url: "http://localhost/" });
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: dom.window,
+  });
+  const scope = { kind: "space", project: "/project", space: "/project/space" } as const;
+  const updates: boolean[] = [];
+  const received: string[] = [];
+  const released = Promise.withResolvers<void>();
+  let publish: ((signal: unknown) => void) | undefined;
+  mockNativeIpc(
+    (command, args) => {
+      expect(command).toBe("runtime_request");
+      const { request, channel, connectionId } = args as {
+        request:
+          | { type: "connect_signals" }
+          | { type: "set_signal_interest"; scope: unknown; enabled: boolean };
+        channel?: { onmessage: (signal: unknown) => void };
+        connectionId?: number;
+      };
+      if (request.type === "connect_signals") {
+        publish = channel?.onmessage;
+        return 51;
+      }
+      expect(connectionId).toBe(51);
+      expect(request.scope).toEqual(scope);
+      updates.push(request.enabled);
+      if (!request.enabled) released.resolve();
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
+
+  const signal = {
+    name: "routines:invalidated",
+    payload: {
+      projectPath: scope.project,
+      spacePath: scope.space,
+      ownerKind: "space",
+      ownerPath: ".",
+    },
+  };
+  try {
+    const [disposeCatalog, disposeNavigation] = await Promise.all([
+      listenScopedSignal(scope, () => received.push("catalog")),
+      listenScopedSignal(scope, () => received.push("navigation")),
+    ]);
+    expect(updates).toEqual([true]);
+    disposeCatalog();
+    publish?.(signal);
+    expect(received).toEqual(["navigation"]);
+    disposeNavigation();
+    await released.promise;
+    expect(updates).toEqual([true, false]);
+    publish?.(signal);
+    expect(received).toEqual(["navigation"]);
+  } finally {
     clearNativeMocks();
     Object.defineProperty(globalThis, "window", {
       configurable: true,

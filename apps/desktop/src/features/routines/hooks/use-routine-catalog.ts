@@ -53,10 +53,12 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
     const pendingOwnerEvents = new Set<string>();
     const coordinator = new SingleFlightRefreshCoordinator({
       debounceMs: routineRefreshDebounceMs,
-      load: (request) =>
-        request === "initial"
+      load: async (request) => {
+        await subscription.catch(() => undefined);
+        return request === "initial"
           ? loadRoutineCatalog(source)
-          : refreshRoutineCatalog(source),
+          : refreshRoutineCatalog(source);
+      },
       onFailure: (error) => {
         setScopedState((current) => ({
           sourceKey,
@@ -87,7 +89,6 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
       },
     });
     coordinatorRef.current = coordinator;
-    void coordinator.loadInitial();
 
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -100,10 +101,9 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
         () => undefined,
       );
     };
-    register(
-      listenRoutineCatalogInvalidated((event) => {
-        if (event.projectPath !== projectPath || event.spacePath !== spacePath)
-          return;
+    const subscription = listenRoutineCatalogInvalidated(
+      { projectPath, spacePath },
+      (event) => {
         const snapshot = snapshotRef.current;
         if (!snapshot) {
           pendingOwnerEvents.add(
@@ -117,8 +117,10 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
         )
           return;
         void coordinator.invalidate();
-      }),
+      },
     );
+    register(subscription);
+    void coordinator.loadInitial();
     register(
       listenAgentActorCatalogInvalidated((event) => {
         if (event.ownerPath !== projectPath && event.ownerPath !== spacePath) {

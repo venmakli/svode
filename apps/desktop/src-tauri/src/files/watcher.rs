@@ -1413,7 +1413,6 @@ mod tests {
     fn routine_file_changes_emit_space_info_paths() {
         use crate::space::project::{list_spaces, ready_space_info};
         use crate::space::types::SpaceRef;
-        use tauri::Listener;
 
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("Project Дела");
@@ -1454,9 +1453,24 @@ mod tests {
         let app = tauri::test::mock_app();
         assert!(app.manage(index));
         let (payload_tx, payload_rx) = mpsc::channel();
-        app.listen(crate::routines::INVALIDATED_EVENT, move |event| {
-            payload_tx.send(event.payload().to_owned()).unwrap();
-        });
+        let signals = crate::runtime::RuntimeSignals::default();
+        signals.subscribe_for_test(
+            app.handle(),
+            "main",
+            svode_runtime::signals::SignalScope::Project {
+                project: project_info.path.clone(),
+            },
+            move |response| {
+                let tauri::ipc::InvokeResponseBody::Json(frame) = response else {
+                    panic!("expected a JSON runtime signal");
+                };
+                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(frame["name"], "routines:invalidated");
+                payload_tx.send(frame["payload"].to_string()).unwrap();
+                Ok(())
+            },
+        );
+        assert!(app.manage(signals));
 
         for (space, space_info, owner, kind) in [
             (&project, &project_info, ".", "project"),
