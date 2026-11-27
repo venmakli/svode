@@ -246,7 +246,6 @@ pub fn run() {
             agent_context::commands::agent_context_inspect_skill_document,
             agent_context::commands::agent_context_read_skill_document,
             agent_context::commands::agent_context_create_skill_media_source,
-            commands::greet::greet,
             commands::space::get_app_preferences,
             commands::space::path_exists,
             commands::space::path_kind,
