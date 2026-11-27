@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use svode_core::actors::resolver::ActorInvalidationPayload;
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::routines::model::RoutineInvalidationPayload;
 use svode_tools::host::ContentRelocation;
@@ -130,12 +131,51 @@ pub struct AttachmentsInvalidation {
     pub evidence: AttachmentsInvalidationPayload,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "name", content = "payload", rename_all_fields = "camelCase")]
+pub enum DeviceAgentSignal {
+    #[serde(rename = "agents:custom-changed")]
+    CustomChanged(()),
+    #[serde(rename = "agents:enabled-changed")]
+    EnabledChanged(()),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "name", content = "payload", rename_all_fields = "camelCase")]
+pub enum ActorSignal {
+    #[serde(rename = "actors:invalidated")]
+    CatalogInvalidated {
+        project_path: String,
+        #[serde(flatten)]
+        evidence: ActorInvalidationPayload,
+    },
+    #[serde(rename = "agent-actors:invalidated")]
+    AgentActorsInvalidated {
+        project_path: String,
+        owner_path: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentContextInvalidation {
+    pub project_path: String,
+    pub space_path: String,
+    pub paths: Vec<String>,
+}
+
 /// Change evidence identifies sources so clients can reload them or follow
 /// their relocation. The signal never contains a source's data.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Signal {
     Project(ProjectSignal),
+    DeviceAgents(DeviceAgentSignal),
+    Actors(ActorSignal),
+    AgentContext {
+        name: &'static str,
+        payload: AgentContextInvalidation,
+    },
     File {
         name: FileChange,
         payload: FileSignal,
@@ -182,17 +222,44 @@ impl Signal {
         }
     }
 
+    pub fn agent_context(payload: AgentContextInvalidation) -> Self {
+        Self::AgentContext {
+            name: "agent-context:changed",
+            payload,
+        }
+    }
+
     pub fn capability(&self) -> Capability {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
             Self::Attachments { .. } => Capability::Attachments,
             Self::Routine { .. } => Capability::Routines,
             Self::Project(_) => Capability::Projects,
+            Self::DeviceAgents(_) => Capability::DeviceAgents,
+            Self::Actors(_) => Capability::Actors,
+            Self::AgentContext { .. } => Capability::AgentContext,
         }
     }
 
     pub fn target(&self) -> SignalTarget<'_> {
         match self {
+            Self::DeviceAgents(_) => SignalTarget::Host,
+            Self::Actors(signal) => match signal {
+                ActorSignal::CatalogInvalidated { project_path, .. } => {
+                    SignalTarget::Project(project_path)
+                }
+                ActorSignal::AgentActorsInvalidated {
+                    project_path,
+                    owner_path,
+                } => SignalTarget::ProjectSpace {
+                    project: project_path,
+                    space: owner_path,
+                },
+            },
+            Self::AgentContext { payload, .. } => SignalTarget::ProjectSpace {
+                project: &payload.project_path,
+                space: &payload.space_path,
+            },
             Self::Project(signal) => match signal {
                 ProjectSignal::RegistryChanged(()) => SignalTarget::Host,
                 ProjectSignal::SpaceAdded { project_path, .. }

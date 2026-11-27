@@ -19,7 +19,7 @@ let snapshot: AgentAdapterIdentitiesSnapshot = {
   failed: false,
 };
 let request: Promise<void> | null = null;
-let followingChanges = false;
+let followingChanges: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
 function setSnapshot(next: AgentAdapterIdentitiesSnapshot) {
@@ -41,14 +41,16 @@ function getSnapshot() {
 // Custom agents carry their own labels: any window that adds, renames or
 // removes one makes every window read the labels again.
 function followCustomAgentChanges() {
-  if (followingChanges) return;
-  followingChanges = true;
-  listenCustomAgentsChanged(() => {
+  followingChanges ??= listenCustomAgentsChanged(() => {
     request = null;
     void loadAgentAdapterIdentities();
-  }).catch(() => {
-    followingChanges = false;
-  });
+  }).then(
+    () => undefined,
+    () => {
+      followingChanges = null;
+    },
+  );
+  return followingChanges;
 }
 
 /**
@@ -59,14 +61,19 @@ function followCustomAgentChanges() {
 export function loadAgentAdapterIdentities(
   list: () => Promise<AgentAdapterIdentity[]> = listAgentAdapterIdentities,
 ): Promise<void> {
-  request ??= list().then(
-    (identities) => setSnapshot({ identities, failed: false }),
+  if (request) return request;
+  const pending = list().then(
+    (identities) => {
+      if (request === pending) setSnapshot({ identities, failed: false });
+    },
     () => {
+      if (request !== pending) return;
       request = null;
       setSnapshot({ identities: snapshot.identities, failed: true });
     },
   );
-  return request;
+  request = pending;
+  return pending;
 }
 
 export function useAgentAdapterDictionary(): AgentAdapterDictionary {
@@ -76,8 +83,9 @@ export function useAgentAdapterDictionary(): AgentAdapterDictionary {
     getSnapshot,
   );
   useEffect(() => {
-    followCustomAgentChanges();
-    if (!identities) void loadAgentAdapterIdentities();
+    void followCustomAgentChanges().then(() => {
+      if (!identities) void loadAgentAdapterIdentities();
+    });
   }, [identities]);
   return useMemo(
     () =>

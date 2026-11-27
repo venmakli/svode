@@ -54,7 +54,7 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
     const coordinator = new SingleFlightRefreshCoordinator({
       debounceMs: routineRefreshDebounceMs,
       load: async (request) => {
-        await subscription.catch(() => undefined);
+        await ready;
         return request === "initial"
           ? loadRoutineCatalog(source)
           : refreshRoutineCatalog(source);
@@ -93,7 +93,7 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const register = (promise: Promise<() => void>) => {
-      void promise.then(
+      return promise.then(
         (unlisten) => {
           if (disposed) unlisten();
           else unlisteners.push(unlisten);
@@ -101,9 +101,8 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
         () => undefined,
       );
     };
-    const subscription = listenRoutineCatalogInvalidated(
-      { projectPath, spacePath },
-      (event) => {
+    const routineInterest = register(
+      listenRoutineCatalogInvalidated({ projectPath, spacePath }, (event) => {
         const snapshot = snapshotRef.current;
         if (!snapshot) {
           pendingOwnerEvents.add(
@@ -117,15 +116,10 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
         )
           return;
         void coordinator.invalidate();
-      },
+      }),
     );
-    register(subscription);
-    void coordinator.loadInitial();
-    register(
-      listenAgentActorCatalogInvalidated((event) => {
-        if (event.ownerPath !== projectPath && event.ownerPath !== spacePath) {
-          return;
-        }
+    const actorInterest = register(
+      listenAgentActorCatalogInvalidated(projectPath, spacePath, () => {
         const snapshot = snapshotRef.current;
         if (
           snapshot &&
@@ -139,6 +133,8 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
       }),
     );
 
+    const ready = Promise.all([routineInterest, actorInterest]);
+    void coordinator.loadInitial();
     return () => {
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());

@@ -4,12 +4,10 @@ import type {
   AgentLaunchUnavailableDto,
   AgentSettingValueDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
-import { listen, type UnlistenFn } from "@/platform/native/events";
 import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 import type { TerminalSession } from "@/platform/terminal";
-
-const CUSTOM_AGENTS_CHANGED_EVENT = "agents:custom-changed";
-const AGENTS_ENABLED_CHANGED_EVENT = "agents:enabled-changed";
 
 /** Executable, CLI version and sign-in from the bounded diagnostic commands. */
 export interface AgentCliDiagnosticDto {
@@ -98,24 +96,24 @@ export type AgentAdapterErrorDto = {
 );
 
 export function listAgentSetups(): Promise<AgentSetupDto[]> {
-  return invokeCommand<AgentSetupDto[]>("agent_setup_list");
+  return invokeRuntime<AgentSetupDto[]>("agent_setup_list");
 }
 
 /** Installs the adapter first when the agent needs one and has none. */
 export function enableAgent(agent: string): Promise<AgentSetupDto> {
-  return invokeCommand<AgentSetupDto>("agent_setup_enable", { agent });
+  return invokeRuntime<AgentSetupDto>("agent_setup_enable", { agent });
 }
 
 export function disableAgent(agent: string): Promise<AgentSetupDto> {
-  return invokeCommand<AgentSetupDto>("agent_setup_disable", { agent });
+  return invokeRuntime<AgentSetupDto>("agent_setup_disable", { agent });
 }
 
 export function updateAgentAdapter(agent: string): Promise<AgentSetupDto> {
-  return invokeCommand<AgentSetupDto>("agent_setup_update_adapter", { agent });
+  return invokeRuntime<AgentSetupDto>("agent_setup_update_adapter", { agent });
 }
 
 export function removeAgentAdapter(agent: string): Promise<AgentSetupDto> {
-  return invokeCommand<AgentSetupDto>("agent_setup_remove_adapter", { agent });
+  return invokeRuntime<AgentSetupDto>("agent_setup_remove_adapter", { agent });
 }
 
 /** Opens a terminal that runs the agent's own sign-in command. */
@@ -158,7 +156,7 @@ export type CustomAgentErrorDto = {
 );
 
 export function listCustomAgents(): Promise<CustomAgentSetupDto[]> {
-  return invokeCommand<CustomAgentSetupDto[]>("agent_custom_list");
+  return invokeRuntime<CustomAgentSetupDto[]>("agent_custom_list");
 }
 
 /**
@@ -169,7 +167,7 @@ export function addCustomAgent(
   definition: CustomAgentDefinitionDto,
   checked: boolean,
 ): Promise<CustomAgentSetupDto> {
-  return invokeCommand<CustomAgentSetupDto>("agent_custom_add", {
+  return invokeRuntime<CustomAgentSetupDto>("agent_custom_add", {
     definition,
     checked,
   });
@@ -181,7 +179,7 @@ export function updateCustomAgent(
   definition: CustomAgentDefinitionDto,
   checked: boolean,
 ): Promise<CustomAgentSetupDto> {
-  return invokeCommand<CustomAgentSetupDto>("agent_custom_update", {
+  return invokeRuntime<CustomAgentSetupDto>("agent_custom_update", {
     agent,
     definition,
     checked,
@@ -190,14 +188,14 @@ export function updateCustomAgent(
 
 /** Svode forgets the agent; its own sessions and configuration stay. */
 export function removeCustomAgent(agent: string): Promise<void> {
-  return invokeCommand<void>("agent_custom_remove", { agent });
+  return invokeRuntime<void>("agent_custom_remove", { agent });
 }
 
 export function setCustomAgentEnabled(
   agent: string,
   enabled: boolean,
 ): Promise<CustomAgentSetupDto> {
-  return invokeCommand<CustomAgentSetupDto>("agent_custom_set_enabled", {
+  return invokeRuntime<CustomAgentSetupDto>("agent_custom_set_enabled", {
     agent,
     enabled,
   });
@@ -211,7 +209,7 @@ export function checkCustomAgentDraft(
   agent: string | null,
   definition: CustomAgentDefinitionDto,
 ): Promise<AgentCheckDto> {
-  return invokeCommand<AgentCheckDto>("agent_custom_check", {
+  return invokeRuntime<AgentCheckDto>("agent_custom_check", {
     agent,
     definition,
   });
@@ -220,15 +218,19 @@ export function checkCustomAgentDraft(
 /** Any window added, changed or removed a custom agent. */
 export function listenCustomAgentsChanged(
   handler: () => void,
-): Promise<UnlistenFn> {
-  return listen<void>(CUSTOM_AGENTS_CHANGED_EVENT, () => handler());
+): Promise<() => void> {
+  return listenScopedSignal({ kind: "host" }, (signal) => {
+    if (signal.name === "agents:custom-changed") handler();
+  });
 }
 
 /** A built-in agent was enabled or disabled in any window. */
 export function listenAgentsEnabledChanged(
   handler: () => void,
-): Promise<UnlistenFn> {
-  return listen<void>(AGENTS_ENABLED_CHANGED_EVENT, () => handler());
+): Promise<() => void> {
+  return listenScopedSignal({ kind: "host" }, (signal) => {
+    if (signal.name === "agents:enabled-changed") handler();
+  });
 }
 
 /** One agent a new session offers for chat. */
@@ -257,7 +259,7 @@ export interface ChatAgentsDto {
 
 /** The agents a new session draft offers; starts no agent process. */
 export function listChatAgents(): Promise<ChatAgentsDto> {
-  return invokeCommand<ChatAgentsDto>("agent_setup_chat_agents");
+  return invokeRuntime<ChatAgentsDto>("agent_setup_chat_agents");
 }
 
 /**
@@ -273,12 +275,12 @@ export interface DefaultAgentDto {
 
 /** The default agent of this device; null while none is chosen. */
 export function getDefaultAgent(): Promise<DefaultAgentDto | null> {
-  return invokeCommand<DefaultAgentDto | null>("agent_default_get");
+  return invokeRuntime<DefaultAgentDto | null>("agent_default_get");
 }
 
 /** Chooses the default agent of this device, or clears it with null. */
 export function setDefaultAgent(
   defaultAgent: DefaultAgentDto | null,
 ): Promise<void> {
-  return invokeCommand<void>("agent_default_set", { defaultAgent });
+  return invokeRuntime<void>("agent_default_set", { defaultAgent });
 }

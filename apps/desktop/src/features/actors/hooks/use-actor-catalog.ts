@@ -17,7 +17,7 @@ import type { ActorCatalogSnapshot } from "../model/types";
 
 const actorRefreshDebounceMs = 120;
 
-export function useActorCatalog(spacePath: string) {
+export function useActorCatalog(projectPath: string, spacePath: string) {
   const [state, setState] = useState<ActorCatalogState>({
     phase: "initial",
     spacePath,
@@ -36,10 +36,12 @@ export function useActorCatalog(spacePath: string) {
     const pendingRepositoryEvents = new Map<string, number | null>();
     const coordinator = new SingleFlightRefreshCoordinator({
       debounceMs: actorRefreshDebounceMs,
-      load: (request) =>
-        request === "initial"
+      load: async (request) => {
+        await subscription.catch(() => undefined);
+        return request === "initial"
           ? loadActorCatalog(spacePath)
-          : refreshActorCatalog(spacePath),
+          : refreshActorCatalog(spacePath);
+      },
       onFailure: (error) => {
         setState((current) =>
           failActorCatalogRefresh(current, spacePath, errorMessage(error)),
@@ -63,11 +65,10 @@ export function useActorCatalog(spacePath: string) {
       },
     });
     coordinatorRef.current = coordinator;
-    void coordinator.loadInitial();
 
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    void listenActorCatalogInvalidated((event) => {
+    const subscription = listenActorCatalogInvalidated(projectPath, (event) => {
       const snapshot = snapshotRef.current;
       if (!snapshot) {
         const pendingGeneration = pendingRepositoryEvents.get(
@@ -89,7 +90,8 @@ export function useActorCatalog(spacePath: string) {
         return;
       }
       void coordinator.invalidate();
-    }).then(
+    });
+    void subscription.then(
       (registeredUnlisten) => {
         if (disposed) registeredUnlisten();
         else unlisten = registeredUnlisten;
@@ -97,13 +99,14 @@ export function useActorCatalog(spacePath: string) {
       () => undefined,
     );
 
+    void coordinator.loadInitial();
     return () => {
       disposed = true;
       unlisten?.();
       coordinator.dispose();
       if (coordinatorRef.current === coordinator) coordinatorRef.current = null;
     };
-  }, [spacePath]);
+  }, [projectPath, spacePath]);
 
   const refresh = useCallback(async () => {
     setState((current) => beginActorCatalogRefresh(current, spacePath));

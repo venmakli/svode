@@ -5,8 +5,11 @@ import { JSDOM } from "jsdom";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { createRegisteredSpaceOwner } from "@/features/scope-surfaces";
-import { emit as emitNativeEvent } from "@/platform/native/events";
-import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
+import {
+  clearNativeMocks,
+  emitNativeTestEvent,
+  mockNativeIpc,
+} from "@/platform/native/testing";
 
 import type { ActorCatalogItem } from "../model/types";
 import { ActorsSurface } from "./actors-surface";
@@ -94,12 +97,23 @@ test("Actors refreshes both catalogs from owner events without access probes", a
       dom.window.document.querySelector("[data-collection-refresh]"),
     ).toBeNull();
     await act(async () => {
-      await emitNativeEvent("actors:invalidated", {
+      await emitNativeTestEvent("actors:invalidated", {
         generation: 2,
+        projectPath: "/project",
         repositoryId: "sibling-repo",
       });
-      await emitNativeEvent("agent-actors:invalidated", {
+      await emitNativeTestEvent("actors:invalidated", {
+        generation: 2,
+        projectPath: "/unrelated",
+        repositoryId: "actor-repo-test",
+      });
+      await emitNativeTestEvent("agent-actors:invalidated", {
+        projectPath: "/project",
         ownerPath: "/sibling",
+      });
+      await emitNativeTestEvent("agent-actors:invalidated", {
+        projectPath: "/unrelated",
+        ownerPath: "/repo",
       });
       await waitForDebounce();
     });
@@ -109,11 +123,13 @@ test("Actors refreshes both catalogs from owner events without access probes", a
     ).toBe(1);
 
     await act(async () => {
-      await emitNativeEvent("actors:invalidated", {
+      await emitNativeTestEvent("actors:invalidated", {
         generation: 2,
+        projectPath: "/project",
         repositoryId: "actor-repo-test",
       });
-      await emitNativeEvent("agent-actors:invalidated", {
+      await emitNativeTestEvent("agent-actors:invalidated", {
+        projectPath: "/project",
         ownerPath: "/project",
       });
       await waitForDebounce();

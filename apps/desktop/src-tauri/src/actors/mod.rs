@@ -6,13 +6,24 @@ pub use svode_core::actors::resolver::{
     ActorActivity, ActorCandidate, ActorCatalog, ActorCatalogState,
 };
 
-pub(crate) const INVALIDATED_EVENT: &str = "actors:invalidated";
-
 fn emit_invalidation(app: &tauri::AppHandle, payload: ActorInvalidationPayload) {
-    use tauri::Emitter;
+    use std::path::Path;
+    use svode_runtime::signals::{ActorSignal, Signal};
+    use tauri::Manager;
 
-    if let Err(error) = app.emit(INVALIDATED_EVENT, payload) {
-        tracing::warn!("failed to emit {INVALIDATED_EVENT}: {error}");
+    let Some(signals) = app.try_state::<crate::runtime::RuntimeSignals>() else {
+        return;
+    };
+    let repository = Path::new(&payload.repository_id);
+    let projects = app
+        .try_state::<crate::project_runtime::ProjectRuntimeState>()
+        .map(|runtime| runtime.projects_sharing_repository(repository))
+        .unwrap_or_default();
+    for project_path in projects {
+        signals.publish(&Signal::Actors(ActorSignal::CatalogInvalidated {
+            project_path,
+            evidence: payload.clone(),
+        }));
     }
 }
 

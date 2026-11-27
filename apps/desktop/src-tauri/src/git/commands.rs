@@ -926,6 +926,7 @@ async fn emit_sync_domain_invalidations(
             if let Some(owner) = normalized.strip_suffix(suffix) {
                 crate::agent_actors::commands::emit_catalog_invalidation(
                     app,
+                    key.project(),
                     &repository.join(owner),
                 );
             }
@@ -934,7 +935,11 @@ async fn emit_sync_domain_invalidations(
             normalized.as_str(),
             ".svode/agent-actors.json" | ".svode/local.json"
         ) {
-            crate::agent_actors::commands::emit_catalog_invalidation(app, &repository);
+            crate::agent_actors::commands::emit_catalog_invalidation(
+                app,
+                key.project(),
+                &repository,
+            );
         }
     }
 

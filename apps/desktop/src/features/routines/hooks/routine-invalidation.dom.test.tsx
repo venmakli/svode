@@ -123,6 +123,89 @@ test.each([projectEvent, spaceEvent, collectionEvent])(
   },
 );
 
+test("Agent Actor interest precedes the Routine snapshot and refreshes only matching owners", async () => {
+  const dom = await createTestDom();
+  const actorInterest = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  let deliver: ((message: unknown) => void) | undefined;
+  mockNativeIpc(
+    (command, args) => {
+      expect(command).toBe("runtime_request");
+      const { request, channel } = args as {
+        request:
+          | { type: "connect_signals" }
+          | {
+              type: "set_signal_interest";
+              scope: { kind: string; project: string };
+              enabled: boolean;
+            }
+          | { type: "call"; operation: string };
+        channel?: { onmessage: (message: unknown) => void };
+      };
+      if (request.type === "connect_signals") {
+        deliver = channel?.onmessage;
+        return 42;
+      }
+      if (request.type === "set_signal_interest") {
+        expect(request.scope.project).toBe(collectionEvent.projectPath);
+        return request.scope.kind === "project" && request.enabled
+          ? actorInterest.promise
+          : null;
+      }
+      calls.push(request.operation);
+      return snapshot(
+        collectionEvent,
+        request.operation === "routines_list" ? "Before" : "Updated",
+      );
+    },
+    { rawRuntimeRequests: true },
+  );
+
+  const signal = (projectPath: string, ownerPath: string) =>
+    deliver?.({
+      name: "agent-actors:invalidated",
+      payload: { projectPath, ownerPath },
+    });
+
+  try {
+    await dom.render(
+      <CatalogHarness
+        owner={{
+          ...collectionEvent,
+          ownerKind: "collection_directory",
+          spaceId: "child",
+        }}
+      />,
+    );
+    expect(calls).toEqual([]);
+    await act(async () => actorInterest.resolve());
+    expect(calls).toEqual(["routines_list", "routines_list"]);
+
+    await act(async () => {
+      signal(otherProject, collectionEvent.spacePath);
+      signal(
+        collectionEvent.projectPath,
+        `${collectionEvent.projectPath}/Neighbor`,
+      );
+      await Bun.sleep(150);
+    });
+    expect(calls).toHaveLength(2);
+    await act(async () => {
+      signal(collectionEvent.projectPath, collectionEvent.projectPath);
+      await Bun.sleep(150);
+    });
+    expect(calls.slice(2)).toEqual(["routines_refresh", "routines_refresh"]);
+    expect(
+      dom.document.querySelector('[data-title="catalog"]')?.textContent,
+    ).toBe("Updated");
+  } finally {
+    actorInterest.resolve();
+    await dom.render(null);
+    clearNativeMocks();
+    await dom.dispose();
+  }
+});
+
 test("a Routine file event refreshes open session links by project", async () => {
   const dom = await createTestDom();
   const renamed = deferred<RoutineLaunchLinkDto[]>();

@@ -1,9 +1,8 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 import {
-  listen,
-  type EventCallback,
-  type UnlistenFn,
-} from "@/platform/native/events";
+  listenScopedSignal,
+  type AgentActorCatalogInvalidationSignal,
+} from "@/platform/runtime/signals";
 
 /** An agent id from the registry; a catalog may hold one this build does not know. */
 export type AgentAdapterIdDto = string;
@@ -65,10 +64,6 @@ export interface AgentActorsReadResultDto {
   };
   ownerFingerprints: Record<string, string>;
   bindableAgents: AgentActorAgentLabelDto[];
-}
-
-export interface AgentActorCatalogInvalidatedEventDto {
-  ownerPath: string;
 }
 
 export interface AgentActorRoutineReferenceDto {
@@ -151,7 +146,7 @@ export type AgentActorCatalogSaveResultDto =
   | { status: "blocked"; message: string };
 
 export function getAgentActors(projectPath: string, spacePath: string) {
-  return invokeCommand<AgentActorsReadResultDto>("agent_actors_get", {
+  return invokeRuntime<AgentActorsReadResultDto>("agent_actors_get", {
     projectPath,
     spacePath,
     standalone: false,
@@ -159,16 +154,28 @@ export function getAgentActors(projectPath: string, spacePath: string) {
 }
 
 export function listenAgentActorCatalogInvalidated(
-  handler: EventCallback<AgentActorCatalogInvalidatedEventDto>,
-): Promise<UnlistenFn> {
-  return listen<AgentActorCatalogInvalidatedEventDto>(
-    "agent-actors:invalidated",
-    handler,
+  projectPath: string,
+  spacePath: string,
+  handler: (payload: AgentActorCatalogInvalidationSignal) => void,
+): Promise<() => void> {
+  // A Space may inherit the project root's catalog.
+  return listenScopedSignal(
+    { kind: "project", project: projectPath },
+    (signal) => {
+      if (signal.name !== "agent-actors:invalidated") return;
+      const { payload } = signal;
+      if (
+        payload.projectPath === projectPath &&
+        (payload.ownerPath === projectPath || payload.ownerPath === spacePath)
+      ) {
+        handler(payload);
+      }
+    },
   );
 }
 
 export function generateAgentActorId() {
-  return invokeCommand<string>("agent_actors_generate_id");
+  return invokeRuntime<string>("agent_actors_generate_id");
 }
 
 export function previewAgentActorDeleteReferences(
@@ -176,7 +183,7 @@ export function previewAgentActorDeleteReferences(
   ownerPath: string,
   actorId: string,
 ) {
-  return invokeCommand<AgentActorDeleteReferencePreviewDto>(
+  return invokeRuntime<AgentActorDeleteReferencePreviewDto>(
     "agent_actors_preview_delete_references",
     { actorId, ownerPath, projectPath },
   );
@@ -193,7 +200,7 @@ export function mutateAgentActor(
   expectedVersion: string | null,
   mutation: AgentActorMutationInputDto,
 ) {
-  return invokeCommand<AgentActorMutationResultDto>("agent_actors_mutate", {
+  return invokeRuntime<AgentActorMutationResultDto>("agent_actors_mutate", {
     expectedVersion,
     mutation,
     ownerPath,
@@ -205,7 +212,7 @@ export function getAgentActorCatalogSaveReview(
   projectPath: string,
   ownerPath: string,
 ) {
-  return invokeCommand<AgentActorCatalogSaveReviewResultDto>(
+  return invokeRuntime<AgentActorCatalogSaveReviewResultDto>(
     "agent_actors_get_catalog_save_review",
     { ownerPath, projectPath },
   );
@@ -216,7 +223,7 @@ export function saveAgentActorCatalog(
   ownerPath: string,
   review: AgentActorCatalogSaveReviewDto,
 ) {
-  return invokeCommand<AgentActorCatalogSaveResultDto>(
+  return invokeRuntime<AgentActorCatalogSaveResultDto>(
     "agent_actors_save_catalog",
     { ownerPath, projectPath, review },
   );

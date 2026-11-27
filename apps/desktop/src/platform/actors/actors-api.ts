@@ -1,9 +1,8 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 import {
-  listen,
-  type EventCallback,
-  type UnlistenFn,
-} from "@/platform/native/events";
+  listenScopedSignal,
+  type ActorCatalogInvalidationSignal,
+} from "@/platform/runtime/signals";
 
 export type ActorContributionDto = "contributor" | "no_commits";
 export type ActorSourceKindDto = "history" | "current_git_identity" | "mailmap";
@@ -50,11 +49,6 @@ export interface ActorCatalogDto {
   rows: ActorCatalogItemDto[];
   diagnostics: ActorDiagnosticDto[];
   shallow: boolean;
-}
-
-export interface ActorCatalogInvalidatedEventDto {
-  generation?: number;
-  repositoryId: string;
 }
 
 export interface ActorActivityDayDto {
@@ -225,19 +219,30 @@ export type ActorMailmapSaveResultDto =
     };
 
 export function getActorsCatalog(spacePath: string) {
-  return invokeCommand<ActorCatalogDto>("actors_get_catalog", { spacePath });
+  return invokeRuntime<ActorCatalogDto>("actors_get_catalog", { spacePath });
 }
 
 export function refreshActorsCatalog(spacePath: string) {
-  return invokeCommand<ActorCatalogDto>("actors_refresh_catalog", {
+  return invokeRuntime<ActorCatalogDto>("actors_refresh_catalog", {
     spacePath,
   });
 }
 
 export function listenActorCatalogInvalidated(
-  handler: EventCallback<ActorCatalogInvalidatedEventDto>,
-): Promise<UnlistenFn> {
-  return listen<ActorCatalogInvalidatedEventDto>("actors:invalidated", handler);
+  projectPath: string,
+  handler: (payload: ActorCatalogInvalidationSignal) => void,
+): Promise<() => void> {
+  return listenScopedSignal(
+    { kind: "project", project: projectPath },
+    (signal) => {
+      if (
+        signal.name === "actors:invalidated" &&
+        signal.payload.projectPath === projectPath
+      ) {
+        handler(signal.payload);
+      }
+    },
+  );
 }
 
 export function getActorActivity(
@@ -245,7 +250,7 @@ export function getActorActivity(
   canonicalEmail: string,
   request: ActorActivityRequestDto = {},
 ) {
-  return invokeCommand<ActorActivityDto>("actors_get_activity", {
+  return invokeRuntime<ActorActivityDto>("actors_get_activity", {
     canonicalEmail,
     cursor: request.cursor ?? null,
     selectedDay: request.selectedDay ?? null,
@@ -259,7 +264,7 @@ export function previewActorMutation(
   spacePath: string,
   action: ActorMutationActionDto,
 ) {
-  return invokeCommand<ActorMutationPreviewResultDto>(
+  return invokeRuntime<ActorMutationPreviewResultDto>(
     "actors_preview_mutation",
     { action, projectPath, spacePath },
   );
@@ -270,7 +275,7 @@ export function applyActorMutation(
   spacePath: string,
   review: ActorMutationReviewDto,
 ) {
-  return invokeCommand<ActorMutationApplyResultDto>("actors_apply_mutation", {
+  return invokeRuntime<ActorMutationApplyResultDto>("actors_apply_mutation", {
     projectPath,
     review,
     spacePath,
@@ -281,7 +286,7 @@ export function getActorMailmapSaveReview(
   projectPath: string,
   spacePath: string,
 ) {
-  return invokeCommand<ActorMailmapSaveReviewResultDto>(
+  return invokeRuntime<ActorMailmapSaveReviewResultDto>(
     "actors_get_mailmap_save_review",
     { projectPath, spacePath },
   );
@@ -292,7 +297,7 @@ export function saveActorMailmap(
   spacePath: string,
   review: ActorMailmapSaveReviewDto,
 ) {
-  return invokeCommand<ActorMailmapSaveResultDto>("actors_save_mailmap", {
+  return invokeRuntime<ActorMailmapSaveResultDto>("actors_save_mailmap", {
     projectPath,
     review,
     spacePath,

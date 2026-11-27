@@ -109,7 +109,7 @@ function AgentActorSource({ group }: { group: SourceGroup }) {
 }
 
 function PersonSource({ group }: { group: SourceGroup }) {
-  const source = usePersonNavigationSource(group.spacePath);
+  const source = usePersonNavigationSource(group.projectPath, group.spacePath);
   useApplyNavigationSource(group.items, source);
   return null;
 }

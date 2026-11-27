@@ -1,10 +1,12 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use tauri::State;
 use tauri::ipc::Response;
+use tauri::{Manager, State};
 
 use crate::AppError;
+use crate::runtime::LocalRuntime;
+use svode_runtime::agent_context::AgentContextOperations;
 
 use super::state::AgentContextState;
 use crate::agent_setup::AgentSetupState;
@@ -20,53 +22,55 @@ use svode_core::agent_context::model::{AgentContextSnapshot, MarkdownPreview};
 use svode_core::agent_context::scanner;
 use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind, SkillFilesBranch};
 
-#[tauri::command]
-pub async fn agent_context_get_items(
-    state: State<'_, AgentContextState>,
-    agents: State<'_, AgentSetupState>,
-    project_path: String,
-    space_path: String,
-) -> Result<AgentContextSnapshot, AppError> {
-    discover_and_publish(&state, &agents, project_path, space_path).await
-}
+impl AgentContextOperations for LocalRuntime<'_> {
+    async fn agent_context_get_items(
+        &self,
+        project_path: String,
+        space_path: String,
+    ) -> Result<AgentContextSnapshot, AppError> {
+        let state = self.app.state::<AgentContextState>();
+        let agents = self.app.state::<AgentSetupState>();
+        discover_and_publish(&state, &agents, project_path, space_path).await
+    }
 
-#[tauri::command]
-pub async fn agent_context_refresh_items(
-    state: State<'_, AgentContextState>,
-    agents: State<'_, AgentSetupState>,
-    project_path: String,
-    space_path: String,
-) -> Result<AgentContextSnapshot, AppError> {
-    discover_and_publish(&state, &agents, project_path, space_path).await
-}
+    async fn agent_context_refresh_items(
+        &self,
+        project_path: String,
+        space_path: String,
+    ) -> Result<AgentContextSnapshot, AppError> {
+        let state = self.app.state::<AgentContextState>();
+        let agents = self.app.state::<AgentSetupState>();
+        discover_and_publish(&state, &agents, project_path, space_path).await
+    }
 
-/// The supported files directly inside `path` of a skill folder; `path` is
-/// empty for the folder itself. Only a skill of a published snapshot is read.
-#[tauri::command]
-pub async fn agent_context_list_skill_files(
-    state: State<'_, AgentContextState>,
-    item_id: String,
-    path: String,
-) -> Result<SkillFilesBranch, AppError> {
-    let directory = skill_directory(&state, &item_id)?;
-    tokio::task::spawn_blocking(move || skill_files::list_skill_files(&directory, &path))
-        .await
-        .map_err(|error| AppError::General(format!("skill files task failed: {error}")))?
-        .map_err(AppError::from)
-}
+    /// The supported files directly inside `path` of a skill folder; `path` is
+    /// empty for the folder itself. Only a skill of a published snapshot is read.
+    async fn agent_context_list_skill_files(
+        &self,
+        item_id: String,
+        path: String,
+    ) -> Result<SkillFilesBranch, AppError> {
+        let state = self.app.state::<AgentContextState>();
+        let directory = skill_directory(&state, &item_id)?;
+        tokio::task::spawn_blocking(move || skill_files::list_skill_files(&directory, &path))
+            .await
+            .map_err(|error| AppError::General(format!("skill files task failed: {error}")))?
+            .map_err(AppError::from)
+    }
 
-/// The text of a Markdown file of a skill, read within its folder.
-#[tauri::command]
-pub async fn agent_context_read_skill_file(
-    state: State<'_, AgentContextState>,
-    item_id: String,
-    path: String,
-) -> Result<MarkdownPreview, AppError> {
-    let directory = skill_directory(&state, &item_id)?;
-    tokio::task::spawn_blocking(move || skill_files::read_skill_markdown(&directory, &path))
-        .await
-        .map_err(|error| AppError::General(format!("skill file task failed: {error}")))?
-        .map_err(AppError::from)
+    /// The text of a Markdown file of a skill, read within its folder.
+    async fn agent_context_read_skill_file(
+        &self,
+        item_id: String,
+        path: String,
+    ) -> Result<MarkdownPreview, AppError> {
+        let state = self.app.state::<AgentContextState>();
+        let directory = skill_directory(&state, &item_id)?;
+        tokio::task::spawn_blocking(move || skill_files::read_skill_markdown(&directory, &path))
+            .await
+            .map_err(|error| AppError::General(format!("skill file task failed: {error}")))?
+            .map_err(AppError::from)
+    }
 }
 
 /// A document of a skill folder: only inside a skill of a published snapshot.

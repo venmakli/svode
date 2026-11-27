@@ -1,5 +1,4 @@
 import { invokeRuntime } from "@/platform/runtime/client";
-import { invokeCommand } from "@/platform/native/invoke";
 
 export type PropertyTypeDto =
   | "text"
@@ -222,7 +221,7 @@ export interface SchemaMutationInputDto {
 }
 
 export function listActors(spacePath: string, allTime = false) {
-  return invokeCommand<ActorCandidateDto[]>("list_actors", {
+  return invokeRuntime<ActorCandidateDto[]>("list_actors", {
     spacePath,
     allTime,
   });

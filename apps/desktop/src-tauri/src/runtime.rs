@@ -29,6 +29,9 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Projects,
     Capability::Apps,
     Capability::Attachments,
+    Capability::DeviceAgents,
+    Capability::AgentContext,
+    Capability::Actors,
 ];
 
 pub(crate) struct LocalRuntime<'a> {
@@ -630,6 +633,110 @@ mod tests {
         signals.connect(app.handle(), "space", Channel::new(|_| Ok(())));
         assert!(signals.subscriber("space", space_id).is_none());
         assert_eq!(announce("/project", "/project/space"), ["project"]);
+    }
+
+    #[test]
+    fn agent_and_actor_signals_reach_their_interested_windows() {
+        use serde_json::json;
+        use svode_core::actors::resolver::ActorInvalidationPayload;
+        use svode_runtime::signals::{ActorSignal, AgentContextInvalidation, DeviceAgentSignal};
+
+        let app = tauri::test::mock_app();
+        let signals = RuntimeSignals::default();
+        let (delivered, received) = std::sync::mpsc::channel();
+        for (label, scope) in [
+            ("settings", SignalScope::Host),
+            (
+                "actors",
+                SignalScope::Project {
+                    project: "/project".into(),
+                },
+            ),
+            (
+                "context",
+                SignalScope::Space {
+                    project: "/project".into(),
+                    space: "/project/notes".into(),
+                },
+            ),
+            (
+                "unrelated",
+                SignalScope::Space {
+                    project: "/other".into(),
+                    space: "/other/notes".into(),
+                },
+            ),
+        ] {
+            let delivered = delivered.clone();
+            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+                delivered
+                    .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
+                    .unwrap();
+                Ok(())
+            });
+        }
+        let announce = |signal| {
+            signals.publish(&signal);
+            let mut windows = received.try_iter().collect::<Vec<_>>();
+            windows.sort_unstable_by_key(|(label, _)| *label);
+            windows
+        };
+        for (signal, name) in [
+            (
+                DeviceAgentSignal::CustomChanged(()),
+                "agents:custom-changed",
+            ),
+            (
+                DeviceAgentSignal::EnabledChanged(()),
+                "agents:enabled-changed",
+            ),
+        ] {
+            assert_eq!(
+                announce(Signal::DeviceAgents(signal)),
+                [("settings", json!({"name": name, "payload": null}))]
+            );
+        }
+        assert_eq!(
+            announce(Signal::Actors(ActorSignal::CatalogInvalidated {
+                project_path: "/project".into(),
+                evidence: ActorInvalidationPayload {
+                    repository_id: "/project/repo".into(),
+                    generation: Some(4),
+                },
+            })),
+            [(
+                "actors",
+                json!({
+                    "name": "actors:invalidated",
+                    "payload": {"projectPath": "/project", "repositoryId": "/project/repo", "generation": 4},
+                })
+            )]
+        );
+        assert_eq!(
+            announce(Signal::Actors(ActorSignal::AgentActorsInvalidated {
+                project_path: "/project".into(),
+                owner_path: "/project".into(),
+            })),
+            [(
+                "actors",
+                json!({
+                    "name": "agent-actors:invalidated",
+                    "payload": {"projectPath": "/project", "ownerPath": "/project"}
+                })
+            )]
+        );
+        let context = json!({
+            "name": "agent-context:changed",
+            "payload": {"projectPath": "/project", "spacePath": "/project/notes", "paths": ["AGENTS.md"]}
+        });
+        assert_eq!(
+            announce(Signal::agent_context(AgentContextInvalidation {
+                project_path: "/project".into(),
+                space_path: "/project/notes".into(),
+                paths: vec!["AGENTS.md".into()],
+            })),
+            [("actors", context.clone()), ("context", context)]
+        );
     }
 
     #[cfg(windows)]

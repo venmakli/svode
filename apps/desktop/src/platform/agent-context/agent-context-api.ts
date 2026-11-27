@@ -1,11 +1,11 @@
-import {
-  listen,
-  type EventCallback,
-  type UnlistenFn,
-} from "@/platform/native/events";
 import type { DocumentSourceDescriptorDto } from "@/platform/document/document-api";
 import type { MediaSourceSessionDto } from "@/platform/media/media-api";
 import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
+import {
+  listenScopedSignal,
+  type AgentContextInvalidationSignal,
+} from "@/platform/runtime/signals";
 
 /** The id of a built-in agent of the registry. */
 export type AgentIdDto = string;
@@ -195,25 +195,20 @@ export interface AgentContextSkillFilesDto {
   files: AgentContextSkillFileDto[];
 }
 
-export interface AgentContextChangedEventDto {
-  spacePath: string;
-  paths: string[];
-}
-
 interface AgentContextTargetInput extends Record<string, unknown> {
   projectPath: string;
   spacePath: string;
 }
 
 export function getAgentContext(projectPath: string, spacePath: string) {
-  return invokeCommand<AgentContextSnapshotDto>("agent_context_get_items", {
+  return invokeRuntime<AgentContextSnapshotDto>("agent_context_get_items", {
     projectPath,
     spacePath,
   } satisfies AgentContextTargetInput);
 }
 
 export function refreshAgentContext(projectPath: string, spacePath: string) {
-  return invokeCommand<AgentContextSnapshotDto>("agent_context_refresh_items", {
+  return invokeRuntime<AgentContextSnapshotDto>("agent_context_refresh_items", {
     projectPath,
     spacePath,
   } satisfies AgentContextTargetInput);
@@ -221,7 +216,7 @@ export function refreshAgentContext(projectPath: string, spacePath: string) {
 
 /** The files directly inside `path` of a skill folder; `""` is the folder. */
 export function listAgentContextSkillFiles(itemId: string, path: string) {
-  return invokeCommand<AgentContextSkillFilesDto>(
+  return invokeRuntime<AgentContextSkillFilesDto>(
     "agent_context_list_skill_files",
     { itemId, path },
   );
@@ -229,7 +224,7 @@ export function listAgentContextSkillFiles(itemId: string, path: string) {
 
 /** The text of a Markdown file of a skill. */
 export function readAgentContextSkillFile(itemId: string, path: string) {
-  return invokeCommand<AgentContextMarkdownPreviewDto>(
+  return invokeRuntime<AgentContextMarkdownPreviewDto>(
     "agent_context_read_skill_file",
     { itemId, path },
   );
@@ -267,7 +262,20 @@ export function createAgentContextSkillMediaSource(
 }
 
 export function listenAgentContextChanged(
-  handler: EventCallback<AgentContextChangedEventDto>,
-): Promise<UnlistenFn> {
-  return listen<AgentContextChangedEventDto>("agent-context:changed", handler);
+  projectPath: string,
+  spacePath: string,
+  handler: (payload: AgentContextInvalidationSignal) => void,
+): Promise<() => void> {
+  return listenScopedSignal(
+    { kind: "space", project: projectPath, space: spacePath },
+    (signal) => {
+      if (
+        signal.name === "agent-context:changed" &&
+        signal.payload.projectPath === projectPath &&
+        signal.payload.spacePath === spacePath
+      ) {
+        handler(signal.payload);
+      }
+    },
+  );
 }

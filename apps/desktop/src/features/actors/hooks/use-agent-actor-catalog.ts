@@ -48,7 +48,10 @@ export function useAgentActorCatalog(
   useEffect(() => {
     const coordinator = new SingleFlightRefreshCoordinator({
       debounceMs: agentActorRefreshDebounceMs,
-      load: () => loadAgentActors(projectPath, launchSpacePath),
+      load: async () => {
+        await subscription.catch(() => undefined);
+        return loadAgentActors(projectPath, launchSpacePath);
+      },
       onFailure: (error) => {
         setScopedState((current) => ({
           sourceKey,
@@ -73,19 +76,17 @@ export function useAgentActorCatalog(
       },
     });
     coordinatorRef.current = coordinator;
-    void coordinator.loadInitial();
 
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    void listenAgentActorCatalogInvalidated((event) => {
-      if (
-        event.ownerPath !== launchSpacePath &&
-        event.ownerPath !== projectPath
-      ) {
-        return;
-      }
-      void coordinator.invalidate();
-    }).then(
+    const subscription = listenAgentActorCatalogInvalidated(
+      projectPath,
+      launchSpacePath,
+      () => {
+        void coordinator.invalidate();
+      },
+    );
+    void subscription.then(
       (registeredUnlisten) => {
         if (disposed) registeredUnlisten();
         else unlisten = registeredUnlisten;
@@ -93,6 +94,7 @@ export function useAgentActorCatalog(
       () => undefined,
     );
 
+    void coordinator.loadInitial();
     return () => {
       disposed = true;
       unlisten?.();

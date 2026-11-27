@@ -18,9 +18,10 @@ import { useAgentActorCatalog } from "./use-agent-actor-catalog";
 
 /** The people of the repository of a Space as rows show them, by canonical email. */
 export function usePersonNavigationSource(
+  projectPath: string,
   spacePath: string,
 ): NavigationItemSource {
-  const { state } = useActorCatalog(spacePath);
+  const { state } = useActorCatalog(projectPath, spacePath);
   const snapshot = state.phase === "ready" ? state.snapshot : null;
   return useMemo(
     () => (snapshot ? personNavigationSource(snapshot) : null),

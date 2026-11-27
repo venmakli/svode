@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use svode_runtime::actors::AgentActorMutationInput;
 
 use svode_core::agent_actors::local::{
     ActorMode, check_actor_version, mode_for_binding, store_mode, stored_mode,
@@ -29,69 +29,22 @@ pub enum CatalogMutation {
     Delete(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum AgentActorMutationInput {
-    /// `mode`: the device mode of the new Actor; one for another agent than
-    /// its binding, or for the participant's agent, is not kept.
-    Create {
-        actor: AgentActor,
-        #[serde(default)]
-        mode: Option<ActorMode>,
-    },
-    /// `mode`: the device mode after the update, `None` for the agent's
-    /// native default; it is not kept once the binding has another agent.
-    Update {
-        actor: AgentActor,
-        #[serde(default)]
-        mode: Option<ActorMode>,
-    },
-    Delete {
-        actor_id: String,
-    },
-    /// The local-only mode change of an existing Actor.
-    SetMode {
-        actor_id: String,
-        #[serde(default)]
-        mode: Option<ActorMode>,
-    },
-}
-
-impl AgentActorMutationInput {
-    /// The Actor the mutation writes.
-    pub(crate) fn actor_id(&self) -> &str {
-        match self {
-            Self::Create { actor, .. } | Self::Update { actor, .. } => &actor.id,
-            Self::Delete { actor_id } | Self::SetMode { actor_id, .. } => actor_id,
-        }
-    }
-
-    pub(crate) fn create_actor_id(&self) -> Option<&str> {
-        match self {
-            Self::Create { actor, .. } => Some(&actor.id),
-            _ => None,
-        }
-    }
-
-    fn into_compound(self) -> CompoundCatalogMutation {
-        match self {
-            Self::Create { actor, mode } => CompoundCatalogMutation {
+impl From<AgentActorMutationInput> for CompoundCatalogMutation {
+    fn from(input: AgentActorMutationInput) -> Self {
+        match input {
+            AgentActorMutationInput::Create { actor, mode } => CompoundCatalogMutation {
                 mode: Some(mode_for_binding(&actor.binding, mode)),
                 mutation: CatalogMutation::Create(actor),
             },
-            Self::Update { actor, mode } => CompoundCatalogMutation {
+            AgentActorMutationInput::Update { actor, mode } => CompoundCatalogMutation {
                 mode: Some(mode_for_binding(&actor.binding, mode)),
                 mutation: CatalogMutation::Update(actor),
             },
-            Self::Delete { actor_id } => CompoundCatalogMutation {
+            AgentActorMutationInput::Delete { actor_id } => CompoundCatalogMutation {
                 mutation: CatalogMutation::Delete(actor_id),
                 mode: None,
             },
-            Self::SetMode { .. } => {
+            AgentActorMutationInput::SetMode { .. } => {
                 unreachable!("local-only mode changes are handled before catalog mutation")
             }
         }
@@ -527,7 +480,7 @@ mod tests {
             actor: actor(&id),
             mode: Some(codex_mode("read-only")),
         };
-        mutate_catalog_compound(d.path(), None, created.into_compound()).unwrap();
+        mutate_catalog_compound(d.path(), None, created.into()).unwrap();
 
         let mut claude = actor(&id);
         claude.binding = ActorBinding::Agent {
@@ -540,7 +493,7 @@ mod tests {
             mode: Some(codex_mode("read-only")),
         };
         let expected = version(d.path(), &id);
-        mutate_catalog_compound(d.path(), Some(&expected), updated.into_compound()).unwrap();
+        mutate_catalog_compound(d.path(), Some(&expected), updated.into()).unwrap();
         assert_eq!(read_actor_mode(d.path(), &id).unwrap(), None);
         assert_eq!(
             svode_core::agent_actors::local::stored_mode(d.path(), &id).unwrap(),
@@ -582,7 +535,7 @@ mod tests {
                 actor: hermes,
                 mode: None,
             }
-            .into_compound(),
+            .into(),
         )
         .unwrap();
         assert_eq!(read_actor_mode(d.path(), id).unwrap(), None);

@@ -152,6 +152,27 @@ impl ProjectRuntimeState {
             .cloned()
     }
 
+    /// A Space may use the root Git repository or have its own checkout.
+    /// Catalog consumers keep the resolved repository identity as their filter.
+    pub(crate) fn projects_sharing_repository(&self, repository: &Path) -> HashSet<String> {
+        let repository = system_path::user_facing_path(repository);
+        let repo_path = Path::new(&repository);
+        let mut projects = self
+            .served_roots
+            .lock()
+            .expect("served projects mutex poisoned")
+            .iter()
+            .map(|root| system_path::user_facing_path(root))
+            .filter(|root| {
+                let root = Path::new(root);
+                repo_path.starts_with(root) || root.starts_with(repo_path)
+            })
+            .collect::<HashSet<_>>();
+        // A registered root can be read before runtime opens its index.
+        projects.insert(repository);
+        projects
+    }
+
     /// Brings the runtime of an open project in line with `spaces` in its
     /// root config on disk (Stage 11 05 «Открытый Desktop следует `spaces`
     /// на диске»): the pools of the index and Routines, the local Git policy

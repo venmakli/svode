@@ -17,13 +17,15 @@ use crate::repo_path::{RootMode, repo_relative_from_base, repo_relative_from_pat
 use crate::routines::{
     CollectionEventOrigin, CollectionEventSourceKind, RoutineInvalidationPayload, RoutineOwnerKind,
 };
+use crate::runtime::RuntimeSignals;
 use svode_core::agent_adapters::PROJECT_INSTRUCTION_FILE_NAMES;
 use svode_core::content_tree::policy::{TreeIgnorePolicy, TreePathKind};
 use svode_core::page::nonce::WriteNonceRegistry;
 use svode_core::routines::parser as routine_parser;
+use svode_core::system_path::{user_facing_path, user_facing_path_str};
 use svode_runtime::signals::{
-    AttachmentChange, AttachmentInvalidationKind, AttachmentsInvalidationPayload, FileChange,
-    FileSignal, Signal,
+    AgentContextInvalidation, AttachmentChange, AttachmentInvalidationKind,
+    AttachmentsInvalidationPayload, FileChange, FileSignal, Signal,
 };
 
 struct WatcherHandle {
@@ -258,6 +260,7 @@ fn process_published_events(
     let mut variable_owners = BTreeSet::new();
     let mut agent_context_paths = BTreeSet::new();
     let mut agent_context_targets = BTreeSet::new();
+    let mut watched_space_context_changed = false;
     let mut routine_owner_paths = BTreeSet::new();
     let mut agent_actor_owners = BTreeSet::new();
     let mut attachment_invalidations =
@@ -354,7 +357,7 @@ fn process_published_events(
                     .as_deref()
                     .is_some_and(|relative| !is_under_child_space(relative, &skip_dirs))
                 {
-                    agent_context_targets.insert(space.to_string());
+                    watched_space_context_changed = true;
                 }
                 // Another observed source, such as `opencode.json`, may
                 // also be content of the Space.
@@ -429,8 +432,16 @@ fn process_published_events(
     for owner_path in routine_owner_paths {
         emit_routine_invalidation(space_root, &owner_path, app);
     }
-    for owner in agent_actor_owners {
-        crate::agent_actors::commands::emit_catalog_invalidation(app, &owner);
+    let project = || {
+        app.try_state::<crate::project_runtime::ProjectRuntimeState>()
+            .and_then(|runtime| runtime.project_for_path(space_root))
+            .unwrap_or_else(|| space_root.to_path_buf())
+    };
+    if !agent_actor_owners.is_empty() {
+        let project = project();
+        for owner in agent_actor_owners {
+            crate::agent_actors::commands::emit_catalog_invalidation(app, &project, &owner);
+        }
     }
     for owner_path in variable_owners {
         let _ = app.emit(
@@ -455,14 +466,30 @@ fn process_published_events(
     }
     if !agent_context_paths.is_empty() {
         let paths = agent_context_paths.into_iter().collect::<Vec<_>>();
-        let targets = agent_context_targets.into_iter().collect::<Vec<_>>();
-        for target in &targets {
-            let _ = app.emit(
-                "agent-context:changed",
-                serde_json::json!({ "spacePath": target, "paths": paths }),
-            );
+        if watched_space_context_changed {
+            agent_context_targets.insert((user_facing_path(&project()), space.to_string()));
         }
-        for target in targets {
+        if let Some(signals) = app.try_state::<RuntimeSignals>() {
+            let signal_targets = agent_context_targets
+                .iter()
+                .map(|(project, space)| {
+                    (user_facing_path_str(project), user_facing_path_str(space))
+                })
+                .collect::<BTreeSet<_>>();
+            for (project_path, space_path) in signal_targets {
+                signals.publish(&Signal::agent_context(AgentContextInvalidation {
+                    project_path,
+                    space_path,
+                    paths: paths.clone(),
+                }));
+            }
+        }
+        // A Space is reindexed once even if it was observed as several Contexts.
+        for target in agent_context_targets
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect::<BTreeSet<_>>()
+        {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "runs on the debounce thread of the file watcher, never on the main thread"

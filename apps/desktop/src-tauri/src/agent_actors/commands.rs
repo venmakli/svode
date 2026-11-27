@@ -3,45 +3,64 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Manager};
 
-use super::{AgentActorMutationInput, mutate_catalog_compound};
+use super::{CompoundCatalogMutation, mutate_catalog_compound};
 use crate::AppError;
 use crate::git::GitState;
 use crate::git::access::{RepositoryAccessState, access_store_path};
 use crate::git::require_cli;
+use crate::runtime::{LocalRuntime, RuntimeSignals};
 use crate::space::types::SpaceGitType;
 use svode_core::agent_actors::local::{
     ActorMode, actor_version, read_actor_modes, read_actor_versions, set_actor_mode,
     translate_local_modes,
 };
 use svode_core::agent_actors::{
-    AgentActor, AgentActorCatalogDiagnostic, AgentActorResolution, CatalogError, catalog_path,
-    inherited_root, read_catalog, resolve_space_catalogs,
+    AgentActorResolution, CatalogError, catalog_path, inherited_root, read_catalog,
+    resolve_space_catalogs,
 };
-use svode_core::agent_adapters::{AgentAdapterIdentity, AgentAdapterRegistry, AgentId};
+use svode_core::agent_adapters::{AgentAdapterIdentity, AgentAdapterRegistry};
 use svode_core::git::autocommit::{
     AutocommitService, ExactPathPersistenceOutcome, GuardedExactPathPlan,
 };
 use svode_core::git::ops;
+use svode_runtime::actors::{
+    AgentActorCatalogSaveResult, AgentActorCatalogSaveReview, AgentActorCatalogSaveReviewResult,
+    AgentActorDeleteReferencePreview, AgentActorMutationInput, AgentActorMutationResult,
+    AgentActorOperations, AgentActorRead, AgentActorReferenceDiagnostic,
+    AgentActorRoutineReference, AgentActorsReadResolution, AgentActorsReadResult,
+};
+use svode_runtime::device_agents::{AgentLabel, DeviceAgentIdentityOperations};
+use svode_runtime::signals::{ActorSignal, Signal};
 
 const COMMIT_MESSAGE: &str = "Update agent actors";
 const SUBMODULE_POINTER_COMMIT_MESSAGE: &str = "Update space pointer";
-const INVALIDATED_EVENT: &str = "agent-actors:invalidated";
 
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AgentActorInvalidationPayload {
-    pub owner_path: String,
-}
+pub(crate) fn emit_catalog_invalidation(app: &AppHandle, project: &Path, owner: &Path) {
+    use svode_core::system_path::user_facing_path;
 
-pub(crate) fn emit_catalog_invalidation(app: &AppHandle, owner: &Path) {
-    let owner = std::fs::canonicalize(owner).unwrap_or_else(|_| owner.to_path_buf());
-    let payload = AgentActorInvalidationPayload {
-        owner_path: owner.to_string_lossy().into_owned(),
+    let Some(signals) = app.try_state::<RuntimeSignals>() else {
+        return;
     };
-    if let Err(error) = app.emit(INVALIDATED_EVENT, payload) {
-        tracing::warn!("failed to emit {INVALIDATED_EVENT}: {error}");
+    let owner = fs::canonicalize(owner).unwrap_or_else(|_| owner.to_path_buf());
+    let project_path = user_facing_path(project);
+    let mut projects = app
+        .try_state::<crate::project_runtime::ProjectRuntimeState>()
+        .map(|runtime| runtime.projects_sharing_repository(&owner))
+        .unwrap_or_default();
+    // The same Space can be open independently and as a Project's child.
+    projects.retain(|candidate| {
+        candidate == &project_path
+            || validate_registered_owner(Path::new(candidate), &owner).is_ok()
+    });
+    projects.insert(project_path);
+    let owner_path = user_facing_path(&owner);
+    for project_path in projects {
+        signals.publish(&Signal::Actors(ActorSignal::AgentActorsInvalidated {
+            project_path,
+            owner_path: owner_path.clone(),
+        }));
     }
 }
 
@@ -50,161 +69,497 @@ enum RootPointerPlan {
     Failed(String),
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentActorsReadResult {
-    pub resolution: AgentActorsReadResolution,
-    pub owner_fingerprints: HashMap<String, String>,
-    /// The built-in agents a binding can name, ready or not, in registry
-    /// order.
-    pub bindable_agents: Vec<AgentLabel>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentActorsReadResolution {
-    pub actors: Vec<AgentActorRead>,
-    pub diagnostics: Vec<AgentActorCatalogDiagnostic>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentActorRead {
-    pub actor: AgentActor,
-    pub owner_path: String,
-    /// The effective mode of the Actor on this device; `None` is the
-    /// agent's native default, and always for the participant's agent.
-    pub mode: Option<ActorMode>,
-    /// The version a write of this Actor expects: its definition and mode.
-    pub version: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentActorCatalogSaveReview {
-    pub owner_path: String,
-    pub repository_id: String,
-    pub catalog_fingerprint: String,
-    pub target_state_fingerprint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_pointer_fingerprint: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum AgentActorCatalogSaveReviewResult {
-    Clean,
-    Ready {
-        review: AgentActorCatalogSaveReview,
-        requires_consent: bool,
-    },
-    Blocked {
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum AgentActorCatalogSaveResult {
-    Saved {
-        catalog: ExactPathPersistenceOutcome,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        root_pointer: Option<ExactPathPersistenceOutcome>,
-    },
-    Stale,
-    Blocked {
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentActorRoutineReference {
-    pub routine_id: String,
-    pub path: String,
-    pub title: String,
-    pub owner_path: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentActorReferenceDiagnostic {
-    pub owner_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    pub code: String,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentActorDeleteReferencePreview {
-    pub actor_id: String,
-    pub references: Vec<AgentActorRoutineReference>,
-    pub diagnostics: Vec<AgentActorReferenceDiagnostic>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum AgentActorMutationResult {
-    Applied {
-        /// The version of the Actor after the write; none once it is deleted.
-        version: Option<String>,
-        persistence: ExactPathPersistenceOutcome,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        root_pointer: Option<ExactPathPersistenceOutcome>,
-    },
-    /// The Actor changed since the window read it: nothing was written.
-    Stale,
-    Blocked {
-        message: String,
-    },
-}
-
-#[tauri::command]
-pub async fn agent_actors_get(
-    project_path: Option<String>,
-    space_path: String,
-    standalone: Option<bool>,
-) -> Result<AgentActorsReadResult, AppError> {
-    let own = canonical_space_path(Path::new(&space_path))?;
-    // A standalone Space, or one read without its project, is its own
-    // project.
-    let project = match project_path {
-        Some(project_path) if !standalone.unwrap_or(false) => {
-            validate_registered_owner(Path::new(&project_path), &own)?.0
-        }
-        _ => {
-            crate::space::config::read_space_config(&own)?;
-            own.clone()
-        }
-    };
-    let resolution = resolve_space_catalogs(&project, &own);
-    let owner_fingerprints = std::iter::once(own.as_path())
-        .chain(inherited_root(&project, &own))
-        .filter_map(|owner| {
-            read_catalog(owner)
-                .ok()
-                .map(|(_, fingerprint)| (owner.to_string_lossy().into_owned(), fingerprint))
+impl AgentActorOperations for LocalRuntime<'_> {
+    async fn agent_actors_get(
+        &self,
+        project_path: Option<String>,
+        space_path: String,
+        standalone: Option<bool>,
+    ) -> Result<AgentActorsReadResult, AppError> {
+        let own = canonical_space_path(Path::new(&space_path))?;
+        // A standalone Space, or one read without its project, is its own
+        // project.
+        let project = match project_path {
+            Some(project_path) if !standalone.unwrap_or(false) => {
+                validate_registered_owner(Path::new(&project_path), &own)?.0
+            }
+            _ => {
+                crate::space::config::read_space_config(&own)?;
+                own.clone()
+            }
+        };
+        let resolution = resolve_space_catalogs(&project, &own);
+        let owner_fingerprints = std::iter::once(own.as_path())
+            .chain(inherited_root(&project, &own))
+            .filter_map(|owner| {
+                read_catalog(owner)
+                    .ok()
+                    .map(|(_, fingerprint)| (owner.to_string_lossy().into_owned(), fingerprint))
+            })
+            .collect();
+        Ok(AgentActorsReadResult {
+            resolution: read_items(resolution),
+            owner_fingerprints,
+            bindable_agents: agent_labels(AgentAdapterRegistry.identities(), Vec::new()),
         })
-        .collect();
-    Ok(AgentActorsReadResult {
-        resolution: read_items(resolution),
-        owner_fingerprints,
-        bindable_agents: agent_labels(AgentAdapterRegistry.identities(), Vec::new()),
-    })
+    }
+
+    async fn agent_actors_generate_id(&self) -> Result<String, AppError> {
+        Ok(generate_id())
+    }
+
+    async fn agent_actors_preview_delete_references(
+        &self,
+        project_path: String,
+        owner_path: String,
+        actor_id: String,
+    ) -> Result<AgentActorDeleteReferencePreview, AppError> {
+        let (project, owner) =
+            validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
+        let (catalog, _) =
+            read_catalog(&owner).map_err(|error| AppError::General(error.to_string()))?;
+        if !catalog.actors.iter().any(|actor| actor.id == actor_id) {
+            return Err(AppError::General(format!(
+                "missing_actor_id: agent:{actor_id}"
+            )));
+        }
+        let mut owners = vec![project.clone()];
+        let mut diagnostics = Vec::new();
+        let project_config = crate::space::config::read_space_config(&project)?;
+        for registered in project_config.spaces.unwrap_or_default() {
+            match fs::canonicalize(project.join(&registered.path)) {
+                Ok(path) if crate::space::config::read_space_config(&path).is_ok() => {
+                    owners.push(path)
+                }
+                Ok(path) => diagnostics.push(AgentActorReferenceDiagnostic {
+                    owner_path: path.to_string_lossy().into_owned(),
+                    path: None,
+                    code: "routine_owner_unavailable".into(),
+                    message: "registered Space config is unavailable".into(),
+                }),
+                Err(error) => diagnostics.push(AgentActorReferenceDiagnostic {
+                    owner_path: project
+                        .join(&registered.path)
+                        .to_string_lossy()
+                        .into_owned(),
+                    path: None,
+                    code: "routine_owner_unavailable".into(),
+                    message: error.to_string(),
+                }),
+            }
+        }
+        owners.sort();
+        owners.dedup();
+        let (references, mut scan_diagnostics) = scan_routine_references(&owners, &actor_id);
+        diagnostics.append(&mut scan_diagnostics);
+        Ok(AgentActorDeleteReferencePreview {
+            actor_id,
+            references,
+            diagnostics,
+        })
+    }
+
+    async fn agent_actors_get_catalog_save_review(
+        &self,
+        project_path: String,
+        owner_path: String,
+    ) -> Result<AgentActorCatalogSaveReviewResult, AppError> {
+        let git_state = self.app.state::<GitState>();
+        let (project, owner) =
+            validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
+        let cli = require_cli(&git_state)?;
+        let (git_type, repository) = ops::resolve_target_repo(&cli, &project, &owner).await?;
+        let repository_lock = git_state.get_lock(&repository).await;
+        let _repository_guard = repository_lock.lock().await;
+        let root_pointer_target = if git_type == SpaceGitType::Submodule {
+            Some(direct_child_target(&project, &owner)?)
+        } else {
+            None
+        };
+        let root_lock = if root_pointer_target.is_some() {
+            Some(git_state.get_lock(&project).await)
+        } else {
+            None
+        };
+        let _root_guard = if let Some(root_lock) = root_lock.as_ref() {
+            Some(root_lock.lock().await)
+        } else {
+            None
+        };
+        let catalog_fingerprint = match read_catalog(&owner) {
+            Ok((_, fingerprint)) => fingerprint,
+            Err(error) => {
+                return Ok(AgentActorCatalogSaveReviewResult::Blocked {
+                    message: error.to_string(),
+                });
+            }
+        };
+        let target = catalog_relative_path(&repository, &owner)?;
+        let catalog_dirty = ops::exact_path_has_changes(&cli, &repository, &target).await?;
+        let target_state_fingerprint =
+            ops::exact_path_state_fingerprint(&cli, &repository, &target).await?;
+        let root_pointer_fingerprint = if let Some(target) = root_pointer_target.as_deref() {
+            Some(ops::exact_path_state_fingerprint(&cli, &project, target).await?)
+        } else {
+            None
+        };
+        let root_pointer_recoverable = if let Some(target) = root_pointer_target.as_deref() {
+            let expected_head = ops::repository_head_oid(&cli, &repository).await.ok();
+            ops::exact_path_has_changes(&cli, &project, target).await?
+                && if let Some(expected_head) = expected_head {
+                    ops::submodule_target_matches_expected_head(
+                        &cli,
+                        &project,
+                        target,
+                        &repository,
+                        &expected_head,
+                    )
+                    .await?
+                } else {
+                    false
+                }
+        } else {
+            false
+        };
+        if !catalog_dirty && !root_pointer_recoverable {
+            return Ok(AgentActorCatalogSaveReviewResult::Clean);
+        }
+        Ok(AgentActorCatalogSaveReviewResult::Ready {
+            review: AgentActorCatalogSaveReview {
+                owner_path: owner.to_string_lossy().into_owned(),
+                repository_id: repository.to_string_lossy().into_owned(),
+                catalog_fingerprint,
+                target_state_fingerprint,
+                root_pointer_fingerprint,
+            },
+            requires_consent: true,
+        })
+    }
+
+    async fn agent_actors_save_catalog(
+        &self,
+        project_path: String,
+        owner_path: String,
+        review: AgentActorCatalogSaveReview,
+    ) -> Result<AgentActorCatalogSaveResult, AppError> {
+        let app = self.app;
+        let git_state = self.app.state::<GitState>();
+        let access_state = self.app.state::<RepositoryAccessState>();
+        let autocommit = self.app.state::<Arc<AutocommitService>>();
+        let (project, owner) =
+            validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
+        let cli = require_cli(&git_state)?;
+        let (git_type, repository) = ops::resolve_target_repo(&cli, &project, &owner).await?;
+        let repository_lock = git_state.get_lock(&repository).await;
+        let _repository_guard = repository_lock.lock().await;
+        let root_pointer_target = if git_type == SpaceGitType::Submodule {
+            Some(direct_child_target(&project, &owner)?)
+        } else {
+            None
+        };
+        let root_lock = if root_pointer_target.is_some() {
+            Some(git_state.get_lock(&project).await)
+        } else {
+            None
+        };
+        let _root_guard = if let Some(root_lock) = root_lock.as_ref() {
+            Some(root_lock.lock().await)
+        } else {
+            None
+        };
+        access_state
+            .require_mutation(&cli, &repository, &access_store_path(app)?)
+            .await?;
+        let catalog_fingerprint = match read_catalog(&owner) {
+            Ok((_, fingerprint)) => fingerprint,
+            Err(error) => {
+                return Ok(AgentActorCatalogSaveResult::Blocked {
+                    message: error.to_string(),
+                });
+            }
+        };
+        let target = catalog_relative_path(&repository, &owner)?;
+        let target_state_fingerprint =
+            ops::exact_path_state_fingerprint(&cli, &repository, &target).await?;
+        let root_pointer_fingerprint = if let Some(target) = root_pointer_target.as_deref() {
+            Some(ops::exact_path_state_fingerprint(&cli, &project, target).await?)
+        } else {
+            None
+        };
+        if !save_review_matches(
+            &review,
+            &owner,
+            &repository,
+            &catalog_fingerprint,
+            &target_state_fingerprint,
+            root_pointer_fingerprint.as_deref(),
+        ) {
+            return Ok(AgentActorCatalogSaveResult::Stale);
+        }
+        let catalog = if ops::exact_path_has_changes(&cli, &repository, &target).await? {
+            autocommit
+                .commit_exact_path_manual(&cli, &owner, &repository, &target, COMMIT_MESSAGE)
+                .await
+        } else {
+            ExactPathPersistenceOutcome::Clean
+        };
+        let root_pointer = if matches!(
+            catalog,
+            ExactPathPersistenceOutcome::Committed | ExactPathPersistenceOutcome::Clean
+        ) {
+            if let Some(target) = root_pointer_target.as_deref() {
+                if ops::exact_path_has_changes(&cli, &project, target).await? {
+                    Some(
+                        commit_manual_root_pointer(
+                            &cli,
+                            &project,
+                            &owner,
+                            &repository,
+                            target,
+                            &autocommit,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(AgentActorCatalogSaveResult::Saved {
+            catalog,
+            root_pointer,
+        })
+    }
+
+    /// One owner-targeted mutation of one Actor. Access and exact-path safety
+    /// are captured before any write while the target repository lock remains
+    /// held. The write applies while the Actor is at `expected_version`, the
+    /// version the window read (none for a new Actor), whatever else changed in
+    /// its catalog.
+    async fn agent_actors_mutate(
+        &self,
+        project_path: String,
+        owner_path: String,
+        expected_version: Option<String>,
+        mutation: AgentActorMutationInput,
+    ) -> Result<AgentActorMutationResult, AppError> {
+        let app = self.app;
+        let git_state = self.app.state::<GitState>();
+        let access_state = self.app.state::<RepositoryAccessState>();
+        let autocommit = self.app.state::<Arc<AutocommitService>>();
+        let (project, owner) =
+            validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
+        let cli = require_cli(&git_state)?;
+        let (git_type, repository) = ops::resolve_target_repo(&cli, &project, &owner).await?;
+        let lock = git_state.get_lock(&repository).await;
+        let _guard = lock.lock().await;
+
+        access_state
+            .require_mutation(&cli, &repository, &access_store_path(app)?)
+            .await?;
+        // A readable root catalog is part of the effective child domain. Reject a
+        // new collision before any local/portable write; an unreadable root stays
+        // diagnostic-only and must not block a child owner mutation.
+        if owner != project {
+            if let Some(actor_id) = match &mutation {
+                AgentActorMutationInput::Create { actor, .. } => Some(actor.id.as_str()),
+                _ => None,
+            } {
+                let root_lock = (repository != project).then(|| git_state.get_lock(&project));
+                let root_lock = match root_lock {
+                    Some(lock) => Some(lock.await),
+                    None => None,
+                };
+                let _root_guard = match root_lock.as_ref() {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                if let Ok((root_catalog, _)) = read_catalog(&project) {
+                    if root_catalog.actors.iter().any(|actor| actor.id == actor_id) {
+                        return Ok(AgentActorMutationResult::Blocked {
+                            message: format!(
+                                "ambiguous_actor_id: agent:{actor_id} already exists in root catalog"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let mutation = match mutation {
+            AgentActorMutationInput::SetMode { actor_id, mode } => {
+                let Some(expected_version) = expected_version.as_deref() else {
+                    return Ok(AgentActorMutationResult::Stale);
+                };
+                let version =
+                    match set_actor_mode(&owner, expected_version, &actor_id, mode.as_ref()) {
+                        Ok(version) => version,
+                        Err(CatalogError::Stale) => return Ok(AgentActorMutationResult::Stale),
+                        Err(error) => {
+                            return Ok(AgentActorMutationResult::Blocked {
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                emit_catalog_invalidation(app, &project, &owner);
+                return Ok(AgentActorMutationResult::Applied {
+                    version: Some(version),
+                    persistence: ExactPathPersistenceOutcome::Clean,
+                    root_pointer: None,
+                });
+            }
+            mutation => mutation,
+        };
+        let catalog_target = catalog_relative_path(&repository, &owner)?;
+        let plan = autocommit
+            .plan_guarded_system_exact_path(&cli, &repository, &catalog_target)
+            .await?;
+        let root_pointer_plan = if git_type == SpaceGitType::Submodule {
+            let target = direct_child_target(&project, &owner)?;
+            let root_lock = git_state.get_lock(&project).await;
+            let _root_guard = root_lock.lock().await;
+            let plan = match autocommit
+                .plan_guarded_structural_exact_path(&cli, &project, &target, true)
+                .await
+            {
+                Ok(plan) => RootPointerPlan::Guarded(plan),
+                Err(error) => RootPointerPlan::Failed(error.to_string()),
+            };
+            Some((target, plan))
+        } else {
+            None
+        };
+        let actor_id = match &mutation {
+            AgentActorMutationInput::Create { actor, .. }
+            | AgentActorMutationInput::Update { actor, .. } => &actor.id,
+            AgentActorMutationInput::Delete { actor_id }
+            | AgentActorMutationInput::SetMode { actor_id, .. } => actor_id,
+        }
+        .clone();
+        let next = match mutate_catalog_compound(
+            &owner,
+            expected_version.as_deref(),
+            CompoundCatalogMutation::from(mutation),
+        ) {
+            Ok(catalog) => catalog,
+            Err(CatalogError::Stale) => return Ok(AgentActorMutationResult::Stale),
+            Err(error) => {
+                return Ok(AgentActorMutationResult::Blocked {
+                    message: error.to_string(),
+                });
+            }
+        };
+        let target_matches_expected = read_catalog(&owner)
+            .map(|(current, _)| current == next)
+            .unwrap_or(false);
+        let persistence = autocommit
+            .finish_guarded_exact_path_commit(
+                &cli,
+                &owner,
+                &repository,
+                &catalog_target,
+                COMMIT_MESSAGE,
+                plan,
+                target_matches_expected,
+            )
+            .await;
+        let version = read_actor_versions(&owner)
+            .ok()
+            .and_then(|mut versions| versions.remove(&actor_id));
+        emit_catalog_invalidation(app, &project, &owner);
+        let root_pointer = if persistence == ExactPathPersistenceOutcome::Committed {
+            if let Some((target, root_plan)) = root_pointer_plan {
+                let root_lock = git_state.get_lock(&project).await;
+                let _root_guard = root_lock.lock().await;
+                Some(
+                    finish_root_pointer(
+                        &cli,
+                        &project,
+                        &owner,
+                        &repository,
+                        &target,
+                        root_plan,
+                        &autocommit,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(AgentActorMutationResult::Applied {
+            version,
+            persistence,
+            root_pointer,
+        })
+    }
+}
+
+impl DeviceAgentIdentityOperations for LocalRuntime<'_> {
+    /// Labels of the registry agents and of this device's custom agents, by
+    /// agent id.
+    async fn agent_adapters_list_identities(&self) -> Result<Vec<AgentLabel>, AppError> {
+        let setup = self.app.state::<crate::agent_setup::AgentSetupState>();
+        Ok(agent_labels(
+            AgentAdapterRegistry.identities(),
+            setup.custom_agents(),
+        ))
+    }
+}
+
+fn scan_routine_references(
+    owners: &[PathBuf],
+    actor_id: &str,
+) -> (
+    Vec<AgentActorRoutineReference>,
+    Vec<AgentActorReferenceDiagnostic>,
+) {
+    let (references, diagnostics) =
+        svode_core::routines::parser::scan_executor_references(owners, actor_id);
+    (
+        references
+            .into_iter()
+            .map(|reference| AgentActorRoutineReference {
+                routine_id: format!("{}:{}", reference.owner_path, reference.filename),
+                path: reference.path,
+                title: reference.title,
+                owner_path: reference.owner_path,
+            })
+            .collect(),
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| AgentActorReferenceDiagnostic {
+                owner_path: diagnostic.owner_path,
+                path: diagnostic.path,
+                code: diagnostic.code.into(),
+                message: diagnostic.message,
+            })
+            .collect(),
+    )
+}
+
+fn save_review_matches(
+    review: &AgentActorCatalogSaveReview,
+    owner: &Path,
+    repository: &Path,
+    catalog_fingerprint: &str,
+    target_state_fingerprint: &str,
+    root_pointer_fingerprint: Option<&str>,
+) -> bool {
+    review.owner_path == owner.to_string_lossy()
+        && review.repository_id == repository.to_string_lossy()
+        && review.catalog_fingerprint == catalog_fingerprint
+        && review.target_state_fingerprint == target_state_fingerprint
+        && review.root_pointer_fingerprint.as_deref() == root_pointer_fingerprint
+}
+
+fn generate_id() -> String {
+    ulid::Ulid::new().to_string().to_ascii_lowercase()
 }
 
 /// The actors with their effective device modes. The device translates the
@@ -249,23 +604,6 @@ fn owner_modes(owner: &Path) -> HashMap<String, ActorMode> {
     })
 }
 
-/// An agent's id and the name every surface labels it with.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentLabel {
-    id: AgentId,
-    display_name: String,
-}
-
-/// Labels of the registry agents and of this device's custom agents, by
-/// agent id.
-#[tauri::command]
-pub fn agent_adapters_list_identities(
-    setup: State<'_, crate::agent_setup::AgentSetupState>,
-) -> Vec<AgentLabel> {
-    agent_labels(AgentAdapterRegistry.identities(), setup.custom_agents())
-}
-
 fn agent_labels(
     identities: Vec<AgentAdapterIdentity>,
     custom: Vec<svode_agents::custom::CustomAgent>,
@@ -281,436 +619,6 @@ fn agent_labels(
             display_name: agent.definition.name,
         }))
         .collect()
-}
-
-#[tauri::command]
-pub fn agent_actors_generate_id() -> String {
-    ulid::Ulid::new().to_string().to_ascii_lowercase()
-}
-
-#[tauri::command]
-pub async fn agent_actors_preview_delete_references(
-    project_path: String,
-    owner_path: String,
-    actor_id: String,
-) -> Result<AgentActorDeleteReferencePreview, AppError> {
-    let (project, owner) =
-        validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
-    let (catalog, _) =
-        read_catalog(&owner).map_err(|error| AppError::General(error.to_string()))?;
-    if !catalog.actors.iter().any(|actor| actor.id == actor_id) {
-        return Err(AppError::General(format!(
-            "missing_actor_id: agent:{actor_id}"
-        )));
-    }
-    let mut owners = vec![project.clone()];
-    let mut diagnostics = Vec::new();
-    let project_config = crate::space::config::read_space_config(&project)?;
-    for registered in project_config.spaces.unwrap_or_default() {
-        match fs::canonicalize(project.join(&registered.path)) {
-            Ok(path) if crate::space::config::read_space_config(&path).is_ok() => owners.push(path),
-            Ok(path) => diagnostics.push(AgentActorReferenceDiagnostic {
-                owner_path: path.to_string_lossy().into_owned(),
-                path: None,
-                code: "routine_owner_unavailable".into(),
-                message: "registered Space config is unavailable".into(),
-            }),
-            Err(error) => diagnostics.push(AgentActorReferenceDiagnostic {
-                owner_path: project
-                    .join(&registered.path)
-                    .to_string_lossy()
-                    .into_owned(),
-                path: None,
-                code: "routine_owner_unavailable".into(),
-                message: error.to_string(),
-            }),
-        }
-    }
-    owners.sort();
-    owners.dedup();
-    let (references, mut scan_diagnostics) = scan_routine_references(&owners, &actor_id);
-    diagnostics.append(&mut scan_diagnostics);
-    Ok(AgentActorDeleteReferencePreview {
-        actor_id,
-        references,
-        diagnostics,
-    })
-}
-
-fn scan_routine_references(
-    owners: &[PathBuf],
-    actor_id: &str,
-) -> (
-    Vec<AgentActorRoutineReference>,
-    Vec<AgentActorReferenceDiagnostic>,
-) {
-    let (references, diagnostics) =
-        svode_core::routines::parser::scan_executor_references(owners, actor_id);
-    (
-        references
-            .into_iter()
-            .map(|reference| AgentActorRoutineReference {
-                routine_id: format!("{}:{}", reference.owner_path, reference.filename),
-                path: reference.path,
-                title: reference.title,
-                owner_path: reference.owner_path,
-            })
-            .collect(),
-        diagnostics
-            .into_iter()
-            .map(|diagnostic| AgentActorReferenceDiagnostic {
-                owner_path: diagnostic.owner_path,
-                path: diagnostic.path,
-                code: diagnostic.code.into(),
-                message: diagnostic.message,
-            })
-            .collect(),
-    )
-}
-
-#[tauri::command]
-pub async fn agent_actors_get_catalog_save_review(
-    project_path: String,
-    owner_path: String,
-    git_state: State<'_, GitState>,
-) -> Result<AgentActorCatalogSaveReviewResult, AppError> {
-    let (project, owner) =
-        validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
-    let cli = require_cli(&git_state)?;
-    let (git_type, repository) = ops::resolve_target_repo(&cli, &project, &owner).await?;
-    let repository_lock = git_state.get_lock(&repository).await;
-    let _repository_guard = repository_lock.lock().await;
-    let root_pointer_target = if git_type == SpaceGitType::Submodule {
-        Some(direct_child_target(&project, &owner)?)
-    } else {
-        None
-    };
-    let root_lock = if root_pointer_target.is_some() {
-        Some(git_state.get_lock(&project).await)
-    } else {
-        None
-    };
-    let _root_guard = if let Some(root_lock) = root_lock.as_ref() {
-        Some(root_lock.lock().await)
-    } else {
-        None
-    };
-    let catalog_fingerprint = match read_catalog(&owner) {
-        Ok((_, fingerprint)) => fingerprint,
-        Err(error) => {
-            return Ok(AgentActorCatalogSaveReviewResult::Blocked {
-                message: error.to_string(),
-            });
-        }
-    };
-    let target = catalog_relative_path(&repository, &owner)?;
-    let catalog_dirty = ops::exact_path_has_changes(&cli, &repository, &target).await?;
-    let target_state_fingerprint =
-        ops::exact_path_state_fingerprint(&cli, &repository, &target).await?;
-    let root_pointer_fingerprint = if let Some(target) = root_pointer_target.as_deref() {
-        Some(ops::exact_path_state_fingerprint(&cli, &project, target).await?)
-    } else {
-        None
-    };
-    let root_pointer_recoverable = if let Some(target) = root_pointer_target.as_deref() {
-        let expected_head = ops::repository_head_oid(&cli, &repository).await.ok();
-        ops::exact_path_has_changes(&cli, &project, target).await?
-            && if let Some(expected_head) = expected_head {
-                ops::submodule_target_matches_expected_head(
-                    &cli,
-                    &project,
-                    target,
-                    &repository,
-                    &expected_head,
-                )
-                .await?
-            } else {
-                false
-            }
-    } else {
-        false
-    };
-    if !catalog_dirty && !root_pointer_recoverable {
-        return Ok(AgentActorCatalogSaveReviewResult::Clean);
-    }
-    Ok(AgentActorCatalogSaveReviewResult::Ready {
-        review: AgentActorCatalogSaveReview {
-            owner_path: owner.to_string_lossy().into_owned(),
-            repository_id: repository.to_string_lossy().into_owned(),
-            catalog_fingerprint,
-            target_state_fingerprint,
-            root_pointer_fingerprint,
-        },
-        requires_consent: true,
-    })
-}
-
-#[tauri::command]
-pub async fn agent_actors_save_catalog(
-    app: AppHandle,
-    project_path: String,
-    owner_path: String,
-    review: AgentActorCatalogSaveReview,
-    git_state: State<'_, GitState>,
-    access_state: State<'_, RepositoryAccessState>,
-    autocommit: State<'_, Arc<AutocommitService>>,
-) -> Result<AgentActorCatalogSaveResult, AppError> {
-    let (project, owner) =
-        validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
-    let cli = require_cli(&git_state)?;
-    let (git_type, repository) = ops::resolve_target_repo(&cli, &project, &owner).await?;
-    let repository_lock = git_state.get_lock(&repository).await;
-    let _repository_guard = repository_lock.lock().await;
-    let root_pointer_target = if git_type == SpaceGitType::Submodule {
-        Some(direct_child_target(&project, &owner)?)
-    } else {
-        None
-    };
-    let root_lock = if root_pointer_target.is_some() {
-        Some(git_state.get_lock(&project).await)
-    } else {
-        None
-    };
-    let _root_guard = if let Some(root_lock) = root_lock.as_ref() {
-        Some(root_lock.lock().await)
-    } else {
-        None
-    };
-    access_state
-        .require_mutation(&cli, &repository, &access_store_path(&app)?)
-        .await?;
-    let catalog_fingerprint = match read_catalog(&owner) {
-        Ok((_, fingerprint)) => fingerprint,
-        Err(error) => {
-            return Ok(AgentActorCatalogSaveResult::Blocked {
-                message: error.to_string(),
-            });
-        }
-    };
-    let target = catalog_relative_path(&repository, &owner)?;
-    let target_state_fingerprint =
-        ops::exact_path_state_fingerprint(&cli, &repository, &target).await?;
-    let root_pointer_fingerprint = if let Some(target) = root_pointer_target.as_deref() {
-        Some(ops::exact_path_state_fingerprint(&cli, &project, target).await?)
-    } else {
-        None
-    };
-    if !save_review_matches(
-        &review,
-        &owner,
-        &repository,
-        &catalog_fingerprint,
-        &target_state_fingerprint,
-        root_pointer_fingerprint.as_deref(),
-    ) {
-        return Ok(AgentActorCatalogSaveResult::Stale);
-    }
-    let catalog = if ops::exact_path_has_changes(&cli, &repository, &target).await? {
-        autocommit
-            .commit_exact_path_manual(&cli, &owner, &repository, &target, COMMIT_MESSAGE)
-            .await
-    } else {
-        ExactPathPersistenceOutcome::Clean
-    };
-    let root_pointer = if matches!(
-        catalog,
-        ExactPathPersistenceOutcome::Committed | ExactPathPersistenceOutcome::Clean
-    ) {
-        if let Some(target) = root_pointer_target.as_deref() {
-            if ops::exact_path_has_changes(&cli, &project, target).await? {
-                Some(
-                    commit_manual_root_pointer(
-                        &cli,
-                        &project,
-                        &owner,
-                        &repository,
-                        target,
-                        &autocommit,
-                    )
-                    .await,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Ok(AgentActorCatalogSaveResult::Saved {
-        catalog,
-        root_pointer,
-    })
-}
-
-fn save_review_matches(
-    review: &AgentActorCatalogSaveReview,
-    owner: &Path,
-    repository: &Path,
-    catalog_fingerprint: &str,
-    target_state_fingerprint: &str,
-    root_pointer_fingerprint: Option<&str>,
-) -> bool {
-    review.owner_path == owner.to_string_lossy()
-        && review.repository_id == repository.to_string_lossy()
-        && review.catalog_fingerprint == catalog_fingerprint
-        && review.target_state_fingerprint == target_state_fingerprint
-        && review.root_pointer_fingerprint.as_deref() == root_pointer_fingerprint
-}
-
-/// One owner-targeted mutation of one Actor. Access and exact-path safety
-/// are captured before any write while the target repository lock remains
-/// held. The write applies while the Actor is at `expected_version`, the
-/// version the window read (none for a new Actor), whatever else changed in
-/// its catalog.
-#[tauri::command]
-pub async fn agent_actors_mutate(
-    app: AppHandle,
-    project_path: String,
-    owner_path: String,
-    expected_version: Option<String>,
-    mutation: AgentActorMutationInput,
-    git_state: State<'_, GitState>,
-    access_state: State<'_, RepositoryAccessState>,
-    autocommit: State<'_, Arc<AutocommitService>>,
-) -> Result<AgentActorMutationResult, AppError> {
-    let (project, owner) =
-        validate_registered_owner(Path::new(&project_path), Path::new(&owner_path))?;
-    let cli = require_cli(&git_state)?;
-    let (git_type, repository) = ops::resolve_target_repo(&cli, &project, &owner).await?;
-    let lock = git_state.get_lock(&repository).await;
-    let _guard = lock.lock().await;
-
-    access_state
-        .require_mutation(&cli, &repository, &access_store_path(&app)?)
-        .await?;
-    // A readable root catalog is part of the effective child domain. Reject a
-    // new collision before any local/portable write; an unreadable root stays
-    // diagnostic-only and must not block a child owner mutation.
-    if owner != project {
-        if let Some(actor_id) = mutation.create_actor_id() {
-            let root_lock = (repository != project).then(|| git_state.get_lock(&project));
-            let root_lock = match root_lock {
-                Some(lock) => Some(lock.await),
-                None => None,
-            };
-            let _root_guard = match root_lock.as_ref() {
-                Some(lock) => Some(lock.lock().await),
-                None => None,
-            };
-            if let Ok((root_catalog, _)) = read_catalog(&project) {
-                if root_catalog.actors.iter().any(|actor| actor.id == actor_id) {
-                    return Ok(AgentActorMutationResult::Blocked {
-                        message: format!(
-                            "ambiguous_actor_id: agent:{actor_id} already exists in root catalog"
-                        ),
-                    });
-                }
-            }
-        }
-    }
-    let mutation = match mutation {
-        AgentActorMutationInput::SetMode { actor_id, mode } => {
-            let Some(expected_version) = expected_version.as_deref() else {
-                return Ok(AgentActorMutationResult::Stale);
-            };
-            let version = match set_actor_mode(&owner, expected_version, &actor_id, mode.as_ref()) {
-                Ok(version) => version,
-                Err(CatalogError::Stale) => return Ok(AgentActorMutationResult::Stale),
-                Err(error) => {
-                    return Ok(AgentActorMutationResult::Blocked {
-                        message: error.to_string(),
-                    });
-                }
-            };
-            emit_catalog_invalidation(&app, &owner);
-            return Ok(AgentActorMutationResult::Applied {
-                version: Some(version),
-                persistence: ExactPathPersistenceOutcome::Clean,
-                root_pointer: None,
-            });
-        }
-        mutation => mutation,
-    };
-    let catalog_target = catalog_relative_path(&repository, &owner)?;
-    let plan = autocommit
-        .plan_guarded_system_exact_path(&cli, &repository, &catalog_target)
-        .await?;
-    let root_pointer_plan = if git_type == SpaceGitType::Submodule {
-        let target = direct_child_target(&project, &owner)?;
-        let root_lock = git_state.get_lock(&project).await;
-        let _root_guard = root_lock.lock().await;
-        let plan = match autocommit
-            .plan_guarded_structural_exact_path(&cli, &project, &target, true)
-            .await
-        {
-            Ok(plan) => RootPointerPlan::Guarded(plan),
-            Err(error) => RootPointerPlan::Failed(error.to_string()),
-        };
-        Some((target, plan))
-    } else {
-        None
-    };
-    let actor_id = mutation.actor_id().to_owned();
-    let next = match mutate_catalog_compound(
-        &owner,
-        expected_version.as_deref(),
-        mutation.into_compound(),
-    ) {
-        Ok(catalog) => catalog,
-        Err(CatalogError::Stale) => return Ok(AgentActorMutationResult::Stale),
-        Err(error) => {
-            return Ok(AgentActorMutationResult::Blocked {
-                message: error.to_string(),
-            });
-        }
-    };
-    let target_matches_expected = read_catalog(&owner)
-        .map(|(current, _)| current == next)
-        .unwrap_or(false);
-    let persistence = autocommit
-        .finish_guarded_exact_path_commit(
-            &cli,
-            &owner,
-            &repository,
-            &catalog_target,
-            COMMIT_MESSAGE,
-            plan,
-            target_matches_expected,
-        )
-        .await;
-    let version = read_actor_versions(&owner)
-        .ok()
-        .and_then(|mut versions| versions.remove(&actor_id));
-    emit_catalog_invalidation(&app, &owner);
-    let root_pointer = if persistence == ExactPathPersistenceOutcome::Committed {
-        if let Some((target, root_plan)) = root_pointer_plan {
-            let root_lock = git_state.get_lock(&project).await;
-            let _root_guard = root_lock.lock().await;
-            Some(
-                finish_root_pointer(
-                    &cli,
-                    &project,
-                    &owner,
-                    &repository,
-                    &target,
-                    root_plan,
-                    &autocommit,
-                )
-                .await,
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Ok(AgentActorMutationResult::Applied {
-        version,
-        persistence,
-        root_pointer,
-    })
 }
 
 fn validate_registered_owner(project: &Path, owner: &Path) -> Result<(PathBuf, PathBuf), AppError> {
@@ -908,7 +816,7 @@ mod tests {
 
     #[test]
     fn generated_actor_id_is_a_lowercase_ulid() {
-        let id = agent_actors_generate_id();
+        let id = generate_id();
         assert_eq!(id, id.to_ascii_lowercase());
         assert_eq!(id.len(), 26);
         assert!(ulid::Ulid::from_string(&id.to_ascii_uppercase()).is_ok());

@@ -52,6 +52,7 @@ test("routine invalidation matches the resolved owner before refreshing", async 
         spacePath: "/repo",
       });
       await emitNativeTestEvent("agent-actors:invalidated", {
+        projectPath: "/project",
         ownerPath: "/project",
       });
       await waitForDebounce();

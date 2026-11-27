@@ -1,4 +1,4 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 
 export interface AgentAdapterIdentityDto {
   id: string;
@@ -8,7 +8,7 @@ export interface AgentAdapterIdentityDto {
 export function listAgentAdapterIdentities(): Promise<
   AgentAdapterIdentityDto[]
 > {
-  return invokeCommand<AgentAdapterIdentityDto[]>(
+  return invokeRuntime<AgentAdapterIdentityDto[]>(
     "agent_adapters_list_identities",
   );
 }

@@ -41,11 +41,10 @@ export async function refreshActorCatalog(
 }
 
 export function listenActorCatalogInvalidated(
+  projectPath: string,
   handler: (event: { generation?: number; repositoryId: string }) => void,
 ) {
-  return listenActorCatalogInvalidatedCommand((event) =>
-    handler(event.payload),
-  );
+  return listenActorCatalogInvalidatedCommand(projectPath, handler);
 }
 
 export async function loadActorActivity(

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::runtime::LocalRuntime;
+use svode_runtime::actors::ActorCandidateOperations;
 use svode_runtime::collections::{CollectionItemRead, CollectionOperations};
 
 impl CollectionOperations for LocalRuntime<'_> {
@@ -559,29 +560,28 @@ impl CollectionOperations for LocalRuntime<'_> {
     }
 }
 
-#[tauri::command]
-pub async fn list_actors(
-    space_path: String,
-    all_time: Option<bool>,
-    git_state: State<'_, GitState>,
-    actor_catalog: State<'_, crate::actors::ActorCatalogState>,
-) -> Result<Vec<ActorCandidate>, AppError> {
-    let cli = require_cli(&git_state)?;
-    read::actors(
-        &actor_catalog,
-        &cli,
-        Path::new(&space_path),
-        all_time.unwrap_or(false),
-    )
-    .await
-}
+impl ActorCandidateOperations for LocalRuntime<'_> {
+    async fn list_actors(
+        &self,
+        space_path: String,
+        all_time: Option<bool>,
+    ) -> Result<Vec<ActorCandidate>, AppError> {
+        let git_state = self.app.state::<GitState>();
+        let actor_catalog = self.app.state::<crate::actors::ActorCatalogState>();
+        let cli = require_cli(&git_state)?;
+        read::actors(
+            &actor_catalog,
+            &cli,
+            Path::new(&space_path),
+            all_time.unwrap_or(false),
+        )
+        .await
+    }
 
-#[tauri::command]
-pub async fn refresh_actors(
-    space_path: String,
-    git_state: State<'_, GitState>,
-    actor_catalog: State<'_, crate::actors::ActorCatalogState>,
-) -> Result<Vec<ActorCandidate>, AppError> {
-    let cli = require_cli(&git_state)?;
-    read::refresh_actors(&actor_catalog, &cli, Path::new(&space_path), false).await
+    async fn refresh_actors(&self, space_path: String) -> Result<Vec<ActorCandidate>, AppError> {
+        let git_state = self.app.state::<GitState>();
+        let actor_catalog = self.app.state::<crate::actors::ActorCatalogState>();
+        let cli = require_cli(&git_state)?;
+        read::refresh_actors(&actor_catalog, &cli, Path::new(&space_path), false).await
+    }
 }

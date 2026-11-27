@@ -1,9 +1,12 @@
 //! Transport-independent user interface operations for the Svode runtime.
 
+pub mod actors;
+pub mod agent_context;
 pub mod agent_sessions;
 pub mod apps;
 pub mod attachments;
 pub mod collections;
+pub mod device_agents;
 pub mod error;
 pub mod index;
 pub mod pages;
@@ -46,6 +49,9 @@ pub enum Capability {
     AgentSessions,
     Apps,
     Attachments,
+    DeviceAgents,
+    AgentContext,
+    Actors,
     Routines,
     Projects,
 }
@@ -143,4 +149,7 @@ register_operations! {
     projects: [ProjectOperations, CloneSpaceOperation],
     apps: [AppOperations],
     attachments: [AttachmentOperations],
+    device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],
+    agent_context: [AgentContextOperations],
+    actors: [ActorOperations, ActorCandidateOperations, AgentActorOperations],
 }

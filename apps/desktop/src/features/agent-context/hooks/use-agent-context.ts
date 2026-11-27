@@ -42,10 +42,12 @@ export function useAgentContext({
   useEffect(() => {
     const coordinator = new AgentContextRefreshCoordinator({
       debounceMs: projectSourceRefreshDebounceMs,
-      load: (request) =>
-        request === "initial"
+      load: async (request) => {
+        await ready;
+        return request === "initial"
           ? loadAgentContext(projectPath, spacePath)
-          : refreshAgentContextSnapshot(projectPath, spacePath),
+          : refreshAgentContextSnapshot(projectPath, spacePath);
+      },
       onFailure: (error) => {
         setState((current) =>
           failAgentContextRefresh(
@@ -63,9 +65,32 @@ export function useAgentContext({
       },
     });
     coordinatorRef.current = coordinator;
-    coordinator.loadInitial();
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
+    const follow = (listen: Promise<() => void>) => {
+      return listen
+        .then((nextUnlisten) => {
+          if (disposed) nextUnlisten();
+          else unlisteners.push(nextUnlisten);
+        })
+        .catch(() => undefined);
+    };
+    const ready = Promise.all([
+      follow(
+        listenAgentContextInvalidation(projectPath, spacePath, () =>
+          coordinator.invalidate(),
+        ),
+      ),
+      // Enabling or disabling an agent rebuilds the target's set.
+      follow(
+        listenAgentContextEnabledAgentsChanged(() => coordinator.invalidate()),
+      ),
+    ]);
+    void coordinator.loadInitial();
 
     return () => {
+      disposed = true;
+      unlisteners.forEach((unlisten) => unlisten());
       coordinator.dispose();
       if (coordinatorRef.current === coordinator) coordinatorRef.current = null;
     };
@@ -75,37 +100,6 @@ export function useAgentContext({
     setState((current) => beginAgentContextRetry(current, ownerKey, spacePath));
     coordinatorRef.current?.retry();
   }, [ownerKey, spacePath]);
-
-  useEffect(() => {
-    const coordinator = coordinatorRef.current;
-    if (!coordinator) return;
-    let disposed = false;
-    const unlisteners: (() => void)[] = [];
-    const follow = (listen: Promise<() => void>) => {
-      void listen
-        .then((nextUnlisten) => {
-          if (disposed) nextUnlisten();
-          else unlisteners.push(nextUnlisten);
-        })
-        .catch(() => undefined);
-    };
-    follow(
-      listenAgentContextInvalidation((payload) => {
-        if (payload.spacePath === spacePath) {
-          coordinator.invalidate();
-        }
-      }),
-    );
-    // Enabling or disabling an agent rebuilds the target's set.
-    follow(
-      listenAgentContextEnabledAgentsChanged(() => coordinator.invalidate()),
-    );
-
-    return () => {
-      disposed = true;
-      unlisteners.forEach((unlisten) => unlisten());
-    };
-  }, [spacePath]);
 
   const hasPersonalSources =
     currentState.phase === "ready" && currentState.snapshot.hasPersonalSources;

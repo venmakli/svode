@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { listenAgentActorCatalogInvalidated } from "@/features/actors";
 import {
@@ -29,51 +29,17 @@ export function useRoutineExecutors(
     requestKey: "",
   });
 
-  useEffect(() => {
-    let cancelled = false;
-    void loadAgentActorOptions(projectPath, launchSpacePath).then(
-      (catalog) => {
-        if (!cancelled) {
-          setSnapshot({
-            catalog,
-            error: null,
-            loading: false,
-            ownerKey,
-            requestKey,
-          });
-        }
-      },
-      (reason: unknown) => {
-        if (cancelled) return;
-        setSnapshot({
-          catalog: EMPTY_AGENT_ACTOR_OPTIONS,
-          error:
-            reason instanceof Error && reason.message
-              ? reason.message
-              : String(reason),
-          loading: false,
-          ownerKey,
-          requestKey,
-        });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [launchSpacePath, ownerKey, projectPath, requestKey]);
-
+  const interest = useRef<Promise<void> | null>(null);
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    void listenAgentActorCatalogInvalidated((event) => {
-      if (
-        event.ownerPath !== launchSpacePath &&
-        event.ownerPath !== projectPath
-      ) {
-        return;
-      }
-      setRequest((current) => current + 1);
-    }).then(
+    interest.current = listenAgentActorCatalogInvalidated(
+      projectPath,
+      launchSpacePath,
+      () => {
+        if (!disposed) setRequest((current) => current + 1);
+      },
+    ).then(
       (registeredUnlisten) => {
         if (disposed) registeredUnlisten();
         else unlisten = registeredUnlisten;
@@ -85,6 +51,44 @@ export function useRoutineExecutors(
       unlisten?.();
     };
   }, [launchSpacePath, projectPath]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.resolve(interest.current)
+      .then(() => {
+        if (cancelled) return;
+        return loadAgentActorOptions(projectPath, launchSpacePath);
+      })
+      .then(
+        (catalog) => {
+          if (!cancelled && catalog) {
+            setSnapshot({
+              catalog,
+              error: null,
+              loading: false,
+              ownerKey,
+              requestKey,
+            });
+          }
+        },
+        (reason: unknown) => {
+          if (cancelled) return;
+          setSnapshot({
+            catalog: EMPTY_AGENT_ACTOR_OPTIONS,
+            error:
+              reason instanceof Error && reason.message
+                ? reason.message
+                : String(reason),
+            loading: false,
+            ownerKey,
+            requestKey,
+          });
+        },
+      );
+    return () => {
+      cancelled = true;
+    };
+  }, [launchSpacePath, ownerKey, projectPath, requestKey]);
 
   const state = useMemo<AgentActorOptionsState>(() => {
     if (snapshot.requestKey === requestKey) {

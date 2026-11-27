@@ -64,7 +64,7 @@ impl AgentContextState {
             .map(|skill| PathBuf::from(&skill.directory))
     }
 
-    pub fn targets_observing_project_path(&self, path: &Path) -> Vec<String> {
+    pub fn targets_observing_project_path(&self, path: &Path) -> Vec<(String, String)> {
         let Ok(snapshots) = self.snapshots.lock() else {
             return Vec::new();
         };
@@ -80,7 +80,12 @@ impl AgentContextState {
                         path.starts_with(candidate) || candidate.starts_with(path)
                     })
             })
-            .map(|snapshot| snapshot.content.target_root.clone())
+            .map(|snapshot| {
+                (
+                    snapshot.content.project_root.clone(),
+                    snapshot.content.target_root.clone(),
+                )
+            })
             .collect::<Vec<_>>();
         targets.sort();
         targets.dedup();
@@ -217,7 +222,10 @@ mod tests {
 
         assert_eq!(
             state.targets_observing_project_path(Path::new(observed)),
-            vec!["/project".to_string(), "/project/inline".to_string()]
+            vec![
+                ("/project".into(), "/project".into()),
+                ("/project".into(), "/project/inline".into())
+            ]
         );
     }
 
@@ -234,11 +242,11 @@ mod tests {
             state.targets_observing_project_path(Path::new(
                 "/project/.agents/skills/review/SKILL.md"
             )),
-            vec!["/project/inline".to_string()]
+            vec![("/project".into(), "/project/inline".into())]
         );
         assert_eq!(
             state.targets_observing_project_path(Path::new("/project/.agents")),
-            vec!["/project/inline".to_string()]
+            vec![("/project".into(), "/project/inline".into())]
         );
     }
 }

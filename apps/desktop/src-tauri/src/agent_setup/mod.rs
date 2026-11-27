@@ -26,7 +26,10 @@ use svode_core::agent_adapters::{
     AgentAdapterKind, AgentId, CustomAgentId, resolve_executable_path,
 };
 use svode_core::default_agent::{self, DefaultAgent};
-use tauri::{AppHandle, Emitter};
+use svode_runtime::signals::{DeviceAgentSignal, Signal};
+use tauri::{AppHandle, Manager};
+
+use crate::runtime::RuntimeSignals;
 
 use crate::agent_runtime::connections::{KeepFuture, LaunchPlanner, PlanFuture};
 use crate::error::AppError;
@@ -107,7 +110,8 @@ impl AgentSetupState {
     /// built-in agents changes.
     pub(crate) fn publish_enabled_changes(&self, app: AppHandle) {
         self.on_enabled_changed(move || {
-            let _ = app.emit(commands::AGENTS_ENABLED_CHANGED_EVENT, ());
+            app.state::<RuntimeSignals>()
+                .publish(&Signal::DeviceAgents(DeviceAgentSignal::EnabledChanged(())));
         });
     }
 

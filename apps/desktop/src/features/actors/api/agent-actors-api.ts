@@ -65,10 +65,14 @@ export async function loadAgentActors(
 }
 
 export function listenAgentActorCatalogInvalidated(
+  projectPath: string,
+  spacePath: string,
   handler: (event: { ownerPath: string }) => void,
 ) {
-  return listenAgentActorCatalogInvalidatedCommand((event) =>
-    handler(event.payload),
+  return listenAgentActorCatalogInvalidatedCommand(
+    projectPath,
+    spacePath,
+    handler,
   );
 }
 

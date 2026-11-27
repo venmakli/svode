@@ -55,9 +55,11 @@ export async function refreshAgentContextSnapshot(
 }
 
 export function listenAgentContextInvalidation(
+  projectPath: string,
+  spacePath: string,
   handler: (payload: { spacePath: string; paths: readonly string[] }) => void,
 ) {
-  return listenAgentContextChanged((event) => handler(event.payload));
+  return listenAgentContextChanged(projectPath, spacePath, handler);
 }
 
 /** Enabling or disabling an agent changes which sources every target reads. */

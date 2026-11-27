@@ -72,7 +72,10 @@ export function ActorsSurface({
   onOpenAgentSettings(): void;
   onOpenRepositorySettings?: (repositoryPath: string) => void;
 }) {
-  const { refresh, replaceSnapshot, state } = useActorCatalog(owner.spacePath);
+  const { refresh, replaceSnapshot, state } = useActorCatalog(
+    owner.projectPath,
+    owner.spacePath,
+  );
   const accessRecovery = useRepositoryAccessPreflight();
   const agents = useAgentAdapterDictionary();
   const repositoryTarget = useMemo<RepositoryAccessTarget>(

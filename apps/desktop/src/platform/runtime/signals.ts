@@ -68,6 +68,23 @@ export type SignalScope =
   | { kind: "project"; project: string }
   | { kind: "space"; project: string; space: string };
 
+export interface ActorCatalogInvalidationSignal {
+  projectPath: string;
+  repositoryId: string;
+  generation?: number;
+}
+
+export interface AgentActorCatalogInvalidationSignal {
+  projectPath: string;
+  ownerPath: string;
+}
+
+export interface AgentContextInvalidationSignal {
+  projectPath: string;
+  spacePath: string;
+  paths: string[];
+}
+
 type RuntimeSignal =
   | ProjectSpacesSignal
   | { name: "projects:changed"; payload: null }
@@ -77,7 +94,14 @@ type RuntimeSignal =
       name: "attachments:invalidated";
       payload: AttachmentsInvalidationSignal;
     }
-  | { name: "routines:invalidated"; payload: RoutineInvalidationSignal };
+  | { name: "routines:invalidated"; payload: RoutineInvalidationSignal }
+  | { name: "agents:custom-changed" | "agents:enabled-changed"; payload: null }
+  | { name: "actors:invalidated"; payload: ActorCatalogInvalidationSignal }
+  | {
+      name: "agent-actors:invalidated";
+      payload: AgentActorCatalogInvalidationSignal;
+    }
+  | { name: "agent-context:changed"; payload: AgentContextInvalidationSignal };
 
 type SignalListener = (signal: RuntimeSignal) => void;
 
@@ -301,6 +325,9 @@ export function listenRelocationSignal(
   });
 }
 
-export function listenScopedSignal(scope: SignalScope, listener: SignalListener) {
+export function listenScopedSignal(
+  scope: SignalScope,
+  listener: SignalListener,
+) {
   return runtimeSignals().listenScoped(scope, listener);
 }

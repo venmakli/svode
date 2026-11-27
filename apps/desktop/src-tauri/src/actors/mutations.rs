@@ -3,9 +3,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use svode_runtime::actors::{
+    ActorCommitExpectation, ActorMailmapSaveResult, ActorMailmapSaveReview,
+    ActorMailmapSaveReviewResult, ActorMutationAction, ActorMutationApplyResult,
+    ActorMutationBlockReason, ActorMutationPreviewResult, ActorMutationReview,
+    ActorPersistenceOutcome,
+};
 
-use super::ActorCatalog;
 use crate::AppError;
 use crate::git::GitState;
 use crate::git::access::{RepositoryAccessState, RepositoryAccessStatus, access_store_path};
@@ -29,162 +33,6 @@ use svode_core::git::ops;
 const MAILMAP_PATH: &str = ".mailmap";
 const MAILMAP_COMMIT_MESSAGE: &str = "Update contributor identities";
 const SUBMODULE_POINTER_COMMIT_MESSAGE: &str = "Update space pointer";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum ActorMutationAction {
-    Add {
-        display_name: String,
-        canonical_email: String,
-    },
-    Merge {
-        source_canonical_email: String,
-        target_canonical_email: String,
-    },
-    Edit {
-        source_canonical_email: String,
-        display_name: String,
-        canonical_email: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ActorMutationBlockReason {
-    AccessChecking,
-    AccessReadOnly,
-    AccessUnknown,
-    InvalidMailmap,
-    UnsafeMailmap,
-    InvalidName,
-    InvalidEmail,
-    ActorNotFound,
-    SameMergeTarget,
-    NoMergeTarget,
-    StalePreview,
-    CurrentIdentityChanged,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActorMutationReview {
-    pub action: ActorMutationAction,
-    pub repository_id: String,
-    pub preview_fingerprint: String,
-    pub result_display_name: String,
-    pub result_canonical_email: String,
-    pub transferred_alias_emails: Vec<String>,
-    pub affects_current_identity: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_identity_fingerprint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum ActorMutationPreviewResult {
-    Ready {
-        review: Box<ActorMutationReview>,
-        commit_expectation: ActorCommitExpectation,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        root_pointer_commit_expectation: Option<ActorCommitExpectation>,
-    },
-    Duplicate {
-        canonical_email: String,
-    },
-    Blocked {
-        reason: ActorMutationBlockReason,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum ActorMutationApplyResult {
-    Applied {
-        canonical_email: String,
-        catalog: ActorCatalog,
-        current_identity_updated: bool,
-        persistence: ActorPersistenceOutcome,
-    },
-    Duplicate {
-        canonical_email: String,
-    },
-    Blocked {
-        reason: ActorMutationBlockReason,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActorPersistenceOutcome {
-    pub mailmap: ExactPathPersistenceOutcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_pointer: Option<ExactPathPersistenceOutcome>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ActorCommitExpectation {
-    AutomaticIfSafe,
-    Manual,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActorMailmapSaveReview {
-    pub repository_id: String,
-    pub fingerprint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_pointer_fingerprint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum ActorMailmapSaveReviewResult {
-    Clean,
-    Ready {
-        review: ActorMailmapSaveReview,
-        requires_consent: bool,
-    },
-    Blocked {
-        reason: ActorMutationBlockReason,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum ActorMailmapSaveResult {
-    Saved {
-        persistence: ActorPersistenceOutcome,
-    },
-    Stale,
-    Blocked {
-        reason: ActorMutationBlockReason,
-        message: String,
-    },
-}
 
 #[derive(Debug, Clone)]
 enum RootPointerCommitPlan {
