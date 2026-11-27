@@ -387,7 +387,7 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
     }
   });
 
-  test("an explicit sync still settles when the window switches projects", async () => {
+  test("Git sync outcomes survive project switches without duplicating the observer", async () => {
     const dom = await createTestDom();
     const project = "/project";
     const nextProject = "/next";
@@ -434,6 +434,25 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
 
       await report(true);
       expect(useGitStore.getState().backendSyncing[project]).toBe(false);
+
+      // Return before a later sync finishes. A second operation starts on
+      // the same repository and the first completion must keep it busy.
+      activeRootPath = project;
+      activeSpacePath = project;
+      await dom.render(<Host />);
+      await report(true);
+      activeRootPath = nextProject;
+      activeSpacePath = nextProject;
+      await dom.render(<Host />);
+      activeRootPath = project;
+      activeSpacePath = project;
+      await dom.render(<Host />);
+      await report(true);
+      await report(false, 43);
+      expect(useGitStore.getState().backendSyncing[project]).toBe(true);
+      await report(false, 44);
+      expect(useGitStore.getState().backendSyncing[project]).toBe(false);
+      expect(useGitStore.getState().lastSynced[project]).toBe(44);
     } finally {
       await dom.render(null);
       useGitStore.getState().clear(project);

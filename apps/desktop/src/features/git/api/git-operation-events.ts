@@ -15,17 +15,24 @@ type GitOperationEvent = Parameters<
   Parameters<typeof listenGitSyncState>[1]
 >[0];
 
-export async function listenGitOperationOutcomes(projectPath: string) {
+export function listenGitOperationOutcomes(
+  projectPath: string,
+  onStop: () => void,
+) {
   const foreground = new Map<string, number>();
   const background = new Map<string, number>();
-  let closing = false;
+  let retained = true;
+  let unlisten: (() => void) | undefined;
   const stopIfIdle = () => {
-    if (closing && foreground.size === 0 && background.size === 0) stop();
+    if (retained || !unlisten || foreground.size || background.size) return;
+    unlisten();
+    unlisten = undefined;
+    onStop();
   };
-  const stop = await listenGitSyncState(projectPath, (event) => {
+  const ready = listenGitSyncState(projectPath, (event) => {
     const pending = event.background ? background : foreground;
     const count = pending.get(event.repository) ?? 0;
-    if (closing && (event.active || count === 0)) return;
+    if (!retained && (event.active || count === 0)) return;
 
     if (event.active) pending.set(event.repository, count + 1);
     else if (count > 1) pending.set(event.repository, count - 1);
@@ -35,12 +42,26 @@ export async function listenGitOperationOutcomes(projectPath: string) {
     // view. Only balance activity that this subscription observed.
     recordGitOperationOutcome(event, event.active || count > 0);
     stopIfIdle();
-  });
-  return () => {
-    // Git continues across project navigation. Hold the old scope until its
-    // observed operations settle so their results and activity stay paired.
-    closing = true;
-    stopIfIdle();
+  }).then(
+    (stop) => {
+      unlisten = stop;
+      stopIfIdle();
+    },
+    (error: unknown) => {
+      onStop();
+      throw error;
+    },
+  );
+  return {
+    ready,
+    retain() {
+      retained = true;
+    },
+    release() {
+      // Hold the old scope until its observed operations settle.
+      retained = false;
+      stopIfIdle();
+    },
   };
 }
 

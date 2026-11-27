@@ -26,18 +26,32 @@ export function useAppGitFocus() {
   const activePath = useSpace((s) => selectActiveSpacePath(s));
   const projectPath = useSpace((s) => s.activeRootPath);
   const monitoring = useRef<Promise<void> | undefined>(undefined);
+  const operations = useRef(
+    new Map<string, ReturnType<typeof listenGitOperationOutcomes>>(),
+  );
   useEffect(() => {
     if (!projectPath) return;
     let disposed = false;
+    const observers = operations.current;
+    const outcome =
+      observers.get(projectPath) ??
+      listenGitOperationOutcomes(projectPath, () =>
+        observers.delete(projectPath),
+      );
+    observers.set(projectPath, outcome);
+    outcome.retain();
+
     const stops: (() => void)[] = [];
     const listeners = [
       listenPublicationOutcomes,
-      listenGitOperationOutcomes,
       listenAutoVersionOutcomes,
       listenGitTransfers,
     ];
-    monitoring.current = Promise.all(
-      listeners.map((listen) =>
+    monitoring.current = Promise.all([
+      outcome.ready.catch((error: unknown) => {
+        console.warn("Failed to monitor Git operations:", error);
+      }),
+      ...listeners.map((listen) =>
         listen(projectPath)
           .then((unlisten) => {
             if (disposed) unlisten();
@@ -47,10 +61,11 @@ export function useAppGitFocus() {
             console.warn("Failed to monitor Git operations:", error);
           }),
       ),
-    ).then(() => {});
+    ]).then(() => {});
     return () => {
       disposed = true;
       monitoring.current = undefined;
+      outcome.release();
       for (const stop of stops) stop();
     };
   }, [projectPath]);
