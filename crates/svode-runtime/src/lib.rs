@@ -1,11 +1,14 @@
 //! Transport-independent user interface operations for the Svode runtime.
 
+pub mod collections;
 pub mod error;
 pub mod pages;
+mod registry;
 pub mod signals;
 
 use std::future::Future;
 
+use registry::register_operations;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -31,6 +34,7 @@ impl Connection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
     Pages,
+    Collections,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,27 +108,7 @@ pub enum Request {
     ConnectSignals,
 }
 
-pub async fn dispatch(
-    connection: &Connection,
-    host: &(
-         impl pages::PageOperations
-         + pages::StructureOperations
-         + pages::LinkOperations
-         + pages::WatchOperations
-         + AddressResolver
-         + Sync
-     ),
-    capabilities: &[Capability],
-    operation: &str,
-    params: Value,
-) -> Result<String, RuntimeError> {
-    if connection.projection != Projection::Interface {
-        return Err(RuntimeError::ProjectionDenied);
-    }
-    let operation =
-        pages::Operation::lookup(operation).ok_or(RuntimeError::CapabilityUnavailable)?;
-    if !capabilities.contains(&operation.capability()) {
-        return Err(RuntimeError::CapabilityUnavailable);
-    }
-    operation.dispatch(host, params).await
+register_operations! {
+    pages: [PageOperations, StructureOperations, LinkOperations, WatchOperations],
+    collections: [CollectionOperations, SchemaOperations],
 }

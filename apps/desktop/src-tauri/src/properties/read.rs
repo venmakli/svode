@@ -3,13 +3,11 @@ use std::path::{Path, PathBuf};
 use crate::actors::{ActorCandidate, ActorCatalogState};
 use crate::error::AppError;
 use crate::index::{IndexKey, IndexState};
-use serde::Serialize;
 use svode_core::collections::engine::{Filter, ResolvedRelation, Sort};
-use svode_core::collections::unique_id_duplicates::{
-    UniqueIdDuplicate, unique_id_duplicates_of_items,
-};
+use svode_core::collections::unique_id_duplicates::unique_id_duplicates_of_items;
 use svode_core::git::cli::GitCli;
 use svode_core::page::store::Page;
+use svode_runtime::collections::CollectionItemRead;
 
 #[derive(Debug, Clone)]
 pub struct CollectionReadTarget {
@@ -39,15 +37,6 @@ pub async fn target_for_space(
         IndexKey::Root(PathBuf::from(&space))
     };
     Ok(CollectionReadTarget { space, index_key })
-}
-
-/// A Collection item with the other item that holds its `unique_id` number.
-#[derive(Debug, Serialize)]
-pub struct CollectionItemRead {
-    #[serde(flatten)]
-    item: Page,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unique_id_duplicate: Option<UniqueIdDuplicate>,
 }
 
 async fn with_unique_id_duplicates(

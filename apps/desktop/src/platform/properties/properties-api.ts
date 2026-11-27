@@ -244,7 +244,7 @@ export function getCollectionSchema(input: SchemaMutationInputDto) {
 }
 
 export function listCollections(spacePath: string) {
-  return invokeCommand<CollectionOptionDto[]>("list_collections", {
+  return invokeRuntime<CollectionOptionDto[]>("list_collections", {
     space: spacePath,
   });
 }
@@ -254,7 +254,7 @@ export function assignUniqueId(input: {
   filePath: string;
   projectPath?: string | null;
 }) {
-  return invokeCommand<AssignedPageDto>("assign_unique_id", {
+  return invokeRuntime<AssignedPageDto>("assign_unique_id", {
     space: input.spacePath,
     filePath: input.filePath,
     projectPath: input.projectPath ?? null,
@@ -277,7 +277,7 @@ export function changeSchemaType(input: {
   newType: PropertyTypeDto;
   conversionStrategy?: Record<string, unknown>;
 }) {
-  return invokeCommand<ChangeSchemaTypeResultDto>("change_schema_type", {
+  return invokeRuntime<ChangeSchemaTypeResultDto>("change_schema_type", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     projectPath: input.projectPath ?? null,
@@ -437,7 +437,7 @@ export function resolveRelationsBatch(input: {
   relation: string;
   values: string[];
 }) {
-  return invokeCommand<Array<ResolvedRelationPageDto | null>>(
+  return invokeRuntime<Array<ResolvedRelationPageDto | null>>(
     "resolve_relations_batch",
     {
       space: input.spacePath,
@@ -458,7 +458,7 @@ export function queryRelationTargetPages(input: {
   const filters = input.titleQuery
     ? [{ field: "title", op: "contains", value: input.titleQuery }]
     : null;
-  return invokeCommand<RelationTargetPageDto[]>("query_collection_items", {
+  return invokeRuntime<RelationTargetPageDto[]>("query_collection_items", {
     space: input.spacePath,
     collectionPath: input.relation,
     filters,
@@ -476,7 +476,7 @@ export function diagnoseTwoWayRelation(input: {
   collectionPath: string;
   column: string;
 }) {
-  return invokeCommand<RelationTwoWayDiagnosticsDto>(
+  return invokeRuntime<RelationTwoWayDiagnosticsDto>(
     "diagnose_two_way_relation",
     {
       space: input.spacePath,
@@ -495,7 +495,7 @@ export function repairTwoWayRelation(input: {
   strategy: RelationRepairStrategyDto;
   reverseColumn?: string | null;
 }) {
-  return invokeCommand<void>("repair_two_way_relation", {
+  return invokeRuntime<void>("repair_two_way_relation", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     column: input.column,
@@ -510,7 +510,7 @@ function invokeSchemaMutation<T = unknown>(
   input: SchemaMutationInputDto,
   args: Record<string, unknown>,
 ) {
-  return invokeCommand<T>(command, {
+  return invokeRuntime<T>(command, {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     projectPath: input.projectPath ?? null,

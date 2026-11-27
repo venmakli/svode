@@ -21,20 +21,13 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{blocking, files, space};
+    use super::{blocking, space};
 
     fn unpolled<F: std::future::Future + Send>(_command: F) {}
 
-    /// Commands whose cost grows with a folder or the project are async, so
-    /// Tauri does not run them on the main thread; the futures are created
-    /// and dropped without running.
     #[test]
-    fn data_sized_reads_are_async_commands() {
-        let text = String::new;
-        unpolled(files::list_collections(text()));
-        unpolled(files::query_relation_backlinks(text(), text(), None, None));
-        unpolled(files::list_templates(text(), text()));
-        unpolled(space::list_spaces(text()));
+    fn space_listing_is_an_async_command() {
+        unpolled(space::list_spaces(String::new()));
     }
 
     #[tokio::test]

@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use crate::actors::ActorCandidate;
@@ -21,7 +20,7 @@ use crate::repo_path::{RootMode, normalize_repo_relative};
 use svode_core::collections::engine::{
     self as engine, CollectionInfo, CollectionSchema, Column, Filter, ItemFieldBatchIntent,
     PropertyOption, PropertyType, RelationBacklink, RelationTwoWayDiagnostics, ResolvedRelation,
-    SchemaMutationWarning, Sort, View,
+    Sort, View,
 };
 use svode_core::collections::unique_id_duplicates::{
     UniqueIdDuplicate, unique_id_duplicate_of_item,
@@ -33,15 +32,13 @@ use svode_core::page::nonce::WriteNonceRegistry;
 use svode_core::page::store::{self, Page, WriteResult};
 use svode_core::page::templates::{self, TemplateInfo, TemplateKind};
 
-mod collections;
+pub(crate) mod collections;
 mod pages;
 mod schema;
 mod structure;
 mod tree_links;
 
 use crate::files::link_fix::LinkFixSuggestion;
-pub use collections::*;
-pub use schema::*;
 
 pub(crate) use crate::structure::{
     abs_page_path, maybe_autocommit_structural_paths, order_path, page_entity, page_history_name,
@@ -95,13 +92,6 @@ async fn indexed_unique_id_duplicate(
         .inspect_err(|e| tracing::warn!("unique_id duplicate check failed for {path}: {e}"))
         .ok()
         .flatten()
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChangeSchemaTypeResult {
-    pub schema: CollectionSchema,
-    pub warnings: Vec<SchemaMutationWarning>,
 }
 
 type ConvertToCollectionCommandResult = crate::structure::ConvertToCollectionOutcome;

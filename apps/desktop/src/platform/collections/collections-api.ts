@@ -1,5 +1,4 @@
 import { invokeRuntime } from "@/platform/runtime/client";
-import { invokeCommand } from "@/platform/native/invoke";
 import type { PageDto } from "@/platform/pages/pages-api";
 import type {
   CollectionSchemaDto,
@@ -107,7 +106,7 @@ export function convertToCollection(input: {
 }
 
 export function getCollectionSchema(input: CollectionPathInput) {
-  return invokeCommand<CollectionSchemaDto>("get_collection_schema", {
+  return invokeRuntime<CollectionSchemaDto>("get_collection_schema", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
   });
@@ -116,7 +115,7 @@ export function getCollectionSchema(input: CollectionPathInput) {
 export function addCollectionColumn(
   input: CollectionPathInput & { column: CollectionColumnInputDto },
 ) {
-  return invokeCommand<CollectionSchemaDto>("add_schema_column", {
+  return invokeRuntime<CollectionSchemaDto>("add_schema_column", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     column: toColumnDto(input.column),
@@ -127,7 +126,7 @@ export function addCollectionColumn(
 export function renameCollectionColumn(
   input: CollectionPathInput & { oldName: string; newName: string },
 ) {
-  return invokeCommand<CollectionSchemaDto>("rename_schema_column", {
+  return invokeRuntime<CollectionSchemaDto>("rename_schema_column", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     oldName: input.oldName,
@@ -139,7 +138,7 @@ export function renameCollectionColumn(
 export function updateCollectionSystemFieldLabel(
   input: CollectionPathInput & { field: string; label: string | null },
 ) {
-  return invokeCommand<CollectionSchemaDto>("update_system_field_label", {
+  return invokeRuntime<CollectionSchemaDto>("update_system_field_label", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     field: input.field,
@@ -154,7 +153,7 @@ export function addCollectionView(
     position?: number | null;
   },
 ) {
-  return invokeCommand<CollectionSchemaDto>("add_view", {
+  return invokeRuntime<CollectionSchemaDto>("add_view", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     view: input.view,
@@ -169,7 +168,7 @@ export function updateCollectionView(
     patch: Record<string, unknown>;
   },
 ) {
-  return invokeCommand<CollectionSchemaDto>("update_view", {
+  return invokeRuntime<CollectionSchemaDto>("update_view", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     viewName: input.viewName,
@@ -181,7 +180,7 @@ export function updateCollectionView(
 export function renameCollectionView(
   input: CollectionPathInput & { oldName: string; newName: string },
 ) {
-  return invokeCommand<CollectionSchemaDto>("rename_view", {
+  return invokeRuntime<CollectionSchemaDto>("rename_view", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     oldName: input.oldName,
@@ -193,7 +192,7 @@ export function renameCollectionView(
 export function duplicateCollectionView(
   input: CollectionPathInput & { viewName: string; newName: string },
 ) {
-  return invokeCommand<CollectionSchemaDto>("duplicate_view", {
+  return invokeRuntime<CollectionSchemaDto>("duplicate_view", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     viewName: input.viewName,
@@ -205,7 +204,7 @@ export function duplicateCollectionView(
 export function deleteCollectionView(
   input: CollectionPathInput & { viewName: string },
 ) {
-  return invokeCommand<CollectionSchemaDto>("delete_view", {
+  return invokeRuntime<CollectionSchemaDto>("delete_view", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     viewName: input.viewName,
@@ -216,7 +215,7 @@ export function deleteCollectionView(
 export function reorderCollectionViews(
   input: CollectionPathInput & { newOrder: string[] },
 ) {
-  return invokeCommand<CollectionSchemaDto>("reorder_views", {
+  return invokeRuntime<CollectionSchemaDto>("reorder_views", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     newOrder: input.newOrder,
@@ -232,7 +231,7 @@ export function queryCollectionItems(input: {
   includeNested: boolean;
   projectPath?: string | null;
 }) {
-  return invokeCommand<PageDto[]>("query_collection_items", {
+  return invokeRuntime<PageDto[]>("query_collection_items", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     filters: input.filters,
@@ -251,7 +250,7 @@ export function listItemsForView(input: {
   includeNested: boolean;
   projectPath?: string | null;
 }) {
-  return invokeCommand<PageDto[]>("list_collection_view_items", {
+  return invokeRuntime<PageDto[]>("list_collection_view_items", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     viewName: input.viewName,
@@ -261,13 +260,13 @@ export function listItemsForView(input: {
 }
 
 export function listCollectionInfos(spacePath: string) {
-  return invokeCommand<CollectionInfoDto[]>("list_collections", {
+  return invokeRuntime<CollectionInfoDto[]>("list_collections", {
     space: spacePath,
   });
 }
 
 export function listTemplates(input: CollectionPathInput) {
-  return invokeCommand<TemplateInfoDto[]>("list_templates", {
+  return invokeRuntime<TemplateInfoDto[]>("list_templates", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
   });
@@ -276,7 +275,7 @@ export function listTemplates(input: CollectionPathInput) {
 export function createTemplate(
   input: CollectionPathInput & { title: string; kind: TemplateKindDto },
 ) {
-  return invokeCommand<string>("create_template", {
+  return invokeRuntime<string>("create_template", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     title: input.title,
@@ -288,7 +287,7 @@ export function createTemplate(
 export function deleteTemplate(
   input: CollectionPathInput & { templateSlug: string },
 ) {
-  return invokeCommand<void>("delete_template", {
+  return invokeRuntime<void>("delete_template", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     templateSlug: input.templateSlug,
@@ -299,7 +298,7 @@ export function deleteTemplate(
 export function duplicateTemplate(
   input: CollectionPathInput & { templateSlug: string },
 ) {
-  return invokeCommand<string>("duplicate_template", {
+  return invokeRuntime<string>("duplicate_template", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     templateSlug: input.templateSlug,
@@ -317,7 +316,7 @@ export function instantiateTemplate(
     contextualDefaults?: Record<string, unknown> | null;
   },
 ) {
-  return invokeCommand<PageDto>("instantiate_template", {
+  return invokeRuntime<PageDto>("instantiate_template", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     templateSlug: input.templateSlug,
@@ -333,7 +332,7 @@ export function instantiateTemplate(
 export function setDefaultTemplate(
   input: CollectionPathInput & { templateSlug: string | null },
 ) {
-  return invokeCommand<CollectionSchemaDto>("set_default_template", {
+  return invokeRuntime<CollectionSchemaDto>("set_default_template", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     templateSlug: input.templateSlug,
@@ -344,7 +343,7 @@ export function setDefaultTemplate(
 export function reorderTemplates(
   input: CollectionPathInput & { newOrder: string[] },
 ) {
-  return invokeCommand<CollectionSchemaDto>("reorder_templates", {
+  return invokeRuntime<CollectionSchemaDto>("reorder_templates", {
     space: input.spacePath,
     collectionPath: input.collectionPath,
     newOrder: input.newOrder,

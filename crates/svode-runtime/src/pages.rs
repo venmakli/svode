@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
-use std::future::Future;
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use svode_core::collections::engine::ItemSchemaResponse;
 use svode_core::collections::unique_id_duplicates::UniqueIdDuplicate;
@@ -13,104 +12,11 @@ use svode_core::page::store::{Page, PageDetailState, WriteResult};
 use svode_core::structure::{ConvertToCollectionOutcome, MovePageOutcome};
 
 use crate::error::AppError;
-use crate::{Address, AddressResolver, Capability, Kind, RuntimeError, Scope};
-
-// Keep wire names, signatures, classification and dispatch in the same table.
-macro_rules! operations {
-    ($(
-        trait $host:ident {
-            $($variant:ident => $method:ident($($param:ident: $ty:ty),+)
-              -> $result:ty, $error:ty; $scope:ident, $kind:ident;
-              |$args:ident| $address:expr;)*
-        }
-    )+) => {
-        $(#[allow(clippy::too_many_arguments)]
-        pub trait $host {
-            $(
-                fn $method(&self, $($param: $ty),+)
-                    -> impl Future<Output = Result<$result, $error>> + Send;
-            )*
-        })+
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum Operation { $($($variant,)*)+ }
-
-        impl Operation {
-            pub const ALL: &[Self] = &[$($(Self::$variant,)*)+];
-
-            pub(crate) fn lookup(name: &str) -> Option<Self> {
-                match name {
-                    $($(stringify!($method) => Some(Self::$variant),)*)+
-                    _ => None,
-                }
-            }
-
-            pub fn name(self) -> &'static str {
-                match self { $($(Self::$variant => stringify!($method),)*)+ }
-            }
-
-            pub fn capability(self) -> Capability {
-                Capability::Pages
-            }
-
-            pub fn scope(self) -> Scope {
-                match self {
-                    $($(Self::$variant => Scope::$scope,)*)+
-                }
-            }
-
-            pub fn kind(self) -> Kind {
-                match self {
-                    $($(Self::$variant => Kind::$kind,)*)+
-                }
-            }
-
-            pub(crate) async fn dispatch(
-                self,
-                host: &(impl $($host +)+ AddressResolver + Sync),
-                params: Value,
-            ) -> Result<String, RuntimeError> {
-                match self {
-                    $($(
-                        Self::$variant => {
-                            #[derive(Deserialize)]
-                            #[serde(rename_all = "camelCase")]
-                            struct Parameters { $($param: $ty),+ }
-
-                            let $args: Parameters = serde_json::from_value(params)
-                                .map_err(|error| RuntimeError::InvalidParameters {
-                                    message: error.to_string(),
-                                })?;
-                            host.admit($address).await?;
-                            let Parameters { $($param),+ } = $args;
-                            let result = host.$method($($param),+).await?;
-                            serde_json::to_string(&result).map_err(|error| {
-                                RuntimeError::ResponseEncoding { message: error.to_string() }
-                            })
-                        }
-                    )*)+
-                }
-            }
-        }
-    };
-}
-
-macro_rules! space_address {
-    ($args:ident) => {
-        Address::Space {
-            space: &$args.space,
-            project: None,
-        }
-    };
-    ($args:ident, project) => {
-        Address::Space {
-            space: &$args.space,
-            project: $args.project_path.as_deref(),
-        }
-    };
-}
+use crate::registry::{operations, space_address};
+use crate::{Address, RuntimeError};
 
 operations! {
+    capability Pages;
     trait PageOperations {
         ListContentTree => list_content_tree(space: String)
           -> Vec<TreeNode>, AppError; Space, Read; |p| space_address!(p);
@@ -320,6 +226,7 @@ impl From<TreeLoadError> for RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Capability, Kind, Scope};
 
     #[test]
     fn each_page_operation_has_one_registry_name() {

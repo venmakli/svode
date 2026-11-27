@@ -19,7 +19,7 @@ use svode_core::index::resolver::SpaceStatus;
 use svode_core::project::registry;
 use svode_core::system_path::user_facing_path;
 
-const CAPABILITIES: &[Capability] = &[Capability::Pages];
+const CAPABILITIES: &[Capability] = &[Capability::Pages, Capability::Collections];
 
 pub(crate) struct LocalRuntime<'a> {
     pub(crate) app: &'a AppHandle,
