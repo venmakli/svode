@@ -282,7 +282,7 @@ impl GitHost for DesktopGitHost {
             repository: repository.to_string_lossy().into_owned(),
             active,
             background,
-            report: report.cloned(),
+            report: report.cloned().map(Box::new),
             error: error.cloned(),
             synced_at,
         });
@@ -300,7 +300,7 @@ impl GitHost for DesktopGitHost {
                 space_path: repository.to_string_lossy().into_owned(),
                 child_head: child_head.to_owned(),
                 child: "published",
-                parent: parent.cloned(),
+                parent: parent.cloned().map(Box::new),
             }
         });
     }

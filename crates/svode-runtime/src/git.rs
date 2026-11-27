@@ -213,7 +213,7 @@ pub enum GitSignal {
         repository: String,
         active: bool,
         background: bool,
-        report: Option<flow::SyncReport>,
+        report: Option<Box<flow::SyncReport>>,
         error: Option<SharedError>,
         synced_at: Option<u64>,
     },
@@ -223,7 +223,7 @@ pub enum GitSignal {
         space_path: String,
         child_head: String,
         child: &'static str,
-        parent: Option<flow::ParentPublication>,
+        parent: Option<Box<flow::ParentPublication>>,
     },
     #[serde(rename = "space:dirty")]
     SpaceDirty { space: String, affects_tree: bool },
