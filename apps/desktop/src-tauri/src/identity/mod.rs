@@ -6,39 +6,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use svode_runtime::git::{
+    GitIdentity, GlobalIdentityResult, IdentityFieldSources, RepoIdentityResult,
+};
 
 use crate::AppError;
 use svode_core::git::cli::GitCli;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitIdentity {
-    pub name: String,
-    pub email: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdentityFieldSources {
-    pub name: &'static str,
-    pub email: &'static str,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GlobalIdentityResult {
-    pub global: Option<GitIdentity>,
-    pub source: &'static str,
-    pub fingerprint: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GlobalIdentityMutationResult {
-    pub status: &'static str,
-    pub canonical: GlobalIdentityResult,
-}
 
 #[derive(Default)]
 pub struct IdentityState {
@@ -53,29 +26,6 @@ impl IdentityState {
     pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.mutation_lock.lock().await
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RepoIdentityResult {
-    pub local: Option<GitIdentity>,
-    pub local_name: Option<String>,
-    pub local_email: Option<String>,
-    pub effective: Option<GitIdentity>,
-    pub field_sources: IdentityFieldSources,
-    pub source: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FanoutPreviewEntry {
-    pub space_path: String,
-    pub space_name: String,
-    pub current_local: Option<GitIdentity>,
-    pub current_effective: Option<GitIdentity>,
-    pub source: &'static str,
-    pub field_sources: IdentityFieldSources,
-    pub will_replace: bool,
 }
 
 fn email_regex() -> &'static Regex {

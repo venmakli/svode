@@ -1,26 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 use super::{GitState, require_cli};
 use crate::AppError;
 use svode_core::git::access::RepositoryAccessBlocker;
 use svode_core::git::access::RepositoryAccessObserver;
 use svode_core::git::cli::GitCli;
+use svode_runtime::git::{GitSignal, RepositoryAccessOperations};
+use svode_runtime::signals::Signal;
 
 pub use svode_core::git::access::{
     RepositoryAccessSnapshot, RepositoryAccessStatus, RoutineClaimResult,
 };
-
-const REPOSITORY_ACCESS_CHANGED_EVENT: &str = "git:repository-access-changed";
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RepositoryAccessChangedPayload<'a> {
-    repository_id: &'a str,
-}
 
 pub struct RepositoryAccessState(svode_core::git::access::RepositoryAccessState);
 
@@ -146,40 +139,6 @@ impl RepositoryAccessState {
     }
 }
 
-#[tauri::command]
-pub async fn repository_access_get(
-    app: AppHandle,
-    space_path: String,
-    git_state: State<'_, GitState>,
-    access_state: State<'_, RepositoryAccessState>,
-) -> Result<RepositoryAccessSnapshot, AppError> {
-    let cli = require_cli(&git_state)?;
-    let store_path = access_store_path(&app)?;
-    access_state
-        .snapshot(&cli, Path::new(&space_path), &store_path)
-        .await
-}
-
-#[tauri::command]
-pub async fn repository_access_verify(
-    app: AppHandle,
-    space_path: String,
-    git_state: State<'_, GitState>,
-    access_state: State<'_, RepositoryAccessState>,
-) -> Result<RepositoryAccessSnapshot, AppError> {
-    run_verification_command(app, space_path, git_state, access_state, false).await
-}
-
-#[tauri::command]
-pub async fn repository_access_activate(
-    app: AppHandle,
-    space_path: String,
-    git_state: State<'_, GitState>,
-    access_state: State<'_, RepositoryAccessState>,
-) -> Result<RepositoryAccessSnapshot, AppError> {
-    run_verification_command(app, space_path, git_state, access_state, true).await
-}
-
 async fn run_verification_command(
     app: AppHandle,
     space_path: String,
@@ -224,15 +183,10 @@ async fn run_verification_command(
 }
 
 pub(crate) fn emit_repository_access_changed(app: &AppHandle, repository_id: &str) {
-    if let Err(error) = app.emit(
-        REPOSITORY_ACCESS_CHANGED_EVENT,
-        RepositoryAccessChangedPayload { repository_id },
-    ) {
-        tracing::warn!(
-            repository_id,
-            "failed to emit repository access invalidation: {error}"
-        );
-    }
+    app.state::<crate::runtime::RuntimeSignals>()
+        .publish(&Signal::Git(GitSignal::RepositoryAccessChanged {
+            repository_id: repository_id.to_owned(),
+        }));
 }
 
 pub async fn require_repository_mutation(
@@ -514,5 +468,41 @@ mod tests {
             error,
             AppError::RepositoryAccessDenied { ref reason, .. } if reason == "mutation_plan_changed"
         ));
+    }
+}
+
+impl RepositoryAccessOperations for crate::runtime::LocalRuntime<'_> {
+    async fn repository_access_get(
+        &self,
+        space_path: String,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        let app = self.app.clone();
+        let git_state = self.app.state::<GitState>();
+        let access_state = self.app.state::<RepositoryAccessState>();
+        let cli = require_cli(&git_state)?;
+        let store_path = access_store_path(&app)?;
+        access_state
+            .snapshot(&cli, Path::new(&space_path), &store_path)
+            .await
+    }
+
+    async fn repository_access_verify(
+        &self,
+        space_path: String,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        let app = self.app.clone();
+        let git_state = self.app.state::<GitState>();
+        let access_state = self.app.state::<RepositoryAccessState>();
+        run_verification_command(app, space_path, git_state, access_state, false).await
+    }
+
+    async fn repository_access_activate(
+        &self,
+        space_path: String,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        let app = self.app.clone();
+        let git_state = self.app.state::<GitState>();
+        let access_state = self.app.state::<RepositoryAccessState>();
+        run_verification_command(app, space_path, git_state, access_state, true).await
     }
 }

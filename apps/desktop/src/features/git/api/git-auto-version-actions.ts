@@ -7,8 +7,8 @@ import { useGitStore, type GitSyncStop } from "../model";
 import { gitBranchErrorMessage } from "./git-branch-error";
 
 /** Keep the commit stop of each repository in step with its automatic versions. */
-export function listenAutoVersionOutcomes() {
-  return listenGitAutoVersion(recordAutoVersionOutcome);
+export function listenAutoVersionOutcomes(projectPath: string) {
+  return listenGitAutoVersion(projectPath, recordAutoVersionOutcome);
 }
 
 export function recordAutoVersionOutcome(event: {

@@ -137,37 +137,33 @@ export function useSpaceSettingsGit({
     if (!open || !spacePath) return;
     setCustomChosen(false);
     let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    // Commits during a reload share one reload after it.
+    const reload = coalesceByKey(loadGitInfo);
+    const ready = listenGitCommitted(spacePath, () => {
+      if (!cancelled) void reload(spacePath);
+    })
+      .then((nextUnlisten) => {
+        if (cancelled) nextUnlisten();
+        else unlisten = nextUnlisten;
+      })
+      .catch((error: unknown) => {
+        console.warn("Failed to subscribe to Git settings changes:", error);
+      });
     const preload = window.setTimeout(() => {
-      void Promise.all([loadGitConfig(), loadGitInfo()]).then(() => {
+      void ready.then(async () => {
+        if (cancelled) return;
+        await Promise.all([loadGitConfig(), reload(spacePath)]);
         if (!cancelled) setLoaded(true);
       });
     }, 0);
     return () => {
       cancelled = true;
       window.clearTimeout(preload);
+      if (unlisten) unlisten();
       gitInfoGenerationRef.current += 1;
     };
   }, [open, spacePath, loadGitConfig, loadGitInfo]);
-
-  useEffect(() => {
-    if (!open || !spacePath) return;
-    let unlisten: (() => void) | null = null;
-    let cancelled = false;
-    // Commits during a reload share one reload after it.
-    const reload = coalesceByKey(loadGitInfo);
-    listenGitCommitted((event) => {
-      if (cancelled) return;
-      if (event.payload.spacePath !== spacePath) return;
-      void reload(spacePath);
-    }).then((nextUnlisten) => {
-      if (cancelled) nextUnlisten();
-      else unlisten = nextUnlisten;
-    });
-    return () => {
-      cancelled = true;
-      if (unlisten) unlisten();
-    };
-  }, [open, spacePath, loadGitInfo]);
 
   async function applyRemote(newUrl: string) {
     setApplyingRemote(true);

@@ -1,5 +1,9 @@
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
 import type { SpaceStatusDto } from "@/platform/space/space-types";
+import type {
+  PublicationStatusDto,
+  SyncResultDto,
+} from "@/platform/git/git-types";
 import { invokeRuntime } from "./client";
 
 export type FileSignalName = "file:created" | "file:changed" | "file:deleted";
@@ -85,7 +89,42 @@ export interface AgentContextInvalidationSignal {
   paths: string[];
 }
 
+type ProjectGitOutcome =
+  | {
+      name: "git:auto-version";
+      payload: { repository: string; error: unknown };
+    }
+  | {
+      name: "git:publication";
+      payload: PublicationStatusDto & { spacePath: string };
+    }
+  | {
+      name: "git:sync-state";
+      payload: {
+        repository: string;
+        active: boolean;
+        /** No person started the operation: it shows no progress. */
+        background?: boolean;
+        report: SyncResultDto | null;
+        error: unknown;
+        syncedAt?: number | null;
+      };
+    };
+
+export type ProjectGitSignal = ProjectGitOutcome & {
+  payload: { projectPath: string };
+};
+
 type RuntimeSignal =
+  | ProjectGitSignal
+  | { name: "git-identity:global-changed"; payload: null }
+  | { name: "git:committed"; payload: { spacePath: string; repoPath: string } }
+  | { name: "git:repository-access-changed"; payload: { repositoryId: string } }
+  | { name: "space:dirty"; payload: { space: string; affectsTree: boolean } }
+  | {
+      name: "space:synced";
+      payload: { projectPath: string; spaceId: string | null };
+    }
   | ProjectSpacesSignal
   | { name: "projects:changed"; payload: null }
   | { name: FileSignalName; payload: FileSignal }
@@ -117,7 +156,7 @@ class RuntimeSignals {
   private watching = new Set<string>();
   private observing = new Map<string, number>();
 
-  private connect(): Promise<number> {
+  connect(): Promise<number> {
     if (this.connection) return this.connection;
     const channel = new NativeChannel<RuntimeSignal>((signal) => {
       for (const listener of this.listeners) {
@@ -283,19 +322,27 @@ export async function listenFileSignal(
   handler: (payload: FileSignal) => void,
   space?: string,
 ): Promise<() => void> {
-  const client = runtimeSignals();
-  const unlisten = client.listen((signal) => {
+  return listenSpaceWatchSignal((signal) => {
     if (signal.name !== name) return;
     if (space && signal.payload.space && signal.payload.space !== space) return;
     handler(signal.payload);
-  });
-  if (space) {
-    void client
-      .observeSpace(space, true)
-      .catch((error) =>
-        console.warn("Failed to observe Space file changes:", error),
-      );
-  }
+  }, space);
+}
+
+export function runtimeSignalConnection(): Promise<number> {
+  return runtimeSignals().connect();
+}
+
+export async function listenSpaceWatchSignal(
+  listener: SignalListener,
+  space?: string,
+): Promise<() => void> {
+  const client = runtimeSignals();
+  const unlisten = client.listen(listener);
+  const observing = space ? client.observeSpace(space, true) : undefined;
+  const interest = observing?.catch((error) =>
+    console.warn("Failed to observe Space changes:", error),
+  );
   const release = () => {
     if (space) {
       void client
@@ -307,6 +354,7 @@ export async function listenFileSignal(
   };
   try {
     const stop = await unlisten;
+    await interest;
     return () => {
       stop();
       release();

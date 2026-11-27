@@ -1,7 +1,5 @@
-import { invokeCommand } from "@/platform/native/invoke";
-import { listen, type UnlistenFn } from "@/platform/native/events";
-
-const GLOBAL_IDENTITY_CHANGED_EVENT = "git-identity:global-changed";
+import { invokeRuntime } from "@/platform/runtime/client";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 
 export interface GitIdentityDto {
   name: string;
@@ -71,13 +69,13 @@ export interface SaveGlobalIdentityInputDto extends Record<string, unknown> {
 }
 
 export function getGlobalIdentity(): Promise<GlobalIdentityResultDto> {
-  return invokeCommand<GlobalIdentityResultDto>("get_git_identity");
+  return invokeRuntime<GlobalIdentityResultDto>("get_git_identity");
 }
 
 export function saveGlobalIdentity(
   input: SaveGlobalIdentityInputDto,
 ): Promise<GlobalIdentityMutationResultDto> {
-  return invokeCommand<GlobalIdentityMutationResultDto>(
+  return invokeRuntime<GlobalIdentityMutationResultDto>(
     "set_git_identity",
     input,
   );
@@ -85,14 +83,16 @@ export function saveGlobalIdentity(
 
 export function listenGlobalIdentityChanged(
   handler: () => void,
-): Promise<UnlistenFn> {
-  return listen<void>(GLOBAL_IDENTITY_CHANGED_EVENT, () => handler());
+): Promise<() => void> {
+  return listenScopedSignal({ kind: "host" }, (signal) => {
+    if (signal.name === "git-identity:global-changed") handler();
+  });
 }
 
 export function getRepoIdentity(
   repoPath: string,
 ): Promise<RepoIdentityResultDto> {
-  return invokeCommand<RepoIdentityResultDto>("get_repo_identity", {
+  return invokeRuntime<RepoIdentityResultDto>("get_repo_identity", {
     repoPath,
   });
 }
@@ -100,7 +100,7 @@ export function getRepoIdentity(
 export function getProjectFanoutPreview(
   rootPath: string,
 ): Promise<FanoutPreviewEntryDto[]> {
-  return invokeCommand<FanoutPreviewEntryDto[]>("get_project_fanout_preview", {
+  return invokeRuntime<FanoutPreviewEntryDto[]>("get_project_fanout_preview", {
     rootPath,
   });
 }
@@ -108,11 +108,11 @@ export function getProjectFanoutPreview(
 export function saveRepoIdentity(
   input: SaveRepoIdentityInputDto,
 ): Promise<void> {
-  return invokeCommand<void>("set_repo_identity", input);
+  return invokeRuntime<void>("set_repo_identity", input);
 }
 
 export function saveProjectIdentity(
   input: SaveProjectIdentityInputDto,
 ): Promise<void> {
-  return invokeCommand<void>("set_project_identity", input);
+  return invokeRuntime<void>("set_project_identity", input);
 }

@@ -333,6 +333,8 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
     const triggers: unknown[] = [];
     mockNativeIpc(
       async (command, args) => {
+        if (command === "subscribe_git_transfer") return 1;
+        if (command === "unsubscribe_git_transfer") return null;
         if (command === "git_sync_trigger") {
           triggers.push(args);
           return (args as { trigger: string }).trigger === "focused"

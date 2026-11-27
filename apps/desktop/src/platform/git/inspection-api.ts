@@ -1,4 +1,4 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 
 export interface WorkingTreeItemDto {
   path: string;
@@ -27,7 +27,7 @@ export function getWorkingTreeItem(
   generation: string,
   scope: { kind: "file" | "directory" | "repository"; path: string },
 ) {
-  return invokeCommand<WorkingTreeItemDto>("git_working_tree_item", {
+  return invokeRuntime<WorkingTreeItemDto>("git_working_tree_item", {
     spacePath,
     path,
     generation,
@@ -47,7 +47,7 @@ export function getInspectionStats(
   generation: string,
   scope: { kind: "file" | "directory" | "repository"; path: string },
 ) {
-  return invokeCommand<{ generation: string; items: InspectionItemStatsDto[] }>(
+  return invokeRuntime<{ generation: string; items: InspectionItemStatsDto[] }>(
     "git_inspection_stats",
     { spacePath, paths, generation, scope },
   );

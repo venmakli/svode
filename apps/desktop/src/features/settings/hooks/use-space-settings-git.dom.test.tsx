@@ -35,7 +35,8 @@ test("ten commits during a Git settings reload give one following reload", async
     { shouldMockEvents: true },
   );
   const { useSpaceSettingsGit } = await import("./use-space-settings-git");
-  const { emit } = await import("@/platform/native/events");
+  const { emitNativeTestEvent: emit } =
+    await import("@/platform/native/testing");
   function Harness() {
     useSpaceSettingsGit({
       open: true,

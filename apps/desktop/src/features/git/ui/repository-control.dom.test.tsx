@@ -550,7 +550,8 @@ if (!isolatedProcess) {
       await import("./repository-access-summary");
     const { repositoryAccessOwner } =
       await import("../model/repository-access-owner");
-    const { emit } = await import("@/platform/native/events");
+    const { emitNativeTestEvent: emit } =
+      await import("@/platform/native/testing");
     const root = createRoot(dom.window.document.getElementById("app")!);
     const repo: RepoFixture = { ...defaultRepo };
     let status: AccessStatus | "checking" = "unknown";

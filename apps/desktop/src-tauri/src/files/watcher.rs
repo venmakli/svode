@@ -453,10 +453,11 @@ fn process_published_events(
         crate::git::auto_versions::touched(app, space_root);
     }
     if any_dirty {
-        let _ = app.emit(
-            "space:dirty",
-            serde_json::json!({ "space": space, "affectsTree": any_tree_changed }),
-        );
+        app.state::<crate::runtime::RuntimeSignals>()
+            .publish(&Signal::Git(svode_runtime::git::GitSignal::SpaceDirty {
+                space: space.to_owned(),
+                affects_tree: any_tree_changed,
+            }));
     }
     if any_assets_changed {
         let _ = app.emit(

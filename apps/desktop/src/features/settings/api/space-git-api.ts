@@ -102,7 +102,8 @@ export function setSettingsGitUserPolicy(
 }
 
 export function listenGitCommitted(
+  spacePath: string,
   handler: SettingsEventCallback<GitCommittedEvent>,
 ): Promise<SettingsUnlistenFn> {
-  return listenPlatformGitCommitted(handler);
+  return listenPlatformGitCommitted(spacePath, handler);
 }

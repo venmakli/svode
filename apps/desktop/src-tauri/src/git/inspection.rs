@@ -1,13 +1,15 @@
 use std::{io::Read, path::Path};
 
-use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::Manager;
 
 use super::{GitState, require_cli};
 use crate::AppError;
 use svode_core::git::cli::GitCli;
 use svode_core::git::path::{RootMode, contained_file, normalize_repo_relative};
 use svode_core::storage::policy::check_lfs_filters;
+use svode_runtime::git::{
+    GitWorkingTreeOperations, InspectionScope, InspectionScopeKind, WorkingTreeItem,
+};
 
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -16,44 +18,13 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 /// content or lines than a text diff shows anyway.
 const PATCH_BYTES: usize = 2 * MAX_BYTES + 64 * 1024;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkingTreeItem {
-    path: String,
-    generation: String,
-    state: &'static str,
-    before: Option<String>,
-    after: Option<String>,
-    previous_path: Option<String>,
-    title: Option<String>,
-    before_bytes: usize,
-    after_bytes: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InspectionScope {
-    kind: ScopeKind,
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ScopeKind {
-    File,
-    Directory,
-    Repository,
-}
-
-impl InspectionScope {
-    pub(crate) fn contains(&self, path: &str) -> Result<bool, AppError> {
-        let root = normalize_repo_relative(&self.path, RootMode::Allow)?;
-        Ok(match self.kind {
-            ScopeKind::File => root != "." && path == root,
-            ScopeKind::Directory => root == "." || path.starts_with(&format!("{root}/")),
-            ScopeKind::Repository => root == ".",
-        })
-    }
+pub(super) fn scope_contains(scope: &InspectionScope, path: &str) -> Result<bool, AppError> {
+    let root = normalize_repo_relative(&scope.path, RootMode::Allow)?;
+    Ok(match scope.kind {
+        InspectionScopeKind::File => root != "." && path == root,
+        InspectionScopeKind::Directory => root == "." || path.starts_with(&format!("{root}/")),
+        InspectionScopeKind::Repository => root == ".",
+    })
 }
 
 async fn bounded_git(
@@ -85,7 +56,7 @@ pub(crate) async fn read_scoped_item(
     if generation.len() > 256
         || scope
             .as_ref()
-            .is_some_and(|scope| !scope.contains(&path).unwrap_or(false))
+            .is_some_and(|scope| !scope_contains(scope, &path).unwrap_or(false))
     {
         return Err(AppError::PathNotAccessible(
             "Source leaves inspection scope".into(),
@@ -186,7 +157,7 @@ pub(crate) async fn read_scoped_item(
                 let local = local.to_string_lossy().replace('\\', "/");
                 if scope
                     .as_ref()
-                    .is_none_or(|scope| scope.contains(&local).unwrap_or(false))
+                    .is_none_or(|scope| scope_contains(scope, &local).unwrap_or(false))
                 {
                     contained_file(space, &local)?;
                     result.previous_path = Some(local);
@@ -483,20 +454,22 @@ pub(crate) fn is_binary_format(path: &str) -> bool {
     )
 }
 
-#[tauri::command]
-pub async fn git_working_tree_item(
-    state: State<'_, GitState>,
-    space_path: String,
-    path: String,
-    generation: String,
-    scope: Option<InspectionScope>,
-) -> Result<WorkingTreeItem, AppError> {
-    read_scoped_item(
-        &require_cli(&state)?,
-        Path::new(&space_path),
-        &path,
-        generation,
-        scope,
-    )
-    .await
+impl GitWorkingTreeOperations for crate::runtime::LocalRuntime<'_> {
+    async fn git_working_tree_item(
+        &self,
+        space_path: String,
+        path: String,
+        generation: String,
+        scope: Option<InspectionScope>,
+    ) -> Result<WorkingTreeItem, AppError> {
+        let state = self.app.state::<GitState>();
+        read_scoped_item(
+            &require_cli(&state)?,
+            Path::new(&space_path),
+            &path,
+            generation,
+            scope,
+        )
+        .await
+    }
 }

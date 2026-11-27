@@ -8,6 +8,7 @@ pub mod attachments;
 pub mod collections;
 pub mod device_agents;
 pub mod error;
+pub mod git;
 pub mod index;
 pub mod pages;
 pub mod projects;
@@ -54,6 +55,7 @@ pub enum Capability {
     Actors,
     Routines,
     Projects,
+    Git,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,7 @@ pub enum Address<'a> {
         project: Option<&'a str>,
     },
     Host,
+    SpaceSet(&'a [String]),
     ReleaseSpace,
     DocumentPair {
         source: &'a str,
@@ -147,6 +150,7 @@ register_operations! {
     agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
     routines: [RoutineOperations],
     projects: [ProjectOperations, CloneSpaceOperation],
+    git: [GitTransferOperations, GitOperations, RepositoryAccessOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
     apps: [AppOperations],
     attachments: [AttachmentOperations],
     device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],

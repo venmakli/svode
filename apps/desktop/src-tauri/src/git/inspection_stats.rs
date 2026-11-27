@@ -1,15 +1,17 @@
 use std::{collections::BTreeMap, io::Read, path::Path};
 
-use serde::Serialize;
-use tauri::State;
+use tauri::Manager;
 
 use svode_core::git::cli::{GitCli, read_bounded};
 use svode_core::git::ops;
 use svode_core::git::path::contained_file;
+use svode_runtime::git::{
+    GitInspectionStatsOperations, InspectionScope, InspectionStats, ItemStats,
+};
 
 use super::{
     GitState,
-    inspection::{InspectionScope, is_binary_format},
+    inspection::{is_binary_format, scope_contains},
     require_cli,
 };
 use crate::{
@@ -22,20 +24,6 @@ use crate::{
 /// the Windows command line limit of 32 767 characters.
 const MAX_FILES: usize = 50;
 const MAX_BYTES: usize = 512 * 1024;
-
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ItemStats {
-    path: String,
-    additions: Option<usize>,
-    deletions: Option<usize>,
-}
-
-#[derive(Serialize)]
-pub struct InspectionStats {
-    generation: String,
-    items: Vec<ItemStats>,
-}
 
 async fn git(cli: &GitCli, space: &Path, args: &[&str]) -> Result<Vec<u8>, AppError> {
     let (ok, bytes) = read_bounded(cli, space, args, MAX_BYTES).await?;
@@ -60,7 +48,9 @@ pub(crate) async fn read_stats(
         ));
     }
     for path in &paths {
-        if normalize_repo_relative(path, RootMode::Reject)? != *path || !scope.contains(path)? {
+        if normalize_repo_relative(path, RootMode::Reject)? != *path
+            || !scope_contains(&scope, path)?
+        {
             return Err(AppError::PathNotAccessible(
                 "Source leaves inspection scope".into(),
             ));
@@ -214,20 +204,22 @@ fn has_nested_repository(space: &Path, path: &str) -> bool {
     false
 }
 
-#[tauri::command]
-pub async fn git_inspection_stats(
-    state: State<'_, GitState>,
-    space_path: String,
-    paths: Vec<String>,
-    generation: String,
-    scope: InspectionScope,
-) -> Result<InspectionStats, AppError> {
-    read_stats(
-        &require_cli(&state)?,
-        Path::new(&space_path),
-        paths,
-        generation,
-        scope,
-    )
-    .await
+impl GitInspectionStatsOperations for crate::runtime::LocalRuntime<'_> {
+    async fn git_inspection_stats(
+        &self,
+        space_path: String,
+        paths: Vec<String>,
+        generation: String,
+        scope: InspectionScope,
+    ) -> Result<InspectionStats, AppError> {
+        let state = self.app.state::<GitState>();
+        read_stats(
+            &require_cli(&state)?,
+            Path::new(&space_path),
+            paths,
+            generation,
+            scope,
+        )
+        .await
+    }
 }

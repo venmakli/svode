@@ -1,6 +1,7 @@
 import {
   listenFileSignal,
   listenScopedSignal,
+  listenSpaceWatchSignal,
   updateSpaceWatch,
 } from "@/platform/runtime/signals";
 import type { VariableSourceDto } from "@/platform/settings/app-variables-api";
@@ -408,9 +409,16 @@ export function listenSpaceFileEvent(
 }
 
 export function listenSpaceDirty(
-  handler: EventCallback<SpaceDirtyEventDto>,
+  handler: (event: { payload: SpaceDirtyEventDto }) => void,
+  space?: string,
 ): Promise<UnlistenFn> {
-  return listen<SpaceDirtyEventDto>("space:dirty", handler);
+  return listenSpaceWatchSignal((signal) => {
+    if (
+      signal.name === "space:dirty" &&
+      (!space || signal.payload.space === space)
+    )
+      handler({ payload: signal.payload });
+  }, space);
 }
 
 export function reindexProject(projectPath: string): Promise<void> {

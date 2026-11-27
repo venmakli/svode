@@ -11,12 +11,12 @@ import { toGitStatus, toSyncResult } from "./git-mappers";
 import { recordSyncPublication } from "./git-publication-actions";
 import { recordPublicationStop, recordSyncStop } from "./git-sync-stop-actions";
 
-export function listenGitOperationOutcomes() {
-  return listenGitSyncState(recordGitOperationOutcome);
+export function listenGitOperationOutcomes(projectPath: string) {
+  return listenGitSyncState(projectPath, recordGitOperationOutcome);
 }
 
 export function recordGitOperationOutcome(
-  event: Parameters<Parameters<typeof listenGitSyncState>[0]>[0],
+  event: Parameters<Parameters<typeof listenGitSyncState>[1]>[0],
 ) {
   const git = useGitStore.getState();
   const path = event.repository;

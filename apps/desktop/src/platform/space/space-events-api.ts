@@ -5,19 +5,26 @@ import {
   type ContentRelocationDto,
   type ContentRelocationSignal,
 } from "@/platform/runtime/signals";
-import { listen, type UnlistenFn } from "@/platform/native/events";
+import type { UnlistenFn } from "@/platform/native/events";
 
 export interface SpaceSyncedEventDto {
-  projectPath?: string;
-  spacePath?: string;
-  path?: string;
+  projectPath: string;
+  spaceId: string | null;
 }
 
 export function listenSpaceSynced(
+  projectPath: string,
   handler: (payload: SpaceSyncedEventDto) => void,
 ): Promise<UnlistenFn> {
-  return listen<SpaceSyncedEventDto>("space:synced", (event) =>
-    handler(event.payload),
+  return listenScopedSignal(
+    { kind: "project", project: projectPath },
+    (signal) => {
+      if (
+        signal.name === "space:synced" &&
+        signal.payload.projectPath === projectPath
+      )
+        handler(signal.payload);
+    },
   );
 }
 

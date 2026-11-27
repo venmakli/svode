@@ -1,9 +1,10 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime, openRuntimeStream } from "@/platform/runtime/client";
 import {
-  listen,
-  type EventCallback,
-  type UnlistenFn,
-} from "@/platform/native/events";
+  listenScopedSignal,
+  listenSpaceWatchSignal,
+  runtimeSignalConnection,
+  type ProjectGitSignal,
+} from "@/platform/runtime/signals";
 import type {
   GitConflictFileDto,
   GitFileResolutionDto,
@@ -65,38 +66,38 @@ export interface GitCommittedEventDto {
 }
 
 export function checkGitAvailability(): Promise<GitAvailabilityDto> {
-  return invokeCommand<GitAvailabilityDto>("git_check_availability");
+  return invokeRuntime<GitAvailabilityDto>("git_check_availability");
 }
 
 export function getGitStatus(
   spacePath: string,
   remoteCounts = false,
 ): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_status", { spacePath, remoteCounts });
+  return invokeRuntime<GitStatusDto>("git_status", { spacePath, remoteCounts });
 }
 
 /** The sync result an unfinished Git operation would give, without syncing. */
 export function getGitSyncPreflight(
   spacePath: string,
 ): Promise<SyncResultDto | null> {
-  return invokeCommand<SyncResultDto | null>("git_sync_preflight", {
+  return invokeRuntime<SyncResultDto | null>("git_sync_preflight", {
     spacePath,
   });
 }
 
 export function fetchGitStatus(spacePath: string): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_fetch_status", { spacePath });
+  return invokeRuntime<GitStatusDto>("git_fetch_status", { spacePath });
 }
 
 export function pushGit(spacePath: string): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_push", { spacePath });
+  return invokeRuntime<GitStatusDto>("git_push", { spacePath });
 }
 
 export function syncGit(
   spacePath: string,
   background = false,
 ): Promise<SyncResultDto> {
-  return invokeCommand<SyncResultDto>("git_sync", { spacePath, background });
+  return invokeRuntime<SyncResultDto>("git_sync", { spacePath, background });
 }
 
 /**
@@ -108,7 +109,7 @@ export function triggerGitSync(input: {
   spacePath: string;
   trigger: "opened" | "focused" | "committed";
 }): Promise<GitStatusDto | null> {
-  return invokeCommand<GitStatusDto | null>("git_sync_trigger", input);
+  return invokeRuntime<GitStatusDto | null>("git_sync_trigger", input);
 }
 
 /**
@@ -116,7 +117,7 @@ export function triggerGitSync(input: {
  * device, in milliseconds since the Unix epoch.
  */
 export function getGitLastSynced(spacePath: string): Promise<number | null> {
-  return invokeCommand<number | null>("git_last_synced", { spacePath });
+  return invokeRuntime<number | null>("git_last_synced", { spacePath });
 }
 
 /** Publish the shown Spaces that still block the project, then sync it. */
@@ -124,7 +125,7 @@ export function publishGitSpaces(input: {
   projectPath: string;
   spaces: string[];
 }): Promise<SpacesPublicationDto> {
-  return invokeCommand<SpacesPublicationDto>("git_publish_spaces", input);
+  return invokeRuntime<SpacesPublicationDto>("git_publish_spaces", input);
 }
 
 export function saveGitHttpCredentials(input: {
@@ -132,7 +133,7 @@ export function saveGitHttpCredentials(input: {
   username: string;
   password: string;
 }): Promise<void> {
-  return invokeCommand<void>("git_save_http_credentials", input);
+  return invokeRuntime<void>("git_save_http_credentials", input);
 }
 
 export function commitGitFile(input: {
@@ -140,7 +141,7 @@ export function commitGitFile(input: {
   spacePath: string;
   filePath: string;
 }): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_commit_file", {
+  return invokeRuntime<GitStatusDto>("git_commit_file", {
     projectPath: input.projectPath ?? null,
     spacePath: input.spacePath,
     filePath: input.filePath,
@@ -151,7 +152,7 @@ export function commitGitAll(input: {
   projectPath?: string | null;
   spacePath: string;
 }): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_commit_all", {
+  return invokeRuntime<GitStatusDto>("git_commit_all", {
     projectPath: input.projectPath ?? null,
     spacePath: input.spacePath,
   }).catch(rethrowGitSaveError);
@@ -162,7 +163,7 @@ export function commitGitPaths(input: {
   spacePath: string;
   filePaths: string[];
 }): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_commit_paths", {
+  return invokeRuntime<GitStatusDto>("git_commit_paths", {
     projectPath: input.projectPath ?? null,
     spacePath: input.spacePath,
     filePaths: input.filePaths,
@@ -173,7 +174,7 @@ export function continueGitResolve(input: {
   spacePath: string;
   paths: string[];
 }): Promise<SyncResultDto> {
-  return invokeCommand<SyncResultDto>("git_resolve_continue", input);
+  return invokeRuntime<SyncResultDto>("git_resolve_continue", input);
 }
 
 /**
@@ -185,7 +186,7 @@ export function mergeGitServiceFiles(input: {
   spacePath: string;
   paths?: string[] | null;
 }): Promise<SyncResultDto> {
-  return invokeCommand<SyncResultDto>("git_merge_service_files", {
+  return invokeRuntime<SyncResultDto>("git_merge_service_files", {
     spacePath: input.spacePath,
     paths: input.paths ?? null,
   });
@@ -195,7 +196,7 @@ export function mergeGitServiceFiles(input: {
 export function getGitConflictKinds(
   spacePath: string,
 ): Promise<GitPathConflictDto[]> {
-  return invokeCommand<GitPathConflictDto[]>("git_conflict_kinds", {
+  return invokeRuntime<GitPathConflictDto[]>("git_conflict_kinds", {
     spacePath,
   });
 }
@@ -209,7 +210,7 @@ export function getGitUncommittedGroups(input: {
   spacePath: string;
   paths: string[];
 }): Promise<GitUncommittedGroupsDto> {
-  return invokeCommand<GitUncommittedGroupsDto>(
+  return invokeRuntime<GitUncommittedGroupsDto>(
     "git_uncommitted_groups",
     input,
   );
@@ -217,7 +218,7 @@ export function getGitUncommittedGroups(input: {
 
 /** The Git rules for agents, as the guide and the Svode skill state them. */
 export function getGitAgentRules(): Promise<string> {
-  return invokeCommand<string>("git_agent_rules");
+  return invokeRuntime<string>("git_agent_rules");
 }
 
 /** The conflicted file at `path` (relative to `spacePath`) with its places. */
@@ -225,7 +226,7 @@ export function getGitConflictFile(input: {
   spacePath: string;
   path: string;
 }): Promise<GitConflictFileDto> {
-  return invokeCommand<GitConflictFileDto>("git_conflict_file", input);
+  return invokeRuntime<GitConflictFileDto>("git_conflict_file", input);
 }
 
 /** Resolve a conflicted text file by the person's choice, then continue the merge. */
@@ -234,7 +235,7 @@ export function resolveGitConflictFile(input: {
   path: string;
   resolution: GitFileResolutionDto;
 }): Promise<SyncResultDto> {
-  return invokeCommand<SyncResultDto>("git_resolve_conflict_file", input);
+  return invokeRuntime<SyncResultDto>("git_resolve_conflict_file", input);
 }
 
 /**
@@ -246,7 +247,7 @@ export function getPageMerge(input: {
   spacePath: string;
   path: string;
 }): Promise<PageMergeDto> {
-  return invokeCommand<PageMergeDto>("git_page_merge", input);
+  return invokeRuntime<PageMergeDto>("git_page_merge", input);
 }
 
 /**
@@ -259,7 +260,7 @@ export function composePageMerge(input: {
   decisions: Record<string, PageMergeDecisionDto>;
   body: string;
 }): Promise<PageMergeResultDto> {
-  return invokeCommand<PageMergeResultDto>("git_compose_page_merge", input);
+  return invokeRuntime<PageMergeResultDto>("git_compose_page_merge", input);
 }
 
 /**
@@ -271,7 +272,7 @@ export function getGitConflictMarkerSize(input: {
   spacePath: string;
   path: string;
 }): Promise<number> {
-  return invokeCommand<number>("git_conflict_marker_size", input);
+  return invokeRuntime<number>("git_conflict_marker_size", input);
 }
 
 /**
@@ -286,12 +287,12 @@ export function getPageConflictBases(input: {
   content: string;
   markerSize: number;
 }): Promise<(string | null)[]> {
-  return invokeCommand<(string | null)[]>("git_page_conflict_bases", input);
+  return invokeRuntime<(string | null)[]>("git_page_conflict_bases", input);
 }
 
 /** Abandon the merge a sync stopped in; returns the status after it. */
 export function abortGitMerge(spacePath: string): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_merge_abort", { spacePath });
+  return invokeRuntime<GitStatusDto>("git_merge_abort", { spacePath });
 }
 
 /**
@@ -304,21 +305,21 @@ export function abortGitOperation(
   spacePath: string,
   expectedHead: string | null,
 ): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_operation_abort", {
+  return invokeRuntime<GitStatusDto>("git_operation_abort", {
     spacePath,
     expectedHead,
   });
 }
 
 export function publishGit(spacePath: string): Promise<GitStatusDto> {
-  return invokeCommand<GitStatusDto>("git_publish", { spacePath });
+  return invokeRuntime<GitStatusDto>("git_publish", { spacePath });
 }
 
 export function getGitUserPolicy(input: {
   spacePath: string;
   projectPath?: string | null;
 }): Promise<GitUserPolicyDto> {
-  return invokeCommand<GitUserPolicyDto>("git_get_user_policy", {
+  return invokeRuntime<GitUserPolicyDto>("git_get_user_policy", {
     spacePath: input.spacePath,
     projectPath: input.projectPath ?? null,
   });
@@ -329,7 +330,7 @@ export function setGitUserPolicy(input: {
   projectPath?: string | null;
   policy: GitUserPolicyDto;
 }): Promise<void> {
-  return invokeCommand<void>("git_set_user_policy", {
+  return invokeRuntime<void>("git_set_user_policy", {
     spacePath: input.spacePath,
     projectPath: input.projectPath ?? null,
     policy: input.policy,
@@ -337,52 +338,89 @@ export function setGitUserPolicy(input: {
 }
 
 export function getGitRemote(spacePath: string): Promise<string | null> {
-  return invokeCommand<string | null>("git_get_remote", { spacePath });
+  return invokeRuntime<string | null>("git_get_remote", { spacePath });
 }
 
 export function setGitRemote(
   input: SetGitRemoteInputDto,
 ): Promise<GitSetRemoteResultDto> {
-  return invokeCommand<GitSetRemoteResultDto>("git_set_remote", input);
+  return invokeRuntime<GitSetRemoteResultDto>("git_set_remote", input);
 }
 
 export function getSpaceGitType(
   input: GetSpaceGitTypeInputDto,
 ): Promise<SpaceGitTypeDto> {
-  return invokeCommand<SpaceGitTypeDto>("get_space_git_type", input);
+  return invokeRuntime<SpaceGitTypeDto>("get_space_git_type", input);
 }
 
 export function getGitSubmoduleUrl(
   input: GetGitSubmoduleUrlInputDto,
 ): Promise<string | null> {
-  return invokeCommand<string | null>("git_get_submodule_url", input);
+  return invokeRuntime<string | null>("git_get_submodule_url", input);
 }
 
 export function listenGitCommitted(
-  handler: EventCallback<GitCommittedEventDto>,
-): Promise<UnlistenFn> {
-  return listen<GitCommittedEventDto>("git:committed", handler);
+  spacePath: string,
+  handler: (event: { payload: GitCommittedEventDto }) => void,
+): Promise<() => void> {
+  return listenSpaceWatchSignal((signal) => {
+    if (
+      signal.name === "git:committed" &&
+      signal.payload.spacePath === spacePath
+    )
+      handler({ payload: signal.payload });
+  }, spacePath);
 }
 
-/** The progress of each transfer of file contents, per repository. */
-export function listenGitTransfer(
+type GitTransferFrame =
+  | { type: "snapshot"; position: number; items: GitTransferEventDto[] }
+  | { type: "update"; position: number; update: GitTransferEventDto };
+
+/** Follow foreground and background transfers of all repositories in the project. */
+export async function listenGitTransfer(
+  projectPath: string,
   handler: (event: GitTransferEventDto) => void,
-): Promise<UnlistenFn> {
-  return listen<GitTransferEventDto>("git:transfer", (event) =>
-    handler(event.payload),
+): Promise<() => void> {
+  const connectionId = await runtimeSignalConnection();
+  let active = true;
+  let position = -1;
+  const subscriptionId = await openRuntimeStream<number, GitTransferFrame>(
+    "subscribe_git_transfer",
+    { projectPath },
+    (frame) => {
+      if (!active || frame.position <= position) return;
+      position = frame.position;
+      if (frame.type === "snapshot") {
+        for (const item of frame.items) handler(item);
+      } else {
+        handler(frame.update);
+      }
+    },
+    connectionId,
   );
+  return () => {
+    if (!active) return;
+    active = false;
+    void invokeRuntime(
+      "unsubscribe_git_transfer",
+      { subscriptionId },
+      connectionId,
+    ).catch((error: unknown) =>
+      console.warn("Failed to release Git transfer subscription:", error),
+    );
+  };
 }
 
 export function getUnpushedCommits(
   spacePath: string,
 ): Promise<UnpushedCommitDto[]> {
-  return invokeCommand<UnpushedCommitDto[]>("git_unpushed_commits", {
+  return invokeRuntime<UnpushedCommitDto[]>("git_unpushed_commits", {
     spacePath,
   });
 }
 
 export function getGitPublicationStatus(spacePath: string) {
-  return invokeCommand<PublicationStatusDto | null>("git_publication_status", {
+  return invokeRuntime<PublicationStatusDto | null>("git_publication_status", {
     spacePath,
   });
 }
@@ -393,16 +431,33 @@ export function retryGitParent(input: {
   expectedParent: string;
   expectedTarget: string;
 }) {
-  return invokeCommand<PublicationStatusDto>("git_retry_parent", input);
+  return invokeRuntime<PublicationStatusDto>("git_retry_parent", input);
+}
+
+function listenGitProjectSignal(
+  projectPath: string,
+  handler: (signal: ProjectGitSignal) => void,
+) {
+  return listenScopedSignal(
+    { kind: "project", project: projectPath },
+    (signal) => {
+      switch (signal.name) {
+        case "git:publication":
+        case "git:auto-version":
+        case "git:sync-state":
+          if (signal.payload.projectPath === projectPath) handler(signal);
+      }
+    },
+  );
 }
 
 export function listenGitPublication(
+  projectPath: string,
   handler: (event: PublicationStatusDto & { spacePath: string }) => void,
 ) {
-  return listen<PublicationStatusDto & { spacePath: string }>(
-    "git:publication",
-    (event) => handler(event.payload),
-  );
+  return listenGitProjectSignal(projectPath, (signal) => {
+    if (signal.name === "git:publication") handler(signal.payload);
+  });
 }
 
 /**
@@ -411,11 +466,12 @@ export function listenGitPublication(
  * again.
  */
 export function listenGitAutoVersion(
+  projectPath: string,
   handler: (event: { repository: string; error: unknown }) => void,
 ) {
-  return listen<Parameters<typeof handler>[0]>("git:auto-version", (event) =>
-    handler(event.payload),
-  );
+  return listenGitProjectSignal(projectPath, (signal) => {
+    if (signal.name === "git:auto-version") handler(signal.payload);
+  });
 }
 
 /** Close open content groups: the one the user left, or all of the Spaces. */
@@ -423,13 +479,14 @@ export function closeGitVersionGroups(input: {
   spacePaths: string[];
   left?: string | null;
 }): Promise<void> {
-  return invokeCommand<void>("git_close_version_groups", {
+  return invokeRuntime<void>("git_close_version_groups", {
     spacePaths: input.spacePaths,
     left: input.left ?? null,
   });
 }
 
 export function listenGitSyncState(
+  projectPath: string,
   handler: (event: {
     repository: string;
     active: boolean;
@@ -441,7 +498,7 @@ export function listenGitSyncState(
     syncedAt?: number | null;
   }) => void,
 ) {
-  return listen<Parameters<typeof handler>[0]>("git:sync-state", (event) =>
-    handler(event.payload),
-  );
+  return listenGitProjectSignal(projectPath, (signal) => {
+    if (signal.name === "git:sync-state") handler(signal.payload);
+  });
 }

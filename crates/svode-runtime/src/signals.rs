@@ -4,6 +4,7 @@ use svode_core::index::resolver::SpaceStatus;
 use svode_core::routines::model::RoutineInvalidationPayload;
 use svode_tools::host::ContentRelocation;
 
+use crate::git::GitSignal;
 use crate::{Address, Capability};
 
 /// Declared interest in changes rooted at an issued project or Space.
@@ -176,6 +177,8 @@ pub enum Signal {
         name: &'static str,
         payload: AgentContextInvalidation,
     },
+
+    Git(GitSignal),
     File {
         name: FileChange,
         payload: FileSignal,
@@ -238,6 +241,8 @@ impl Signal {
             Self::DeviceAgents(_) => Capability::DeviceAgents,
             Self::Actors(_) => Capability::Actors,
             Self::AgentContext { .. } => Capability::AgentContext,
+
+            Self::Git(_) => Capability::Git,
         }
     }
 
@@ -260,6 +265,8 @@ impl Signal {
                 project: &payload.project_path,
                 space: &payload.space_path,
             },
+
+            Self::Git(signal) => signal.target(),
             Self::Project(signal) => match signal {
                 ProjectSignal::RegistryChanged(()) => SignalTarget::Host,
                 ProjectSignal::SpaceAdded { project_path, .. }

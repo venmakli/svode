@@ -1,11 +1,5 @@
-import { invokeCommand } from "@/platform/native/invoke";
-import {
-  listen,
-  type EventCallback,
-  type UnlistenFn,
-} from "@/platform/native/events";
-
-const REPOSITORY_ACCESS_CHANGED_EVENT = "git:repository-access-changed";
+import { invokeRuntime } from "@/platform/runtime/client";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 
 export type RepositoryAccessStatusDto =
   | "local"
@@ -62,7 +56,7 @@ export interface RepositoryAccessDeniedDto {
 export function activateRepositoryAccess(
   spacePath: string,
 ): Promise<RepositoryAccessSnapshotDto> {
-  return invokeCommand<RepositoryAccessSnapshotDto>(
+  return invokeRuntime<RepositoryAccessSnapshotDto>(
     "repository_access_activate",
     { spacePath },
   );
@@ -71,7 +65,7 @@ export function activateRepositoryAccess(
 export function getRepositoryAccess(
   spacePath: string,
 ): Promise<RepositoryAccessSnapshotDto> {
-  return invokeCommand<RepositoryAccessSnapshotDto>("repository_access_get", {
+  return invokeRuntime<RepositoryAccessSnapshotDto>("repository_access_get", {
     spacePath,
   });
 }
@@ -79,19 +73,19 @@ export function getRepositoryAccess(
 export function verifyRepositoryAccess(
   spacePath: string,
 ): Promise<RepositoryAccessSnapshotDto> {
-  return invokeCommand<RepositoryAccessSnapshotDto>(
+  return invokeRuntime<RepositoryAccessSnapshotDto>(
     "repository_access_verify",
     { spacePath },
   );
 }
 
 export function listenRepositoryAccessChanged(
-  handler: EventCallback<RepositoryAccessChangedEventDto>,
-): Promise<UnlistenFn> {
-  return listen<RepositoryAccessChangedEventDto>(
-    REPOSITORY_ACCESS_CHANGED_EVENT,
-    handler,
-  );
+  handler: (event: { payload: RepositoryAccessChangedEventDto }) => void,
+): Promise<() => void> {
+  return listenScopedSignal({ kind: "host" }, (signal) => {
+    if (signal.name === "git:repository-access-changed")
+      handler({ payload: signal.payload });
+  });
 }
 
 export function toRepositoryAccessDeniedDto(

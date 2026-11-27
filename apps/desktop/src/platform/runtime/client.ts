@@ -13,9 +13,10 @@ export function openRuntimeStream<TResult, TMessage>(
   operation: string,
   params: Record<string, unknown>,
   onMessage: (message: TMessage) => void,
+  connectionId?: number,
 ): Promise<TResult> {
   const channel = new NativeChannel<TMessage>(onMessage);
-  return invokeRuntimeCall(operation, params, { channel });
+  return invokeRuntimeCall(operation, params, { channel, connectionId });
 }
 
 async function invokeRuntimeCall<T>(

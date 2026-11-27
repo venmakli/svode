@@ -77,7 +77,10 @@ export async function getGitLastSyncedAt(spacePath: string): Promise<void> {
 }
 
 export function listenGitSyncCommits(
+  spacePath: string,
   handler: GitSyncCommitHandler,
 ): Promise<GitSyncUnlistenFn> {
-  return listenGitCommitted((event) => handler(event.payload.spacePath));
+  return listenGitCommitted(spacePath, (event) =>
+    handler(event.payload.spacePath),
+  );
 }

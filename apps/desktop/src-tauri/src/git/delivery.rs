@@ -3,11 +3,11 @@
 //! or a successful sync. Planning, locking, staging and publication stay in
 //! `svode_core::git`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::GitState;
 use super::access::{self, RepositoryAccessState};
@@ -18,22 +18,33 @@ use svode_core::git::host::{GitHost, HostFuture};
 use svode_core::git::operations::SharedError;
 use svode_core::git::transfer::{TransferObserver, TransferProgress};
 
-const EVENT_COMMITTED: &str = "git:committed";
-const EVENT_SYNC_STATE: &str = "git:sync-state";
-const EVENT_PUBLICATION: &str = "git:publication";
-const EVENT_TRANSFER: &str = "git:transfer";
+use svode_runtime::git::{GitSignal, GitTransferUpdate};
+use svode_runtime::signals::Signal;
 
-/// The commit event the Git indicators of `space` refresh on. A change of
-/// HEAD, refs or the index by a Git process outside Svode (a commit, reset or
-/// checkout of an agent or a terminal) announces itself the same way.
-pub(crate) fn emit_committed(app: &AppHandle, space: &Path, repository: &Path) {
-    let payload = CommittedPayload {
-        space_path: space.to_string_lossy().into_owned(),
-        repo_path: repository.to_string_lossy().into_owned(),
-    };
-    if let Err(error) = app.emit(EVENT_COMMITTED, payload) {
-        tracing::warn!("failed to emit {EVENT_COMMITTED}: {error}");
+fn repository_projects(app: &AppHandle, repository: &Path) -> HashSet<String> {
+    app.state::<crate::project_runtime::ProjectRuntimeState>()
+        .projects_sharing_repository(repository)
+}
+
+pub(super) fn publish_repository_signal(
+    app: &AppHandle,
+    repository: &Path,
+    signal: impl Fn(String) -> GitSignal,
+) {
+    let runtime = app.state::<crate::runtime::RuntimeSignals>();
+    for project in repository_projects(app, repository) {
+        runtime.publish(&Signal::Git(signal(project)));
     }
+}
+
+/// Also announces HEAD, refs or index changes made by an external Git process.
+pub(crate) fn emit_committed(app: &AppHandle, space: &Path, repository: &Path) {
+    let space_path = svode_core::system_path::user_facing_path(space);
+    app.state::<crate::runtime::RuntimeSignals>()
+        .publish(&Signal::Git(GitSignal::Committed {
+            space_path,
+            repo_path: repository.to_string_lossy().into_owned(),
+        }));
 }
 
 /// Tauri-managed handle to the one Git host of this process.
@@ -57,44 +68,6 @@ pub(crate) fn runtime(app: &AppHandle) -> Arc<svode_core::git::state::GitRuntime
     app.state::<GitState>().runtime().clone()
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct CommittedPayload {
-    space_path: String,
-    repo_path: String,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncStateEvent<'a> {
-    repository: String,
-    active: bool,
-    /// No person started this operation: it shows no progress (1.E).
-    background: bool,
-    report: Option<&'a SyncReport>,
-    error: Option<&'a SharedError>,
-    /// When the repository synced, for a finished successful sync.
-    synced_at: Option<u64>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PublicationEvent<'a> {
-    space_path: String,
-    child_head: &'a str,
-    child: &'static str,
-    parent: Option<&'a ParentPublication>,
-}
-
-/// The progress of a transfer of file contents of `repository`, `None` once
-/// it ended (DF-369 R5).
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TransferEvent<'a> {
-    repository: String,
-    progress: Option<&'a TransferProgress>,
-}
-
 struct DesktopGitHost {
     app: AppHandle,
 }
@@ -103,15 +76,15 @@ struct DesktopGitHost {
 /// reaches the window.
 impl TransferObserver for DesktopGitHost {
     fn transfer_progress(&self, repository: &Path, progress: Option<&TransferProgress>) {
-        if let Err(error) = self.app.emit(
-            EVENT_TRANSFER,
-            TransferEvent {
-                repository: repository.to_string_lossy().into_owned(),
-                progress,
-            },
-        ) {
-            tracing::warn!("failed to emit {EVENT_TRANSFER}: {error}");
-        }
+        self.app
+            .state::<crate::runtime::RuntimeSignals>()
+            .publish_git_transfer(
+                repository_projects(&self.app, repository),
+                GitTransferUpdate {
+                    repository: repository.to_string_lossy().into_owned(),
+                    progress: progress.cloned(),
+                },
+            );
     }
 }
 
@@ -251,17 +224,15 @@ impl GitHost for DesktopGitHost {
             // A publication may have queued LFS content or sent the queue.
             crate::storage::lfs::refresh_unsent_in_background(&self.app, repository);
         }
-        let _ = self.app.emit(
-            EVENT_SYNC_STATE,
-            SyncStateEvent {
-                repository: repository.to_string_lossy().into_owned(),
-                active,
-                background,
-                report,
-                error,
-                synced_at,
-            },
-        );
+        publish_repository_signal(&self.app, repository, |project_path| GitSignal::SyncState {
+            project_path,
+            repository: repository.to_string_lossy().into_owned(),
+            active,
+            background,
+            report: report.cloned(),
+            error: error.cloned(),
+            synced_at,
+        });
     }
 
     fn publish_publication(
@@ -270,15 +241,15 @@ impl GitHost for DesktopGitHost {
         child_head: &str,
         parent: Option<&ParentPublication>,
     ) {
-        let _ = self.app.emit(
-            EVENT_PUBLICATION,
-            PublicationEvent {
+        publish_repository_signal(&self.app, repository, |project_path| {
+            GitSignal::Publication {
+                project_path,
                 space_path: repository.to_string_lossy().into_owned(),
-                child_head,
+                child_head: child_head.to_owned(),
                 child: "published",
-                parent,
-            },
-        );
+                parent: parent.cloned(),
+            }
+        });
     }
 }
 
@@ -350,7 +321,7 @@ pub(crate) async fn repair_project(app: &AppHandle, root: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::TransferEvent;
+    use super::GitTransferUpdate;
     use svode_core::git::transfer::{TransferDirection, TransferProgress};
 
     /// The shape `platform/git` reads from `git:transfer`.
@@ -364,12 +335,12 @@ mod tests {
             bytes: 12_582_912,
             size: 99_614_720,
         };
-        let event = |progress| TransferEvent {
+        let event = |progress| GitTransferUpdate {
             repository: "/projects/notes".into(),
             progress,
         };
         assert_eq!(
-            serde_json::to_value(event(Some(&progress))).unwrap(),
+            serde_json::to_value(event(Some(progress))).unwrap(),
             serde_json::json!({
                 "repository": "/projects/notes",
                 "progress": {

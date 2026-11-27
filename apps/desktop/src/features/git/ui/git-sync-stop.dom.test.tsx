@@ -307,7 +307,8 @@ if (process.env.SVODE_SYNC_STOP_DOM !== "1") {
       // Finished from a terminal: Git no longer reports it, and the commit
       // Svode observes outside it ends the stop.
       preflight = null;
-      const { emit } = await import("@/platform/native/events");
+      const { emitNativeTestEvent: emit } =
+        await import("@/platform/native/testing");
       await act(async () => {
         await emit("git:committed", { spacePath: path });
       });

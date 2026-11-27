@@ -25,10 +25,7 @@ export function useGitWatch(spacePath: string | null) {
     let unlistenCommitted: (() => void) | null = null;
     let cancelled = false;
 
-    // Initial status refresh — cheap, no network.
-    void refreshGitStatus(spacePath);
-
-    listenGitWatchDirty((dirtySpacePath) => {
+    const dirty = listenGitWatchDirty(spacePath, (dirtySpacePath) => {
       if (cancelled) return;
       if (dirtySpacePath !== spacePath) return;
       if (debounceRef.current) {
@@ -47,16 +44,27 @@ export function useGitWatch(spacePath: string | null) {
 
     // Autocommit lands → clear any grey dot shown while the debounce was
     // pending. Refresh immediately, no debounce.
-    listenGitWatchCommitted((committedSpacePath) => {
-      if (cancelled) return;
-      if (committedSpacePath !== spacePath) return;
-      void refreshGitStatus(spacePath);
-    }).then((unlisten) => {
+    const committed = listenGitWatchCommitted(
+      spacePath,
+      (committedSpacePath) => {
+        if (cancelled) return;
+        if (committedSpacePath !== spacePath) return;
+        void refreshGitStatus(spacePath);
+      },
+    ).then((unlisten) => {
       if (cancelled) {
         unlisten();
       } else {
         unlistenCommitted = unlisten;
       }
+    });
+
+    void Promise.allSettled([dirty, committed]).then((results) => {
+      for (const result of results) {
+        if (result.status === "rejected")
+          console.warn("Failed to subscribe to Git changes:", result.reason);
+      }
+      if (!cancelled) void refreshGitStatus(spacePath);
     });
 
     return () => {

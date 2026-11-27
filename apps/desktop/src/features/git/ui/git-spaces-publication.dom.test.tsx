@@ -69,6 +69,7 @@ if (process.env.SVODE_SPACES_PUBLICATION_DOM !== "1") {
       await new Promise((resolve) => setTimeout(resolve, 30));
     });
   const syncState = (repository: string, active: boolean, extra = {}) => ({
+    projectPath: "/project",
     repository,
     active,
     report: null,
@@ -130,7 +131,8 @@ if (process.env.SVODE_SPACES_PUBLICATION_DOM !== "1") {
     const dom = await createTestDom();
     const path = "/project";
     activeSpacePath = path;
-    const { emit } = await import("@/platform/native/events");
+    const { emitNativeTestEvent: emit } =
+      await import("@/platform/native/testing");
     const requests: { projectPath: string; spaces: string[] }[] = [];
     let release: () => void = () => {};
     mockNativeIpc(

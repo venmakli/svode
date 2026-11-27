@@ -1,6 +1,9 @@
 import { invokeCommand } from "@/platform/native/invoke";
-import { listenProjectSpacesChanged } from "@/platform/space/space-events-api";
-import { listen, type UnlistenFn } from "@/platform/native/events";
+import {
+  listenProjectSpacesChanged,
+  listenSpaceSynced,
+} from "@/platform/space/space-events-api";
+import type { UnlistenFn } from "@/platform/native/events";
 import { invokeRuntime } from "@/platform/runtime/client";
 import {
   listenScopedSignal,
@@ -137,15 +140,8 @@ export async function listenAttachmentOwnerLifecycle(
   projectPath: string,
   handler: (payload: AttachmentOwnerLifecycleEventDto) => void,
 ): Promise<UnlistenFn> {
-  const stopSync = await listen<{
-    projectPath: string;
-    spaceId?: string | null;
-  }>("space:synced", (event) =>
-    handler({
-      kind: "synced",
-      projectPath: event.payload.projectPath,
-      spaceId: event.payload.spaceId ?? null,
-    }),
+  const stopSync = await listenSpaceSynced(projectPath, (payload) =>
+    handler({ kind: "synced", ...payload }),
   );
   try {
     const stopMembership = await listenProjectSpacesChanged(

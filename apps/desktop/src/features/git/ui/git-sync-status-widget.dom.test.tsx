@@ -197,7 +197,8 @@ if (process.env.SVODE_SYNC_WIDGET_DOM !== "1") {
     const { useGitStore } = await import("../model/git-store");
     const { GitSyncStatusWidget } = await import("./git-sync-status-widget");
     const { TooltipProvider } = await import("@/components/ui/tooltip");
-    const { emit } = await import("@/platform/native/events");
+    const { emitNativeTestEvent: emit } =
+      await import("@/platform/native/testing");
     const settle = () =>
       act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
@@ -669,8 +670,26 @@ if (process.env.SVODE_SYNC_WIDGET_DOM !== "1") {
     const dom = await createTestDom();
     const path = "/project";
     activeSpacePath = path;
+    let send: (frame: unknown) => void = () => {
+      throw new Error("transfer stream unopened");
+    };
+    let position = 0;
     mockNativeIpc(
-      async (command) => {
+      async (command, args) => {
+        if (command === "subscribe_git_transfer") {
+          const { projectPath, channel } = args as {
+            projectPath: string;
+            channel: { onmessage: typeof send };
+          };
+          expect(projectPath).toBe(path);
+          send = channel.onmessage;
+          send({ type: "snapshot", position, items: [] });
+          return 11;
+        }
+        if (command === "unsubscribe_git_transfer") {
+          expect(args).toEqual({ subscriptionId: 11 });
+          return null;
+        }
         if (command === "git_get_user_policy") return { autoSync: false };
         if (command === "git_get_remote")
           return "https://example.test/project.git";
@@ -698,7 +717,6 @@ if (process.env.SVODE_SYNC_WIDGET_DOM !== "1") {
       await import("../api/git-transfer-events");
     const { GitSyncStatusWidget } = await import("./git-sync-status-widget");
     const { TooltipProvider } = await import("@/components/ui/tooltip");
-    const { emit } = await import("@/platform/native/events");
     const { getLocale, setLocale } = await import("@/paraglide/runtime.js");
     const previousLocale = getLocale();
     const wait = (ms: number) =>
@@ -707,24 +725,28 @@ if (process.env.SVODE_SYNC_WIDGET_DOM !== "1") {
       });
     const report = (bytes: number | null) =>
       act(async () => {
-        await emit("git:transfer", {
-          repository: path,
-          progress:
-            bytes == null
-              ? null
-              : {
-                  direction: "upload",
-                  file: 1,
-                  files: 2,
-                  path: "media/video.mov",
-                  bytes,
-                  size: 99_614_720,
-                },
+        send({
+          type: "update",
+          position: ++position,
+          update: {
+            repository: path,
+            progress:
+              bytes == null
+                ? null
+                : {
+                    direction: "upload",
+                    file: 1,
+                    files: 2,
+                    path: "media/video.mov",
+                    bytes,
+                    size: 99_614_720,
+                  },
+          },
         });
       });
     const line = () =>
       dom.document.querySelector<HTMLElement>("[data-git-transfer-progress]");
-    const stop = await listenGitTransfers();
+    const stop = await listenGitTransfers(path);
     try {
       await setLocale("ru", { reload: false });
       expect(TRANSFER_SHOWN_AFTER_MS).toBe(2000);

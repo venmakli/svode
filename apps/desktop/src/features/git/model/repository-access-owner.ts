@@ -72,8 +72,9 @@ export class RepositoryAccessOwner {
   };
 
   retain(spacePath: string, options: { refresh?: boolean } = {}): () => void {
-    this.startListening();
-    if (options.refresh !== false) void this.refresh(spacePath);
+    const ready = this.startListening();
+    if (options.refresh !== false)
+      void ready.then(() => this.refresh(spacePath));
     return () => undefined;
   }
 

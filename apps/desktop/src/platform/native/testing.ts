@@ -60,6 +60,14 @@ export async function emitNativeTestEvent<T>(
 ): Promise<void> {
   if (
     name.startsWith("file:") ||
+    name === "git-identity:global-changed" ||
+    name === "git:auto-version" ||
+    name === "git:committed" ||
+    name === "git:publication" ||
+    name === "git:repository-access-changed" ||
+    name === "git:sync-state" ||
+    name === "space:dirty" ||
+    name === "space:synced" ||
     name === "projects:changed" ||
     name === "space:added" ||
     name === "space:removed" ||

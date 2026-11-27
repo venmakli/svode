@@ -244,8 +244,6 @@ export function useGitSyncWidget(spacePath: string): GitSyncWidget {
     if (spacePath) void refreshGitSyncStop(spacePath).catch(() => {});
   }, [spacePath]);
 
-  useEffect(refreshStop, [refreshStop]);
-
   // The list follows the counters: every new remote status of the shown
   // repository rereads it, whichever action wrote that status.
   useEffect(() => {
@@ -273,16 +271,23 @@ export function useGitSyncWidget(spacePath: string): GitSyncWidget {
     let unlistenCommit: (() => void) | null = null;
     let cancelled = false;
 
-    listenGitSyncCommits((committedSpacePath) => {
+    listenGitSyncCommits(spacePath, (committedSpacePath) => {
       if (cancelled) return;
       if (committedSpacePath !== spacePath) return;
       refreshStop();
       void refreshRemote();
       void refreshGitPublication(spacePath).catch(() => {});
-    }).then((unlisten) => {
-      if (cancelled) unlisten();
-      else unlistenCommit = unlisten;
-    });
+    })
+      .then((unlisten) => {
+        if (cancelled) unlisten();
+        else unlistenCommit = unlisten;
+      })
+      .catch((error: unknown) => {
+        console.warn("Failed to subscribe to Git commits:", error);
+      })
+      .finally(() => {
+        if (!cancelled) refreshStop();
+      });
 
     return () => {
       cancelled = true;

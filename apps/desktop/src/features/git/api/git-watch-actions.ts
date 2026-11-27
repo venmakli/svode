@@ -5,13 +5,17 @@ type GitWatchUnlistenFn = () => void;
 type GitWatchSpaceHandler = (spacePath: string) => void;
 
 export function listenGitWatchDirty(
+  spacePath: string,
   handler: GitWatchSpaceHandler,
 ): Promise<GitWatchUnlistenFn> {
-  return listenSpaceDirty((event) => handler(event.payload.space));
+  return listenSpaceDirty((event) => handler(event.payload.space), spacePath);
 }
 
 export function listenGitWatchCommitted(
+  spacePath: string,
   handler: GitWatchSpaceHandler,
 ): Promise<GitWatchUnlistenFn> {
-  return listenGitCommitted((event) => handler(event.payload.spacePath));
+  return listenGitCommitted(spacePath, (event) =>
+    handler(event.payload.spacePath),
+  );
 }

@@ -71,9 +71,16 @@ export function createGitTransferRecorder(
   };
 }
 
-export async function listenGitTransfers(): Promise<() => void> {
+export async function listenGitTransfers(
+  projectPath: string,
+): Promise<() => void> {
   const recorder = createGitTransferRecorder();
-  const unlisten = await listenGitTransfer(recorder.record);
+  const unlisten = await listenGitTransfer(projectPath, recorder.record).catch(
+    (error: unknown) => {
+      recorder.dispose();
+      throw error;
+    },
+  );
   return () => {
     unlisten();
     recorder.dispose();

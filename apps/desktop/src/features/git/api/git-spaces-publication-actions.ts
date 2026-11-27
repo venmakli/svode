@@ -72,17 +72,21 @@ export async function publishBlockedSpaces(
     byRepository.set(repositoryLocationKey(space.spacePath), space.path);
     byRepository.set(blockedSpaceLocation(project, space.path), space.path);
   }
-  const unlisten = await listenGitSyncState((event) => {
+  const onStep = (
+    event: Parameters<Parameters<typeof listenGitSyncState>[1]>[0],
+  ) => {
     const path = byRepository.get(repositoryLocationKey(event.repository));
     if (!path) return;
     const step: GitSpacePublicationStep = event.active
       ? { status: "running" }
       : syncStep(event.report, event.error);
     update((run) => ({ ...run, steps: { ...run.steps, [path]: step } }));
-  });
+  };
 
   let dto: SpacesPublicationDto;
+  let unlisten: (() => void) | undefined;
   try {
+    unlisten = await listenGitSyncState(project, onStep);
     dto = await publishGitSpaces({
       projectPath: project,
       spaces: spaces.map((space) => space.path),
@@ -93,7 +97,7 @@ export async function publishBlockedSpaces(
     recordProjectResult(project, undefined, error);
     return { published: 0, total: 0, project: failedOutcome(error) };
   } finally {
-    unlisten();
+    unlisten?.();
   }
 
   const published = dto.spaces.filter(

@@ -27,12 +27,15 @@ const CAPABILITIES: &[Capability] = &[
     Capability::AgentSessions,
     Capability::Routines,
     Capability::Projects,
+    Capability::Git,
     Capability::Apps,
     Capability::Attachments,
     Capability::DeviceAgents,
     Capability::AgentContext,
     Capability::Actors,
 ];
+
+mod git_transfer;
 
 pub(crate) struct LocalRuntime<'a> {
     pub(crate) app: &'a AppHandle,
@@ -58,6 +61,78 @@ impl LocalRuntime<'_> {
         })
         .await
     }
+
+    async fn admit_space(&self, space: &str, project: Option<&str>) -> Result<(), AppError> {
+        let projects = self.app.state::<ProjectRuntimeState>();
+        let space_path = Path::new(space);
+        let root = projects.project_for_path(space_path);
+        let root = match root {
+            Some(root) => root,
+            None => {
+                // Chat previews and Home can address a registered
+                // root before any window opens its index.
+                self.registered_roots()
+                    .await?
+                    .into_iter()
+                    .find(|root| same_local_path(root, space_path))
+                    .ok_or_else(|| AppError::SpaceNotFound(space.to_owned()))?
+            }
+        };
+
+        if let Some(project) = project.filter(|project| !project.is_empty())
+            && !same_local_path(Path::new(project), &root)
+        {
+            return Err(AppError::SpaceNotFound(space.to_owned()));
+        }
+
+        if !same_local_path(space_path, &root) {
+            let index = self.app.state::<IndexState>();
+            let cache = index.core.spaces_cache.lock().await;
+            let ready = cache.get(&root).is_some_and(|project| {
+                project.folder_by_id.iter().any(|(id, folder)| {
+                    project.status_by_id.get(id) == Some(&SpaceStatus::Ready)
+                        && same_local_path(&root.join(folder), space_path)
+                })
+            });
+            if !ready {
+                return Err(AppError::SpaceNotFound(space.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn admit_space_config(&self, space: &str, project: Option<&str>) -> Result<(), AppError> {
+        let projects = self.app.state::<ProjectRuntimeState>();
+        // A served Space has already registered its path with the runtime.
+        if projects.project_for_path(Path::new(space)).is_some()
+            && project != Some("")
+            && self.admit_space(space, project).await.is_ok()
+        {
+            return Ok(());
+        }
+        let space_path = PathBuf::from(space);
+        let mut roots = self.registered_roots().await?;
+        if let Some(project) = project {
+            roots.retain(|root| same_local_path(root, Path::new(project)));
+        }
+        let served = crate::commands::blocking(move || {
+            Ok(roots.iter().any(|root| {
+                same_local_path(root, &space_path)
+                    || svode_core::space_config::read(root).is_ok_and(|config| {
+                        config
+                            .spaces
+                            .iter()
+                            .flatten()
+                            .any(|child| same_local_path(&root.join(&child.path), &space_path))
+                    })
+            }))
+        })
+        .await?;
+        if !served {
+            return Err(AppError::SpaceNotFound(space.to_owned()));
+        }
+        Ok(())
+    }
 }
 
 fn same_local_path(a: &Path, b: &Path) -> bool {
@@ -68,62 +143,15 @@ impl AddressResolver for LocalRuntime<'_> {
     async fn admit(&self, address: Address<'_>) -> Result<(), AppError> {
         let projects = self.app.state::<ProjectRuntimeState>();
         match address {
-            Address::Space { space, project } => {
-                let space_path = Path::new(space);
-                let root = projects.project_for_path(space_path);
-                let root = match root {
-                    Some(root) => root,
-                    None => {
-                        // Chat previews and Home can address a registered
-                        // root before any window opens its index.
-                        self.registered_roots()
-                            .await?
-                            .into_iter()
-                            .find(|root| same_local_path(root, space_path))
-                            .ok_or_else(|| AppError::SpaceNotFound(space.to_owned()))?
-                    }
-                };
-
-                if let Some(project) = project.filter(|project| !project.is_empty())
-                    && !same_local_path(Path::new(project), &root)
-                {
-                    return Err(AppError::SpaceNotFound(space.to_owned()));
-                }
-
-                if !same_local_path(space_path, &root) {
-                    let index = self.app.state::<IndexState>();
-                    let cache = index.core.spaces_cache.lock().await;
-                    let ready = cache.get(&root).is_some_and(|project| {
-                        project.folder_by_id.iter().any(|(id, folder)| {
-                            project.status_by_id.get(id) == Some(&SpaceStatus::Ready)
-                                && same_local_path(&root.join(folder), space_path)
-                        })
-                    });
-                    if !ready {
-                        return Err(AppError::SpaceNotFound(space.to_owned()));
-                    }
+            Address::SpaceSet(spaces) => {
+                // Closing version groups may outlast the window's project index.
+                for space in spaces {
+                    self.admit_space_config(space, None).await?;
                 }
             }
+            Address::Space { space, project } => self.admit_space(space, project).await?,
             Address::SpaceConfig { space, project } => {
-                let space_path = PathBuf::from(space);
-                let mut roots = self.registered_roots().await?;
-                if let Some(project) = project {
-                    roots.retain(|root| same_local_path(root, Path::new(project)));
-                }
-                let served = crate::commands::blocking(move || {
-                    Ok(roots.iter().any(|root| {
-                        same_local_path(root, &space_path)
-                            || svode_core::space_config::read(root).is_ok_and(|config| {
-                                config.spaces.iter().flatten().any(|child| {
-                                    same_local_path(&root.join(&child.path), &space_path)
-                                })
-                            })
-                    }))
-                })
-                .await?;
-                if !served {
-                    return Err(AppError::SpaceNotFound(space.to_owned()));
-                }
+                self.admit_space_config(space, project).await?
             }
             Address::Project(project) => {
                 let path = Path::new(project);
@@ -397,6 +425,7 @@ impl Subscriber {
 pub(crate) struct RuntimeSignals {
     next_id: AtomicU64,
     windows: Mutex<HashMap<String, Arc<Subscriber>>>,
+    git_transfers: Mutex<git_transfer::GitTransfers>,
 }
 
 impl RuntimeSignals {
@@ -420,6 +449,10 @@ impl RuntimeSignals {
             .expect("runtime subscription mutex poisoned")
             .insert(label.to_owned(), subscriber);
         if let Some(previous) = previous {
+            self.git_transfers
+                .lock()
+                .expect("Git transfer mutex poisoned")
+                .release_connection(previous.id);
             previous.release(app);
         }
         id
@@ -441,6 +474,10 @@ impl RuntimeSignals {
             .expect("runtime subscription mutex poisoned")
             .remove(label);
         if let Some(subscriber) = subscriber {
+            self.git_transfers
+                .lock()
+                .expect("Git transfer mutex poisoned")
+                .release_connection(subscriber.id);
             subscriber.release(app);
         }
     }

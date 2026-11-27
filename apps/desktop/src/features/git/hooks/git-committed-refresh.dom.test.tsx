@@ -92,7 +92,8 @@ if (process.env.SVODE_GIT_COMMITTED_DOM !== "1") {
     const { useGitWatch } = await import("./use-git-watch");
     const { useGitSyncWidget } = await import("./use-git-sync-widget");
     const { useGitStore } = await import("../model/git-store");
-    const { emit } = await import("@/platform/native/events");
+    const { emitNativeTestEvent: emit } =
+      await import("@/platform/native/testing");
     function Probe() {
       // The project row and the app shell both watch the Space.
       useGitWatch(path);

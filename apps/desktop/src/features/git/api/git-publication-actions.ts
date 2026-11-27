@@ -124,8 +124,10 @@ export async function retryParentPublication(
     apply(path, dto);
 }
 
-export function listenPublicationOutcomes() {
-  return listenGitPublication((event) => apply(event.spacePath, event));
+export function listenPublicationOutcomes(projectPath: string) {
+  return listenGitPublication(projectPath, (event) =>
+    apply(event.spacePath, event),
+  );
 }
 
 export async function getParentAuthChallenge(path: string) {

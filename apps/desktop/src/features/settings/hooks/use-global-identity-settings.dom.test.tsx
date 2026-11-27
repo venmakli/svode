@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { useIdentityCheck } from "@/features/identity";
-import { emit as emitNativeEvent } from "@/platform/native/events";
+import { emitNativeTestEvent as emitNativeEvent } from "@/platform/native/testing";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 
 import { useGlobalIdentitySettings } from "./use-global-identity-settings";
@@ -30,9 +30,8 @@ test("preserves a dirty stale draft and requires explicit recovery", async () =>
     expect(valueOf(dom, "[data-name]")).toBe("Alice");
 
     await clickAndFlush(dom, "[data-edit]");
-    const nameInput = dom.window.document.querySelector<HTMLInputElement>(
-      "[data-name]",
-    )!;
+    const nameInput =
+      dom.window.document.querySelector<HTMLInputElement>("[data-name]")!;
     Object.assign(nameInput, {
       attachEvent: () => undefined,
       detachEvent: () => undefined,
@@ -92,7 +91,9 @@ function GlobalIdentitySettingsHarness() {
     <>
       <input data-name value={settings.identityName} readOnly />
       <span data-stale>{settings.identityStale ? "stale" : "current"}</span>
-      <span data-can-save>{settings.canSaveIdentity ? "ready" : "blocked"}</span>
+      <span data-can-save>
+        {settings.canSaveIdentity ? "ready" : "blocked"}
+      </span>
       <button
         type="button"
         data-edit
@@ -169,7 +170,9 @@ async function clickAndFlush(dom: JSDOM, selector: string) {
 }
 
 function valueOf(dom: JSDOM, selector: string) {
-  return dom.window.document.querySelector<HTMLInputElement>(selector)?.value ?? "";
+  return (
+    dom.window.document.querySelector<HTMLInputElement>(selector)?.value ?? ""
+  );
 }
 
 function textOf(dom: JSDOM, selector: string) {

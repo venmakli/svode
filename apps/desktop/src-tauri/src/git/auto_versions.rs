@@ -12,11 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use svode_core::git::GitError;
 use svode_core::git::autocommit::AutocommitService;
 use svode_core::git::versions::auto::{self, AutoVersions, Closing};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::commands::message_language;
 use super::delivery::{host, runtime};
@@ -34,7 +33,7 @@ const SLACK: Duration = Duration::from_secs(1);
 /// Quitting waits at most this long for the last versions.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-const EVENT_AUTO_VERSION: &str = "git:auto-version";
+use svode_runtime::git::GitSignal;
 
 /// When each repository closes its groups next. Pure planning: the state
 /// owns the timers that follow from it.
@@ -138,15 +137,6 @@ impl AutoVersionState {
     fn plan<T>(&self, plan: impl FnOnce(&mut Planner) -> T) -> T {
         plan(&mut self.0.lock().unwrap_or_else(|error| error.into_inner()))
     }
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AutoVersionEvent {
-    repository: String,
-    /// The refused commit as the IPC error of a save; `null` ends the
-    /// commit stop.
-    error: Option<serde_json::Value>,
 }
 
 /// Plan with the managed planner; nothing to plan where it is not managed.
@@ -278,13 +268,13 @@ pub(crate) fn settle(app: &AppHandle, repo: PathBuf, result: Result<AutoVersions
     };
     if changed || error.is_some() {
         let repository = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
-        let event = AutoVersionEvent {
-            repository: repository.to_string_lossy().into_owned(),
-            error,
-        };
-        if let Err(error) = app.emit(EVENT_AUTO_VERSION, event) {
-            tracing::warn!("failed to emit {EVENT_AUTO_VERSION}: {error}");
-        }
+        super::delivery::publish_repository_signal(app, &repo, |project_path| {
+            GitSignal::AutoVersion {
+                project_path,
+                repository: repository.to_string_lossy().into_owned(),
+                error: error.clone(),
+            }
+        });
     }
     start(app, repo, wake);
 }
