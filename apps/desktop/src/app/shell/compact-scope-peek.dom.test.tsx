@@ -373,7 +373,7 @@ if (process.env.SVODE_COMPACT_SCOPE_TEST !== "1") {
             .querySelector('[data-slot="sheet-content"]')
             ?.textContent?.includes("Full page"),
         ).toBe(false);
-        const { emit } = await import("@/platform/native/events");
+        const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
         const fileEvent = async (name: string, path: string) =>
           act(async () => {
             await emit(name, { space: "/target", path });
@@ -901,7 +901,7 @@ if (process.env.SVODE_COMPACT_SCOPE_TEST !== "1") {
         body: "external body",
         meta: { ...source.meta, title: "Renamed by a Routine" },
       };
-      const { emit } = await import("@/platform/native/events");
+      const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
       await act(async () => {
         await emit("file:changed", { space: "/target", path: source.path });
         await settle();
@@ -1057,7 +1057,7 @@ if (process.env.SVODE_COMPACT_SCOPE_TEST !== "1") {
         const document = dom.window.document;
         expect(Boolean(document.querySelector("textarea"))).toBe(true);
         exists = false;
-        const { emit } = await import("@/platform/native/events");
+        const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
         await act(async () => {
           // A rename on macOS arrives as a change of the old path.
           await emit(
@@ -1397,7 +1397,7 @@ if (process.env.SVODE_COMPACT_SCOPE_TEST !== "1") {
     );
     let dismissed = 0;
     const root = createRoot(dom.window.document.getElementById("app")!);
-    const { emit } = await import("@/platform/native/events");
+    const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
     const deleted = async (path: string) => {
       await act(async () => {
         await emit("file:deleted", { space: "/space", path });

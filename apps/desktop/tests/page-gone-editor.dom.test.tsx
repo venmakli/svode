@@ -71,7 +71,7 @@ if (process.env.SVODE_PAGE_GONE_EDITOR_DOM !== "1") {
   const { toast } = await import("sonner");
   const { mockNativeIpc, clearNativeMocks } =
     await import("../src/platform/native/testing");
-  const { emit } = await import("../src/platform/native/events");
+  const { emitNativeTestEvent: emit } = await import("../src/platform/native/testing");
   const { TooltipProvider } = await import("../src/components/ui/tooltip");
   const { PageDetailProvider } =
     await import("../src/features/page/hooks/page-detail-context");

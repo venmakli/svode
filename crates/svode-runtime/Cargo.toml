@@ -1,0 +1,15 @@
+[package]
+name = "svode-runtime"
+version = "0.0.1"
+edition = "2024"
+description = "Operation registry and client contract for Svode runtimes."
+
+[dependencies]
+indexmap = { version = "2.13", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+svode-agents = { path = "../svode-agents" }
+svode-core = { path = "../svode-core" }
+svode-tools = { path = "../svode-tools" }
+thiserror = "2"

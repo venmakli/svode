@@ -5271,6 +5271,7 @@ dependencies = [
  "svode-core",
  "svode-install",
  "svode-mcp",
+ "svode-runtime",
  "svode-speech",
  "svode-testkit",
  "svode-tools",
@@ -5342,6 +5343,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "svode-runtime"
+version = "0.0.1"
+dependencies = [
+ "indexmap 2.13.0",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "svode-agents",
+ "svode-core",
+ "svode-tools",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

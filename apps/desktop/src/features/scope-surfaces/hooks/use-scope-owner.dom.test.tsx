@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { emit as emitNativeEvent } from "@/platform/native/events";
+import { emitNativeTestEvent as emitNativeEvent } from "@/platform/native/testing";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import type { ScopeOwnerFacts } from "../model/owner-facts";
 import type { ScopeOwnerRef } from "../model/types";

@@ -123,6 +123,7 @@ interface DesktopResizableShellProps {
 export function MainLayout({ view = "space" }: { view?: ShellView }) {
   return (
     <ShellViewContext.Provider value={view}>
+      <SpaceFileWatcher />
       <MainLayoutRuntime view={view} />
     </ShellViewContext.Provider>
   );
@@ -242,7 +243,6 @@ function MainLayoutRuntime({ view }: { view: ShellView }) {
           {view === "home" && <HomeEntry />}
         </ChatChangesWindowProvider>
       </ChatAttachmentPeekProvider>
-      <SpaceFileWatcher />
       <SpaceConfigRecheck />
       <SpaceConfigChanges />
       <ConflictFileChanges />

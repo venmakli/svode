@@ -79,7 +79,7 @@ async function environment(page = PAGE) {
   let reportDuring: string | null = null;
   let failure: string | null = null;
   let reads = 0;
-  const { emit } = await import("@/platform/native/events");
+  const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
   const leave = async (from: string, to: string) => {
     if (failure) {
       await operation;

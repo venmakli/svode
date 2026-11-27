@@ -1,3 +1,4 @@
+import { invokeRuntime } from "@/platform/runtime/client";
 import { invokeCommand } from "@/platform/native/invoke";
 import type { PageDto } from "@/platform/pages/pages-api";
 import type {
@@ -71,7 +72,7 @@ export function createFolder(input: {
   name: string;
   projectPath?: string | null;
 }) {
-  return invokeCommand<string>("create_folder", {
+  return invokeRuntime<string>("create_folder", {
     space: input.spacePath,
     parentPath: input.parentPath ?? null,
     name: input.name,
@@ -85,7 +86,7 @@ export function createCollection(input: {
   title: string;
   projectPath?: string | null;
 }) {
-  return invokeCommand<PageDto>("create_collection", {
+  return invokeRuntime<PageDto>("create_collection", {
     space: input.spacePath,
     parentPath: input.parentPath ?? null,
     title: input.title,
@@ -98,7 +99,7 @@ export function convertToCollection(input: {
   path: string;
   projectPath?: string | null;
 }) {
-  return invokeCommand<ConvertToCollectionResultDto>("convert_to_collection", {
+  return invokeRuntime<ConvertToCollectionResultDto>("convert_to_collection", {
     space: input.spacePath,
     path: input.path,
     projectPath: input.projectPath ?? null,

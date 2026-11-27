@@ -23,6 +23,7 @@ const packages = [
   "svode-agents",
   "svode-tools",
   "svode-mcp",
+  "svode-runtime",
   "svode-cli",
   "svode-lfs",
   "svode-install",
@@ -33,7 +34,8 @@ const packages = [
 const hostBound = (name) => name === "svode-desktop" || /^tauri(-|$)/.test(name);
 const extraForbidden = {
   "svode-agents": ["svode-mcp", "svode-cli", "svode-lfs", "svode-install", "svode-connect"],
-  "svode-tools": ["svode-mcp", "svode-cli"],
+  "svode-tools": ["svode-mcp", "svode-cli", "svode-runtime"],
+  "svode-runtime": ["svode-mcp", "svode-cli"],
   "svode-mcp": ["svode-cli"],
   "svode-cli": ["svode-mcp"],
   "svode-install": ["svode-core", "svode-tools", "svode-mcp", "svode-cli", "svode-lfs", "svode-connect"],

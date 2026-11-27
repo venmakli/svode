@@ -164,7 +164,7 @@ impl SpeechState {
         &self,
         id: &str,
         events: Arc<dyn JobEvents>,
-    ) -> Result<(), crate::error::AppError> {
+    ) -> Result<(), svode_speech::models::ModelError> {
         let model = catalog()
             .get(id)
             .ok_or_else(|| svode_speech::models::ModelError::UnknownModel(id.to_string()))?;
@@ -243,7 +243,7 @@ impl SpeechState {
         &self,
         id: &str,
         events: Arc<dyn JobEvents>,
-    ) -> Result<(), crate::error::AppError> {
+    ) -> Result<(), svode_speech::models::ModelError> {
         let installed = self
             .0
             .store
@@ -263,12 +263,12 @@ impl SpeechState {
     }
 
     /// Removes model `id`, stopping the process if it holds the file.
-    pub async fn delete(&self, id: &str) -> Result<(), crate::error::AppError> {
+    pub async fn delete(&self, id: &str) -> Result<(), svode_speech::models::ModelError> {
         if self
             .job(id)
             .is_some_and(|stage| !matches!(stage, JobStage::Failed { .. }))
         {
-            return Err(svode_speech::models::ModelError::Busy(id.to_string()).into());
+            return Err(svode_speech::models::ModelError::Busy(id.to_string()));
         }
         self.0.recognizer.release(&self.0.store.model_dir(id)).await;
         self.0.store.delete(id)?;

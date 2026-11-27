@@ -49,8 +49,8 @@ export async function listenCollectionDataChanges({
           if (payload.space && payload.space !== spacePath) return;
           const kind = collectionFileChangeKind(payload.path, collectionPath);
           if (kind) onDataChanged(kind);
-        }),
-      ),
+        }, spacePath),
+    ),
   ]);
 
   return combineUnlisteners(unlisteners);

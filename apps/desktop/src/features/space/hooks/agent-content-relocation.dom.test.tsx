@@ -41,7 +41,7 @@ async function environment(files: Set<string>, open: string) {
     path: spacePath,
     status: "ready",
   };
-  const { emit } = await import("@/platform/native/events");
+  const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
   mockNativeIpc(
     async (command, args) => {
       const input = (args ?? {}) as Record<string, unknown>;

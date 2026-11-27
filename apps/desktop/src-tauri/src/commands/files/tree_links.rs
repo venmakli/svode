@@ -1,20 +1,8 @@
-//! Tauri adapters for tree UI state and document-link resolution.
+//! Local runtime host for tree UI state and document-link resolution.
 
 use super::*;
-
-/// Replace the passed order sections of a Space (folder key -> child names);
-/// other sections of its order.json stay as they are.
-#[tauri::command]
-pub async fn save_tree_order(
-    app: AppHandle,
-    space: String,
-    order: BTreeMap<String, Vec<String>>,
-    project_path: Option<String>,
-    autocommit: State<'_, Arc<AutocommitService>>,
-) -> Result<(), AppError> {
-    require_repository_mutation(&app, Path::new(&space)).await?;
-    save_order_sections(&space, order, project_path.as_deref(), &autocommit).await
-}
+use crate::runtime::LocalRuntime;
+use svode_runtime::pages::LinkOperations;
 
 /// The authorized part of [`save_tree_order`]: write the sections and record
 /// an automatic version only when the file changed.
@@ -40,49 +28,65 @@ pub(super) async fn save_order_sections(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn resolve_doc_link(
-    project_path: String,
-    source_space_id: Option<String>,
-    source_path: String,
-    url: String,
-    index_state: State<'_, IndexState>,
-) -> Result<ResolvedDocLink, AppError> {
-    index_state
-        .resolve_doc_link(
-            Path::new(&project_path),
-            source_space_id.as_deref(),
-            &source_path,
-            &url,
-        )
-        .await
-}
+impl LinkOperations for LocalRuntime<'_> {
+    /// Replace the passed order sections of a Space (folder key -> child names);
+    /// other sections of its order.json stay as they are.
+    async fn save_tree_order(
+        &self,
+        space: String,
+        order: BTreeMap<String, Vec<String>>,
+        project_path: Option<String>,
+    ) -> Result<(), AppError> {
+        let app = self.app;
+        let autocommit = self.app.state::<Arc<AutocommitService>>();
+        require_repository_mutation(app, Path::new(&space)).await?;
+        save_order_sections(&space, order, project_path.as_deref(), &autocommit).await
+    }
 
-#[tauri::command]
-pub fn make_relative_link(
-    source_doc_path: String,
-    target_doc_path: String,
-) -> Result<String, AppError> {
-    Ok(svode_core::index::backlinks::make_relative_link_between(
-        Path::new(&source_doc_path),
-        Path::new(&target_doc_path),
-    ))
-}
+    async fn resolve_doc_link(
+        &self,
+        project_path: String,
+        source_space_id: Option<String>,
+        source_path: String,
+        url: String,
+    ) -> Result<ResolvedDocLink, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        index_state
+            .resolve_doc_link(
+                Path::new(&project_path),
+                source_space_id.as_deref(),
+                &source_path,
+                &url,
+            )
+            .await
+    }
 
-#[tauri::command]
-pub async fn suggest_link_fix(
-    project_path: String,
-    target_space_id: Option<String>,
-    broken_path: String,
-    index_state: State<'_, IndexState>,
-    git_state: State<'_, GitState>,
-) -> Result<Vec<LinkFixSuggestion>, AppError> {
-    let project = Path::new(&project_path);
-    let target_dir = index_state
-        .space_path_of(project, target_space_id.as_deref())
-        .await?;
-    let broken_path = normalize_repo_relative(&broken_path, RootMode::Reject)?;
+    async fn make_relative_link(
+        &self,
+        source_doc_path: String,
+        target_doc_path: String,
+    ) -> Result<String, AppError> {
+        Ok(svode_core::index::backlinks::make_relative_link_between(
+            Path::new(&source_doc_path),
+            Path::new(&target_doc_path),
+        ))
+    }
 
-    let cli = require_cli(&git_state).ok();
-    link_fix::suggestions(cli.as_ref(), &target_dir, &broken_path).await
+    async fn suggest_link_fix(
+        &self,
+        project_path: String,
+        target_space_id: Option<String>,
+        broken_path: String,
+    ) -> Result<Vec<LinkFixSuggestion>, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        let git_state = self.app.state::<GitState>();
+        let project = Path::new(&project_path);
+        let target_dir = index_state
+            .space_path_of(project, target_space_id.as_deref())
+            .await?;
+        let broken_path = normalize_repo_relative(&broken_path, RootMode::Reject)?;
+
+        let cli = require_cli(&git_state).ok();
+        link_fix::suggestions(cli.as_ref(), &target_dir, &broken_path).await
+    }
 }

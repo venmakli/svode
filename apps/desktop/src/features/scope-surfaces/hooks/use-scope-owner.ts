@@ -81,6 +81,23 @@ export function useScopeOwner(input: {
   const retry = useCallback(() => setReadRevision((value) => value + 1), []);
 
   useEffect(() => {
+    if (spacePath === undefined || path === undefined) return;
+    const refresh = (event: { space?: string; path: string }) => {
+      if (event.space && event.space !== spacePath) return;
+      if (affectsScopeOwnerFacts(path, factsRef.current, event.path)) retry();
+    };
+    const listeners = [
+      listenFileCreated(refresh, spacePath),
+      listenFileChanged(refresh, spacePath),
+      listenFileDeleted(refresh, spacePath),
+    ];
+    return () => {
+      for (const listener of listeners)
+        void listener.then((unlisten) => unlisten());
+    };
+  }, [path, retry, spacePath]);
+
+  useEffect(() => {
     if (key === null || spacePath === undefined || path === undefined) return;
     let disposed = false;
     const read = async (confirming: boolean): Promise<void> => {
@@ -132,23 +149,6 @@ export function useScopeOwner(input: {
       disposed = true;
     };
   }, [key, path, revision, spacePath, readRevision]);
-
-  useEffect(() => {
-    if (spacePath === undefined || path === undefined) return;
-    const refresh = (event: { space?: string; path: string }) => {
-      if (event.space && event.space !== spacePath) return;
-      if (affectsScopeOwnerFacts(path, factsRef.current, event.path)) retry();
-    };
-    const listeners = [
-      listenFileCreated(refresh),
-      listenFileChanged(refresh),
-      listenFileDeleted(refresh),
-    ];
-    return () => {
-      for (const listener of listeners)
-        void listener.then((unlisten) => unlisten());
-    };
-  }, [path, retry, spacePath]);
 
   const facts = current.facts;
   const owner = useMemo(

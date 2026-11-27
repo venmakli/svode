@@ -90,7 +90,7 @@ async function environment(scenario: Scenario, open: string) {
   const files = new Set(scenario.files);
   const structural: { command: string; args: Record<string, unknown> }[] = [];
   const orders: Record<string, string[]>[] = [];
-  const { emit } = await import("@/platform/native/events");
+  const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
   mockNativeIpc(
     async (command, args) => {
       const input = (args ?? {}) as Record<string, unknown>;

@@ -18,7 +18,7 @@ test("a sidebar deletion of a folder closes its open Page without a message", as
   toast.warning = ((message: unknown) => shown.push(message)) as never;
   const spacePath = `/sidebar-delete-${Math.random()}`;
   let exists = true;
-  const { emit } = await import("@/platform/native/events");
+  const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
   mockNativeIpc(
     async (command, args) => {
       const input = (args ?? {}) as Record<string, unknown>;

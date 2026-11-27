@@ -1,3 +1,9 @@
+import {
+  listenFileChanged,
+  listenFileCreated,
+  listenFileDeleted,
+  type FileEventDto,
+} from "@/platform/filesystem/file-events-api";
 import { invokeCommand } from "@/platform/native/invoke";
 import { listen } from "@/platform/native/events";
 import type {
@@ -43,8 +49,10 @@ export interface MissingAppVariableDto {
 }
 
 // Why a process App cannot read its Variables; the backend always names the owner.
-export interface AppVariablesProblemDto
-  extends Omit<VariablesProblemDto, "owner"> {
+export interface AppVariablesProblemDto extends Omit<
+  VariablesProblemDto,
+  "owner"
+> {
   owner: VariableOwnerDto;
 }
 
@@ -98,12 +106,6 @@ export type AppManifestInspectionDto =
       variablesProblem?: AppVariablesProblemDto;
     };
 
-interface AppFileEventDto {
-  space?: string;
-  path: string;
-  kind?: "page" | "schema" | "app" | "folder" | "unknown";
-}
-
 function backendSpaceId(owner: AppOwnerDto): string | null {
   return owner.projectPath === owner.spacePath ? null : owner.spaceId;
 }
@@ -154,17 +156,16 @@ export function listenAppManifestChanges(
 ): Promise<() => void> {
   const manifestPath =
     owner.ownerPath === "." ? "app.yaml" : `${owner.ownerPath}/app.yaml`;
-  const handleEvent = (event: { payload: AppFileEventDto }) => {
-    if (event.payload.space && event.payload.space !== owner.spacePath) return;
-    if (event.payload.kind !== "app" || event.payload.path !== manifestPath)
-      return;
+  const handleEvent = (event: FileEventDto) => {
+    if (event.space && event.space !== owner.spacePath) return;
+    if (event.kind !== "app" || event.path !== manifestPath) return;
     onChange();
   };
 
   return Promise.all([
-    listen<AppFileEventDto>("file:created", handleEvent),
-    listen<AppFileEventDto>("file:changed", handleEvent),
-    listen<AppFileEventDto>("file:deleted", handleEvent),
+    listenFileCreated(handleEvent, owner.spacePath),
+    listenFileChanged(handleEvent, owner.spacePath),
+    listenFileDeleted(handleEvent, owner.spacePath),
   ]).then((unlisteners) => () => {
     for (const unlisten of unlisteners) unlisten();
   });

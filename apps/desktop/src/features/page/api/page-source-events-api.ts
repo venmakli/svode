@@ -19,7 +19,7 @@ export async function listenPageSourceEvents({
         listenFile((payload) => {
           if (payload.space && payload.space !== spacePath) return;
           onEvent(payload.path);
-        }),
+        }, spacePath),
     ),
   );
   return () => {

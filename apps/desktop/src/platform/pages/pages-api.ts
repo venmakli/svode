@@ -1,6 +1,7 @@
+import { spaceWatchReady } from "@/platform/runtime/signals";
+import { invokeRuntime } from "@/platform/runtime/client";
 import type { RepositoryAccessBlockerDto } from "@/platform/git/repository-access-api";
 import type { UniqueIdDuplicateDto } from "@/platform/properties/properties-api";
-import { invokeCommand } from "@/platform/native/invoke";
 
 export type PageCoverDto =
   | { type: "color"; value: string }
@@ -79,18 +80,20 @@ export function createPage(input: {
   asReadme?: boolean;
   projectPath: string | null;
 }): Promise<PageDto> {
-  return invokeCommand<PageDto>("create_page", { ...input });
+  return invokeRuntime<PageDto>("create_page", { ...input });
 }
 
-export function readPage(space: string, path: string): Promise<PageDto> {
-  return invokeCommand<PageDto>("read_page", { space, path });
+export async function readPage(space: string, path: string): Promise<PageDto> {
+  const ready = spaceWatchReady(space);
+  if (ready) await ready;
+  return invokeRuntime<PageDto>("read_page", { space, path });
 }
 
 export function getPageDetailState(input: {
   space: string;
   path: string;
 }): Promise<PageDetailStateDto> {
-  return invokeCommand<PageDetailStateDto>("get_page_detail_state", {
+  return invokeRuntime<PageDetailStateDto>("get_page_detail_state", {
     ...input,
   });
 }
@@ -98,7 +101,7 @@ export function getPageDetailState(input: {
 export function writePage(
   input: WritePageInputDto,
 ): Promise<WritePageResultDto> {
-  return invokeCommand<WritePageResultDto>("write_page_body", input);
+  return invokeRuntime<WritePageResultDto>("write_page_body", input);
 }
 
 /** The Page an open session holds: body and metadata with unsaved edits. */
@@ -120,7 +123,7 @@ export function restorePageFile(input: {
   page: RestorePageDto;
   projectPath: string | null;
 }): Promise<WritePageResultDto> {
-  return invokeCommand<WritePageResultDto>("restore_page_file", { ...input });
+  return invokeRuntime<WritePageResultDto>("restore_page_file", { ...input });
 }
 
 export function updatePageField(input: {
@@ -130,7 +133,7 @@ export function updatePageField(input: {
   value: unknown;
   projectPath: string | null;
 }): Promise<PageDto> {
-  return invokeCommand<PageDto>("update_page_field", { ...input });
+  return invokeRuntime<PageDto>("update_page_field", { ...input });
 }
 
 export function deletePage(input: {
@@ -138,7 +141,7 @@ export function deletePage(input: {
   path: string;
   projectPath: string | null;
 }): Promise<void> {
-  return invokeCommand<void>("delete_content", { ...input });
+  return invokeRuntime<void>("delete_content", { ...input });
 }
 
 export function duplicatePage(input: {
@@ -146,7 +149,7 @@ export function duplicatePage(input: {
   filePath: string;
   projectPath: string | null;
 }): Promise<PageDto> {
-  return invokeCommand<PageDto>("duplicate_page", { ...input });
+  return invokeRuntime<PageDto>("duplicate_page", { ...input });
 }
 
 export function getPageBacklinks(input: {
@@ -154,7 +157,7 @@ export function getPageBacklinks(input: {
   targetPath: string;
   projectPath: string | null;
 }): Promise<PageBacklinkDto[]> {
-  return invokeCommand<PageBacklinkDto[]>("get_backlinks", { ...input });
+  return invokeRuntime<PageBacklinkDto[]>("get_backlinks", { ...input });
 }
 
 export function convertPageToFolder(input: {
@@ -162,7 +165,7 @@ export function convertPageToFolder(input: {
   filePath: string;
   projectPath: string | null;
 }): Promise<PageDto> {
-  return invokeCommand<PageDto>("convert_page_to_folder", { ...input });
+  return invokeRuntime<PageDto>("convert_page_to_folder", { ...input });
 }
 
 export function convertPageToLeaf(input: {
@@ -170,7 +173,7 @@ export function convertPageToLeaf(input: {
   filePath: string;
   projectPath: string | null;
 }): Promise<PageDto> {
-  return invokeCommand<PageDto>("convert_page_to_leaf", { ...input });
+  return invokeRuntime<PageDto>("convert_page_to_leaf", { ...input });
 }
 
 export function validatePageLinks(input: {
@@ -178,5 +181,5 @@ export function validatePageLinks(input: {
   path: string;
   projectPath: string | null;
 }): Promise<PageLinkValidationResultDto[]> {
-  return invokeCommand<PageLinkValidationResultDto[]>("validate_links", input);
+  return invokeRuntime<PageLinkValidationResultDto[]>("validate_links", input);
 }

@@ -39,16 +39,7 @@ pub(crate) fn normalize_rel_result(path: &str) -> Result<String, AppError> {
 
 pub use svode_core::index::IndexKey;
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResolvedDocLink {
-    pub target_space_id: Option<String>,
-    pub target_space_path: Option<String>,
-    pub target_path: Option<String>,
-    pub status: String,
-    pub exists: bool,
-    pub space_name: String,
-}
+pub use svode_runtime::pages::ResolvedDocLink;
 
 pub use svode_core::index::resolver::ProjectSpacesCache;
 use svode_core::index::resolver::child_space_name;

@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 
 use crate::AppError;
-use serde::Serialize;
 
 #[cfg(test)]
 use svode_core::content_tree::TreeChildKind;
@@ -16,22 +15,7 @@ pub(crate) use svode_core::content_tree::{
 #[cfg(test)]
 use svode_core::page::identity::SourceShape;
 
-#[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum TreeLoadError {
-    Missing {
-        path: String,
-    },
-    Hidden {
-        path: String,
-    },
-    Unavailable {
-        message: String,
-        /// Boxed so that the error of a tree load stays small.
-        #[serde(skip)]
-        source: Box<AppError>,
-    },
-}
+pub use svode_runtime::pages::TreeLoadError;
 
 pub fn build_tree(space: &str) -> Result<Vec<TreeNode>, AppError> {
     svode_core::content_tree::build_tree(space).map_err(Into::into)
@@ -41,23 +25,7 @@ pub fn list_tree_children_checked(
     space: &str,
     parent_path: Option<&str>,
 ) -> Result<Vec<TreeChildNode>, TreeLoadError> {
-    svode_core::content_tree::list_tree_children_checked(space, parent_path).map_err(|error| {
-        match error {
-            svode_core::content_tree::TreeLoadError::Missing { path } => {
-                TreeLoadError::Missing { path }
-            }
-            svode_core::content_tree::TreeLoadError::Hidden { path } => {
-                TreeLoadError::Hidden { path }
-            }
-            svode_core::content_tree::TreeLoadError::Unavailable { source, .. } => {
-                let source = AppError::from(source);
-                TreeLoadError::Unavailable {
-                    message: source.to_string(),
-                    source: Box::new(source),
-                }
-            }
-        }
-    })
+    svode_core::content_tree::list_tree_children_checked(space, parent_path).map_err(Into::into)
 }
 
 #[cfg(test)]

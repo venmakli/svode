@@ -1,0 +1,387 @@
+//! Desktop's embedded placement and IPC adapter for the runtime registry.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use svode_runtime::pages::WatchOperations;
+use svode_runtime::signals::Signal;
+use svode_runtime::{Address, AddressResolver, Capability, Connection, Request, RuntimeError};
+use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId, Response};
+use tauri::{AppHandle, Manager, Webview};
+
+use crate::error::AppError;
+use crate::files::FileWatcher;
+use crate::index::IndexState;
+use crate::project_runtime::ProjectRuntimeState;
+use svode_core::index::resolver::SpaceStatus;
+use svode_core::project::registry;
+use svode_core::system_path::user_facing_path;
+
+const CAPABILITIES: &[Capability] = &[Capability::Pages];
+
+pub(crate) struct LocalRuntime<'a> {
+    pub(crate) app: &'a AppHandle,
+    subscriber: Option<Arc<Subscriber>>,
+}
+
+impl LocalRuntime<'_> {
+    async fn registered_roots(&self) -> Result<Vec<PathBuf>, AppError> {
+        let config = self
+            .app
+            .path()
+            .app_config_dir()
+            .map_err(|error| AppError::General(error.to_string()))?;
+        crate::commands::blocking(move || {
+            Ok(registry::read(&config)?
+                .spaces
+                .into_iter()
+                .map(|entry| PathBuf::from(entry.path))
+                .collect())
+        })
+        .await
+    }
+}
+
+fn same_local_path(a: &Path, b: &Path) -> bool {
+    Path::new(&user_facing_path(a)) == Path::new(&user_facing_path(b))
+}
+
+impl AddressResolver for LocalRuntime<'_> {
+    async fn admit(&self, address: Address<'_>) -> Result<(), AppError> {
+        let projects = self.app.state::<ProjectRuntimeState>();
+        match address {
+            Address::Space { space, project } => {
+                let space_path = Path::new(space);
+                let root = projects.project_for_path(space_path);
+                let root = match root {
+                    Some(root) => root,
+                    None => {
+                        // Chat previews and Home can address a registered
+                        // root before any window opens its index.
+                        self.registered_roots()
+                            .await?
+                            .into_iter()
+                            .find(|root| same_local_path(root, space_path))
+                            .ok_or_else(|| AppError::SpaceNotFound(space.to_owned()))?
+                    }
+                };
+
+                if let Some(project) = project.filter(|project| !project.is_empty())
+                    && !same_local_path(Path::new(project), &root)
+                {
+                    return Err(AppError::SpaceNotFound(space.to_owned()));
+                }
+
+                if !same_local_path(space_path, &root) {
+                    let index = self.app.state::<IndexState>();
+                    let cache = index.core.spaces_cache.lock().await;
+                    let ready = cache.get(&root).is_some_and(|project| {
+                        project.folder_by_id.iter().any(|(id, folder)| {
+                            project.status_by_id.get(id) == Some(&SpaceStatus::Ready)
+                                && same_local_path(&root.join(folder), space_path)
+                        })
+                    });
+                    if !ready {
+                        return Err(AppError::SpaceNotFound(space.to_owned()));
+                    }
+                }
+            }
+            Address::Project(project) => {
+                let path = Path::new(project);
+                let open = projects
+                    .project_for_path(path)
+                    .is_some_and(|root| same_local_path(&root, path));
+                if !open
+                    && !self
+                        .registered_roots()
+                        .await?
+                        .iter()
+                        .any(|root| same_local_path(root, path))
+                {
+                    return Err(AppError::SpaceNotFound(project.to_owned()));
+                }
+            }
+            Address::DocumentPair { source, target } => {
+                // Link construction is lexical. It does not open either file.
+                let source = Path::new(source);
+                let target = Path::new(target);
+                if !source.is_absolute()
+                    || !target.is_absolute()
+                    || source
+                        .components()
+                        .chain(target.components())
+                        .any(|part| part == Component::ParentDir)
+                {
+                    return Err(AppError::PathNotAccessible(source.display().to_string()));
+                }
+                let source_root = projects.project_for_path(source);
+                let target_root = projects.project_for_path(target);
+                if source_root.is_some() && source_root == target_root {
+                    return Ok(());
+                }
+                let source = user_facing_path(source);
+                let target = user_facing_path(target);
+                let registered = self.registered_roots().await?;
+                if !registered.iter().any(|root| {
+                    Path::new(&source).starts_with(root) && Path::new(&target).starts_with(root)
+                }) {
+                    return Err(AppError::PathNotAccessible(source));
+                }
+            }
+            // Releasing interest stays valid after a Space's runtime closes.
+            Address::ReleaseSpace => {}
+        }
+        Ok(())
+    }
+}
+
+impl WatchOperations for LocalRuntime<'_> {
+    async fn watch_space(&self, space: String, watch_files: Option<bool>) -> Result<(), AppError> {
+        let subscriber = self
+            .subscriber
+            .clone()
+            .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
+        let app = self.app.clone();
+        let watch_files = watch_files.unwrap_or(true);
+        crate::commands::blocking(move || subscriber.watch(&app, space, watch_files)).await
+    }
+
+    async fn unwatch_space(&self, space: String) -> Result<(), AppError> {
+        let Some(subscriber) = self.subscriber.clone() else {
+            return Ok(());
+        };
+        let app = self.app.clone();
+        crate::commands::blocking(move || subscriber.unwatch(&app, &space)).await
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn runtime_request(
+    webview: Webview,
+    request: Request,
+    channel: Option<JavaScriptChannelId>,
+    connection_id: Option<u64>,
+) -> Result<Response, RuntimeError> {
+    let app = webview.app_handle();
+    let label = webview.label();
+    let signals = app.state::<RuntimeSignals>();
+    let body = match request {
+        Request::Call { operation, params } => {
+            svode_runtime::dispatch(
+                &Connection::embedded_owner(),
+                &LocalRuntime {
+                    app,
+                    subscriber: connection_id.and_then(|id| signals.subscriber(label, id)),
+                },
+                CAPABILITIES,
+                &operation,
+                params,
+            )
+            .await?
+        }
+        Request::ConnectSignals => {
+            let channel = channel.ok_or_else(|| RuntimeError::InvalidParameters {
+                message: "A runtime signal channel is required".into(),
+            })?;
+            signals
+                .connect(app, label, channel.channel_on(webview.clone()))
+                .to_string()
+        }
+    };
+    Ok(Response::new(InvokeResponseBody::Json(body)))
+}
+
+struct Subscriber {
+    id: u64,
+    channel: Channel<Signal>,
+    /// Interest may be passive: a detached peek receives signals from
+    /// existing watchers without starting a background watcher of its own.
+    spaces: Mutex<Option<HashMap<String, bool>>>,
+    /// Serialize each connection's watcher changes and their refcounts.
+    updates: Mutex<()>,
+}
+
+impl Subscriber {
+    fn watch(&self, app: &AppHandle, space: String, watch_files: bool) -> Result<(), AppError> {
+        let _update = self.updates.lock().expect("runtime watch mutex poisoned");
+        let previous = {
+            let mut state = self.spaces.lock().expect("runtime interest mutex poisoned");
+            let spaces = state
+                .as_mut()
+                .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
+            spaces.insert(space.clone(), watch_files)
+        };
+
+        let watcher = app.state::<FileWatcher>();
+        match (previous.unwrap_or(false), watch_files) {
+            (true, false) => watcher.unwatch(&space),
+            (false, true) => {
+                if let Err(error) = watcher.watch(space.clone(), app.clone()) {
+                    if let Some(spaces) = self
+                        .spaces
+                        .lock()
+                        .expect("runtime interest mutex poisoned")
+                        .as_mut()
+                    {
+                        match previous {
+                            Some(previous) => {
+                                spaces.insert(space, previous);
+                            }
+                            None => {
+                                spaces.remove(&space);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn unwatch(&self, app: &AppHandle, space: &str) -> Result<(), AppError> {
+        let _update = self.updates.lock().expect("runtime watch mutex poisoned");
+        let removed = self
+            .spaces
+            .lock()
+            .expect("runtime interest mutex poisoned")
+            .as_mut()
+            .is_some_and(|spaces| spaces.remove(space) == Some(true));
+        if removed {
+            app.state::<FileWatcher>().unwatch(space)?;
+        }
+        Ok(())
+    }
+
+    fn interested(&self, space: &str) -> bool {
+        self.spaces
+            .lock()
+            .expect("runtime interest mutex poisoned")
+            .as_ref()
+            .is_some_and(|spaces| spaces.contains_key(space))
+    }
+
+    fn release(self: Arc<Self>, app: &AppHandle) {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _update = self.updates.lock().expect("runtime watch mutex poisoned");
+            let spaces = self
+                .spaces
+                .lock()
+                .expect("runtime interest mutex poisoned")
+                .take();
+            for (space, watch_files) in spaces.into_iter().flatten() {
+                if watch_files && let Err(error) = app.state::<FileWatcher>().unwatch(&space) {
+                    tracing::warn!("failed to release runtime watch: {error}");
+                }
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RuntimeSignals {
+    next_id: AtomicU64,
+    windows: Mutex<HashMap<String, Arc<Subscriber>>>,
+}
+
+impl RuntimeSignals {
+    fn connect(&self, app: &AppHandle, label: &str, channel: Channel<Signal>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let subscriber = Arc::new(Subscriber {
+            id,
+            channel,
+            spaces: Mutex::new(Some(HashMap::new())),
+            updates: Mutex::new(()),
+        });
+        let previous = self
+            .windows
+            .lock()
+            .expect("runtime subscription mutex poisoned")
+            .insert(label.to_owned(), subscriber);
+        if let Some(previous) = previous {
+            previous.release(app);
+        }
+        id
+    }
+
+    fn subscriber(&self, label: &str, id: u64) -> Option<Arc<Subscriber>> {
+        self.windows
+            .lock()
+            .expect("runtime subscription mutex poisoned")
+            .get(label)
+            .filter(|subscriber| subscriber.id == id)
+            .cloned()
+    }
+
+    pub(crate) fn release(&self, app: &AppHandle, label: &str) {
+        let subscriber = self
+            .windows
+            .lock()
+            .expect("runtime subscription mutex poisoned")
+            .remove(label);
+        if let Some(subscriber) = subscriber {
+            subscriber.release(app);
+        }
+    }
+
+    pub(crate) fn publish(&self, signal: &Signal) {
+        let subscribers: Vec<_> = self
+            .windows
+            .lock()
+            .expect("runtime subscription mutex poisoned")
+            .values()
+            .filter(|subscriber| subscriber.interested(signal.space()))
+            .cloned()
+            .collect();
+        for subscriber in subscribers {
+            if let Err(error) = subscriber.channel.send(signal.clone()) {
+                tracing::debug!("runtime signal receiver is unavailable: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_for_a_replaced_connection_do_not_get_the_new_subscriber() {
+        let signals = RuntimeSignals::default();
+        let subscriber = Arc::new(Subscriber {
+            id: 2,
+            channel: Channel::new(|_| Ok(())),
+            spaces: Mutex::new(Some(HashMap::new())),
+            updates: Mutex::new(()),
+        });
+        signals
+            .windows
+            .lock()
+            .unwrap()
+            .insert("main".into(), subscriber.clone());
+
+        assert!(signals.subscriber("main", 1).is_none());
+        assert!(signals.subscriber("other", 2).is_none());
+        assert!(Arc::ptr_eq(
+            &signals.subscriber("main", 2).unwrap(),
+            &subscriber
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issued_windows_paths_resolve_against_verbatim_roots() {
+        assert!(same_local_path(
+            Path::new(r"\\?\C:\Projects\Experiment\docs"),
+            Path::new("C:/Projects/Experiment/docs"),
+        ));
+        assert!(!same_local_path(
+            Path::new(r"\\?\C:\Projects\Experiment\docs"),
+            Path::new("C:/Projects/Experiment/documents"),
+        ));
+    }
+}

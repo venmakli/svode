@@ -1,4 +1,4 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
 
 export interface MakeRelativePageLinkInputDto extends Record<string, unknown> {
   sourcePagePath: string;
@@ -36,7 +36,7 @@ export interface PageLinkFixSuggestionDto {
 export function makeRelativePageLink(
   input: MakeRelativePageLinkInputDto,
 ): Promise<string> {
-  return invokeCommand<string>("make_relative_link", {
+  return invokeRuntime<string>("make_relative_link", {
     sourceDocPath: input.sourcePagePath,
     targetDocPath: input.targetPagePath,
   });
@@ -45,11 +45,11 @@ export function makeRelativePageLink(
 export function resolvePageLink(
   input: ResolvePageLinkInputDto,
 ): Promise<PageLinkResolveResultDto> {
-  return invokeCommand<PageLinkResolveResultDto>("resolve_doc_link", input);
+  return invokeRuntime<PageLinkResolveResultDto>("resolve_doc_link", input);
 }
 
 export function suggestPageLinkFix(
   input: SuggestPageLinkFixInputDto,
 ): Promise<PageLinkFixSuggestionDto[]> {
-  return invokeCommand<PageLinkFixSuggestionDto[]>("suggest_link_fix", input);
+  return invokeRuntime<PageLinkFixSuggestionDto[]>("suggest_link_fix", input);
 }

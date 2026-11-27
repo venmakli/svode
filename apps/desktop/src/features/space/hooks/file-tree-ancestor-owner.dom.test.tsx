@@ -220,7 +220,7 @@ async function environment(opening: Opening, readme: boolean) {
       path: opening.path,
       spaceId: "root",
     });
-  const { emit } = await import("@/platform/native/events");
+  const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
   return {
     files,
     reads: () => reads,

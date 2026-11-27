@@ -455,7 +455,7 @@ if (process.env.SVODE_PAGE_SCOPE_TEST !== "1") {
       reads: () => reads,
       writeExternally: async (path: string, title: string) => {
         externalTitle = title;
-        const { emit } = await import("@/platform/native/events");
+        const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
         await act(async () => {
           await emit("file:changed", { space: spacePath, path });
           await settle();
@@ -463,7 +463,7 @@ if (process.env.SVODE_PAGE_SCOPE_TEST !== "1") {
       },
       disappear: async (path: string, event: string) => {
         missing = true;
-        const { emit } = await import("@/platform/native/events");
+        const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
         await act(async () => {
           await emit(event, { space: spacePath, path });
           await settle();
@@ -472,7 +472,7 @@ if (process.env.SVODE_PAGE_SCOPE_TEST !== "1") {
       marker: async (value: boolean) => {
         hasApp = value;
         const path = getActiveContentPath() ?? "";
-        const { emit } = await import("@/platform/native/events");
+        const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
         await act(async () => {
           await emit(value ? "file:created" : "file:deleted", {
             space: spacePath,

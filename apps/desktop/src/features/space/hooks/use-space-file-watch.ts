@@ -1,5 +1,4 @@
 import { useEffect } from "react";
-import { useShallow } from "zustand/shallow";
 import {
   listenWatchedSpaceDirty,
   listenWatchedSpaceFileEvent,
@@ -17,60 +16,42 @@ import {
 } from "../lib/space-file-watch-events";
 import { useSpaceStore, type SpaceState } from "../model";
 
-const WATCH_TARGET_SEPARATOR = "\0";
-
-function encodeWatchTarget(spaceId: string, spacePath: string): string {
-  return `${spaceId}${WATCH_TARGET_SEPARATOR}${spacePath}`;
+interface WatchTarget {
+  spaceId: string;
+  spacePath: string;
 }
 
-function decodeWatchTarget(target: string) {
-  const separatorIndex = target.indexOf(WATCH_TARGET_SEPARATOR);
-  return {
-    spaceId: target.slice(0, separatorIndex),
-    spacePath: target.slice(separatorIndex + WATCH_TARGET_SEPARATOR.length),
-  };
-}
-
-function selectWatchTargetKeys(state: SpaceState): string[] {
-  const targets: string[] = [];
-  const seenPaths = new Set<string>();
-
+function selectWatchTargets(state: SpaceState): Map<string, WatchTarget> {
+  const targets = new Map<string, WatchTarget>();
   const addTarget = (spaceId: string | null, spacePath: string | null) => {
-    if (!spaceId || !spacePath || seenPaths.has(spacePath)) return;
-    seenPaths.add(spacePath);
-    targets.push(encodeWatchTarget(spaceId, spacePath));
+    if (spaceId && spacePath && !targets.has(spacePath)) {
+      targets.set(spacePath, { spaceId, spacePath });
+    }
   };
 
   addTarget(state.activeRootId, state.activeRootPath);
   for (const space of state.spaces) {
-    if (space.status !== "ready") continue;
-    addTarget(space.id, space.path);
+    if (space.status === "ready") addTarget(space.id, space.path);
   }
-
   return targets;
 }
 
 export function useSpaceFileWatch() {
-  const watchTargetKeys = useSpaceStore(useShallow(selectWatchTargetKeys));
-
   useEffect(() => {
-    if (watchTargetKeys.length === 0) return;
-
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let flushing = false;
     const queue: ResolvedSpaceFileEvent[] = [];
     const unlisteners: Array<() => void> = [];
-    const watchTargets = watchTargetKeys.map(decodeWatchTarget);
-    const targetByPath = new Map(
-      watchTargets.map((target) => [target.spacePath, target]),
-    );
+    let targets = new Map<string, WatchTarget>();
 
     const resolveEventTarget = (payload: { space?: string }) => {
       if (payload.space) {
-        return targetByPath.get(payload.space) ?? null;
+        return targets.get(payload.space) ?? null;
       }
-      return watchTargets.length === 1 ? watchTargets[0] : null;
+      return targets.size === 1
+        ? (targets.values().next().value ?? null)
+        : null;
     };
 
     const flushQueue = () => {
@@ -96,6 +77,7 @@ export function useSpaceFileWatch() {
       eventName: QueuedSpaceFileEvent["eventName"],
       payload: QueuedSpaceFileEvent["payload"],
     ) => {
+      if (disposed) return;
       const target = resolveEventTarget(payload);
       if (!target) return;
       queue.push({ eventName, payload, ...target });
@@ -123,21 +105,46 @@ export function useSpaceFileWatch() {
       else unlisteners.push(unlisten);
     });
 
-    for (const { spacePath } of watchTargets) {
-      watchSpaceFiles(spacePath).catch((error) =>
-        console.error("Failed to watch space:", error),
-      );
-    }
+    const updateTargets = (state: SpaceState, previous?: SpaceState) => {
+      if (
+        previous &&
+        state.activeRootId === previous.activeRootId &&
+        state.activeRootPath === previous.activeRootPath &&
+        state.spaces === previous.spaces
+      )
+        return;
+
+      const next = selectWatchTargets(state);
+      const previousTargets = targets;
+      targets = next;
+
+      for (const spacePath of previousTargets.keys()) {
+        if (!next.has(spacePath)) {
+          void unwatchSpaceFiles(spacePath).catch(reportWatchFailure);
+        }
+      }
+      for (const spacePath of next.keys()) {
+        if (!previousTargets.has(spacePath)) {
+          void watchSpaceFiles(spacePath).catch(reportWatchFailure);
+        }
+      }
+    };
+
+    const unsubscribe = useSpaceStore.subscribe(updateTargets);
+    updateTargets(useSpaceStore.getState());
 
     return () => {
       disposed = true;
+      unsubscribe();
       if (timer) clearTimeout(timer);
       for (const unlisten of unlisteners) unlisten();
-      for (const { spacePath } of watchTargets) {
-        unwatchSpaceFiles(spacePath).catch((error) =>
-          console.error("Failed to unwatch space:", error),
-        );
+      for (const spacePath of targets.keys()) {
+        void unwatchSpaceFiles(spacePath).catch(reportWatchFailure);
       }
     };
-  }, [watchTargetKeys]);
+  }, []);
+}
+
+function reportWatchFailure(error: unknown) {
+  console.error("Failed to update Space watch:", error);
 }

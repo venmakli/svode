@@ -1,3 +1,4 @@
+import { listenFileSignal, updateSpaceWatch } from "@/platform/runtime/signals";
 import type { VariableSourceDto } from "@/platform/settings/app-variables-api";
 import { invokeCommand } from "@/platform/native/invoke";
 import { listenCurrentAppWindowEvent } from "@/platform/native/window";
@@ -376,18 +377,18 @@ export function removeMissingSpace(
 }
 
 export function watchSpace(space: string): Promise<void> {
-  return invokeCommand<void>("watch_space", { space });
+  return updateSpaceWatch(space, true);
 }
 
 export function unwatchSpace(space: string): Promise<void> {
-  return invokeCommand<void>("unwatch_space", { space });
+  return updateSpaceWatch(space, false);
 }
 
 export function listenSpaceFileEvent(
   eventName: SpaceFileEventName,
-  handler: EventCallback<SpaceFileEventDto>,
+  handler: (event: { payload: SpaceFileEventDto }) => void,
 ): Promise<UnlistenFn> {
-  return listen<SpaceFileEventDto>(eventName, handler);
+  return listenFileSignal(eventName, (payload) => handler({ payload }));
 }
 
 export function listenSpaceDirty(

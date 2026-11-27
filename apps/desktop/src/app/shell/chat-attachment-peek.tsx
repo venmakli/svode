@@ -43,6 +43,7 @@ type AttachmentPeekTarget =
       kind: ArtifactRegistryKind;
       attachment: ChatAttachment;
       location: ChatAttachmentLocation;
+      projectPath: string;
       /** Media and documents name the project root without a Space id. */
       registeredSpaceId: string | null;
       /** The owner peek of an App opens on that App. */
@@ -126,17 +127,19 @@ export function ChatAttachmentPeekProvider({
             file: localHtmlDocumentFile(attachment.path),
           });
           return;
-        default:
+        default: {
+          const root = rootSpaces.find(
+            ({ id }) => id === route.location.spaceId,
+          );
           setTarget({
             kind: route.kind,
             attachment,
             location: route.location,
+            projectPath: root?.path ?? projectPath ?? route.location.spacePath,
             surfaceId: route.surfaceId,
-            registeredSpaceId:
-              route.location.spaceId === activeRootId
-                ? null
-                : route.location.spaceId,
+            registeredSpaceId: root ? null : route.location.spaceId,
           });
+        }
       }
     },
     [activeRootId, projectPath, rootSpaces, spaces],
@@ -155,7 +158,6 @@ export function ChatAttachmentPeekProvider({
         {children}
         <ChatAttachmentPeek
           target={target}
-          projectPath={projectPath}
           sourceRef={sourceRef}
           onClose={() => setTarget(null)}
         />
@@ -166,12 +168,10 @@ export function ChatAttachmentPeekProvider({
 
 function ChatAttachmentPeek({
   target: requested,
-  projectPath,
   sourceRef,
   onClose,
 }: {
   target: AttachmentPeekTarget | null;
-  projectPath: string | undefined;
   /** The element focused when the peek opened, to return focus to. */
   sourceRef: RefObject<HTMLElement | null>;
   onClose: () => void;
@@ -192,9 +192,6 @@ function ChatAttachmentPeek({
     sourceRef.current = null;
     close();
   };
-  const project =
-    projectPath ??
-    (target && "location" in target ? target.location.spacePath : "");
 
   return (
     <PeekSheet
@@ -220,7 +217,7 @@ function ChatAttachmentPeek({
           surfaceId={target.surfaceId}
           spaceId={target.location.spaceId}
           spacePath={target.location.spacePath}
-          projectPath={project}
+          projectPath={target.projectPath}
           sessionKey={navigation.sessionKey}
           fallbackTitle={target.attachment.name}
           registerNavigationGuard={navigation.registerNavigationGuard}
@@ -252,7 +249,7 @@ function ChatAttachmentPeek({
             return (
               <Surface
                 path={target.location.path}
-                projectPath={project}
+                projectPath={target.projectPath}
                 spaceId={target.registeredSpaceId}
                 spacePath={target.location.spacePath}
                 changes={
@@ -260,7 +257,7 @@ function ChatAttachmentPeek({
                     origin="peek"
                     target={fileChangesTarget({
                       spacePath: target.location.spacePath,
-                      projectPath: project,
+                      projectPath: target.projectPath,
                       path: target.location.path,
                     })}
                   />

@@ -1,6 +1,6 @@
 use svode_tools::error::ToolError;
 
-use crate::AppError;
+use super::AppError;
 
 impl From<AppError> for ToolError {
     fn from(error: AppError) -> Self {

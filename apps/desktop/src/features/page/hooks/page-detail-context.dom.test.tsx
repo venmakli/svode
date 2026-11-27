@@ -267,7 +267,7 @@ async function harness(
       event = "file:changed",
       space: string = spacePath,
     ) => {
-      const { emit } = await import("@/platform/native/events");
+      const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
       await act(async () => {
         await emit(event, { space, path });
         await turn();

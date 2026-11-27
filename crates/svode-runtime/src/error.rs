@@ -1,5 +1,57 @@
+mod agent_projection;
+
 use serde::Serialize;
 use svode_core::git::access::{RepositoryAccessBlocker, RepositoryAccessRefusal};
+use svode_core::variables::{self as core, SourceOwner};
+
+/// Why a catalog or one of its owners cannot be read. `owner` holds the
+/// affected files; the Global owner means application settings shared by
+/// every project. Recovery is offered only for a finishable journal.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VariablesProblem {
+    pub category: core::Category,
+    /// Absent for a failure outside the Variables model.
+    pub code: Option<core::Error>,
+    pub owner: SourceOwner,
+    pub file: Option<String>,
+    pub section: Option<&'static str>,
+    pub recoverable: bool,
+}
+impl VariablesProblem {
+    pub fn new(failure: core::Failure, owner: SourceOwner) -> Self {
+        Self {
+            category: failure.error.category(),
+            recoverable: failure.error == core::Error::PendingRecovery,
+            code: Some(failure.error),
+            owner,
+            file: failure
+                .file
+                .as_deref()
+                .map(svode_core::system_path::user_facing_path),
+            section: failure.section,
+        }
+    }
+    /// A failure outside the Variables model; its cause is not guessed.
+    pub fn unknown(owner: SourceOwner) -> Self {
+        Self {
+            category: core::Category::Unknown,
+            code: None,
+            owner,
+            file: None,
+            section: None,
+            recoverable: false,
+        }
+    }
+}
+impl std::fmt::Display for VariablesProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.code {
+            Some(code) => code.fmt(f),
+            None => f.write_str("Variables cannot be read"),
+        }
+    }
+}
 
 impl From<svode_core::actors::ActorError> for AppError {
     fn from(error: svode_core::actors::ActorError) -> Self {
@@ -78,12 +130,6 @@ impl From<svode_agents::adapters::AdapterError> for AppError {
 impl From<svode_agents::custom::CustomAgentError> for AppError {
     fn from(error: svode_agents::custom::CustomAgentError) -> Self {
         Self::CustomAgent(error)
-    }
-}
-
-impl From<svode_speech::models::ModelError> for AppError {
-    fn from(error: svode_speech::models::ModelError) -> Self {
-        Self::SpeechModel(error)
     }
 }
 
@@ -640,7 +686,7 @@ pub enum AppError {
     LfsNotReady(svode_core::storage::connection::LfsNotReady),
 
     #[error("{0}")]
-    VariablesProblem(crate::space::app_variables::VariablesProblem),
+    VariablesProblem(VariablesProblem),
 
     #[error("strategy is inherited from project")]
     StrategyInherited,
@@ -691,9 +737,6 @@ pub enum AppError {
 
     #[error("{0}")]
     CustomAgent(svode_agents::custom::CustomAgentError),
-
-    #[error("{0}")]
-    SpeechModel(svode_speech::models::ModelError),
 
     #[error("{0}")]
     General(String),
@@ -750,7 +793,6 @@ impl AppError {
             AppError::AgentRuntime(_) => "agent_runtime",
             AppError::AgentAdapter(_) => "agent_adapter",
             AppError::CustomAgent(_) => "custom_agent",
-            AppError::SpeechModel(_) => "speech_model",
             AppError::General(_) => "general",
         }
     }

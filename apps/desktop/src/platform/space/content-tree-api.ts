@@ -1,4 +1,5 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { spaceWatchReady } from "@/platform/runtime/signals";
+import { invokeRuntime } from "@/platform/runtime/client";
 import type { MoveContentResultDto, TreeNodeDto } from "./space-types";
 
 export function treeLoadTargetFailure(
@@ -52,11 +53,13 @@ export function createContentTreeFolder(input: {
   name: string;
   projectPath: string | null;
 }): Promise<string> {
-  return invokeCommand<string>("create_folder", { ...input });
+  return invokeRuntime<string>("create_folder", { ...input });
 }
 
-export function listContentTree(space: string): Promise<TreeNodeDto[]> {
-  return invokeCommand<TreeNodeDto[]>("list_content_tree", { space });
+export async function listContentTree(space: string): Promise<TreeNodeDto[]> {
+  const ready = spaceWatchReady(space);
+  if (ready) await ready;
+  return invokeRuntime<TreeNodeDto[]>("list_content_tree", { space });
 }
 
 type DirectTreeNodeDto = Omit<TreeNodeDto, "children"> & {
@@ -75,7 +78,9 @@ export async function listContentTreeChildren(
   space: string,
   parentPath: string | null,
 ): Promise<TreeNodeDto[]> {
-  const nodes = await invokeCommand<DirectTreeNodeDto[]>("list_tree_children", {
+  const ready = spaceWatchReady(space);
+  if (ready) await ready;
+  const nodes = await invokeRuntime<DirectTreeNodeDto[]>("list_tree_children", {
     space,
     parentPath,
   });
@@ -93,11 +98,13 @@ export interface ScopeOwnerFactsDto {
   hasApp: boolean;
 }
 
-export function getScopeOwnerFacts(
+export async function getScopeOwnerFacts(
   space: string,
   path: string,
 ): Promise<ScopeOwnerFactsDto> {
-  return invokeCommand<ScopeOwnerFactsDto>("get_scope_owner_facts", {
+  const ready = spaceWatchReady(space);
+  if (ready) await ready;
+  return invokeRuntime<ScopeOwnerFactsDto>("get_scope_owner_facts", {
     space,
     path,
   });
@@ -109,7 +116,7 @@ export function moveContentTreeItem(input: {
   toParent: string;
   projectPath: string | null;
 }): Promise<MoveContentResultDto> {
-  return invokeCommand<MoveContentResultDto>("move_content", { ...input });
+  return invokeRuntime<MoveContentResultDto>("move_content", { ...input });
 }
 
 export function renameContentTreeItem(input: {
@@ -118,7 +125,7 @@ export function renameContentTreeItem(input: {
   to: string;
   projectPath: string | null;
 }): Promise<string[]> {
-  return invokeCommand<string[]>("rename_content", { ...input });
+  return invokeRuntime<string[]>("rename_content", { ...input });
 }
 
 export function deleteContentTreeItem(input: {
@@ -126,7 +133,7 @@ export function deleteContentTreeItem(input: {
   path: string;
   projectPath: string | null;
 }): Promise<void> {
-  return invokeCommand<void>("delete_content", { ...input });
+  return invokeRuntime<void>("delete_content", { ...input });
 }
 
 /**
@@ -138,7 +145,7 @@ export function saveContentTreeOrder(input: {
   sections: Record<string, string[]>;
   projectPath: string | null;
 }): Promise<void> {
-  return invokeCommand<void>("save_tree_order", {
+  return invokeRuntime<void>("save_tree_order", {
     space: input.space,
     order: input.sections,
     projectPath: input.projectPath,

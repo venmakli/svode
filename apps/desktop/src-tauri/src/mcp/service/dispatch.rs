@@ -3,7 +3,7 @@ use super::*;
 use std::future::Future;
 use std::pin::Pin;
 
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 use svode_core::attachments::import::{LfsReadiness, ManagedImportDelivery};
 use svode_core::routines::model::{ResolvedRoutineOwner, RoutineDispatchResult};
@@ -267,24 +267,17 @@ impl svode_tools::host::ToolHost for DesktopMcpHost {
 /// Event of a content move an agent started: the windows keep the content
 /// they show at a path it leaves from `started` until `finished`, then take
 /// it to its new path, as after a move of their own.
-const CONTENT_RELOCATION_EVENT: &str = "content:relocation";
-
 fn emit_content_relocation(
     app: &AppHandle,
     space: &Path,
     relocations: Option<&[ContentRelocation]>,
 ) {
-    let payload = match relocations {
-        None => serde_json::json!({ "space": space, "phase": "started" }),
-        Some(relocations) => serde_json::json!({
-            "space": space,
-            "phase": "finished",
-            "relocations": relocations,
-        }),
-    };
-    if let Err(error) = app.emit(CONTENT_RELOCATION_EVENT, payload) {
-        tracing::warn!("content relocation not delivered: {error}");
-    }
+    app.state::<crate::runtime::RuntimeSignals>().publish(
+        &svode_runtime::signals::Signal::relocation(
+            space.to_string_lossy().into_owned(),
+            relocations,
+        ),
+    );
 }
 
 /// Process Apps go through the `AppProcessState` of the App surface.

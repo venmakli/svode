@@ -614,6 +614,8 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             remember_last_view(app);
         }
         WindowEvent::Destroyed => {
+            app.state::<crate::runtime::RuntimeSignals>()
+                .release(app, &label);
             let (released, had_projects) = window_state.remove_window(&label);
             if let Some(project_id) = released {
                 stop_project_runtime(app, &project_id);

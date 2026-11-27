@@ -4,9 +4,9 @@ import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 
 import { makeRelativePageLink, resolvePageLink } from "./page-links-api";
-import { createPage } from "./pages-api";
+import { createPage, readPage, writePage } from "./pages-api";
 
-test("Page adapters expose canonical contracts over private native commands", async () => {
+test("Page adapters send requests through the runtime and preserve legacy failures", async () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", {
     url: "http://localhost/",
   });
@@ -16,34 +16,57 @@ test("Page adapters expose canonical contracts over private native commands", as
     value: dom.window,
   });
   const calls: Array<{ command: string; args: unknown }> = [];
-  mockNativeIpc((command, args) => {
-    calls.push({ command, args: args ?? {} });
-    if (command === "create_page") {
-      return {
-        body: "",
-        meta: {
-          created: "",
-          extra: {},
-          icon: null,
-          title: "Page",
-          updated: "",
-        },
-        path: "Page.md",
+  const stale = { kind: "source_stale", path: "Page.md", message: "Reload" };
+  mockNativeIpc(
+    (command, args) => {
+      const { request } = args as {
+        request: {
+          type: string;
+          operation: string;
+          params: Record<string, unknown>;
+        };
       };
-    }
-    if (command === "make_relative_link") return "../Target.md";
-    if (command === "resolve_doc_link") {
-      return {
-        exists: true,
-        spaceName: "Space",
-        status: "ready",
-        targetPath: "Target.md",
-        targetSpaceId: "space",
-        targetSpacePath: "/project/space",
-      };
-    }
-    throw new Error(`Unexpected command: ${command}`);
-  });
+      calls.push({ command, args: request.params });
+      expect(request.type).toBe("call");
+
+      switch (request.operation) {
+        case "create_page":
+          return {
+            body: "",
+            meta: {
+              created: "",
+              extra: {},
+              icon: null,
+              title: "Page",
+              updated: "",
+            },
+            path: "Page.md",
+          };
+        case "make_relative_link":
+          return "../Target.md";
+        case "resolve_doc_link":
+          return {
+            exists: true,
+            spaceName: "Space",
+            status: "ready",
+            targetPath: "Target.md",
+            targetSpaceId: "space",
+            targetSpacePath: "/project/space",
+          };
+        case "write_page_body":
+          throw { class: "operation", code: "source_stale", evidence: stale };
+        case "read_page":
+          throw {
+            class: "operation",
+            code: "file_not_found",
+            evidence: "File not found: Page.md",
+          };
+        default:
+          throw new Error(`Unexpected runtime operation: ${request.operation}`);
+      }
+    },
+    { rawRuntimeRequests: true },
+  );
 
   try {
     const page = await createPage({
@@ -66,15 +89,27 @@ test("Page adapters expose canonical contracts over private native commands", as
     expect(page.path).toBe("Page.md");
     expect(relative).toBe("../Target.md");
     expect(resolved.targetPath).toBe("Target.md");
-    expect(calls.map((call) => call.command)).toEqual([
-      "create_page",
-      "make_relative_link",
-      "resolve_doc_link",
-    ]);
+    await expect(
+      writePage({
+        space: "/project/space",
+        projectPath: "/project",
+        path: "Page.md",
+        content: "draft",
+        sourceVersion: "v1",
+      }),
+    ).rejects.toEqual(stale);
+    await expect(readPage("/project/space", "Page.md")).rejects.toBe(
+      "File not found: Page.md",
+    );
+
+    expect(calls.map((call) => call.command)).toEqual(
+      Array(5).fill("runtime_request"),
+    );
     expect(calls[1]?.args).toEqual({
       sourceDocPath: "/project/space/Source.md",
       targetDocPath: "/project/space/Target.md",
     });
+    expect(calls[3]?.args).toMatchObject({ sourceVersion: "v1" });
   } finally {
     clearNativeMocks();
     Object.defineProperty(globalThis, "window", {

@@ -9,7 +9,6 @@ mod apps;
 mod attachments;
 mod commands;
 mod document;
-mod error;
 mod exit_sequence;
 mod external_apps;
 mod files;
@@ -32,6 +31,7 @@ mod project_sessions;
 mod properties;
 mod repo_path;
 mod routines;
+mod runtime;
 mod space;
 mod speech;
 mod storage;
@@ -43,7 +43,8 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
-pub use error::AppError;
+use svode_runtime::error;
+pub use svode_runtime::error::AppError;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -71,6 +72,7 @@ pub fn run() {
         .plugin(webview_file_drop::plugin())
         .manage(agent_context::AgentContextState::new())
         .manage(files::FileWatcher::new())
+        .manage(runtime::RuntimeSignals::default())
         .manage(agent_sessions::AgentSessionsState::new())
         .manage(agent_runtime_state)
         .manage(Arc::new(svode_core::page::nonce::WriteNonceRegistry::new()))
@@ -105,6 +107,9 @@ pub fn run() {
         })
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview
+                    .state::<runtime::RuntimeSignals>()
+                    .release(webview.app_handle(), webview.label());
                 webview
                     .state::<agent_runtime::AgentRuntimeState>()
                     .release_webview(webview.label());
@@ -206,6 +211,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(commands::ordered::ordered_handler![
+            runtime::runtime_request,
             attachments::commands::attachments_list,
             attachments::commands::attachments_inspect_import_source,
             attachments::commands::attachments_import_file,
@@ -279,17 +285,7 @@ pub fn run() {
             git::access::repository_access_verify,
             git::access::repository_access_activate,
             commands::greet::greet,
-            commands::files::list_content_tree,
-            commands::files::list_tree_children,
-            commands::files::get_page_detail_state,
-            commands::files::get_scope_owner_facts,
-            commands::files::create_page,
-            commands::files::create_collection,
-            commands::files::create_folder,
-            commands::files::read_page,
-            commands::files::get_page_schema,
             commands::files::get_collection_schema,
-            commands::files::update_page_field,
             commands::files::add_schema_column,
             commands::files::change_schema_type,
             commands::files::assign_unique_id,
@@ -329,25 +325,6 @@ pub fn run() {
             commands::files::list_collections,
             commands::files::list_actors,
             commands::files::refresh_actors,
-            commands::files::write_page_body,
-            commands::files::restore_page_file,
-            commands::files::delete_content,
-            commands::files::rename_content,
-            commands::files::move_content,
-            commands::files::get_backlinks,
-            commands::files::rebuild_backlinks,
-            commands::files::validate_links,
-            commands::files::convert_page_to_folder,
-            commands::files::convert_page_to_leaf,
-            commands::files::convert_to_collection,
-            commands::files::convert_bare_folder_to_collection,
-            commands::files::duplicate_page,
-            commands::files::watch_space,
-            commands::files::unwatch_space,
-            commands::files::save_tree_order,
-            commands::files::resolve_doc_link,
-            commands::files::make_relative_link,
-            commands::files::suggest_link_fix,
             commands::space::get_app_preferences,
             commands::space::list_projects,
             commands::space::create_project,

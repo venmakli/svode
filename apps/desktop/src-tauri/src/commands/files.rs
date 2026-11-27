@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::actors::ActorCandidate;
 use crate::commands::blocking;
 use crate::error::AppError;
-use crate::files::{FileWatcher, TreeNode, link_fix, tree};
+use crate::files::{TreeNode, link_fix, tree};
 use crate::git::access::{
     require_repository_mutation, require_repository_mutation_paths, scope_authorized_mutation_paths,
 };
@@ -20,8 +20,8 @@ use crate::properties::read;
 use crate::repo_path::{RootMode, normalize_repo_relative};
 use svode_core::collections::engine::{
     self as engine, CollectionInfo, CollectionSchema, Column, Filter, ItemFieldBatchIntent,
-    ItemSchemaResponse, PropertyOption, PropertyType, RelationBacklink, RelationTwoWayDiagnostics,
-    ResolvedRelation, SchemaMutationWarning, Sort, View,
+    PropertyOption, PropertyType, RelationBacklink, RelationTwoWayDiagnostics, ResolvedRelation,
+    SchemaMutationWarning, Sort, View,
 };
 use svode_core::collections::unique_id_duplicates::{
     UniqueIdDuplicate, unique_id_duplicate_of_item,
@@ -39,12 +39,9 @@ mod schema;
 mod structure;
 mod tree_links;
 
-pub use crate::files::link_fix::LinkFixSuggestion;
+use crate::files::link_fix::LinkFixSuggestion;
 pub use collections::*;
-pub use pages::*;
 pub use schema::*;
-pub use structure::*;
-pub use tree_links::*;
 
 pub(crate) use crate::structure::{
     abs_page_path, maybe_autocommit_structural_paths, order_path, page_entity, page_history_name,
@@ -107,11 +104,11 @@ pub struct ChangeSchemaTypeResult {
     pub warnings: Vec<SchemaMutationWarning>,
 }
 
-pub type ConvertToCollectionCommandResult = crate::structure::ConvertToCollectionOutcome;
+type ConvertToCollectionCommandResult = crate::structure::ConvertToCollectionOutcome;
 
 /// The path the moved source lands on and the parents the move converted
 /// (`newPath`, `convertedParents`).
-pub type MoveContentCommandResult = crate::structure::MovePageOutcome;
+type MoveContentCommandResult = crate::structure::MovePageOutcome;
 
 fn property_type_message(type_: PropertyType) -> &'static str {
     match type_ {

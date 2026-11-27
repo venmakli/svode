@@ -1,3 +1,4 @@
+import { invokeRuntime } from "@/platform/runtime/client";
 import { invokeCommand } from "@/platform/native/invoke";
 
 export type PropertyTypeDto =
@@ -228,7 +229,7 @@ export function listActors(spacePath: string, allTime = false) {
 }
 
 export function getPageSchema(input: { spacePath: string; filePath: string }) {
-  return invokeCommand<PageSchemaResultDto | null>("get_page_schema", {
+  return invokeRuntime<PageSchemaResultDto | null>("get_page_schema", {
     space: input.spacePath,
     filePath: input.filePath,
   });

@@ -140,8 +140,10 @@ pub async fn speech_model_install(
     app: AppHandle,
     state: State<'_, SpeechState>,
     id: String,
-) -> Result<(), AppError> {
-    state.start_install(&id, events(&app))
+) -> Result<(), String> {
+    state
+        .start_install(&id, events(&app))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -158,8 +160,10 @@ pub async fn speech_model_prepare(
     app: AppHandle,
     state: State<'_, SpeechState>,
     id: String,
-) -> Result<(), AppError> {
-    state.start_preparation(&id, events(&app))
+) -> Result<(), String> {
+    state
+        .start_preparation(&id, events(&app))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -167,8 +171,11 @@ pub async fn speech_model_activate(
     app: AppHandle,
     state: State<'_, SpeechState>,
     id: String,
-) -> Result<(), AppError> {
-    state.store().activate(&id, catalog())?;
+) -> Result<(), String> {
+    state
+        .store()
+        .activate(&id, catalog())
+        .map_err(|e| e.to_string())?;
     let _ = app.emit(MODELS_CHANGED_EVENT, ());
     Ok(())
 }
@@ -179,8 +186,11 @@ pub async fn speech_language_set(
     app: AppHandle,
     state: State<'_, SpeechState>,
     language: Option<Language>,
-) -> Result<(), AppError> {
-    state.store().set_language(language)?;
+) -> Result<(), String> {
+    state
+        .store()
+        .set_language(language)
+        .map_err(|e| e.to_string())?;
     let _ = app.emit(MODELS_CHANGED_EVENT, ());
     Ok(())
 }
@@ -190,8 +200,8 @@ pub async fn speech_model_delete(
     app: AppHandle,
     state: State<'_, SpeechState>,
     id: String,
-) -> Result<(), AppError> {
-    state.delete(&id).await?;
+) -> Result<(), String> {
+    state.delete(&id).await.map_err(|e| e.to_string())?;
     let _ = app.emit(MODELS_CHANGED_EVENT, ());
     Ok(())
 }

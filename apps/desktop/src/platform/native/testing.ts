@@ -1,10 +1,39 @@
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { emit } from "./events";
+
+type RuntimeSignal = { name: string; payload: unknown };
+const runtimeSignals = new WeakMap<Window, (signal: RuntimeSignal) => void>();
+
+type MockOptions = NonNullable<Parameters<typeof mockIPC>[1]> & {
+  rawRuntimeRequests?: boolean;
+};
 
 export function mockNativeIpc(
   handler: Parameters<typeof mockIPC>[0],
-  options?: Parameters<typeof mockIPC>[1],
+  options?: MockOptions,
 ) {
-  mockIPC(handler, options);
+  mockIPC((command, args) => {
+    if (command !== "runtime_request" || options?.rawRuntimeRequests) {
+      return handler(command, args);
+    }
+    const input = args as {
+      request:
+        | { type: "call"; operation: string; params: Record<string, unknown> }
+        | { type: "connect_signals" };
+      channel?: { onmessage: (signal: RuntimeSignal) => void };
+    };
+    if (input.request.type === "connect_signals") {
+      if (!input.channel) throw new Error("Missing runtime signal channel");
+      runtimeSignals.set(window, input.channel.onmessage);
+      return 1;
+    }
+    if (
+      input.request.operation === "watch_space" ||
+      input.request.operation === "unwatch_space"
+    )
+      return null;
+    return handler(input.request.operation, input.request.params);
+  }, options);
 }
 
 export function clearNativeMocks() {
@@ -14,4 +43,17 @@ export function clearNativeMocks() {
 /** The current window and webview, for code that listens to window events. */
 export function mockNativeWindow(label = "main") {
   mockWindows(label);
+}
+
+// Existing native fixtures can deliver runtime signals through the same
+// Channel as the Desktop adapter. Client-only events still use Tauri events.
+export async function emitNativeTestEvent<T>(
+  name: string,
+  payload?: T,
+): Promise<void> {
+  if (name.startsWith("file:") || name === "content:relocation") {
+    runtimeSignals.get(window)?.({ name, payload });
+    return;
+  }
+  await emit(name, payload);
 }

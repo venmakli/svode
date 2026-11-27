@@ -1,3 +1,4 @@
+import type { FileSignal } from "@/platform/runtime/signals";
 import type { NavigationItemDto } from "@/platform/navigation/navigation-api";
 export type SpaceGitTypeDto = "inline" | "independent" | "submodule";
 
@@ -232,18 +233,9 @@ export interface TreeNodeDto {
   children: TreeNodeDto[];
 }
 
-export type SpaceFileEventKindDto = "page" | "schema" | "folder" | "unknown";
+export type SpaceFileEventKindDto = NonNullable<FileSignal["kind"]>;
 
-export interface SpaceFileEventDto {
-  space?: string;
-  path: string;
-  kind?: SpaceFileEventKindDto;
-  isDir?: boolean;
-  parentPath?: string | null;
-  affectsTree?: boolean;
-  affectsMetadata?: boolean;
-  writeNonce?: string;
-}
+export type SpaceFileEventDto = FileSignal;
 
 export interface SpaceDirtyEventDto {
   space: string;

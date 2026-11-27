@@ -8,7 +8,7 @@ import {
 } from "@/features/artifact";
 import { openPage } from "@/features/page/navigation";
 import type { Page, PageSourceConflict } from "@/features/page";
-import { emit } from "@/platform/native/events";
+import { emitNativeTestEvent as emit } from "@/platform/native/testing";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import { useEditorStore } from "../model";
 import type { DocumentSourceBaseline } from "../model/plate-document-cache";

@@ -21,6 +21,7 @@ use svode_core::agent_adapters::PROJECT_INSTRUCTION_FILE_NAMES;
 use svode_core::content_tree::policy::{TreeIgnorePolicy, TreePathKind};
 use svode_core::page::nonce::WriteNonceRegistry;
 use svode_core::routines::parser as routine_parser;
+use svode_runtime::signals::{FileChange, FileSignal, Signal};
 
 struct WatcherHandle {
     _watcher: RecommendedWatcher,
@@ -156,7 +157,7 @@ impl FileWatcher {
     }
 }
 
-/// Debounce loop: collects events over 200ms windows and emits deduplicated Tauri events.
+/// Debounce loop: collects events over 200ms windows and publishes deduplicated change signals.
 fn debounce_loop(
     event_rx: mpsc::Receiver<Event>,
     stop_rx: mpsc::Receiver<()>,
@@ -510,7 +511,7 @@ fn process_published_events(
             continue;
         };
 
-        let Some(event_name) = file_event_name(&kind) else {
+        let Some(change) = file_change(&kind) else {
             continue;
         };
 
@@ -538,35 +539,34 @@ fn process_published_events(
         let nonce = matches!(kind, EventKind::Modify(_))
             .then(|| write_metadata.map(|metadata| metadata.nonce))
             .flatten();
-        let _ = app.emit(
-            event_name,
-            file_event_payload(space, &classification, nonce),
-        );
+        let signals = app.state::<crate::runtime::RuntimeSignals>();
+        signals.publish(&file_signal(change, space, &classification, nonce));
         for removal in vanished_source_removals(space_root, &policy, &skip_dirs, &vanished_sources)
         {
-            let _ = app.emit("file:deleted", file_event_payload(space, &removal, None));
+            signals.publish(&file_signal(FileChange::Deleted, space, &removal, None));
         }
     }
 }
 
-fn file_event_payload(
+fn file_signal(
+    change: FileChange,
     space: &str,
     classification: &ContentTreeEventClassification,
     nonce: Option<String>,
-) -> serde_json::Value {
-    let mut payload = serde_json::json!({
-        "space": space,
-        "path": classification.rel_path,
-        "kind": classification.kind.as_payload_str(),
-        "isDir": classification.is_dir,
-        "parentPath": classification.parent_path,
-        "affectsTree": classification.affects_tree,
-        "affectsMetadata": classification.affects_metadata,
-    });
-    if let Some(nonce) = nonce {
-        payload["writeNonce"] = serde_json::json!(nonce);
+) -> Signal {
+    Signal::File {
+        name: change,
+        payload: FileSignal {
+            space: space.to_owned(),
+            path: classification.rel_path.clone(),
+            kind: classification.kind.as_payload_str(),
+            is_dir: classification.is_dir,
+            parent_path: classification.parent_path.clone(),
+            affects_tree: classification.affects_tree,
+            affects_metadata: classification.affects_metadata,
+            write_nonce: nonce,
+        },
     }
-    payload
 }
 
 /// The removal of each indexed Markdown source of a directory that left at
@@ -1239,11 +1239,11 @@ fn queue_root_schema_transition(
     (current, true)
 }
 
-fn file_event_name(kind: &EventKind) -> Option<&'static str> {
+fn file_change(kind: &EventKind) -> Option<FileChange> {
     match kind {
-        EventKind::Create(_) => Some("file:created"),
-        EventKind::Modify(_) => Some("file:changed"),
-        EventKind::Remove(_) => Some("file:deleted"),
+        EventKind::Create(_) => Some(FileChange::Created),
+        EventKind::Modify(_) => Some(FileChange::Changed),
+        EventKind::Remove(_) => Some(FileChange::Deleted),
         _ => None,
     }
 }
@@ -2384,7 +2384,7 @@ mod tests {
                 let (kind, vanished) = kind_of(&tmp, &event, 0);
                 assert_eq!(kind, EventKind::Remove(RemoveKind::Folder), "{event:?}");
                 assert!(vanished, "{event:?}");
-                assert_eq!(file_event_name(&kind), Some("file:deleted"));
+                assert_eq!(file_change(&kind), Some(FileChange::Deleted));
                 let classification = classify(&tmp, &gone, kind).unwrap();
                 let relative = relative_watched_path(tmp.path(), &gone).unwrap();
                 assert_eq!(classification.rel_path, relative);
@@ -2447,7 +2447,7 @@ mod tests {
         assert_eq!(kind_of(&tmp, &event, 0), (rename_any, false));
         let classification = classify(&tmp, &existing, rename_any).unwrap();
         assert_eq!(classification.kind, ContentTreeEventKind::Folder);
-        assert_eq!(file_event_name(&rename_any), Some("file:changed"));
+        assert_eq!(file_change(&rename_any), Some(FileChange::Changed));
 
         // The new path of a paired rename and a rename into place.
         let gone = tmp.path().join("notebook");
@@ -2624,7 +2624,7 @@ mod tests {
         let (kind, classification) = published
             .get(&notebook)
             .unwrap_or_else(|| panic!("{events:?}"));
-        assert_eq!(file_event_name(kind), Some("file:deleted"), "{events:?}");
+        assert_eq!(file_change(kind), Some(FileChange::Deleted), "{events:?}");
         assert_eq!(classification.kind, ContentTreeEventKind::Folder);
         assert!(classification.is_dir);
         assert_eq!(classification.rel_path, "notebook");

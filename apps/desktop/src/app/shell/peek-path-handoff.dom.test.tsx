@@ -76,7 +76,7 @@ if (process.env.SVODE_PEEK_PATH_HANDOFF_TEST !== "1") {
   const { ThemeProvider } = await import("@/components/ui/theme-provider");
   const { createCollectionDirectoryOwner } =
     await import("@/features/scope-surfaces");
-  const { emit } = await import("@/platform/native/events");
+  const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
 
   const SPACE = "/space";
   const schema = {

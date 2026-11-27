@@ -90,7 +90,7 @@ export function useFileWatcher({
         // Document not currently open — mark cache stale until it is opened.
         markAiModified(spacePath, changedPath);
       }
-    }).then(trackUnlisten);
+    }, spacePath).then(trackUnlisten);
 
     // file:deleted — a gone document is closed by the Page detail that shows it.
     listenToEditorFileDeleted((event) => {
@@ -99,7 +99,7 @@ export function useFileWatcher({
       if (isSchemaPath(event.path)) {
         reindexProjectForSchemaChange();
       }
-    }).then(trackUnlisten);
+    }, spacePath).then(trackUnlisten);
 
     // file:created — an external replacement of the open document may arrive
     // as a creation of its path; the source sync treats it as a change.
@@ -113,7 +113,7 @@ export function useFileWatcher({
 
       if (event.path !== activeDocRef.current || isOwnChange(event)) return;
       onActiveDocumentChanged(event.path);
-    }).then(trackUnlisten);
+    }, spacePath).then(trackUnlisten);
 
     return () => {
       disposed = true;

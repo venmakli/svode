@@ -1,18 +1,10 @@
 use std::path::Path;
 
-use serde::Serialize;
-
 use crate::error::AppError;
 use crate::repo_path::{RootMode, normalize_repo_relative};
 use svode_core::git::cli::GitCli;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LinkFixSuggestion {
-    pub path: String,
-    pub label: String,
-    pub reason: String,
-}
+pub use svode_runtime::pages::LinkFixSuggestion;
 
 pub(crate) async fn suggestions(
     cli: Option<&GitCli>,

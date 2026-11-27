@@ -31,9 +31,6 @@ mod tests {
     #[test]
     fn data_sized_reads_are_async_commands() {
         let text = String::new;
-        unpolled(files::list_tree_children(text(), None));
-        unpolled(files::list_content_tree(text()));
-        unpolled(files::get_page_detail_state(text(), text()));
         unpolled(files::list_collections(text()));
         unpolled(files::query_relation_backlinks(text(), text(), None, None));
         unpolled(files::list_templates(text(), text()));

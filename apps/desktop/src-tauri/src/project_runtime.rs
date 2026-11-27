@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +15,8 @@ use svode_core::system_path;
 
 #[derive(Default)]
 pub struct ProjectRuntimeState {
+    /// The root stays served when its config or index cannot be opened.
+    served_roots: Mutex<HashSet<PathBuf>>,
     index_tasks: Mutex<HashMap<IndexKey, tauri::async_runtime::JoinHandle<()>>>,
     /// One reconciliation of `spaces` at a time, so a change observed twice
     /// applies once.
@@ -99,6 +101,10 @@ impl ProjectRuntimeState {
         crate::git::delivery::repair_project(app, &project_path).await;
         let index_state = app.state::<IndexState>();
         let prepared = index_state.open_project(&project_path).await;
+        self.served_roots
+            .lock()
+            .expect("served projects mutex poisoned")
+            .insert(project_path.clone());
         // The window runtime serves the project from now on; its bridge
         // session, if any, hands over after the requests still using it.
         app.state::<ProjectSessions>().close(&project_path).await;
@@ -123,9 +129,25 @@ impl ProjectRuntimeState {
     /// scheduler and operational stores keep running for every project in
     /// the list (Stage 10 `09`, Routines of every project).
     pub async fn close_project(&self, app: &AppHandle, project_path: &Path) {
+        self.served_roots
+            .lock()
+            .expect("served projects mutex poisoned")
+            .remove(project_path);
         self.stop_project_index_tasks(project_path);
         app.state::<IndexState>().close_project(project_path).await;
         app.state::<ProjectSessions>().close(project_path).await;
+    }
+
+    pub(crate) fn project_for_path(&self, path: &Path) -> Option<PathBuf> {
+        let path = system_path::user_facing_path(path);
+        let path = Path::new(&path);
+        self.served_roots
+            .lock()
+            .expect("served projects mutex poisoned")
+            .iter()
+            .filter(|root| path.starts_with(Path::new(&system_path::user_facing_path(root))))
+            .max_by_key(|root| root.components().count())
+            .cloned()
     }
 
     /// Brings the runtime of an open project in line with `spaces` in its
