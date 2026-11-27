@@ -4,10 +4,10 @@ use std::path::{Component, Path, PathBuf};
 use svode_core::content_tree::{ProjectChild, list_project_children};
 use svode_core::page::SpaceReadiness;
 
-use super::types::{
+use crate::error::AppError;
+use svode_runtime::agent_sessions::catalog::{
     AgentSessionScope, AgentSessionScopeConfidence, AgentSessionScopeKind, AgentSessionScopeStatus,
 };
-use crate::error::AppError;
 
 #[derive(Debug, Clone)]
 pub(super) struct ScopeIndex {

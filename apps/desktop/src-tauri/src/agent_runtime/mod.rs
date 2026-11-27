@@ -10,21 +10,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
-use svode_agents::activity::{SessionDelta, SessionSnapshot};
 use svode_agents::identity::SessionKey;
 use svode_agents::{AgentRuntime, AgentRuntimeError, SessionSubscription};
+use svode_runtime::agent_sessions::ActivityMessage;
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::broadcast::error::RecvError;
-
-/// One message of a subscription channel: the snapshot first, then the
-/// deltas after it in seq order.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum ActivityMessage {
-    Snapshot(Box<SessionSnapshot>),
-    Delta(SessionDelta),
-}
 
 pub struct AgentRuntimeState {
     runtime: AgentRuntime,

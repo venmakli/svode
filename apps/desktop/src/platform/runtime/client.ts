@@ -1,14 +1,32 @@
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
 
-export async function invokeRuntime<T>(
+export function invokeRuntime<T>(
   operation: string,
   params: Record<string, unknown> = {},
   connectionId?: number,
 ): Promise<T> {
+  return invokeRuntimeCall(operation, params, { connectionId });
+}
+
+/** Open an ordered stream from the runtime operation and return its result. */
+export function openRuntimeStream<TResult, TMessage>(
+  operation: string,
+  params: Record<string, unknown>,
+  onMessage: (message: TMessage) => void,
+): Promise<TResult> {
+  const channel = new NativeChannel<TMessage>(onMessage);
+  return invokeRuntimeCall(operation, params, { channel });
+}
+
+async function invokeRuntimeCall<T>(
+  operation: string,
+  params: Record<string, unknown>,
+  transport: Record<string, unknown>,
+): Promise<T> {
   try {
     return await invokeCommand<T>("runtime_request", {
       request: { type: "call", operation, params },
-      connectionId,
+      ...transport,
     });
   } catch (error) {
     if (

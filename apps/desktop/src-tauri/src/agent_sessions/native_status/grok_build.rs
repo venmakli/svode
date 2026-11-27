@@ -312,7 +312,7 @@ mod tests {
     use crate::agent_sessions::AgentSessionsState;
     use crate::agent_sessions::live_status::SOURCE_LOG_ACTIVE_STALE_AFTER_SECS;
     use crate::agent_sessions::native_status::session_logs::SessionLogs;
-    use crate::agent_sessions::types::AgentSession;
+    use svode_runtime::agent_sessions::catalog::AgentSession;
 
     const PERMISSION: SessionState = SessionState::RequiresAction {
         request: InteractionKind::Permission,

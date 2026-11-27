@@ -16,7 +16,7 @@ use tauri::AppHandle;
 use super::auto_versions;
 use super::commands::message_language;
 use super::delivery::{host, runtime};
-use crate::agent_sessions::types::AgentSession;
+use svode_runtime::agent_sessions::catalog::AgentSession;
 
 /// The turn observer of the agent runtime: an ACP turn in a working
 /// directory inside a repository is a turn of that repository.
@@ -188,8 +188,8 @@ pub(crate) fn terminal_exited(app: &AppHandle, pty_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_sessions::types::AgentSessionRuntime;
     use svode_agents::status::{SessionState, SessionStatus, StatusConfidence, StatusSource};
+    use svode_runtime::agent_sessions::catalog::AgentSessionRuntime;
 
     fn session(status: SessionStatus, runtime: Option<AgentSessionRuntime>) -> AgentSession {
         let mut session: AgentSession = serde_json::from_value(serde_json::json!({

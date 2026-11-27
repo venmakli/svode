@@ -1,3 +1,4 @@
+import { invokeRuntime } from "@/platform/runtime/client";
 import type {
   AgentSessionKeyDto,
   AgentSessionStatusDto,
@@ -173,7 +174,7 @@ export interface AgentSessionReentryResult {
 export function listAgentSessions(
   projectPath: string,
 ): Promise<AgentSessionsListResult> {
-  return invoke<AgentSessionsListResult>("agent_sessions_list", {
+  return invokeRuntime<AgentSessionsListResult>("agent_sessions_list", {
     projectPath,
   });
 }
@@ -186,7 +187,7 @@ export function listAgentSessions(
 export function listSavedAgentSessions(
   projectPath: string,
 ): Promise<AgentSessionsListResult> {
-  return invoke<AgentSessionsListResult>("agent_sessions_list_saved", {
+  return invokeRuntime<AgentSessionsListResult>("agent_sessions_list_saved", {
     projectPath,
   });
 }
@@ -194,7 +195,7 @@ export function listSavedAgentSessions(
 export function refreshAgentSessions(
   projectPath: string,
 ): Promise<AgentSessionsListResult> {
-  return invoke<AgentSessionsListResult>("agent_sessions_refresh", {
+  return invokeRuntime<AgentSessionsListResult>("agent_sessions_refresh", {
     projectPath,
   });
 }
@@ -204,11 +205,11 @@ export function refreshAgentSessions(
  * list their sessions over ACP start and stay until the hold is released.
  */
 export function holdAgentSessionCatalog(): Promise<number> {
-  return invoke<number>("agent_sessions_hold_catalog");
+  return invokeRuntime<number>("agent_sessions_hold_catalog");
 }
 
 export function releaseAgentSessionCatalog(hold: number): Promise<void> {
-  return invoke<void>("agent_sessions_release_catalog", { hold });
+  return invokeRuntime<void>("agent_sessions_release_catalog", { hold });
 }
 
 /**
@@ -216,14 +217,14 @@ export function releaseAgentSessionCatalog(hold: number): Promise<void> {
  * connections an open collection needs; without one it starts nothing.
  */
 export function raiseAgentSessionCatalog(): Promise<void> {
-  return invoke<void>("agent_sessions_raise_catalog");
+  return invokeRuntime<void>("agent_sessions_raise_catalog");
 }
 
 export function hotStatusAgentSessions(
   projectPath: string,
   sessionIds: string[],
 ): Promise<AgentSessionsHotStatusResult> {
-  return invoke<AgentSessionsHotStatusResult>("agent_sessions_hot_status", {
+  return invokeRuntime<AgentSessionsHotStatusResult>("agent_sessions_hot_status", {
     projectPath,
     sessionIds,
   });

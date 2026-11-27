@@ -1,0 +1,118 @@
+import { expect, test } from "bun:test";
+import { JSDOM } from "jsdom";
+
+import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
+
+import {
+  subscribeAgentSession,
+  unsubscribeAgentSession,
+  type AgentActivityMessageDto,
+  type AgentSessionKeyDto,
+} from "./agent-runtime-api";
+
+test("session activity opens and releases an ordered stream through runtime IPC", async () => {
+  const dom = new JSDOM("", { url: "http://localhost/" });
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: dom.window,
+  });
+  const session: AgentSessionKeyDto = {
+    agent: "codex",
+    namespace: "native",
+    sessionId: "existing",
+  };
+  const snapshot: AgentActivityMessageDto = {
+    type: "snapshot",
+    value: {
+      seq: 8,
+      session,
+      connection: "ready",
+      turn: {
+        turnId: null,
+        phase: "none",
+        lastOutcome: null,
+        status: {
+          state: "idle",
+          stopReason: null,
+          source: "svode_runtime",
+          confidence: "exact",
+        },
+      },
+      items: [],
+      pending: null,
+      history: {
+        source: "live",
+        available: true,
+        truncatedItems: null,
+        truncatedTurns: null,
+      },
+      writer: "none",
+      settings: [],
+      commands: [],
+      usage: null,
+      title: null,
+    },
+  };
+  const delta: AgentActivityMessageDto = {
+    type: "delta",
+    value: { seq: 9, change: "title", value: "Existing session" },
+  };
+  const received: AgentActivityMessageDto[] = [];
+  const operations: string[] = [];
+
+  mockNativeIpc(
+    (command, args) => {
+      expect(command).toBe("runtime_request");
+      const { request, channel } = args as {
+        request: {
+          type: string;
+          operation: string;
+          params: Record<string, unknown>;
+        };
+        channel?: { id: number };
+      };
+      expect(request.type).toBe("call");
+      operations.push(request.operation);
+      if (request.operation === "agent_runtime_subscribe") {
+        expect(request.params).toEqual({ session });
+        if (!channel) throw new Error("The runtime stream has no channel");
+        const { runCallback } = (
+          window as unknown as {
+            __TAURI_INTERNALS__: {
+              runCallback: (id: number, data: unknown) => void;
+            };
+          }
+        ).__TAURI_INTERNALS__;
+        runCallback(channel.id, { index: 1, message: delta });
+        runCallback(channel.id, { index: 0, message: snapshot });
+        return 7;
+      }
+
+      expect(request.operation).toBe("agent_runtime_unsubscribe");
+      expect(request.params).toEqual({ subscription: 7 });
+      expect(channel).toBeUndefined();
+    },
+    { rawRuntimeRequests: true },
+  );
+
+  try {
+    const subscription = await subscribeAgentSession(session, (message) => {
+      received.push(message);
+    });
+    expect(subscription).toBe(7);
+    expect(received).toEqual([snapshot, delta]);
+    await unsubscribeAgentSession(subscription);
+    expect(operations).toEqual([
+      "agent_runtime_subscribe",
+      "agent_runtime_unsubscribe",
+    ]);
+  } finally {
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: previousWindow,
+    });
+    dom.window.close();
+  }
+});

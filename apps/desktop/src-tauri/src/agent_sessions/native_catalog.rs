@@ -25,7 +25,7 @@ use tauri::async_runtime::JoinHandle;
 
 use super::StoreRoot;
 use super::native_status::hermes;
-use super::types::{
+use svode_runtime::agent_sessions::catalog::{
     AgentSessionDiagnosticSeverity, AgentSessionSourceReport, AgentSessionSourceStatus,
 };
 

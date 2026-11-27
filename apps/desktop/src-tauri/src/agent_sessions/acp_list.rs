@@ -23,7 +23,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::agent_runtime::connections::AgentConnections;
 
-use super::types::{
+use svode_runtime::agent_sessions::catalog::{
     AgentSessionDiagnosticSeverity, AgentSessionSourceReport, AgentSessionSourceStatus,
 };
 

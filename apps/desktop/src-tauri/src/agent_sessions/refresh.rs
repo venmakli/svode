@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use tokio::sync::{Mutex, Semaphore, watch};
 
-use super::types::AgentSessionsListResult;
 use crate::error::AppError;
+use svode_runtime::agent_sessions::catalog::AgentSessionsListResult;
 
 const MAX_CONCURRENT_AGENT_SESSION_READS: usize = 1;
 
@@ -348,11 +348,11 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
     use super::*;
-    use crate::agent_sessions::types::{
+    use crate::agent_sessions::{AgentSessionsState, read_model};
+    use svode_runtime::agent_sessions::catalog::{
         AgentSessionsCacheMode, AgentSessionsCacheReport, AgentSessionsListStatus,
         AgentSessionsSummary,
     };
-    use crate::agent_sessions::{AgentSessionsState, read_model};
 
     fn empty_result(project_path: &str) -> AgentSessionsListResult {
         AgentSessionsListResult {

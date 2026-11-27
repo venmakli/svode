@@ -385,8 +385,8 @@ mod tests {
     use super::*;
     use crate::agent_sessions::chat::chat_target;
     use crate::agent_sessions::read_model::list_sessions;
-    use crate::agent_sessions::types::{AgentSession, AgentSessionsListResult};
     use crate::terminal::AgentTerminalSurface;
+    use svode_runtime::agent_sessions::catalog::{AgentSession, AgentSessionsListResult};
 
     fn write(path: &Path, data: &str) {
         fs::create_dir_all(path.parent().expect("parent")).expect("create parent");

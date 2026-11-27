@@ -6,15 +6,17 @@ use super::AgentSessionsState;
 use super::live_status::external_liveness;
 use super::read_model;
 use super::types::{
-    AgentSession, AgentSessionReentryError, AgentSessionReentryErrorCode, AgentSessionReentryMode,
-    AgentSessionReentryResult, AgentSessionResumeCommand, AgentSessionScopeKind,
-    AgentSessionScopeStatus, native_writer_key,
+    AgentSessionReentryError, AgentSessionReentryErrorCode, AgentSessionReentryMode,
+    AgentSessionReentryResult, native_writer_key,
 };
 use crate::error::AppError;
 use crate::terminal::{AgentTerminalSpawn, AgentTerminalSurface, quote_agent_shell_command};
 use svode_agents::writer::{UnknownLiveness, Writer, WriterClaim, WriterRefusal, WriterRegistry};
 use svode_core::agent_adapters::{AgentId, resolve_space_executable};
 use svode_core::system_path;
+use svode_runtime::agent_sessions::catalog::{
+    AgentSession, AgentSessionResumeCommand, AgentSessionScopeKind, AgentSessionScopeStatus,
+};
 
 pub(crate) fn reenter_session<ResolveCli, SpawnShell>(
     state: &AgentSessionsState,

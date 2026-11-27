@@ -18,9 +18,9 @@ use tauri::async_runtime::JoinHandle;
 
 use super::acp_list::{AcpListSources, CatalogLister};
 use super::scope;
-use super::types::AgentSession;
 use crate::agent_runtime::connections::AgentConnections;
 use crate::terminal::LivePtyProcesses;
+use svode_runtime::agent_sessions::catalog::AgentSession;
 
 /// A live terminal of Svode with the agents whose processes run under its
 /// shell, the one nearest the shell first.

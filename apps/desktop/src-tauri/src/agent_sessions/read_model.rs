@@ -13,14 +13,15 @@ use super::live_status::{map_listed, map_runtime_session, overlay_runtime};
 use super::native_catalog::{CatalogEntry, NativeListing};
 use super::native_status::{NativeReads, parse_timestamp_str};
 use super::scope::{ScopeIndex, load_child_spaces, normalize_project_path, resolve_scope};
-use super::types::{
+use super::types::catalog_session_id;
+use crate::error::AppError;
+use crate::terminal::AgentTerminalSurface;
+use svode_runtime::agent_sessions::catalog::{
     AgentSession, AgentSessionDiagnosticSeverity, AgentSessionScope, AgentSessionSourceReport,
     AgentSessionSourceStatus, AgentSessionsCacheMode, AgentSessionsCacheReport,
     AgentSessionsHotStatusResult, AgentSessionsListResult, AgentSessionsListStatus,
-    AgentSessionsSummary, catalog_session_id,
+    AgentSessionsSummary,
 };
-use crate::error::AppError;
-use crate::terminal::AgentTerminalSurface;
 
 /// One catalogue source of an agent as the project's list builds it (Stage
 /// 10 `07` N2): its ACP list or a native store, read by this process or,
@@ -496,9 +497,6 @@ mod tests {
     use super::*;
     use crate::agent_sessions::AgentSessionsState;
     use crate::agent_sessions::live_status::SOURCE_LOG_ACTIVE_STALE_AFTER_SECS;
-    use crate::agent_sessions::types::{
-        AgentSessionScopeConfidence, AgentSessionScopeKind, AgentSessionScopeStatus,
-    };
     use crate::agent_sessions::types::{catalog_session_key, terminal_resume_argv};
     use crate::terminal::{AgentTerminalStatusEvidence, AgentTerminalSurface};
     use svode_agents::catalog::SessionList;
@@ -508,6 +506,9 @@ mod tests {
     };
     use svode_agents::writer::ExternalLiveness;
     use svode_core::agent_adapters::AgentAdapterKind;
+    use svode_runtime::agent_sessions::catalog::{
+        AgentSessionScopeConfidence, AgentSessionScopeKind, AgentSessionScopeStatus,
+    };
 
     use crate::agent_sessions::native_status::process::ProcessRecord;
     use crate::agent_sessions::native_status::{
@@ -2671,7 +2672,7 @@ mod tests {
         assert_eq!(child_session.title, "ACP in-child");
         assert_eq!(
             child_session.title_source,
-            crate::agent_sessions::types::AgentSessionTitleSource::CliTitle
+            svode_runtime::agent_sessions::catalog::AgentSessionTitleSource::CliTitle
         );
         assert_eq!(child_session.last_activity_at, "2026-09-30T10:00:00Z");
         assert!(child_session.resume_command.is_none());
@@ -4243,7 +4244,7 @@ mod tests {
     /// `plain` is the title without the block as its source gives it.
     fn expect_routine_titles_shown(result: &AgentSessionsListResult, prefix: &str, plain: &str) {
         use crate::agent_sessions::native_status::short_id;
-        use crate::agent_sessions::types::AgentSessionTitleSource;
+        use svode_runtime::agent_sessions::catalog::AgentSessionTitleSource;
 
         let session = |id: &str| by_id(result, &format!("{prefix}{id}"));
         let shown = |id: &str| (session(id).title.clone(), session(id).title_source);

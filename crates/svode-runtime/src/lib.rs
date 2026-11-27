@@ -1,11 +1,13 @@
 //! Transport-independent user interface operations for the Svode runtime.
 
+pub mod agent_sessions;
 pub mod collections;
 pub mod error;
 pub mod index;
 pub mod pages;
 mod registry;
 pub mod signals;
+pub mod stream;
 
 use std::future::Future;
 
@@ -37,12 +39,14 @@ pub enum Capability {
     Pages,
     Collections,
     Index,
+    AgentSessions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Space,
     Project,
+    Host,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +65,7 @@ pub enum Address<'a> {
         project: Option<&'a str>,
     },
     Project(&'a str),
+    Host,
     ReleaseSpace,
     DocumentPair {
         source: &'a str,
@@ -114,4 +119,5 @@ register_operations! {
     pages: [PageOperations, StructureOperations, LinkOperations, WatchOperations],
     collections: [CollectionOperations, SchemaOperations],
     index: [IndexOperations],
+    agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
 }

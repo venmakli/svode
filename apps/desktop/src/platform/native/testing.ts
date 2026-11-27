@@ -32,7 +32,12 @@ export function mockNativeIpc(
       input.request.operation === "unwatch_space"
     )
       return null;
-    return handler(input.request.operation, input.request.params);
+    return handler(
+      input.request.operation,
+      input.channel
+        ? { ...input.request.params, channel: input.channel }
+        : input.request.params,
+    );
   }, options);
 }
 

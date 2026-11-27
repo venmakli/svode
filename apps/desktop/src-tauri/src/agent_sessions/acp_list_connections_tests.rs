@@ -13,12 +13,11 @@ use svode_core::agent_adapters::AgentAdapterKind;
 use tauri::async_runtime::JoinHandle;
 
 use super::*;
-use crate::agent_runtime::connections::{
-    AgentConnections, KeepFuture, LaunchPlanner, OpenIntent, PlanFuture, SessionOpening,
-};
+use crate::agent_runtime::connections::{AgentConnections, KeepFuture, LaunchPlanner, PlanFuture};
 use svode_agents::activity::WriterState;
 use svode_agents::identity::SessionKey;
 use svode_agents::writer::{ExternalLiveness, UnknownLiveness, Writer};
+use svode_runtime::agent_sessions::{OpenIntent, SessionOpening};
 
 /// A `/bin/sh` ACP agent that declares `session/list` and answers it by
 /// `$SVODE_LIST`: `ok` with one session, `error`, or `hang`; with `none` it
@@ -624,7 +623,7 @@ async fn live_the_acp_lists_are_the_catalogue_with_native_status() {
     use std::collections::{BTreeMap, HashSet};
 
     use crate::agent_sessions::read_model::list_sessions;
-    use crate::agent_sessions::types::AgentSessionsCacheMode;
+    use svode_runtime::agent_sessions::catalog::AgentSessionsCacheMode;
 
     let project = std::env::var("SVODE_LIVE_PROJECT").expect("SVODE_LIVE_PROJECT");
     let cache = crate::agent_sessions::cache::cache_db_path(&PathBuf::from(&project));

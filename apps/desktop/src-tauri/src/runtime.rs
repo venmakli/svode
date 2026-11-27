@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use svode_runtime::pages::WatchOperations;
 use svode_runtime::signals::Signal;
+use svode_runtime::stream::Stream;
 use svode_runtime::{Address, AddressResolver, Capability, Connection, Request, RuntimeError};
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId, Response};
 use tauri::{AppHandle, Manager, Webview};
@@ -23,10 +24,13 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Pages,
     Capability::Collections,
     Capability::Index,
+    Capability::AgentSessions,
 ];
 
 pub(crate) struct LocalRuntime<'a> {
     pub(crate) app: &'a AppHandle,
+    pub(crate) webview_label: &'a str,
+    pub(crate) stream: Option<Stream>,
     subscriber: Option<Arc<Subscriber>>,
 }
 
@@ -135,7 +139,7 @@ impl AddressResolver for LocalRuntime<'_> {
                 }
             }
             // Releasing interest stays valid after a Space's runtime closes.
-            Address::ReleaseSpace => {}
+            Address::ReleaseSpace | Address::Host => {}
         }
         Ok(())
     }
@@ -173,10 +177,16 @@ pub(crate) async fn runtime_request(
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
+            let stream = channel.map(|id| {
+                let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
+                Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
+            });
             svode_runtime::dispatch(
                 &Connection::embedded_owner(),
                 &LocalRuntime {
                     app,
+                    webview_label: label,
+                    stream,
                     subscriber: connection_id.and_then(|id| signals.subscriber(label, id)),
                 },
                 CAPABILITIES,

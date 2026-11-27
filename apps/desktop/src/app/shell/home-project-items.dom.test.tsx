@@ -104,70 +104,70 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     pinned: data[path].pinned,
     kept: data[path].kept,
   });
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      invoke: async (command: string, args: Record<string, unknown>) => {
-        commands.push([command, args]);
-        const path = args.projectPath as string;
-        switch (command) {
-          case "navigation_read":
-            if (failReads) throw new Error("unreadable");
-            return stateOf(path);
-          case "navigation_unkeep":
-            data[path].kept = data[path].kept.filter(
-              (item) =>
-                !(args.keys as Item["key"][]).some(
-                  (key) => key.path === item.key.path,
-                ),
-            );
-            return stateOf(path);
-          case "navigation_keep": {
-            const item = args.item as Item;
-            const before = args.before as Item["key"] | null;
-            const at = before
-              ? data[path].kept.findIndex(
-                  (kept) => JSON.stringify(kept.key) === JSON.stringify(before),
-                )
-              : -1;
-            data[path].kept =
-              at < 0
-                ? [...data[path].kept, item]
-                : [
-                    ...data[path].kept.slice(0, at),
-                    item,
-                    ...data[path].kept.slice(at),
-                  ];
-            return stateOf(path);
-          }
-          case "navigation_pin": {
-            const item = args.item as Item;
-            data[path].kept = data[path].kept.filter(
-              (kept) => kept.key.path !== item.key.path,
-            );
-            data[path].pinned = [...data[path].pinned, item];
-            return stateOf(path);
-          }
-          case "agent_sessions_list_saved":
-            if (failReads || failSessions) throw new Error("unreadable");
-            await sessionsHeld;
-            return {
-              status: "ok",
-              generatedAt: "",
-              projectPath: path,
-              sessions: data[path].sessions,
-              sources: [],
-              summary: {},
-              cache: { mode: "current" },
-            };
-          case "list_spaces":
-            return [];
-          default:
-            return [];
+  const { mockNativeIpc } = await import("@/platform/native/testing");
+  mockNativeIpc(
+    async (command, input) => {
+      const args = (input ?? {}) as Record<string, unknown>;
+      commands.push([command, args]);
+      const path = args.projectPath as string;
+      switch (command) {
+        case "navigation_read":
+          if (failReads) throw new Error("unreadable");
+          return stateOf(path);
+        case "navigation_unkeep":
+          data[path].kept = data[path].kept.filter(
+            (item) =>
+              !(args.keys as Item["key"][]).some(
+                (key) => key.path === item.key.path,
+              ),
+          );
+          return stateOf(path);
+        case "navigation_keep": {
+          const item = args.item as Item;
+          const before = args.before as Item["key"] | null;
+          const at = before
+            ? data[path].kept.findIndex(
+                (kept) => JSON.stringify(kept.key) === JSON.stringify(before),
+              )
+            : -1;
+          data[path].kept =
+            at < 0
+              ? [...data[path].kept, item]
+              : [
+                  ...data[path].kept.slice(0, at),
+                  item,
+                  ...data[path].kept.slice(at),
+                ];
+          return stateOf(path);
         }
-      },
-      transformCallback: () => 0,
+        case "navigation_pin": {
+          const item = args.item as Item;
+          data[path].kept = data[path].kept.filter(
+            (kept) => kept.key.path !== item.key.path,
+          );
+          data[path].pinned = [...data[path].pinned, item];
+          return stateOf(path);
+        }
+        case "agent_sessions_list_saved":
+          if (failReads || failSessions) throw new Error("unreadable");
+          await sessionsHeld;
+          return {
+            status: "ok",
+            generatedAt: "",
+            projectPath: path,
+            sessions: data[path].sessions,
+            sources: [],
+            summary: {},
+            cache: { mode: "current" },
+          };
+        case "list_spaces":
+          return [];
+        default:
+          return [];
+      }
     },
-  });
+    { shouldMockEvents: true },
+  );
 
   const project = (id: string, status: "ready" | "missing" = "ready") => ({
     id,

@@ -18,15 +18,14 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::agent_sessions::terminal_outcomes::{SavedTerminalOutcome, save_terminal_outcome};
-use crate::agent_sessions::types::{
-    AgentSessionResumeCommand, native_writer_key, terminal_resume_argv,
-};
+use crate::agent_sessions::types::{native_writer_key, terminal_resume_argv};
 use crate::error::AppError;
 use svode_agents::status::{InteractionKind, SessionState, StatusConfidence, StopReason};
 use svode_agents::writer::{
     ExternalLiveness, UnknownLiveness, Writer, WriterClaim, WriterRegistry, WriterTarget,
 };
 use svode_core::system_path;
+use svode_runtime::agent_sessions::catalog::AgentSessionResumeCommand;
 
 pub(crate) use process_tree::PtyProcess;
 use pty_ready::PtyReady;

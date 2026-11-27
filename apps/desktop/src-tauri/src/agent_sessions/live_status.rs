@@ -3,10 +3,7 @@ use chrono::{SecondsFormat, Utc};
 use super::native_catalog::NativeListing;
 use super::native_status::{NativeSessionRead, NativeStatusEvidence, short_id};
 use super::terminal_outcomes::SavedTerminalOutcome;
-use super::types::{
-    AgentSession, AgentSessionCapabilities, AgentSessionResumeCommand, AgentSessionRuntime,
-    AgentSessionScope, AgentSessionTitleSource, catalog_session_id, terminal_resume_argv,
-};
+use super::types::{catalog_session_id, terminal_resume_argv};
 use crate::terminal::{AgentTerminalStatusEvidence, AgentTerminalSurface};
 use svode_agents::catalog::{ListedSession, RuntimeSession};
 use svode_agents::identity::{IdentityNamespace, SessionKey};
@@ -16,6 +13,10 @@ use svode_agents::status::{
 };
 use svode_agents::writer::ExternalLiveness;
 use svode_core::agent_adapters::{AgentAdapterKind, AgentId};
+use svode_runtime::agent_sessions::catalog::{
+    AgentSession, AgentSessionCapabilities, AgentSessionResumeCommand, AgentSessionRuntime,
+    AgentSessionScope, AgentSessionTitleSource,
+};
 
 pub(super) const SOURCE_LOG_ACTIVE_STALE_AFTER_SECS: i64 = 6 * 60 * 60;
 
