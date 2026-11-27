@@ -134,31 +134,39 @@ export async function listenAttachmentOwnerLifecycle(
   projectPath: string,
   handler: (payload: AttachmentOwnerLifecycleEventDto) => void,
 ): Promise<UnlistenFn> {
-  const unlisten = await Promise.all([
-    listen<{ projectPath: string; spaceId?: string | null }>(
-      "space:synced",
-      (event) =>
-        handler({
-          kind: "synced",
-          projectPath: event.payload.projectPath,
-          spaceId: event.payload.spaceId ?? null,
-        }),
-    ),
-    listenProjectSpacesChanged(projectPath, (signal) => {
-      switch (signal.name) {
-        case "space:added":
-          handler({ kind: "registered", ...signal.payload });
-          break;
-        case "space:removed":
-          handler({ kind: "removed", ...signal.payload });
-          break;
-        case "space:status_changed":
-          handler({ kind: "status_changed", ...signal.payload });
-          break;
-      }
+  const stopSync = await listen<{
+    projectPath: string;
+    spaceId?: string | null;
+  }>("space:synced", (event) =>
+    handler({
+      kind: "synced",
+      projectPath: event.payload.projectPath,
+      spaceId: event.payload.spaceId ?? null,
     }),
-  ]);
-  return () => {
-    for (const dispose of unlisten) dispose();
-  };
+  );
+  try {
+    const stopMembership = await listenProjectSpacesChanged(
+      projectPath,
+      (signal) => {
+        switch (signal.name) {
+          case "space:added":
+            handler({ kind: "registered", ...signal.payload });
+            break;
+          case "space:removed":
+            handler({ kind: "removed", ...signal.payload });
+            break;
+          case "space:status_changed":
+            handler({ kind: "status_changed", ...signal.payload });
+            break;
+        }
+      },
+    );
+    return () => {
+      stopMembership();
+      stopSync();
+    };
+  } catch (error) {
+    stopSync();
+    throw error;
+  }
 }
