@@ -12,9 +12,9 @@ use tauri::{
 use tauri_plugin_opener::OpenerExt;
 
 use crate::error::AppError;
-use crate::navigation::NavigationItem;
 use crate::space::project;
 use svode_core::project::registry::{self, LastView, ProjectRegistry, RegistryEntry};
+use svode_runtime::navigation::NavigationItem;
 
 const MENU_NEW_WINDOW: &str = "app:new-window";
 const MENU_OPEN_FOLDER: &str = "app:open-folder";

@@ -224,6 +224,14 @@ pub enum Signal {
         name: &'static str,
         payload: VariablesChange,
     },
+    Navigation {
+        name: &'static str,
+        payload: NavigationChange,
+    },
+    Mcp {
+        name: &'static str,
+        payload: (),
+    },
     File {
         name: FileChange,
         payload: FileSignal,
@@ -240,6 +248,12 @@ pub enum Signal {
         name: &'static str,
         payload: RoutineInvalidationPayload,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationChange {
+    pub project_path: String,
 }
 
 impl Signal {
@@ -284,6 +298,20 @@ impl Signal {
         }
     }
 
+    pub fn navigation_changed(project_path: String) -> Self {
+        Self::Navigation {
+            name: "navigation:changed",
+            payload: NavigationChange { project_path },
+        }
+    }
+
+    pub fn mcp_status_changed() -> Self {
+        Self::Mcp {
+            name: "mcp:status-changed",
+            payload: (),
+        }
+    }
+
     pub fn capability(&self) -> Capability {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
@@ -297,6 +325,8 @@ impl Signal {
             Self::Git(_) => Capability::Git,
             Self::Storage(_) => Capability::Storage,
             Self::Variables { .. } => Capability::Variables,
+            Self::Navigation { .. } => Capability::Navigation,
+            Self::Mcp { .. } => Capability::Mcp,
         }
     }
 
@@ -321,7 +351,8 @@ impl Signal {
             },
 
             Self::Git(signal) => signal.target(),
-            Self::Variables { .. } => SignalTarget::Host,
+            Self::Variables { .. } | Self::Mcp { .. } => SignalTarget::Host,
+            Self::Navigation { payload, .. } => SignalTarget::Project(&payload.project_path),
             Self::Storage(signal) => match signal {
                 StorageSignal::LfsStateChanged(payload) => {
                     SignalTarget::Project(&payload.project_path)

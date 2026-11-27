@@ -15,7 +15,7 @@ use crate::git::GitState;
 use crate::git::access::{RepositoryAccessState, require_repository_mutation_paths};
 use crate::index::IndexState;
 use crate::index::update::IndexUpdateState;
-use crate::navigation::{self, NavigationItem, NavigationKey, NavigationRoutine};
+use crate::navigation;
 use crate::project_sessions::ProjectSessions;
 use crate::terminal::TerminalManager;
 use svode_agents::adapters::ChatOffer;
@@ -42,6 +42,7 @@ use svode_core::routines::operational::{
     self, NewRoutineRun, QueuedRoutineEvent, latest_run_record,
 };
 use svode_core::routines::service;
+use svode_runtime::navigation::{NavigationItem, NavigationKey, NavigationRoutine};
 
 #[derive(Debug, Clone)]
 pub(super) enum DispatchKind {

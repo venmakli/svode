@@ -2,8 +2,11 @@ import { expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { emit as emitNativeEvent } from "@/platform/native/events";
-import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
+import {
+  clearNativeMocks,
+  emitNativeTestEvent,
+  mockNativeIpc,
+} from "@/platform/native/testing";
 
 import type { McpClientStatus } from "../api";
 import { type McpStatus, useMcpIntegrations } from "./use-mcp-integrations";
@@ -30,7 +33,7 @@ test("converges mounted MCP surfaces, deduplicates equal snapshots, and cleans u
           canonical.doctor.messages[0] ?? "initial",
         );
         window.setTimeout(() => {
-          void emitNativeEvent(MCP_STATUS_CHANGED_EVENT);
+          void emitNativeTestEvent(MCP_STATUS_CHANGED_EVENT);
         }, 0);
         return canonical;
       }
@@ -93,7 +96,7 @@ test("converges mounted MCP surfaces, deduplicates equal snapshots, and cleans u
     expect(doctorState(dom, "second")).toBe("initial");
 
     await act(async () => {
-      await emitNativeEvent(MCP_STATUS_CHANGED_EVENT);
+      await emitNativeTestEvent(MCP_STATUS_CHANGED_EVENT);
       await settle();
     });
     expect(clientState(dom, "second", "codex")).toBe("on");
@@ -101,7 +104,7 @@ test("converges mounted MCP surfaces, deduplicates equal snapshots, and cleans u
 
     const rendersBeforeEqualEvent = new Map(renders);
     await act(async () => {
-      await emitNativeEvent(MCP_STATUS_CHANGED_EVENT);
+      await emitNativeTestEvent(MCP_STATUS_CHANGED_EVENT);
       await settle();
     });
     expect(renders).toEqual(rendersBeforeEqualEvent);
@@ -156,7 +159,7 @@ test("keeps per-client pending isolated and ignores a late install result", asyn
 
     await act(async () => {
       canonical = mcpStatus(false, false);
-      await emitNativeEvent(MCP_STATUS_CHANGED_EVENT);
+      await emitNativeTestEvent(MCP_STATUS_CHANGED_EVENT);
       await settle();
       lateInstall.resolve(mcpStatus(true, false));
       await settle();

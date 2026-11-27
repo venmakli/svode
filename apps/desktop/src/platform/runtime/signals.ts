@@ -130,6 +130,8 @@ type VariablesChangeSignal =
 
 type RuntimeSignal =
   | { name: "app-settings:variables-changed"; payload: VariablesChangeSignal }
+  | { name: "navigation:changed"; payload: { projectPath: string } }
+  | { name: "mcp:status-changed"; payload: null }
   | {
       name: "space:assets_changed";
       payload: { projectPath: string; space: string };

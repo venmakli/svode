@@ -53,7 +53,7 @@ export interface NavigationStoreState {
   /** Key ids with a pin, keep or removal in flight. */
   pendingKeyIds: ReadonlySet<string>;
 
-  setProject: (projectPath: string | null) => void;
+  setProject: (projectPath: string | null, interestReady?: Promise<void>) => void;
   /** Reads the state again; Desktop resolves the targets against their sources. */
   refresh: () => Promise<void>;
   pin: (item: NavigationItem) => Promise<void>;
@@ -94,6 +94,7 @@ export function createNavigationStore(
   let generation = 0;
   let requested = 0;
   let applied = 0;
+  let interestReady: Promise<void> | undefined;
 
   return createStore<NavigationStoreState>((set, get) => {
     function current(token: number, projectPath: string) {
@@ -110,6 +111,8 @@ export function createNavigationStore(
       const request = ++requested;
       setPending(keyIds, true);
       try {
+        if (interestReady) await interestReady;
+        if (!current(token, projectPath)) return;
         const state = await operation(projectPath);
         if (current(token, projectPath) && request > applied) {
           applied = request;
@@ -158,10 +161,11 @@ export function createNavigationStore(
       revision: 0,
       pendingKeyIds: EMPTY_SET,
 
-      setProject: (projectPath) => {
+      setProject: (projectPath, ready) => {
         if (projectPath === get().projectPath) return;
         generation += 1;
         applied = requested;
+        interestReady = ready;
         set({
           projectPath,
           pinned: [],

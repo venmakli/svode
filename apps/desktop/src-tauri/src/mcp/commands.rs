@@ -1,16 +1,16 @@
 use std::path::Path;
 
-use serde::Serialize;
-use svode_connect::{Client, ConnectError, DoctorReport, Machine, Status};
-use tauri::{AppHandle, Emitter, Manager, State, Window};
+use svode_connect::{Client, ConnectError, DoctorReport, Machine};
+use svode_runtime::mcp::{ConnectionsStatus, McpOperations};
+use svode_runtime::signals::Signal;
+use tauri::{AppHandle, Manager, State, Window};
 use tokio::sync::Mutex;
 
 use super::active::{self, ActiveProjectContext, ActiveProjectState};
 use crate::AppError;
 use crate::process::path_env::ProcessPath;
+use crate::runtime::{LocalRuntime, RuntimeSignals};
 use svode_mcp::bridge;
-
-const MCP_STATUS_CHANGED_EVENT: &str = "mcp:status-changed";
 
 #[derive(Default)]
 pub struct McpConfigState {
@@ -51,71 +51,48 @@ pub fn mcp_set_active_context(
     Ok(context)
 }
 
-/// Status of the connections as Settings show them.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionsStatus {
-    #[serde(flatten)]
-    status: Status,
-    /// Set when this start of the app switched the connected clients to its
-    /// version: open agent sessions get it after a restart.
-    runtime_updated_from: Option<String>,
-}
+impl McpOperations for LocalRuntime<'_> {
+    /// Status after a reconcile; a connected client that lost part of its
+    /// set is completed first.
+    async fn mcp_get_status(&self) -> Result<ConnectionsStatus, AppError> {
+        let app = self.app;
+        let state = app.state::<McpConfigState>();
+        let _guard = state.operation_lock.lock().await;
+        let machine = machine(app).await?;
+        let (changed, errors) = reconcile(&machine).await;
+        emit_if_changed(app, changed);
+        Ok(status(&state, &machine, &errors).await)
+    }
 
-/// Status of the connections after a reconcile, as Settings show it: a
-/// connected client that lost part of its set is completed first.
-#[tauri::command]
-pub async fn mcp_get_status(
-    app: AppHandle,
-    state: State<'_, McpConfigState>,
-) -> Result<ConnectionsStatus, AppError> {
-    let _guard = state.operation_lock.lock().await;
-    let machine = machine(&app).await?;
-    let (changed, errors) = reconcile(&machine).await;
-    emit_if_changed(&app, changed);
-    Ok(status(&state, &machine, &errors).await)
-}
+    /// Connects the client completely: skill, `svode` and MCP.
+    async fn mcp_install_client(&self, client: String) -> Result<ConnectionsStatus, AppError> {
+        let state = self.app.state::<McpConfigState>();
+        change_client(self.app, &state, &client, svode_connect::connect).await
+    }
 
-/// Connects the client completely: skill, `svode` and MCP.
-#[tauri::command]
-pub async fn mcp_install_client(
-    app: AppHandle,
-    state: State<'_, McpConfigState>,
-    client: String,
-) -> Result<ConnectionsStatus, AppError> {
-    change_client(&app, &state, &client, svode_connect::connect).await
-}
+    async fn mcp_remove_client(&self, client: String) -> Result<ConnectionsStatus, AppError> {
+        let state = self.app.state::<McpConfigState>();
+        change_client(self.app, &state, &client, svode_connect::disconnect).await
+    }
 
-#[tauri::command]
-pub async fn mcp_remove_client(
-    app: AppHandle,
-    state: State<'_, McpConfigState>,
-    client: String,
-) -> Result<ConnectionsStatus, AppError> {
-    change_client(&app, &state, &client, svode_connect::disconnect).await
-}
+    /// Removes the shared skill if no connected agent needs it.
+    async fn mcp_remove_shared_skill(&self) -> Result<ConnectionsStatus, AppError> {
+        let app = self.app;
+        let state = app.state::<McpConfigState>();
+        let _guard = state.operation_lock.lock().await;
+        let machine = machine(app).await?;
+        let changed = svode_connect::remove_shared_skill(&machine).map_err(app_error)?;
+        emit_if_changed(app, changed);
+        Ok(status(&state, &machine, &[]).await)
+    }
 
-/// Removes the skill shared by the agents of the machine; refused while the
-/// own part of a connected agent needs it.
-#[tauri::command]
-pub async fn mcp_remove_shared_skill(
-    app: AppHandle,
-    state: State<'_, McpConfigState>,
-) -> Result<ConnectionsStatus, AppError> {
-    let _guard = state.operation_lock.lock().await;
-    let machine = machine(&app).await?;
-    let changed = svode_connect::remove_shared_skill(&machine).map_err(app_error)?;
-    emit_if_changed(&app, changed);
-    Ok(status(&state, &machine, &[]).await)
-}
-
-#[tauri::command]
-pub async fn mcp_run_doctor(app: AppHandle) -> Result<DoctorReport, AppError> {
-    let machine = machine(&app).await?;
-    Ok(svode_connect::doctor(
-        &machine,
-        Some(&bridge::probe().await),
-    ))
+    async fn mcp_run_doctor(&self) -> Result<DoctorReport, AppError> {
+        let machine = machine(self.app).await?;
+        Ok(svode_connect::doctor(
+            &machine,
+            Some(&bridge::probe().await),
+        ))
+    }
 }
 
 async fn change_client(
@@ -187,7 +164,8 @@ fn app_error(error: ConnectError) -> AppError {
 
 fn emit_if_changed(app: &AppHandle, changed: bool) {
     if changed {
-        let _ = app.emit(MCP_STATUS_CHANGED_EVENT, ());
+        app.state::<RuntimeSignals>()
+            .publish(&Signal::mcp_status_changed());
     }
 }
 

@@ -254,7 +254,7 @@ async fn enter_project(
     project_runtime: &ProjectRuntimeState,
     id: String,
     entry: ProjectEntry,
-    request: ProjectWindowRequest<crate::navigation::NavigationItem>,
+    request: ProjectWindowRequest<svode_runtime::navigation::NavigationItem>,
 ) -> Result<EnterProjectResult, AppError> {
     let config_dir = app
         .path()
@@ -1166,7 +1166,7 @@ fn project_probe_path(project: &str, path: &str) -> Result<PathBuf, AppError> {
 
 fn decode_window_request(
     request: ProjectWindowRequest<serde_json::Value>,
-) -> Result<ProjectWindowRequest<crate::navigation::NavigationItem>, AppError> {
+) -> Result<ProjectWindowRequest<svode_runtime::navigation::NavigationItem>, AppError> {
     Ok(match request {
         ProjectWindowRequest::Focus => ProjectWindowRequest::Focus,
         ProjectWindowRequest::Search => ProjectWindowRequest::Search,

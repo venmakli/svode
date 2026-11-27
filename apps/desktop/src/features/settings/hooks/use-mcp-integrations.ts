@@ -103,10 +103,7 @@ export function useMcpIntegrations() {
         console.error("MCP status reconciliation failed:", err);
       });
     };
-    const handleFocus = () => reconcileInBackground();
-
-    window.addEventListener("focus", handleFocus);
-    void listenMcpStatusChanged(() => {
+    const ready = listenMcpStatusChanged(() => {
       if (!disposed) reconcileInBackground();
     })
       .then((nextUnlisten) => {
@@ -118,14 +115,20 @@ export function useMcpIntegrations() {
       })
       .catch((err) => {
         console.error("Failed to subscribe to MCP status changes:", err);
-      })
-      .finally(() => {
-        if (disposed) return;
-        void reconcileStatus(true).catch((err) => {
-          console.error("mcp_get_status failed:", err);
-          toast.error(m.toast_error());
-        });
       });
+    const handleFocus = () => {
+      void ready.then(() => {
+        if (!disposed) reconcileInBackground();
+      });
+    };
+    window.addEventListener("focus", handleFocus);
+    void ready.then(() => {
+      if (disposed) return;
+      void reconcileStatus(true).catch((err) => {
+        console.error("mcp_get_status failed:", err);
+        toast.error(m.toast_error());
+      });
+    });
 
     return () => {
       disposed = true;

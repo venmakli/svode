@@ -71,23 +71,21 @@ if (process.env.SVODE_NAVIGATION_ITEM_ROWS_DOM !== "1") {
   const kept: Item[] = [];
   const commands: [string, unknown][] = [];
   const state = () => ({ pinned: [...pinned], kept: [...kept] });
-  Object.defineProperty(dom.window, "__TAURI_INTERNALS__", {
-    value: {
-      invoke: async (command: string, args: Record<string, unknown>) => {
-        commands.push([command, args.item]);
-        if (command === "navigation_read") return state();
-        if (command === "navigation_keep") {
-          kept.push(args.item as Item);
-          return state();
-        }
-        if (command === "navigation_pin") {
-          kept.splice(0);
-          pinned.push(args.item as Item);
-          return state();
-        }
-        return state();
-      },
-    },
+  const { mockNativeIpc } = await import("@/platform/native/testing");
+  mockNativeIpc((command, args) => {
+    const item = (args as { item: Item } | undefined)?.item;
+    commands.push([command, item]);
+    if (command === "navigation_read") return state();
+    if (command === "navigation_keep") {
+      kept.push(item as Item);
+      return state();
+    }
+    if (command === "navigation_pin") {
+      kept.splice(0);
+      pinned.push(item as Item);
+      return state();
+    }
+    return state();
   });
 
   const { mock } = bunTest;

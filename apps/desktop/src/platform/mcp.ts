@@ -1,7 +1,6 @@
 import { invokeCommand as invoke } from "@/platform/native/invoke";
-import { listen, type UnlistenFn } from "@/platform/native/events";
-
-const MCP_STATUS_CHANGED_EVENT = "mcp:status-changed";
+import { invokeRuntime } from "@/platform/runtime/client";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 
 /** The agent id of a client the connection manager connects. */
 export type McpClientId = string;
@@ -157,28 +156,30 @@ export function getMcpActiveContext(): Promise<McpActiveContext | null> {
 }
 
 export function getMcpStatus(): Promise<McpStatus> {
-  return invoke<McpStatus>("mcp_get_status");
+  return invokeRuntime<McpStatus>("mcp_get_status");
 }
 
 export function listenMcpStatusChanged(
   handler: () => void,
-): Promise<UnlistenFn> {
-  return listen<void>(MCP_STATUS_CHANGED_EVENT, () => handler());
+): Promise<() => void> {
+  return listenScopedSignal({ kind: "host" }, (signal) => {
+    if (signal.name === "mcp:status-changed") handler();
+  });
 }
 
 export function installMcpClient(client: McpClientId): Promise<McpStatus> {
-  return invoke<McpStatus>("mcp_install_client", { client });
+  return invokeRuntime<McpStatus>("mcp_install_client", { client });
 }
 
 export function removeMcpClient(client: McpClientId): Promise<McpStatus> {
-  return invoke<McpStatus>("mcp_remove_client", { client });
+  return invokeRuntime<McpStatus>("mcp_remove_client", { client });
 }
 
 /** Removes the shared skill; refused while a connected agent needs it. */
 export function removeMcpSharedSkill(): Promise<McpStatus> {
-  return invoke<McpStatus>("mcp_remove_shared_skill");
+  return invokeRuntime<McpStatus>("mcp_remove_shared_skill");
 }
 
 export function runMcpDoctor(): Promise<McpDoctorReport> {
-  return invoke<McpDoctorReport>("mcp_run_doctor");
+  return invokeRuntime<McpDoctorReport>("mcp_run_doctor");
 }

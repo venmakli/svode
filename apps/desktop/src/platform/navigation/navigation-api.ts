@@ -1,8 +1,5 @@
-import { invokeCommand } from "@/platform/native/invoke";
-import { listen, type UnlistenFn } from "@/platform/native/events";
-
-/** Desktop moved or dropped items after an in-app change of artifact paths. */
-const NAVIGATION_CHANGED_EVENT = "navigation:changed";
+import { invokeRuntime } from "@/platform/runtime/client";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 
 /**
  * Artifacts are keyed by registered Space id; no `spaceId` is the Project
@@ -57,22 +54,33 @@ export interface NavigationStateDto {
 }
 
 export function listenNavigationChanged(
+  projectPath: string,
   handler: () => void,
-): Promise<UnlistenFn> {
-  return listen<void>(NAVIGATION_CHANGED_EVENT, () => handler());
+): Promise<() => void> {
+  return listenScopedSignal(
+    { kind: "project", project: projectPath },
+    (signal) => {
+      if (
+        signal.name === "navigation:changed" &&
+        signal.payload.projectPath === projectPath
+      ) {
+        handler();
+      }
+    },
+  );
 }
 
 export function readNavigationState(
   projectPath: string,
 ): Promise<NavigationStateDto> {
-  return invokeCommand<NavigationStateDto>("navigation_read", { projectPath });
+  return invokeRuntime<NavigationStateDto>("navigation_read", { projectPath });
 }
 
 export function pinNavigationItem(
   projectPath: string,
   item: NavigationItemDto,
 ): Promise<NavigationStateDto> {
-  return invokeCommand<NavigationStateDto>("navigation_pin", {
+  return invokeRuntime<NavigationStateDto>("navigation_pin", {
     projectPath,
     item,
   });
@@ -84,7 +92,7 @@ export function keepNavigationItem(
   item: NavigationItemDto,
   before: NavigationKeyDto | null,
 ): Promise<NavigationStateDto> {
-  return invokeCommand<NavigationStateDto>("navigation_keep", {
+  return invokeRuntime<NavigationStateDto>("navigation_keep", {
     projectPath,
     item,
     before,
@@ -95,7 +103,7 @@ export function unpinNavigationItems(
   projectPath: string,
   keys: NavigationKeyDto[],
 ): Promise<NavigationStateDto> {
-  return invokeCommand<NavigationStateDto>("navigation_unpin", {
+  return invokeRuntime<NavigationStateDto>("navigation_unpin", {
     projectPath,
     keys,
   });
@@ -105,7 +113,7 @@ export function unkeepNavigationItems(
   projectPath: string,
   keys: NavigationKeyDto[],
 ): Promise<NavigationStateDto> {
-  return invokeCommand<NavigationStateDto>("navigation_unkeep", {
+  return invokeRuntime<NavigationStateDto>("navigation_unkeep", {
     projectPath,
     keys,
   });
@@ -116,7 +124,7 @@ export function retitleNavigationItem(
   projectPath: string,
   item: NavigationItemDto,
 ): Promise<NavigationStateDto> {
-  return invokeCommand<NavigationStateDto>("navigation_retitle", {
+  return invokeRuntime<NavigationStateDto>("navigation_retitle", {
     projectPath,
     item,
   });
@@ -127,7 +135,7 @@ export function describeNavigationItem(
   projectPath: string,
   item: NavigationItemDto,
 ): Promise<NavigationResolvedItemDto | null> {
-  return invokeCommand<NavigationResolvedItemDto | null>(
+  return invokeRuntime<NavigationResolvedItemDto | null>(
     "navigation_describe",
     { projectPath, item },
   );
@@ -138,21 +146,21 @@ export function forgetNavigationItems(
   projectPath: string,
   keys: NavigationKeyDto[],
 ): Promise<NavigationStateDto> {
-  return invokeCommand<NavigationStateDto>("navigation_forget", {
+  return invokeRuntime<NavigationStateDto>("navigation_forget", {
     projectPath,
     keys,
   });
 }
 
 export function getNavigationExpandedPaths(space: string): Promise<string[]> {
-  return invokeCommand<string[]>("navigation_expanded_paths", { space });
+  return invokeRuntime<string[]>("navigation_expanded_paths", { space });
 }
 
 export function saveNavigationExpandedPaths(
   space: string,
   paths: string[],
 ): Promise<void> {
-  return invokeCommand<void>("navigation_save_expanded_paths", {
+  return invokeRuntime<void>("navigation_save_expanded_paths", {
     space,
     paths,
   });

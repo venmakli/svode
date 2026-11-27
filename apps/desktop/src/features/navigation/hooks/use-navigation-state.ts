@@ -36,6 +36,33 @@ const navigationApi: NavigationStateApi = {
 
 const navigationStore = createNavigationStore(navigationApi);
 
+function useNavigationProject(store: NavigationStore, projectPath: string | null) {
+  useLayoutEffect(() => {
+    if (!projectPath) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const ready = listenNavigationChanged(projectPath, () => {
+      if (!disposed && document.visibilityState === "visible") {
+        void store.getState().refresh();
+      }
+    }).then(
+      (stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      },
+      (error: unknown) => {
+        if (!disposed) console.warn("Failed to follow navigation changes:", error);
+      },
+    );
+    store.getState().setProject(projectPath, ready);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      store.getState().setProject(null);
+    };
+  }, [store, projectPath]);
+}
+
 /**
  * Binds the navigation state to the open project and reads it again when
  * the sources of pinned and kept targets may have changed: Desktop moved pins, files
@@ -46,9 +73,7 @@ export function useNavigationStateLifecycle(
   projectPath: string | null,
   spacesKey: string,
 ) {
-  useLayoutEffect(() => {
-    navigationStore.getState().setProject(projectPath);
-  }, [projectPath]);
+  useNavigationProject(navigationStore, projectPath);
 
   useEffect(() => {
     if (projectPath) void navigationStore.getState().refresh();
@@ -56,8 +81,10 @@ export function useNavigationStateLifecycle(
 
   useEffect(() => {
     if (!projectPath) return;
+    let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refreshSoon = () => {
+      if (disposed) return;
       clearTimeout(timer);
       timer = setTimeout(() => {
         void navigationStore.getState().refresh();
@@ -69,7 +96,6 @@ export function useNavigationStateLifecycle(
       }
     };
     const subscriptions = [
-      listenNavigationChanged(refreshNow),
       listenFileCreated(refreshSoon),
       listenFileChanged(refreshSoon),
       listenFileDeleted(refreshSoon),
@@ -77,6 +103,7 @@ export function useNavigationStateLifecycle(
     document.addEventListener("visibilitychange", refreshNow);
     window.addEventListener("focus", refreshNow);
     return () => {
+      disposed = true;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", refreshNow);
       window.removeEventListener("focus", refreshNow);
@@ -89,16 +116,14 @@ export function useNavigationStateLifecycle(
 
 /**
  * The navigation state of a project other than the open one, through the
- * same Desktop owner; read when the project is bound and on `refresh`. It
- * follows no file events: the project has no window here.
+ * same Desktop owner. It follows project navigation changes without
+ * acquiring file watchers for an inactive project.
  */
 export function useProjectNavigationStore(
   projectPath: string,
 ): NavigationStore {
   const [store] = useState(() => createNavigationStore(navigationApi));
-  useLayoutEffect(() => {
-    store.getState().setProject(projectPath);
-  }, [projectPath, store]);
+  useNavigationProject(store, projectPath);
   return store;
 }
 

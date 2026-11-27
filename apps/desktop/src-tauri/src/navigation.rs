@@ -33,12 +33,16 @@ use serde::{Deserialize, Serialize};
 use svode_core::content_tree::{self, TreeChildKind, TreeLoadError};
 use svode_core::page::SpaceReadiness;
 use svode_core::routines::model::RoutineOwnerKind;
-use tauri::{AppHandle, Emitter};
+use svode_runtime::navigation::{
+    NavigationItem, NavigationKey, NavigationOperations, NavigationRoutine, NavigationState,
+    ResolvedItem,
+};
+use svode_runtime::signals::Signal;
+use tauri::{AppHandle, Manager};
 
+use crate::commands::blocking;
 use crate::error::AppError;
-
-/// Emitted after an in-app change of artifact paths changed navigation keys.
-pub const NAVIGATION_CHANGED_EVENT: &str = "navigation:changed";
+use crate::runtime::{LocalRuntime, RuntimeSignals};
 
 const FILE_NAME: &str = "navigation.json";
 /// Replacement files match the same local policy entry as the state file.
@@ -61,76 +65,6 @@ fn path_change_in_flight(project: &Path) -> bool {
         .any(|changing| changing == project)
 }
 
-/// Typed identity of an object in the navigation state. Artifacts are keyed
-/// by their registered Space (`None` for the Project root) and normalized
-/// repo-relative path; a session by its canonical id, or by its launch id
-/// until the catalog knows the canonical one. An item of a fixed Collection
-/// is keyed by its identity at the owner of its domain, in the Space whose
-/// Collection shows it: a Routine by its owner and the id of its definition,
-/// an Agent Actor by its id, a person by the canonical email in the
-/// repository of the Space, an item of the "Context" by the stable id the
-/// scanner gives it in the Space.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum NavigationKey {
-    #[serde(rename_all = "camelCase")]
-    Space {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Page {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-        path: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Collection {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-        path: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Attachment {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-        path: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    App {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-        path: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Session {
-        session_id: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    SessionLaunch {
-        launch_id: String,
-    },
-    Routine(NavigationRoutine),
-    #[serde(rename_all = "camelCase")]
-    AgentActor {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-        actor_id: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Person {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-        email: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    ContextItem {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        space_id: Option<String>,
-        item_id: String,
-    },
-}
-
 /// The `kind` of every key this build reads. A read skips an entry of any
 /// other kind, written by a newer build, and keeps the rest of the file.
 const KNOWN_KEY_KINDS: &[&str] = &[
@@ -147,7 +81,16 @@ const KNOWN_KEY_KINDS: &[&str] = &[
     "contextItem",
 ];
 
-impl NavigationKey {
+trait NavigationKeyDetails: Sized {
+    fn artifact(&self) -> Option<(Option<&str>, &str)>;
+    fn item_space(&self) -> Option<Option<&str>>;
+    fn artifact_path_mut(&mut self) -> Option<&mut String>;
+    fn same_target(&self, other: &Self) -> bool;
+    fn with_owner(self, owner: OwnerKind) -> Self;
+    fn normalized(self) -> Result<Self, AppError>;
+}
+
+impl NavigationKeyDetails for NavigationKey {
     /// Registered Space id and repo-relative path of an artifact key.
     fn artifact(&self) -> Option<(Option<&str>, &str)> {
         match self {
@@ -279,56 +222,6 @@ impl NavigationKey {
             },
         })
     }
-}
-
-/// A navigation entry with the display snapshot shown while its source is
-/// unavailable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NavigationItem {
-    pub key: NavigationKey,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    /// The Routine whose launch kept this session in Now (DF-210 R3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routine: Option<NavigationRoutine>,
-}
-
-/// A Routine by its owner and id, as a kept session remembers it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NavigationRoutine {
-    /// The registered Space of the owner; none for the Project root.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub space_id: Option<String>,
-    pub owner_kind: RoutineOwnerKind,
-    pub owner_path: String,
-    pub routine_id: String,
-}
-
-/// A pinned or kept item as the frontend sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResolvedItem {
-    #[serde(flatten)]
-    pub item: NavigationItem,
-    /// Whether the source read shows the target; `None` for sessions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub available: Option<bool>,
-    /// The path an available artifact opens by: the Page file or README of
-    /// a folder owner as the tree shows it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NavigationState {
-    /// In pin order, newest last.
-    pub pinned: Vec<ResolvedItem>,
-    /// Kept in Now, in keep order, newest last.
-    pub kept: Vec<ResolvedItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -898,12 +791,11 @@ pub fn path_change(space: &str) -> PathChange {
 
 /// Moves the keys of the artifact at `from` and of everything under it to
 /// `to`, with the Routines of the Collections among them; the moved targets
-/// take the form they have now. Returns whether the navigation state
-/// changed.
-fn retarget(space: &Path, from: &str, to: &str) -> Result<bool, AppError> {
+/// take the form they have now. Returns the Project if its navigation state changed.
+fn retarget(space: &Path, from: &str, to: &str) -> Result<Option<PathBuf>, AppError> {
     let (project, space_id) = space_target(space)?;
     let (from, to) = (key_path(from), key_path(to));
-    mutate(&project, |file| {
+    let changed = mutate(&project, |file| {
         let before = file.clone();
         for item in file.pinned.iter_mut().chain(file.kept.iter_mut()) {
             // The Routines of a Collection follow its folder.
@@ -930,16 +822,17 @@ fn retarget(space: &Path, from: &str, to: &str) -> Result<bool, AppError> {
         }
         resolved(&project, file);
         Ok(*file != before)
-    })
+    })?;
+    Ok(changed.then_some(project))
 }
 
 /// Moves the keys of the person at canonical email `from` in `space` to
 /// `to`, as a merge or an edit of the person changed it. A person pinned or
-/// kept twice afterwards stays once, pinned before kept. Returns whether the
+/// kept twice afterwards stays once, pinned before kept. Returns the Project if its
 /// navigation state changed.
-fn rekey_person(space: &Path, from: &str, to: &str) -> Result<bool, AppError> {
+fn rekey_person(space: &Path, from: &str, to: &str) -> Result<Option<PathBuf>, AppError> {
     let (project, space_id) = space_target(space)?;
-    mutate(&project, |file| {
+    let changed = mutate(&project, |file| {
         let before = file.clone();
         for item in file.pinned.iter_mut().chain(file.kept.iter_mut()) {
             if let NavigationKey::Person {
@@ -964,28 +857,32 @@ fn rekey_person(space: &Path, from: &str, to: &str) -> Result<bool, AppError> {
         }
         resolved(&project, file);
         Ok(*file != before)
-    })
+    })?;
+    Ok(changed.then_some(project))
 }
 
 /// Re-resolves the pinned and kept items of the Project of `space`. Returns
 /// whether the navigation state changed.
-fn refresh(space: &Path) -> Result<bool, AppError> {
+fn refresh(space: &Path) -> Result<Option<PathBuf>, AppError> {
     let (project, _) = space_target(space)?;
-    mutate(&project, |file| {
+    let changed = mutate(&project, |file| {
         let before = file.clone();
         resolved(&project, file);
         Ok(*file != before)
-    })
+    })?;
+    Ok(changed.then_some(project))
 }
 
-fn notify(app: &AppHandle, changed: Result<bool, AppError>) {
+fn notify(app: &AppHandle, changed: Result<Option<PathBuf>, AppError>) {
     match changed {
-        Ok(true) => {
-            if let Err(error) = app.emit(NAVIGATION_CHANGED_EVENT, ()) {
-                tracing::warn!("navigation change not delivered: {error}");
+        Ok(Some(project)) => {
+            if let Some(signals) = app.try_state::<RuntimeSignals>() {
+                signals.publish(&Signal::navigation_changed(
+                    svode_core::system_path::user_facing_path(&project),
+                ));
             }
         }
-        Ok(false) => {}
+        Ok(None) => {}
         Err(error) => tracing::warn!("navigation state not updated: {error}"),
     }
 }
@@ -1018,7 +915,11 @@ pub fn routine_launched(
     routine: NavigationRoutine,
     active: impl Fn(&NavigationKey) -> bool,
 ) {
-    notify(app, keep_launched(project, item, routine, active));
+    notify(
+        app,
+        keep_launched(project, item, routine, active)
+            .map(|changed| changed.then(|| project.to_path_buf())),
+    );
 }
 
 /// Project and registered Space id (`None` for the Project root) of a Space
@@ -1065,86 +966,78 @@ pub fn save_expanded_paths(space: &Path, paths: Vec<String>) -> Result<(), AppEr
     })
 }
 
-pub mod commands {
-    use std::path::Path;
-
-    use super::{NavigationItem, NavigationKey, NavigationState, ResolvedItem};
-    use crate::commands::blocking;
-    use crate::error::AppError;
-
-    #[tauri::command]
-    pub async fn navigation_read(project_path: String) -> Result<NavigationState, AppError> {
-        blocking(move || Ok(super::read_state(Path::new(&project_path)))).await
+impl NavigationOperations for LocalRuntime<'_> {
+    async fn navigation_read(&self, project_path: String) -> Result<NavigationState, AppError> {
+        blocking(move || Ok(read_state(Path::new(&project_path)))).await
     }
 
-    #[tauri::command]
-    pub async fn navigation_pin(
+    async fn navigation_pin(
+        &self,
         project_path: String,
         item: NavigationItem,
     ) -> Result<NavigationState, AppError> {
-        blocking(move || super::pin(Path::new(&project_path), item)).await
+        blocking(move || pin(Path::new(&project_path), item)).await
     }
 
-    #[tauri::command]
-    pub async fn navigation_keep(
+    async fn navigation_keep(
+        &self,
         project_path: String,
         item: NavigationItem,
         before: Option<NavigationKey>,
     ) -> Result<NavigationState, AppError> {
-        blocking(move || super::keep(Path::new(&project_path), item, before)).await
+        blocking(move || keep(Path::new(&project_path), item, before)).await
     }
 
-    #[tauri::command]
-    pub async fn navigation_unpin(
+    async fn navigation_unpin(
+        &self,
         project_path: String,
         keys: Vec<NavigationKey>,
     ) -> Result<NavigationState, AppError> {
-        blocking(move || super::unpin(Path::new(&project_path), keys)).await
+        blocking(move || unpin(Path::new(&project_path), keys)).await
     }
 
-    #[tauri::command]
-    pub async fn navigation_unkeep(
+    async fn navigation_unkeep(
+        &self,
         project_path: String,
         keys: Vec<NavigationKey>,
     ) -> Result<NavigationState, AppError> {
-        blocking(move || super::unkeep(Path::new(&project_path), keys)).await
+        blocking(move || unkeep(Path::new(&project_path), keys)).await
     }
 
-    #[tauri::command]
-    pub async fn navigation_forget(
+    async fn navigation_forget(
+        &self,
         project_path: String,
         keys: Vec<NavigationKey>,
     ) -> Result<NavigationState, AppError> {
-        blocking(move || super::forget(Path::new(&project_path), keys)).await
+        blocking(move || forget(Path::new(&project_path), keys)).await
     }
 
-    #[tauri::command]
-    pub async fn navigation_retitle(
+    async fn navigation_retitle(
+        &self,
         project_path: String,
         item: NavigationItem,
     ) -> Result<NavigationState, AppError> {
-        blocking(move || super::retitle(Path::new(&project_path), item)).await
+        blocking(move || retitle(Path::new(&project_path), item)).await
     }
 
-    #[tauri::command]
-    pub async fn navigation_describe(
+    async fn navigation_describe(
+        &self,
         project_path: String,
         item: NavigationItem,
     ) -> Result<Option<ResolvedItem>, AppError> {
-        blocking(move || super::describe(Path::new(&project_path), item)).await
+        blocking(move || describe(Path::new(&project_path), item)).await
     }
 
-    #[tauri::command]
-    pub fn navigation_expanded_paths(space: String) -> Result<Vec<String>, AppError> {
-        super::expanded_paths(Path::new(&space))
+    async fn navigation_expanded_paths(&self, space: String) -> Result<Vec<String>, AppError> {
+        blocking(move || expanded_paths(Path::new(&space))).await
     }
 
-    #[tauri::command]
-    pub fn navigation_save_expanded_paths(
+    async fn navigation_save_expanded_paths(
+        &self,
         space: String,
         paths: Vec<String>,
     ) -> Result<(), AppError> {
-        super::save_expanded_paths(Path::new(&space), paths)
+        blocking(move || save_expanded_paths(Path::new(&space), paths)).await
     }
 }
 
@@ -1510,11 +1403,20 @@ mod tests {
 
         // Rename of a leaf Page.
         std::fs::rename(child.join("notes/plan.md"), child.join("notes/next.md")).unwrap();
-        assert!(retarget(&child, "notes/plan.md", "notes/next.md").unwrap());
+        assert_eq!(
+            retarget(&child, "notes/plan.md", "notes/next.md")
+                .unwrap()
+                .as_deref(),
+            Some(project.path())
+        );
         // Move of a folder Page with everything under it, in its Space only.
         std::fs::create_dir_all(child.join("archive")).unwrap();
         std::fs::rename(child.join("area"), child.join("archive/area")).unwrap();
-        assert!(retarget(&child, "area/README.md", "archive/area/README.md").unwrap());
+        assert!(
+            retarget(&child, "area/README.md", "archive/area/README.md")
+                .unwrap()
+                .is_some()
+        );
         // Leaf → folder, then folder → Collection at the same path.
         std::fs::create_dir_all(child.join("notes/next")).unwrap();
         std::fs::rename(
@@ -1522,9 +1424,17 @@ mod tests {
             child.join("notes/next/README.md"),
         )
         .unwrap();
-        assert!(retarget(&child, "notes/next.md", "notes/next/README.md").unwrap());
+        assert!(
+            retarget(&child, "notes/next.md", "notes/next/README.md")
+                .unwrap()
+                .is_some()
+        );
         write(&child, "notes/next/schema.yaml", "fields: []\n");
-        assert!(retarget(&child, "notes/next/README.md", "notes/next/README.md").unwrap());
+        assert!(
+            retarget(&child, "notes/next/README.md", "notes/next/README.md")
+                .unwrap()
+                .is_some()
+        );
 
         assert_eq!(
             keys(),
@@ -1575,7 +1485,7 @@ mod tests {
             shown(&read_state(project.path())),
             vec![(child_page("plan.md"), "Plan".into(), Some(false))]
         );
-        assert!(retarget(&child, "plan.md", "next.md").unwrap());
+        assert!(retarget(&child, "plan.md", "next.md").unwrap().is_some());
         drop(change);
 
         assert_eq!(
@@ -1773,7 +1683,11 @@ mod tests {
 
         std::fs::remove_file(child.join("gone.md")).unwrap();
         std::fs::rename(child.join("notes/plan.md"), child.join("notes/next.md")).unwrap();
-        assert!(retarget(&child, "notes/plan.md", "notes/next.md").unwrap());
+        assert!(
+            retarget(&child, "notes/plan.md", "notes/next.md")
+                .unwrap()
+                .is_some()
+        );
         let state = read_state(project.path());
         assert_eq!(state.kept.len(), 1);
         assert_eq!(state.kept[0].item.key, child_page("notes/next.md"));
@@ -2316,7 +2230,11 @@ mod tests {
 
         std::fs::create_dir_all(child.join("archive")).unwrap();
         std::fs::rename(child.join("tasks"), child.join("archive/tasks")).unwrap();
-        assert!(retarget(&child, "tasks/README.md", "archive/tasks/README.md").unwrap());
+        assert!(
+            retarget(&child, "tasks/README.md", "archive/tasks/README.md")
+                .unwrap()
+                .is_some()
+        );
 
         let keys = read_state(project.path())
             .pinned
@@ -2357,7 +2275,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(rekey_person(&child, "old@example.com", "new@example.com").unwrap());
+        assert!(
+            rekey_person(&child, "old@example.com", "new@example.com")
+                .unwrap()
+                .is_some()
+        );
         let state = read_state(project.path());
         let keys = |items: &[ResolvedItem]| {
             items
@@ -2377,6 +2299,10 @@ mod tests {
             keys(&state.kept),
             vec![person(Some("child-id"), "bob@example.com")]
         );
-        assert!(!rekey_person(&child, "old@example.com", "new@example.com").unwrap());
+        assert!(
+            rekey_person(&child, "old@example.com", "new@example.com")
+                .unwrap()
+                .is_none()
+        );
     }
 }

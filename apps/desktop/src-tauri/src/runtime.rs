@@ -35,6 +35,8 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Actors,
     Capability::Storage,
     Capability::Variables,
+    Capability::Navigation,
+    Capability::Mcp,
 ];
 
 mod git_transfer;
@@ -542,6 +544,56 @@ mod tests {
             &signals.subscriber("main", 2).unwrap(),
             &subscriber
         ));
+    }
+
+    #[test]
+    fn navigation_and_mcp_changes_use_project_and_host_interest() {
+        let app = tauri::test::mock_app();
+        let signals = RuntimeSignals::default();
+        let (delivered, received) = std::sync::mpsc::channel();
+        for (label, scope) in [
+            ("settings", SignalScope::Host),
+            (
+                "home",
+                SignalScope::Project {
+                    project: "/selected".into(),
+                },
+            ),
+            (
+                "other",
+                SignalScope::Project {
+                    project: "/other".into(),
+                },
+            ),
+        ] {
+            let delivered = delivered.clone();
+            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+                delivered
+                    .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
+                    .unwrap();
+                Ok(())
+            });
+        }
+
+        signals.publish(&Signal::navigation_changed("/selected".into()));
+        signals.publish(&Signal::mcp_status_changed());
+
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [
+                (
+                    "home",
+                    serde_json::json!({
+                        "name": "navigation:changed",
+                        "payload": { "projectPath": "/selected" }
+                    })
+                ),
+                (
+                    "settings",
+                    serde_json::json!({ "name": "mcp:status-changed", "payload": null })
+                )
+            ]
+        );
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub mod device_agents;
 pub mod error;
 pub mod git;
 pub mod index;
+pub mod mcp;
+pub mod navigation;
 pub mod pages;
 pub mod projects;
 mod registry;
@@ -60,6 +62,8 @@ pub enum Capability {
     Git,
     Storage,
     Variables,
+    Navigation,
+    Mcp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,4 +166,6 @@ register_operations! {
     actors: [ActorOperations, ActorCandidateOperations, AgentActorOperations],
     storage: [StorageOperations, S3BindingOperations, LfsOperations, LfsPolicyOperations],
     variables: [VariableOperations],
+    navigation: [NavigationOperations],
+    mcp: [McpOperations],
 }

@@ -5354,6 +5354,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "svode-agents",
+ "svode-connect",
  "svode-core",
  "svode-tools",
  "thiserror 2.0.21",
