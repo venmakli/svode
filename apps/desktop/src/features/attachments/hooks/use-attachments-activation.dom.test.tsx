@@ -33,10 +33,44 @@ test("typed activation and source refresh reject stale owner, marker and request
     });
   }
   const pending: Array<(snapshot: AttachmentsSnapshotDto) => void> = [];
-  mockNativeIpc((command) =>
-    command === "attachments_list"
-      ? new Promise<AttachmentsSnapshotDto>((resolve) => pending.push(resolve))
-      : 1,
+  const interestReady = Promise.withResolvers<void>();
+  const observedSpaces: string[] = [];
+  let refuseNextInterest = false;
+  let publish: ((signal: unknown) => void) | undefined;
+  mockNativeIpc(
+    (command, args) => {
+      if (command !== "runtime_request") return 1;
+      const { request, channel } = args as {
+        request:
+          | { type: "connect_signals" }
+          | {
+              type: "set_signal_interest";
+              enabled: boolean;
+              scope:
+                | { kind: "project"; project: string }
+                | { kind: "space"; project: string; space: string };
+            }
+          | { type: "call"; operation: string };
+        channel?: { onmessage: (signal: unknown) => void };
+      };
+      if (request.type === "connect_signals") {
+        publish = channel?.onmessage;
+        return 1;
+      }
+      if (request.type === "set_signal_interest") {
+        expect(request.scope.project).toBe("/repo");
+        if (!request.enabled || request.scope.kind === "project") return null;
+        observedSpaces.push(request.scope.space);
+        if (refuseNextInterest) {
+          refuseNextInterest = false;
+          throw new Error("Space not ready yet");
+        }
+        return interestReady.promise;
+      }
+      expect(request.operation).toBe("attachments_list");
+      return new Promise<AttachmentsSnapshotDto>((resolve) => pending.push(resolve));
+    },
+    { rawRuntimeRequests: true },
   );
   const owner: AttachmentOwnerRef = {
     ownerKey: "root",
@@ -112,7 +146,38 @@ test("typed activation and source refresh reject stale owner, marker and request
   const root = createRoot(dom.window.document.getElementById("app")!);
   try {
     await act(async () => root.render(<Harness target={owner} />));
+    expect(observedSpaces).toEqual(["/repo"]);
+    expect(pending).toHaveLength(0);
+    await act(async () => {
+      await current.source.refresh();
+      expect(pending).toHaveLength(0);
+      interestReady.resolve();
+    });
     await act(async () => pending.shift()!(snapshot("one")));
+    const invalidate = (projectPath: string, spacePath: string) =>
+      publish?.({
+        name: "attachments:invalidated",
+        payload: {
+          projectPath,
+          spacePath,
+          ownerPath: ".",
+          generation: 1,
+          changes: [{ path: "notes.md", kind: "page" }],
+        },
+      });
+    await act(async () => {
+      invalidate("/other-project", "/repo");
+      invalidate("/repo", "/repo/other");
+      await Bun.sleep(100);
+    });
+    expect(pending).toHaveLength(0);
+    await act(async () => {
+      invalidate("/repo", "/repo");
+      await Bun.sleep(100);
+    });
+    expect(pending).toHaveLength(1);
+    await act(async () => pending.shift()!(snapshot("invalidated")));
+    expect(current.source.inventory()?.generation).toBe("invalidated");
     for (const item of [
       page,
       {
@@ -268,6 +333,7 @@ test("typed activation and source refresh reject stale owner, marker and request
       first = current.source.refresh();
     });
     const previousOwner = pending.shift()!;
+    refuseNextInterest = true;
     await act(async () =>
       root.render(
         <Harness
@@ -288,8 +354,26 @@ test("typed activation and source refresh reject stale owner, marker and request
     await act(async () =>
       pending.shift()!(snapshot("other", [], "/repo/other")),
     );
+    expect(observedSpaces).toEqual(["/repo", "/repo/other"]);
     expect(current.source.state.phase).toBe("ready");
+    await act(async () => {
+      publish?.({
+        name: "space:status_changed",
+        payload: {
+          projectPath: "/repo",
+          spaceId: "other",
+          oldStatus: "missing",
+          newStatus: "ready",
+        },
+      });
+      await Bun.sleep(100);
+    });
+    expect(observedSpaces).toEqual(["/repo", "/repo/other", "/repo/other"]);
+    await act(async () =>
+      pending.shift()!(snapshot("reloaded", [], "/repo/other")),
+    );
   } finally {
+    interestReady.resolve();
     await act(async () => root.unmount());
     closeActiveContent();
     clearNativeMocks();

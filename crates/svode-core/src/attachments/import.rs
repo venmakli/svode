@@ -123,6 +123,7 @@ pub struct ManagedImportResult {
 /// What the host has to invalidate after a successful import.
 #[derive(Debug, Clone)]
 pub struct ManagedImportDelivery {
+    pub project_path: PathBuf,
     pub space_path: PathBuf,
     pub owner_paths: Vec<String>,
     pub attachment_path: String,
@@ -515,6 +516,7 @@ pub async fn execute_managed_import(
             size_bytes: metadata.len(),
             changed_paths,
             delivery: ManagedImportDelivery {
+                project_path: revalidated.project_path.clone(),
                 space_path: revalidated.space_path.clone(),
                 owner_paths: owner_paths.into_iter().collect(),
                 attachment_path,

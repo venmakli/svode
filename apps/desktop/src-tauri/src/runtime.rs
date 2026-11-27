@@ -27,6 +27,8 @@ const CAPABILITIES: &[Capability] = &[
     Capability::AgentSessions,
     Capability::Routines,
     Capability::Projects,
+    Capability::Apps,
+    Capability::Attachments,
 ];
 
 pub(crate) struct LocalRuntime<'a> {

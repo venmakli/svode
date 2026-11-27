@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::AppError;
@@ -20,64 +19,11 @@ use svode_core::page::identity::{
 };
 use svode_core::system_path;
 
-pub(crate) use svode_core::attachments::format::AttachmentAvailability;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AttachmentKind {
-    Page,
-    Collection,
-    App,
-    Directory,
-    Document,
-    Media,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AttachmentItem {
-    pub key: String,
-    pub path: String,
-    pub source_shape: SourceShape,
-    pub kind: AttachmentKind,
-    pub content_path: Option<String>,
-    pub owner_path: Option<String>,
-    pub source_path: String,
-    pub has_app: bool,
-    pub has_children: bool,
-    pub icon: Option<String>,
-    pub format: String,
-    pub availability: AttachmentAvailability,
-    pub display_name: String,
-    pub modified: String,
-    pub size_bytes: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AttachmentSourceDiagnostic {
-    pub code: &'static str,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AttachmentOwnerIdentity {
-    pub project_path: String,
-    pub space_id: Option<String>,
-    pub space_path: String,
-    pub owner_path: String,
-    pub repository_path: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AttachmentsSnapshot {
-    pub owner: AttachmentOwnerIdentity,
-    pub generation: String,
-    pub items: Vec<AttachmentItem>,
-    pub diagnostics: Vec<AttachmentSourceDiagnostic>,
-}
+use svode_core::attachments::format::AttachmentAvailability;
+use svode_runtime::attachments::{
+    AttachmentItem, AttachmentKind, AttachmentOwnerIdentity, AttachmentSourceDiagnostic,
+    AttachmentsSnapshot,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedRegisteredOwner {

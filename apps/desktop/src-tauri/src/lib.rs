@@ -212,10 +212,8 @@ pub fn run() {
         })
         .invoke_handler(commands::ordered::ordered_handler![
             runtime::runtime_request,
-            attachments::commands::attachments_list,
             attachments::commands::attachments_inspect_import_source,
             attachments::commands::attachments_import_file,
-            apps::commands::app_manifest_inspect,
             apps::commands::app_process_control,
             apps::commands::app_source_revoke,
             apps::commands::app_open_owner_directory,

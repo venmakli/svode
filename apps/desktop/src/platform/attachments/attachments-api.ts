@@ -1,6 +1,12 @@
 import { invokeCommand } from "@/platform/native/invoke";
 import { listenProjectSpacesChanged } from "@/platform/space/space-events-api";
 import { listen, type UnlistenFn } from "@/platform/native/events";
+import { invokeRuntime } from "@/platform/runtime/client";
+import {
+  listenScopedSignal,
+  spaceWatchReady,
+  type AttachmentsInvalidationSignal,
+} from "@/platform/runtime/signals";
 
 export type AttachmentKindDto =
   | "page"
@@ -45,16 +51,6 @@ export interface AttachmentsSnapshotDto {
   diagnostics: Array<{ code: string; path: string }>;
 }
 
-export interface AttachmentsInvalidatedEventDto {
-  spacePath: string;
-  ownerPath: string;
-  generation: number;
-  changes: Array<{
-    path: string;
-    kind: "page" | "binary" | "boundary";
-  }>;
-}
-
 export type AttachmentOwnerLifecycleEventDto =
   | {
       kind: "synced";
@@ -80,7 +76,7 @@ export function listAttachments(input: {
   spaceId: string | null;
   ownerPath: string;
 }): Promise<AttachmentsSnapshotDto> {
-  return invokeCommand<AttachmentsSnapshotDto>("attachments_list", input);
+  return invokeRuntime<AttachmentsSnapshotDto>("attachments_list", input);
 }
 
 export interface ManagedImportSourceInfoDto {
@@ -121,13 +117,20 @@ export function importManagedAttachment(input: {
   });
 }
 
-export function listenAttachmentsInvalidated(
-  handler: (payload: AttachmentsInvalidatedEventDto) => void,
+export async function listenAttachmentsInvalidated(
+  owner: { projectPath: string; spacePath: string },
+  handler: (payload: AttachmentsInvalidationSignal) => void,
 ): Promise<UnlistenFn> {
-  return listen<AttachmentsInvalidatedEventDto>(
-    "attachments:invalidated",
-    (event) => handler(event.payload),
+  const unlisten = await listenScopedSignal(
+    { kind: "space", project: owner.projectPath, space: owner.spacePath },
+    (signal) => {
+      if (signal.name === "attachments:invalidated") {
+        handler(signal.payload);
+      }
+    },
   );
+  await spaceWatchReady(owner.spacePath);
+  return unlisten;
 }
 
 export async function listenAttachmentOwnerLifecycle(

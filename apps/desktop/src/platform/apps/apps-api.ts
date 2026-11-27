@@ -6,6 +6,7 @@ import {
 } from "@/platform/filesystem/file-events-api";
 import { invokeCommand } from "@/platform/native/invoke";
 import { listen } from "@/platform/native/events";
+import { invokeRuntime } from "@/platform/runtime/client";
 import type {
   VariableOwnerDto,
   VariablesProblemDto,
@@ -118,14 +119,13 @@ function backendOwner(owner: AppOwnerDto) {
   };
 }
 
-export async function inspectAppManifest(
+export function inspectAppManifest(
   owner: AppOwnerDto,
 ): Promise<AppManifestInspectionDto> {
-  const inspection = await invokeCommand<AppManifestInspectionDto>(
+  return invokeRuntime<AppManifestInspectionDto>(
     "app_manifest_inspect",
     backendOwner(owner),
   );
-  return inspection;
 }
 
 export function controlAppProcess(

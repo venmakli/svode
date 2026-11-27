@@ -21,7 +21,10 @@ use svode_core::agent_adapters::PROJECT_INSTRUCTION_FILE_NAMES;
 use svode_core::content_tree::policy::{TreeIgnorePolicy, TreePathKind};
 use svode_core::page::nonce::WriteNonceRegistry;
 use svode_core::routines::parser as routine_parser;
-use svode_runtime::signals::{FileChange, FileSignal, Signal};
+use svode_runtime::signals::{
+    AttachmentChange, AttachmentInvalidationKind, AttachmentsInvalidationPayload, FileChange,
+    FileSignal, Signal,
+};
 
 struct WatcherHandle {
     _watcher: RecommendedWatcher,
@@ -313,7 +316,7 @@ fn process_published_events(
                     .or_default()
                     .entry(invalidation.path)
                     .and_modify(|current| {
-                        *current = current.merge(invalidation.kind);
+                        *current = (*current).max(invalidation.kind);
                     })
                     .or_insert(invalidation.kind);
             }
@@ -587,27 +590,6 @@ fn vanished_source_removals(
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum AttachmentInvalidationKind {
-    Page,
-    Binary,
-    Boundary,
-}
-
-impl AttachmentInvalidationKind {
-    fn as_payload_str(self) -> &'static str {
-        match self {
-            Self::Page => "page",
-            Self::Binary => "binary",
-            Self::Boundary => "boundary",
-        }
-    }
-
-    fn merge(self, next: Self) -> Self {
-        self.max(next)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttachmentInvalidation {
     owner_path: String,
@@ -714,24 +696,29 @@ fn emit_attachment_invalidations(
         return;
     }
     *generation = generation.wrapping_add(1);
+    let space_path = Path::new(space);
+    let project_path = app
+        .state::<crate::project_runtime::ProjectRuntimeState>()
+        .project_for_path(space_path);
+    // A watch admitted before a project is served can only address its root Space.
+    let project_path = project_path.as_deref().unwrap_or(space_path);
     for (owner_path, changes) in invalidations {
         let changes = changes
             .iter()
-            .map(|(path, kind)| {
-                serde_json::json!({
-                    "path": path,
-                    "kind": kind.as_payload_str(),
-                })
+            .map(|(path, kind)| AttachmentChange {
+                path: path.clone(),
+                kind: *kind,
             })
-            .collect::<Vec<_>>();
-        let _ = app.emit(
-            "attachments:invalidated",
-            serde_json::json!({
-                "spacePath": space,
-                "ownerPath": owner_path,
-                "generation": *generation,
-                "changes": changes,
-            }),
+            .collect();
+        crate::attachments::delivery::publish_invalidation(
+            app,
+            project_path,
+            AttachmentsInvalidationPayload {
+                space_path: space.to_string(),
+                owner_path: owner_path.clone(),
+                generation: *generation,
+                changes,
+            },
         );
     }
 }
@@ -1666,7 +1653,7 @@ mod tests {
                 kind: AttachmentInvalidationKind::Page,
             }]
         );
-        assert_eq!(page[0].kind.as_payload_str(), "page");
+        assert_eq!(serde_json::to_value(page[0].kind).unwrap(), "page");
         assert_eq!(binary[0].kind, AttachmentInvalidationKind::Binary);
         assert_eq!(nested_page[0].owner_path, "notes");
     }

@@ -115,6 +115,10 @@ async fn managed_import_publishes_the_attachment_without_a_desktop_runtime() {
     assert_eq!(result.markdown_url, "photo.png");
     assert_eq!(result.cover_path, "photo.png");
     assert!(project.join("photo.png").is_file());
+    assert_eq!(
+        result.delivery.project_path,
+        project.canonicalize().unwrap()
+    );
     assert_eq!(result.delivery.owner_paths, vec![".".to_string()]);
     assert!(!result.delivery.converted_page);
     assert!(

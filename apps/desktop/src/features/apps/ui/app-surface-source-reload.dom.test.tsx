@@ -13,10 +13,25 @@ test("a series of changes in the static App source reloads its iframe once witho
   );
   const restoreGlobals = installDomGlobals(dom);
   const commands: string[] = [];
+  const inspectedOwners: unknown[] = [];
   mockNativeIpc(
     (command, args) => {
       commands.push(command);
-      if (command === "app_manifest_inspect") {
+      if (command === "runtime_request") {
+        const { request } = args as {
+          request:
+            | { type: "connect_signals" }
+            | { type: "call"; operation: string; params: unknown };
+        };
+        if (request.type === "connect_signals") return 1;
+        if (
+          request.operation === "watch_space" ||
+          request.operation === "unwatch_space"
+        ) {
+          return null;
+        }
+        expect(request.operation).toBe("app_manifest_inspect");
+        inspectedOwners.push(request.params);
         return {
           status: "ready",
           ownerDirectory: "/repo/space/graph",
@@ -33,7 +48,7 @@ test("a series of changes in the static App source reloads its iframe once witho
       }
       throw new Error(`Unexpected command: ${command}`);
     },
-    { shouldMockEvents: true },
+    { shouldMockEvents: true, rawRuntimeRequests: true },
   );
   const [{ TooltipProvider }, { AppSurface }] = await Promise.all([
     import("@/components/ui/tooltip"),
@@ -97,9 +112,9 @@ test("a series of changes in the static App source reloads its iframe once witho
     expect(
       document.querySelector('button[aria-label="Reload page"]') === null,
     ).toBe(false);
-    expect(
-      commands.filter((command) => command === "app_manifest_inspect").length,
-    ).toBe(1);
+    expect(inspectedOwners).toEqual([
+      { projectPath: "/repo", spaceId: null, ownerPath: "graph" },
+    ]);
 
     await act(() => wait(APP_SOURCE_RELOAD_DELAY_MS * 2));
     expect(document.querySelector("iframe")).toBe(secondFrame);

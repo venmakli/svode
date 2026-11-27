@@ -7,7 +7,6 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -16,23 +15,9 @@ use tokio::time::{Instant, sleep};
 use crate::process::hide_tokio_window;
 use crate::process::path_env::ProcessPath;
 use svode_core::apps::manifest::{AppCommandRecipe, AppProcessRuntime};
+use svode_runtime::apps::{AppProcessLogs, AppProcessPhase};
 
 const MAX_LOG_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AppProcessPhase {
-    Setup,
-    Starting,
-    WaitingForUrl,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppProcessLogs {
-    pub stdout: String,
-    pub stderr: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppProcessSnapshot {

@@ -11,12 +11,12 @@ use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use crate::AppError;
 use crate::commands::app_variables::{APP_VARIABLES_CHANGED_EVENT, run_locked};
 use crate::space::app_variables::{
-    AppEnvironment, AppVariableOwnerContext, MissingAppVariable, VariableScope, VariablesProblem,
-    resolve_environment,
+    AppEnvironment, AppVariableOwnerContext, VariableScope, VariablesProblem, resolve_environment,
 };
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::AppProcessRuntime;
 use svode_core::system_path;
+use svode_runtime::apps::MissingAppVariable;
 
 /// Why Variables keep a process App from launching.
 #[derive(Debug)]

@@ -52,6 +52,17 @@ export type ProjectSpacesSignal =
       };
     };
 
+export interface AttachmentsInvalidationSignal {
+  projectPath: string;
+  spacePath: string;
+  ownerPath: string;
+  generation: number;
+  changes: Array<{
+    path: string;
+    kind: "page" | "binary" | "boundary";
+  }>;
+}
+
 export type SignalScope =
   | { kind: "host" }
   | { kind: "project"; project: string }
@@ -62,6 +73,10 @@ type RuntimeSignal =
   | { name: "projects:changed"; payload: null }
   | { name: FileSignalName; payload: FileSignal }
   | { name: "content:relocation"; payload: ContentRelocationSignal }
+  | {
+      name: "attachments:invalidated";
+      payload: AttachmentsInvalidationSignal;
+    }
   | { name: "routines:invalidated"; payload: RoutineInvalidationSignal };
 
 type SignalListener = (signal: RuntimeSignal) => void;

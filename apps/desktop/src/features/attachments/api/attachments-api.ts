@@ -4,7 +4,6 @@ import {
   listenAttachmentOwnerLifecycle,
   listenAttachmentsInvalidated,
   type AttachmentOwnerLifecycleEventDto,
-  type AttachmentsInvalidatedEventDto,
   type AttachmentsSnapshotDto,
   type ManagedImportResultDto,
 } from "@/platform/attachments/attachments-api";
@@ -31,9 +30,10 @@ export function importAttachmentFile(
 }
 
 export function subscribeAttachmentsInvalidated(
-  handler: (event: AttachmentsInvalidatedEventDto) => void,
+  owner: { projectPath: string; spacePath: string },
+  handler: Parameters<typeof listenAttachmentsInvalidated>[1],
 ): Promise<UnlistenFn> {
-  return listenAttachmentsInvalidated(handler);
+  return listenAttachmentsInvalidated(owner, handler);
 }
 
 export function subscribeAttachmentOwnerLifecycle(

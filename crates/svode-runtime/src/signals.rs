@@ -99,6 +99,37 @@ pub enum ProjectSignal {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentInvalidationKind {
+    Page,
+    Binary,
+    Boundary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AttachmentChange {
+    pub path: String,
+    pub kind: AttachmentInvalidationKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentsInvalidationPayload {
+    pub space_path: String,
+    pub owner_path: String,
+    pub generation: u64,
+    pub changes: Vec<AttachmentChange>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentsInvalidation {
+    pub project_path: String,
+    #[serde(flatten)]
+    pub evidence: AttachmentsInvalidationPayload,
+}
+
 /// Change evidence identifies sources so clients can reload them or follow
 /// their relocation. The signal never contains a source's data.
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +143,10 @@ pub enum Signal {
     Relocation {
         name: &'static str,
         payload: RelocationSignal,
+    },
+    Attachments {
+        name: &'static str,
+        payload: AttachmentsInvalidation,
     },
     Routine {
         name: &'static str,
@@ -133,6 +168,13 @@ impl Signal {
         }
     }
 
+    pub fn attachments(payload: AttachmentsInvalidation) -> Self {
+        Self::Attachments {
+            name: "attachments:invalidated",
+            payload,
+        }
+    }
+
     pub fn routine(payload: RoutineInvalidationPayload) -> Self {
         Self::Routine {
             name: "routines:invalidated",
@@ -143,6 +185,7 @@ impl Signal {
     pub fn capability(&self) -> Capability {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
+            Self::Attachments { .. } => Capability::Attachments,
             Self::Routine { .. } => Capability::Routines,
             Self::Project(_) => Capability::Projects,
         }
@@ -163,6 +206,10 @@ impl Signal {
                 RelocationSignal::Started { space } | RelocationSignal::Finished { space, .. } => {
                     SignalTarget::FileWatch(space)
                 }
+            },
+            Self::Attachments { payload, .. } => SignalTarget::ProjectSpace {
+                project: &payload.project_path,
+                space: &payload.evidence.space_path,
             },
             Self::Routine { payload, .. } => SignalTarget::ProjectSpace {
                 project: &payload.project_path,

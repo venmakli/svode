@@ -17,11 +17,10 @@ use tokio::time::{Instant, sleep};
 
 use super::AppProcessState;
 use super::launch::{LaunchOutcome, LaunchRequest, VariablesBlock, launch};
-use super::process_runtime::{
-    AppProcessAction, AppProcessLogs, AppProcessPhase, AppProcessSnapshot,
-};
+use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use crate::AppError;
 use crate::space::app_variables::AppEnvironment;
+use svode_runtime::apps::{AppProcessLogs, AppProcessPhase};
 
 /// Event of a process change made through the bridge; the open App surface
 /// of `ownerDirectory` inspects its App again.
@@ -203,7 +202,7 @@ mod tests {
     use svode_core::apps::manifest::AppCommandRecipe;
 
     use super::*;
-    use crate::space::app_variables::MissingAppVariable;
+    use svode_runtime::apps::MissingAppVariable;
 
     const SETTLE: Duration = Duration::from_secs(10);
 

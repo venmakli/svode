@@ -6,6 +6,7 @@ use svode_core::apps::environment;
 use svode_core::variables::{
     self as core, Context, Owner, Service, SourceOwner, SourceReference, Unresolved,
 };
+use svode_runtime::apps::MissingAppVariable;
 
 pub(crate) mod mutations;
 mod registry;
@@ -104,12 +105,7 @@ pub(crate) struct AppVariablesCatalog {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<Vec<AppVariableReference>>,
 }
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct MissingAppVariable {
-    pub reference_name: String,
-    pub entry_name: String,
-}
+
 /// What Variables give a process App before it starts.
 #[derive(Debug)]
 pub(crate) enum AppEnvironment {

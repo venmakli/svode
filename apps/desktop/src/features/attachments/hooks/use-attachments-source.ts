@@ -38,7 +38,6 @@ export function useAttachmentsSource(
     expanded: new Set(),
   });
   const sessionRef = useRef<AttachmentSourceSession | null>(null);
-  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refresh = useCallback(async () => {
     await sessionRef.current?.refresh();
   }, []);
@@ -70,70 +69,73 @@ export function useAttachmentsSource(
         if (snapshot) onSnapshot?.(snapshot);
       },
     );
-    sessionRef.current = session;
-    queueMicrotask(() => {
-      if (sessionRef.current === session) {
-        setView(session.current);
-        void session.refreshRoot();
-      }
-    });
-    return () => {
-      session.dispose();
-      if (sessionRef.current === session) sessionRef.current = null;
-    };
-  }, [ownerKey, ownerPath, projectPath, spaceId, onSnapshot]);
-
-  useEffect(() => {
     let cancelled = false;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let invalidations: Promise<void> | undefined;
     const unlisten: Array<() => void> = [];
+    const retainSubscription = (dispose: () => void) => {
+      if (cancelled) dispose();
+      else unlisten.push(dispose);
+    };
+    const connectInvalidations = (): Promise<void> =>
+      (invalidations ??= subscribeAttachmentsInvalidated(
+        { projectPath, spacePath },
+        (event) => {
+          if (
+            sameRuntimePath(event.projectPath, projectPath) &&
+            sameRuntimePath(event.spacePath, spacePath) &&
+            (ownerPath === "." ||
+              event.ownerPath === ownerPath ||
+              event.ownerPath.startsWith(`${ownerPath}/`) ||
+              ownerPath.startsWith(`${event.ownerPath}/`) ||
+              event.ownerPath === ".")
+          ) {
+            scheduleRefresh();
+          }
+        },
+      ).then(retainSubscription, () => {
+        invalidations = undefined;
+      }));
     const scheduleRefresh = () => {
-      sessionRef.current?.invalidate();
-      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = setTimeout(() => {
-        refreshTimerRef.current = null;
-        void refresh();
+      if (sessionRef.current !== session) return;
+      session.invalidate();
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined;
+        void connectInvalidations().then(() => {
+          if (sessionRef.current === session) void session.refresh();
+        });
       }, INVALIDATION_COALESCE_MS);
     };
-    void Promise.all([
-      subscribeAttachmentsInvalidated((event) => {
-        if (
-          (ownerPath === "." ||
-            event.ownerPath === ownerPath ||
-            event.ownerPath.startsWith(`${ownerPath}/`) ||
-            ownerPath.startsWith(`${event.ownerPath}/`) ||
-            event.ownerPath === ".") &&
-          sameRuntimePath(event.spacePath, spacePath)
-        ) {
-          scheduleRefresh();
-        }
-      }),
-      subscribeAttachmentOwnerLifecycle(projectPath, (event) => {
-        if (lifecycleAffectsOwner(event, { projectPath, spaceId, spacePath })) {
-          scheduleRefresh();
-        }
-      }),
-    ]).then((dispose) => {
-      if (cancelled) {
-        dispose.forEach((callback) => callback());
-      } else {
-        unlisten.push(...dispose);
+    void subscribeAttachmentOwnerLifecycle(projectPath, (event) => {
+      if (lifecycleAffectsOwner(event, { projectPath, spaceId, spacePath })) {
+        scheduleRefresh();
       }
+    }).then(retainSubscription, () => undefined);
+    queueMicrotask(() => {
+      if (!cancelled) setView(session.current);
     });
-    const onFocus = () => scheduleRefresh();
+    const loadInitial = () => {
+      if (cancelled) return;
+      sessionRef.current = session;
+      void session.refreshRoot();
+    };
+    void connectInvalidations().then(loadInitial);
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") scheduleRefresh();
     };
-    window.addEventListener("focus", onFocus);
+    window.addEventListener("focus", scheduleRefresh);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
-      unlisten.forEach((callback) => callback());
-      window.removeEventListener("focus", onFocus);
+      session.dispose();
+      if (sessionRef.current === session) sessionRef.current = null;
+      unlisten.forEach((dispose) => dispose());
+      window.removeEventListener("focus", scheduleRefresh);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = null;
+      clearTimeout(refreshTimer);
     };
-  }, [ownerPath, projectPath, refresh, spaceId, spacePath]);
+  }, [ownerKey, ownerPath, projectPath, spaceId, spacePath, onSnapshot]);
 
   return {
     refresh,

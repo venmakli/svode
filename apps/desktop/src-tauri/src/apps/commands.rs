@@ -1,87 +1,30 @@
 use std::fs;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use super::launch::{
     LaunchOutcome, LaunchRequest, VariablesBlock, launch, resolve_runtime_environment,
 };
-use super::process_runtime::{
-    AppProcessAction, AppProcessLogs, AppProcessPhase, AppProcessSnapshot,
-};
+use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use super::{AppProcessState, AppSourceState};
 use crate::AppError;
 use crate::commands::app_variables::{APP_VARIABLES_CHANGED_EVENT, run_locked};
-use crate::space::app_variables::{
-    AppEnvironment, MissingAppVariable, VariablesProblem, clear_owner_usage,
-};
+use crate::runtime::LocalRuntime;
+use crate::space::app_variables::{AppEnvironment, clear_owner_usage};
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::{
     APP_MANIFEST_NAME, AppManifestDiagnostic, AppProcessRuntime, AppRuntimeType, ResolvedAppOwner,
     ValidatedRuntime, read_and_validate_manifest, resolve_app_owner,
 };
 use svode_core::system_path;
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum AppManifestInspection {
-    Missing {
-        #[serde(rename = "ownerDirectory")]
-        owner_directory: String,
-    },
-    Invalid {
-        #[serde(rename = "ownerDirectory")]
-        owner_directory: String,
-        diagnostics: Vec<AppManifestDiagnostic>,
-    },
-    Ready {
-        #[serde(rename = "ownerDirectory")]
-        owner_directory: String,
-        #[serde(rename = "runtimeType")]
-        runtime_type: AppRuntimeType,
-        #[serde(rename = "viewportUrl")]
-        viewport_url: String,
-        #[serde(rename = "capabilityToken", skip_serializing_if = "Option::is_none")]
-        capability_token: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        process: Option<AppProcessDetails>,
-    },
-    Launching {
-        #[serde(rename = "ownerDirectory")]
-        owner_directory: String,
-        #[serde(rename = "runtimeType")]
-        runtime_type: AppRuntimeType,
-        phase: AppProcessPhase,
-        #[serde(rename = "browserUrl")]
-        browser_url: String,
-        process: AppProcessDetails,
-    },
-    Unavailable {
-        #[serde(rename = "ownerDirectory")]
-        owner_directory: String,
-        #[serde(rename = "runtimeType")]
-        runtime_type: AppRuntimeType,
-        reason: &'static str,
-        #[serde(rename = "browserUrl", skip_serializing_if = "Option::is_none")]
-        browser_url: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        process: Option<AppProcessDetails>,
-        #[serde(rename = "missingVariables", skip_serializing_if = "Vec::is_empty")]
-        missing_variables: Vec<MissingAppVariable>,
-        #[serde(rename = "variablesProblem", skip_serializing_if = "Option::is_none")]
-        variables_problem: Option<VariablesProblem>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppProcessDetails {
-    managed: bool,
-    has_setup: bool,
-    logs: AppProcessLogs,
-}
+use svode_runtime::apps::{
+    AppManifestInspection, AppOperations, AppProcessDetails, AppProcessLogs,
+};
+#[cfg(test)]
+use svode_runtime::{apps::MissingAppVariable, error::VariablesProblem};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,139 +35,140 @@ pub(crate) enum AppProcessControlAction {
     RerunSetup,
 }
 
-#[tauri::command]
-pub(crate) async fn app_manifest_inspect(
-    app: AppHandle,
-    webview: tauri::Webview,
-    settings_state: State<'_, AppSettingsState>,
-    source_state: State<'_, AppSourceState>,
-    process_state: State<'_, AppProcessState>,
-    project_path: String,
-    space_id: Option<String>,
-    owner_path: String,
-) -> Result<AppManifestInspection, AppError> {
-    let owner = resolve_app_owner(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
-    let owner_directory = system_path::user_facing_path(&owner.owner_path);
-    let Some(manifest) = read_and_validate_manifest(&owner.owner_path)? else {
-        process_state.remove_owner(&owner.project_path, &owner.owner_path);
-        clear_variable_usage(&app, &settings_state, &owner.owner_path).await;
-        return Ok(AppManifestInspection::Missing { owner_directory });
-    };
-    let runtime = match manifest {
-        Ok(runtime) => runtime,
-        Err(diagnostics) => {
+impl AppOperations for LocalRuntime<'_> {
+    async fn app_manifest_inspect(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        owner_path: String,
+    ) -> Result<AppManifestInspection, AppError> {
+        let app = self.app;
+        let settings_state = app.state::<AppSettingsState>();
+        let source_state = app.state::<AppSourceState>();
+        let process_state = app.state::<AppProcessState>();
+        let owner = resolve_app_owner(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
+        let owner_directory = system_path::user_facing_path(&owner.owner_path);
+        let Some(manifest) = read_and_validate_manifest(&owner.owner_path)? else {
             process_state.remove_owner(&owner.project_path, &owner.owner_path);
-            clear_variable_usage(&app, &settings_state, &owner.owner_path).await;
-            return Ok(AppManifestInspection::Invalid {
-                owner_directory,
-                diagnostics,
-            });
-        }
-    };
+            clear_variable_usage(app, &settings_state, &owner.owner_path).await;
+            return Ok(AppManifestInspection::Missing { owner_directory });
+        };
+        let runtime = match manifest {
+            Ok(runtime) => runtime,
+            Err(diagnostics) => {
+                process_state.remove_owner(&owner.project_path, &owner.owner_path);
+                clear_variable_usage(app, &settings_state, &owner.owner_path).await;
+                return Ok(AppManifestInspection::Invalid {
+                    owner_directory,
+                    diagnostics,
+                });
+            }
+        };
 
-    match runtime {
-        ValidatedRuntime::Url { url } => {
-            process_state.remove_owner(&owner.project_path, &owner.owner_path);
-            clear_variable_usage(&app, &settings_state, &owner.owner_path).await;
-            Ok(AppManifestInspection::Ready {
-                owner_directory,
-                runtime_type: AppRuntimeType::Url,
-                viewport_url: url,
-                capability_token: None,
-                process: None,
-            })
-        }
-        ValidatedRuntime::Process(runtime) => {
-            if let Some(snapshot) =
-                process_state.inspect_existing(&owner.project_path, &owner.owner_path, &runtime)
-            {
-                return Ok(process_inspection(owner_directory, runtime.url, snapshot));
-            }
-            let environment = resolve_runtime_environment(
-                &app,
-                &owner.project_path,
-                space_id.as_deref(),
-                &owner.owner_path,
-                &runtime,
-            )
-            .await?;
-            Ok(launch_inspection(
-                &process_state,
-                &owner,
-                owner_directory,
-                runtime,
-                environment,
-                LaunchRequest::InspectOrLaunch,
-            ))
-        }
-        ValidatedRuntime::Static { public_root, entry } => {
-            process_state.remove_owner(&owner.project_path, &owner.owner_path);
-            clear_variable_usage(&app, &settings_state, &owner.owner_path).await;
-            let declared_root = owner.owner_path.join(&public_root);
-            let root_metadata = fs::symlink_metadata(&declared_root);
-            if !matches!(root_metadata, Ok(ref metadata) if metadata.is_dir() && !metadata.file_type().is_symlink())
-            {
-                return Ok(AppManifestInspection::Unavailable {
+        match runtime {
+            ValidatedRuntime::Url { url } => {
+                process_state.remove_owner(&owner.project_path, &owner.owner_path);
+                clear_variable_usage(app, &settings_state, &owner.owner_path).await;
+                Ok(AppManifestInspection::Ready {
                     owner_directory,
-                    runtime_type: AppRuntimeType::Static,
-                    reason: "static_public_root_unavailable",
-                    browser_url: None,
+                    runtime_type: AppRuntimeType::Url,
+                    viewport_url: url,
+                    capability_token: None,
                     process: None,
-                    missing_variables: Vec::new(),
-                    variables_problem: None,
-                });
+                })
             }
-            let canonical_root = fs::canonicalize(&declared_root)?;
-            if !canonical_root.starts_with(&owner.owner_path) {
-                return Ok(AppManifestInspection::Invalid {
-                    owner_directory,
-                    diagnostics: vec![AppManifestDiagnostic {
-                        code: "path_escape",
-                        path: "runtime.publicRoot".to_string(),
-                        message: "publicRoot escapes the App owner directory".to_string(),
-                    }],
-                });
-            }
-            let declared_entry = canonical_root.join(&entry);
-            let entry_metadata = fs::symlink_metadata(&declared_entry);
-            if !matches!(entry_metadata, Ok(ref metadata) if metadata.is_file() && !metadata.file_type().is_symlink())
-            {
-                return Ok(AppManifestInspection::Unavailable {
-                    owner_directory,
-                    runtime_type: AppRuntimeType::Static,
-                    reason: "static_entry_unavailable",
-                    browser_url: None,
-                    process: None,
-                    missing_variables: Vec::new(),
-                    variables_problem: None,
-                });
-            }
-            let canonical_entry = fs::canonicalize(&declared_entry)?;
-            if !canonical_entry.starts_with(&canonical_root) {
-                return Ok(AppManifestInspection::Invalid {
-                    owner_directory,
-                    diagnostics: vec![AppManifestDiagnostic {
-                        code: "path_escape",
-                        path: "runtime.entry".to_string(),
-                        message: "entry escapes runtime.publicRoot".to_string(),
-                    }],
-                });
-            }
-            let (token, viewport_url) = source_state
-                .issue(
-                    canonical_root,
-                    owner.owner_path.join(APP_MANIFEST_NAME),
-                    &entry,
-                    webview.label(),
+            ValidatedRuntime::Process(runtime) => {
+                if let Some(snapshot) =
+                    process_state.inspect_existing(&owner.project_path, &owner.owner_path, &runtime)
+                {
+                    return Ok(process_inspection(owner_directory, runtime.url, snapshot));
+                }
+                let environment = resolve_runtime_environment(
+                    app,
+                    &owner.project_path,
+                    space_id.as_deref(),
+                    &owner.owner_path,
+                    &runtime,
                 )
                 .await?;
-            Ok(AppManifestInspection::Ready {
-                owner_directory,
-                runtime_type: AppRuntimeType::Static,
-                viewport_url,
-                capability_token: Some(token),
-                process: None,
-            })
+                Ok(launch_inspection(
+                    &process_state,
+                    &owner,
+                    owner_directory,
+                    runtime,
+                    environment,
+                    LaunchRequest::InspectOrLaunch,
+                ))
+            }
+            ValidatedRuntime::Static { public_root, entry } => {
+                process_state.remove_owner(&owner.project_path, &owner.owner_path);
+                clear_variable_usage(app, &settings_state, &owner.owner_path).await;
+                let declared_root = owner.owner_path.join(&public_root);
+                let root_metadata = fs::symlink_metadata(&declared_root);
+                if !matches!(root_metadata, Ok(ref metadata) if metadata.is_dir() && !metadata.file_type().is_symlink())
+                {
+                    return Ok(AppManifestInspection::Unavailable {
+                        owner_directory,
+                        runtime_type: AppRuntimeType::Static,
+                        reason: "static_public_root_unavailable",
+                        browser_url: None,
+                        process: None,
+                        missing_variables: Vec::new(),
+                        variables_problem: None,
+                    });
+                }
+                let canonical_root = fs::canonicalize(&declared_root)?;
+                if !canonical_root.starts_with(&owner.owner_path) {
+                    return Ok(AppManifestInspection::Invalid {
+                        owner_directory,
+                        diagnostics: vec![AppManifestDiagnostic {
+                            code: "path_escape",
+                            path: "runtime.publicRoot".to_string(),
+                            message: "publicRoot escapes the App owner directory".to_string(),
+                        }],
+                    });
+                }
+                let declared_entry = canonical_root.join(&entry);
+                let entry_metadata = fs::symlink_metadata(&declared_entry);
+                if !matches!(entry_metadata, Ok(ref metadata) if metadata.is_file() && !metadata.file_type().is_symlink())
+                {
+                    return Ok(AppManifestInspection::Unavailable {
+                        owner_directory,
+                        runtime_type: AppRuntimeType::Static,
+                        reason: "static_entry_unavailable",
+                        browser_url: None,
+                        process: None,
+                        missing_variables: Vec::new(),
+                        variables_problem: None,
+                    });
+                }
+                let canonical_entry = fs::canonicalize(&declared_entry)?;
+                if !canonical_entry.starts_with(&canonical_root) {
+                    return Ok(AppManifestInspection::Invalid {
+                        owner_directory,
+                        diagnostics: vec![AppManifestDiagnostic {
+                            code: "path_escape",
+                            path: "runtime.entry".to_string(),
+                            message: "entry escapes runtime.publicRoot".to_string(),
+                        }],
+                    });
+                }
+                let (token, viewport_url) = source_state
+                    .issue(
+                        canonical_root,
+                        owner.owner_path.join(APP_MANIFEST_NAME),
+                        &entry,
+                        self.webview_label,
+                    )
+                    .await?;
+                Ok(AppManifestInspection::Ready {
+                    owner_directory,
+                    runtime_type: AppRuntimeType::Static,
+                    viewport_url,
+                    capability_token: Some(token),
+                    process: None,
+                })
+            }
         }
     }
 }
