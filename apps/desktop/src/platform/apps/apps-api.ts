@@ -7,6 +7,7 @@ import {
 import { invokeCommand } from "@/platform/native/invoke";
 import { listen } from "@/platform/native/events";
 import { invokeRuntime } from "@/platform/runtime/client";
+export { listenAppVariablesChanged } from "@/platform/settings/app-variables-api";
 import type {
   VariableOwnerDto,
   VariablesProblemDto,
@@ -179,12 +180,6 @@ export function listenAppSourceChanges(
   return listen<{ capabilityToken: string }>("app:source-changed", (event) => {
     if (event.payload.capabilityToken === capabilityToken) onChange();
   });
-}
-
-export function listenAppVariablesChanged(
-  onChange: () => void,
-): Promise<() => void> {
-  return listen<void>("app-settings:variables-changed", () => onChange());
 }
 
 interface AppProcessChangedDto {

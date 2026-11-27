@@ -671,7 +671,7 @@ mod tests {
         let operation = tokio::spawn({
             let state = Arc::clone(state);
             async move {
-                crate::commands::app_variables::run_locked(&state, move || {
+                crate::space::app_variables::run_locked(&state, move || {
                     Service::new(&secrets)
                         .catalog(&owner)
                         .map(|catalog| catalog.entries.len())

@@ -1,106 +1,100 @@
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use crate::runtime::LocalRuntime;
 use svode_core::storage::s3::{AgentConfig, SecretBindings};
-use tauri::{AppHandle, Manager, State};
+use svode_runtime::storage::{S3BindingOperations, S3BindingState};
+use tauri::{AppHandle, Manager};
 
 use crate::AppError;
-use crate::commands::app_variables::run_locked;
 use crate::index::IndexState;
+use crate::space::app_variables::run_locked;
 use crate::space::settings::AppSettingsState;
 use crate::space::types::AssetsS3Config;
 use svode_core::variables::DeviceSecretStore;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct S3BindingState {
-    bindings: Option<SecretBindings>,
-    ready: bool,
-    error: Option<String>,
-}
-
-#[tauri::command]
-pub(crate) async fn get_s3_bindings(
-    project_path: String,
-    space_id: Option<String>,
-    index_state: State<'_, IndexState>,
-    state: State<'_, AppSettingsState>,
-) -> Result<S3BindingState, AppError> {
-    let scope = super::scope::resolve_effective_storage_scope(
-        &index_state,
-        Path::new(&project_path),
-        space_id.as_deref(),
-    )
-    .await?;
-    run_locked(&state, move || {
-        let config = scope
-            .config
-            .s3
-            .as_ref()
-            .ok_or_else(|| AppError::Storage(svode_core::storage::s3::SETUP_REQUIRED.into()))
-            .and_then(|target| {
-                AgentConfig::read_for_target(&scope.repo_dir, target).map_err(AppError::Storage)
-            });
-        let (bindings, result) = match config {
-            Ok(config) => (
-                Some(config.bindings.clone()),
-                config.resolve().map(|_| ()).map_err(AppError::Storage),
-            ),
-            Err(error) => (None, Err(error)),
-        };
-        Ok(S3BindingState {
-            bindings,
-            ready: result.is_ok(),
-            error: result.err().map(|e| e.to_string()),
-        })
-    })
-    .await
-}
-
-#[tauri::command]
-pub(crate) async fn check_s3_bindings(
-    app: AppHandle,
-    project_path: String,
-    space_id: Option<String>,
-    target: AssetsS3Config,
-    bindings: SecretBindings,
-    index_state: State<'_, IndexState>,
-    state: State<'_, AppSettingsState>,
-) -> Result<bool, AppError> {
-    let scope = super::scope::resolve_effective_storage_scope(
-        &index_state,
-        Path::new(&project_path),
-        space_id.as_deref(),
-    )
-    .await?;
-    if scope.inherited_from_project {
-        return Err(AppError::StrategyInherited);
-    }
-    let catalog_dir = catalog_dir(&app)?;
-    let draft_target = target.clone();
-    let credentials = run_locked(&state, move || {
-        let secrets = DeviceSecretStore::new(&catalog_dir);
-        AgentConfig::prepare(
-            &catalog_dir,
+impl S3BindingOperations for LocalRuntime<'_> {
+    async fn get_s3_bindings(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<S3BindingState, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        let state = self.app.state::<AppSettingsState>();
+        let scope = super::scope::resolve_effective_storage_scope(
+            &index_state,
             Path::new(&project_path),
             space_id.as_deref(),
-            &draft_target,
-            bindings,
-            &secrets,
         )
-        .and_then(|config| config.resolve_with_store(&secrets))
-        .map_err(AppError::Storage)
-    })
-    .await?;
-    svode_core::storage::s3::check_connection(
-        &target.endpoint,
-        &target.bucket,
-        &target.region,
-        &credentials,
-    )
-    .await
-    .map_err(AppError::Storage)?;
-    Ok(true)
+        .await?;
+        run_locked(&state, move || {
+            let config = scope
+                .config
+                .s3
+                .as_ref()
+                .ok_or_else(|| AppError::Storage(svode_core::storage::s3::SETUP_REQUIRED.into()))
+                .and_then(|target| {
+                    AgentConfig::read_for_target(&scope.repo_dir, target).map_err(AppError::Storage)
+                });
+            let (bindings, result) = match config {
+                Ok(config) => (
+                    Some(config.bindings.clone()),
+                    config.resolve().map(|_| ()).map_err(AppError::Storage),
+                ),
+                Err(error) => (None, Err(error)),
+            };
+            Ok(S3BindingState {
+                bindings,
+                ready: result.is_ok(),
+                error: result.err().map(|e| e.to_string()),
+            })
+        })
+        .await
+    }
+
+    async fn check_s3_bindings(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        target: AssetsS3Config,
+        bindings: SecretBindings,
+    ) -> Result<bool, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        let state = self.app.state::<AppSettingsState>();
+        let scope = super::scope::resolve_effective_storage_scope(
+            &index_state,
+            Path::new(&project_path),
+            space_id.as_deref(),
+        )
+        .await?;
+        if scope.inherited_from_project {
+            return Err(AppError::StrategyInherited);
+        }
+        let catalog_dir = catalog_dir(self.app)?;
+        let draft_target = target.clone();
+        let credentials = run_locked(&state, move || {
+            let secrets = DeviceSecretStore::new(&catalog_dir);
+            AgentConfig::prepare(
+                &catalog_dir,
+                Path::new(&project_path),
+                space_id.as_deref(),
+                &draft_target,
+                bindings,
+                &secrets,
+            )
+            .and_then(|config| config.resolve_with_store(&secrets))
+            .map_err(AppError::Storage)
+        })
+        .await?;
+        svode_core::storage::s3::check_connection(
+            &target.endpoint,
+            &target.bucket,
+            &target.region,
+            &credentials,
+        )
+        .await
+        .map_err(AppError::Storage)?;
+        Ok(true)
+    }
 }
 
 pub(crate) fn catalog_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
@@ -112,13 +106,12 @@ pub(crate) fn catalog_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::app_variables::{
-        self, AppVariableKind, AppVariableOwnerContext, SecretStore, VariableScope,
-    };
+    use crate::space::app_variables::{self, AppVariableOwnerContext, SecretStore, VariableScope};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use svode_core::variables::{
-        self as variables, Mode, Owner, Save, Service, SourceOwner, SourceReference,
+        self as variables, Kind as AppVariableKind, Mode, Owner, Save, Service, SourceOwner,
+        SourceReference,
     };
 
     #[derive(Default)]

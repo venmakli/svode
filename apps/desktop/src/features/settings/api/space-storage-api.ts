@@ -123,13 +123,6 @@ export interface LfsPolicyDiagnostic {
   lfsDeclaration: LfsDeclarationState | null;
 }
 
-interface SettingsEvent<T> {
-  payload: T;
-}
-
-type SettingsEventCallback<T> = (event: SettingsEvent<T>) => void;
-type SettingsUnlistenFn = () => void;
-
 export function getS3Bindings(input: SpacePoolInput): Promise<S3BindingState> {
   return getPlatformS3Bindings(input);
 }
@@ -179,7 +172,8 @@ export function applyAssetsStrategy(
 }
 
 export function listenLfsStateChanged(
-  handler: SettingsEventCallback<LfsStateChangedEvent>,
-): Promise<SettingsUnlistenFn> {
-  return listenPlatformLfsStateChanged(handler);
+  projectPath: string,
+  handler: (event: LfsStateChangedEvent) => void,
+): Promise<() => void> {
+  return listenPlatformLfsStateChanged(projectPath, handler);
 }

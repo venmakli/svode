@@ -7,8 +7,11 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act, useLayoutEffect, useState } from "react";
 import { JSDOM } from "jsdom";
-import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
-import { emit } from "@/platform/native/events";
+import {
+  clearNativeMocks,
+  emitNativeTestEvent as emit,
+  mockNativeIpc,
+} from "@/platform/native/testing";
 import type {
   AppVariableEntry,
   AppVariablesCatalog,

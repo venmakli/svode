@@ -1,16 +1,26 @@
 use crate::AppError;
+use crate::runtime::RuntimeSignals;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use svode_core::apps::environment;
 use svode_core::variables::{
-    self as core, Context, Owner, Service, SourceOwner, SourceReference, Unresolved,
+    self as core, Owner, Service, SourceOwner, SourceReference, Unresolved,
 };
 use svode_runtime::apps::MissingAppVariable;
+use svode_runtime::signals::{Signal, VariablesChange};
 
 pub(crate) mod mutations;
+mod operations;
 mod registry;
-pub(crate) use core::{Kind as AppVariableKind, SecretStore};
+
+use crate::space::settings::AppSettingsState;
+pub(crate) use core::SecretStore;
+pub(crate) use svode_runtime::variables::VariableScope;
+use svode_runtime::variables::{
+    AppVariableEntry, AppVariableReference, AppVariableUsage, AppVariablesCatalog, CatalogOwner,
+};
+use tauri::{AppHandle, Manager};
 
 pub(crate) fn storage_error(error: core::Error) -> AppError {
     AppError::Storage(error.to_string())
@@ -22,35 +32,6 @@ pub(crate) fn problem_error(failure: impl Into<core::Failure>, owner: SourceOwne
     AppError::VariablesProblem(VariablesProblem::new(failure.into(), owner))
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct VariableScope {
-    pub project_path: String,
-    pub space_id: Option<String>,
-}
-impl VariableScope {
-    pub fn context(&self, config: &Path) -> Result<Context, core::Failure> {
-        Context::new(
-            Path::new(&self.project_path),
-            self.space_id.as_deref(),
-            config,
-        )
-    }
-    pub fn owner(&self) -> SourceOwner {
-        self.space_id
-            .as_ref()
-            .map(|id| SourceOwner::Space { id: id.clone() })
-            .unwrap_or(SourceOwner::Project)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppVariableContextInput {
-    pub project_path: String,
-    pub space_id: Option<String>,
-    pub owner_path: String,
-}
 #[derive(Debug, Clone)]
 pub(crate) struct AppVariableOwnerContext {
     pub scope: VariableScope,
@@ -58,54 +39,6 @@ pub(crate) struct AppVariableOwnerContext {
     pub owner_directory: String,
     pub references: Vec<String>,
 }
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppVariableUsage {
-    pub owner_directory: String,
-    pub reference_name: String,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppVariableEntry {
-    #[serde(flatten)]
-    pub entry: core::Entry,
-    pub source: SourceReference,
-    pub revision: core::Revision,
-    pub owner_label: String,
-    pub collision: bool,
-    pub inherited: bool,
-    pub used_in: Vec<AppVariableUsage>,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppVariableReference {
-    pub reference_name: String,
-    pub entry_name: String,
-    pub source: SourceReference,
-    pub explicit: bool,
-    pub resolved: bool,
-    pub kind: Option<AppVariableKind>,
-    pub error: Option<String>,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CatalogOwner {
-    pub owner: SourceOwner,
-    pub label: String,
-    pub revision: Option<core::Revision>,
-    pub problem: Option<VariablesProblem>,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppVariablesCatalog {
-    pub entries: Vec<AppVariableEntry>,
-    pub owners: Vec<CatalogOwner>,
-    pub default_owner: SourceOwner,
-    pub binding_revision: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<Vec<AppVariableReference>>,
-}
-
 /// What Variables give a process App before it starts.
 #[derive(Debug)]
 pub(crate) enum AppEnvironment {
@@ -563,3 +496,28 @@ fn s3_usage(
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) async fn run_locked<T: Send + 'static>(
+    state: &AppSettingsState,
+    operation: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    let lock = state.operation_lock();
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| AppError::General("app settings mutex poisoned".into()))?;
+        operation()
+    })
+    .await
+    .map_err(|_| AppError::General("App variables task failed".into()))?
+}
+fn config_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
+    app.path()
+        .app_config_dir()
+        .map_err(|e| AppError::General(e.to_string()))
+}
+
+pub(crate) fn publish_variables_changed(app: &AppHandle) {
+    app.state::<RuntimeSignals>()
+        .publish(&Signal::variables(VariablesChange::Unspecified(())));
+}

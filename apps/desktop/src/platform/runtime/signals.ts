@@ -1,5 +1,8 @@
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
-import type { SpaceStatusDto } from "@/platform/space/space-types";
+import type {
+  LfsStateChangedEventDto,
+  SpaceStatusDto,
+} from "@/platform/space/space-types";
 import type {
   PublicationStatusDto,
   SyncResultDto,
@@ -115,7 +118,23 @@ export type ProjectGitSignal = ProjectGitOutcome & {
   payload: { projectPath: string };
 };
 
+type VariablesChangeSignal =
+  | null
+  | { ownerPath: string }
+  | {
+      ownerPath: string;
+      names: string[];
+      revision: string;
+      portableChanged: boolean;
+    };
+
 type RuntimeSignal =
+  | { name: "app-settings:variables-changed"; payload: VariablesChangeSignal }
+  | {
+      name: "space:assets_changed";
+      payload: { projectPath: string; space: string };
+    }
+  | { name: "space:lfs_state_changed"; payload: LfsStateChangedEventDto }
   | ProjectGitSignal
   | { name: "git-identity:global-changed"; payload: null }
   | { name: "git:committed"; payload: { spacePath: string; repoPath: string } }

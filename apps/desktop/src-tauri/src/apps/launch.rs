@@ -4,15 +4,15 @@
 
 use std::path::Path;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::AppProcessState;
 use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use crate::AppError;
-use crate::commands::app_variables::{APP_VARIABLES_CHANGED_EVENT, run_locked};
 use crate::space::app_variables::{
     AppEnvironment, AppVariableOwnerContext, VariableScope, VariablesProblem, resolve_environment,
 };
+use crate::space::app_variables::{publish_variables_changed, run_locked};
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::AppProcessRuntime;
 use svode_core::system_path;
@@ -114,7 +114,7 @@ pub(crate) async fn resolve_runtime_environment(
     })
     .await?;
     if resolved.usage_changed {
-        let _ = app.emit(APP_VARIABLES_CHANGED_EVENT, ());
+        publish_variables_changed(app);
     }
     Ok(resolved.environment)
 }

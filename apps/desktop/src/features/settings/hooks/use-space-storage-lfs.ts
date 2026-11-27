@@ -50,11 +50,19 @@ export function useSpaceStorageLfs({
   const lfsRemoteDiagnosticInFlightRef = useRef(false);
   const ownerKey = JSON.stringify([open, projectPath, currentSpaceId]);
   const ownerKeyRef = useRef(ownerKey);
+  const stateInterestRef = useRef<Promise<void> | undefined>(undefined);
   const stateReadRef = useRef(0);
   ownerKeyRef.current = ownerKey;
 
   const loadLfsState = useCallback(async () => {
-    if (!projectPath) return;
+    const interest = stateInterestRef.current;
+    if (!projectPath || !interest) return;
+    await interest;
+    if (
+      stateInterestRef.current !== interest ||
+      ownerKeyRef.current !== ownerKey
+    )
+      return;
     const request = ++stateReadRef.current;
     try {
       const status = await getLfsStatus({
@@ -98,8 +106,7 @@ export function useSpaceStorageLfs({
   useEffect(() => {
     if (!open) return;
     void loadLfsAvailability();
-    void loadLfsState();
-  }, [open, loadLfsAvailability, loadLfsState]);
+  }, [open, loadLfsAvailability]);
 
   const runLfsRemoteDiagnostic = useCallback(
     async (promptForAuth: boolean) => {
@@ -150,26 +157,33 @@ export function useSpaceStorageLfs({
     if (!open || !projectPath) return;
     let unlisten: (() => void) | null = null;
     let cancelled = false;
-    listenLfsStateChanged((event) => {
-      if (cancelled) return;
-      if (event.payload.projectPath !== projectPath) return;
-      if ((event.payload.spaceId ?? null) !== currentSpaceId) return;
-      const nextState = event.payload.state;
+    stateInterestRef.current = listenLfsStateChanged(projectPath, (event) => {
+      if (cancelled || (event.spaceId ?? null) !== currentSpaceId) return;
+      stateReadRef.current += 1;
+      const nextState = event.state;
       setLfsState(nextState);
-      setLfsMissing(event.payload.missing);
-      setLfsUnsent(event.payload.unsent ?? null);
+      setLfsMissing(event.missing);
+      setLfsUnsent(event.unsent ?? null);
       setLfsRemoteDiagnostic((current) =>
         current && current.state !== nextState ? null : current,
       );
-    }).then((nextUnlisten) => {
-      if (cancelled) nextUnlisten();
-      else unlisten = nextUnlisten;
-    });
+    })
+      .then((nextUnlisten) => {
+        if (cancelled) nextUnlisten();
+        else unlisten = nextUnlisten;
+      })
+      .catch((error) => {
+        if (!cancelled)
+          console.warn("Failed to subscribe to LFS state:", error);
+      });
+    void loadLfsState();
     return () => {
       cancelled = true;
+      stateInterestRef.current = undefined;
+      stateReadRef.current += 1;
       if (unlisten) unlisten();
     };
-  }, [open, projectPath, currentSpaceId]);
+  }, [open, projectPath, currentSpaceId, loadLfsState]);
 
   const repairLfs = useCallback(async () => {
     if (!projectPath || lfsRepairInFlight) return;

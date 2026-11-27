@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
+use svode_runtime::storage::Asset;
 use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::error::AppError;
@@ -18,18 +19,6 @@ pub struct UploadResult {
     pub file_name: String,
     pub size_bytes: u64,
     pub mime: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Asset {
-    pub id: String,
-    pub rel_path: String,
-    pub file_name: String,
-    pub document_id: Option<String>,
-    pub mime: Option<String>,
-    pub size_bytes: Option<i64>,
-    pub created_at: String,
 }
 
 /// Sanitize a filename so it can safely be joined under `.assets/`.

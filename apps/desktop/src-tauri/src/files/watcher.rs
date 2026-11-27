@@ -24,8 +24,8 @@ use svode_core::page::nonce::WriteNonceRegistry;
 use svode_core::routines::parser as routine_parser;
 use svode_core::system_path::{user_facing_path, user_facing_path_str};
 use svode_runtime::signals::{
-    AgentContextInvalidation, AttachmentChange, AttachmentInvalidationKind,
-    AttachmentsInvalidationPayload, FileChange, FileSignal, Signal,
+    AgentContextInvalidation, AssetsChange, AttachmentChange, AttachmentInvalidationKind,
+    AttachmentsInvalidationPayload, FileChange, FileSignal, Signal, StorageSignal, VariablesChange,
 };
 
 struct WatcherHandle {
@@ -444,10 +444,8 @@ fn process_published_events(
         }
     }
     for owner_path in variable_owners {
-        let _ = app.emit(
-            crate::commands::app_variables::APP_VARIABLES_CHANGED_EVENT,
-            serde_json::json!({ "ownerPath": owner_path }),
-        );
+        app.state::<RuntimeSignals>()
+            .publish(&Signal::variables(VariablesChange::Owner { owner_path }));
     }
     if any_dirty || system_changed {
         crate::git::auto_versions::touched(app, space_root);
@@ -460,10 +458,13 @@ fn process_published_events(
             }));
     }
     if any_assets_changed {
-        let _ = app.emit(
-            "space:assets_changed",
-            serde_json::json!({ "space": space }),
-        );
+        app.state::<RuntimeSignals>()
+            .publish(&Signal::Storage(StorageSignal::AssetsChanged(
+                AssetsChange {
+                    project_path: user_facing_path(&project()),
+                    space: space.to_owned(),
+                },
+            )));
     }
     if !agent_context_paths.is_empty() {
         let paths = agent_context_paths.into_iter().collect::<Vec<_>>();

@@ -1,5 +1,5 @@
-import { listen, type UnlistenFn } from "@/platform/native/events";
-import { invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 
 export type AppVariableKindDto = "variable" | "secret";
 export type VariableModeDto = "local" | "git";
@@ -149,31 +149,30 @@ export function toVariablesProblemDto(error: unknown): VariablesProblemDto {
   };
 }
 
-const APP_VARIABLES_CHANGED_EVENT = "app-settings:variables-changed";
 export function getAppVariables(
   context?: AppVariablesContextDto,
   scope?: VariableScopeDto,
   includeGlobal = false,
 ): Promise<AppVariablesCatalogDto> {
-  return invokeCommand("get_app_variables", { context, scope, includeGlobal });
+  return invokeRuntime("get_app_variables", { context, scope, includeGlobal });
 }
 export function upsertAppVariable(
   input: SaveVariableInputDto & { scope?: VariableScopeDto },
 ): Promise<VariableMutationResultDto> {
-  return invokeCommand("upsert_app_variable", { input });
+  return invokeRuntime("upsert_app_variable", { input });
 }
 export function removeAppVariable(input: {
   source: VariableSourceDto;
   scope?: VariableScopeDto;
   revision: string;
 }): Promise<VariableMutationResultDto> {
-  return invokeCommand("remove_app_variable", { input });
+  return invokeRuntime("remove_app_variable", { input });
 }
 export function recoverAppVariables(
   source: VariableOwnerDto,
   scope?: VariableScopeDto,
 ): Promise<VariableRecoveryResultDto> {
-  return invokeCommand("recover_app_variables", { source, scope });
+  return invokeRuntime("recover_app_variables", { source, scope });
 }
 export function setAppVariableBinding(input: {
   context: AppVariablesContextDto;
@@ -181,7 +180,7 @@ export function setAppVariableBinding(input: {
   source: VariableSourceDto | null;
   revision: string;
 }): Promise<void> {
-  return invokeCommand("set_app_variable_binding", { input });
+  return invokeRuntime("set_app_variable_binding", { input });
 }
 // The device store of Secret values; `file` is set only while the secrets
 // file is the active store.
@@ -190,10 +189,12 @@ export interface SecretStoreLocationDto {
   file: string | null;
 }
 export function getSecretStore(): Promise<SecretStoreLocationDto> {
-  return invokeCommand("get_secret_store");
+  return invokeRuntime("get_secret_store");
 }
 export function listenAppVariablesChanged(
   handler: () => void,
-): Promise<UnlistenFn> {
-  return listen<unknown>(APP_VARIABLES_CHANGED_EVENT, handler);
+): Promise<() => void> {
+  return listenScopedSignal({ kind: "host" }, (signal) => {
+    if (signal.name === "app-settings:variables-changed") handler();
+  });
 }

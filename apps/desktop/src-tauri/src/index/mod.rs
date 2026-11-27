@@ -8,11 +8,13 @@ mod retention;
 pub mod service;
 pub mod update;
 
+use crate::runtime::RuntimeSignals;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
+use svode_runtime::signals::{LfsStateChange, Signal, StorageSignal};
+use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 
 use crate::error::AppError;
@@ -155,33 +157,27 @@ impl IndexState {
     /// running download keeps its state, missing files stay listed) and
     /// emit `space:lfs_state_changed`.
     pub async fn set_lfs_state_with(&self, app: &AppHandle, key: &IndexKey, state: LfsState) {
-        let status = {
-            let mut map = self.lfs_states.lock().await;
-            let previous = map.get(key).cloned().unwrap_or_default();
-            let status = LfsStatus {
-                unsent: previous.unsent.clone(),
-                ..previous.probed(state)
-            };
-            map.insert(key.clone(), status.clone());
-            status
+        let mut map = self.lfs_states.lock().await;
+        let previous = map.get(key).cloned().unwrap_or_default();
+        let status = LfsStatus {
+            unsent: previous.unsent.clone(),
+            ..previous.probed(state)
         };
-        self.emit_lfs_status(app, key, &status);
+        map.insert(key.clone(), status.clone());
+        Self::publish_lfs_status(app, key, status);
     }
 
     /// Cache the LFS status a download gave `key`, with the send queue it
     /// does not change, and emit `space:lfs_state_changed`. All setters
     /// emit, so the frontend never misses a transition.
     pub async fn set_lfs_status(&self, app: &AppHandle, key: &IndexKey, status: LfsStatus) {
-        let status = {
-            let mut map = self.lfs_states.lock().await;
-            let status = LfsStatus {
-                unsent: map.get(key).and_then(|previous| previous.unsent.clone()),
-                ..status
-            };
-            map.insert(key.clone(), status.clone());
-            status
+        let mut map = self.lfs_states.lock().await;
+        let status = LfsStatus {
+            unsent: map.get(key).and_then(|previous| previous.unsent.clone()),
+            ..status
         };
-        self.emit_lfs_status(app, key, &status);
+        map.insert(key.clone(), status.clone());
+        Self::publish_lfs_status(app, key, status);
     }
 
     /// Cache the send queue of the repository of `key` (DF-377 R5) and emit
@@ -193,32 +189,28 @@ impl IndexState {
         unsent: Option<LfsUnsent>,
         always: bool,
     ) {
-        let status = {
-            let mut map = self.lfs_states.lock().await;
-            let previous = map.get(key).cloned().unwrap_or_default();
-            if previous.unsent == unsent && !always {
-                return;
-            }
-            let status = LfsStatus { unsent, ..previous };
-            map.insert(key.clone(), status.clone());
-            status
-        };
-        self.emit_lfs_status(app, key, &status);
+        let mut map = self.lfs_states.lock().await;
+        let previous = map.get(key).cloned().unwrap_or_default();
+        if previous.unsent == unsent && !always {
+            return;
+        }
+        let status = LfsStatus { unsent, ..previous };
+        map.insert(key.clone(), status.clone());
+        Self::publish_lfs_status(app, key, status);
     }
 
-    fn emit_lfs_status(&self, app: &AppHandle, key: &IndexKey, status: &LfsStatus) {
+    // The caller holds the LFS state lock so a newer snapshot cannot be published first.
+    fn publish_lfs_status(app: &AppHandle, key: &IndexKey, status: LfsStatus) {
         let project_path = system_path::user_facing_path(key.project());
         let space_id = Self::space_id_for_key(key);
-        let _ = app.emit(
-            "space:lfs_state_changed",
-            serde_json::json!({
-                "projectPath": project_path,
-                "spaceId": space_id,
-                "state": status.state,
-                "missing": status.missing,
-                "unsent": status.unsent,
-            }),
-        );
+        app.state::<RuntimeSignals>()
+            .publish(&Signal::Storage(StorageSignal::LfsStateChanged(
+                LfsStateChange {
+                    project_path,
+                    space_id,
+                    status,
+                },
+            )));
     }
 
     pub(crate) fn lfs_downloads(&self) -> &LfsDownloads {

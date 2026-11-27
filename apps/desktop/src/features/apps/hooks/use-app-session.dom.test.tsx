@@ -197,21 +197,23 @@ test("an App blocked by Variables is checked again without loading after a possi
     await render(false);
     await resolveLast(variablesBlocked("unreadable_app_variables"));
     expect(variablesListeners.size).toBe(1);
+    expect(inspections.length).toBe(2);
+    await resolveLast(variablesBlocked("unreadable_app_variables"));
 
     // Return to the window.
     await act(async () => {
       dom.window.dispatchEvent(new dom.window.Event("focus"));
     });
-    expect(inspections.length).toBe(2);
+    expect(inspections.length).toBe(3);
     expect(text()).toBe("unavailable");
     await resolveLast(variablesBlocked("unreadable_app_variables"));
     expect(text()).toBe("unavailable");
 
     // Closing the Variables window of this App.
     await render(true);
-    expect(inspections.length).toBe(2);
-    await render(false);
     expect(inspections.length).toBe(3);
+    await render(false);
+    expect(inspections.length).toBe(4);
     expect(text()).toBe("unavailable");
     await resolveLast(variablesBlocked("missing_app_variables"));
 
@@ -222,15 +224,15 @@ test("an App blocked by Variables is checked again without loading after a possi
     await act(async () => {
       dom.window.dispatchEvent(new dom.window.Event("focus"));
     });
-    expect(inspections.length).toBe(5);
+    expect(inspections.length).toBe(6);
     expect(text()).toBe("unavailable");
     await act(async () => {
-      inspections[4]!.resolve(processReady());
+      inspections[5]!.resolve(processReady());
       await Promise.resolve();
     });
     expect(text()).toBe("ready:http://127.0.0.1:43000");
     await act(async () => {
-      inspections[3]!.resolve(variablesBlocked("missing_app_variables"));
+      inspections[4]!.resolve(variablesBlocked("missing_app_variables"));
       await Promise.resolve();
     });
     expect(text()).toBe("ready:http://127.0.0.1:43000");
@@ -369,7 +371,11 @@ function variablesBlocked(
             file: "/library/settings.json",
           },
         }
-      : { missingVariables: [{ referenceName: "API_URL", entryName: "API_URL" }] }),
+      : {
+          missingVariables: [
+            { referenceName: "API_URL", entryName: "API_URL" },
+          ],
+        }),
   };
 }
 

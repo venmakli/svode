@@ -1,4 +1,3 @@
-pub mod app_variables;
 pub mod files;
 pub mod greet;
 pub(crate) mod ordered;

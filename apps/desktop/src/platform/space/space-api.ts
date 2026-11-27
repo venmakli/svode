@@ -9,22 +9,17 @@ import { invokeCommand } from "@/platform/native/invoke";
 import { invokeRuntime, openRuntimeStream } from "@/platform/runtime/client";
 import type { CloneProgressDto } from "@/platform/git/git-types";
 import { listenCurrentAppWindowEvent } from "@/platform/native/window";
-import {
-  listen,
-  type EventCallback,
-  type UnlistenFn,
-} from "@/platform/native/events";
+import { listen, type UnlistenFn } from "@/platform/native/events";
 import type {
   AssetsS3ConfigDto,
   AssetsStrategyDto,
   BinaryRoutingConfigDto,
   EffectiveAssetsConfigDto,
   LfsPolicyDiagnosticDto,
-  LfsMissingDto,
+  LfsStateChangedEventDto,
   LfsRemoteDiagnosticDto,
   LfsStateDto,
   LfsStatusDto,
-  LfsUnsentDto,
   EnterProjectResultDto,
   ProjectWindowRequestDto,
   SpaceDirtyEventDto,
@@ -80,14 +75,6 @@ export interface StrategyWarningDto {
 
 export interface SetAssetsStrategyResultDto {
   warnings: StrategyWarningDto[];
-}
-
-export interface LfsStateChangedEventDto {
-  projectPath: string;
-  spaceId: string | null;
-  state: LfsStateDto;
-  missing: LfsMissingDto | null;
-  unsent: LfsUnsentDto | null;
 }
 
 export type SpaceFileEventName =
@@ -254,58 +241,58 @@ export function ensureAssetsScope(spacePath: string): Promise<void> {
 }
 
 export function countLocalFiles(input: SpacePoolInputDto): Promise<number> {
-  return invokeCommand<number>("count_local_files", input);
+  return invokeRuntime<number>("count_local_files", input);
 }
 
 export function getS3Bindings(
   input: SpacePoolInputDto,
 ): Promise<S3BindingStateDto> {
-  return invokeCommand("get_s3_bindings", input);
+  return invokeRuntime("get_s3_bindings", input);
 }
 
 export function hasS3Credentials(input: SpacePoolInputDto): Promise<boolean> {
-  return invokeCommand<boolean>("has_s3_credentials", input);
+  return invokeRuntime<boolean>("has_s3_credentials", input);
 }
 
 export function getAssetsConfig(
   input: SpacePoolInputDto,
 ): Promise<EffectiveAssetsConfigDto> {
-  return invokeCommand<EffectiveAssetsConfigDto>("get_assets_config", input);
+  return invokeRuntime<EffectiveAssetsConfigDto>("get_assets_config", input);
 }
 
 export function checkS3Bindings(
   input: CheckS3BindingsInputDto,
 ): Promise<boolean> {
-  return invokeCommand<boolean>("check_s3_bindings", input);
+  return invokeRuntime<boolean>("check_s3_bindings", input);
 }
 
 export function applyAssetsStrategy(
   input: SetAssetsStrategyInputDto,
 ): Promise<SetAssetsStrategyResultDto> {
-  return invokeCommand<SetAssetsStrategyResultDto>(
+  return invokeRuntime<SetAssetsStrategyResultDto>(
     "set_assets_strategy",
     input,
   );
 }
 
 export function getLfsStatus(input: SpacePoolInputDto): Promise<LfsStatusDto> {
-  return invokeCommand<LfsStatusDto>("get_lfs_status", input);
+  return invokeRuntime<LfsStatusDto>("get_lfs_status", input);
 }
 
 export function diagnoseLfsRemote(
   input: SpacePoolInputDto,
 ): Promise<LfsRemoteDiagnosticDto> {
-  return invokeCommand<LfsRemoteDiagnosticDto>("diagnose_lfs_remote", input);
+  return invokeRuntime<LfsRemoteDiagnosticDto>("diagnose_lfs_remote", input);
 }
 
 export function diagnoseLfsPolicy(
   input: SpacePoolInputDto,
 ): Promise<LfsPolicyDiagnosticDto> {
-  return invokeCommand<LfsPolicyDiagnosticDto>("diagnose_lfs_policy", input);
+  return invokeRuntime<LfsPolicyDiagnosticDto>("diagnose_lfs_policy", input);
 }
 
 export function repairLfs(input: SpacePoolInputDto): Promise<LfsStateDto> {
-  return invokeCommand<LfsStateDto>("repair_lfs", input);
+  return invokeRuntime<LfsStateDto>("repair_lfs", input);
 }
 
 /**
@@ -313,13 +300,20 @@ export function repairLfs(input: SpacePoolInputDto): Promise<LfsStateDto> {
  * `space:lfs_state_changed`, for the files a previous run left unsent.
  */
 export function refreshLfsUnsent(projectPath: string): Promise<void> {
-  return invokeCommand<void>("refresh_lfs_unsent", { projectPath });
+  return invokeRuntime<void>("refresh_lfs_unsent", { projectPath });
 }
 
 export function listenLfsStateChanged(
-  handler: EventCallback<LfsStateChangedEventDto>,
+  project: string,
+  handler: (payload: LfsStateChangedEventDto) => void,
 ): Promise<UnlistenFn> {
-  return listen<LfsStateChangedEventDto>("space:lfs_state_changed", handler);
+  return listenScopedSignal({ kind: "project", project }, (signal) => {
+    if (
+      signal.name === "space:lfs_state_changed" &&
+      signal.payload.projectPath === project
+    )
+      handler(signal.payload);
+  });
 }
 
 export interface CreateSpaceInput {

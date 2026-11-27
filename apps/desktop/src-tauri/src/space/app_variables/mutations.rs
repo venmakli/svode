@@ -1,6 +1,5 @@
 use crate::git::{GitState, require_cli};
 use crate::{AppError, space::types::SpaceGitType};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
@@ -11,30 +10,10 @@ use svode_core::git::autocommit::{
 };
 use svode_core::git::{autocommit, ops};
 use svode_core::variables::{Change, Owner};
+use svode_runtime::variables::VariableGitOutcome;
 
 const CONFIG_MESSAGE: &str = "Update variables";
 const POINTER_MESSAGE: &str = "Update space pointer";
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct VariableGitOutcome {
-    pub owner_path: PathBuf,
-    pub config: ExactPathPersistenceOutcome,
-    pub root_pointer: Option<ExactPathPersistenceOutcome>,
-}
-
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct VariableMutationResult {
-    pub effects: Vec<VariableGitOutcome>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct VariableRecoveryResult {
-    pub completed: bool,
-    pub effects: Vec<VariableGitOutcome>,
-}
 
 pub(crate) struct Mutation {
     pub change: Option<Change>,

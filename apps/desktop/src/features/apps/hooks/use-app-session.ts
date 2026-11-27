@@ -115,13 +115,23 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
   // Variables window closes, check the blocked App again without loading.
   useEffect(() => {
     if (!blockedByVariables) return;
-    const recheck = () => refresh(false);
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listenAppVariablesChanged(recheck).then((next) => {
-      if (disposed) next();
-      else unlisten = next;
-    });
+    const recheck = () => {
+      if (!disposed) refresh(false);
+    };
+    void listenAppVariablesChanged(recheck)
+      .then((next) => {
+        if (disposed) next();
+        else {
+          unlisten = next;
+          recheck();
+        }
+      })
+      .catch((error) => {
+        if (!disposed)
+          console.warn("Failed to subscribe to App variables:", error);
+      });
     window.addEventListener("focus", recheck);
     return () => {
       disposed = true;

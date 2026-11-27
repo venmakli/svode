@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde::Serialize;
+use crate::runtime::LocalRuntime;
 use svode_core::git::cli::GitOutput;
 use svode_core::storage::lfs::{
     LfsState, is_offline_probe_failure, probe_readiness, run_remote_probe,
@@ -21,7 +21,10 @@ use svode_core::storage::lfs::{
 use svode_core::storage::lfs_download::{
     DownloadPlan, LfsStatus, MissingFiles, download, plan_download,
 };
-use tauri::{AppHandle, Manager, State};
+use svode_runtime::storage::{
+    LfsOperations, LfsRemoteAuthMethod, LfsRemoteDiagnostic, LfsRemoteDiagnosticReason,
+};
+use tauri::{AppHandle, Manager};
 
 use crate::error::AppError;
 use crate::git::GitState;
@@ -41,39 +44,6 @@ fn strategy_supports_lfs_remote_diagnostic(strategy: &AssetsStrategy) -> bool {
     matches!(strategy, AssetsStrategy::LfsRemote)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LfsRemoteDiagnosticReason {
-    Ready,
-    GitLfsMissing,
-    RemoteMissing,
-    AuthRequired,
-    LfsUnavailable,
-    /// The server is out of reach of the network: no refusal of access
-    /// (DF-368 R6).
-    Unreachable,
-    ProbeFailed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LfsRemoteAuthMethod {
-    Https,
-    Ssh,
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LfsRemoteDiagnostic {
-    pub state: LfsState,
-    pub reason: LfsRemoteDiagnosticReason,
-    pub auth_method: LfsRemoteAuthMethod,
-    pub remote_url: Option<String>,
-    pub terminal_command: Option<String>,
-    pub detail: Option<String>,
-}
-
 async fn probe_lfs_scope(app: &AppHandle, scope: &AssetsStorageScope) -> LfsState {
     probe_readiness(
         app.state::<GitState>().runtime(),
@@ -81,52 +51,6 @@ async fn probe_lfs_scope(app: &AppHandle, scope: &AssetsStorageScope) -> LfsStat
         &scope.config,
     )
     .await
-}
-
-/// IPC: diagnostics-only Git LFS remote probe for Settings. It does not pull
-/// objects and does not mutate storage config; it only returns actionable
-/// details and refreshes the coarse cached LFS state.
-#[tauri::command]
-pub async fn diagnose_lfs_remote(
-    app: AppHandle,
-    project_path: String,
-    space_id: Option<String>,
-    git_state: State<'_, GitState>,
-    index_state: State<'_, IndexState>,
-) -> Result<LfsRemoteDiagnostic, AppError> {
-    let project = PathBuf::from(&project_path);
-    let scope =
-        resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
-    if !strategy_supports_lfs_remote_diagnostic(&scope.config.strategy) {
-        reset_lfs_state_if_needed(&app, &index_state, &scope.pool_key).await;
-        return Ok(LfsRemoteDiagnostic {
-            state: LfsState::NotApplicable,
-            reason: LfsRemoteDiagnosticReason::Ready,
-            auth_method: LfsRemoteAuthMethod::Unknown,
-            remote_url: None,
-            terminal_command: None,
-            detail: None,
-        });
-    }
-
-    let cli = git_state.detected().cloned().ok_or(AppError::GitNotFound)?;
-    let diagnostic = if !cli.lfs_available() {
-        LfsRemoteDiagnostic {
-            state: LfsState::MissingCreds,
-            reason: LfsRemoteDiagnosticReason::GitLfsMissing,
-            auth_method: LfsRemoteAuthMethod::Unknown,
-            remote_url: None,
-            terminal_command: Some("git lfs install".to_string()),
-            detail: None,
-        }
-    } else {
-        diagnose_lfs_remote_with_cli(&cli, &scope.repo_dir).await?
-    };
-
-    index_state
-        .set_lfs_state_with(&app, &scope.pool_key, diagnostic.state)
-        .await;
-    Ok(diagnostic)
 }
 
 async fn diagnose_lfs_remote_with_cli(
@@ -483,73 +407,115 @@ async fn refresh_unsent(
     index.set_lfs_unsent(app, key, unsent, always).await;
 }
 
-/// IPC: publish the send queues of the repositories of an open project
-/// (DF-377 R5) with their LFS status, so a window shows the files a
-/// previous run left unsent. The repositories of the queues are the
-/// project and its Spaces with a repository of their own.
-#[tauri::command]
-pub async fn refresh_lfs_unsent(
-    app: AppHandle,
-    project_path: String,
-    index_state: State<'_, IndexState>,
-) -> Result<(), AppError> {
-    let project = PathBuf::from(&project_path);
-    for key in index_state.keys_for_project(&project).await {
-        let scope = match resolve_effective_storage_scope_for_key(
-            &index_state,
-            &project,
-            key.clone(),
-        )
-        .await
-        {
-            Ok(scope) if scope.pool_key == key => scope,
-            Ok(_) => continue,
-            Err(error) => {
-                tracing::warn!(?key, "LFS send queue: storage scope failed: {error}");
-                continue;
+impl LfsOperations for LocalRuntime<'_> {
+    /// diagnostics-only Git LFS remote probe for Settings. It does not pull
+    /// objects and does not mutate storage config; it only returns actionable
+    /// details and refreshes the coarse cached LFS state.
+    async fn diagnose_lfs_remote(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<LfsRemoteDiagnostic, AppError> {
+        let app = self.app;
+        let git_state = app.state::<GitState>();
+        let index_state = app.state::<IndexState>();
+        let project = PathBuf::from(&project_path);
+        let scope =
+            resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
+        if !strategy_supports_lfs_remote_diagnostic(&scope.config.strategy) {
+            reset_lfs_state_if_needed(app, &index_state, &scope.pool_key).await;
+            return Ok(LfsRemoteDiagnostic {
+                state: LfsState::NotApplicable,
+                reason: LfsRemoteDiagnosticReason::Ready,
+                auth_method: LfsRemoteAuthMethod::Unknown,
+                remote_url: None,
+                terminal_command: None,
+                detail: None,
+            });
+        }
+
+        let cli = git_state.detected().cloned().ok_or(AppError::GitNotFound)?;
+        let diagnostic = if !cli.lfs_available() {
+            LfsRemoteDiagnostic {
+                state: LfsState::MissingCreds,
+                reason: LfsRemoteDiagnosticReason::GitLfsMissing,
+                auth_method: LfsRemoteAuthMethod::Unknown,
+                remote_url: None,
+                terminal_command: Some("git lfs install".to_string()),
+                detail: None,
             }
+        } else {
+            diagnose_lfs_remote_with_cli(&cli, &scope.repo_dir).await?
         };
-        // A window that asks shows nothing yet: it hears every status.
-        refresh_unsent(&app, &index_state, &key, &scope.repo_dir, true).await;
-    }
-    Ok(())
-}
 
-/// IPC: the "Download files" gesture of Settings → Storage — the download of
-/// the missing LFS files of the scope (DF-368 R1). While one runs, it runs
-/// again after it. Returns the LFS state the download left.
-#[tauri::command]
-pub async fn repair_lfs(
-    app: AppHandle,
-    project_path: String,
-    space_id: Option<String>,
-    index_state: State<'_, IndexState>,
-) -> Result<LfsState, AppError> {
-    let project = PathBuf::from(&project_path);
-    let scope =
-        resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
-    if !strategy_uses_lfs_runtime(&scope.config.strategy) {
-        reset_lfs_state_if_needed(&app, &index_state, &scope.pool_key).await;
-        return Ok(LfsState::NotApplicable);
+        index_state
+            .set_lfs_state_with(app, &scope.pool_key, diagnostic.state)
+            .await;
+        Ok(diagnostic)
     }
-    app.state::<GitState>().require_cli()?;
-    download_missing(&app, scope.pool_key.clone()).await;
-    Ok(index_state.get_lfs_state(&scope.pool_key).await)
-}
 
-/// IPC: the LFS state of the scope with the files the last download left
-/// without content and why it stopped (DF-368 R6), and its send queue
-/// (DF-377 R5). S3 readiness resolves the
-/// current Variables snapshot on every read; active transfers keep their
-/// state; remote-provider probes remain cached.
-#[tauri::command]
-pub async fn get_lfs_status(
-    app: AppHandle,
-    project_path: String,
-    space_id: Option<String>,
-    index_state: State<'_, IndexState>,
-) -> Result<LfsStatus, AppError> {
-    lfs_status(&app, &index_state, &project_path, space_id).await
+    /// publish the send queues of the repositories of an open project
+    /// (DF-377 R5) with their LFS status, so a window shows the files a
+    /// previous run left unsent. The repositories of the queues are the
+    /// project and its Spaces with a repository of their own.
+    async fn refresh_lfs_unsent(&self, project_path: String) -> Result<(), AppError> {
+        let app = self.app;
+        let index_state = app.state::<IndexState>();
+        let project = PathBuf::from(&project_path);
+        for key in index_state.keys_for_project(&project).await {
+            let scope =
+                match resolve_effective_storage_scope_for_key(&index_state, &project, key.clone())
+                    .await
+                {
+                    Ok(scope) if scope.pool_key == key => scope,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        tracing::warn!(?key, "LFS send queue: storage scope failed: {error}");
+                        continue;
+                    }
+                };
+            // A window that asks shows nothing yet: it hears every status.
+            refresh_unsent(app, &index_state, &key, &scope.repo_dir, true).await;
+        }
+        Ok(())
+    }
+
+    /// the "Download files" gesture of Settings → Storage — the download of
+    /// the missing LFS files of the scope (DF-368 R1). While one runs, it runs
+    /// again after it. Returns the LFS state the download left.
+    async fn repair_lfs(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<LfsState, AppError> {
+        let app = self.app;
+        let index_state = app.state::<IndexState>();
+        let project = PathBuf::from(&project_path);
+        let scope =
+            resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
+        if !strategy_uses_lfs_runtime(&scope.config.strategy) {
+            reset_lfs_state_if_needed(app, &index_state, &scope.pool_key).await;
+            return Ok(LfsState::NotApplicable);
+        }
+        app.state::<GitState>().require_cli()?;
+        download_missing(app, scope.pool_key.clone()).await;
+        Ok(index_state.get_lfs_state(&scope.pool_key).await)
+    }
+
+    /// the LFS state of the scope with the files the last download left
+    /// without content and why it stopped (DF-368 R6), and its send queue
+    /// (DF-377 R5). S3 readiness resolves the
+    /// current Variables snapshot on every read; active transfers keep their
+    /// state; remote-provider probes remain cached.
+    async fn get_lfs_status(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<LfsStatus, AppError> {
+        let app = self.app;
+        let index_state = app.state::<IndexState>();
+        lfs_status(app, &index_state, &project_path, space_id).await
+    }
 }
 
 async fn lfs_status(

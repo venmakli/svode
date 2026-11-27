@@ -57,6 +57,11 @@ export interface LfsStatusDto {
   unsent: LfsUnsentDto | null;
 }
 
+export interface LfsStateChangedEventDto extends LfsStatusDto {
+  projectPath: string;
+  spaceId: string | null;
+}
+
 export type LfsRemoteDiagnosticReasonDto =
   | "ready"
   | "git-lfs-missing"

@@ -1,7 +1,11 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use svode_core::actors::resolver::ActorInvalidationPayload;
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::routines::model::RoutineInvalidationPayload;
+use svode_core::storage::lfs_download::LfsStatus;
+use svode_core::variables::Change;
 use svode_tools::host::ContentRelocation;
 
 use crate::git::GitSignal;
@@ -165,6 +169,42 @@ pub struct AgentContextInvalidation {
     pub paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum VariablesChange {
+    Mutation(Change),
+    Owner {
+        #[serde(rename = "ownerPath")]
+        owner_path: PathBuf,
+    },
+    Unspecified(()),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LfsStateChange {
+    pub project_path: String,
+    pub space_id: Option<String>,
+    #[serde(flatten)]
+    pub status: LfsStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetsChange {
+    pub project_path: String,
+    pub space: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "name", content = "payload")]
+pub enum StorageSignal {
+    #[serde(rename = "space:lfs_state_changed")]
+    LfsStateChanged(LfsStateChange),
+    #[serde(rename = "space:assets_changed")]
+    AssetsChanged(AssetsChange),
+}
+
 /// Change evidence identifies sources so clients can reload them or follow
 /// their relocation. The signal never contains a source's data.
 #[derive(Debug, Clone, Serialize)]
@@ -179,6 +219,11 @@ pub enum Signal {
     },
 
     Git(GitSignal),
+    Storage(StorageSignal),
+    Variables {
+        name: &'static str,
+        payload: VariablesChange,
+    },
     File {
         name: FileChange,
         payload: FileSignal,
@@ -232,6 +277,13 @@ impl Signal {
         }
     }
 
+    pub fn variables(payload: VariablesChange) -> Self {
+        Self::Variables {
+            name: "app-settings:variables-changed",
+            payload,
+        }
+    }
+
     pub fn capability(&self) -> Capability {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
@@ -243,6 +295,8 @@ impl Signal {
             Self::AgentContext { .. } => Capability::AgentContext,
 
             Self::Git(_) => Capability::Git,
+            Self::Storage(_) => Capability::Storage,
+            Self::Variables { .. } => Capability::Variables,
         }
     }
 
@@ -267,6 +321,16 @@ impl Signal {
             },
 
             Self::Git(signal) => signal.target(),
+            Self::Variables { .. } => SignalTarget::Host,
+            Self::Storage(signal) => match signal {
+                StorageSignal::LfsStateChanged(payload) => {
+                    SignalTarget::Project(&payload.project_path)
+                }
+                StorageSignal::AssetsChanged(payload) => SignalTarget::ProjectSpace {
+                    project: &payload.project_path,
+                    space: &payload.space,
+                },
+            },
             Self::Project(signal) => match signal {
                 ProjectSignal::RegistryChanged(()) => SignalTarget::Host,
                 ProjectSignal::SpaceAdded { project_path, .. }

@@ -7,8 +7,11 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act, useLayoutEffect } from "react";
 import { JSDOM } from "jsdom";
-import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
-import { emit } from "@/platform/native/events";
+import {
+  clearNativeMocks,
+  emitNativeTestEvent as emit,
+  mockNativeIpc,
+} from "@/platform/native/testing";
 import { variableFixture, catalogFixture } from "../model/testing/variables";
 import { sameSource, type VariableSource } from "../model/app-variables";
 import type { AppVariableEntry } from "../model";
@@ -100,6 +103,7 @@ if (process.env.SVODE_S3_TEST !== "1") {
       projectReads: 0,
       localFiles: 0 as number | "fail",
       lfsMissing: null as LfsMissing | null,
+      lfsReadGate: null as Promise<void> | null,
     };
     mockNativeIpc(
       async (command, rawArgs = {}) => {
@@ -131,7 +135,9 @@ if (process.env.SVODE_S3_TEST !== "1") {
         }
         if (command === "git_check_availability")
           return { git: true, gitLfs: true };
-        if (command === "get_lfs_status")
+        if (command === "get_lfs_status") {
+          const missing = fixture.lfsMissing;
+          await fixture.lfsReadGate;
           return {
             state:
               fixture.bindings &&
@@ -145,8 +151,9 @@ if (process.env.SVODE_S3_TEST !== "1") {
               )
                 ? "ready"
                 : "missing-creds",
-            missing: fixture.lfsMissing,
+            missing,
           };
+        }
         if (command === "diagnose_lfs_policy")
           return {
             managedPolicyCurrent: true,
@@ -704,9 +711,19 @@ if (process.env.SVODE_S3_TEST !== "1") {
       await report(null, null);
       expect(h.state.lfsMissing).toBe(null);
 
-      h.fixture.lfsMissing = missing;
+      const gate = deferred();
+      h.fixture.lfsReadGate = gate.promise;
       await h.render("docs");
+      await report("docs", missing);
+      await act(async () => {
+        gate.resolve();
+        await tick();
+      });
       expect(h.state.lfsState).toBe("ready");
+      expect(h.state.lfsMissing).toEqual(missing);
+
+      h.fixture.lfsMissing = missing;
+      await h.render("other");
       expect(h.state.lfsMissing).toEqual(missing);
     } finally {
       await h.cleanup();

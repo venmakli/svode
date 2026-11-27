@@ -18,7 +18,7 @@ export function useSpaceLfsStateSync(projectPath: string | null): void {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
 
-    listenSpaceLfsStateChanged((event) => {
+    listenSpaceLfsStateChanged(projectPath, (event) => {
       if (cancelled) return;
       if (event.projectPath !== projectPath) return;
       const status = {
@@ -45,13 +45,18 @@ export function useSpaceLfsStateSync(projectPath: string | null): void {
             : space,
         ),
       }));
-    }).then((dispose) => {
-      if (cancelled) dispose();
-      else {
-        unlisten = dispose;
-        setListening(projectPath);
-      }
-    });
+    })
+      .then((dispose) => {
+        if (cancelled) dispose();
+        else {
+          unlisten = dispose;
+          setListening(projectPath);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled)
+          console.warn("Failed to subscribe to LFS state:", error);
+      });
 
     return () => {
       cancelled = true;

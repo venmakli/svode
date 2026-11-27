@@ -113,7 +113,6 @@ export function useStorageS3({
       }
     }
     refreshSavedRef.current = refresh;
-    void refresh();
     void listenAppVariablesChanged(() => {
       if (!current()) return;
       invalidateCheck();
@@ -125,6 +124,9 @@ export function useStorageS3({
       })
       .catch(() => {
         if (current()) setLoadError(m.toast_error());
+      })
+      .then(() => {
+        if (current()) return refresh();
       });
     return () => {
       refreshSavedRef.current = async () => {};

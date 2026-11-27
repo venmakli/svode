@@ -33,6 +33,8 @@ const CAPABILITIES: &[Capability] = &[
     Capability::DeviceAgents,
     Capability::AgentContext,
     Capability::Actors,
+    Capability::Storage,
+    Capability::Variables,
 ];
 
 mod git_transfer;
@@ -600,6 +602,125 @@ mod tests {
                     })
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn storage_and_variable_signals_preserve_evidence_and_follow_scope() {
+        use svode_core::storage::{lfs::LfsState, lfs_download::LfsStatus};
+        use svode_core::variables::{Change, Revision};
+        use svode_runtime::signals::{
+            AssetsChange, LfsStateChange, StorageSignal, VariablesChange,
+        };
+
+        let app = tauri::test::mock_app();
+        let signals = RuntimeSignals::default();
+        let (delivered, received) = std::sync::mpsc::channel();
+        for (label, scope) in [
+            ("host", SignalScope::Host),
+            (
+                "project",
+                SignalScope::Project {
+                    project: "/project".into(),
+                },
+            ),
+            (
+                "other",
+                SignalScope::Project {
+                    project: "/other".into(),
+                },
+            ),
+            (
+                "assets",
+                SignalScope::Space {
+                    project: "/project".into(),
+                    space: "/project/media".into(),
+                },
+            ),
+            (
+                "notes",
+                SignalScope::Space {
+                    project: "/project".into(),
+                    space: "/project/notes".into(),
+                },
+            ),
+        ] {
+            let delivered = delivered.clone();
+            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+                delivered
+                    .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
+                    .unwrap();
+                Ok(())
+            });
+        }
+
+        signals.publish(&Signal::variables(VariablesChange::Mutation(Change {
+            owner_path: "/project/.svode".into(),
+            names: vec!["TOKEN".into()],
+            revision: Revision("revision".into()),
+            portable_changed: true,
+            portable_digest: Some("private".into()),
+        })));
+        signals.publish(&Signal::variables(VariablesChange::Owner {
+            owner_path: "/project/.svode".into(),
+        }));
+        signals.publish(&Signal::variables(VariablesChange::Unspecified(())));
+        signals.publish(&Signal::Storage(StorageSignal::LfsStateChanged(
+            LfsStateChange {
+                project_path: "/project".into(),
+                space_id: Some("media".into()),
+                status: LfsStatus {
+                    state: LfsState::Pulling,
+                    ..Default::default()
+                },
+            },
+        )));
+        signals.publish(&Signal::Storage(StorageSignal::AssetsChanged(
+            AssetsChange {
+                project_path: "/project".into(),
+                space: "/project/media".into(),
+            },
+        )));
+
+        let changes: Vec<_> = received.try_iter().collect();
+        assert_eq!(
+            changes[..4],
+            [
+                (
+                    "host",
+                    serde_json::json!({
+                        "name": "app-settings:variables-changed",
+                        "payload": {"ownerPath": "/project/.svode", "names": ["TOKEN"], "revision": "revision", "portableChanged": true}
+                    })
+                ),
+                (
+                    "host",
+                    serde_json::json!({"name": "app-settings:variables-changed", "payload": {"ownerPath": "/project/.svode"}})
+                ),
+                (
+                    "host",
+                    serde_json::json!({"name": "app-settings:variables-changed", "payload": null})
+                ),
+                (
+                    "project",
+                    serde_json::json!({
+                        "name": "space:lfs_state_changed",
+                        "payload": {"projectPath": "/project", "spaceId": "media", "state": "pulling", "missing": null, "unsent": null}
+                    })
+                ),
+            ]
+        );
+        let mut assets = changes[4..].to_vec();
+        assets.sort_by_key(|(label, _)| *label);
+        assert_eq!(
+            assets,
+            ["assets", "project"].map(|label| (
+                label,
+                serde_json::json!({
+                    "name": "space:assets_changed",
+                    "payload": {"projectPath": "/project", "space": "/project/media"}
+                })
+            ))
         );
     }
 

@@ -15,7 +15,9 @@ pub mod projects;
 mod registry;
 pub mod routines;
 pub mod signals;
+pub mod storage;
 pub mod stream;
+pub mod variables;
 
 use std::future::Future;
 
@@ -56,6 +58,8 @@ pub enum Capability {
     Routines,
     Projects,
     Git,
+    Storage,
+    Variables,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,4 +160,6 @@ register_operations! {
     device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],
     agent_context: [AgentContextOperations],
     actors: [ActorOperations, ActorCandidateOperations, AgentActorOperations],
+    storage: [StorageOperations, S3BindingOperations, LfsOperations, LfsPolicyOperations],
+    variables: [VariableOperations],
 }

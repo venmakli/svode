@@ -103,12 +103,6 @@ export function useAppVariables(
     setAttempt(null);
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void refresh().catch((error) => {
-      if (!disposed && notify) {
-        console.error("get_app_variables failed:", error);
-        toast.error(m.toast_error());
-      }
-    });
     void listenAppVariablesChanged(() => {
       if (!disposed) {
         void refresh().catch((error) => {
@@ -122,6 +116,15 @@ export function useAppVariables(
       })
       .catch((error) => {
         console.error("Failed to subscribe to App variable changes:", error);
+      })
+      .then(() => {
+        if (disposed) return;
+        return refresh().catch((error) => {
+          if (!disposed && notify) {
+            console.error("get_app_variables failed:", error);
+            toast.error(m.toast_error());
+          }
+        });
       });
     const reconcile = () => {
       if (!disposed) void refresh().catch(() => undefined);

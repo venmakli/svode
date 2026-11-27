@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::commands::app_variables::{APP_VARIABLES_CHANGED_EVENT, run_locked};
+use crate::space::app_variables::{publish_variables_changed, run_locked};
 use crate::space::settings::AppSettingsState;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
-use super::assets::{self, Asset};
+use super::assets;
 use super::scope::{resolve_effective_storage_scope, resolve_effective_storage_scope_for_key};
 use crate::error::AppError;
 use crate::git::GitState;
@@ -15,6 +15,7 @@ use crate::git::access::require_repository_mutation;
 use crate::git::require_cli;
 use crate::index::IndexState;
 use crate::repo_path::{RootMode, repo_relative_from_base};
+use crate::runtime::LocalRuntime;
 use crate::space::types::{AssetsS3Config, AssetsStrategy, BinaryRoutingConfig};
 use svode_core::git::autocommit::{
     AutocommitService, StructuralChange, StructuralOp, SystemCommitKind,
@@ -23,6 +24,7 @@ use svode_core::git::cli::GitCli;
 use svode_core::storage::strategy::{
     self, ApplyStrategyResult, StrategyRequest, StrategyScope, StrategyWarning, StrategyWarningCode,
 };
+use svode_runtime::storage::{Asset, EffectiveAssetsConfig, StorageOperations};
 
 /// File data returned to the frontend after reading a user-selected path.
 /// Used to construct a `File` object on the JS side so Plate's media
@@ -135,55 +137,6 @@ pub async fn upload_asset(
     })
 }
 
-#[tauri::command]
-pub async fn list_assets(
-    project_path: String,
-    space_id: Option<String>,
-    index_state: State<'_, IndexState>,
-) -> Result<Vec<Asset>, AppError> {
-    let project = PathBuf::from(&project_path);
-    let scope =
-        resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
-    let pool = index_state.get_or_create(&scope.pool_key).await?;
-    assets::list(&pool).await
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EffectiveAssetsConfig {
-    pub strategy: AssetsStrategy,
-    /// The strategy was set by a newer Svode version; Settings shows why
-    /// storage cannot be changed instead of the strategy choice.
-    pub unknown_strategy: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub s3: Option<AssetsS3Config>,
-    pub default_s3_prefix: String,
-    pub inherited_from_project: bool,
-    pub owner_space_id: Option<String>,
-    pub binary_routing: svode_core::storage::policy::EffectiveBinaryRouting,
-}
-
-#[tauri::command]
-pub async fn get_assets_config(
-    project_path: String,
-    space_id: Option<String>,
-    index_state: State<'_, IndexState>,
-) -> Result<EffectiveAssetsConfig, AppError> {
-    let project = PathBuf::from(&project_path);
-    let scope =
-        resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
-    let binary_routing = svode_core::storage::policy::effective_binary_routing(&scope.config);
-    Ok(EffectiveAssetsConfig {
-        unknown_strategy: matches!(scope.config.strategy, AssetsStrategy::Unknown(_)),
-        strategy: scope.config.strategy,
-        s3: scope.config.s3,
-        default_s3_prefix: scope.default_s3_prefix,
-        inherited_from_project: scope.inherited_from_project,
-        owner_space_id: IndexState::space_id_for_key(&scope.pool_key),
-        binary_routing,
-    })
-}
-
 fn system_autocommit_enabled(config_dir: &Path) -> bool {
     svode_core::git::policy::effective_user_policy(config_dir).auto_commit_system
 }
@@ -225,192 +178,6 @@ async fn strategy_autocommit_blocker(
         return Ok(Some(StrategyWarningCode::CommitSkippedChangedFiles));
     }
     Ok(None)
-}
-
-#[tauri::command]
-pub async fn set_assets_strategy(
-    app: AppHandle,
-    project_path: String,
-    space_id: Option<String>,
-    strategy: AssetsStrategy,
-    binary_routing: BinaryRoutingConfig,
-    s3_config: Option<AssetsS3Config>,
-    s3_bindings: Option<svode_core::storage::s3::SecretBindings>,
-    settings_state: State<'_, AppSettingsState>,
-    git_state: State<'_, GitState>,
-    index_state: State<'_, IndexState>,
-    autocommit: State<'_, Arc<AutocommitService>>,
-) -> Result<ApplyStrategyResult, AppError> {
-    let project = PathBuf::from(&project_path);
-    let scope =
-        resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
-    require_repository_mutation(&app, &scope.repo_dir).await?;
-    let cli = require_cli(&git_state)?;
-
-    let planned = strategy::plan(
-        StrategyScope {
-            config_dir: &scope.config_dir,
-            inherited_from_project: scope.inherited_from_project,
-            default_s3_prefix: &scope.default_s3_prefix,
-        },
-        StrategyRequest {
-            strategy: strategy.clone(),
-            binary_routing,
-            s3: s3_config,
-        },
-    )?;
-
-    let should_autocommit_strategy = system_autocommit_enabled(&scope.config_dir);
-    let autocommit_blocker = if should_autocommit_strategy {
-        strategy_autocommit_blocker(
-            &cli,
-            &scope.repo_dir,
-            SystemCommitKind::AssetsStrategy.paths(),
-        )
-        .await?
-    } else {
-        None
-    };
-
-    let catalog_dir = super::bindings::catalog_dir(&app)?;
-    let mut next_agent_config = None;
-    let svode_lfs_path = if matches!(strategy, AssetsStrategy::LfsS3) {
-        let cfg =
-            planned.assets().s3.as_ref().ok_or_else(|| {
-                AppError::Storage("lfs-s3 requires endpoint/bucket/region".into())
-            })?;
-        let saved = svode_core::storage::s3::AgentConfig::read(&scope.repo_dir).ok();
-        let bindings = match s3_bindings {
-            Some(bindings) => bindings,
-            None => match saved {
-                Some(saved)
-                    if saved.endpoint == cfg.endpoint
-                        && saved.bucket == cfg.bucket
-                        && saved.region == cfg.region =>
-                {
-                    saved.bindings
-                }
-                Some(_) => {
-                    return Err(AppError::Storage(
-                        "Select S3 Secrets explicitly for the new target".into(),
-                    ));
-                }
-                None => {
-                    return Err(AppError::Storage(
-                        svode_core::storage::s3::SETUP_REQUIRED.into(),
-                    ));
-                }
-            },
-        };
-        let directory = catalog_dir.clone();
-        let target = cfg.clone();
-        let variables_project = project.clone();
-        let variables_space = space_id.clone();
-        next_agent_config = Some(
-            run_locked(&settings_state, move || {
-                svode_core::storage::s3::AgentConfig::prepare(
-                    &directory,
-                    &variables_project,
-                    variables_space.as_deref(),
-                    &target,
-                    bindings,
-                    &svode_core::variables::DeviceSecretStore::new(&directory),
-                )
-                .map_err(AppError::Storage)
-            })
-            .await?,
-        );
-        Some(svode_core::storage::lfs::resolve_agent_binary()?)
-    } else {
-        None
-    };
-
-    let mut result = planned
-        .apply(
-            git_state.runtime(),
-            &scope.repo_dir,
-            svode_lfs_path.as_deref(),
-        )
-        .await?;
-    if let Some(agent_config) = next_agent_config {
-        let repo = scope.repo_dir.clone();
-        run_locked(&settings_state, move || {
-            agent_config
-                .publish(
-                    &catalog_dir,
-                    &repo,
-                    &svode_core::variables::DeviceSecretStore::new(&catalog_dir),
-                )
-                .map_err(AppError::Storage)
-        })
-        .await?;
-        let _ = app.emit(APP_VARIABLES_CHANGED_EVENT, ());
-    }
-
-    // Commit `.gitattributes` + `.gitignore` + `.lfsconfig` + `.svode/config.json` via the
-    // system-commit pipeline so it routes to the correct repo (inline → root,
-    // independent/submodule → space) under a single "Update assets strategy"
-    // commit. This replaces the bare `git add` that previously lived inside
-    // `apply_strategy`.
-    if should_autocommit_strategy {
-        if let Some(code) = autocommit_blocker {
-            result.warnings.push(StrategyWarning::new(code));
-        } else if let Err(e) = autocommit
-            .commit_system_now(
-                project.clone(),
-                scope.repo_dir.clone(),
-                SystemCommitKind::AssetsStrategy,
-            )
-            .await
-        {
-            tracing::warn!("commit_system_now (AssetsStrategy) failed: {e}");
-        }
-    }
-    Ok(result)
-}
-
-/// Count the untracked files the `local` blocks of the storage scope's
-/// repository keep out of Git: the confirmation of leaving `local` names how
-/// many will appear in Changes.
-#[tauri::command]
-pub async fn count_local_files(
-    project_path: String,
-    space_id: Option<String>,
-    git_state: State<'_, GitState>,
-    index_state: State<'_, IndexState>,
-) -> Result<usize, AppError> {
-    let project = PathBuf::from(&project_path);
-    let scope =
-        resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
-    let cli = require_cli(&git_state)?;
-    let held = svode_core::storage::local_release::files_held_by_local_rules(&cli, &scope.repo_dir)
-        .await?;
-    Ok(held.len())
-}
-
-/// Tell the frontend whether the keychain currently holds credentials for
-/// the target pool's saved S3 config — used to render a "credentials saved"
-/// badge instead of leaving the secret fields looking blank.
-#[tauri::command]
-pub async fn has_s3_credentials(
-    project_path: String,
-    space_id: Option<String>,
-    index_state: State<'_, IndexState>,
-) -> Result<bool, AppError> {
-    let project = PathBuf::from(&project_path);
-    let scope =
-        resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
-    let Some(target) = scope.config.s3 else {
-        return Ok(false);
-    };
-    tokio::task::spawn_blocking(move || {
-        svode_core::storage::s3::AgentConfig::read_for_target(&scope.repo_dir, &target)
-            .and_then(|config| config.resolve())
-            .map(|_| true)
-            .map_err(AppError::Storage)
-    })
-    .await
-    .map_err(|e| AppError::Storage(format!("S3 credentials task failed: {e}")))?
 }
 
 /// Resolve a markdown-embedded asset URL (relative to `document_abs_path`)
@@ -512,6 +279,228 @@ fn normalize_abs_path(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+impl StorageOperations for LocalRuntime<'_> {
+    async fn list_assets(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<Vec<Asset>, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        let project = PathBuf::from(&project_path);
+        let scope =
+            resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
+        let pool = index_state.get_or_create(&scope.pool_key).await?;
+        assets::list(&pool).await
+    }
+
+    async fn get_assets_config(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<EffectiveAssetsConfig, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        let project = PathBuf::from(&project_path);
+        let scope =
+            resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
+        let binary_routing = svode_core::storage::policy::effective_binary_routing(&scope.config);
+        Ok(EffectiveAssetsConfig {
+            unknown_strategy: matches!(scope.config.strategy, AssetsStrategy::Unknown(_)),
+            strategy: scope.config.strategy,
+            s3: scope.config.s3,
+            default_s3_prefix: scope.default_s3_prefix,
+            inherited_from_project: scope.inherited_from_project,
+            owner_space_id: IndexState::space_id_for_key(&scope.pool_key),
+            binary_routing,
+        })
+    }
+
+    async fn set_assets_strategy(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        strategy: AssetsStrategy,
+        binary_routing: BinaryRoutingConfig,
+        s3_config: Option<AssetsS3Config>,
+        s3_bindings: Option<svode_core::storage::s3::SecretBindings>,
+    ) -> Result<ApplyStrategyResult, AppError> {
+        let app = self.app;
+        let settings_state = app.state::<AppSettingsState>();
+        let git_state = app.state::<GitState>();
+        let index_state = app.state::<IndexState>();
+        let autocommit = app.state::<Arc<AutocommitService>>();
+        let project = PathBuf::from(&project_path);
+        let scope =
+            resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
+        require_repository_mutation(app, &scope.repo_dir).await?;
+        let cli = require_cli(&git_state)?;
+
+        let planned = strategy::plan(
+            StrategyScope {
+                config_dir: &scope.config_dir,
+                inherited_from_project: scope.inherited_from_project,
+                default_s3_prefix: &scope.default_s3_prefix,
+            },
+            StrategyRequest {
+                strategy: strategy.clone(),
+                binary_routing,
+                s3: s3_config,
+            },
+        )?;
+
+        let should_autocommit_strategy = system_autocommit_enabled(&scope.config_dir);
+        let autocommit_blocker = if should_autocommit_strategy {
+            strategy_autocommit_blocker(
+                &cli,
+                &scope.repo_dir,
+                SystemCommitKind::AssetsStrategy.paths(),
+            )
+            .await?
+        } else {
+            None
+        };
+
+        let catalog_dir = super::bindings::catalog_dir(app)?;
+        let mut next_agent_config = None;
+        let svode_lfs_path = if matches!(strategy, AssetsStrategy::LfsS3) {
+            let cfg = planned.assets().s3.as_ref().ok_or_else(|| {
+                AppError::Storage("lfs-s3 requires endpoint/bucket/region".into())
+            })?;
+            let saved = svode_core::storage::s3::AgentConfig::read(&scope.repo_dir).ok();
+            let bindings = match s3_bindings {
+                Some(bindings) => bindings,
+                None => match saved {
+                    Some(saved)
+                        if saved.endpoint == cfg.endpoint
+                            && saved.bucket == cfg.bucket
+                            && saved.region == cfg.region =>
+                    {
+                        saved.bindings
+                    }
+                    Some(_) => {
+                        return Err(AppError::Storage(
+                            "Select S3 Secrets explicitly for the new target".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(AppError::Storage(
+                            svode_core::storage::s3::SETUP_REQUIRED.into(),
+                        ));
+                    }
+                },
+            };
+            let directory = catalog_dir.clone();
+            let target = cfg.clone();
+            let variables_project = project.clone();
+            let variables_space = space_id.clone();
+            next_agent_config = Some(
+                run_locked(&settings_state, move || {
+                    svode_core::storage::s3::AgentConfig::prepare(
+                        &directory,
+                        &variables_project,
+                        variables_space.as_deref(),
+                        &target,
+                        bindings,
+                        &svode_core::variables::DeviceSecretStore::new(&directory),
+                    )
+                    .map_err(AppError::Storage)
+                })
+                .await?,
+            );
+            Some(svode_core::storage::lfs::resolve_agent_binary()?)
+        } else {
+            None
+        };
+
+        let mut result = planned
+            .apply(
+                git_state.runtime(),
+                &scope.repo_dir,
+                svode_lfs_path.as_deref(),
+            )
+            .await?;
+        if let Some(agent_config) = next_agent_config {
+            let repo = scope.repo_dir.clone();
+            run_locked(&settings_state, move || {
+                agent_config
+                    .publish(
+                        &catalog_dir,
+                        &repo,
+                        &svode_core::variables::DeviceSecretStore::new(&catalog_dir),
+                    )
+                    .map_err(AppError::Storage)
+            })
+            .await?;
+            publish_variables_changed(app);
+        }
+
+        // Commit `.gitattributes` + `.gitignore` + `.lfsconfig` + `.svode/config.json` via the
+        // system-commit pipeline so it routes to the correct repo (inline → root,
+        // independent/submodule → space) under a single "Update assets strategy"
+        // commit. This replaces the bare `git add` that previously lived inside
+        // `apply_strategy`.
+        if should_autocommit_strategy {
+            if let Some(code) = autocommit_blocker {
+                result.warnings.push(StrategyWarning::new(code));
+            } else if let Err(e) = autocommit
+                .commit_system_now(
+                    project.clone(),
+                    scope.repo_dir.clone(),
+                    SystemCommitKind::AssetsStrategy,
+                )
+                .await
+            {
+                tracing::warn!("commit_system_now (AssetsStrategy) failed: {e}");
+            }
+        }
+        Ok(result)
+    }
+
+    /// Count the untracked files the `local` blocks of the storage scope's
+    /// repository keep out of Git: the confirmation of leaving `local` names how
+    /// many will appear in Changes.
+    async fn count_local_files(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<usize, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        let git_state = self.app.state::<GitState>();
+        let project = PathBuf::from(&project_path);
+        let scope =
+            resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
+        let cli = require_cli(&git_state)?;
+        let held =
+            svode_core::storage::local_release::files_held_by_local_rules(&cli, &scope.repo_dir)
+                .await?;
+        Ok(held.len())
+    }
+
+    /// Tell the frontend whether the keychain currently holds credentials for
+    /// the target pool's saved S3 config — used to render a "credentials saved"
+    /// badge instead of leaving the secret fields looking blank.
+    async fn has_s3_credentials(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+    ) -> Result<bool, AppError> {
+        let index_state = self.app.state::<IndexState>();
+        let project = PathBuf::from(&project_path);
+        let scope =
+            resolve_effective_storage_scope(&index_state, &project, space_id.as_deref()).await?;
+        let Some(target) = scope.config.s3 else {
+            return Ok(false);
+        };
+        tokio::task::spawn_blocking(move || {
+            svode_core::storage::s3::AgentConfig::read_for_target(&scope.repo_dir, &target)
+                .and_then(|config| config.resolve())
+                .map(|_| true)
+                .map_err(AppError::Storage)
+        })
+        .await
+        .map_err(|e| AppError::Storage(format!("S3 credentials task failed: {e}")))?
+    }
 }
 
 #[cfg(test)]

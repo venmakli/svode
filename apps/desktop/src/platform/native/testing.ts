@@ -78,7 +78,10 @@ export async function emitNativeTestEvent<T>(
     name === "agent-actors:invalidated" ||
     name === "agent-context:changed" ||
     name === "agents:custom-changed" ||
-    name === "agents:enabled-changed"
+    name === "agents:enabled-changed" ||
+    name === "space:lfs_state_changed" ||
+    name === "space:assets_changed" ||
+    name === "app-settings:variables-changed"
   ) {
     runtimeSignals.get(window)?.({ name, payload });
     return;

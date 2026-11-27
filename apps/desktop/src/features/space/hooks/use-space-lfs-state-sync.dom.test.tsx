@@ -19,9 +19,11 @@ if (process.env.SVODE_SPACE_LFS_STATE_SYNC_DOM !== "1") {
   }, 30_000);
 } else {
   const dom = await createTestDom();
-  const { clearNativeMocks, mockNativeIpc } =
-    await import("@/platform/native/testing");
-  const { emit } = await import("@/platform/native/events");
+  const {
+    clearNativeMocks,
+    emitNativeTestEvent: emit,
+    mockNativeIpc,
+  } = await import("@/platform/native/testing");
   const { useSpaceStore } = await import("../model");
   const { useSpaceLfsStateSync } = await import("./use-space-lfs-state-sync");
   type SpaceInfo = import("../model").SpaceInfo;
