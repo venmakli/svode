@@ -11,18 +11,49 @@ import { toGitStatus, toSyncResult } from "./git-mappers";
 import { recordSyncPublication } from "./git-publication-actions";
 import { recordPublicationStop, recordSyncStop } from "./git-sync-stop-actions";
 
-export function listenGitOperationOutcomes(projectPath: string) {
-  return listenGitSyncState(projectPath, recordGitOperationOutcome);
+type GitOperationEvent = Parameters<
+  Parameters<typeof listenGitSyncState>[1]
+>[0];
+
+export async function listenGitOperationOutcomes(projectPath: string) {
+  const foreground = new Map<string, number>();
+  const background = new Map<string, number>();
+  let closing = false;
+  const stopIfIdle = () => {
+    if (closing && foreground.size === 0 && background.size === 0) stop();
+  };
+  const stop = await listenGitSyncState(projectPath, (event) => {
+    const pending = event.background ? background : foreground;
+    const count = pending.get(event.repository) ?? 0;
+    if (closing && (event.active || count === 0)) return;
+
+    if (event.active) pending.set(event.repository, count + 1);
+    else if (count > 1) pending.set(event.repository, count - 1);
+    else pending.delete(event.repository);
+
+    // Outcomes that started before this subscription can still refresh the
+    // view. Only balance activity that this subscription observed.
+    recordGitOperationOutcome(event, event.active || count > 0);
+    stopIfIdle();
+  });
+  return () => {
+    // Git continues across project navigation. Hold the old scope until its
+    // observed operations settle so their results and activity stay paired.
+    closing = true;
+    stopIfIdle();
+  };
 }
 
 export function recordGitOperationOutcome(
-  event: Parameters<Parameters<typeof listenGitSyncState>[1]>[0],
+  event: GitOperationEvent,
+  trackActivity = true,
 ) {
   const git = useGitStore.getState();
   const path = event.repository;
   // Only an explicit sync shows that it runs (Stage 11 1.E); a background
   // one shows its result.
-  if (!event.background) git.updateBackendSyncing(path, event.active);
+  if (!event.background && trackActivity)
+    git.updateBackendSyncing(path, event.active);
   if (event.syncedAt != null) git.setLastSynced(path, event.syncedAt);
   if (event.active) {
     git.setSyncError(path, null);

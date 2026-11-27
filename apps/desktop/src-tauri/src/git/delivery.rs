@@ -3,9 +3,9 @@
 //! or a successful sync. Planning, locking, staging and publication stay in
 //! `svode_core::git`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager};
 
@@ -31,8 +31,16 @@ pub(super) fn publish_repository_signal(
     repository: &Path,
     signal: impl Fn(String) -> GitSignal,
 ) {
+    publish_git_signal(app, repository_projects(app, repository), signal);
+}
+
+fn publish_git_signal(
+    app: &AppHandle,
+    projects: HashSet<String>,
+    signal: impl Fn(String) -> GitSignal,
+) {
     let runtime = app.state::<crate::runtime::RuntimeSignals>();
-    for project in repository_projects(app, repository) {
+    for project in projects {
         runtime.publish(&Signal::Git(signal(project)));
     }
 }
@@ -52,7 +60,10 @@ pub struct GitHostState(Arc<dyn GitHost>);
 
 impl GitHostState {
     pub fn new(app: AppHandle) -> Self {
-        Self(Arc::new(DesktopGitHost { app }))
+        Self(Arc::new(DesktopGitHost {
+            app,
+            sync_routes: Mutex::default(),
+        }))
     }
 
     pub(crate) fn handle(&self) -> &Arc<dyn GitHost> {
@@ -70,6 +81,42 @@ pub(crate) fn runtime(app: &AppHandle) -> Arc<svode_core::git::state::GitRuntime
 
 struct DesktopGitHost {
     app: AppHandle,
+    sync_routes: Mutex<SyncRoutes>,
+}
+
+#[derive(Default)]
+struct PendingSync {
+    count: usize,
+    projects: HashSet<String>,
+}
+
+#[derive(Default)]
+struct SyncRoutes(HashMap<(PathBuf, bool), PendingSync>);
+
+impl SyncRoutes {
+    fn projects(
+        &mut self,
+        repository: &Path,
+        background: bool,
+        active: bool,
+        mut current: HashSet<String>,
+    ) -> HashSet<String> {
+        let key = (repository.to_owned(), background);
+        if active {
+            let pending = self.0.entry(key).or_default();
+            pending.count += 1;
+            pending.projects.extend(current.iter().cloned());
+        } else if let Some(pending) = self.0.get_mut(&key) {
+            // An independent Space can outlive its project's index. Notify
+            // the project scopes that saw its start even after they close.
+            current.extend(pending.projects.iter().cloned());
+            pending.count -= 1;
+            if pending.count == 0 {
+                self.0.remove(&key);
+            }
+        }
+        current
+    }
 }
 
 /// Core reports a transfer at most four times a second, so every report
@@ -224,7 +271,13 @@ impl GitHost for DesktopGitHost {
             // A publication may have queued LFS content or sent the queue.
             crate::storage::lfs::refresh_unsent_in_background(&self.app, repository);
         }
-        publish_repository_signal(&self.app, repository, |project_path| GitSignal::SyncState {
+        let projects = repository_projects(&self.app, repository);
+        let projects = self
+            .sync_routes
+            .lock()
+            .expect("Git sync routing mutex poisoned")
+            .projects(repository, background, active, projects);
+        publish_git_signal(&self.app, projects, |project_path| GitSignal::SyncState {
             project_path,
             repository: repository.to_string_lossy().into_owned(),
             active,
@@ -321,7 +374,10 @@ pub(crate) async fn repair_project(app: &AppHandle, root: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::GitTransferUpdate;
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    use super::{GitTransferUpdate, SyncRoutes};
     use svode_core::git::transfer::{TransferDirection, TransferProgress};
 
     /// The shape `platform/git` reads from `git:transfer`.
@@ -356,6 +412,31 @@ mod tests {
         assert_eq!(
             serde_json::to_value(event(None)).unwrap(),
             serde_json::json!({ "repository": "/projects/notes", "progress": null })
+        );
+    }
+
+    #[test]
+    fn a_child_sync_finishes_in_the_project_that_observed_its_start() {
+        let mut routes = SyncRoutes::default();
+        let repo = Path::new("/project/notes");
+        let project_open = HashSet::from(["/project".into(), "/project/notes".into()]);
+        let project_closed = HashSet::from(["/project/notes".into()]);
+
+        assert_eq!(
+            routes.projects(repo, false, true, project_open.clone()),
+            project_open
+        );
+        assert_eq!(
+            routes.projects(repo, true, false, project_closed.clone()),
+            project_closed
+        );
+        assert_eq!(
+            routes.projects(repo, false, false, project_closed.clone()),
+            project_open
+        );
+        assert_eq!(
+            routes.projects(repo, false, false, project_closed.clone()),
+            project_closed
         );
     }
 }

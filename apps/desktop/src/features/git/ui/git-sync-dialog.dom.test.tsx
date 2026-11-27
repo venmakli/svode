@@ -20,7 +20,12 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
   });
 } else {
   let activeSpacePath = "/project";
-  const space = { activeRootPath: "/project" };
+  let activeRootPath = "/project";
+  const space = {
+    get activeRootPath() {
+      return activeRootPath;
+    },
+  };
   mock.module("@/features/space", () => ({
     selectActiveSpacePath: () => activeSpacePath,
     getSpaceSnapshot: () => ({ ...space, activeSpacePath }),
@@ -378,6 +383,63 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
       await dom.render(null);
       clearNativeMocks();
       useGitStore.getState().clear("/project");
+      await dom.dispose();
+    }
+  });
+
+  test("an explicit sync still settles when the window switches projects", async () => {
+    const dom = await createTestDom();
+    const project = "/project";
+    const nextProject = "/next";
+    activeRootPath = project;
+    activeSpacePath = project;
+    mockNativeIpc((command) => {
+      if (command === "subscribe_git_transfer") return 1;
+      if (
+        command === "unsubscribe_git_transfer" ||
+        command === "git_sync_trigger"
+      )
+        return null;
+      throw new Error(command);
+    });
+    const { useAppGitFocus } = await import("../hooks/use-app-git-focus");
+    const { useGitStore } = await import("../model/git-store");
+    const { emitNativeTestEvent } = await import("@/platform/native/testing");
+    function Host() {
+      useAppGitFocus();
+      return null;
+    }
+    const report = (active: boolean, syncedAt: number | null = null) =>
+      emitNativeTestEvent("git:sync-state", {
+        projectPath: project,
+        repository: project,
+        active,
+        background: false,
+        report: null,
+        error: null,
+        syncedAt,
+      });
+
+    try {
+      await dom.render(<Host />);
+      await report(true);
+      expect(useGitStore.getState().backendSyncing[project]).toBe(true);
+
+      activeRootPath = nextProject;
+      activeSpacePath = nextProject;
+      await dom.render(<Host />);
+      await report(false, 42);
+      expect(useGitStore.getState().backendSyncing[project]).toBe(false);
+      expect(useGitStore.getState().lastSynced[project]).toBe(42);
+
+      await report(true);
+      expect(useGitStore.getState().backendSyncing[project]).toBe(false);
+    } finally {
+      await dom.render(null);
+      useGitStore.getState().clear(project);
+      activeRootPath = project;
+      activeSpacePath = project;
+      clearNativeMocks();
       await dom.dispose();
     }
   });
