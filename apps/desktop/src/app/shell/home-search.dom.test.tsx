@@ -171,7 +171,8 @@ if (process.env.SVODE_HOME_SEARCH_DOM !== "1") {
   const pathApi = { ...(await import("@/platform/filesystem/path-api")) };
   mock.module("@/platform/filesystem/path-api", () => ({
     ...pathApi,
-    pathExists: async (path: string) => !path.endsWith("/gone.md"),
+    projectPathExists: async (_projectPath: string, path: string) =>
+      !path.endsWith("/gone.md"),
   }));
   mock.module("./navigation-guards", () => ({
     passNavigationGuards: async () => {

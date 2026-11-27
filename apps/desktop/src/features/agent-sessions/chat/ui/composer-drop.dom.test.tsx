@@ -51,7 +51,7 @@ if (process.env.SVODE_COMPOSER_DROP_DOM !== "1") {
   mock.module("sonner", () => ({ toast, Toaster: () => null }));
 
   const key: AgentSessionKeyDto = { agent: "codex", namespace: "native", sessionId: "s1" };
-  /** What `path_kind` answers per absolute path; anything else is missing. */
+  /** What the path probes return per absolute path; anything else is missing. */
   let kinds: Record<string, "file" | "directory"> = {};
   /** Paths that are there but cannot be read. */
   let unreadable: string[] = [];
@@ -74,7 +74,11 @@ if (process.env.SVODE_COMPOSER_DROP_DOM !== "1") {
         );
         return 1;
       }
+      case "project_path_kind":
       case "path_kind":
+        if (command === "project_path_kind") {
+          expect(payload.projectPath).toBe("/project");
+        }
         asked.push(payload.path as string);
         return kinds[payload.path as string]
           ? {

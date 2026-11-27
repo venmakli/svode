@@ -21,14 +21,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{blocking, space};
-
-    fn unpolled<F: std::future::Future + Send>(_command: F) {}
-
-    #[test]
-    fn space_listing_is_an_async_command() {
-        unpolled(space::list_spaces(String::new()));
-    }
+    use super::blocking;
 
     #[tokio::test]
     async fn work_runs_on_another_thread_and_returns_its_result() {

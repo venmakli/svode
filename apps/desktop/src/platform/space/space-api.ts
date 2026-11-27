@@ -1,7 +1,12 @@
-import { listenFileSignal, updateSpaceWatch } from "@/platform/runtime/signals";
+import {
+  listenFileSignal,
+  listenScopedSignal,
+  updateSpaceWatch,
+} from "@/platform/runtime/signals";
 import type { VariableSourceDto } from "@/platform/settings/app-variables-api";
 import { invokeCommand } from "@/platform/native/invoke";
-import { invokeRuntime } from "@/platform/runtime/client";
+import { invokeRuntime, openRuntimeStream } from "@/platform/runtime/client";
+import type { CloneProgressDto } from "@/platform/git/git-types";
 import { listenCurrentAppWindowEvent } from "@/platform/native/window";
 import {
   listen,
@@ -90,11 +95,11 @@ export type SpaceFileEventName =
   | "file:deleted";
 
 export function listProjects(): Promise<SpaceInfoDto[]> {
-  return invokeCommand<SpaceInfoDto[]>("list_projects");
+  return invokeRuntime<SpaceInfoDto[]>("list_projects");
 }
 
 export function openProject(id: string): Promise<EnterProjectResultDto> {
-  return invokeCommand<EnterProjectResultDto>("open_project", { id });
+  return invokeRuntime<EnterProjectResultDto>("open_project", { id });
 }
 
 export function openProjectWindow(projectId: string): Promise<void> {
@@ -121,7 +126,7 @@ export function activateHomeProject(
   id: string,
   request: ProjectWindowRequestDto,
 ): Promise<EnterProjectResultDto> {
-  return invokeCommand<EnterProjectResultDto>("activate_home_project", {
+  return invokeRuntime<EnterProjectResultDto>("activate_home_project", {
     id,
     request,
   });
@@ -150,7 +155,9 @@ export function listProjectsInOtherWindows(): Promise<string[]> {
 export function listenProjectListChanged(
   handler: () => void,
 ): Promise<UnlistenFn> {
-  return listen("projects:changed", () => handler());
+  return listenScopedSignal({ kind: "host" }, (signal) => {
+    if (signal.name === "projects:changed") handler();
+  });
 }
 
 export function listenProjectWindowsChanged(
@@ -179,33 +186,34 @@ export interface CreateProjectInput {
 export function createProject(
   input: CreateProjectInput,
 ): Promise<SpaceInfoDto> {
-  return invokeCommand<SpaceInfoDto>("create_project", { ...input });
+  return invokeRuntime<SpaceInfoDto>("create_project", { ...input });
 }
 
 export function openProjectFolder(path: string): Promise<SpaceInfoDto> {
-  return invokeCommand<SpaceInfoDto>("open_project_folder", { path });
+  return invokeRuntime<SpaceInfoDto>("open_project_folder", { path });
 }
 
 export function cloneProject(
   url: string,
   targetPath: string,
+  onProgress: (progress: CloneProgressDto) => void,
 ): Promise<SpaceInfoDto> {
-  return invokeCommand<SpaceInfoDto>("project_clone", { url, targetPath });
+  return openRuntimeStream("project_clone", { url, targetPath }, onProgress);
 }
 
 export function deleteProject(
   id: string,
   deleteFiles?: boolean,
 ): Promise<void> {
-  return invokeCommand<void>("delete_project", { id, deleteFiles });
+  return invokeRuntime<void>("delete_project", { id, deleteFiles });
 }
 
 export function listSpaces(spacePath: string): Promise<SpaceInfoDto[]> {
-  return invokeCommand<SpaceInfoDto[]>("list_spaces", { spacePath });
+  return invokeRuntime<SpaceInfoDto[]>("list_spaces", { spacePath });
 }
 
 export function getSpaceConfig(spacePath: string): Promise<SpaceConfigDto> {
-  return invokeCommand<SpaceConfigDto>("get_space_config", { spacePath });
+  return invokeRuntime<SpaceConfigDto>("get_space_config", { spacePath });
 }
 
 export function saveSpaceConfig(
@@ -213,7 +221,7 @@ export function saveSpaceConfig(
   configData: SpaceConfigDto,
   projectPath?: string | null,
 ): Promise<void> {
-  return invokeCommand<void>("save_space_config", {
+  return invokeRuntime<void>("save_space_config", {
     spacePath,
     configData,
     projectPath,
@@ -224,7 +232,7 @@ export function reorderSpaces(
   projectPath: string,
   orderedSpaceIds: string[],
 ): Promise<SpaceInfoDto[]> {
-  return invokeCommand<SpaceInfoDto[]>("reorder_spaces", {
+  return invokeRuntime<SpaceInfoDto[]>("reorder_spaces", {
     projectPath,
     orderedSpaceIds,
   });
@@ -234,7 +242,7 @@ export function ensureSpaceScaffold(
   projectPath: string,
   spacePath: string,
 ): Promise<void> {
-  return invokeCommand<void>("ensure_space_scaffold", {
+  return invokeRuntime<void>("ensure_space_scaffold", {
     projectPath,
     spacePath,
   });
@@ -322,7 +330,7 @@ export interface CreateSpaceInput {
 }
 
 export function createSpace(input: CreateSpaceInput): Promise<SpaceInfoDto> {
-  return invokeCommand<SpaceInfoDto>("create_space", { ...input });
+  return invokeRuntime<SpaceInfoDto>("create_space", { ...input });
 }
 
 export function deleteSpace(
@@ -330,7 +338,7 @@ export function deleteSpace(
   spaceId: string,
   deleteFiles?: boolean,
 ): Promise<void> {
-  return invokeCommand<void>("delete_space", {
+  return invokeRuntime<void>("delete_space", {
     parentPath,
     spaceId,
     deleteFiles,
@@ -340,8 +348,12 @@ export function deleteSpace(
 export function cloneMissingSpace(
   projectPath: string,
   spaceId: string,
+  onProgress?: (progress: CloneProgressDto) => void,
 ): Promise<void> {
-  return invokeCommand<void>("clone_missing_space", { projectPath, spaceId });
+  const input = { projectPath, spaceId };
+  return onProgress
+    ? openRuntimeStream("clone_missing_space", input, onProgress)
+    : invokeRuntime("clone_missing_space", input);
 }
 
 export interface CloneSpaceInput {
@@ -351,8 +363,11 @@ export interface CloneSpaceInput {
   gitType: SpaceGitTypeDto;
 }
 
-export function cloneSpace(input: CloneSpaceInput): Promise<void> {
-  return invokeCommand<void>("git_clone_space", { ...input });
+export function cloneSpace(
+  input: CloneSpaceInput,
+  onProgress: (progress: CloneProgressDto) => void,
+): Promise<void> {
+  return openRuntimeStream("git_clone_space", { ...input }, onProgress);
 }
 
 export interface RegisterClonedSpaceInput {
@@ -367,14 +382,14 @@ export interface RegisterClonedSpaceInput {
 export function registerClonedSpace(
   input: RegisterClonedSpaceInput,
 ): Promise<void> {
-  return invokeCommand<void>("register_cloned_space", { ...input });
+  return invokeRuntime<void>("register_cloned_space", { ...input });
 }
 
 export function removeMissingSpace(
   projectPath: string,
   spaceId: string,
 ): Promise<void> {
-  return invokeCommand<void>("remove_missing_space", { projectPath, spaceId });
+  return invokeRuntime<void>("remove_missing_space", { projectPath, spaceId });
 }
 
 export function watchSpace(space: string): Promise<void> {

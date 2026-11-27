@@ -26,11 +26,13 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Index,
     Capability::AgentSessions,
     Capability::Routines,
+    Capability::Projects,
 ];
 
 pub(crate) struct LocalRuntime<'a> {
     pub(crate) app: &'a AppHandle,
     pub(crate) webview_label: &'a str,
+    pub(crate) window_label: &'a str,
     pub(crate) stream: Option<Stream>,
     subscriber: Option<Arc<Subscriber>>,
 }
@@ -95,6 +97,27 @@ impl AddressResolver for LocalRuntime<'_> {
                     if !ready {
                         return Err(AppError::SpaceNotFound(space.to_owned()));
                     }
+                }
+            }
+            Address::SpaceConfig { space, project } => {
+                let space_path = PathBuf::from(space);
+                let mut roots = self.registered_roots().await?;
+                if let Some(project) = project {
+                    roots.retain(|root| same_local_path(root, Path::new(project)));
+                }
+                let served = crate::commands::blocking(move || {
+                    Ok(roots.iter().any(|root| {
+                        same_local_path(root, &space_path)
+                            || svode_core::space_config::read(root).is_ok_and(|config| {
+                                config.spaces.iter().flatten().any(|child| {
+                                    same_local_path(&root.join(&child.path), &space_path)
+                                })
+                            })
+                    }))
+                })
+                .await?;
+                if !served {
+                    return Err(AppError::SpaceNotFound(space.to_owned()));
                 }
             }
             Address::Project(project) => {
@@ -175,6 +198,8 @@ pub(crate) async fn runtime_request(
 ) -> Result<Response, RuntimeError> {
     let app = webview.app_handle();
     let label = webview.label();
+    let window = webview.window();
+    let window_label = window.label();
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
@@ -187,6 +212,7 @@ pub(crate) async fn runtime_request(
                 &LocalRuntime {
                     app,
                     webview_label: label,
+                    window_label,
                     stream,
                     subscriber: connection_id.and_then(|id| signals.subscriber(label, id)),
                 },
@@ -204,6 +230,7 @@ pub(crate) async fn runtime_request(
                 LocalRuntime {
                     app,
                     webview_label: label,
+                    window_label,
                     stream: None,
                     subscriber: None,
                 }
@@ -307,6 +334,14 @@ impl Subscriber {
 
     fn interested(&self, target: SignalTarget<'_>) -> bool {
         match target {
+            SignalTarget::Host => self.scopes.lock()
+                .expect("runtime signal interest mutex poisoned")
+                .as_ref().is_some_and(|scopes| scopes.contains(&SignalScope::Host)),
+            SignalTarget::Project(project) => self.scopes.lock()
+                .expect("runtime signal interest mutex poisoned")
+                .as_ref().is_some_and(|scopes| scopes.iter().any(|scope| {
+                    matches!(scope, SignalScope::Project { project: observed } if observed == project)
+                })),
             SignalTarget::FileWatch(space) => self
                 .spaces
                 .lock()
@@ -320,6 +355,7 @@ impl Subscriber {
                 .as_ref()
                 .is_some_and(|scopes| {
                     scopes.iter().any(|scope| match scope {
+                        SignalScope::Host => false,
                         SignalScope::Project { project: observed } => project == observed,
                         SignalScope::Space {
                             project: observed_project,
@@ -462,6 +498,67 @@ mod tests {
             &signals.subscriber("main", 2).unwrap(),
             &subscriber
         ));
+    }
+
+    #[test]
+    fn project_lifecycle_signals_follow_the_host_and_project_interests() {
+        use svode_runtime::signals::ProjectSignal;
+
+        let app = tauri::test::mock_app();
+        let signals = RuntimeSignals::default();
+        let (delivered, received) = std::sync::mpsc::channel();
+        for (label, scope) in [
+            ("host", SignalScope::Host),
+            (
+                "project",
+                SignalScope::Project {
+                    project: "/project".into(),
+                },
+            ),
+            (
+                "other",
+                SignalScope::Project {
+                    project: "/other".into(),
+                },
+            ),
+            (
+                "space",
+                SignalScope::Space {
+                    project: "/project".into(),
+                    space: "/project/notes".into(),
+                },
+            ),
+        ] {
+            let delivered = delivered.clone();
+            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+                delivered
+                    .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
+                    .unwrap();
+                Ok(())
+            });
+        }
+
+        signals.publish(&Signal::Project(ProjectSignal::RegistryChanged(())));
+        signals.publish(&Signal::Project(ProjectSignal::SpaceRemoved {
+            project_path: "/project".into(),
+            space_id: "notes".into(),
+        }));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [
+                (
+                    "host",
+                    serde_json::json!({"name": "projects:changed", "payload": null})
+                ),
+                (
+                    "project",
+                    serde_json::json!({
+                        "name": "space:removed",
+                        "payload": {"projectPath": "/project", "spaceId": "notes"}
+                    })
+                ),
+            ]
+        );
     }
 
     #[test]

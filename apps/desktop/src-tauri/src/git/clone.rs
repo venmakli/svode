@@ -1,27 +1,18 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use svode_runtime::projects::CloneProgress;
+use svode_runtime::stream::Stream;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{ChildStderr, Command};
 
 use crate::{AppError, process};
 use svode_core::git::cli::{self as git_cli, GitCli};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloneProgress {
-    pub space_path: String,
-    pub phase: String,
-    pub percent: u32,
-}
-
-/// Clone a repository while streaming `--progress` output to the frontend
-/// via the `clone:progress` Tauri event.
+/// Clone a repository and stream Git progress to the calling operation.
 pub async fn clone_with_progress(
     cli: &GitCli,
-    app: &AppHandle,
+    progress: Option<&Stream>,
     url: &str,
     target_dir: &Path,
 ) -> Result<(), AppError> {
@@ -65,52 +56,11 @@ pub async fn clone_with_progress(
         .take()
         .ok_or_else(|| AppError::GitCommandFailed("Missing stderr".into()))?;
 
-    let space_path = target_str.to_string();
-    let app_clone = app.clone();
-    let parser = tokio::spawn(async move {
-        // Byte-level loop: git --progress writes in-place updates terminated
-        // with '\r' (no '\n'), so a line-based reader would buffer everything
-        // until the final newline. We flush the accumulator on EITHER '\r'
-        // or '\n' so each 1% tick reaches the frontend immediately.
-        let mut reader = stderr;
-        let mut chunk = [0u8; 256];
-        let mut line = Vec::<u8>::new();
-        let mut collected_stderr = String::new();
-        loop {
-            let n = match reader.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            for &byte in &chunk[..n] {
-                if byte == b'\r' || byte == b'\n' {
-                    if !line.is_empty() {
-                        let text = String::from_utf8_lossy(&line).into_owned();
-                        collected_stderr.push_str(&text);
-                        collected_stderr.push('\n');
-                        if let Some((phase, percent)) = parse_progress(text.trim()) {
-                            let _ = app_clone.emit(
-                                "clone:progress",
-                                CloneProgress {
-                                    space_path: space_path.clone(),
-                                    phase,
-                                    percent,
-                                },
-                            );
-                        }
-                        line.clear();
-                    }
-                } else {
-                    line.push(byte);
-                }
-            }
-        }
-        if !line.is_empty() {
-            let text = String::from_utf8_lossy(&line).into_owned();
-            collected_stderr.push_str(&text);
-        }
-        collected_stderr
-    });
+    let parser = tokio::spawn(read_clone_progress(
+        stderr,
+        target_str.to_owned(),
+        progress.cloned(),
+    ));
 
     let status = child
         .wait()
@@ -145,7 +95,7 @@ pub async fn clone_with_progress(
 /// root while streaming progress to the frontend.
 pub async fn submodule_add_with_progress(
     cli: &GitCli,
-    app: &AppHandle,
+    progress: Option<&Stream>,
     project_path: &Path,
     url: &str,
     space_folder: &str,
@@ -194,48 +144,7 @@ pub async fn submodule_add_with_progress(
         .take()
         .ok_or_else(|| AppError::GitCommandFailed("Missing stderr".into()))?;
 
-    let space_path = target_str;
-    let app_clone = app.clone();
-    let parser = tokio::spawn(async move {
-        let mut reader = stderr;
-        let mut chunk = [0u8; 256];
-        let mut line = Vec::<u8>::new();
-        let mut collected_stderr = String::new();
-        loop {
-            let n = match reader.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            for &byte in &chunk[..n] {
-                if byte == b'\r' || byte == b'\n' {
-                    if !line.is_empty() {
-                        let text = String::from_utf8_lossy(&line).into_owned();
-                        collected_stderr.push_str(&text);
-                        collected_stderr.push('\n');
-                        if let Some((phase, percent)) = parse_progress(text.trim()) {
-                            let _ = app_clone.emit(
-                                "clone:progress",
-                                CloneProgress {
-                                    space_path: space_path.clone(),
-                                    phase,
-                                    percent,
-                                },
-                            );
-                        }
-                        line.clear();
-                    }
-                } else {
-                    line.push(byte);
-                }
-            }
-        }
-        if !line.is_empty() {
-            let text = String::from_utf8_lossy(&line).into_owned();
-            collected_stderr.push_str(&text);
-        }
-        collected_stderr
-    });
+    let parser = tokio::spawn(read_clone_progress(stderr, target_str, progress.cloned()));
 
     let status = child
         .wait()
@@ -266,6 +175,53 @@ pub async fn submodule_add_with_progress(
 
     svode_core::git::branch::prepare(cli, project_path, &target_dir, true).await?;
     Ok(())
+}
+
+async fn read_clone_progress(
+    mut reader: ChildStderr,
+    space_path: String,
+    progress: Option<Stream>,
+) -> String {
+    // Byte-level loop: git --progress writes in-place updates terminated
+    // with '\r' (no '\n'), so a line-based reader would buffer everything
+    // until the final newline. We flush the accumulator on EITHER '\r'
+    // or '\n' so each 1% tick reaches the frontend immediately.
+    let mut chunk = [0u8; 256];
+    let mut line = Vec::<u8>::new();
+    let mut collected_stderr = String::new();
+    loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        for &byte in &chunk[..n] {
+            if byte == b'\r' || byte == b'\n' {
+                if !line.is_empty() {
+                    let text = String::from_utf8_lossy(&line).into_owned();
+                    collected_stderr.push_str(&text);
+                    collected_stderr.push('\n');
+                    if let Some((phase, percent)) = parse_progress(text.trim())
+                        && let Some(progress) = &progress
+                    {
+                        progress.send(CloneProgress {
+                            space_path: space_path.clone(),
+                            phase,
+                            percent,
+                        });
+                    }
+                    line.clear();
+                }
+            } else {
+                line.push(byte);
+            }
+        }
+    }
+    if !line.is_empty() {
+        let text = String::from_utf8_lossy(&line).into_owned();
+        collected_stderr.push_str(&text);
+    }
+    collected_stderr
 }
 
 /// Parse a single git --progress line, e.g.

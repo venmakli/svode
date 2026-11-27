@@ -4,6 +4,7 @@ import {
   homeDirectory,
   pathExists,
   pathKind,
+  projectPathKind,
   readLocalFile,
   searchProjectFiles,
   type PathKindDto,
@@ -40,9 +41,16 @@ export async function localPathKind(path: string): Promise<PathKindDto | null> {
  * What a drop attaches: a file or a folder that can be read, else null. A
  * network share is refused without looking at it (`08` security).
  */
-async function readableKind(path: string): Promise<PathKindDto | null> {
+async function readableKind(
+  path: string,
+  projectPath?: string,
+): Promise<PathKindDto | null> {
   if (isNetworkPath(path)) return null;
-  const local = await pathKind(path).catch(() => null);
+  const local = await (
+    projectPath !== undefined
+      ? projectPathKind(projectPath, path)
+      : pathKind(path)
+  ).catch(() => null);
   return local?.readable ? local.kind : null;
 }
 
@@ -155,7 +163,7 @@ export async function droppedResourceAttachment(
   if (resource.kind !== "file" && /[\\/]README\.md$/i.test(path)) {
     path = path.replace(/[\\/]README\.md$/i, "");
   }
-  const kind = await readableKind(path);
+  const kind = await readableKind(path, resource.projectPath);
   if (kind === null) return { ok: false, unavailable: [name] };
   if (kind === "file") {
     return {
@@ -170,7 +178,7 @@ export async function droppedResourceAttachment(
   if (resource.kind === "file") {
     // A page with its own directory is its README.
     const readme = joinPath(path, "README.md");
-    if ((await readableKind(readme)) === "file") {
+    if ((await readableKind(readme, resource.projectPath)) === "file") {
       return { ok: true, attachments: [attachmentOf(readme, name)] };
     }
   }

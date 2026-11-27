@@ -37,9 +37,10 @@ export function subscribeAttachmentsInvalidated(
 }
 
 export function subscribeAttachmentOwnerLifecycle(
+  projectPath: string,
   handler: (event: AttachmentOwnerLifecycleEventDto) => void,
 ): Promise<UnlistenFn> {
-  return listenAttachmentOwnerLifecycle(handler);
+  return listenAttachmentOwnerLifecycle(projectPath, handler);
 }
 
 export type { AttachmentOwnerLifecycleEventDto };

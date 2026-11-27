@@ -18,7 +18,6 @@ import { gitBranchErrorMessage } from "@/features/git";
 import { useSpaceStore, type SpaceGitType } from "../model";
 import {
   cloneAndRegisterSpace,
-  listenSpaceCloneProgress,
   type SpaceCloneProgress,
 } from "../api/space-actions";
 import {
@@ -86,7 +85,7 @@ export function useCreateSpaceDialog({
       ? `${activeRootPath}/${effectiveFolder}`
       : null;
   const { checking: slugChecking, collision: slugCollision } =
-    useSpacePathCollision(targetPath);
+    useSpacePathCollision(activeRootPath, targetPath);
   const projectFolderName = activeRootPath
     ? (activeRootPath.split("/").pop() ?? "")
     : "";
@@ -139,13 +138,12 @@ export function useCreateSpaceDialog({
         percent: 0,
       });
 
-      const unlisten = await listenSpaceCloneProgress((progress) => {
-        if (progress.spacePath !== opts.targetPath) return;
-        setCloneProgress(progress);
-      });
-
       try {
-        await cloneAndRegisterSpace(opts);
+        await cloneAndRegisterSpace(opts, (progress) => {
+          setCloneProgress((current) =>
+            current?.spacePath === opts.targetPath ? progress : current,
+          );
+        });
         await loadSpaces(opts.parentPath);
         onOpenChange(false);
         resetForm();
@@ -173,8 +171,6 @@ export function useCreateSpaceDialog({
           description: gitBranchErrorMessage(err) ?? undefined,
         });
         setCloneProgress(null);
-      } finally {
-        unlisten();
       }
     },
     [loadSpaces, onOpenChange, resetForm],

@@ -6,6 +6,18 @@ export function pathExists(path: string): Promise<boolean> {
   return invokeCommand<boolean>("path_exists", { path });
 }
 
+/** A prospective project root chosen from a native folder picker. */
+export function projectTargetExists(path: string): Promise<boolean> {
+  return invokeRuntime("project_target_exists", { path });
+}
+
+export function projectPathExists(
+  projectPath: string,
+  path: string,
+): Promise<boolean> {
+  return invokeRuntime("project_path_exists", { projectPath, path });
+}
+
 export type PathKindDto = "file" | "directory";
 
 export interface LocalPathDto {
@@ -20,6 +32,13 @@ export interface LocalPathDto {
  */
 export function pathKind(path: string): Promise<LocalPathDto | null> {
   return invokeCommand<LocalPathDto | null>("path_kind", { path });
+}
+
+export function projectPathKind(
+  projectPath: string,
+  path: string,
+): Promise<LocalPathDto | null> {
+  return invokeRuntime("project_path_kind", { projectPath, path });
 }
 
 /** The user's home folder. */

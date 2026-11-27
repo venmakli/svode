@@ -107,7 +107,7 @@ export function useAttachmentsSource(
           scheduleRefresh();
         }
       }),
-      subscribeAttachmentOwnerLifecycle((event) => {
+      subscribeAttachmentOwnerLifecycle(projectPath, (event) => {
         if (lifecycleAffectsOwner(event, { projectPath, spaceId, spacePath })) {
           scheduleRefresh();
         }

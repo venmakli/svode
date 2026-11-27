@@ -71,11 +71,12 @@ impl SpacesEffects for Recorded {
         self.unready.lock().unwrap().push(key);
     }
 
-    fn emit(&self, event: &'static str, payload: serde_json::Value) {
-        self.events
-            .lock()
-            .unwrap()
-            .push((event.to_string(), payload));
+    fn publish(&self, signal: ProjectSignal) {
+        let envelope = serde_json::to_value(signal).unwrap();
+        self.events.lock().unwrap().push((
+            envelope["name"].as_str().unwrap().to_string(),
+            envelope["payload"].clone(),
+        ));
     }
 
     fn commit_creations(&self, project: &Path) {

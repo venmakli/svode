@@ -9,10 +9,7 @@ import {
   type GitRemoteAuthCredentials,
 } from "@/features/git";
 import { registerRootSpace } from "@/features/space";
-import {
-  cloneRootProject,
-  listenRootProjectCloneProgress,
-} from "../api/root-project-actions";
+import { cloneRootProject } from "../api/root-project-actions";
 import { getRootProjectErrorDescription } from "../lib/root-project-errors";
 import { projectNameFromCloneUrl } from "../model/project-clone";
 import type { CloneProjectSubmit, CloningProject } from "../model/root-project";
@@ -55,13 +52,10 @@ export function useCloneRootProject({
         percent: 0,
       });
 
-      let unlisten: (() => void) | undefined;
-
       try {
-        unlisten = await listenRootProjectCloneProgress((progress) => {
-          if (progress.spacePath !== targetPath) return;
+        const project = await cloneRootProject(url, targetPath, (progress) => {
           setCloningProject((prev) =>
-            prev
+            prev?.path === targetPath
               ? {
                   ...prev,
                   phase: progress.phase,
@@ -71,13 +65,14 @@ export function useCloneRootProject({
           );
         });
 
-        const project = await cloneRootProject(url, targetPath);
-        setCloningProject(null);
+        setCloningProject((prev) => (prev?.path === targetPath ? null : prev));
         registerRootSpace(project);
         await openProject(project.id);
       } catch (err) {
         if (isGitAuthRequiredError(err)) {
-          setCloningProject(null);
+          setCloningProject((prev) =>
+            prev?.path === targetPath ? null : prev,
+          );
           setPendingClone({ url, targetPath });
           setAuthChallenge(
             gitAuthChallengeFromRemoteUrl({
@@ -98,16 +93,18 @@ export function useCloneRootProject({
         const message =
           typeof err === "string" ? err : ((err as Error)?.message ?? "error");
         setCloningProject((prev) =>
-          prev
+          prev?.path === targetPath
             ? { ...prev, phase: "Failed", percent: 0, error: message }
             : prev,
         );
         toast.error(m.git_clone_failed(), {
           description: getRootProjectErrorDescription(err),
         });
-        window.setTimeout(() => setCloningProject(null), 6000);
-      } finally {
-        unlisten?.();
+        window.setTimeout(() => {
+          setCloningProject((prev) =>
+            prev?.path === targetPath && prev.error === message ? null : prev,
+          );
+        }, 6000);
       }
     },
     [openProject, setCloneDialogOpen],

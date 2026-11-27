@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use svode_core::storage::lfs::LfsState;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -87,34 +85,11 @@ pub use svode_core::storage::config::SpaceGitType;
 
 pub use svode_core::index::resolver::SpaceStatus;
 
-// --- Frontend view type ---
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpaceInfo {
-    pub id: String,
-    pub name: String,
-    pub icon: String,
-    pub description: String,
-    pub path: String,
-    pub has_spaces: bool,
-    #[serde(default)]
-    pub has_schema: bool,
-    #[serde(default)]
-    pub has_app: bool,
-    pub last_opened: Option<String>,
-    pub status: SpaceStatus,
-    #[serde(default)]
-    pub lfs_state: LfsState,
-    /// Why the project or space config exists but cannot be read; it is then
-    /// shown under its folder name, without its spaces and settings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_unreadable: Option<Unreadable>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use svode_core::storage::lfs::LfsState;
+    use svode_runtime::projects::SpaceInfo;
 
     #[test]
     fn local_config_accepts_git_user_policy() {

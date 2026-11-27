@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use svode_runtime::projects::SpaceInfo;
 
 use crate::error::AppError;
 use crate::files::{TreeNode, tree};
 
 use super::project;
-use super::types::SpaceInfo;
 
 pub fn list_recursive(space: &str) -> Result<Vec<TreeNode>, AppError> {
     tree::build_tree(space)

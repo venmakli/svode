@@ -5,6 +5,7 @@ pub mod collections;
 pub mod error;
 pub mod index;
 pub mod pages;
+pub mod projects;
 mod registry;
 pub mod routines;
 pub mod signals;
@@ -42,6 +43,7 @@ pub enum Capability {
     Index,
     AgentSessions,
     Routines,
+    Projects,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,10 @@ pub enum Address<'a> {
         project: Option<&'a str>,
     },
     Project(&'a str),
+    SpaceConfig {
+        space: &'a str,
+        project: Option<&'a str>,
+    },
     Host,
     ReleaseSpace,
     DocumentPair {
@@ -130,4 +136,5 @@ register_operations! {
     index: [IndexOperations],
     agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
     routines: [RoutineOperations],
+    projects: [ProjectOperations, CloneSpaceOperation],
 }

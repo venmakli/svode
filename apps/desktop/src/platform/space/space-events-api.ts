@@ -1,5 +1,7 @@
 import {
   listenRelocationSignal,
+  listenScopedSignal,
+  type ProjectSpacesSignal,
   type ContentRelocationDto,
   type ContentRelocationSignal,
 } from "@/platform/runtime/signals";
@@ -25,25 +27,21 @@ export interface ProjectSpacesChangedEventDto {
   spaceId: string;
 }
 
-const PROJECT_SPACES_EVENTS = [
-  "space:added",
-  "space:removed",
-  "space:status_changed",
-] as const;
-
-export async function listenProjectSpacesChanged(
-  handler: (payload: ProjectSpacesChangedEventDto) => void,
+export function listenProjectSpacesChanged(
+  projectPath: string,
+  handler: (signal: ProjectSpacesSignal) => void,
 ): Promise<UnlistenFn> {
-  const unlisten = await Promise.all(
-    PROJECT_SPACES_EVENTS.map((name) =>
-      listen<ProjectSpacesChangedEventDto>(name, (event) =>
-        handler(event.payload),
-      ),
-    ),
+  return listenScopedSignal(
+    { kind: "project", project: projectPath },
+    (signal) => {
+      switch (signal.name) {
+        case "space:added":
+        case "space:removed":
+        case "space:status_changed":
+          if (signal.payload.projectPath === projectPath) handler(signal);
+      }
+    },
   );
-  return () => {
-    for (const dispose of unlisten) dispose();
-  };
 }
 
 /** A path a content move left and where the same content is after it. */

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{
     AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -37,16 +37,7 @@ pub enum WindowOpenIntent {
     },
 }
 
-/// What the window of a project does for an action started in another window:
-/// the window comes forward and, for an object, a new chat or Search, opens it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum ProjectWindowRequest {
-    Focus,
-    NewChat,
-    Open { item: Box<NavigationItem> },
-    Search,
-}
+type ProjectWindowRequest = svode_runtime::projects::ProjectWindowRequest<NavigationItem>;
 
 /// The view a window keeps after it takes a project: the Space of the project,
 /// or Home working with it as the active project.

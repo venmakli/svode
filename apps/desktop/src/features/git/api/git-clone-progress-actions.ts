@@ -1,8 +1,8 @@
-import { listenCloneProgress } from "@/platform/git/git-api";
 import type { CloneProgressDto } from "@/platform/git/git-types";
 import { useGitStore, type GitCloneProgress } from "../model";
 
 export interface GitCloneProgressTracker {
+  report: (progress: CloneProgressDto) => void;
   complete: () => void;
   fail: (message: string) => void;
   dispose: () => void;
@@ -23,9 +23,9 @@ function toGitCloneProgress(progress: CloneProgressDto): GitCloneProgress {
   };
 }
 
-export async function trackSpaceCloneProgress(
+export function trackSpaceCloneProgress(
   spacePath: string,
-): Promise<GitCloneProgressTracker> {
+): GitCloneProgressTracker {
   let disposed = false;
   setSpaceCloneProgress(spacePath, {
     status: "starting",
@@ -33,26 +33,28 @@ export async function trackSpaceCloneProgress(
     percent: 0,
   });
 
-  const unlisten = await listenCloneProgress((progress) => {
-    if (disposed) return;
-    if (progress.spacePath !== spacePath) return;
-    setSpaceCloneProgress(spacePath, toGitCloneProgress(progress));
-  });
-
   return {
+    report: (progress) => {
+      if (!disposed)
+        setSpaceCloneProgress(spacePath, toGitCloneProgress(progress));
+    },
     complete: () => setSpaceCloneProgress(spacePath, null),
     fail: (message) => {
-      setSpaceCloneProgress(spacePath, {
+      const failure: GitCloneProgress = {
         status: "failed",
         phase: null,
         percent: 0,
         error: message,
-      });
-      window.setTimeout(() => setSpaceCloneProgress(spacePath, null), 6000);
+      };
+      setSpaceCloneProgress(spacePath, failure);
+      window.setTimeout(() => {
+        if (useGitStore.getState().cloning[spacePath] === failure) {
+          setSpaceCloneProgress(spacePath, null);
+        }
+      }, 6000);
     },
     dispose: () => {
       disposed = true;
-      unlisten();
     },
   };
 }

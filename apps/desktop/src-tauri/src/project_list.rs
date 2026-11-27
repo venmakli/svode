@@ -12,12 +12,11 @@ use std::time::Duration;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use svode_core::project::registry;
-use tauri::{AppHandle, Emitter, Manager};
+use svode_runtime::signals::{ProjectSignal, Signal};
+use tauri::{AppHandle, Manager};
 
 use crate::routines::RoutineSchedulerState;
-
-/// The list of Projects of the device changed on disk.
-pub const PROJECT_LIST_CHANGED_EVENT: &str = "projects:changed";
+use crate::runtime::RuntimeSignals;
 
 /// A series of writes, such as a lock and an atomic replace, is one change.
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -62,7 +61,8 @@ fn changed(app: &AppHandle) {
         tracing::warn!("failed to rebuild recent projects menu: {error}");
     }
     app.state::<RoutineSchedulerState>().sync(app);
-    let _ = app.emit(PROJECT_LIST_CHANGED_EVENT, ());
+    app.state::<RuntimeSignals>()
+        .publish(&Signal::Project(ProjectSignal::RegistryChanged(())));
 }
 
 /// Watch the list in `dir` and call `on_change` once for a series of

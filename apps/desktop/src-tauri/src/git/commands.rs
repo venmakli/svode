@@ -210,72 +210,80 @@ pub async fn git_init_space(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn git_clone_space(
-    state: State<'_, GitState>,
-    autocommit: State<'_, Arc<AutocommitService>>,
-    app: AppHandle,
-    url: String,
-    target_path: String,
-    project_path: String,
-    git_type: String,
-) -> Result<(), AppError> {
-    ops::validate_clone_url(&url)?;
-    let project_dir = PathBuf::from(&project_path);
-    let target = PathBuf::from(&target_path);
-    let target_folder = repo_relative_from_base(&project_dir, &target, RootMode::Reject)?;
-    let space_folder = svode_core::git::path::normalize_space_folder(&target_folder)?;
-    if let Some(parent_dir) = target.parent() {
-        std::fs::create_dir_all(parent_dir)?;
-    }
+impl svode_runtime::projects::CloneSpaceOperation for crate::runtime::LocalRuntime<'_> {
+    async fn git_clone_space(
+        &self,
+        url: String,
+        target_path: String,
+        project_path: String,
+        git_type: String,
+    ) -> Result<(), AppError> {
+        let state = self.app.state::<GitState>();
+        let autocommit = self.app.state::<Arc<AutocommitService>>();
+        let app = self.app.clone();
+        ops::validate_clone_url(&url)?;
+        let project_dir = PathBuf::from(&project_path);
+        let target = PathBuf::from(&target_path);
+        let target_folder = repo_relative_from_base(&project_dir, &target, RootMode::Reject)?;
+        let space_folder = svode_core::git::path::normalize_space_folder(&target_folder)?;
+        if let Some(parent_dir) = target.parent() {
+            std::fs::create_dir_all(parent_dir)?;
+        }
 
-    crate::git::delivery::require_scope_repair(&app, &project_dir, &project_dir).await?;
+        crate::git::delivery::require_scope_repair(&app, &project_dir, &project_dir).await?;
 
-    if git_type == "submodule" {
-        let cli = state.require_cli()?;
-        let child_lock = state.get_lock(&target).await;
-        let child_guard = child_lock.lock().await;
-        let lock = state.get_lock(&project_dir).await;
-        let _guard = lock.lock().await;
-        super::clone::submodule_add_with_progress(&cli, &app, &project_dir, &url, &space_folder)
+        if git_type == "submodule" {
+            let cli = state.require_cli()?;
+            let child_lock = state.get_lock(&target).await;
+            let child_guard = child_lock.lock().await;
+            let lock = state.get_lock(&project_dir).await;
+            let _guard = lock.lock().await;
+            super::clone::submodule_add_with_progress(
+                &cli,
+                self.stream.as_ref(),
+                &project_dir,
+                &url,
+                &space_folder,
+            )
             .await?;
-        // Scaffold .svode/ and README.md if not present
-        let svode_dir = target.join(".svode");
-        let svode_existed_before = svode_dir.exists();
-        let readme_existed_before = target.join("README.md").exists();
-        if svode_existed_before {
-            scaffold::ensure_scope_readme(&target, &space_folder)?;
-        } else {
-            scaffold::scaffold(&target, &space_folder, "", "", scaffold::Storage::Own)?;
-        }
-        drop(_guard);
-        drop(child_guard);
-        crate::git::delivery::repair_scope_best_effort(&app, &project_dir, &target).await;
-        if !svode_existed_before || !readme_existed_before {
-            let commit_result = if !svode_existed_before && readme_existed_before {
-                autocommit.commit_scaffold(project_dir, target).await
-            } else if !svode_existed_before {
-                autocommit
-                    .commit_scaffold_with_readme(project_dir, target)
-                    .await
+            // Scaffold .svode/ and README.md if not present
+            let svode_dir = target.join(".svode");
+            let svode_existed_before = svode_dir.exists();
+            let readme_existed_before = target.join("README.md").exists();
+            if svode_existed_before {
+                scaffold::ensure_scope_readme(&target, &space_folder)?;
             } else {
-                autocommit.commit_scope_readme(project_dir, target).await
-            };
-            if let Err(e) = commit_result {
-                tracing::warn!("commit_scaffold failed after submodule clone: {e}");
+                scaffold::scaffold(&target, &space_folder, "", "", scaffold::Storage::Own)?;
             }
+            drop(_guard);
+            drop(child_guard);
+            crate::git::delivery::repair_scope_best_effort(&app, &project_dir, &target).await;
+            if !svode_existed_before || !readme_existed_before {
+                let commit_result = if !svode_existed_before && readme_existed_before {
+                    autocommit.commit_scaffold(project_dir, target).await
+                } else if !svode_existed_before {
+                    autocommit
+                        .commit_scaffold_with_readme(project_dir, target)
+                        .await
+                } else {
+                    autocommit.commit_scope_readme(project_dir, target).await
+                };
+                if let Err(e) = commit_result {
+                    tracing::warn!("commit_scaffold failed after submodule clone: {e}");
+                }
+            }
+        } else {
+            // independent
+            let cli = state.require_cli()?;
+            let lock = state.get_lock(&target).await;
+            let _guard = lock.lock().await;
+            super::clone::clone_with_progress(&cli, self.stream.as_ref(), &url, &target).await?;
+            ops::add_independent_gitignore(&project_dir, &space_folder)?;
+            drop(_guard);
+            crate::git::delivery::repair_scope_best_effort(&app, &project_dir, &target).await;
         }
-    } else {
-        // independent
-        let cli = state.require_cli()?;
-        let lock = state.get_lock(&target).await;
-        let _guard = lock.lock().await;
-        super::clone::clone_with_progress(&cli, &app, &url, &target).await?;
-        ops::add_independent_gitignore(&project_dir, &space_folder)?;
-        drop(_guard);
-        crate::git::delivery::repair_scope_best_effort(&app, &project_dir, &target).await;
+        Ok(())
     }
-    Ok(())
 }
 
 #[tauri::command]

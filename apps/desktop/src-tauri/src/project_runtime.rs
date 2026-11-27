@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, Manager};
+use svode_runtime::signals::{ProjectSignal, Signal};
+use tauri::{AppHandle, Manager};
 use tokio::sync::Semaphore;
 
 use crate::AppError;
@@ -10,6 +11,7 @@ use crate::index::update::IndexUpdateState;
 use crate::index::{IndexKey, IndexState, SpacesChange};
 use crate::project_sessions::ProjectSessions;
 use crate::routines::RoutineStoreState;
+use crate::runtime::RuntimeSignals;
 use crate::space::types::SpaceStatus;
 use svode_core::system_path;
 
@@ -224,8 +226,8 @@ impl ProjectRuntimeState {
         for key in rebuild {
             effects.rebuild(key);
         }
-        for (event, payload) in space_events(project, &change) {
-            effects.emit(event, payload);
+        for signal in space_events(project, &change) {
+            effects.publish(signal);
         }
         Ok(change)
     }
@@ -338,7 +340,7 @@ pub(crate) trait SpacesEffects {
     fn repair_scope(&self, project: &Path, dir: &Path) -> impl Future<Output = ()> + Send;
     fn rebuild(&self, key: IndexKey);
     fn space_unready(&self, key: IndexKey) -> impl Future<Output = ()> + Send;
-    fn emit(&self, event: &'static str, payload: serde_json::Value);
+    fn publish(&self, signal: ProjectSignal);
     fn commit_creations(&self, project: &Path);
 }
 
@@ -367,8 +369,10 @@ impl SpacesEffects for WindowSpacesEffects<'_> {
             .await;
     }
 
-    fn emit(&self, event: &'static str, payload: serde_json::Value) {
-        let _ = self.app.emit(event, payload);
+    fn publish(&self, signal: ProjectSignal) {
+        self.app
+            .state::<RuntimeSignals>()
+            .publish(&Signal::Project(signal));
     }
 
     fn commit_creations(&self, project: &Path) {
@@ -420,39 +424,30 @@ fn change_departed_keys(project: &Path, change: &SpacesChange) -> Vec<IndexKey> 
         .collect()
 }
 
-/// The window events of `change`; the Space lists of the window follow them.
-fn space_events(project: &Path, change: &SpacesChange) -> Vec<(&'static str, serde_json::Value)> {
+/// Changes the interested views use to follow the project's Space list.
+fn space_events(project: &Path, change: &SpacesChange) -> Vec<ProjectSignal> {
     let project_path = system_path::user_facing_path(project);
-    let added = change.added.iter().map(|space| {
-        (
-            "space:added",
-            serde_json::json!({
-                "projectPath": project_path,
-                "spaceId": space.id,
-                "spacePath": system_path::user_facing_path(&project.join(&space.folder)),
-                "status": space.status,
-            }),
-        )
+    let added = change.added.iter().map(|space| ProjectSignal::SpaceAdded {
+        project_path: project_path.clone(),
+        space_id: space.id.clone(),
+        space_path: system_path::user_facing_path(&project.join(&space.folder)),
+        status: space.status,
     });
-    let removed = change.removed.iter().map(|space_id| {
-        (
-            "space:removed",
-            serde_json::json!({
-                "projectPath": project_path,
-                "spaceId": space_id,
-            }),
-        )
-    });
-    let changed = change.changed.iter().map(|space| {
-        (
-            "space:status_changed",
-            serde_json::json!({
-                "projectPath": project_path,
-                "spaceId": space.id,
-                "oldStatus": space.old,
-                "newStatus": space.new,
-            }),
-        )
-    });
+    let removed = change
+        .removed
+        .iter()
+        .map(|space_id| ProjectSignal::SpaceRemoved {
+            project_path: project_path.clone(),
+            space_id: space_id.clone(),
+        });
+    let changed = change
+        .changed
+        .iter()
+        .map(|space| ProjectSignal::SpaceStatusChanged {
+            project_path: project_path.clone(),
+            space_id: space.id.clone(),
+            old_status: space.old,
+            new_status: space.new,
+        });
     removed.chain(added).chain(changed).collect()
 }

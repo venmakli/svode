@@ -10,13 +10,15 @@ import { useSpaceStore } from "../model";
  * reconciliation read the list once more at most.
  */
 export function useProjectSpacesFollow() {
+  const projectPath = useSpaceStore((state) => state.activeRootPath);
   useEffect(() => {
+    if (!projectPath) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let reading = false;
     let again = false;
 
-    const reload = async (projectPath: string) => {
+    const reload = async () => {
       if (reading) {
         again = true;
         return;
@@ -40,18 +42,29 @@ export function useProjectSpacesFollow() {
       }
     };
 
-    listenProjectSpaceChanges(({ projectPath }) => {
-      if (disposed) return;
-      if (useSpaceStore.getState().activeRootPath !== projectPath) return;
-      void reload(projectPath);
-    }).then((dispose) => {
-      if (disposed) dispose();
-      else unlisten = dispose;
-    });
+    listenProjectSpaceChanges(projectPath, () => {
+      if (
+        !disposed &&
+        useSpaceStore.getState().activeRootPath === projectPath
+      ) {
+        void reload();
+      }
+    })
+      .then((dispose) => {
+        if (disposed) {
+          dispose();
+        } else {
+          unlisten = dispose;
+          void reload();
+        }
+      })
+      .catch((error) =>
+        console.warn("Failed to follow the project's Spaces:", error),
+      );
 
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [projectPath]);
 }

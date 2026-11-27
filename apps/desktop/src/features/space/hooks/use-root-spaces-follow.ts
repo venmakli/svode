@@ -15,7 +15,10 @@ export function useRootSpacesFollow() {
     )
       .then((cleanup) => {
         if (disposed) cleanup();
-        else unlisten = cleanup;
+        else {
+          unlisten = cleanup;
+          void useSpaceStore.getState().refreshRootSpaces();
+        }
       })
       .catch((err) => console.warn("listen projects:changed failed:", err));
     return () => {

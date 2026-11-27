@@ -60,6 +60,10 @@ export async function emitNativeTestEvent<T>(
 ): Promise<void> {
   if (
     name.startsWith("file:") ||
+    name === "projects:changed" ||
+    name === "space:added" ||
+    name === "space:removed" ||
+    name === "space:status_changed" ||
     name === "content:relocation" ||
     name === "routines:invalidated"
   ) {

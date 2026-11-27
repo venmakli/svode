@@ -1,4 +1,4 @@
-import { pathExists } from "@/platform/filesystem/path-api";
+import { projectPathExists } from "@/platform/filesystem/path-api";
 import {
   cloneMissingSpace as cloneMissingSpaceNative,
   cloneSpace,
@@ -9,7 +9,7 @@ import {
   removeMissingSpace as removeMissingSpaceNative,
   saveSpaceConfig,
 } from "@/platform/space/space-api";
-import { listen } from "@/platform/native/events";
+import type { CloneProgressDto } from "@/platform/git/git-types";
 import type {
   LfsMissing,
   LfsState,
@@ -26,11 +26,7 @@ export interface SpaceLfsStateChanged {
   unsent: LfsUnsent | null;
 }
 
-export interface SpaceCloneProgress {
-  spacePath: string;
-  phase: string;
-  percent: number;
-}
+export type SpaceCloneProgress = CloneProgressDto;
 
 export interface CloneAndRegisterSpaceInput {
   url: string;
@@ -42,8 +38,11 @@ export interface CloneAndRegisterSpaceInput {
   gitType: SpaceGitType;
 }
 
-export function spacePathExists(spacePath: string): Promise<boolean> {
-  return pathExists(spacePath);
+export function spacePathExists(
+  projectPath: string,
+  spacePath: string,
+): Promise<boolean> {
+  return projectPathExists(projectPath, spacePath);
 }
 
 export async function renameSpace(input: {
@@ -57,22 +56,26 @@ export async function renameSpace(input: {
   return nextConfig;
 }
 
-export function cloneMissingSpace(input: {
-  projectPath: string;
-  spaceId: string;
-}): Promise<void> {
-  return cloneMissingSpaceNative(input.projectPath, input.spaceId);
+export function cloneMissingSpace(
+  input: { projectPath: string; spaceId: string },
+  onProgress?: (progress: SpaceCloneProgress) => void,
+): Promise<void> {
+  return cloneMissingSpaceNative(input.projectPath, input.spaceId, onProgress);
 }
 
 export async function cloneAndRegisterSpace(
   input: CloneAndRegisterSpaceInput,
+  onProgress: (progress: SpaceCloneProgress) => void,
 ): Promise<void> {
-  await cloneSpace({
-    url: input.url,
-    targetPath: input.targetPath,
-    projectPath: input.parentPath,
-    gitType: input.gitType,
-  });
+  await cloneSpace(
+    {
+      url: input.url,
+      targetPath: input.targetPath,
+      projectPath: input.parentPath,
+      gitType: input.gitType,
+    },
+    onProgress,
+  );
   await registerClonedSpace({
     parentPath: input.parentPath,
     folderName: input.folderName,
@@ -102,12 +105,4 @@ export function listenSpaceLfsStateChanged(
  */
 export function requestSpaceLfsUnsent(projectPath: string): Promise<void> {
   return refreshLfsUnsent(projectPath);
-}
-
-export function listenSpaceCloneProgress(
-  handler: (progress: SpaceCloneProgress) => void,
-): Promise<() => void> {
-  return listen<SpaceCloneProgress>("clone:progress", (event) =>
-    handler(event.payload),
-  );
 }

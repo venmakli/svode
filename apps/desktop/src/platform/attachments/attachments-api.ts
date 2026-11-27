@@ -1,4 +1,5 @@
 import { invokeCommand } from "@/platform/native/invoke";
+import { listenProjectSpacesChanged } from "@/platform/space/space-events-api";
 import { listen, type UnlistenFn } from "@/platform/native/events";
 
 export type AttachmentKindDto =
@@ -130,6 +131,7 @@ export function listenAttachmentsInvalidated(
 }
 
 export async function listenAttachmentOwnerLifecycle(
+  projectPath: string,
   handler: (payload: AttachmentOwnerLifecycleEventDto) => void,
 ): Promise<UnlistenFn> {
   const unlisten = await Promise.all([
@@ -142,20 +144,19 @@ export async function listenAttachmentOwnerLifecycle(
           spaceId: event.payload.spaceId ?? null,
         }),
     ),
-    listen<{ projectPath: string; spaceId: string }>("space:added", (event) =>
-      handler({ kind: "registered", ...event.payload }),
-    ),
-    listen<{ projectPath: string; spaceId: string }>("space:removed", (event) =>
-      handler({ kind: "removed", ...event.payload }),
-    ),
-    listen<{
-      projectPath: string;
-      spaceId: string;
-      oldStatus: "ready" | "missing" | "broken";
-      newStatus: "ready" | "missing" | "broken";
-    }>("space:status_changed", (event) =>
-      handler({ kind: "status_changed", ...event.payload }),
-    ),
+    listenProjectSpacesChanged(projectPath, (signal) => {
+      switch (signal.name) {
+        case "space:added":
+          handler({ kind: "registered", ...signal.payload });
+          break;
+        case "space:removed":
+          handler({ kind: "removed", ...signal.payload });
+          break;
+        case "space:status_changed":
+          handler({ kind: "status_changed", ...signal.payload });
+          break;
+      }
+    }),
   ]);
   return () => {
     for (const dispose of unlisten) dispose();

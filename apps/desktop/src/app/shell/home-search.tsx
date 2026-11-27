@@ -18,7 +18,7 @@ import {
   useSpace,
   type SpaceInfo,
 } from "@/features/space";
-import { pathExists } from "@/platform/filesystem/path-api";
+import { projectPathExists } from "@/platform/filesystem/path-api";
 import { sendProjectWindowRequest } from "@/platform/space/space-api";
 import { useOpenInactiveProjectItem } from "./use-inactive-project-items";
 import * as m from "@/paraglide/messages.js";
@@ -101,9 +101,10 @@ function HomeProjectSearch({
         toast.error(m.search_space_unavailable({ name: target.spaceName }));
         return;
       }
-      const exists = await pathExists(`${root}/${target.path}`).catch(
-        () => true,
-      );
+      const exists = await projectPathExists(
+        project.path,
+        `${root}/${target.path}`,
+      ).catch(() => true);
       if (!exists) {
         toast.error(m.search_result_unavailable({ title: target.title }));
         return;

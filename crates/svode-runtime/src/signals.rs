@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use svode_core::index::resolver::SpaceStatus;
 use svode_core::routines::model::RoutineInvalidationPayload;
 use svode_tools::host::ContentRelocation;
 
@@ -8,6 +9,7 @@ use crate::{Address, Capability};
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SignalScope {
+    Host,
     Project { project: String },
     Space { project: String, space: String },
 }
@@ -15,6 +17,7 @@ pub enum SignalScope {
 impl SignalScope {
     pub fn address(&self) -> Address<'_> {
         match self {
+            Self::Host => Address::Host,
             Self::Project { project } => Address::Project(project),
             Self::Space { project, space } => Address::Space {
                 space,
@@ -27,6 +30,8 @@ impl SignalScope {
 /// A Space file watch is addressed as it was registered with the watcher.
 /// Other scoped invalidations identify both their project and their Space.
 pub enum SignalTarget<'a> {
+    Host,
+    Project(&'a str),
     FileWatch(&'a str),
     ProjectSpace { project: &'a str, space: &'a str },
 }
@@ -67,11 +72,39 @@ pub enum RelocationSignal {
     },
 }
 
+/// Changes to project discovery and the membership of a registered project.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "name", content = "payload", rename_all_fields = "camelCase")]
+pub enum ProjectSignal {
+    #[serde(rename = "projects:changed")]
+    RegistryChanged(()),
+    #[serde(rename = "space:added")]
+    SpaceAdded {
+        project_path: String,
+        space_id: String,
+        space_path: String,
+        status: SpaceStatus,
+    },
+    #[serde(rename = "space:removed")]
+    SpaceRemoved {
+        project_path: String,
+        space_id: String,
+    },
+    #[serde(rename = "space:status_changed")]
+    SpaceStatusChanged {
+        project_path: String,
+        space_id: String,
+        old_status: SpaceStatus,
+        new_status: SpaceStatus,
+    },
+}
+
 /// Change evidence identifies sources so clients can reload them or follow
 /// their relocation. The signal never contains a source's data.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Signal {
+    Project(ProjectSignal),
     File {
         name: FileChange,
         payload: FileSignal,
@@ -111,11 +144,20 @@ impl Signal {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
             Self::Routine { .. } => Capability::Routines,
+            Self::Project(_) => Capability::Projects,
         }
     }
 
     pub fn target(&self) -> SignalTarget<'_> {
         match self {
+            Self::Project(signal) => match signal {
+                ProjectSignal::RegistryChanged(()) => SignalTarget::Host,
+                ProjectSignal::SpaceAdded { project_path, .. }
+                | ProjectSignal::SpaceRemoved { project_path, .. }
+                | ProjectSignal::SpaceStatusChanged { project_path, .. } => {
+                    SignalTarget::Project(project_path)
+                }
+            },
             Self::File { payload, .. } => SignalTarget::FileWatch(&payload.space),
             Self::Relocation { payload, .. } => match payload {
                 RelocationSignal::Started { space } | RelocationSignal::Finished { space, .. } => {

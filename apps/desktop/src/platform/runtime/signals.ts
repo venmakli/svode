@@ -1,4 +1,5 @@
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
+import type { SpaceStatusDto } from "@/platform/space/space-types";
 import { invokeRuntime } from "./client";
 
 export type FileSignalName = "file:created" | "file:changed" | "file:deleted";
@@ -32,11 +33,33 @@ export interface RoutineInvalidationSignal {
   spacePath: string;
 }
 
+interface SpaceMembership {
+  projectPath: string;
+  spaceId: string;
+}
+
+export type ProjectSpacesSignal =
+  | {
+      name: "space:added";
+      payload: SpaceMembership & { spacePath: string; status: SpaceStatusDto };
+    }
+  | { name: "space:removed"; payload: SpaceMembership }
+  | {
+      name: "space:status_changed";
+      payload: SpaceMembership & {
+        oldStatus: SpaceStatusDto;
+        newStatus: SpaceStatusDto;
+      };
+    };
+
 export type SignalScope =
+  | { kind: "host" }
   | { kind: "project"; project: string }
   | { kind: "space"; project: string; space: string };
 
 type RuntimeSignal =
+  | ProjectSpacesSignal
+  | { name: "projects:changed"; payload: null }
   | { name: FileSignalName; payload: FileSignal }
   | { name: "content:relocation"; payload: ContentRelocationSignal }
   | { name: "routines:invalidated"; payload: RoutineInvalidationSignal };
@@ -92,9 +115,11 @@ class RuntimeSignals {
   async listenScoped(scope: SignalScope, listener: SignalListener) {
     const stop = await this.listen(listener);
     const key = JSON.stringify(
-      scope.kind === "project"
-        ? [scope.kind, scope.project]
-        : [scope.kind, scope.project, scope.space],
+      scope.kind === "host"
+        ? [scope.kind]
+        : scope.kind === "project"
+          ? [scope.kind, scope.project]
+          : [scope.kind, scope.project, scope.space],
     );
     const interest = this.scopedInterests.get(key) ?? {
       count: 0,

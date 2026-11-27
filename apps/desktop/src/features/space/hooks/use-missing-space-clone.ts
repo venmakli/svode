@@ -16,11 +16,12 @@ export function useMissingSpaceClone(
     async (spaceId: string, spacePath: string) => {
       if (!rootPath) return;
 
-      let progress: Awaited<ReturnType<typeof trackSpaceCloneProgress>> | null =
-        null;
+      const progress = trackSpaceCloneProgress(spacePath);
       try {
-        progress = await trackSpaceCloneProgress(spacePath);
-        await cloneMissingSpace({ projectPath: rootPath, spaceId });
+        await cloneMissingSpace(
+          { projectPath: rootPath, spaceId },
+          progress.report,
+        );
         await loadSpaces(rootPath);
         progress.complete();
       } catch (err) {
@@ -37,10 +38,10 @@ export function useMissingSpaceClone(
           (typeof err === "string"
             ? err
             : ((err as Error)?.message ?? "error"));
-        progress?.fail(message);
+        progress.fail(message);
         toast.error(m.git_clone_failed(), { description: message });
       } finally {
-        progress?.dispose();
+        progress.dispose();
       }
     },
     [loadSpaces, rootPath],

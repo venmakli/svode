@@ -261,16 +261,18 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   },
 
   loadSpaces: async (rootPath: string) => {
+    if (get().activeRootPath !== rootPath) return;
     set({ isLoadingSpaces: true });
     try {
       const spaces = await spaceActions.listChildSpaces(rootPath);
+      if (get().activeRootPath !== rootPath) return;
       set({ spaces });
       syncMcpContext(get(), get().activeSpaceId);
     } catch (err) {
       console.error("Failed to load spaces:", err);
-      set({ spaces: [] });
+      if (get().activeRootPath === rootPath) set({ spaces: [] });
     } finally {
-      set({ isLoadingSpaces: false });
+      if (get().activeRootPath === rootPath) set({ isLoadingSpaces: false });
     }
   },
 

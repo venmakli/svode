@@ -26,9 +26,11 @@ if (process.env.SVODE_GENERAL_SPACES_FOLLOW_DOM !== "1") {
     EmojiPicker: ({ value }: { value: string }) => <span>{value}</span>,
   }));
 
-  const { emit } = await import("@/platform/native/events");
-  const { clearNativeMocks, mockNativeIpc } =
-    await import("@/platform/native/testing");
+  const {
+    clearNativeMocks,
+    emitNativeTestEvent: emit,
+    mockNativeIpc,
+  } = await import("@/platform/native/testing");
   const { setLocale } = await import("@/paraglide/runtime");
   const { getSpaceSnapshot, useSpace } = await import("@/features/space");
   const { SpaceFileWatcher } = await import("@/features/space/app-shell");

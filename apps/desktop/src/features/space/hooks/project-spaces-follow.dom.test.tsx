@@ -41,9 +41,11 @@ if (process.env.SVODE_PROJECT_SPACES_FOLLOW_DOM !== "1") {
     }),
   }));
 
-  const { emit } = await import("@/platform/native/events");
-  const { clearNativeMocks, mockNativeIpc } =
-    await import("@/platform/native/testing");
+  const {
+    clearNativeMocks,
+    emitNativeTestEvent: emit,
+    mockNativeIpc,
+  } = await import("@/platform/native/testing");
   const { DndContext } = await import("@dnd-kit/core");
   const { SidebarProvider } = await import("@/components/ui/sidebar");
   const { TooltipProvider } = await import("@/components/ui/tooltip");
@@ -122,6 +124,7 @@ if (process.env.SVODE_PROJECT_SPACES_FOLLOW_DOM !== "1") {
     </TooltipProvider>,
   );
   await settle();
+  reads.length = 0;
 
   test("a space another process added appears in the sidebar without an action", async () => {
     expect(sidebarText().includes("Docs")).toBe(true);

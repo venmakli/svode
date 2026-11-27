@@ -1,4 +1,5 @@
 use std::path::Path;
+use svode_runtime::projects::SpaceInfo;
 
 use crate::error::AppError;
 use crate::repo_path::{RootMode, normalize_repo_relative};
@@ -8,7 +9,7 @@ use svode_core::project::scaffold::folder_name;
 use svode_core::system_path;
 
 use super::config;
-use super::types::{SpaceConfig, SpaceInfo, SpaceRef, SpaceStatus, Unreadable};
+use super::types::{SpaceConfig, SpaceRef, SpaceStatus, Unreadable};
 use svode_core::space_config::SpaceConfigError;
 use svode_core::storage::lfs::LfsState;
 

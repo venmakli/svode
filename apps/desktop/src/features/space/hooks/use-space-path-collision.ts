@@ -7,27 +7,39 @@ interface SpacePathCollisionState {
 }
 
 export function useSpacePathCollision(
+  projectPath: string | null,
   spacePath: string | null,
 ): SpacePathCollisionState {
   const [result, setResult] = useState<{
+    projectPath: string;
     spacePath: string;
     checking: boolean;
     collision: boolean;
   } | null>(null);
 
   useEffect(() => {
-    if (!spacePath) return;
+    if (!projectPath || !spacePath) return;
 
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const exists = await spacePathExists(spacePath);
+        const exists = await spacePathExists(projectPath, spacePath);
         if (!cancelled) {
-          setResult({ spacePath, checking: false, collision: exists });
+          setResult({
+            projectPath,
+            spacePath,
+            checking: false,
+            collision: exists,
+          });
         }
       } catch {
         if (!cancelled) {
-          setResult({ spacePath, checking: false, collision: false });
+          setResult({
+            projectPath,
+            spacePath,
+            checking: false,
+            collision: false,
+          });
         }
       }
     }, 200);
@@ -36,9 +48,12 @@ export function useSpacePathCollision(
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [spacePath]);
+  }, [projectPath, spacePath]);
 
-  const current = result?.spacePath === spacePath ? result : null;
+  const current =
+    result?.projectPath === projectPath && result.spacePath === spacePath
+      ? result
+      : null;
   return {
     checking: Boolean(spacePath && (!current || current.checking)),
     collision: Boolean(spacePath && current?.collision),

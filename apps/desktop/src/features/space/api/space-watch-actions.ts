@@ -58,7 +58,10 @@ export function listenAgentContentRelocation(
 }
 
 export function listenProjectSpaceChanges(
+  projectPath: string,
   handler: (event: ProjectSpacesChangedEventDto) => void,
 ): Promise<() => void> {
-  return listenProjectSpacesChanged(handler);
+  return listenProjectSpacesChanged(projectPath, (signal) =>
+    handler(signal.payload),
+  );
 }

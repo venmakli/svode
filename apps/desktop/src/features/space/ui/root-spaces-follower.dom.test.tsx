@@ -22,9 +22,11 @@ const project = (id: string, name: string): SpaceInfoDto => ({
  */
 test("Home follows the project list of the device on disk", async () => {
   const { createTestDom } = await import("@/shared/testing/dom");
-  const { clearNativeMocks, mockNativeIpc } =
-    await import("@/platform/native/testing");
-  const { emit } = await import("@/platform/native/events");
+  const {
+    clearNativeMocks,
+    emitNativeTestEvent: emit,
+    mockNativeIpc,
+  } = await import("@/platform/native/testing");
   const dom = await createTestDom();
   let listed: SpaceInfoDto[] | null = [project("a", "Alpha")];
   const warn = console.warn;
@@ -76,7 +78,7 @@ test("Home follows the project list of the device on disk", async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
     expect(shown()).toEqual(["Alpha"]);
-    expect(reads).toBe(0);
+    expect(reads).toBe(1);
 
     listed = [project("a", "Alpha"), project("b", "Created by CLI")];
     await change();
@@ -89,7 +91,7 @@ test("Home follows the project list of the device on disk", async () => {
     listed = [project("b", "Created by CLI")];
     await change();
     expect(shown()).toEqual(["Created by CLI"]);
-    expect(reads).toBe(3);
+    expect(reads).toBe(4);
   } finally {
     await dom.render(null);
     clearNativeMocks();

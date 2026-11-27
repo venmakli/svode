@@ -5,7 +5,6 @@ import {
   type UnlistenFn,
 } from "@/platform/native/events";
 import type {
-  CloneProgressDto,
   GitConflictFileDto,
   GitFileResolutionDto,
   GitPathConflictDto,
@@ -363,14 +362,6 @@ export function listenGitCommitted(
   handler: EventCallback<GitCommittedEventDto>,
 ): Promise<UnlistenFn> {
   return listen<GitCommittedEventDto>("git:committed", handler);
-}
-
-export function listenCloneProgress(
-  handler: (progress: CloneProgressDto) => void,
-): Promise<UnlistenFn> {
-  return listen<CloneProgressDto>("clone:progress", (event) =>
-    handler(event.payload),
-  );
 }
 
 /** The progress of each transfer of file contents, per repository. */
