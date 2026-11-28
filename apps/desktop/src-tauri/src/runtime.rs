@@ -523,6 +523,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dispatch_future_does_not_store_host_operations_inline() {
+        fn future_size<F: std::future::Future>(
+            _: impl Fn(
+                &'static Connection,
+                &'static LocalRuntime<'static>,
+                &'static [Capability],
+                &'static str,
+                serde_json::Value,
+            ) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        let size = future_size(svode_runtime::dispatch);
+        assert!(size <= 4096, "runtime dispatch future uses {size} bytes");
+    }
+
+    #[test]
     fn requests_for_a_replaced_connection_do_not_get_the_new_subscriber() {
         let signals = RuntimeSignals::default();
         let subscriber = Arc::new(Subscriber {

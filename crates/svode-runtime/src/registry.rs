@@ -1,3 +1,10 @@
+use std::{future::Future, pin::Pin};
+
+use crate::RuntimeError;
+
+pub(crate) type OperationFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<String, RuntimeError>> + Send + 'a>>;
+
 // Keep wire names, signatures, classification and dispatch in the same table.
 macro_rules! operations {
     (capability $capability:ident; $(
@@ -48,28 +55,39 @@ macro_rules! operations {
                 }
             }
 
-            pub(crate) async fn dispatch(
+            pub(crate) fn dispatch(
                 self,
                 host: &(impl $($host +)+ $crate::AddressResolver + Sync),
                 params: serde_json::Value,
-            ) -> Result<String, $crate::RuntimeError> {
+            ) -> $crate::registry::OperationFuture<'_> {
                 match self {
                     $($(
                         Self::$variant => {
-                            #[derive(serde::Deserialize)]
-                            #[serde(rename_all = "camelCase")]
-                            struct Parameters { $($param: $ty),* }
+                            // Keep each host future and its construction out of the shared dispatcher frame.
+                            #[inline(never)]
+                            fn call(
+                                host: &(impl $host + $crate::AddressResolver + Sync),
+                                params: serde_json::Value,
+                            ) -> $crate::registry::OperationFuture<'_> {
+                                Box::pin(async move {
+                                    #[derive(serde::Deserialize)]
+                                    #[serde(rename_all = "camelCase")]
+                                    struct Parameters { $($param: $ty),* }
 
-                            let $args: Parameters = serde_json::from_value(params)
-                                .map_err(|error| $crate::RuntimeError::InvalidParameters {
-                                    message: error.to_string(),
-                                })?;
-                            host.admit($address).await?;
-                            let Parameters { $($param),* } = $args;
-                            let result = host.$method($($param),*).await?;
-                            serde_json::to_string(&result).map_err(|error| {
-                                $crate::RuntimeError::ResponseEncoding { message: error.to_string() }
-                            })
+                                    let $args: Parameters = serde_json::from_value(params)
+                                        .map_err(|error| $crate::RuntimeError::InvalidParameters {
+                                            message: error.to_string(),
+                                        })?;
+                                    host.admit($address).await?;
+                                    let Parameters { $($param),* } = $args;
+                                    let result = host.$method($($param),*).await?;
+                                    serde_json::to_string(&result).map_err(|error| {
+                                        $crate::RuntimeError::ResponseEncoding { message: error.to_string() }
+                                    })
+                                })
+                            }
+
+                            call(host, params)
                         }
                     )*)+
                 }
