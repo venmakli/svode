@@ -5,34 +5,77 @@
 # active. Running it again with a newer archive updates the runtime.
 #
 #   sh install.sh <svode-<version>-<target>.tar.gz>
+#   sh install.sh --delivered <svode-<version>-<target>.tar.gz> <expected SHA-256>
 #   sh install.sh --uninstall
 set -eu
 
 usage() {
-  echo "usage: sh install.sh <svode archive .tar.gz> | --uninstall" >&2
+  echo "usage: sh install.sh <svode archive .tar.gz> | --delivered <archive .tar.gz> <expected SHA-256> | --uninstall" >&2
   exit 2
 }
 
-[ "$#" -eq 1 ] || usage
+invalid_digest() {
+  echo "The expected SHA-256 must contain 64 hexadecimal digits." >&2
+  exit 2
+}
 
-if [ "$1" = "--uninstall" ]; then
-  # The installation code of the active runtime, or of the standalone
-  # runtime a removed desktop app left behind.
-  for installer in "$HOME/.svode/current/bin/svode-launcher" \
-    "$HOME/.svode/standalone/bin/svode-launcher"; do
-    if [ -x "$installer" ]; then
-      exec "$installer" uninstall
-    fi
-  done
-  echo "No standalone Svode runtime is installed." >&2
-  exit 1
+expected=
+case "${1-}" in
+  --uninstall)
+    [ "$#" -eq 1 ] || usage
+    # The installation code of the active runtime, or of the standalone
+    # runtime a removed desktop app left behind.
+    for installer in "$HOME/.svode/current/bin/svode-launcher" \
+      "$HOME/.svode/standalone/bin/svode-launcher"; do
+      if [ -x "$installer" ]; then
+        exec "$installer" uninstall
+      fi
+    done
+    echo "No standalone Svode runtime is installed." >&2
+    exit 1
+    ;;
+  --delivered)
+    [ "$#" -eq 3 ] || usage
+    archive=$2
+    expected=$3
+    [ "${#expected}" -eq 64 ] || invalid_digest
+    case "$expected" in
+      *[!0123456789abcdefABCDEF]*) invalid_digest ;;
+    esac
+    expected=$(printf '%s' "$expected" | tr 'ABCDEF' 'abcdef')
+    ;;
+  *)
+    [ "$#" -eq 1 ] || usage
+    archive=$1
+    ;;
+esac
+
+[ -f "$archive" ] || usage
+workdir=$(mktemp -d "${TMPDIR:-/tmp}/svode-install.XXXXXX")
+trap 'rm -rf "$workdir"' EXIT
+
+input=$archive
+if [ -n "$expected" ]; then
+  # Verify a private copy so changing the delivered file cannot change what tar reads.
+  input=$workdir/archive.tar.gz
+  cat < "$archive" > "$input"
+  if command -v sha256sum >/dev/null 2>&1; then
+    checksum=$(sha256sum < "$input")
+  elif command -v shasum >/dev/null 2>&1; then
+    checksum=$(shasum -a 256 < "$input")
+  else
+    echo "SHA-256 verification requires sha256sum or shasum." >&2
+    exit 1
+  fi
+  if [ "${checksum%% *}" != "$expected" ]; then
+    echo "SHA-256 mismatch for $archive." >&2
+    exit 1
+  fi
 fi
 
-archive=$1
-[ -f "$archive" ] || usage
-unpacked=$(mktemp -d "${TMPDIR:-/tmp}/svode-install.XXXXXX")
-trap 'rm -rf "$unpacked"' EXIT
-tar -xzf "$archive" -C "$unpacked"
+unpacked=$workdir/unpacked
+mkdir "$unpacked"
+tar -xzf "$input" -C "$unpacked"
 for root in "$unpacked"/svode-*; do
   if [ -x "$root/bin/svode-launcher" ]; then
     "$root/bin/svode-launcher" install

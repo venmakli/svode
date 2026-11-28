@@ -5,18 +5,19 @@
 // runtime of the product version, the payload is a complete copy, the MCP
 // launcher serves the headless catalog outside a project, a second run
 // updates in place and `--uninstall` removes the stable location and the
-// PATH entry.
+// PATH entry. Delivered archives go through SHA-256 verification first.
 //
 // usage: node scripts/smoke-install.mjs <svode-<version>-<target>.tar.gz>
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkPayload, productVersion } from "./plugin-payload.mjs";
 
-const HEADLESS_TOOLS = 58;
+const HEADLESS_TOOLS = 60;
 if (!process.argv[2]) {
   console.error("usage: node scripts/smoke-install.mjs <svode archive .tar.gz>");
   process.exit(2);
@@ -54,7 +55,87 @@ function run(bin, args, cwd = home) {
   return execFileSync(bin, args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
+function verifyDelivery() {
+  const deliveryHome = join(temp, "delivery-home");
+  const deliveryRoot = join(deliveryHome, ".svode");
+  const tools = join(temp, "delivery-tools");
+  const tarMarker = join(temp, "tar-started");
+  const delivered = join(temp, "delivered archive.tar.gz");
+  const tampered = join(temp, "tampered archive.tar.gz");
+  const archiveBytes = readFileSync(archive);
+  const digest = createHash("sha256").update(archiveBytes).digest("hex");
+  archiveBytes[0] ^= 1;
+  writeFileSync(tampered, archiveBytes);
+  copyFileSync(archive, delivered);
+  mkdirSync(deliveryHome);
+  mkdirSync(tools);
+  writeFileSync(join(tools, "tar"), `#!/bin/sh
+set -eu
+touch "$TAR_MARKER"
+if [ -n "\${DELIVERED_FILE:-}" ]; then
+  cp "$TAMPERED_FILE" "$DELIVERED_FILE"
+fi
+exec /usr/bin/tar "$@"
+`, { mode: 0o755 });
+  const deliveryEnv = {
+    ...env,
+    HOME: deliveryHome,
+    PATH: `${tools}:${env.PATH}`,
+    TAR_MARKER: tarMarker,
+    TAMPERED_FILE: tampered,
+  };
+  const rejected = [
+    [[tampered, digest], 1, "SHA-256 mismatch", "a one-byte change"],
+    [[archive, "0".repeat(64)], 1, "SHA-256 mismatch", "an incorrect digest"],
+    [[archive], 2, "expected SHA-256", "an omitted digest"],
+    [[archive, ""], 2, "64 hexadecimal digits", "an empty digest"],
+    [[archive, "g".repeat(64)], 2, "64 hexadecimal digits", "a malformed digest"],
+  ];
+  function rejectInvalidArchives(fixture) {
+    for (const [args, status, diagnostic, label] of rejected) {
+      const result = spawnSync("sh", [installer, "--delivered", ...args], {
+        cwd: deliveryHome,
+        env: deliveryEnv,
+        encoding: "utf8",
+      });
+      check(
+        result.status === status && result.stderr.includes(diagnostic) && !existsSync(tarMarker),
+        `delivered mode rejects ${label} before extraction (${fixture})`,
+      );
+    }
+  }
+
+  rejectInvalidArchives("fresh home");
+  check(readdirSync(deliveryHome).length === 0, "failed deliveries leave the fresh home untouched");
+
+  const installed = execFileSync("sh", [installer, "--delivered", delivered, digest.toUpperCase()], {
+    cwd: deliveryHome,
+    env: { ...deliveryEnv, DELIVERED_FILE: delivered },
+    encoding: "utf8",
+  });
+  check(
+    installed.includes("it is the active runtime") && readFileSync(delivered)[0] === archiveBytes[0],
+    "delivered mode installs the verified bytes despite a change to the original file at extraction",
+  );
+  rmSync(tarMarker);
+
+  const activeInstall = join(deliveryRoot, "current");
+  const previous = readlinkSync(activeInstall);
+  rejectInvalidArchives("installed home");
+  const launched = execFileSync(join(deliveryRoot, "bin/svode"), ["--version"], {
+    cwd: deliveryHome,
+    env: deliveryEnv,
+    encoding: "utf8",
+  });
+  check(
+    readlinkSync(activeInstall) === previous && launched.trim() === `svode ${version}`,
+    "failed deliveries leave the previous runtime active and runnable",
+  );
+}
+
 try {
+  verifyDelivery();
+
   const installed = run("sh", [installer, archive]);
   check(installed.includes("it is the active runtime"), "the installer makes the standalone runtime active");
   check(
