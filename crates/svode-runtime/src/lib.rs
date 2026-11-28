@@ -8,6 +8,7 @@ pub mod attachments;
 pub mod collections;
 pub mod device_agents;
 pub mod error;
+pub mod framing;
 pub mod git;
 pub mod index;
 pub mod mcp;
