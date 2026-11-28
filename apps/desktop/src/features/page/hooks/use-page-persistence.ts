@@ -63,6 +63,11 @@ export type MakePageAccessRequest = (
   continueIntent: () => void | Promise<void>,
 ) => RepositoryAccessRequest;
 
+interface PendingPageRetry {
+  run: PagePersistenceFlush;
+  kind?: "body" | "body-busy";
+}
+
 export function usePagePersistence({
   makeAccessRequest,
   recovery,
@@ -81,9 +86,13 @@ export function usePagePersistence({
   const writeBlockedRef = useRef(false);
   const sourceConflictRef = useRef<PageSourceConflict | null>(null);
   const recoverWriteErrorRef = useRef<
-    (error: unknown, retry: () => Promise<void>) => Promise<boolean>
+    (
+      error: unknown,
+      retry: PagePersistenceFlush,
+      body?: boolean,
+    ) => Promise<boolean>
   >(async () => false);
-  const retryPersistenceRef = useRef<(() => Promise<void>) | null>(null);
+  const retryPersistenceRef = useRef<PendingPageRetry | null>(null);
   const restoreGoneSourceRef = useRef<() => Promise<void>>(async () => {});
   const persistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [persistenceError, setPersistenceError] = useState<string | null>(null);
@@ -92,12 +101,21 @@ export function usePagePersistence({
   const goneSourceRef = useRef<PageGoneSource | null>(null);
   const [goneState, setGoneState] = useState<PageGoneState | null>(null);
 
+  const clearWriteBlock = useCallback(() => {
+    writeBlockedRef.current = false;
+    retryPersistenceRef.current = null;
+    setPersistenceError(null);
+  }, []);
+
   const reportSourceConflict = useCallback(
     (conflict: PageSourceConflict | null) => {
       sourceConflictRef.current = conflict;
+      // The conflict actions now own recovery of this same body draft.
+      if (conflict && retryPersistenceRef.current?.kind === "body-busy")
+        clearWriteBlock();
       setSourceConflict(conflict);
     },
-    [],
+    [clearWriteBlock],
   );
 
   const registerPersistence = useCallback(
@@ -132,12 +150,9 @@ export function usePagePersistence({
       const retry = async () => {
         for (const participant of participants)
           await (participant.retry ?? participant.flush)();
-        writeBlockedRef.current = false;
-        setPersistenceError(null);
-        retryPersistenceRef.current = null;
       };
       if (await recoverWriteErrorRef.current(error, retry)) return false;
-      retryPersistenceRef.current = retry;
+      retryPersistenceRef.current = { run: retry };
       setPersistenceError(m.page_surface_save_error());
       return false;
     }
@@ -160,39 +175,50 @@ export function usePagePersistence({
     [enqueuePersistenceTask, flushPersistenceNow],
   );
 
-  const explicitRetryOf = useCallback(
-    (retry: () => Promise<void>) => async () => {
-      await enqueuePersistenceTask(retry);
-      writeBlockedRef.current = false;
-      setPersistenceError(null);
-      retryPersistenceRef.current = null;
-    },
-    [enqueuePersistenceTask],
+  const runRetry = useCallback(
+    (retry: PendingPageRetry) =>
+      enqueuePersistenceTask(async () => {
+        if (retryPersistenceRef.current !== retry) return;
+        await retry.run();
+        if (retryPersistenceRef.current === retry) clearWriteBlock();
+      }),
+    [clearWriteBlock, enqueuePersistenceTask],
   );
 
   const recoverWriteError = useCallback(
-    async (error: unknown, retry: () => Promise<void>) => {
-      const explicitRetry = explicitRetryOf(retry);
+    async (error: unknown, retry: PagePersistenceFlush, body = false) => {
       if (pageSourceErrorKind(error) === "source_busy") {
+        if (body && sourceConflictRef.current) {
+          if (retryPersistenceRef.current?.run === retry) clearWriteBlock();
+          return true;
+        }
         writeBlockedRef.current = true;
-        retryPersistenceRef.current = explicitRetry;
+        retryPersistenceRef.current = {
+          run: retry,
+          kind: body ? "body-busy" : undefined,
+        };
         setPersistenceError(m.page_surface_save_busy());
         return true;
       }
+      const pending: PendingPageRetry = {
+        run: retry,
+        kind: body ? "body" : undefined,
+      };
       const request = makeAccessRequest(
         "explicit",
         `page-save:${targetKey}`,
         m.page_surface_save_intent(),
         async () => {
           try {
-            await explicitRetry();
+            await runRetry(pending);
           } catch (retryError) {
+            if (retryPersistenceRef.current !== pending) return;
             const handled = await recoverWriteErrorRef.current(
               retryError,
               retry,
+              body,
             );
             if (!handled) {
-              retryPersistenceRef.current = retry;
               setPersistenceError(m.page_surface_save_error());
             }
           }
@@ -201,11 +227,11 @@ export function usePagePersistence({
       const handled = await recovery.recoverFromError(error, request);
       if (handled) {
         writeBlockedRef.current = true;
-        retryPersistenceRef.current = explicitRetry;
+        retryPersistenceRef.current = pending;
       }
       return handled;
     },
-    [explicitRetryOf, makeAccessRequest, recovery, targetKey],
+    [clearWriteBlock, makeAccessRequest, recovery, runRetry, targetKey],
   );
   useEffect(() => {
     recoverWriteErrorRef.current = recoverWriteError;
@@ -215,14 +241,14 @@ export function usePagePersistence({
   // draft stays, its writer pauses and the indicator names the failure.
   const recoverSourceWriteError = useCallback(
     async (error: unknown, retry: () => Promise<void>) => {
-      if (await recoverWriteError(error, retry)) return true;
+      if (await recoverWriteError(error, retry, true)) return true;
       console.error("Failed to save Page:", error);
       writeBlockedRef.current = true;
-      retryPersistenceRef.current = explicitRetryOf(retry);
+      retryPersistenceRef.current = { run: retry, kind: "body" };
       setPersistenceError(m.page_surface_save_error());
       return true;
     },
-    [explicitRetryOf, recoverWriteError],
+    [recoverWriteError],
   );
 
   const dropWork = useCallback(async () => {
@@ -268,13 +294,16 @@ export function usePagePersistence({
     const retry = retryPersistenceRef.current;
     if (!retry) return;
     try {
-      await retry();
+      await runRetry(retry);
     } catch (error) {
-      if (!(await recoverWriteError(error, retry))) {
+      if (retryPersistenceRef.current !== retry) return;
+      if (
+        !(await recoverWriteError(error, retry.run, retry.kind !== undefined))
+      ) {
         setPersistenceError(m.page_surface_save_error());
       }
     }
-  }, [recoverWriteError]);
+  }, [recoverWriteError, runRetry]);
 
   const holdsUnsavedWork = useCallback(
     () =>
@@ -291,12 +320,6 @@ export function usePagePersistence({
   const holdGoneSource = useCallback((owner: PageGoneSource) => {
     goneSourceRef.current = owner;
     setGoneState({ pending: false, error: null });
-  }, []);
-
-  const clearWriteBlock = useCallback(() => {
-    writeBlockedRef.current = false;
-    retryPersistenceRef.current = null;
-    setPersistenceError(null);
   }, []);
 
   // The file is back: its work is compared with it and saved as any other
@@ -321,7 +344,7 @@ export function usePagePersistence({
       }
     } catch (error) {
       if (await recoverWriteErrorRef.current(error, retry)) return;
-      retryPersistenceRef.current = retry;
+      retryPersistenceRef.current = { run: retry };
       setPersistenceError(m.page_surface_save_error());
     }
   }, [enqueuePersistenceTask, orderedParticipants, retryPersistence]);

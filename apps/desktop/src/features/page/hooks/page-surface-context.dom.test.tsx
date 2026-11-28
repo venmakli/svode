@@ -394,6 +394,100 @@ domTest("a source conflict holds navigation and offers both explicit choices in 
   }
 });
 
+for (const busyFirst of [true, false]) {
+  domTest(
+    `resolving a source conflict also settles the editor's busy save (busy first: ${busyFirst})`,
+    async () => {
+      const page = await renderPage("local", { renderRecovery: true });
+      try {
+        let retries = 0;
+        const failBodyWrite = () =>
+          page
+            .session()
+            .recoverSourceWriteError(
+              { kind: "source_busy", path: "page.md" },
+              async () => void retries++,
+            );
+        const reportConflict = () =>
+          page.session().reportSourceConflict({
+            status: "ready",
+            pending: null,
+            failure: null,
+            writeDraft: () => page.session().reportSourceConflict(null),
+            loadFile: () => {},
+            retryRead: () => {},
+          });
+
+        await act(async () => {
+          if (busyFirst) {
+            await failBodyWrite();
+            reportConflict();
+          } else {
+            reportConflict();
+            await failBodyWrite();
+          }
+        });
+        expect(indicatorOf(page.dom)?.dataset.pageSaveBlock).toBe("conflict");
+        await openRecovery(page.dom);
+        await act(async () => {
+          buttonWithText(page.dom, "Save my text").click();
+          await settle();
+        });
+        expect(indicatorOf(page.dom)?.dataset.pageSaveBlock).toBeUndefined();
+        expect(
+          page.dom.window.document.querySelector("[role=dialog]"),
+        ).toBeNull();
+        await act(async () => {
+          expect(await page.session().prepareForNavigation()).toBe(true);
+        });
+        expect(retries).toBe(0);
+      } finally {
+        await page.cleanup();
+      }
+    },
+  );
+}
+
+domTest(
+  "source conflict recovery preserves a separate busy write and allows retries until it succeeds",
+  async () => {
+    const page = await renderPage("local", { renderRecovery: true });
+    try {
+      const busy = { kind: "source_busy", path: "page.md" };
+      let writes = 0;
+      await act(async () => {
+        await page.session().recoverWriteError(busy, async () => {
+          if (++writes === 1) throw busy;
+        });
+        page.session().reportSourceConflict({
+          status: "ready",
+          pending: null,
+          failure: null,
+          writeDraft: () => {},
+          loadFile: () => page.session().reportSourceConflict(null),
+          retryRead: () => {},
+        });
+      });
+      await openRecovery(page.dom);
+      await act(async () => {
+        buttonWithText(page.dom, "Load file version").click();
+        await settle();
+      });
+      for (const attempt of [1, 2]) {
+        expect(indicatorOf(page.dom)?.dataset.pageSaveBlock).toBe("write");
+        await act(async () => {
+          buttonWithText(page.dom, "Retry save").click();
+          await settle();
+        });
+        expect(writes).toBe(attempt);
+      }
+      expect(indicatorOf(page.dom)?.dataset.pageSaveBlock).toBeUndefined();
+    } finally {
+      await page.cleanup();
+    }
+  },
+);
+
 domTest("a refused commit opens the conflict Dialog at once with its line, the indicator without it", async () => {
   const page = await renderPage("local", { renderRecovery: true });
   try {
