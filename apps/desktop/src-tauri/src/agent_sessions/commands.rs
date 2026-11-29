@@ -140,6 +140,7 @@ pub async fn agent_sessions_reenter(
     session_id: String,
 ) -> Result<AgentSessionReentryResult, AppError> {
     let root = normalize_project_path(&project_path)?;
+    let project_claim = crate::project_runtime::claim_project(&app, &root).await?;
     crate::git::delivery::repair_scope_best_effort(&app, &root, &root).await;
     let embedded = app.state::<EmbeddedHost>();
     let state = state.for_host(embedded.get().await?);
@@ -174,7 +175,7 @@ pub async fn agent_sessions_reenter(
             },
             move |spawn, claim| {
                 terminal_manager
-                    .spawn_agent_shell_session(app.clone(), spawn, claim)
+                    .spawn_agent_shell_session(app.clone(), spawn, claim, project_claim.clone())
                     .map(|session| session.pty_id)
             },
         )

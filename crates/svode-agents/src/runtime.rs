@@ -42,7 +42,7 @@ use crate::projection::Projection;
 use crate::prompt::{self, PromptPart};
 use crate::registry::AdapterRuntimeRegistry;
 use crate::status::{InteractionKind, StopReason};
-use crate::turns::{TurnBoundary, TurnEnded, TurnMark, TurnObserver};
+use crate::turns::{TurnBoundary, TurnEnded, TurnHold, TurnMark, TurnObserver};
 use crate::writer::{
     ExternalLiveness, UnknownLiveness, Writer, WriterClaim, WriterRefusal, WriterRegistry,
 };
@@ -1835,7 +1835,21 @@ impl AgentRuntime {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
     ) -> Result<String, AgentRuntimeError> {
-        self.prompt_with_origin(key, parts, mark, None)
+        self.prompt_holding(key, parts, mark, None)
+    }
+
+    pub fn session_workdir(&self, key: &SessionKey) -> Result<PathBuf, AgentRuntimeError> {
+        Ok(self.session(key)?.cwd.clone())
+    }
+
+    pub fn prompt_holding(
+        &self,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+    ) -> Result<String, AgentRuntimeError> {
+        self.prompt_with_origin(key, parts, mark, None, hold)
     }
 
     pub(crate) fn prompt_with_origin(
@@ -1844,6 +1858,7 @@ impl AgentRuntime {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
         origin: Option<&PendingSessionOrigin>,
+        hold: Option<TurnHold>,
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
@@ -1894,7 +1909,9 @@ impl AgentRuntime {
             let _ended = observer.clone().map(|observer| TurnEnded {
                 observer,
                 turn: boundary.clone(),
+                hold: hold.clone(),
             });
+            let _hold = hold;
             if let Some(observer) = &observer {
                 observer.began(&boundary).await;
             }

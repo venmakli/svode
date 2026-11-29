@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use svode_agents::turns::{TurnBoundary, TurnFuture, TurnMark, TurnObserver};
+use svode_agents::turns::{TurnBoundary, TurnFuture, TurnHold, TurnMark, TurnObserver};
 use svode_core::git::host::GitHost;
 use svode_core::git::versions::auto::AutoVersions;
 use svode_core::git::versions::turns::{self, TurnBegin, TurnEnd, TurnWrap};
@@ -14,8 +14,13 @@ use super::versions::repository_of;
 
 #[derive(Default)]
 pub(super) struct TurnJobs {
-    terminal_reports: HashMap<String, VecDeque<Option<PathBuf>>>,
+    terminal_reports: HashMap<String, TerminalReports>,
     active: Vec<JoinHandle<()>>,
+}
+
+struct TerminalReports {
+    queue: VecDeque<Option<PathBuf>>,
+    hold: Option<TurnHold>,
 }
 
 fn acp_key(turn: &TurnBoundary) -> String {
@@ -39,7 +44,11 @@ impl TurnObserver for GitService {
     }
 
     fn ended(&self, turn: &TurnBoundary) {
-        self.end_turn_later(acp_key(turn));
+        self.ended_holding(turn, None);
+    }
+
+    fn ended_holding(&self, turn: &TurnBoundary, hold: Option<TurnHold>) {
+        self.end_turn_later_holding(acp_key(turn), hold);
     }
 }
 
@@ -65,7 +74,7 @@ impl GitService {
         }
     }
 
-    pub async fn end_turn(&self, key: &str) {
+    async fn end_turn(&self, key: &str, held_project: bool) {
         let TurnEnd::Ended {
             repository,
             version,
@@ -88,6 +97,17 @@ impl GitService {
                 next: None,
             }),
         );
+        if held_project
+            && self
+                .state
+                .effects
+                .project_runtime()
+                .hold_repository(&repository)
+                .is_none()
+        {
+            self.retire_repositories([repository]);
+            return;
+        }
         let synced =
             commits > 0 && svode_core::git::policy::effective_user_policy(&repository).auto_sync;
         if deferred && !synced {
@@ -120,10 +140,15 @@ impl GitService {
         }
     }
 
-    pub fn end_turn_later(&self, key: String) {
+    /// Retain the caller's project claim until the final Git work completes.
+    pub fn end_turn_later_holding(&self, key: String, hold: Option<TurnHold>) {
         let service = self.clone();
         self.plan_turns(|jobs| {
-            self.start_turn_job(jobs, async move { service.end_turn(&key).await });
+            self.start_turn_job(jobs, async move {
+                let held_project = hold.is_some();
+                let _hold = hold;
+                service.end_turn(&key, held_project).await;
+            });
         });
     }
 
@@ -131,16 +156,33 @@ impl GitService {
     /// Process reports in order for one PTY even when several observers send
     /// status while the first Git operation is still running.
     pub fn observe_terminal(&self, pty_id: &str, running_cwd: Option<PathBuf>) {
+        self.observe_terminal_holding(pty_id, running_cwd, None);
+    }
+
+    pub fn observe_terminal_holding(
+        &self,
+        pty_id: &str,
+        running_cwd: Option<PathBuf>,
+        hold: Option<TurnHold>,
+    ) {
         let key = format!("terminal:{pty_id}");
         self.plan_turns(|jobs| {
             if let Some(pending) = jobs.terminal_reports.get_mut(&key) {
-                if pending.back() != Some(&running_cwd) {
-                    pending.push_back(running_cwd);
+                if pending.queue.back() != Some(&running_cwd) {
+                    pending.queue.push_back(running_cwd);
+                }
+                if hold.is_some() {
+                    pending.hold = hold;
                 }
                 return;
             }
-            jobs.terminal_reports
-                .insert(key.clone(), VecDeque::from([running_cwd]));
+            jobs.terminal_reports.insert(
+                key.clone(),
+                TerminalReports {
+                    queue: VecDeque::from([running_cwd]),
+                    hold,
+                },
+            );
             let service = self.clone();
             self.start_turn_job(
                 jobs,
@@ -152,21 +194,21 @@ impl GitService {
     async fn process_terminal_reports(&self, key: String) {
         loop {
             let report = self.plan_turns(|jobs| {
-                let next = jobs
-                    .terminal_reports
-                    .get_mut(&key)
-                    .and_then(VecDeque::pop_front);
-                if next.is_none() {
-                    jobs.terminal_reports.remove(&key);
+                let reports = jobs.terminal_reports.get_mut(&key)?;
+                if let Some(report) = reports.queue.pop_front() {
+                    return Some((report, reports.hold.is_some()));
                 }
-                next
+                jobs.terminal_reports.remove(&key);
+                None
             });
-            let Some(report) = report else { return };
+            let Some((report, held_project)) = report else {
+                return;
+            };
             match report {
                 Some(cwd) if !turns::running().contains(&key) => {
                     self.begin_turn(&cwd, &key, TurnWrap::Version).await;
                 }
-                None => self.end_turn(&key).await,
+                None => self.end_turn(&key, held_project).await,
                 Some(_) => {}
             }
         }

@@ -27,7 +27,7 @@ use crate::custom::CustomAgentDefinition;
 use crate::identity::SessionKey;
 use crate::native_settings::{NativeSessionSettings, SessionValues, session_values};
 use crate::prompt::PromptPart;
-use crate::turns::TurnMark;
+use crate::turns::{TurnHold, TurnMark};
 use crate::writer::{ExternalLiveness, UnknownLiveness, Writer, WriterRefusal};
 use crate::{
     AcpLaunch, AgentCheck, AgentInfo, AgentRuntime, AgentRuntimeError, ConnectionLease,
@@ -433,6 +433,24 @@ impl AgentSessionHost {
         mark: Option<TurnMark>,
         origin: Option<PendingSessionOrigin>,
     ) -> Result<SessionStart, AgentRuntimeError> {
+        self.start_session_holding(
+            client, agent, cwd, settings, prompt, hold, mark, origin, None,
+        )
+        .await
+    }
+
+    pub async fn start_session_holding(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+        settings: &[SettingValue],
+        prompt: &[PromptPart],
+        hold: Option<u64>,
+        mark: Option<TurnMark>,
+        origin: Option<PendingSessionOrigin>,
+        turn_hold: Option<TurnHold>,
+    ) -> Result<SessionStart, AgentRuntimeError> {
         crate::prompt::check(prompt)?;
         let origin = origin.map(Arc::new);
         if let Some(hold) = hold
@@ -444,7 +462,7 @@ impl AgentSessionHost {
                 .await
             {
                 Ok(()) => {
-                    self.prompt_first(&session, prompt, mark, origin.clone())
+                    self.prompt_first(&session, prompt, mark, origin.clone(), turn_hold.clone())
                         .await
                 }
                 Err(error) => Err(error),
@@ -476,7 +494,11 @@ impl AgentSessionHost {
             .runtime
             .create_session(lease.connection(), cwd, settings, origin)
             .await?;
-        match self.runtime.prompt_with(&session, prompt, mark) {
+        // Keep the caller's claim through cleanup when the prompt is refused.
+        match self
+            .runtime
+            .prompt_holding(&session, prompt, mark, turn_hold.clone())
+        {
             Ok(turn_id) => Ok(SessionStart::Started { session, turn_id }),
             Err(error) => {
                 let _ = self.runtime.release_session(&session).await;
@@ -491,16 +513,19 @@ impl AgentSessionHost {
         prompt: &[PromptPart],
         mark: Option<TurnMark>,
         origin: Option<Arc<PendingSessionOrigin>>,
+        turn_hold: Option<TurnHold>,
     ) -> Result<String, AgentRuntimeError> {
         let Some(origin) = origin else {
-            return self.runtime.prompt_with(session, prompt, mark);
+            return self
+                .runtime
+                .prompt_holding(session, prompt, mark, turn_hold);
         };
         let runtime = self.runtime.clone();
         let session = session.clone();
         let prompt = prompt.to_vec();
         self.executor
             .spawn_blocking(move || {
-                runtime.prompt_with_origin(&session, &prompt, mark, Some(&origin))
+                runtime.prompt_with_origin(&session, &prompt, mark, Some(&origin), turn_hold)
             })
             .await
             .map_err(crate::runtime::origin_error)?

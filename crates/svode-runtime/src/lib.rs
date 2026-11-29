@@ -16,6 +16,8 @@ pub mod framing;
 pub mod git;
 pub mod identity;
 pub mod index;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod local;
 pub mod mcp;
 pub mod navigation;
 mod outcomes;

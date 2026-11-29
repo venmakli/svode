@@ -15,6 +15,84 @@ use crate::AppError;
 use crate::index::IndexState;
 use crate::runtime::RuntimeSignals;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) type ProjectClaim = svode_runtime::local::ProjectLease;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone)]
+pub(crate) struct ProjectClaim;
+
+pub(crate) fn turn_hold(claim: Option<ProjectClaim>) -> Option<svode_agents::turns::TurnHold> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        claim.map(|claim| Arc::new(claim) as svode_agents::turns::TurnHold)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = claim;
+        None
+    }
+}
+
+pub(crate) async fn claim_project(
+    app: &AppHandle,
+    project: &Path,
+) -> Result<ProjectClaim, AppError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let state = app.state::<crate::runtime::identity::EmbeddedHost>();
+        let owner = state.local_owner().await?.clone();
+        let path = project.to_path_buf();
+        crate::commands::blocking(move || Ok(owner.claim_project(&path)?)).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, project);
+        Ok(ProjectClaim)
+    }
+}
+
+/// Resolve the owning registered project for work that can outlive its window.
+pub(crate) async fn claim_workdir(
+    app: &AppHandle,
+    cwd: &Path,
+) -> Result<Option<ProjectClaim>, AppError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if let Some(root) = app.state::<ProjectRuntimeState>().project_for_path(cwd) {
+            return claim_project(app, &root).await.map(Some);
+        }
+        let state = app.state::<crate::runtime::identity::EmbeddedHost>();
+        let owner = state.local_owner().await?.clone();
+        let config = app
+            .path()
+            .app_config_dir()
+            .map_err(|error| AppError::General(error.to_string()))?;
+        let cwd = cwd.to_path_buf();
+        crate::commands::blocking(move || {
+            let cwd = std::fs::canonicalize(&cwd).map_err(|_| {
+                AppError::PathNotAccessible(svode_core::system_path::user_facing_path(&cwd))
+            })?;
+            let registry = svode_core::project::registry::read(&config)?;
+            let project = registry
+                .spaces
+                .into_iter()
+                .filter_map(|entry| std::fs::canonicalize(entry.path).ok())
+                .filter(|root| cwd.starts_with(root))
+                .max_by_key(|root| root.components().count());
+            project
+                .map(|root| owner.claim_project(&root).map_err(AppError::from))
+                .transpose()
+        })
+        .await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, cwd);
+        Ok(None)
+    }
+}
+
 #[derive(Default)]
 pub struct ProjectRuntimeState(ProjectRuntime);
 
@@ -23,15 +101,37 @@ impl ProjectRuntimeState {
         &self.0
     }
 
-    pub async fn open_project(
+    pub(crate) async fn open_project(
         &self,
         app: &AppHandle,
-        project_path: PathBuf,
+        project: &Path,
+        claim: ProjectClaim,
     ) -> Result<(), AppError> {
-        Ok(self
-            .0
-            .open_project(&DesktopProjectHost(app.clone()), &project_path)
-            .await?)
+        let host = DesktopProjectHost(app.clone());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.0.open_claimed_project(&host, project, claim).await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = claim;
+            self.0.open_project(&host, project).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn close_project_if(
+        &self,
+        app: &AppHandle,
+        project: &Path,
+        should_close: impl FnOnce() -> bool + Send,
+    ) {
+        self.0
+            .close_project_if(
+                &DesktopProjectHost(app.clone()),
+                project,
+                true,
+                should_close,
+            )
+            .await;
     }
 
     pub async fn close_project(&self, app: &AppHandle, project: &Path) {
@@ -110,8 +210,10 @@ impl ProjectHost for DesktopProjectHost {
 
     fn commit_creations(&self, project: &Path) {
         let app = self.0.clone();
+        let hold = self.project_runtime().hold_repository(project);
         let project = project.to_path_buf();
         tauri::async_runtime::spawn(async move {
+            let _hold = hold;
             crate::git::delivery::commit_space_creations(&app, &project).await;
         });
     }

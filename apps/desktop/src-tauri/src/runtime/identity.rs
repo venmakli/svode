@@ -10,6 +10,8 @@ use crate::error::AppError;
 pub(crate) struct EmbeddedHost {
     config_dir: PathBuf,
     host: OnceCell<Arc<RuntimeHost>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    owner: OnceCell<svode_runtime::local::LocalOwner>,
 }
 
 impl EmbeddedHost {
@@ -17,6 +19,8 @@ impl EmbeddedHost {
         Self {
             config_dir,
             host: OnceCell::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            owner: OnceCell::new(),
         }
     }
 
@@ -27,6 +31,19 @@ impl EmbeddedHost {
                 tracing::warn!("failed to prepare the embedded runtime identity: {error}");
             }
         });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) async fn local_owner(&self) -> Result<&svode_runtime::local::LocalOwner, AppError> {
+        self.owner
+            .get_or_try_init(|| async {
+                let host = self.get().await?.clone();
+                crate::commands::blocking(move || {
+                    Ok(svode_runtime::local::LocalOwner::embedded(&host)?)
+                })
+                .await
+            })
+            .await
     }
 
     pub(crate) async fn get(&self) -> Result<&Arc<RuntimeHost>, AppError> {

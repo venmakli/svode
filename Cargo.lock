@@ -5354,6 +5354,7 @@ dependencies = [
  "futures-util",
  "indexmap 2.13.0",
  "jsonc-parser",
+ "libc",
  "md-5",
  "notify",
  "regex",

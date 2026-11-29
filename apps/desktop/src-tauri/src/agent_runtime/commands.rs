@@ -10,7 +10,7 @@ use svode_agents::host::sessions::{AgentClientId, AgentSessionHost, SessionStart
 use svode_agents::identity::SessionKey;
 use svode_agents::interaction::{AnswerOutcome, InteractionAnswer};
 use svode_agents::prompt::PromptPart;
-use svode_agents::turns::TurnMark;
+use svode_agents::turns::{TurnHold, TurnMark};
 use svode_agents::{AgentCheck, SettingValue};
 use svode_runtime::RuntimeError;
 use svode_runtime::agent_sessions::{AgentRuntimeOperations, StartedSession};
@@ -76,7 +76,11 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         mark: Option<TurnMark>,
     ) -> Result<String, AppError> {
         let state = self.app.state::<Arc<AgentSessionHost>>();
-        Ok(state.runtime().prompt_with(&session, &prompt, mark)?)
+        let cwd = state.runtime().session_workdir(&session)?;
+        let claim = self.claim_turn(&cwd).await?;
+        Ok(state
+            .runtime()
+            .prompt_holding(&session, &prompt, mark, claim)?)
     }
 
     /// Changes a declared setting of the session (C6); returns once the agent
@@ -168,9 +172,10 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
             Some(id) => Some(PathBuf::from(self.registered_project(id).await?.path)),
             None => None,
         };
+        let claim = self.claim_turn(&cwd).await?;
         let origin = begin_session_origin(self.host, project, cwd.clone()).await?;
         match connections
-            .start_session_with(
+            .start_session_holding(
                 self.agent_client(&connections),
                 &agent,
                 &cwd,
@@ -179,6 +184,7 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
                 hold,
                 mark,
                 origin,
+                claim,
             )
             .await?
         {
@@ -227,6 +233,11 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
 }
 
 impl LocalRuntime<'_> {
+    async fn claim_turn(&self, cwd: &std::path::Path) -> Result<Option<TurnHold>, AppError> {
+        let claim = crate::project_runtime::claim_workdir(self.app, cwd).await?;
+        Ok(crate::project_runtime::turn_hold(claim))
+    }
+
     pub(crate) fn agent_client(&self, host: &AgentSessionHost) -> AgentClientId {
         self.app
             .state::<WebviewClients>()

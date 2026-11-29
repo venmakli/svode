@@ -50,6 +50,8 @@ pub struct ProjectRuntime {
     watchers: FileWatcher,
     // A project stays served if its configuration or cache cannot be opened.
     served_roots: Mutex<HashSet<PathBuf>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    claims: Mutex<HashMap<PathBuf, crate::local::ProjectLease>>,
     lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
 }
@@ -69,6 +71,8 @@ impl Default for ProjectRuntime {
             sessions: ProjectSessions::new(),
             watchers: FileWatcher::default(),
             served_roots: Mutex::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            claims: Mutex::default(),
             lifecycle: Mutex::default(),
             index_tasks: Mutex::default(),
         }
@@ -180,6 +184,7 @@ impl ProjectRuntime {
         }
     }
 
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
     pub async fn open_project(
         &self,
         host: &impl ProjectHost,
@@ -187,6 +192,38 @@ impl ProjectRuntime {
     ) -> Result<(), PageSourceError> {
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
+        self.open_project_locked(host, project).await
+    }
+
+    /// Retain ownership over preparation, watchers, stores and their cleanup.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn open_claimed_project(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+        claim: crate::local::ProjectLease,
+    ) -> Result<(), crate::error::AppError> {
+        let gate = self.lifecycle_gate(project);
+        let _lifecycle = gate.lock().await;
+        let verified_path = project.to_path_buf();
+        let claim = tokio::task::spawn_blocking(move || {
+            claim.validate(&verified_path)?;
+            Ok::<_, crate::local::LocalError>(claim)
+        })
+        .await
+        .map_err(crate::local::LocalError::from)??;
+        self.claims
+            .lock()
+            .unwrap()
+            .insert(project.to_path_buf(), claim);
+        Ok(self.open_project_locked(host, project).await?)
+    }
+
+    async fn open_project_locked(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+    ) -> Result<(), PageSourceError> {
         self.stop_project_index_tasks(project).await;
         host.repair_project(project).await;
 
@@ -228,8 +265,22 @@ impl ProjectRuntime {
         project: &Path,
         keep_routine_stores: bool,
     ) {
+        self.close_project_if(host, project, keep_routine_stores, || true)
+            .await;
+    }
+
+    pub async fn close_project_if(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+        keep_routine_stores: bool,
+        should_close: impl FnOnce() -> bool + Send,
+    ) {
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
+        if !should_close() {
+            return;
+        }
         let dirs = self
             .observed_dirs(self.index.keys_for_project(project).await)
             .await;
@@ -243,6 +294,8 @@ impl ProjectRuntime {
         if !keep_routine_stores {
             self.close_routine_stores(project).await;
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.claims.lock().unwrap().remove(project);
     }
 
     pub async fn close_routine_stores(&self, project: &Path) {
@@ -274,12 +327,34 @@ impl ProjectRuntime {
     pub async fn close_all(&self, host: &impl ProjectHost) {
         self.watchers.clear();
         let mut projects = self.served_roots.lock().unwrap().clone();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        projects.extend(self.claims.lock().unwrap().keys().cloned());
         projects.extend(self.index.project_roots().await);
         for project in projects {
             self.close_project(host, &project, false).await;
         }
         self.sessions.close_all().await;
         self.routines.close_all().await;
+    }
+
+    /// Keep background work on a managed repository inside the lifetime of
+    /// every served project that contains it or is contained by it.
+    pub fn hold_repository(&self, repository: &Path) -> Option<svode_agents::turns::TurnHold> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let claims = self.claims.lock().unwrap();
+            let holds: Vec<_> = claims
+                .iter()
+                .filter(|(root, _)| root.starts_with(repository) || repository.starts_with(root))
+                .map(|(_, claim)| claim.clone())
+                .collect();
+            (!holds.is_empty()).then(|| Arc::new(holds) as svode_agents::turns::TurnHold)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = repository;
+            None
+        }
     }
 
     pub fn project_for_path(&self, path: &Path) -> Option<PathBuf> {

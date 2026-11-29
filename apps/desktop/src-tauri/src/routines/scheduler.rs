@@ -152,10 +152,26 @@ fn spawn_project(app: AppHandle, project_path: PathBuf) -> tauri::async_runtime:
     tauri::async_runtime::spawn(async move {
         let host = AppSchedulerHost { app };
         let mut exclusions = ExclusionLog::default();
+        let mut ownership_error = None;
         let mut interval = tokio::time::interval(SCHEDULER_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            let _claim = match crate::project_runtime::claim_project(&host.app, &project_path).await
+            {
+                Ok(claim) => {
+                    ownership_error = None;
+                    claim
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if ownership_error.as_ref() != Some(&message) {
+                        tracing::debug!(project = %project_path.display(), "routine scheduler paused: {message}");
+                    }
+                    ownership_error = Some(message);
+                    continue;
+                }
+            };
             check_project(&host, &project_path, &mut exclusions).await;
         }
     })

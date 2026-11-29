@@ -225,9 +225,11 @@ impl GitService {
                 schedule.stop_timer(repo);
                 let service = self.with_publication_revision(schedule.revision);
                 let repo = repo.to_path_buf();
-                self.state
-                    .executor
-                    .spawn(async move { service.run_sync(repo, work).await });
+                let hold = self.state.effects.project_runtime().hold_repository(&repo);
+                self.state.executor.spawn(async move {
+                    let _hold = hold;
+                    service.run_sync(repo, work).await;
+                });
             }
             Step::Arm(wake) => {
                 schedule.stop_timer(repo);

@@ -84,6 +84,7 @@ struct TerminalProcess {
     child: Box<dyn PtyChild + Send>,
     master: Box<dyn MasterPty + Send>,
     input: TerminalInput,
+    _project_claim: Option<crate::project_runtime::ProjectClaim>,
 }
 
 /// The result of one write to a terminal, given to whoever queued it.
@@ -269,15 +270,16 @@ impl TerminalManager {
         &self.writers
     }
 
-    pub fn spawn(
+    pub(crate) fn spawn(
         &self,
         app: AppHandle,
         cwd: String,
         mcp_project_path: Option<String>,
         cols: u16,
         rows: u16,
+        project_claim: Option<crate::project_runtime::ProjectClaim>,
     ) -> Result<TerminalSession, AppError> {
-        self.spawn_with_mcp_context(app, cwd, mcp_project_path, None, cols, rows)
+        self.spawn_with_mcp_context(app, cwd, mcp_project_path, None, cols, rows, project_claim)
     }
 
     /// A shell terminal that runs `program` with `args` as its first input,
@@ -295,6 +297,7 @@ impl TerminalManager {
             None,
             DEFAULT_AGENT_TERMINAL_COLS,
             DEFAULT_AGENT_TERMINAL_ROWS,
+            None,
         )?;
         if let Err(error) = self.write(&session.pty_id, &agent_initial_shell_input(program, args)) {
             let _ = self.kill(&session.pty_id);
@@ -311,6 +314,7 @@ impl TerminalManager {
         writer_claim: Option<WriterClaim>,
         cols: u16,
         rows: u16,
+        project_claim: Option<crate::project_runtime::ProjectClaim>,
     ) -> Result<TerminalSession, AppError> {
         let cwd_path = canonical_cwd(&cwd)?;
         let cwd_display = system_path::user_facing_path(&cwd_path);
@@ -383,6 +387,7 @@ impl TerminalManager {
             child,
             master: pair.master,
             input,
+            _project_claim: project_claim.clone(),
         };
 
         self.sessions
@@ -405,6 +410,7 @@ impl TerminalManager {
             pty_id.clone(),
             reader,
             read_ready,
+            project_claim,
         ) {
             if let Some(mut process) = self
                 .sessions
@@ -428,6 +434,7 @@ impl TerminalManager {
         app: AppHandle,
         spawn: AgentTerminalSpawn,
         writer_claim: WriterClaim,
+        project_claim: crate::project_runtime::ProjectClaim,
     ) -> Result<TerminalSession, AppError> {
         let session = self.spawn_with_mcp_context(
             app,
@@ -436,6 +443,7 @@ impl TerminalManager {
             Some(writer_claim),
             DEFAULT_AGENT_TERMINAL_COLS,
             DEFAULT_AGENT_TERMINAL_ROWS,
+            Some(project_claim),
         )?;
         let surface = agent_surface_from_spawn(
             session.pty_id.clone(),
@@ -954,6 +962,7 @@ impl TerminalManager {
             child,
             master: pair.master,
             input,
+            _project_claim: None,
         };
         self.sessions
             .lock()
@@ -970,6 +979,7 @@ fn spawn_reader_loop(
     pty_id: String,
     mut reader: Box<dyn Read + Send>,
     ready: Option<PtyReady>,
+    project_claim: Option<crate::project_runtime::ProjectClaim>,
 ) -> Result<(), AppError> {
     let thread_name = format!("terminal-reader-{pty_id}");
     thread::Builder::new()
@@ -1022,7 +1032,8 @@ fn spawn_reader_loop(
             }
             finish_reader_surface(&agent_surfaces, &pty_id);
             release_writer(&writer_claims, &pty_id);
-            crate::git::delivery::service(&app).observe_terminal(&pty_id, None);
+            let hold = crate::project_runtime::turn_hold(project_claim);
+            crate::git::delivery::service(&app).observe_terminal_holding(&pty_id, None, hold);
 
             let _ = app.emit(
                 EXIT_EVENT,

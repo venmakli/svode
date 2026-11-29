@@ -6020,6 +6020,7 @@ async fn a_replayed_user_message_keeps_its_links_and_images_in_order() {
 /// A host that records turn boundaries and holds each turn until released.
 struct RecordingTurns {
     events: Mutex<Vec<(String, TurnBoundary)>>,
+    ending_hold: Mutex<Option<crate::turns::TurnHold>>,
     release: Arc<tokio::sync::Semaphore>,
     changed: tokio::sync::Notify,
 }
@@ -6028,6 +6029,7 @@ impl Default for RecordingTurns {
     fn default() -> Self {
         Self {
             events: Mutex::default(),
+            ending_hold: Mutex::default(),
             release: Arc::new(tokio::sync::Semaphore::new(0)),
             changed: tokio::sync::Notify::new(),
         }
@@ -6076,6 +6078,11 @@ impl TurnObserver for RecordingTurns {
             .unwrap()
             .push(("ended".into(), turn.clone()));
         self.changed.notify_waiters();
+    }
+
+    fn ended_holding(&self, turn: &TurnBoundary, hold: Option<crate::turns::TurnHold>) {
+        *self.ending_hold.lock().unwrap() = hold;
+        self.ended(turn);
     }
 }
 
@@ -6130,6 +6137,55 @@ async fn a_turn_reports_its_boundaries_with_its_mark_and_sends_the_prompt_after_
     turns.until(4).await;
     assert_eq!(turns.events()[2], ("began".to_string(), None));
     assert_eq!(turns.events()[3], ("ended".to_string(), None));
+}
+
+#[tokio::test]
+async fn a_live_turn_holds_host_resources_after_the_caller_leaves() {
+    use svode_core::runtime::session_origin::{SessionOrigin, SessionOriginStore};
+
+    let runtime = AgentRuntime::default();
+    let turns = observed(&runtime);
+    let (_, key, mut agent) = session(&runtime).await;
+    let config = tempfile::tempdir().unwrap();
+    let origins = SessionOriginStore::new(
+        config.path(),
+        "0ef8a409-d71f-4536-ae01-ec65bbdae128".parse().unwrap(),
+        "9a52316b-9789-4187-931c-e957e9d40435".parse().unwrap(),
+    );
+    let expected = SessionOrigin {
+        project_id: "project".into(),
+        space_id: Some("space".into()),
+    };
+    let origin = origins.begin(expected.clone()).unwrap();
+    let hold = Arc::new(());
+    let alive = Arc::downgrade(&hold);
+    runtime
+        .prompt_with_origin(
+            &key,
+            &[PromptPart::text("work")],
+            None,
+            Some(&origin),
+            Some(hold),
+        )
+        .unwrap();
+    turns.until(1).await;
+    assert!(alive.upgrade().is_some());
+    assert_eq!(
+        origins.lookup(&key.origin_storage_key()).unwrap(),
+        Some(expected)
+    );
+    turns.release.add_permits(1);
+    let prompt = agent.expect("session/prompt").await;
+    assert!(alive.upgrade().is_some());
+    agent
+        .reply(&prompt, json!({ "stopReason": "end_turn" }))
+        .await;
+    turns.until(2).await;
+    let ending = turns.ending_hold.lock().unwrap().take();
+    assert!(ending.is_some());
+    drop(ending);
+    tokio::task::yield_now().await;
+    assert!(alive.upgrade().is_none());
 }
 
 #[tokio::test]

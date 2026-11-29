@@ -60,7 +60,7 @@ pub(crate) struct RoutineRunLifecycleSink {
     invalidation: Option<(tauri::AppHandle, RoutineInvalidationPayload)>,
     /// The turn of the run's repository (Stage 11 1.E «Рутины»), ended by
     /// the run's outcome.
-    turn: Mutex<Option<String>>,
+    turn: Mutex<Option<(String, crate::project_runtime::ProjectClaim)>>,
 }
 
 impl RoutineRunLifecycleSink {
@@ -92,6 +92,7 @@ impl RoutineRunLifecycleSink {
         app: tauri::AppHandle,
         owner: &ResolvedRoutineOwner,
         turn: String,
+        claim: crate::project_runtime::ProjectClaim,
     ) -> Self {
         Self {
             pool: Mutex::new(pool),
@@ -100,15 +101,16 @@ impl RoutineRunLifecycleSink {
             space_dir,
             routine_run_id,
             invalidation: Some((app, RoutineInvalidationPayload::from_owner(owner))),
-            turn: Mutex::new(Some(turn)),
+            turn: Mutex::new(Some((turn, claim))),
         }
     }
 
     /// The run ended: so does its turn, once.
     fn end_turn(&self) {
         let turn = self.turn.lock().ok().and_then(|mut turn| turn.take());
-        if let (Some((app, _)), Some(turn)) = (&self.invalidation, turn) {
-            crate::git::delivery::service(app).end_turn_later(turn);
+        if let (Some((app, _)), Some((turn, claim))) = (&self.invalidation, turn) {
+            crate::git::delivery::service(app)
+                .end_turn_later_holding(turn, crate::project_runtime::turn_hold(Some(claim)));
         }
     }
 
@@ -139,12 +141,17 @@ impl RoutineRunLifecycleSink {
     }
 
     /// Records the run's outcome and ends its turn.
+    pub(crate) fn record_outcome(&self, evidence: &RunOutcomeEvidence) -> Result<(), AppError> {
+        let result = self.record_terminal_outcome(evidence);
+        self.end_turn();
+        result
+    }
+
     #[expect(
         clippy::disallowed_methods,
-        reason = "runs on the tokio blocking pool (spawn_blocking in routines::acp_launch) or on the desktop-exit thread (RoutineAcpLaunches::record_exit), never on the main thread"
+        reason = "the blocking lifecycle sink records the outcome before releasing its project claim"
     )]
-    pub(crate) fn record_outcome(&self, evidence: &RunOutcomeEvidence) -> Result<(), AppError> {
-        self.end_turn();
+    fn record_terminal_outcome(&self, evidence: &RunOutcomeEvidence) -> Result<(), AppError> {
         let pool = self.current_pool()?;
         tauri::async_runtime::block_on(record_terminal_outcome(
             &pool,

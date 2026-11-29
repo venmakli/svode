@@ -263,6 +263,7 @@ async fn enter_project(
     // cannot be read opens under its folder name.
     project::read_registered_config(&project_path)?;
 
+    let mut opening_claim = None;
     let binding = match crate::app_windows::window_binding(app, window_label, &id) {
         WindowBinding::OtherWindow(owner) => {
             crate::app_windows::hand_off_to_project_window(app, &owner, &request)?;
@@ -272,6 +273,7 @@ async fn enter_project(
             crate::app_windows::bind_window_project(app, window_label, &id, entry.view())
         }
         WindowBinding::Bound { .. } => {
+            opening_claim = Some(crate::project_runtime::claim_project(app, &project_path).await?);
             prepare_project(app, git_state, autocommit, &project_path).await?;
             crate::app_windows::bind_window_project(app, window_label, &id, entry.view())
         }
@@ -281,29 +283,35 @@ async fn enter_project(
         return Ok(EnterProjectResult::OtherWindow);
     }
 
-    if entry.records_open() {
-        registry::set_last_active(config_dir, &id)?;
-        registry::touch_last_opened(config_dir, &id)?;
-        refresh_recent_projects_menu(app);
-    }
-
     // Open root + every ready child-space pool, spawn full_reindex per pool
     // (under reindex lock + bounded concurrency). Failure is logged but does
     // not block project open — the user can always trigger a manual reindex
     // later. Initial state is not a transit, so no `space:status_changed`
     // emit is needed: the cache snapshot during open_project covers it.
     // A window that already serves the project keeps its runtime running.
-    if matches!(binding, WindowBinding::Bound { .. }) {
-        if let Err(e) = project_runtime
-            .open_project(app, project_path.clone())
+    if let (WindowBinding::Bound { .. }, Some(claim)) = (binding, opening_claim) {
+        match project_runtime
+            .open_project(app, &project_path, claim)
             .await
         {
-            tracing::warn!(
-                "project runtime open failed for {}: {e}",
+            Ok(()) => {}
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Err(error @ AppError::LocalOwnership(_)) => {
+                crate::app_windows::release_project_window(app, &id);
+                return Err(error);
+            }
+            Err(error) => tracing::warn!(
+                "project runtime open failed for {}: {error}",
                 project_path.display()
-            );
+            ),
         }
         crate::app_windows::stop_runtime_unless_served(app, &id);
+    }
+
+    if entry.records_open() {
+        registry::set_last_active(config_dir, &id)?;
+        registry::touch_last_opened(config_dir, &id)?;
+        refresh_recent_projects_menu(app);
     }
 
     let (cfg, config_unreadable) = project::read_registered_config(&project_path)?;
@@ -495,6 +503,12 @@ impl ProjectOperations for LocalRuntime<'_> {
             .app_config_dir()
             .map_err(|e| AppError::General(e.to_string()))?;
         let sp_path = Path::new(&path);
+        if !sp_path.is_dir() {
+            return Err(AppError::PathNotAccessible(system_path::user_facing_path(
+                sp_path,
+            )));
+        }
+        let _opening_claim = crate::project_runtime::claim_project(&app, sp_path).await?;
 
         // Track whether `.svode/` was present before we touched the folder —
         // only commit scaffold when we created it or added the scope README.
@@ -596,11 +610,15 @@ impl ProjectOperations for LocalRuntime<'_> {
             .map_err(|e| AppError::General(e.to_string()))?;
 
         let project_ref = registry::find(&config_dir, &id)?;
-        if delete_files.unwrap_or(false)
-            && let Some(sp_ref) = project_ref.as_ref()
-        {
-            require_repository_mutation(&app, Path::new(&sp_ref.path)).await?;
-        }
+        let delete_files = delete_files.unwrap_or(false);
+        let _delete_claim = if delete_files && let Some(sp_ref) = project_ref.as_ref() {
+            let path = Path::new(&sp_ref.path);
+            let claim = crate::project_runtime::claim_project(&app, path).await?;
+            require_repository_mutation(&app, path).await?;
+            Some(claim)
+        } else {
+            None
+        };
 
         // Close the project's pools before any filesystem operations so SQLite
         // releases file handles (Windows would otherwise refuse to remove the
@@ -616,7 +634,7 @@ impl ProjectOperations for LocalRuntime<'_> {
                 .await;
         }
 
-        let deleted = project::delete_project(&config_dir, &id, delete_files.unwrap_or(false));
+        let deleted = project::delete_project(&config_dir, &id, delete_files);
         routine_schedulers.sync(&app);
         deleted?;
         crate::app_windows::release_project_window(&app, &id);

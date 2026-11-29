@@ -8,6 +8,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,9 @@ pub struct TurnBoundary {
 
 pub type TurnFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
+/// A host's claim on resources that must remain available during the turn.
+pub type TurnHold = Arc<dyn Send + Sync>;
+
 /// A host's view of turn boundaries.
 pub trait TurnObserver: Send + Sync {
     /// The turn is accepted; its prompt goes to the agent once the returned
@@ -46,6 +50,11 @@ pub trait TurnObserver: Send + Sync {
     /// the turn was cancelled or failed, or its connection or process was
     /// lost.
     fn ended(&self, turn: &TurnBoundary);
+
+    /// A host can retain the claim until its end-of-turn effects finish.
+    fn ended_holding(&self, turn: &TurnBoundary, _hold: Option<TurnHold>) {
+        self.ended(turn);
+    }
 }
 
 /// Reports the end of its turn when the turn's task finishes, however it
@@ -53,10 +62,11 @@ pub trait TurnObserver: Send + Sync {
 pub(crate) struct TurnEnded {
     pub(crate) observer: std::sync::Arc<dyn TurnObserver>,
     pub(crate) turn: TurnBoundary,
+    pub(crate) hold: Option<TurnHold>,
 }
 
 impl Drop for TurnEnded {
     fn drop(&mut self) {
-        self.observer.ended(&self.turn);
+        self.observer.ended_holding(&self.turn, self.hold.take());
     }
 }

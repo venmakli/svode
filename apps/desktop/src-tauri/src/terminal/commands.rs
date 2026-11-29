@@ -7,7 +7,7 @@ use crate::error::AppError;
 use svode_core::agent_adapters::AgentId;
 
 #[tauri::command]
-pub fn terminal_spawn(
+pub async fn terminal_spawn(
     app: AppHandle,
     manager: State<'_, TerminalManager>,
     cwd: String,
@@ -15,7 +15,15 @@ pub fn terminal_spawn(
     cols: u16,
     rows: u16,
 ) -> Result<TerminalSession, AppError> {
-    manager.spawn(app, cwd, mcp_project_path, cols, rows)
+    let path = mcp_project_path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&cwd)
+        .trim();
+    let claim = crate::project_runtime::claim_workdir(&app, std::path::Path::new(path)).await?;
+    let manager = manager.inner().clone();
+    crate::commands::blocking(move || manager.spawn(app, cwd, mcp_project_path, cols, rows, claim))
+        .await
 }
 
 /// The command that [`crate::commands::ordered`] dispatches itself.

@@ -157,10 +157,10 @@ impl GitService {
     pub async fn close_on_quit(&self) {
         self.state.closing.store(true, Ordering::Release);
         self.cancel_sync_timers();
-        self.cancel_version_timers();
+        let flush = self.cancel_version_timers();
         if tokio::time::timeout(Duration::from_secs(10), async {
             self.await_turn_jobs().await;
-            self.flush_versions().await;
+            self.close_versions(&flush).await;
         })
         .await
         .is_err()

@@ -34,6 +34,7 @@ struct Schedule {
     left: Vec<String>,
     stopped: bool,
     suspended: bool,
+    held_by_runtime: bool,
     timer: Option<AbortHandle>,
 }
 
@@ -227,17 +228,24 @@ impl GitService {
         self.plan_version(|planner| planner.suspend(repo));
     }
 
-    pub(super) fn cancel_version_timers(&self) {
+    /// Stop timers and return the repositories still eligible for exit flush.
+    /// Retired projects may already belong to another runtime.
+    pub(super) fn cancel_version_timers(&self) -> Vec<PathBuf> {
         self.plan_version(|planner| {
-            for repo in planner.repositories() {
+            let repositories = planner.repositories();
+            let flush = repositories
+                .iter()
+                .filter(|repo| {
+                    let schedule = &planner.repositories[*repo];
+                    !schedule.held_by_runtime || !schedule.suspended
+                })
+                .cloned()
+                .collect();
+            for repo in repositories {
                 planner.suspend(&repo);
             }
-        });
-    }
-
-    pub(super) async fn flush_versions(&self) {
-        let repositories = self.plan_version(|planner| planner.repositories());
-        self.close_versions(&repositories).await;
+            flush
+        })
     }
 
     fn start_version_timer(&self, repo: PathBuf, wake: Option<Wake>) {
@@ -251,7 +259,10 @@ impl GitService {
             if schedule.generation != generation || schedule.wake.is_none() || self.closing() {
                 return;
             }
+            let hold = self.state.effects.project_runtime().hold_repository(&repo);
+            schedule.held_by_runtime |= hold.is_some();
             let timer = self.state.executor.spawn(async move {
+                let _hold = hold;
                 tokio::time::sleep_until(at.into()).await;
                 let left = service.plan_version(|planner| planner.take(&task_repo, generation));
                 if let Some(left) = left {

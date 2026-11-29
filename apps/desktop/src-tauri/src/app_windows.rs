@@ -636,13 +636,23 @@ fn stop_project_runtime(app: &AppHandle, project_id: &str) {
     let Ok(Some(project)) = registry::find(&config_dir, project_id) else {
         return;
     };
-    app.state::<crate::apps::AppProcessState>()
-        .stop_project(Path::new(&project.path));
     let app = app.clone();
+    let project_id = project_id.to_owned();
     let project_path = PathBuf::from(project.path);
     tauri::async_runtime::spawn(async move {
         app.state::<crate::project_runtime::ProjectRuntimeState>()
-            .close_project(&app, &project_path)
+            .close_project_if(&app, &project_path, || {
+                if app
+                    .state::<AppWindowState>()
+                    .project_window_label(&project_id)
+                    .is_some()
+                {
+                    return false;
+                }
+                app.state::<crate::apps::AppProcessState>()
+                    .stop_project(&project_path);
+                true
+            })
             .await;
     });
 }

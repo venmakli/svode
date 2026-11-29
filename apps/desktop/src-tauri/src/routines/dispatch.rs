@@ -316,6 +316,7 @@ pub(super) async fn dispatch_routine(
     index_state: &IndexState,
     terminal_manager: &TerminalManager,
 ) -> Result<RoutineDispatchResult, AppError> {
+    let claim = crate::project_runtime::claim_project(app, &owner.project_path).await?;
     let repository = host::mutation_repository(git_state, &owner).await?;
     let turn = crate::git::turns::routine_began(app, &repository).await;
     let result = dispatch_in_turn(
@@ -329,11 +330,13 @@ pub(super) async fn dispatch_routine(
         index_state,
         terminal_manager,
         &turn,
+        claim.clone(),
     )
     .await;
     // A started run ends its turn with its recorded outcome.
     if !matches!(result, Ok(RoutineDispatchResult::Started { .. })) {
-        crate::git::delivery::service(app).end_turn_later(turn);
+        crate::git::delivery::service(app)
+            .end_turn_later_holding(turn, crate::project_runtime::turn_hold(Some(claim)));
     }
     result
 }
@@ -350,6 +353,7 @@ async fn dispatch_in_turn(
     index_state: &IndexState,
     terminal_manager: &TerminalManager,
     turn: &str,
+    claim: crate::project_runtime::ProjectClaim,
 ) -> Result<RoutineDispatchResult, AppError> {
     let repository = host::mutation_repository(git_state, &owner).await?;
     let lock = git_state.get_lock(&repository).await;
@@ -585,6 +589,7 @@ async fn dispatch_in_turn(
             app.clone(),
             &owner,
             turn.to_owned(),
+            claim,
         )),
     };
     // Only ACP: a refusal before the first prompt starts no other agent and
