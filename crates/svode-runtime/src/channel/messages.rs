@@ -1,0 +1,132 @@
+use serde::{Deserialize, Deserializer, Serialize, de::value::StringDeserializer};
+use serde_json::{Map, Value};
+use svode_core::runtime::identity::{CallerIdentity, MachineIdentity};
+use uuid::Uuid;
+
+use crate::{Capability, Projection, RuntimeError, identity::ProjectAddress};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Generations {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl Generations {
+    pub(crate) fn includes(self, generation: u16) -> bool {
+        (self.min..=self.max).contains(&generation)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientClass {
+    Desktop,
+    Web,
+    AgentBridge,
+    Cli,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClientHello {
+    pub generations: Generations,
+    pub client_class: ClientClass,
+    pub build: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerHello {
+    pub generation: u16,
+    pub machine: MachineIdentity,
+    pub instance_id: Uuid,
+    pub build: String,
+    #[serde(deserialize_with = "known_capabilities")]
+    pub capabilities: Vec<Capability>,
+    pub projection: Projection,
+    pub caller: CallerIdentity,
+}
+
+fn known_capabilities<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Capability>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    Ok(names
+        .into_iter()
+        .filter_map(|name| Capability::deserialize(StringDeserializer::<D::Error>::new(name)).ok())
+        .collect())
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "scope",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum RequestAddress {
+    Host,
+    Project {
+        project: ProjectAddress,
+    },
+    Space {
+        project: ProjectAddress,
+        space_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ClientMessage {
+    Hello(ClientHello),
+    Request {
+        id: u64,
+        address: RequestAddress,
+        operation: String,
+        params: Map<String, Value>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ServerMessage {
+    Welcome(ServerHello),
+    Rejected { error: Rejection },
+    Reply { id: u64, outcome: Reply },
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Rejection {
+    HandshakeRequired,
+    InvalidMessage,
+    InvalidGenerations,
+    IncompatibleGenerations {
+        client: Generations,
+        runtime: Generations,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Reply {
+    Ok { value: Value },
+    Error { error: RuntimeError },
+}
+
+impl Reply {
+    pub(super) fn from_result(result: Result<Value, RuntimeError>) -> Self {
+        match result {
+            Ok(value) => Self::Ok { value },
+            Err(error) => Self::Error { error },
+        }
+    }
+
+    pub(super) fn into_result(self) -> Result<Value, RuntimeError> {
+        match self {
+            Self::Ok { value } => Ok(value),
+            Self::Error { error } => Err(error),
+        }
+    }
+}

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{Connection, Projection};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectAddress {
     pub machine_id: Uuid,
     pub project_id: String,
@@ -45,10 +45,7 @@ impl RuntimeHost {
     }
 
     pub fn embedded_connection(&self) -> Connection {
-        Connection {
-            projection: Projection::Interface,
-            identity: self.identity.owner(),
-        }
+        Connection::authenticated(Projection::Interface, self.identity.owner())
     }
 
     pub fn config_dir(&self) -> &Path {

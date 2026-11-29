@@ -8,6 +8,7 @@ pub mod agent_context;
 pub mod agent_sessions;
 pub mod apps;
 pub mod attachments;
+pub mod channel;
 pub mod collections;
 pub mod device_agents;
 pub mod error;
@@ -33,11 +34,13 @@ pub mod watcher;
 use std::future::Future;
 
 use registry::register_operations;
+pub use registry::{ChannelCapability, ChannelRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use svode_core::runtime::identity::CallerIdentity;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Projection {
     Interface,
     Agent,
@@ -50,12 +53,25 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Called by a placement after establishing its peer's identity and projection.
+    pub fn authenticated(projection: Projection, identity: CallerIdentity) -> Self {
+        Self {
+            projection,
+            identity,
+        }
+    }
+
+    pub fn projection(&self) -> Projection {
+        self.projection
+    }
+
     pub fn identity(&self) -> CallerIdentity {
         self.identity
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Capability {
     Pages,
     Collections,
@@ -118,20 +134,25 @@ pub trait AddressResolver {
     ) -> impl Future<Output = Result<(), error::AppError>> + Send;
 }
 
-#[derive(Debug, Serialize)]
-#[serde(tag = "class", rename_all = "snake_case")]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "class", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeError {
-    Operation { code: &'static str, evidence: Value },
+    Operation { code: String, evidence: Value },
     InvalidParameters { message: String },
     ProjectionDenied,
     CapabilityUnavailable,
+    AddressDenied,
+    ControlMessageTooLarge,
     ResponseEncoding { message: String },
 }
 
 impl RuntimeError {
     pub(crate) fn operation(code: &'static str, evidence: impl Serialize) -> Self {
         match serde_json::to_value(evidence) {
-            Ok(evidence) => Self::Operation { code, evidence },
+            Ok(evidence) => Self::Operation {
+                code: code.into(),
+                evidence,
+            },
             Err(error) => Self::ResponseEncoding {
                 message: error.to_string(),
             },
