@@ -208,6 +208,11 @@ impl RpcClient {
             && Arc::strong_count(&self.waiters) == 1
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wait_for_writer_exit(&self) {
+        self.outgoing.closed().await;
+    }
+
     fn forget(&self, id: u64) {
         if let Some(waiters) = self.waiters.lock().unwrap().as_mut() {
             waiters.remove(&id);

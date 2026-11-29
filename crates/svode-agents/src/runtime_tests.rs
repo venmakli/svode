@@ -4675,6 +4675,13 @@ async fn an_agent_that_stops_reading_is_ended_with_its_descendants() {
         runtime.list_sessions(id).await.unwrap_err(),
         AgentRuntimeError::Timeout
     );
+    let connection = runtime.connection(id).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        connection.rpc.wait_for_writer_exit(),
+    )
+    .await
+    .expect("the writer exits after the peer closes its input");
     assert_eq!(
         runtime.list_sessions(id).await.unwrap_err(),
         AgentRuntimeError::ConnectionClosed
