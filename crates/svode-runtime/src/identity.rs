@@ -8,6 +8,7 @@ use svode_core::project::registry::{self, ProjectRegistry, RegistryEntry, Regist
 use svode_core::runtime::identity::{IdentityError, RuntimeIdentity};
 use uuid::Uuid;
 
+use crate::outcomes::OperationOutcomes;
 use crate::{Connection, Projection};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -30,6 +31,7 @@ pub enum ProjectAddressError {
 pub struct RuntimeHost {
     config_dir: PathBuf,
     identity: RuntimeIdentity,
+    pub(crate) outcomes: OperationOutcomes,
 }
 
 impl RuntimeHost {
@@ -37,6 +39,7 @@ impl RuntimeHost {
         Ok(Self {
             config_dir: config_dir.to_path_buf(),
             identity: RuntimeIdentity::load(config_dir)?,
+            outcomes: OperationOutcomes::default(),
         })
     }
 

@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod mutations;
+
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use serde_json::json;
@@ -51,7 +53,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Arc<Self> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         let other = dir.path().join("other");
@@ -61,7 +63,7 @@ impl Fixture {
         fs::write(root.join("generation"), "from-host").unwrap();
         registry::add(&config, "served", root.to_str().unwrap()).unwrap();
         registry::add(&config, "other", other.to_str().unwrap()).unwrap();
-        Self {
+        Arc::new(Self {
             _dir: dir,
             runtime: Arc::new(RuntimeHost::open(&config).unwrap()),
             root,
@@ -76,11 +78,11 @@ impl Fixture {
             return_snapshot: Notify::new(),
             started_call: Notify::new(),
             dropped_call: AtomicUsize::new(0),
-        }
+        })
     }
 
-    fn registry(&self) -> ChannelRegistry<'_> {
-        ChannelRegistry::new([attachments::Operation::bind_channel(self).unwrap()])
+    fn registry(self: &Arc<Self>) -> ChannelRegistry {
+        ChannelRegistry::new([attachments::Operation::bind_channel(self.clone()).unwrap()])
     }
 
     fn target(&self, id: &str) -> RequestAddress {
@@ -89,12 +91,16 @@ impl Fixture {
         }
     }
 
-    async fn serve(&self, io: DuplexStream, connection: &Connection) -> Result<(), ChannelError> {
+    async fn serve(
+        self: &Arc<Self>,
+        io: DuplexStream,
+        connection: &Connection,
+    ) -> Result<(), ChannelError> {
         self.serve_resources(BufStream::new(io), connection).await
     }
 
     async fn serve_resources(
-        &self,
+        self: &Arc<Self>,
         io: impl AsyncRead + AsyncWrite + Unpin,
         connection: &Connection,
     ) -> Result<(), ChannelError> {
@@ -109,7 +115,7 @@ impl Fixture {
             },
             ChannelResources {
                 signals: Some(&self.signals),
-                streams: Some(self),
+                streams: Some(self.as_ref()),
             },
         )
         .await
@@ -473,7 +479,7 @@ async fn requests_before_hello_and_wire_identity_overrides_are_rejected() {
 }
 
 #[tokio::test]
-async fn a_reply_with_another_request_id_discards_the_channel() {
+async fn stale_instance_replies_are_discarded_and_current_replies_match_request_id() {
     let fixture = Fixture::new();
     let (mut server, client) = duplex(256);
     let ((), ()) = tokio::join!(
@@ -501,10 +507,31 @@ async fn a_reply_with_another_request_id_discards_the_channel() {
             else {
                 panic!("expected a registry request");
             };
+            for (instance_id, value) in
+                [(Uuid::new_v4(), "stale"), (identity.instance_id, "current")]
+            {
+                write_control(
+                    &mut server,
+                    &ServerMessage::Reply {
+                        id,
+                        instance_id,
+                        outcome: Reply::Ok {
+                            value: json!(value),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let Some(ClientMessage::Request { id, .. }) = read_control(&mut server).await.unwrap()
+            else {
+                panic!("expected the next registry request");
+            };
             write_control(
                 &mut server,
                 &ServerMessage::Reply {
                     id: id + 1,
+                    instance_id: identity.instance_id,
                     outcome: Reply::Ok { value: Value::Null },
                 },
             )
@@ -517,6 +544,13 @@ async fn a_reply_with_another_request_id_discards_the_channel() {
                 .await
                 .unwrap();
             let address = fixture.target("served");
+            assert_eq!(
+                client
+                    .call(address.clone(), "attachments_list", Map::new())
+                    .await
+                    .unwrap(),
+                "current"
+            );
             assert!(matches!(
                 client
                     .call(address.clone(), "attachments_list", Map::new())
@@ -1179,6 +1213,7 @@ async fn wrong_block_offset_fails_the_connection_without_invoking_the_owner() {
                     stream_id: 1,
                     length: 90,
                 },
+                key: None,
             },
         )
         .await
@@ -1260,6 +1295,7 @@ async fn repeated_credit_does_not_extend_the_window_and_unsent_bytes_cannot_be_a
                 address: fixture.target("served"),
                 operation: "attachments_list".into(),
                 params: Map::new(),
+                key: None,
             },
         )
         .await
@@ -1268,7 +1304,8 @@ async fn repeated_credit_does_not_extend_the_window_and_unsent_bytes_cannot_be_a
             read_control(&mut io).await.unwrap(),
             Some(ServerMessage::Reply {
                 id: 2,
-                outcome: Reply::Ok { .. }
+                outcome: Reply::Ok { .. },
+                ..
             }),
         ));
         assert_eq!(fixture.progressed.load(Ordering::Relaxed), WINDOW);

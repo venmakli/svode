@@ -9,18 +9,19 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
-use crate::Capability;
 use crate::framing::{Frame, FrameError, MAX_PAYLOAD_LEN};
+use crate::{Capability, RuntimeError};
 
 use super::events::SignalQueue;
 use super::flow::{ByteStream, MAX_JSON_BYTES};
 use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::server::MAX_REQUESTS;
 use super::{
-    ChannelError, ClientHello, CloseLink, GENERATION, Link, PositionedStream, RequestAddress,
-    ResumePosition, ServerHello, SignalNotification, StreamQuery, control_frame, decode,
-    fits_control, read_control, run_link, write_control,
+    ChannelError, ClientHello, CloseLink, GENERATION, Link, OperationKey, OperationOutcome,
+    PositionedStream, RequestAddress, ResumePosition, ServerHello, SignalNotification, StreamQuery,
+    control_frame, decode, fits_control, read_control, run_link, write_control,
 };
 
 enum Response {
@@ -69,11 +70,12 @@ impl ChannelClient {
             let link = link.clone();
             let pending = pending.clone();
             let events = events.clone();
+            let instance_id = hello.instance_id;
             async move {
                 let _closed = CloseLink(link.clone());
                 let outgoing_signals = SignalQueue::default();
                 let result = run_link(io, &link, writer, &outgoing_signals, |inbox| {
-                    client_dispatch(inbox, &link, &pending, &events)
+                    client_dispatch(inbox, &link, &pending, &events, instance_id)
                 })
                 .await;
                 let requests = std::mem::take(&mut pending.lock().unwrap().requests);
@@ -125,8 +127,63 @@ impl ChannelClient {
         params: Map<String, Value>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Value, ChannelError> {
+        self.invoke(address, operation.into(), params, None, cancel)
+            .await
+    }
+
+    pub fn operation_key(&self) -> OperationKey {
+        OperationKey {
+            instance_id: self.hello.instance_id,
+            key: Uuid::new_v4(),
+        }
+    }
+
+    /// Submit a keyed mutation once. Recover an interrupted call by querying
+    /// its outcome on a new authenticated connection.
+    pub async fn call_keyed(
+        &self,
+        address: RequestAddress,
+        operation: impl Into<String>,
+        params: Map<String, Value>,
+        key: OperationKey,
+    ) -> Result<Value, ChannelError> {
+        if key.instance_id != self.hello.instance_id {
+            return Err(ChannelError::Operation(
+                RuntimeError::OperationInstanceChanged,
+            ));
+        }
+        self.invoke(address, operation.into(), params, Some(key), pending())
+            .await
+    }
+
+    pub async fn operation_outcome(
+        &self,
+        address: RequestAddress,
+        operation: impl Into<String>,
+        key: OperationKey,
+    ) -> Result<OperationOutcome, ChannelError> {
         let mut request = self.request()?;
-        let operation = operation.into();
+        request
+            .send(control_frame(&ClientMessage::OperationOutcome {
+                id: request.id,
+                address,
+                operation: operation.into(),
+                key,
+            })?)
+            .await?;
+        serde_json::from_value(value(request.wait(ready(()), pending()).await?)?)
+            .map_err(|_| ChannelError::InvalidMessage)
+    }
+
+    async fn invoke(
+        &self,
+        address: RequestAddress,
+        operation: String,
+        params: Map<String, Value>,
+        key: Option<OperationKey>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Value, ChannelError> {
+        let mut request = self.request()?;
         let encoded = serde_json::to_vec(&params).map_err(FrameError::Json)?;
         let inline = if encoded.len() <= MAX_PAYLOAD_LEN {
             Some(control_frame(&ClientMessage::Request {
@@ -134,6 +191,7 @@ impl ChannelClient {
                 address: address.clone(),
                 operation: operation.clone(),
                 params,
+                key,
             })?)
         } else {
             None
@@ -155,6 +213,7 @@ impl ChannelClient {
                     address,
                     operation,
                     transfer: transfer.transfer(length),
+                    key,
                 })?;
                 require_control(frame)
             })
@@ -353,6 +412,7 @@ async fn client_dispatch(
     link: &Arc<Link>,
     pending: &Mutex<Pending>,
     events: &SignalQueue,
+    instance: Uuid,
 ) -> Result<(), ChannelError> {
     let mut bodies = FuturesUnordered::<BoxFuture<'_, (u64, ReplySender, Outcome)>>::new();
     loop {
@@ -365,7 +425,10 @@ async fn client_dispatch(
                 let Some(frame) = message else { return Ok(()) };
                 let Some(message) = link.receive(frame)? else { continue };
                 match decode::<ServerMessage>(message)? {
-                    ServerMessage::Reply { id, outcome } => {
+                    ServerMessage::Reply { id, instance_id, outcome } => {
+                        if instance_id != instance {
+                            continue;
+                        }
                         let sender = pending.lock().unwrap().requests.get_mut(&id).and_then(Option::take)
                             .ok_or(ChannelError::UnexpectedReply)?;
                         match outcome {

@@ -85,7 +85,7 @@ operations! {
     trait SchemaOperations {
         AddSchemaColumn => add_schema_column(space: String, collection_path: String, column: Column,
           project_path: Option<String>)
-          -> CollectionSchema, AppError; Space, Create; |p| space_address!(p, project);
+          -> CollectionSchema, AppError; Space, Change; |p| space_address!(p, project);
         ChangeSchemaType => change_schema_type(space: String, collection_path: String,
           column_name: String, new_type: PropertyType, conversion_strategy: Option<Value>,
           project_path: Option<String>)
@@ -107,7 +107,7 @@ operations! {
           -> CollectionSchema, AppError; Space, Change; |p| space_address!(p, project);
         AddOption => add_option(space: String, collection_path: String, column_name: String,
           option: PropertyOption, project_path: Option<String>)
-          -> CollectionSchema, AppError; Space, Create; |p| space_address!(p, project);
+          -> CollectionSchema, AppError; Space, Change; |p| space_address!(p, project);
         RenameOption => rename_option(space: String, collection_path: String, column_name: String,
           old_option_name: String, new_option_name: String, project_path: Option<String>)
           -> CollectionSchema, AppError; Space, Change; |p| space_address!(p, project);

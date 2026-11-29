@@ -18,6 +18,7 @@ pub mod identity;
 pub mod index;
 pub mod mcp;
 pub mod navigation;
+mod outcomes;
 pub mod pages;
 pub mod project_runtime;
 pub mod project_sessions;
@@ -39,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use svode_core::runtime::identity::CallerIdentity;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Projection {
     Interface,
@@ -134,7 +135,7 @@ pub trait AddressResolver {
     ) -> impl Future<Output = Result<(), error::AppError>> + Send;
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "class", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeError {
     Operation { code: String, evidence: Value },
@@ -144,6 +145,10 @@ pub enum RuntimeError {
     AddressDenied,
     ControlMessageTooLarge,
     TransportBusy,
+    OperationKeyRequired,
+    OperationKeyMismatch,
+    OperationInstanceChanged,
+    OperationOutcomeUnknown,
     ResponseEncoding { message: String },
 }
 

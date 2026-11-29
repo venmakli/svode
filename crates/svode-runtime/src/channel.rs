@@ -24,6 +24,7 @@ use crate::identity::RuntimeHost;
 use crate::signals::SignalScope;
 use crate::{Address, Connection, RuntimeError, Scope};
 
+pub use crate::outcomes::{OperationKey, OperationOutcome};
 pub use client::ChannelClient;
 pub use events::SignalNotification;
 pub use flow::{ByteConfirmation, ByteStream, StreamEnd};
@@ -164,6 +165,7 @@ impl Drop for CloseLink {
     }
 }
 
+#[derive(Clone)]
 pub enum ResolvedAddress {
     Host,
     Project(PathBuf),
@@ -221,6 +223,19 @@ impl RequestAddress {
 }
 
 impl ResolvedAddress {
+    pub(crate) fn read_scope(&self) -> Result<Address<'_>, RuntimeError> {
+        match self {
+            Self::Host => Ok(Address::Host),
+            Self::Project(project) => Ok(Address::Project(
+                project.to_str().ok_or(RuntimeError::AddressDenied)?,
+            )),
+            Self::Space { project, space } => Ok(Address::Space {
+                project: Some(project.to_str().ok_or(RuntimeError::AddressDenied)?),
+                space: space.to_str().ok_or(RuntimeError::AddressDenied)?,
+            }),
+        }
+    }
+
     fn signal_scope(&self) -> Result<SignalScope, RuntimeError> {
         let as_string = |path: &Path| {
             path.to_str()

@@ -46,6 +46,7 @@ operations! {
         WritePageBody => write_page_body(space: String, path: String, content: String,
           project_path: Option<String>, source_version: Option<String>)
           -> WriteResult, AppError; Space, Change; |p| space_address!(p, project);
+          @version "sourceVersion";
         RestorePageFile => restore_page_file(space: String, path: String, content: Option<String>,
           page: Option<RestorePageInput>, project_path: Option<String>)
           -> WriteResult, AppError; Space, Create; |p| space_address!(p, project);

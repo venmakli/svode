@@ -6,7 +6,9 @@ use serde_json::{Map, Value};
 use svode_core::runtime::identity::{CallerIdentity, MachineIdentity};
 use uuid::Uuid;
 
-use crate::{Capability, Projection, RuntimeError, identity::ProjectAddress};
+use crate::{
+    Capability, Projection, RuntimeError, identity::ProjectAddress, outcomes::OperationKey,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -88,12 +90,22 @@ pub(crate) enum ClientMessage {
         address: RequestAddress,
         operation: String,
         params: Map<String, Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<OperationKey>,
     },
     StreamedRequest {
         id: u64,
         address: RequestAddress,
         operation: String,
         transfer: Transfer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<OperationKey>,
+    },
+    OperationOutcome {
+        id: u64,
+        address: RequestAddress,
+        operation: String,
+        key: OperationKey,
     },
     Interest {
         id: u64,
@@ -116,9 +128,17 @@ pub(crate) enum ClientMessage {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ServerMessage {
     Welcome(ServerHello),
-    Rejected { error: Rejection },
-    Reply { id: u64, outcome: Reply },
-    Signal { event: SignalNotification },
+    Rejected {
+        error: Rejection,
+    },
+    Reply {
+        id: u64,
+        instance_id: Uuid,
+        outcome: Reply,
+    },
+    Signal {
+        event: SignalNotification,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

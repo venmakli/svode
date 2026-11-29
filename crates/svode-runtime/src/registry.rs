@@ -4,7 +4,6 @@ use serde_json::{Map, Value};
 
 use crate::{
     Capability, Connection, Kind, Projection, RuntimeError, Scope, channel::ResolvedAddress,
-    select_operation,
 };
 
 pub(crate) type OperationFuture<'a> =
@@ -18,23 +17,27 @@ pub(crate) enum Invocation {
     },
 }
 
-type ChannelDispatch<'host> =
-    dyn Fn(&str, Invocation) -> OperationFuture<'host> + Send + Sync + 'host;
+type ChannelDispatch = dyn Fn(&str, Invocation) -> OperationFuture<'static> + Send + Sync;
+type ChannelAdmission = dyn Fn(ResolvedAddress) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>
+    + Send
+    + Sync;
 
 /// One complete capability with its owner on this byte-channel placement.
-pub struct ChannelCapability<'host> {
+pub struct ChannelCapability {
     pub(crate) capability: Capability,
-    pub(crate) dispatch: Box<ChannelDispatch<'host>>,
+    pub(crate) select: fn(&str) -> Option<(Scope, Kind)>,
+    pub(crate) dispatch: Box<ChannelDispatch>,
+    pub(crate) authorize_outcome: Box<ChannelAdmission>,
 }
 
 /// The placement binds owners for the capabilities it can actually serve.
-pub struct ChannelRegistry<'host> {
-    groups: Vec<ChannelCapability<'host>>,
+pub struct ChannelRegistry {
+    groups: Vec<ChannelCapability>,
 }
 
-impl<'host> ChannelRegistry<'host> {
-    pub fn new(groups: impl IntoIterator<Item = ChannelCapability<'host>>) -> Self {
-        let mut registered: Vec<ChannelCapability<'_>> = Vec::new();
+impl ChannelRegistry {
+    pub fn new(groups: impl IntoIterator<Item = ChannelCapability>) -> Self {
+        let mut registered: Vec<ChannelCapability> = Vec::new();
         for group in groups {
             assert!(
                 !registered
@@ -78,18 +81,14 @@ impl<'host> ChannelRegistry<'host> {
         &self,
         connection: &Connection,
         name: &str,
-    ) -> Result<(Scope, Kind, &ChannelCapability<'host>), RuntimeError> {
-        let operation = select_operation(connection, name, |capability| {
-            self.groups
-                .iter()
-                .any(|group| group.capability == capability)
-        })?;
-        let group = self
-            .groups
+    ) -> Result<(Scope, Kind, &ChannelCapability), RuntimeError> {
+        if connection.projection() != Projection::Interface {
+            return Err(RuntimeError::ProjectionDenied);
+        }
+        self.groups
             .iter()
-            .find(|group| group.capability == operation.capability())
-            .ok_or(RuntimeError::CapabilityUnavailable)?;
-        Ok((operation.scope(), operation.kind(), group))
+            .find_map(|group| (group.select)(name).map(|(scope, kind)| (scope, kind, group)))
+            .ok_or(RuntimeError::CapabilityUnavailable)
     }
 }
 
@@ -129,6 +128,7 @@ macro_rules! operations {
             $($variant:ident => $method:ident($($param:ident: $ty:ty),*)
               -> $result:ty, $error:ty; $scope:ident, $kind:ident;
               |$args:ident| $address:expr;
+              $(@version $version:literal;)?
               $(@channel [$($field:literal => $context:ident),* $(,)?];)?)*
         }
     )+) => {
@@ -176,18 +176,28 @@ macro_rules! operations {
             /// Bind this capability once every registered operation has a
             /// byte-channel address mapping and an owner in this placement.
             pub fn bind_channel(
-                host: &(impl $($host +)+ $crate::AddressResolver + Sync),
-            ) -> Option<$crate::ChannelCapability<'_>> {
+                host: std::sync::Arc<impl $($host +)+ $crate::AddressResolver + Send + Sync + 'static>,
+            ) -> Option<$crate::ChannelCapability> {
                 if !Self::ALL.iter().all(|operation| match operation {
                     $($(Self::$variant => $crate::registry::channel_bound!($([$($field),*])?),)*)+
                 }) {
                     return None;
                 }
+                let admission = host.clone();
                 Some($crate::ChannelCapability {
                     capability: $crate::Capability::$capability,
+                    select: |name| Self::lookup(name).map(|op| (op.scope(), op.kind())),
                     dispatch: Box::new(move |name, invocation| {
-                        Self::lookup(name).expect("operation selected from this group")
-                            .dispatch(host, invocation)
+                        let operation = Self::lookup(name).expect("operation selected from this group");
+                        let host = host.clone();
+                        Box::pin(async move { operation.dispatch(host.as_ref(), invocation).await })
+                    }),
+                    authorize_outcome: Box::new(move |target| {
+                        let host = admission.clone();
+                        Box::pin(async move {
+                            host.admit(target.read_scope()?).await?;
+                            Ok(())
+                        })
                     }),
                 })
             }
@@ -216,11 +226,21 @@ macro_rules! operations {
                                             $crate::registry::decode_parameters(params)?,
                                             None,
                                         ),
-                                        $crate::registry::Invocation::Channel { params, address } =>
+                                        $crate::registry::Invocation::Channel { params, address } => {
+                                            $(
+                                                if !params.get($version).and_then(serde_json::Value::as_str)
+                                                    .is_some_and(|value| !value.is_empty())
+                                                {
+                                                    return Err($crate::RuntimeError::InvalidParameters {
+                                                        message: format!("{} must carry the version that was read", $version),
+                                                    });
+                                                }
+                                            )?
                                             $crate::registry::decode_channel!(
                                                 (params, address), Parameters, [$($param : $ty),*],
                                                 $([$($field => $context),*])?
-                                            ),
+                                            )
+                                        }
                                     };
                                     let on_channel = bound.is_some();
                                     let actual_address = $address;
@@ -296,26 +316,6 @@ macro_rules! register_operations {
         #[derive(Clone, Copy)]
         enum RegisteredOperation {
             $($group($group::Operation),)+
-        }
-
-        impl RegisteredOperation {
-            fn capability(self) -> Capability {
-                match self {
-                    $(Self::$group(operation) => operation.capability(),)+
-                }
-            }
-
-            fn scope(self) -> Scope {
-                match self {
-                    $(Self::$group(operation) => operation.scope(),)+
-                }
-            }
-
-            fn kind(self) -> $crate::Kind {
-                match self {
-                    $(Self::$group(operation) => operation.kind(),)+
-                }
-            }
         }
 
         fn select_operation(

@@ -14,6 +14,7 @@ notify = "7"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 svode-agents = { path = "../svode-agents" }
 svode-connect = { path = "../svode-connect" }
@@ -24,13 +25,12 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = "0.1"
 url = "2.5.8"
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [features]
 test-support = ["tokio/rt-multi-thread"]
 
 [dev-dependencies]
-sha2 = "0.10"
 svode-testkit = { path = "../svode-testkit" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }

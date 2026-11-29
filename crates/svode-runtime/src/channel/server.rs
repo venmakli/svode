@@ -9,9 +9,11 @@ use serde_json::{Map, Value};
 use svode_core::project::registry::RegistryEntry;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::identity::RuntimeHost;
-use crate::registry::Invocation;
+use crate::outcomes;
+use crate::registry::{Invocation, encode_result};
 use crate::subscriptions::SignalSubscriptions;
 use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
 
@@ -19,9 +21,10 @@ use super::events::{Interests, SignalQueue};
 use super::flow::{ByteStream, MAX_JSON_BYTES};
 use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::{
-    ChannelError, ChannelStreamProvider, CloseLink, GENERATION, Link, Rejection, RequestAddress,
-    SUPPORTED_GENERATIONS, ServerHello, StreamQuery, StreamSource, control_frame, decode,
-    fits_control, read_control, reject, run_link, write_control,
+    ChannelError, ChannelStreamProvider, CloseLink, GENERATION, Link, OperationKey,
+    OperationOutcome, Rejection, RequestAddress, SUPPORTED_GENERATIONS, ServerHello, StreamQuery,
+    StreamSource, control_frame, decode, fits_control, read_control, reject, run_link,
+    write_control,
 };
 
 pub(super) const MAX_REQUESTS: usize = 32;
@@ -38,7 +41,7 @@ pub async fn serve_channel(
     mut io: impl AsyncRead + AsyncWrite + Unpin,
     runtime: &Arc<RuntimeHost>,
     connection: &Connection,
-    registry: &ChannelRegistry<'_>,
+    registry: &ChannelRegistry,
     build: &str,
     may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
     resources: ChannelResources<'_>,
@@ -109,10 +112,10 @@ pub async fn serve_channel(
 
 type ServingPolicy<'a> = dyn Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync + 'a;
 
-struct Server<'a, 'registry> {
+struct Server<'a> {
     runtime: &'a Arc<RuntimeHost>,
     caller: &'a Connection,
-    registry: &'a ChannelRegistry<'registry>,
+    registry: &'a ChannelRegistry,
     may_serve: &'a ServingPolicy<'a>,
     interests: Option<Interests<'a>>,
     streams: Option<&'a dyn ChannelStreamProvider>,
@@ -128,6 +131,12 @@ enum Request {
         address: RequestAddress,
         operation: String,
         params: Parameters,
+        key: Option<OperationKey>,
+    },
+    Outcome {
+        address: RequestAddress,
+        operation: String,
+        key: OperationKey,
     },
     Interest {
         address: RequestAddress,
@@ -152,7 +161,7 @@ enum Response {
     Stream(StreamSource),
 }
 
-impl Server<'_, '_> {
+impl Server<'_> {
     async fn dispatch(
         &self,
         mut inbox: mpsc::Receiver<crate::framing::Frame>,
@@ -160,6 +169,10 @@ impl Server<'_, '_> {
     ) -> Result<(), ChannelError> {
         let mut active = HashMap::<u64, PendingCall>::new();
         let mut jobs = FuturesUnordered::<BoxFuture<'_, (u64, Result<(), ChannelError>)>>::new();
+        let replies = Replies {
+            link,
+            instance_id: self.runtime.identity().instance_id,
+        };
         loop {
             tokio::select! {
                 Some((id, result)) = jobs.next() => {
@@ -170,13 +183,16 @@ impl Server<'_, '_> {
                     let Some(frame) = message else { return Ok(()) };
                     let Some(message) = link.receive(frame)? else { continue };
                     let (id, request) = match decode::<ClientMessage>(message) {
-                        Ok(ClientMessage::Request { id, address, operation, params }) => (
-                            id, Request::Call { address, operation, params: Parameters::Inline(params) }
+                        Ok(ClientMessage::Request { id, address, operation, params, key }) => (
+                            id, Request::Call { address, operation, params: Parameters::Inline(params), key }
                         ),
-                        Ok(ClientMessage::StreamedRequest { id, address, operation, transfer }) => {
+                        Ok(ClientMessage::StreamedRequest { id, address, operation, transfer, key }) => {
                             let bytes = link.begin_receive(transfer.stream_id, Some(transfer.length))?;
-                            (id, Request::Call { address, operation, params: Parameters::Stream(bytes) })
+                            (id, Request::Call { address, operation, params: Parameters::Stream(bytes), key })
                         }
+                        Ok(ClientMessage::OperationOutcome { id, address, operation, key }) => (
+                            id, Request::Outcome { address, operation, key }
+                        ),
                         Ok(ClientMessage::Interest { id, address, capability, enabled }) => (
                             id, Request::Interest { address, capability, enabled }
                         ),
@@ -199,7 +215,7 @@ impl Server<'_, '_> {
                         return Err(ChannelError::InvalidMessage);
                     }
                     if active.len() >= MAX_REQUESTS {
-                        send_reply(link, id, Reply::Error { error: RuntimeError::TransportBusy }).await?;
+                        replies.send(id, Reply::Error { error: RuntimeError::TransportBusy }).await?;
                         continue;
                     }
                     let (handle, register) = AbortHandle::new_pair();
@@ -208,11 +224,11 @@ impl Server<'_, '_> {
                     jobs.push(Box::pin(async move {
                         let result = Abortable::new(self.execute(request, &cancellable), register).await;
                         let result = match result {
-                            Ok(Ok(Response::Encoded(value))) => send_encoded(link, id, value).await,
-                            Ok(Ok(Response::Acknowledged)) => send_reply(link, id, Reply::Ok { value: Value::Null }).await,
-                            Ok(Ok(Response::Stream(source))) => send_stream(link, id, source).await,
-                            Ok(Err(error)) => send_reply(link, id, Reply::Error { error }).await,
-                            Err(_) => send_reply(link, id, Reply::Cancelled).await,
+                            Ok(Ok(Response::Encoded(value))) => replies.encoded(id, value).await,
+                            Ok(Ok(Response::Acknowledged)) => replies.send(id, Reply::Ok { value: Value::Null }).await,
+                            Ok(Ok(Response::Stream(source))) => replies.stream(id, source).await,
+                            Ok(Err(error)) => replies.send(id, Reply::Error { error }).await,
+                            Err(_) => replies.send(id, Reply::Cancelled).await,
                         };
                         (id, result)
                     }));
@@ -231,26 +247,93 @@ impl Server<'_, '_> {
                 address,
                 operation,
                 params,
+                key,
             } => {
                 let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;
-                let address = address
+                let resolved = address
                     .resolve(scope, self.runtime, self.caller, self.may_serve)
                     .await?;
+                match (kind, key) {
+                    (Kind::Create, None) => return Err(RuntimeError::OperationKeyRequired),
+                    (Kind::Create, Some(key))
+                        if key.instance_id != self.runtime.identity().instance_id =>
+                    {
+                        return Err(RuntimeError::OperationInstanceChanged);
+                    }
+                    (Kind::Create, Some(_)) | (_, None) => {}
+                    (_, Some(_)) => {
+                        return Err(RuntimeError::InvalidParameters {
+                            message: "Only creation and launch operations carry a key".into(),
+                        });
+                    }
+                }
                 let params = match params {
                     Parameters::Inline(params) => params,
                     Parameters::Stream(mut stream) => {
                         stream.read_json().await.map_err(parameter_error)?
                     }
                 };
+                if let Some(key) = key {
+                    (group.authorize_outcome)(resolved.clone()).await?;
+                    let (params, digest) = outcomes::fingerprint(params).await?;
+                    let call = (group.dispatch)(
+                        &operation,
+                        Invocation::Channel {
+                            params,
+                            address: resolved,
+                        },
+                    );
+                    let result = self.runtime.outcomes.accept(
+                        self.caller,
+                        key,
+                        address,
+                        operation,
+                        digest,
+                        call,
+                    )?;
+                    cancellable.store(false, Ordering::Relaxed);
+                    return outcomes::wait(result).await.map(Response::Encoded);
+                }
                 // These owners can commit or start work before their future
                 // returns. Once invoked, report their outcome even if the
                 // caller requested cancellation.
                 if kind != Kind::Read {
                     cancellable.store(false, Ordering::Relaxed);
                 }
-                let result =
-                    (group.dispatch)(&operation, Invocation::Channel { params, address }).await?;
+                let result = (group.dispatch)(
+                    &operation,
+                    Invocation::Channel {
+                        params,
+                        address: resolved,
+                    },
+                )
+                .await?;
                 Ok(Response::Encoded(result))
+            }
+            Request::Outcome {
+                address,
+                operation,
+                key,
+            } => {
+                let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;
+                let resolved = address
+                    .resolve(scope, self.runtime, self.caller, self.may_serve)
+                    .await?;
+                (group.authorize_outcome)(resolved).await?;
+                let outcome = if kind == Kind::Create
+                    && key.instance_id == self.runtime.identity().instance_id
+                {
+                    outcomes::snapshot(self.runtime.outcomes.find(
+                        self.caller,
+                        key,
+                        &address,
+                        &operation,
+                    ))
+                    .await?
+                } else {
+                    OperationOutcome::Unknown
+                };
+                encode_result(outcome, true).await.map(Response::Encoded)
             }
             Request::Interest {
                 address,
@@ -299,95 +382,108 @@ fn parameter_error(error: ChannelError) -> RuntimeError {
     }
 }
 
-async fn send_encoded(link: &Arc<Link>, id: u64, encoded: String) -> Result<(), ChannelError> {
-    if encoded.len() <= crate::framing::MAX_PAYLOAD_LEN {
-        let value = serde_json::from_str(&encoded).map_err(crate::framing::FrameError::Json)?;
-        let inline = control_frame(&ServerMessage::Reply {
+#[derive(Clone, Copy)]
+struct Replies<'a> {
+    link: &'a Arc<Link>,
+    instance_id: Uuid,
+}
+
+impl Replies<'_> {
+    fn frame(self, id: u64, outcome: Reply) -> Result<crate::framing::Frame, ChannelError> {
+        control_frame(&ServerMessage::Reply {
             id,
-            outcome: Reply::Ok { value },
-        })?;
-        if fits_control(&inline)? {
-            return link.send(inline).await;
-        }
-    }
-    let prefix = br#"{"status":"ok","value":"#;
-    let suffix = b"}";
-    let length = prefix.len() + encoded.len() + suffix.len();
-    let reader = Cursor::new(prefix)
-        .chain(Cursor::new(encoded.into_bytes()))
-        .chain(Cursor::new(suffix));
-    send_body(link, id, reader, length).await
-}
-
-async fn send_reply(link: &Arc<Link>, id: u64, outcome: Reply) -> Result<(), ChannelError> {
-    let encoded = serde_json::to_vec(&outcome).map_err(crate::framing::FrameError::Json)?;
-    if encoded.len() <= crate::framing::MAX_PAYLOAD_LEN {
-        let inline = control_frame(&ServerMessage::Reply { id, outcome })?;
-        if fits_control(&inline)? {
-            return link.send(inline).await;
-        }
-    }
-    let length = encoded.len();
-    send_body(link, id, Cursor::new(encoded), length).await
-}
-
-async fn send_body(
-    link: &Arc<Link>,
-    id: u64,
-    reader: impl AsyncRead + Unpin,
-    length: usize,
-) -> Result<(), ChannelError> {
-    if length > MAX_JSON_BYTES {
-        return send_error(link, id, RuntimeError::TransportBusy).await;
-    }
-    let offered = link
-        .offer(|transfer| {
-            control_frame(&ServerMessage::Reply {
-                id,
-                outcome: Reply::Body {
-                    transfer: transfer.transfer(length),
-                },
-            })
+            instance_id: self.instance_id,
+            outcome,
         })
-        .await;
-    let transfer = match offered {
-        Ok(transfer) => transfer,
-        Err(ChannelError::TransferLimit) => {
-            return send_error(link, id, RuntimeError::TransportBusy).await;
+    }
+
+    async fn encoded(self, id: u64, encoded: String) -> Result<(), ChannelError> {
+        if encoded.len() <= crate::framing::MAX_PAYLOAD_LEN {
+            let value = serde_json::from_str(&encoded).map_err(crate::framing::FrameError::Json)?;
+            let inline = self.frame(id, Reply::Ok { value })?;
+            if fits_control(&inline)? {
+                return self.link.send(inline).await;
+            }
         }
-        Err(error) => return Err(error),
-    };
-    transfer.transmit(reader, Some(length as u64)).await;
-    Ok(())
-}
+        let prefix = br#"{"status":"ok","value":"#;
+        let suffix = b"}";
+        let length = prefix.len() + encoded.len() + suffix.len();
+        let reader = Cursor::new(prefix)
+            .chain(Cursor::new(encoded.into_bytes()))
+            .chain(Cursor::new(suffix));
+        self.body(id, reader, length).await
+    }
 
-async fn send_error(link: &Arc<Link>, id: u64, error: RuntimeError) -> Result<(), ChannelError> {
-    link.send(control_frame(&ServerMessage::Reply {
-        id,
-        outcome: Reply::Error { error },
-    })?)
-    .await
-}
+    async fn send(self, id: u64, outcome: Reply) -> Result<(), ChannelError> {
+        let encoded = serde_json::to_vec(&outcome).map_err(crate::framing::FrameError::Json)?;
+        if encoded.len() <= crate::framing::MAX_PAYLOAD_LEN {
+            let inline = self.frame(id, outcome)?;
+            if fits_control(&inline)? {
+                return self.link.send(inline).await;
+            }
+        }
+        let length = encoded.len();
+        self.body(id, Cursor::new(encoded), length).await
+    }
 
-async fn send_stream(link: &Arc<Link>, id: u64, source: StreamSource) -> Result<(), ChannelError> {
-    let offered = link
-        .offer(|transfer| {
-            control_frame(&ServerMessage::Reply {
-                id,
-                outcome: Reply::Stream {
-                    stream_id: transfer.id(),
-                    length: source.length,
-                },
+    async fn body(
+        self,
+        id: u64,
+        reader: impl AsyncRead + Unpin,
+        length: usize,
+    ) -> Result<(), ChannelError> {
+        if length > MAX_JSON_BYTES {
+            return self.error(id, RuntimeError::TransportBusy).await;
+        }
+        let offered = self
+            .link
+            .offer(|transfer| {
+                self.frame(
+                    id,
+                    Reply::Body {
+                        transfer: transfer.transfer(length),
+                    },
+                )
             })
-        })
-        .await;
-    let transfer = match offered {
-        Ok(transfer) => transfer,
-        Err(ChannelError::TransferLimit) => {
-            return send_error(link, id, RuntimeError::TransportBusy).await;
-        }
-        Err(error) => return Err(error),
-    };
-    transfer.transmit(source.reader, source.length).await;
-    Ok(())
+            .await;
+        let transfer = match offered {
+            Ok(transfer) => transfer,
+            Err(ChannelError::TransferLimit) => {
+                return self.error(id, RuntimeError::TransportBusy).await;
+            }
+            Err(error) => return Err(error),
+        };
+        transfer.transmit(reader, Some(length as u64)).await;
+        Ok(())
+    }
+
+    async fn error(self, id: u64, error: RuntimeError) -> Result<(), ChannelError> {
+        self.link
+            .send(self.frame(id, Reply::Error { error })?)
+            .await
+    }
+
+    async fn stream(self, id: u64, source: StreamSource) -> Result<(), ChannelError> {
+        let offered = self
+            .link
+            .offer(|transfer| {
+                self.frame(
+                    id,
+                    Reply::Stream {
+                        stream_id: transfer.id(),
+                        length: source.length,
+                    },
+                )
+            })
+            .await;
+        let transfer = match offered {
+            Ok(transfer) => transfer,
+            Err(ChannelError::TransferLimit) => {
+                return self.error(id, RuntimeError::TransportBusy).await;
+            }
+            Err(error) => return Err(error),
+        };
+        transfer.transmit(source.reader, source.length).await;
+        Ok(())
+    }
 }
