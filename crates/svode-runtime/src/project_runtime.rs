@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use svode_core::actors::resolver::ActorInvalidationPayload;
 use svode_core::git::state::detected_cli;
 use svode_core::index::IndexKey;
 use svode_core::index::knowledge::{KnowledgeFilters, KnowledgeResponse, KnowledgeScope};
@@ -15,11 +16,12 @@ use svode_core::page::PageSourceError;
 use svode_core::routines::store_state::RoutineStoreState;
 use svode_core::runtime::session::SessionError;
 use svode_core::system_path;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::project_sessions::{ProjectSessions, RequestSession};
-use crate::signals::ProjectSignal;
+use crate::signals::{ActorSignal, ProjectSignal, Signal};
+use crate::watcher::FileWatcher;
 
 const REINDEX_PARALLELISM: usize = 4;
 
@@ -40,6 +42,7 @@ pub struct ProjectRuntime {
     routines: Arc<RoutineStoreState>,
     updates: IndexUpdateState,
     sessions: ProjectSessions,
+    watchers: FileWatcher,
     // A project stays served if its configuration or cache cannot be opened.
     served_roots: Mutex<HashSet<PathBuf>>,
     lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
@@ -59,6 +62,7 @@ impl Default for ProjectRuntime {
             updates: IndexUpdateState::new(routines.clone()),
             routines,
             sessions: ProjectSessions::new(),
+            watchers: FileWatcher::default(),
             served_roots: Mutex::default(),
             lifecycle: Mutex::default(),
             index_tasks: Mutex::default(),
@@ -77,6 +81,10 @@ impl ProjectRuntime {
 
     pub fn index_updates(&self) -> &IndexUpdateState {
         &self.updates
+    }
+
+    pub(crate) fn watchers(&self) -> &FileWatcher {
+        &self.watchers
     }
 
     pub fn sessions(&self) -> &ProjectSessions {
@@ -111,6 +119,60 @@ impl ProjectRuntime {
         let gate = Arc::new(AsyncMutex::default());
         gates.insert(project.to_path_buf(), Arc::downgrade(&gate));
         gate
+    }
+
+    /// Serialize watcher effects with service closure and Spaces reconciliation.
+    /// Recheck the scope after acquiring the gate because a Space may remain
+    /// served under another project when this one closes.
+    pub(crate) async fn observation_gate(
+        &self,
+        space: &Path,
+    ) -> (Option<PathBuf>, OwnedMutexGuard<()>) {
+        loop {
+            let project = self.project_for_path(space);
+            let gate = self.lifecycle_gate(project.as_deref().unwrap_or(space));
+            let guard = gate.lock_owned().await;
+            if self.project_for_path(space) == project {
+                return (project, guard);
+            }
+        }
+    }
+
+    pub(crate) async fn serves_observed_space(&self, project: &Path, space: &Path) -> bool {
+        let space = PathBuf::from(system_path::user_facing_path(space));
+        self.observed_dirs(self.index.keys_for_project(project).await)
+            .await
+            .contains(&space)
+    }
+
+    async fn observed_dirs(&self, keys: Vec<IndexKey>) -> HashSet<PathBuf> {
+        let mut dirs = HashSet::new();
+        for key in keys {
+            if let Ok(path) = self.index.dir_for_key(&key).await {
+                dirs.insert(PathBuf::from(system_path::user_facing_path(&path)));
+            }
+        }
+        dirs
+    }
+
+    async fn retire_observations(&self, project: &Path, mut departed: HashSet<PathBuf>) {
+        if departed.is_empty() {
+            return;
+        }
+        let others = self.served_roots.lock().unwrap().clone();
+        for other in others.into_iter().filter(|other| other != project) {
+            let root = system_path::user_facing_path(&other);
+            if !departed.iter().any(|path| path.starts_with(&root)) {
+                continue;
+            }
+            let ready = self
+                .observed_dirs(self.index.keys_for_project(&other).await)
+                .await;
+            departed.retain(|path| !ready.contains(path));
+        }
+        if !departed.is_empty() {
+            self.watchers.retire(&departed);
+        }
     }
 
     pub async fn open_project(
@@ -163,6 +225,10 @@ impl ProjectRuntime {
     ) {
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
+        let dirs = self
+            .observed_dirs(self.index.keys_for_project(project).await)
+            .await;
+        self.retire_observations(project, dirs).await;
         self.served_roots.lock().unwrap().remove(project);
         self.stop_project_index_tasks(project).await;
         let closed = self.index.close_project(project).await;
@@ -185,6 +251,7 @@ impl ProjectRuntime {
     /// Called once the host has stopped accepting work and its scheduler has
     /// released its stores. Include caches opened without a served project.
     pub async fn close_all(&self, host: &impl ProjectHost) {
+        self.watchers.clear();
         let mut projects = self.served_roots.lock().unwrap().clone();
         projects.extend(self.index.project_roots().await);
         for project in projects {
@@ -204,6 +271,43 @@ impl ProjectRuntime {
             .filter(|root| path.starts_with(Path::new(&system_path::user_facing_path(root))))
             .max_by_key(|root| root.components().count())
             .cloned()
+    }
+
+    pub fn actor_invalidation_signals(
+        &self,
+        evidence: ActorInvalidationPayload,
+    ) -> impl Iterator<Item = Signal> {
+        self.projects_sharing_repository(Path::new(&evidence.repository_id))
+            .into_iter()
+            .map(move |project_path| {
+                Signal::Actors(ActorSignal::CatalogInvalidated {
+                    project_path,
+                    evidence: evidence.clone(),
+                })
+            })
+    }
+
+    pub fn agent_actor_invalidation_signals(
+        &self,
+        project: &Path,
+        owner: &Path,
+    ) -> impl Iterator<Item = Signal> {
+        let owner = std::fs::canonicalize(owner).unwrap_or_else(|_| owner.to_path_buf());
+        let project_path = system_path::user_facing_path(project);
+        let mut projects = self.projects_sharing_repository(&owner);
+        // A Space can be open independently and as a registered child.
+        projects.retain(|candidate| {
+            candidate == &project_path
+                || crate::actors::validate_registered_owner(Path::new(candidate), &owner).is_ok()
+        });
+        projects.insert(project_path);
+        let owner_path = system_path::user_facing_path(&owner);
+        projects.into_iter().map(move |project_path| {
+            Signal::Actors(ActorSignal::AgentActorsInvalidated {
+                project_path,
+                owner_path: owner_path.clone(),
+            })
+        })
     }
 
     pub fn projects_sharing_repository(&self, repository: &Path) -> HashSet<String> {
@@ -248,7 +352,8 @@ impl ProjectRuntime {
         Ok(())
     }
 
-    async fn reconcile_spaces_locked(
+    // Callers already hold this project's lifecycle gate.
+    pub(crate) async fn reconcile_spaces_locked(
         &self,
         host: &impl ProjectHost,
         project: &Path,
@@ -258,10 +363,16 @@ impl ProjectRuntime {
         if change.is_empty() {
             return Ok(change);
         }
-        for dir in change_ready_dirs(project, &change) {
-            host.repair_scope(project, &dir).await;
+        let ready = change_ready_dirs(project, &change);
+        for dir in &ready {
+            host.repair_scope(project, dir).await;
         }
         let departed = change_departed_keys(project, &change);
+        let mut dirs = self.observed_dirs(departed.clone()).await;
+        for dir in ready {
+            dirs.remove(Path::new(&system_path::user_facing_path(&dir)));
+        }
+        self.retire_observations(project, dirs).await;
         for key in &departed {
             self.stop_index_task(key).await;
         }

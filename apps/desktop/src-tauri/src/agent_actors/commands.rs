@@ -31,36 +31,24 @@ use svode_runtime::actors::{
     AgentActorOperations, AgentActorRead, AgentActorReferenceDiagnostic,
     AgentActorRoutineReference, AgentActorsReadResolution, AgentActorsReadResult,
 };
+use svode_runtime::actors::{canonical_space_path, validate_registered_owner};
 use svode_runtime::device_agents::{AgentLabel, DeviceAgentIdentityOperations};
-use svode_runtime::signals::{ActorSignal, Signal};
 
 const COMMIT_MESSAGE: &str = "Update agent actors";
 const SUBMODULE_POINTER_COMMIT_MESSAGE: &str = "Update space pointer";
 
 pub(crate) fn emit_catalog_invalidation(app: &AppHandle, project: &Path, owner: &Path) {
-    use svode_core::system_path::user_facing_path;
-
-    let Some(signals) = app.try_state::<RuntimeSignals>() else {
+    let (Some(signals), Some(projects)) = (
+        app.try_state::<RuntimeSignals>(),
+        app.try_state::<crate::project_runtime::ProjectRuntimeState>(),
+    ) else {
         return;
     };
-    let owner = fs::canonicalize(owner).unwrap_or_else(|_| owner.to_path_buf());
-    let project_path = user_facing_path(project);
-    let mut projects = app
-        .try_state::<crate::project_runtime::ProjectRuntimeState>()
-        .map(|runtime| runtime.projects_sharing_repository(&owner))
-        .unwrap_or_default();
-    // The same Space can be open independently and as a Project's child.
-    projects.retain(|candidate| {
-        candidate == &project_path
-            || validate_registered_owner(Path::new(candidate), &owner).is_ok()
-    });
-    projects.insert(project_path);
-    let owner_path = user_facing_path(&owner);
-    for project_path in projects {
-        signals.publish(&Signal::Actors(ActorSignal::AgentActorsInvalidated {
-            project_path,
-            owner_path: owner_path.clone(),
-        }));
+    for signal in projects
+        .runtime()
+        .agent_actor_invalidation_signals(project, owner)
+    {
+        signals.publish(&signal);
     }
 }
 
@@ -619,39 +607,6 @@ fn agent_labels(
             display_name: agent.definition.name,
         }))
         .collect()
-}
-
-fn validate_registered_owner(project: &Path, owner: &Path) -> Result<(PathBuf, PathBuf), AppError> {
-    let project = canonical_space_path(project)?;
-    let owner = canonical_space_path(owner)?;
-    crate::space::config::read_space_config(&owner)?;
-    if project == owner {
-        return Ok((project, owner));
-    }
-
-    let project_config = crate::space::config::read_space_config(&project)?;
-    let registered = project_config
-        .spaces
-        .unwrap_or_default()
-        .into_iter()
-        .any(|space| {
-            std::fs::canonicalize(project.join(space.path))
-                .map(|path| path == owner)
-                .unwrap_or(false)
-        });
-    if !registered {
-        return Err(AppError::PathNotAccessible(owner.display().to_string()));
-    }
-    Ok((project, owner))
-}
-
-fn canonical_space_path(path: &Path) -> Result<PathBuf, AppError> {
-    std::fs::canonicalize(path).map_err(|error| {
-        AppError::General(format!(
-            "failed to resolve agent actor Space {}: {error}",
-            path.display()
-        ))
-    })
 }
 
 async fn finish_root_pointer(

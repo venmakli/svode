@@ -5352,12 +5352,14 @@ name = "svode-runtime"
 version = "0.0.1"
 dependencies = [
  "indexmap 2.13.0",
+ "notify",
  "serde",
  "serde_json",
  "sqlx",
  "svode-agents",
  "svode-connect",
  "svode-core",
+ "svode-testkit",
  "svode-tools",
  "tempfile",
  "thiserror 2.0.21",

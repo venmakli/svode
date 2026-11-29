@@ -1,22 +1,22 @@
 //! Desktop's embedded placement and IPC adapter for the runtime registry.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use svode_runtime::identity::{ProjectAddressError, RuntimeHost};
 use svode_runtime::pages::WatchOperations;
-use svode_runtime::signals::{Signal, SignalScope, SignalTarget};
+use svode_runtime::signals::Signal;
+#[cfg(test)]
+use svode_runtime::signals::SignalScope;
 use svode_runtime::stream::Stream;
+use svode_runtime::subscriptions::{SignalSubscriber, SignalSubscriptions};
 use svode_runtime::{Address, AddressResolver, Capability, Request, RuntimeError};
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId, Response};
 use tauri::{AppHandle, Manager, Webview};
 
 use crate::error::AppError;
-use crate::files::FileWatcher;
 use crate::index::IndexState;
-use crate::project_runtime::ProjectRuntimeState;
+use crate::project_runtime::{DesktopProjectHost, ProjectRuntimeState};
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::project::registry::{RegistryEntry, RegistryError};
 use svode_core::system_path::user_facing_path;
@@ -49,7 +49,7 @@ pub(crate) struct LocalRuntime<'a> {
     pub(crate) webview_label: &'a str,
     pub(crate) window_label: &'a str,
     pub(crate) stream: Option<Stream>,
-    subscriber: Option<Arc<Subscriber>>,
+    subscriber: Option<Arc<SignalSubscriber>>,
 }
 
 impl LocalRuntime<'_> {
@@ -228,17 +228,22 @@ impl WatchOperations for LocalRuntime<'_> {
             .subscriber
             .clone()
             .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
-        let app = self.app.clone();
+        let host = DesktopProjectHost(self.app.clone());
+        let executor = tauri::async_runtime::handle().inner().clone();
         let watch_files = watch_files.unwrap_or(true);
-        crate::commands::blocking(move || subscriber.watch(&app, space, watch_files)).await
+        crate::commands::blocking(move || subscriber.watch(host, executor, space, watch_files))
+            .await
     }
 
     async fn unwatch_space(&self, space: String) -> Result<(), AppError> {
         let Some(subscriber) = self.subscriber.clone() else {
             return Ok(());
         };
-        let app = self.app.clone();
-        crate::commands::blocking(move || subscriber.unwatch(&app, &space)).await
+        crate::commands::blocking(move || {
+            subscriber.unwatch(&space);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -302,219 +307,59 @@ pub(crate) async fn runtime_request(
                 message: "A runtime signal channel is required".into(),
             })?;
             signals
-                .connect(app, label, channel.channel_on(webview.clone()))
+                .connect(label, channel.channel_on(webview.clone()))
                 .to_string()
         }
     };
     Ok(Response::new(InvokeResponseBody::Json(body)))
 }
 
-struct Subscriber {
-    id: u64,
-    channel: Channel<Signal>,
-    /// Interest may be passive: a detached peek receives signals from
-    /// existing watchers without starting a background watcher of its own.
-    spaces: Mutex<Option<HashMap<String, bool>>>,
-    scopes: Mutex<Option<HashSet<SignalScope>>>,
-    /// Serialize each connection's watcher changes and their refcounts.
-    updates: Mutex<()>,
-}
-
-impl Subscriber {
-    fn watch(&self, app: &AppHandle, space: String, watch_files: bool) -> Result<(), AppError> {
-        let _update = self.updates.lock().expect("runtime watch mutex poisoned");
-        let previous = {
-            let mut state = self.spaces.lock().expect("runtime interest mutex poisoned");
-            let spaces = state
-                .as_mut()
-                .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
-            spaces.insert(space.clone(), watch_files)
-        };
-
-        let watcher = app.state::<FileWatcher>();
-        match (previous.unwrap_or(false), watch_files) {
-            (true, false) => watcher.unwatch(&space),
-            (false, true) => {
-                if let Err(error) = watcher.watch(space.clone(), app.clone()) {
-                    if let Some(spaces) = self
-                        .spaces
-                        .lock()
-                        .expect("runtime interest mutex poisoned")
-                        .as_mut()
-                    {
-                        match previous {
-                            Some(previous) => {
-                                spaces.insert(space, previous);
-                            }
-                            None => {
-                                spaces.remove(&space);
-                            }
-                        }
-                    }
-                    return Err(error);
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn unwatch(&self, app: &AppHandle, space: &str) -> Result<(), AppError> {
-        let _update = self.updates.lock().expect("runtime watch mutex poisoned");
-        let removed = self
-            .spaces
-            .lock()
-            .expect("runtime interest mutex poisoned")
-            .as_mut()
-            .is_some_and(|spaces| spaces.remove(space) == Some(true));
-        if removed {
-            app.state::<FileWatcher>().unwatch(space)?;
-        }
-        Ok(())
-    }
-
-    fn set_signal_interest(&self, scope: SignalScope, enabled: bool) -> Result<(), AppError> {
-        let mut state = self
-            .scopes
-            .lock()
-            .expect("runtime signal interest mutex poisoned");
-        let scopes = state
-            .as_mut()
-            .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
-        if enabled {
-            scopes.insert(scope);
-        } else {
-            scopes.remove(&scope);
-        }
-        Ok(())
-    }
-
-    fn interested(&self, target: SignalTarget<'_>) -> bool {
-        match target {
-            SignalTarget::Host => self.scopes.lock()
-                .expect("runtime signal interest mutex poisoned")
-                .as_ref().is_some_and(|scopes| scopes.contains(&SignalScope::Host)),
-            SignalTarget::Project(project) => self.scopes.lock()
-                .expect("runtime signal interest mutex poisoned")
-                .as_ref().is_some_and(|scopes| scopes.iter().any(|scope| {
-                    matches!(scope, SignalScope::Project { project: observed } if observed == project)
-                })),
-            SignalTarget::FileWatch(space) => self
-                .spaces
-                .lock()
-                .expect("runtime interest mutex poisoned")
-                .as_ref()
-                .is_some_and(|spaces| spaces.contains_key(space)),
-            SignalTarget::ProjectSpace { project, space } => self
-                .scopes
-                .lock()
-                .expect("runtime signal interest mutex poisoned")
-                .as_ref()
-                .is_some_and(|scopes| {
-                    scopes.iter().any(|scope| match scope {
-                        SignalScope::Host => false,
-                        SignalScope::Project { project: observed } => project == observed,
-                        SignalScope::Space {
-                            project: observed_project,
-                            space: observed_space,
-                        } => project == observed_project && space == observed_space,
-                    })
-                }),
-        }
-    }
-
-    fn release<R: tauri::Runtime>(self: Arc<Self>, app: &AppHandle<R>) {
-        self.scopes
-            .lock()
-            .expect("runtime signal interest mutex poisoned")
-            .take();
-        let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let _update = self.updates.lock().expect("runtime watch mutex poisoned");
-            let spaces = self
-                .spaces
-                .lock()
-                .expect("runtime interest mutex poisoned")
-                .take();
-            for (space, watch_files) in spaces.into_iter().flatten() {
-                if watch_files && let Err(error) = app.state::<FileWatcher>().unwatch(&space) {
-                    tracing::warn!("failed to release runtime watch: {error}");
-                }
-            }
-        });
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct RuntimeSignals {
-    next_id: AtomicU64,
-    windows: Mutex<HashMap<String, Arc<Subscriber>>>,
+    subscriptions: SignalSubscriptions,
     git_transfers: Mutex<git_transfer::GitTransfers>,
 }
 
 impl RuntimeSignals {
-    fn connect<R: tauri::Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        label: &str,
-        channel: Channel<Signal>,
-    ) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let subscriber = Arc::new(Subscriber {
-            id,
-            channel,
-            spaces: Mutex::new(Some(HashMap::new())),
-            scopes: Mutex::new(Some(HashSet::new())),
-            updates: Mutex::new(()),
-        });
-        let previous = self
-            .windows
-            .lock()
-            .expect("runtime subscription mutex poisoned")
-            .insert(label.to_owned(), subscriber);
-        if let Some(previous) = previous {
-            self.git_transfers
-                .lock()
-                .expect("Git transfer mutex poisoned")
-                .release_connection(previous.id);
-            previous.release(app);
-        }
+    fn connect(&self, label: &str, channel: Channel<Signal>) -> u64 {
+        let executor = tauri::async_runtime::handle();
+        let (id, previous) = self
+            .subscriptions
+            .connect(executor.inner(), label, move |signal| {
+                if let Err(error) = channel.send(signal.clone()) {
+                    tracing::debug!("runtime signal receiver is unavailable: {error}");
+                }
+            });
+        self.release_transfers(previous);
         id
     }
 
-    fn subscriber(&self, label: &str, id: u64) -> Option<Arc<Subscriber>> {
-        self.windows
-            .lock()
-            .expect("runtime subscription mutex poisoned")
-            .get(label)
-            .filter(|subscriber| subscriber.id == id)
-            .cloned()
+    fn subscriber(&self, label: &str, id: u64) -> Option<Arc<SignalSubscriber>> {
+        self.subscriptions.subscriber(label, id)
     }
 
-    pub(crate) fn release(&self, app: &AppHandle, label: &str) {
-        let subscriber = self
-            .windows
-            .lock()
-            .expect("runtime subscription mutex poisoned")
-            .remove(label);
-        if let Some(subscriber) = subscriber {
+    pub(crate) fn release(&self, label: &str) {
+        let executor = tauri::async_runtime::handle();
+        self.release_transfers(self.subscriptions.disconnect(executor.inner(), label));
+    }
+
+    fn release_transfers(&self, connection: Option<u64>) {
+        if let Some(id) = connection {
             self.git_transfers
                 .lock()
                 .expect("Git transfer mutex poisoned")
-                .release_connection(subscriber.id);
-            subscriber.release(app);
+                .release_connection(id);
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn subscribe_for_test<R: tauri::Runtime>(
+    pub(crate) fn subscribe_for_test(
         &self,
-        app: &AppHandle<R>,
         label: &str,
         scope: SignalScope,
         callback: impl Fn(InvokeResponseBody) -> tauri::Result<()> + Send + Sync + 'static,
     ) {
-        let id = self.connect(app, label, Channel::new(callback));
+        let id = self.connect(label, Channel::new(callback));
         self.subscriber(label, id)
             .expect("runtime subscriber")
             .set_signal_interest(scope, true)
@@ -522,19 +367,7 @@ impl RuntimeSignals {
     }
 
     pub(crate) fn publish(&self, signal: &Signal) {
-        let subscribers: Vec<_> = self
-            .windows
-            .lock()
-            .expect("runtime subscription mutex poisoned")
-            .values()
-            .filter(|subscriber| subscriber.interested(signal.target()))
-            .cloned()
-            .collect();
-        for subscriber in subscribers {
-            if let Err(error) = subscriber.channel.send(signal.clone()) {
-                tracing::debug!("runtime signal receiver is unavailable: {error}");
-            }
-        }
+        self.subscriptions.publish(signal);
     }
 }
 
@@ -564,30 +397,16 @@ mod tests {
     #[test]
     fn requests_for_a_replaced_connection_do_not_get_the_new_subscriber() {
         let signals = RuntimeSignals::default();
-        let subscriber = Arc::new(Subscriber {
-            id: 2,
-            channel: Channel::new(|_| Ok(())),
-            spaces: Mutex::new(Some(HashMap::new())),
-            scopes: Mutex::new(Some(HashSet::new())),
-            updates: Mutex::new(()),
-        });
-        signals
-            .windows
-            .lock()
-            .unwrap()
-            .insert("main".into(), subscriber.clone());
+        let old_id = signals.connect("main", Channel::new(|_| Ok(())));
+        let id = signals.connect("main", Channel::new(|_| Ok(())));
 
-        assert!(signals.subscriber("main", 1).is_none());
-        assert!(signals.subscriber("other", 2).is_none());
-        assert!(Arc::ptr_eq(
-            &signals.subscriber("main", 2).unwrap(),
-            &subscriber
-        ));
+        assert!(signals.subscriber("main", old_id).is_none());
+        assert!(signals.subscriber("other", id).is_none());
+        assert_eq!(signals.subscriber("main", id).unwrap().id(), id);
     }
 
     #[test]
     fn navigation_and_mcp_changes_use_project_and_host_interest() {
-        let app = tauri::test::mock_app();
         let signals = RuntimeSignals::default();
         let (delivered, received) = std::sync::mpsc::channel();
         for (label, scope) in [
@@ -606,7 +425,7 @@ mod tests {
             ),
         ] {
             let delivered = delivered.clone();
-            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+            signals.subscribe_for_test(label, scope, move |signal| {
                 delivered
                     .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
                     .unwrap();
@@ -639,7 +458,6 @@ mod tests {
     fn project_lifecycle_signals_follow_the_host_and_project_interests() {
         use svode_runtime::signals::ProjectSignal;
 
-        let app = tauri::test::mock_app();
         let signals = RuntimeSignals::default();
         let (delivered, received) = std::sync::mpsc::channel();
         for (label, scope) in [
@@ -665,7 +483,7 @@ mod tests {
             ),
         ] {
             let delivered = delivered.clone();
-            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+            signals.subscribe_for_test(label, scope, move |signal| {
                 delivered
                     .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
                     .unwrap();
@@ -704,7 +522,6 @@ mod tests {
             AssetsChange, LfsStateChange, StorageSignal, VariablesChange,
         };
 
-        let app = tauri::test::mock_app();
         let signals = RuntimeSignals::default();
         let (delivered, received) = std::sync::mpsc::channel();
         for (label, scope) in [
@@ -737,7 +554,7 @@ mod tests {
             ),
         ] {
             let delivered = delivered.clone();
-            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+            signals.subscribe_for_test(label, scope, move |signal| {
                 delivered
                     .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
                     .unwrap();
@@ -819,12 +636,10 @@ mod tests {
     fn routine_signals_follow_project_and_space_interests() {
         use svode_core::routines::model::{RoutineInvalidationPayload, RoutineOwnerKind};
 
-        let app = tauri::test::mock_app();
         let signals = RuntimeSignals::default();
         let (delivered, received) = std::sync::mpsc::channel();
         let project_delivered = delivered.clone();
         signals.subscribe_for_test(
-            app.handle(),
             "project",
             SignalScope::Project {
                 project: "/project".into(),
@@ -835,7 +650,6 @@ mod tests {
             },
         );
         signals.subscribe_for_test(
-            app.handle(),
             "space",
             SignalScope::Space {
                 project: "/project".into(),
@@ -862,10 +676,8 @@ mod tests {
         assert_eq!(announce("/project", "/project/other"), ["project"]);
         assert_eq!(announce("/project", "/project/space"), ["project", "space"]);
 
-        let (space_id, space_subscriber) = {
-            let windows = signals.windows.lock().unwrap();
-            (windows["space"].id, windows["space"].clone())
-        };
+        let space_id = 1;
+        let space_subscriber = signals.subscriber("space", space_id).unwrap();
         space_subscriber
             .set_signal_interest(
                 SignalScope::Space {
@@ -879,7 +691,7 @@ mod tests {
 
         // A replacement channel starts with an empty set and old requests
         // cannot set interest on the replacement.
-        signals.connect(app.handle(), "space", Channel::new(|_| Ok(())));
+        signals.connect("space", Channel::new(|_| Ok(())));
         assert!(signals.subscriber("space", space_id).is_none());
         assert_eq!(announce("/project", "/project/space"), ["project"]);
     }
@@ -890,7 +702,6 @@ mod tests {
         use svode_core::actors::resolver::ActorInvalidationPayload;
         use svode_runtime::signals::{ActorSignal, AgentContextInvalidation, DeviceAgentSignal};
 
-        let app = tauri::test::mock_app();
         let signals = RuntimeSignals::default();
         let (delivered, received) = std::sync::mpsc::channel();
         for (label, scope) in [
@@ -917,7 +728,7 @@ mod tests {
             ),
         ] {
             let delivered = delivered.clone();
-            signals.subscribe_for_test(app.handle(), label, scope, move |signal| {
+            signals.subscribe_for_test(label, scope, move |signal| {
                 delivered
                     .send((label, signal.deserialize::<serde_json::Value>().unwrap()))
                     .unwrap();

@@ -117,21 +117,16 @@ impl GitTransferOperations for LocalRuntime<'_> {
             .as_ref()
             .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
         let signals = self.app.state::<RuntimeSignals>();
-        let windows = signals
-            .windows
-            .lock()
-            .expect("runtime subscription mutex poisoned");
-        if windows
-            .get(self.webview_label)
-            .is_none_or(|current| current.id != subscriber.id)
-        {
-            return Err(AppError::General("Runtime signal channel is closed".into()));
-        }
         signals
-            .git_transfers
-            .lock()
-            .expect("Git transfer mutex poisoned")
-            .subscribe(subscriber.id, project_path, stream)
+            .subscriptions
+            .with_subscriber(self.webview_label, subscriber.id(), |_| {
+                signals
+                    .git_transfers
+                    .lock()
+                    .expect("Git transfer mutex poisoned")
+                    .subscribe(subscriber.id(), project_path, stream)
+            })
+            .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?
     }
 
     async fn unsubscribe_git_transfer(&self, subscription_id: u64) -> Result<(), AppError> {
@@ -141,7 +136,7 @@ impl GitTransferOperations for LocalRuntime<'_> {
                 .git_transfers
                 .lock()
                 .expect("Git transfer mutex poisoned")
-                .unsubscribe(subscriber.id, subscription_id);
+                .unsubscribe(subscriber.id(), subscription_id);
         }
         Ok(())
     }

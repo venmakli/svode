@@ -50,6 +50,13 @@ pub(crate) fn publish_invalidation<R: tauri::Runtime>(
     });
     app.state::<RuntimeSignals>().publish(&signal);
 
+    emit_source_invalidation(app, &payload);
+}
+
+pub(crate) fn emit_source_invalidation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    payload: &AttachmentsInvalidationPayload,
+) {
     // Document and media byte sources still use this event until 3.9a–3.9b.
     if let Err(error) = app.emit("attachments:invalidated", payload) {
         tracing::warn!("attachment source invalidation failed: {error}");
@@ -79,7 +86,6 @@ mod tests {
         ] {
             let sender = runtime_sender.clone();
             signals.subscribe_for_test(
-                app.handle(),
                 label,
                 SignalScope::Space {
                     project: project.into(),

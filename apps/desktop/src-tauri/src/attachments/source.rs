@@ -474,7 +474,6 @@ fn scan_mixed_children(
     Ok((items, diagnostics))
 }
 
-pub(crate) use svode_core::attachments::format::classify_binary_path;
 use svode_core::attachments::format::{classify_attachment_file, is_html_path, is_inside_app};
 
 /// `inside_app`: `directory` is an App directory or lies inside one.

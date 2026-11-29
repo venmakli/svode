@@ -1,181 +1,235 @@
+use crate::error::AppError;
+use crate::project_runtime::{ProjectHost, ProjectRuntime};
+use crate::signals::{
+    AgentContextInvalidation, AssetsChange, AttachmentChange, AttachmentInvalidationKind,
+    AttachmentsInvalidation, AttachmentsInvalidationPayload, FileChange, FileSignal, Signal,
+    StorageSignal, VariablesChange,
+};
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
-
-use crate::agent_context::AgentContextState;
-use crate::apps::{APP_SOURCE_CHANGED_EVENT, AppSourceState, DOCUMENT_SOURCE_CHANGED_EVENT};
-use crate::error::AppError;
-use crate::files::tree::{child_folder_names, has_direct_schema};
-use crate::index::update::IndexUpdateState;
-use crate::index::{IndexKey, IndexState};
-use crate::repo_path::{RootMode, repo_relative_from_base, repo_relative_from_path};
-use crate::routines::{
-    CollectionEventOrigin, CollectionEventSourceKind, RoutineInvalidationPayload, RoutineOwnerKind,
-};
-use crate::runtime::RuntimeSignals;
+use svode_core::actors::resolver::ActorCatalogState;
 use svode_core::agent_adapters::PROJECT_INSTRUCTION_FILE_NAMES;
 use svode_core::content_tree::policy::{TreeIgnorePolicy, TreePathKind};
+use svode_core::content_tree::{child_folder_names, has_direct_schema};
+use svode_core::git::cli::GitCli;
+use svode_core::git::path::{RootMode, repo_relative_from_base, repo_relative_from_path};
+use svode_core::git::state::detected_cli;
+use svode_core::index::{IndexKey, update};
 use svode_core::page::nonce::WriteNonceRegistry;
+use svode_core::routines::model::{
+    CollectionEventOrigin, CollectionEventSourceKind, RoutineInvalidationPayload, RoutineOwnerKind,
+};
 use svode_core::routines::parser as routine_parser;
 use svode_core::system_path::{user_facing_path, user_facing_path_str};
-use svode_runtime::signals::{
-    AgentContextInvalidation, AssetsChange, AttachmentChange, AttachmentInvalidationKind,
-    AttachmentsInvalidationPayload, FileChange, FileSignal, Signal, StorageSignal, VariablesChange,
-};
+
+/// Placement effects used by the shared observer. Index updates, project
+/// reconciliation and signal classification run in this library.
+pub trait WatchHost: ProjectHost + Clone + Send + Sync + 'static {
+    fn project_runtime(&self) -> &ProjectRuntime;
+    fn write_nonces(&self) -> &WriteNonceRegistry;
+    fn actor_catalog(&self) -> &ActorCatalogState;
+    fn watch_git_cli(&self) -> Result<GitCli, AppError>;
+
+    fn publish_signal(&self, signal: &Signal);
+    fn git_touched(&self, space: &Path);
+    fn repository_changed(&self, space: &Path, repository: &Path);
+    fn context_targets(&self, path: &Path) -> Vec<(String, String)>;
+
+    fn has_byte_sources(&self) -> bool;
+    fn collect_byte_source_changes(
+        &self,
+        path: &Path,
+        removed_directory: bool,
+        changes: &mut ByteSourceChanges,
+    );
+    fn publish_byte_source_changes(&self, changes: ByteSourceChanges);
+    fn invalidate_attachment_sources(&self, evidence: &AttachmentsInvalidationPayload);
+}
+
+/// Opaque handles of changed App and Document sources in this placement.
+#[derive(Default)]
+pub struct ByteSourceChanges {
+    pub apps: BTreeSet<String>,
+    pub documents: BTreeSet<String>,
+}
 
 struct WatcherHandle {
     _watcher: RecommendedWatcher,
     _actors: super::actor_observation::ActorObservation,
-    /// Send a signal to stop the debounce thread.
-    stop_tx: mpsc::Sender<()>,
+    stopped: Arc<AtomicBool>,
     ref_count: usize,
 }
 
-/// Manages file watchers per space.
-pub struct FileWatcher {
+impl Drop for WatcherHandle {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+/// The Space watches of a single project runtime.
+#[derive(Clone, Default)]
+pub(crate) struct FileWatcher {
     handles: Arc<Mutex<HashMap<String, WatcherHandle>>>,
 }
 
-impl FileWatcher {
-    pub fn new() -> Self {
-        Self {
-            handles: Arc::new(Mutex::new(HashMap::new())),
+pub(crate) struct WatchLease {
+    watcher: FileWatcher,
+    space: String,
+    generation: Arc<AtomicBool>,
+}
+
+impl WatchLease {
+    pub(crate) fn is_active(&self) -> bool {
+        !self.generation.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for WatchLease {
+    fn drop(&mut self) {
+        let mut handles = self
+            .watcher
+            .handles
+            .lock()
+            .expect("file watch mutex poisoned");
+        let Some(watch) = handles.get_mut(&self.space) else {
+            return;
+        };
+        if !Arc::ptr_eq(&watch.stopped, &self.generation) {
+            return;
+        }
+        watch.ref_count -= 1;
+        if watch.ref_count == 0 {
+            handles.remove(&self.space);
         }
     }
+}
 
-    /// Start watching a space directory.
-    pub fn watch(&self, space: String, app: AppHandle) -> Result<(), AppError> {
+impl FileWatcher {
+    pub(crate) fn watch(
+        &self,
+        space: String,
+        host: impl WatchHost,
+        executor: tokio::runtime::Handle,
+    ) -> Result<WatchLease, AppError> {
         let space_path = PathBuf::from(&space);
         if !space_path.is_dir() {
-            return Err(AppError::FileNotFound(space.clone()));
+            return Err(AppError::FileNotFound(space));
         }
 
-        {
-            let mut handles = self
-                .handles
-                .lock()
-                .map_err(|e| AppError::General(e.to_string()))?;
-            if let Some(handle) = handles.get_mut(&space) {
-                handle.ref_count += 1;
-                return Ok(());
-            }
+        let mut handles = self.handles.lock().expect("file watch mutex poisoned");
+        if let Some(existing) = handles.get_mut(&space) {
+            existing.ref_count += 1;
+            return Ok(WatchLease {
+                watcher: self.clone(),
+                space,
+                generation: existing.stopped.clone(),
+            });
         }
 
         let (event_tx, event_rx) = mpsc::channel::<Event>();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
                 let _ = event_tx.send(event);
             }
         })
         .map_err(|e| AppError::Watcher(e.to_string()))?;
-
         watcher
             .watch(&space_path, RecursiveMode::Recursive)
             .map_err(|e| AppError::Watcher(e.to_string()))?;
 
-        let actors = {
-            let git_state = app.state::<crate::git::GitState>();
-            crate::git::require_cli(&git_state).and_then(|cli| {
-                let actor_app = app.clone();
-                let git_app = app.clone();
-                let watched_space = space_path.clone();
-                super::actor_observation::ActorObservation::start(
-                    cli,
-                    space_path.clone(),
-                    move |repository| {
-                        if let Err(error) =
-                            crate::actors::invalidate_repository(&actor_app, repository)
-                        {
-                            tracing::warn!("actor observation invalidation failed: {error}");
-                        }
-                    },
-                    move |repository| {
-                        crate::git::delivery::emit_committed(&git_app, &watched_space, repository);
-                        // Leaving a merge or a detached HEAD lets waiting
-                        // edits become versions (Stage 11 1.E).
-                        crate::git::auto_versions::touched(&git_app, &watched_space);
-                    },
-                )
-            })?
-        };
+        let actor_host = host.clone();
+        let git_host = host.clone();
+        let watched_space = space_path.clone();
+        let actors = super::actor_observation::ActorObservation::start(
+            host.watch_git_cli()?,
+            space_path.clone(),
+            move |repository| match actor_host.actor_catalog().mark_repository_dirty(repository) {
+                Ok(evidence) => {
+                    for signal in actor_host
+                        .project_runtime()
+                        .actor_invalidation_signals(evidence)
+                    {
+                        actor_host.publish_signal(&signal);
+                    }
+                }
+                Err(error) => tracing::warn!("actor observation invalidation failed: {error}"),
+            },
+            move |repository| {
+                git_host.repository_changed(&watched_space, repository);
+                // Leaving a merge or a detached HEAD lets waiting edits
+                // become versions (Stage 11 1.E).
+                git_host.git_touched(&watched_space);
+            },
+        )?;
 
         // Edits left from an earlier run become versions after the pause.
-        crate::git::auto_versions::touched(&app, &space_path);
+        host.git_touched(&space_path);
 
-        // Spawn debounce thread
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = stopped.clone();
         let sp = space.clone();
         let root_schema_present = has_direct_schema(&space_path);
         std::thread::spawn(move || {
-            debounce_loop(event_rx, stop_rx, &sp, &app, root_schema_present);
+            debounce_loop(
+                event_rx,
+                &worker_stopped,
+                &sp,
+                &host,
+                &executor,
+                root_schema_present,
+            );
         });
-
-        let mut handles = self
-            .handles
-            .lock()
-            .map_err(|e| AppError::General(e.to_string()))?;
-
-        if let Some(handle) = handles.get_mut(&space) {
-            handle.ref_count += 1;
-            let _ = stop_tx.send(());
-            return Ok(());
-        }
-
         handles.insert(
-            space,
+            space.clone(),
             WatcherHandle {
                 _watcher: watcher,
                 _actors: actors,
-                stop_tx,
+                stopped: stopped.clone(),
                 ref_count: 1,
             },
         );
-
-        Ok(())
+        Ok(WatchLease {
+            watcher: self.clone(),
+            space,
+            generation: stopped,
+        })
     }
 
-    /// Stop watching a space directory.
-    pub fn unwatch(&self, space: &str) -> Result<(), AppError> {
-        let mut handles = self
-            .handles
+    pub(crate) fn retire(&self, spaces: &HashSet<PathBuf>) {
+        self.handles
             .lock()
-            .map_err(|e| AppError::General(e.to_string()))?;
+            .expect("file watch mutex poisoned")
+            .retain(|space, _| !spaces.contains(Path::new(&user_facing_path_str(space))));
+    }
 
-        if let Some(handle) = handles.get_mut(space) {
-            if handle.ref_count > 1 {
-                handle.ref_count -= 1;
-                return Ok(());
-            }
-        }
-
-        if let Some(handle) = handles.remove(space) {
-            let _ = handle.stop_tx.send(());
-        }
-
-        Ok(())
+    pub(crate) fn clear(&self) {
+        self.handles
+            .lock()
+            .expect("file watch mutex poisoned")
+            .clear();
     }
 }
 
 /// Debounce loop: collects events over 200ms windows and publishes deduplicated change signals.
 fn debounce_loop(
     event_rx: mpsc::Receiver<Event>,
-    stop_rx: mpsc::Receiver<()>,
+    stopped: &AtomicBool,
     space: &str,
-    app: &AppHandle,
+    host: &impl WatchHost,
+    executor: &tokio::runtime::Handle,
     mut root_schema_present: bool,
 ) {
     let debounce = Duration::from_millis(200);
     let mut attachments_generation = 0_u64;
 
-    loop {
-        // Wait for the first event or stop signal
-        match event_rx.recv_timeout(Duration::from_secs(60)) {
+    while !stopped.load(Ordering::Acquire) {
+        match event_rx.recv() {
             Ok(first_event) => {
                 // Collect events over the debounce window
                 let mut events = vec![first_event];
@@ -192,24 +246,19 @@ fn debounce_loop(
                     }
                 }
 
-                // Process collected events
-                process_events(
-                    &events,
-                    space,
-                    app,
-                    &mut root_schema_present,
-                    &mut attachments_generation,
-                );
+                if !stopped.load(Ordering::Acquire) {
+                    process_events(
+                        &events,
+                        stopped,
+                        space,
+                        host,
+                        executor,
+                        &mut root_schema_present,
+                        &mut attachments_generation,
+                    );
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // No events, check stop signal
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-
-        // Check stop signal (non-blocking)
-        if stop_rx.try_recv().is_ok() {
-            return;
+            Err(_) => return,
         }
     }
 }
@@ -217,17 +266,26 @@ fn debounce_loop(
 /// Process a batch of debounced events.
 fn process_events(
     events: &[Event],
+    stopped: &AtomicBool,
     space: &str,
-    app: &AppHandle,
+    host: &impl WatchHost,
+    executor: &tokio::runtime::Handle,
     root_schema_present: &mut bool,
     attachments_generation: &mut u64,
 ) {
-    let nonces = app.state::<Arc<WriteNonceRegistry>>();
+    let (project, _lifecycle) =
+        executor.block_on(host.project_runtime().observation_gate(Path::new(space)));
+    let nonces = host.write_nonces();
     if let Err(error) = nonces.with_source_publication(|| {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
         process_published_events(
             events,
             space,
-            app,
+            project.as_deref(),
+            host,
+            executor,
             root_schema_present,
             attachments_generation,
         );
@@ -240,7 +298,9 @@ fn process_events(
 fn process_published_events(
     events: &[Event],
     space: &str,
-    app: &AppHandle,
+    observed_project: Option<&Path>,
+    host: &impl WatchHost,
+    executor: &tokio::runtime::Handle,
     root_schema_present: &mut bool,
     attachments_generation: &mut u64,
 ) {
@@ -274,13 +334,11 @@ fn process_published_events(
     // Open static Apps and HTML Documents reload from their roots,
     // git-ignored files included, so their check comes before any tree
     // filtering.
-    let app_sources = app.state::<AppSourceState>();
-    let canonical_space_root = app_sources
-        .is_serving()
+    let canonical_space_root = host
+        .has_byte_sources()
         .then(|| std::fs::canonicalize(space_root).ok())
         .flatten();
-    let mut changed_app_sources = BTreeSet::new();
-    let mut changed_documents = BTreeSet::new();
+    let mut byte_sources = ByteSourceChanges::default();
     for event in events.iter().filter(|event| changes_files(event)) {
         for (path_index, path) in event.paths.iter().enumerate() {
             let (event_kind, vanished_directory) =
@@ -293,10 +351,11 @@ fn process_published_events(
                 // The files of a removed folder report their own removal; a
                 // directory that left at once is itself the change of its files.
                 let removed_directory = event_kind_is_folder(&event_kind) && !vanished_directory;
-                changed_app_sources
-                    .extend(app_sources.sources_changed_by(&canonical_path, removed_directory));
-                changed_documents
-                    .extend(app_sources.documents_changed_by(&canonical_path, removed_directory));
+                host.collect_byte_source_changes(
+                    &canonical_path,
+                    removed_directory,
+                    &mut byte_sources,
+                );
             }
             if let Some(source) = svode_core::page::store::replaced_by_staged_copy(path) {
                 replaced_in_place.insert(source);
@@ -345,9 +404,7 @@ fn process_published_events(
                 agent_actor_owners.insert(owner);
             }
             let standard_agent_context_path = agent_context_observed_path(space_root, path);
-            let observing_targets = app
-                .state::<AgentContextState>()
-                .targets_observing_project_path(path);
+            let observing_targets = host.context_targets(path);
             if standard_agent_context_path.is_some() || !observing_targets.is_empty() {
                 if let Some(relative) = relative_watched_path(space_root, path) {
                     agent_context_paths.insert(relative);
@@ -409,82 +466,74 @@ fn process_published_events(
             );
     }
 
-    for capability_token in changed_app_sources {
-        let _ = app.emit(
-            APP_SOURCE_CHANGED_EVENT,
-            serde_json::json!({ "capabilityToken": capability_token }),
-        );
-    }
-    for capability_token in changed_documents {
-        let _ = app.emit(
-            DOCUMENT_SOURCE_CHANGED_EVENT,
-            serde_json::json!({ "capabilityToken": capability_token }),
-        );
-    }
+    host.publish_byte_source_changes(byte_sources);
 
     emit_attachment_invalidations(
-        app,
+        host,
         space,
         &attachment_invalidations,
         attachments_generation,
     );
 
     for owner_path in routine_owner_paths {
-        emit_routine_invalidation(space_root, &owner_path, app);
+        let signal = executor.block_on(routine_invalidation(
+            host.project_runtime(),
+            space_root,
+            &owner_path,
+        ));
+        host.publish_signal(&signal);
     }
     let project = || {
-        app.try_state::<crate::project_runtime::ProjectRuntimeState>()
-            .and_then(|runtime| runtime.project_for_path(space_root))
+        host.project_runtime()
+            .project_for_path(space_root)
             .unwrap_or_else(|| space_root.to_path_buf())
     };
     if !agent_actor_owners.is_empty() {
         let project = project();
         for owner in agent_actor_owners {
-            crate::agent_actors::commands::emit_catalog_invalidation(app, &project, &owner);
+            for signal in host
+                .project_runtime()
+                .agent_actor_invalidation_signals(&project, &owner)
+            {
+                host.publish_signal(&signal);
+            }
         }
     }
     for owner_path in variable_owners {
-        app.state::<RuntimeSignals>()
-            .publish(&Signal::variables(VariablesChange::Owner { owner_path }));
+        host.publish_signal(&Signal::variables(VariablesChange::Owner { owner_path }));
     }
     if any_dirty || system_changed {
-        crate::git::auto_versions::touched(app, space_root);
+        host.git_touched(space_root);
     }
     if any_dirty {
-        app.state::<crate::runtime::RuntimeSignals>()
-            .publish(&Signal::Git(svode_runtime::git::GitSignal::SpaceDirty {
-                space: space.to_owned(),
-                affects_tree: any_tree_changed,
-            }));
+        host.publish_signal(&Signal::Git(crate::git::GitSignal::SpaceDirty {
+            space: space.to_owned(),
+            affects_tree: any_tree_changed,
+        }));
     }
     if any_assets_changed {
-        app.state::<RuntimeSignals>()
-            .publish(&Signal::Storage(StorageSignal::AssetsChanged(
-                AssetsChange {
-                    project_path: user_facing_path(&project()),
-                    space: space.to_owned(),
-                },
-            )));
+        host.publish_signal(&Signal::Storage(StorageSignal::AssetsChanged(
+            AssetsChange {
+                project_path: user_facing_path(&project()),
+                space: space.to_owned(),
+            },
+        )));
     }
     if !agent_context_paths.is_empty() {
         let paths = agent_context_paths.into_iter().collect::<Vec<_>>();
         if watched_space_context_changed {
             agent_context_targets.insert((user_facing_path(&project()), space.to_string()));
         }
-        if let Some(signals) = app.try_state::<RuntimeSignals>() {
-            let signal_targets = agent_context_targets
-                .iter()
-                .map(|(project, space)| {
-                    (user_facing_path_str(project), user_facing_path_str(space))
-                })
-                .collect::<BTreeSet<_>>();
-            for (project_path, space_path) in signal_targets {
-                signals.publish(&Signal::agent_context(AgentContextInvalidation {
-                    project_path,
-                    space_path,
-                    paths: paths.clone(),
-                }));
-            }
+        let signal_targets = agent_context_targets
+            .iter()
+            .map(|(project, space)| (user_facing_path_str(project), user_facing_path_str(space)))
+            .collect::<BTreeSet<_>>();
+        for (project_path, space_path) in signal_targets {
+            host.publish_signal(&Signal::agent_context(AgentContextInvalidation {
+                project_path,
+                space_path,
+                paths: paths.clone(),
+            }));
         }
         // A Space is reindexed once even if it was observed as several Contexts.
         for target in agent_context_targets
@@ -492,36 +541,34 @@ fn process_published_events(
             .map(|(_, target)| target)
             .collect::<BTreeSet<_>>()
         {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "runs on the debounce thread of the file watcher, never on the main thread"
-            )]
-            tauri::async_runtime::block_on(async {
-                let state = app.state::<IndexState>();
-                if let Err(error) = crate::index::update::refresh_agent_context_projection(
-                    &state,
-                    Path::new(&target),
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "watcher Agent Context knowledge refresh failed for {target}: {error}"
-                    );
-                }
-            });
+            if let Err(error) = executor.block_on(update::refresh_agent_context_projection(
+                host.project_runtime().index(),
+                Path::new(&target),
+            )) {
+                tracing::warn!(
+                    "watcher Agent Context knowledge refresh failed for {target}: {error}"
+                );
+            }
         }
     }
 
     // The Spaces of an open project follow its root config; a Space folder
     // that joined or left rebuilds the root index already.
-    let root_rebuilds = spaces_config_changed && pick_up_spaces(space_root, app);
+    let root_rebuilds = spaces_config_changed
+        && observed_project
+            .filter(|project| Path::new(&user_facing_path(project)) == space_root)
+            .is_some_and(|project| executor.block_on(pick_up_spaces(project, host)));
 
-    let nonces = app.state::<Arc<WriteNonceRegistry>>();
+    let nonces = host.write_nonces();
     let membership_requires_rebuild = membership_only_paths
         .values()
         .any(|kind| *kind == ContentTreeEventKind::Schema);
     if (visibility_policy_changed && !root_rebuilds) || membership_requires_rebuild {
-        sync_index_for_visibility_change(space_root, app, visibility_policy_changed);
+        executor.block_on(sync_index_for_visibility_change(
+            space_root,
+            host.project_runtime(),
+            visibility_policy_changed,
+        ));
     } else {
         for (path, kind) in membership_only_paths {
             let write_metadata = nonces.take_metadata(&path);
@@ -532,7 +579,13 @@ fn process_published_events(
                     routine_run_id: metadata.routine_run_id,
                 })
                 .unwrap_or_else(CollectionEventOrigin::watcher);
-            sync_index_for_watched_path(space_root, &path, kind, app, origin);
+            executor.block_on(sync_index_for_watched_path(
+                space_root,
+                &path,
+                kind,
+                host.project_runtime(),
+                origin,
+            ));
         }
     }
 
@@ -557,25 +610,34 @@ fn process_published_events(
         } else {
             CollectionEventOrigin::watcher()
         };
-        let vanished_sources = if matches!(kind, EventKind::Remove(_))
-            && vanished_directories.contains(&path)
-        {
-            sync_index_for_vanished_directory(space_root, &path, app, event_origin)
-        } else {
-            sync_index_for_watched_path(space_root, &path, classification.kind, app, event_origin);
-            Vec::new()
-        };
+        let vanished_sources =
+            if matches!(kind, EventKind::Remove(_)) && vanished_directories.contains(&path) {
+                executor.block_on(sync_index_for_vanished_directory(
+                    space_root,
+                    &path,
+                    host.project_runtime(),
+                    event_origin,
+                ))
+            } else {
+                executor.block_on(sync_index_for_watched_path(
+                    space_root,
+                    &path,
+                    classification.kind,
+                    host.project_runtime(),
+                    event_origin,
+                ));
+                Vec::new()
+            };
 
         // Only `file:changed` exposes writeNonce to the frontend. Metadata is
         // still consumed for creates so Collection events retain managed origin.
         let nonce = matches!(kind, EventKind::Modify(_))
             .then(|| write_metadata.map(|metadata| metadata.nonce))
             .flatten();
-        let signals = app.state::<crate::runtime::RuntimeSignals>();
-        signals.publish(&file_signal(change, space, &classification, nonce));
+        host.publish_signal(&file_signal(change, space, &classification, nonce));
         for removal in vanished_source_removals(space_root, &policy, &skip_dirs, &vanished_sources)
         {
-            signals.publish(&file_signal(FileChange::Deleted, space, &removal, None));
+            host.publish_signal(&file_signal(FileChange::Deleted, space, &removal, None));
         }
     }
 }
@@ -703,7 +765,7 @@ fn classify_attachment_invalidations(
             kind: AttachmentInvalidationKind::Page,
         }];
     }
-    if crate::attachments::source::classify_binary_path(path).is_some()
+    if svode_core::attachments::format::classify_binary_path(path).is_some()
         || svode_core::attachments::format::is_html_path(path)
     {
         return vec![AttachmentInvalidation {
@@ -716,7 +778,7 @@ fn classify_attachment_invalidations(
 }
 
 fn emit_attachment_invalidations(
-    app: &AppHandle,
+    host: &impl WatchHost,
     space: &str,
     invalidations: &BTreeMap<String, BTreeMap<String, AttachmentInvalidationKind>>,
     generation: &mut u64,
@@ -726,9 +788,7 @@ fn emit_attachment_invalidations(
     }
     *generation = generation.wrapping_add(1);
     let space_path = Path::new(space);
-    let project_path = app
-        .state::<crate::project_runtime::ProjectRuntimeState>()
-        .project_for_path(space_path);
+    let project_path = host.project_runtime().project_for_path(space_path);
     // A watch admitted before a project is served can only address its root Space.
     let project_path = project_path.as_deref().unwrap_or(space_path);
     for (owner_path, changes) in invalidations {
@@ -739,16 +799,17 @@ fn emit_attachment_invalidations(
                 kind: *kind,
             })
             .collect();
-        crate::attachments::delivery::publish_invalidation(
-            app,
-            project_path,
-            AttachmentsInvalidationPayload {
-                space_path: space.to_string(),
-                owner_path: owner_path.clone(),
-                generation: *generation,
-                changes,
-            },
-        );
+        let evidence = AttachmentsInvalidationPayload {
+            space_path: space.to_string(),
+            owner_path: owner_path.clone(),
+            generation: *generation,
+            changes,
+        };
+        host.publish_signal(&Signal::attachments(AttachmentsInvalidation {
+            project_path: user_facing_path(project_path),
+            evidence: evidence.clone(),
+        }));
+        host.invalidate_attachment_sources(&evidence);
     }
 }
 
@@ -779,35 +840,24 @@ fn watched_routine_owner(
         .filter(|owner| !is_under_child_space(owner, skip_dirs))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the debounce thread of the file watcher, never on the main thread"
-)]
-fn emit_routine_invalidation<R: tauri::Runtime>(
+async fn routine_invalidation(
+    runtime: &ProjectRuntime,
     space_root: &Path,
     owner_path: &str,
-    app: &AppHandle<R>,
-) {
-    tauri::async_runtime::block_on(async {
-        let canonical_space_root =
-            std::fs::canonicalize(space_root).unwrap_or_else(|_| space_root.to_path_buf());
-        let index_state = app.state::<IndexState>();
-        let key = index_state
-            .key_for_space_dir(&canonical_space_root)
-            .await
-            .unwrap_or_else(|| IndexKey::Root(canonical_space_root.clone()));
-        let owner_kind =
-            RoutineOwnerKind::for_owner_path(owner_path, matches!(key, IndexKey::Root(_)));
-        crate::routines::emit_invalidation(
-            app,
-            RoutineInvalidationPayload {
-                project_path: key.project().to_string_lossy().into_owned(),
-                space_path: canonical_space_root.to_string_lossy().into_owned(),
-                owner_kind,
-                owner_path: owner_path.to_string(),
-            },
-        );
-    });
+) -> Signal {
+    let canonical_space_root =
+        std::fs::canonicalize(space_root).unwrap_or_else(|_| space_root.to_path_buf());
+    let key = runtime
+        .index()
+        .key_for_space_dir(&canonical_space_root)
+        .await
+        .unwrap_or_else(|| IndexKey::Root(canonical_space_root.clone()));
+    Signal::routine(RoutineInvalidationPayload {
+        project_path: user_facing_path(key.project()),
+        space_path: user_facing_path(&canonical_space_root),
+        owner_kind: RoutineOwnerKind::for_owner_path(owner_path, matches!(key, IndexKey::Root(_))),
+        owner_path: owner_path.to_string(),
+    })
 }
 
 fn agent_actor_owner_for_path(space_root: &Path, path: &Path) -> Option<PathBuf> {
@@ -828,15 +878,11 @@ fn agent_actor_owner_for_path(space_root: &Path, path: &Path) -> Option<PathBuf>
     Some(space_root.join(normalized.strip_suffix(suffix)?))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the debounce thread of the file watcher, never on the main thread"
-)]
-fn sync_index_for_watched_path(
+async fn sync_index_for_watched_path(
     space_root: &Path,
     path: &Path,
     kind: ContentTreeEventKind,
-    app: &AppHandle,
+    runtime: &ProjectRuntime,
     origin: CollectionEventOrigin,
 ) {
     if matches!(
@@ -845,133 +891,96 @@ fn sync_index_for_watched_path(
     ) {
         return;
     }
-
-    tauri::async_runtime::block_on(async {
-        let state = app.state::<IndexState>();
-        let updates = app.state::<IndexUpdateState>();
-        let key = state
-            .key_for_space_dir(space_root)
-            .await
-            .unwrap_or_else(|| IndexKey::Root(space_root.to_path_buf()));
-
-        if is_schema_path(path) {
-            if let Err(e) = app
-                .state::<crate::project_runtime::ProjectRuntimeState>()
-                .runtime()
-                .repair_space(&key)
-                .await
-            {
-                tracing::warn!("watcher full reindex failed for {:?}: {e}", key);
-            }
-            return;
+    let state = runtime.index();
+    let key = state
+        .key_for_space_dir(space_root)
+        .await
+        .unwrap_or_else(|| IndexKey::Root(space_root.to_path_buf()));
+    if is_schema_path(path) {
+        if let Err(error) = runtime.repair_space(&key).await {
+            tracing::warn!("watcher full reindex failed for {key:?}: {error}");
         }
+        return;
+    }
 
-        let project = key.project().to_path_buf();
-        if let Err(e) =
-            crate::index::update::publish_path_with_origin(&state, &updates, &project, path, origin)
-                .await
-        {
-            tracing::warn!("watcher index update failed for {}: {e}", path.display());
-        }
-    });
+    let cli = detected_cli();
+    if let Err(error) = update::publish_path_with_origin(
+        state,
+        runtime.index_updates(),
+        cli.as_ref(),
+        key.project(),
+        path,
+        origin,
+    )
+    .await
+    {
+        tracing::warn!(
+            "watcher index update failed for {}: {error}",
+            path.display()
+        );
+    }
 }
 
 /// Indexed sources under a directory that left at once report no removal of
 /// their own, so the directory publishes it for them. Returns those sources.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the debounce thread of the file watcher, never on the main thread"
-)]
-fn sync_index_for_vanished_directory(
+async fn sync_index_for_vanished_directory(
     space_root: &Path,
     path: &Path,
-    app: &AppHandle,
+    runtime: &ProjectRuntime,
     origin: CollectionEventOrigin,
 ) -> Vec<PathBuf> {
-    tauri::async_runtime::block_on(async {
-        let state = app.state::<IndexState>();
-        let updates = app.state::<IndexUpdateState>();
-        let key = state
-            .key_for_space_dir(space_root)
-            .await
-            .unwrap_or_else(|| IndexKey::Root(space_root.to_path_buf()));
-        crate::index::update::publish_removed_directory_with_origin(
-            &state,
-            &updates,
-            key.project(),
-            path,
-            origin,
-        )
+    let state = runtime.index();
+    let key = state
+        .key_for_space_dir(space_root)
         .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                "watcher index update failed for removed directory {}: {e}",
-                path.display()
-            );
-            Vec::new()
-        })
+        .unwrap_or_else(|| IndexKey::Root(space_root.to_path_buf()));
+    let cli = detected_cli();
+    update::publish_removed_directory_with_origin(
+        state,
+        runtime.index_updates(),
+        cli.as_ref(),
+        key.project(),
+        path,
+        origin,
+    )
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(
+            "watcher index update failed for removed directory {}: {error}",
+            path.display()
+        );
+        Vec::new()
     })
 }
 
-/// Follows a change of `spaces` in the root config of an open project made
-/// by another process or outside Svode (Stage 11 05 «Открытый Desktop
-/// следует `spaces` на диске»). The config of a child Space lists no Spaces.
-/// Returns whether a Space folder joined or left, which rebuilds the root
-/// index.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the debounce thread of the file watcher, never on the main thread"
-)]
-fn pick_up_spaces(space_root: &Path, app: &AppHandle) -> bool {
-    tauri::async_runtime::block_on(async {
-        let Some(IndexKey::Root(project)) = app
-            .state::<IndexState>()
-            .key_for_space_dir(space_root)
-            .await
-        else {
-            return false;
-        };
-        match app
-            .state::<crate::project_runtime::ProjectRuntimeState>()
-            .pick_up_spaces(app, &project)
-            .await
-        {
-            Ok(change) => change.moves_folders(),
-            Err(error) => {
-                tracing::info!("spaces of {} not picked up: {error}", project.display());
-                false
-            }
+/// Follows changes to the Spaces in a served Project's root configuration.
+async fn pick_up_spaces(project: &Path, host: &impl WatchHost) -> bool {
+    let runtime = host.project_runtime();
+    match runtime.reconcile_spaces_locked(host, project, true).await {
+        Ok(change) => change.moves_folders(),
+        Err(error) => {
+            tracing::info!("spaces of {} not picked up: {error}", project.display());
+            false
         }
-    })
+    }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the debounce thread of the file watcher, never on the main thread"
-)]
-fn sync_index_for_visibility_change(
+async fn sync_index_for_visibility_change(
     space_root: &Path,
-    app: &AppHandle,
+    runtime: &ProjectRuntime,
     invalidate_backlinks: bool,
 ) {
-    tauri::async_runtime::block_on(async {
-        let state = app.state::<IndexState>();
-        let key = state
-            .key_for_space_dir(space_root)
-            .await
-            .unwrap_or_else(|| IndexKey::Root(space_root.to_path_buf()));
-        if let Err(error) = app
-            .state::<crate::project_runtime::ProjectRuntimeState>()
-            .runtime()
-            .repair_space(&key)
-            .await
-        {
-            tracing::warn!("watcher visibility reindex failed for {:?}: {error}", key);
-        }
-        if invalidate_backlinks {
-            state.invalidate_project_backlinks(key.project()).await;
-        }
-    });
+    let state = runtime.index();
+    let key = state
+        .key_for_space_dir(space_root)
+        .await
+        .unwrap_or_else(|| IndexKey::Root(space_root.to_path_buf()));
+    if let Err(error) = runtime.repair_space(&key).await {
+        tracing::warn!("watcher visibility reindex failed for {key:?}: {error}");
+    }
+    if invalidate_backlinks {
+        state.invalidate_project_backlinks(key.project()).await;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1398,9 +1407,9 @@ fn is_app_manifest_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::config::write_space_config;
-    use crate::space::types::SpaceConfig;
+    use svode_core::space_config::SpaceConfig;
     use svode_core::space_config::TreeSpaceConfig;
+    use svode_core::space_config::write as write_space_config;
     use tempfile::TempDir;
 
     #[test]
@@ -1434,10 +1443,10 @@ mod tests {
         assert_eq!(owner("/project/child/.routines/daily.md"), None);
     }
 
-    #[test]
-    fn routine_file_changes_emit_space_info_paths() {
-        use crate::space::project::{list_spaces, ready_space_info};
-        use crate::space::types::SpaceRef;
+    #[tokio::test]
+    async fn routine_file_changes_emit_space_info_paths() {
+        use svode_core::index::resolver::ProjectSpacesCache;
+        use svode_core::space_config::SpaceRef;
 
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("Project Дела");
@@ -1451,119 +1460,38 @@ mod tests {
         }]);
         write_space_config(&project, &project_config).unwrap();
         write_space_config(&child, &SpaceConfig::named("Child")).unwrap();
-        let routine = |name: &str| {
-            format!(
-                "---\nid: 01arz3ndektsv4rrffq69g5fav\nname: {name}\ntrigger:\n  type: manual\naction:\n  type: run_agent\n  executor: agent:01arz3ndektsv4rrffq69g5fav\n---\nRun daily.\n"
-            )
-        };
-        for owner in [&project, &child, &child.join("Tasks")] {
-            let directory = owner.join(".routines");
-            std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(directory.join("daily.md"), routine("Before")).unwrap();
-        }
         let project = project.canonicalize().unwrap();
         let child = child.canonicalize().unwrap();
-        let project_info = ready_space_info("root".into(), project_config, None, &project);
-        let child_info = list_spaces(&project).unwrap().pop().unwrap();
-        assert_eq!(child_info.status, crate::space::types::SpaceStatus::Ready);
-        #[cfg(windows)]
-        {
-            assert!(project.to_string_lossy().starts_with(r"\\?\"));
-            assert!(!project_info.path.starts_with(r"\\?\"));
-        }
 
-        let index = IndexState::new();
-        let cache = crate::index::ProjectSpacesCache::from_project(&project).unwrap();
-        tauri::async_runtime::block_on(index.core.replace_project_cache(&project, cache));
-        let app = tauri::test::mock_app();
-        assert!(app.manage(index));
-        let (payload_tx, payload_rx) = mpsc::channel();
-        let signals = crate::runtime::RuntimeSignals::default();
-        signals.subscribe_for_test(
-            app.handle(),
-            "main",
-            svode_runtime::signals::SignalScope::Project {
-                project: project_info.path.clone(),
-            },
-            move |response| {
-                let tauri::ipc::InvokeResponseBody::Json(frame) = response else {
-                    panic!("expected a JSON runtime signal");
-                };
-                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                assert_eq!(frame["name"], "routines:invalidated");
-                payload_tx.send(frame["payload"].to_string()).unwrap();
-                Ok(())
-            },
-        );
-        assert!(app.manage(signals));
+        let runtime = ProjectRuntime::default();
+        let cache = ProjectSpacesCache::from_project(&project).unwrap();
+        runtime.index().replace_project_cache(&project, cache).await;
 
-        for (space, space_info, owner, kind) in [
-            (&project, &project_info, ".", "project"),
-            (&child, &child_info, ".", "space"),
-            (&child, &child_info, "Tasks", "collection"),
+        for (space, owner, kind) in [
+            (&project, ".", "project"),
+            (&child, ".", "space"),
+            (&child, "Tasks", "collection"),
         ] {
-            let watched_space = Path::new(&space_info.path);
-            let expected = serde_json::json!({
-                "projectPath": project_info.path,
-                "spacePath": space_info.path,
-                "ownerKind": kind,
-                "ownerPath": owner,
-            });
-            #[cfg(windows)]
-            {
-                assert!(space.to_string_lossy().starts_with(r"\\?\"));
-                assert!(!space_info.path.starts_with(r"\\?\"));
-            }
-            #[cfg(unix)]
+            let issued = user_facing_path(space);
+            let watched_space = Path::new(&issued);
+            let definition = watched_space.join(owner).join(".routines/daily.md");
+            let observed =
+                watched_routine_owner(watched_space, &definition, &HashSet::new()).unwrap();
+            let signal = routine_invalidation(&runtime, watched_space, &observed).await;
+            let payload = serde_json::to_value(signal).unwrap()["payload"].clone();
             assert_eq!(
-                expected,
+                payload,
                 serde_json::json!({
-                    "projectPath": project,
-                    "spacePath": space,
+                    "projectPath": user_facing_path(&project),
+                    "spacePath": issued,
                     "ownerKind": kind,
                     "ownerPath": owner,
-                }),
-            );
-
-            let definition = watched_space.join(owner).join(".routines/daily.md");
-            let (tx, rx) = mpsc::channel::<Event>();
-            let mut watcher =
-                notify::recommended_watcher(move |event: Result<Event, notify::Error>| {
-                    if let Ok(event) = event {
-                        let _ = tx.send(event);
-                    }
                 })
-                .unwrap();
-            watcher
-                .watch(watched_space, RecursiveMode::Recursive)
-                .unwrap();
-            std::fs::write(&definition, routine("After")).unwrap();
-
-            let skip_dirs = child_folder_names(watched_space);
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            let observed_owner = loop {
-                let event = rx
-                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                    .expect("Routine definition edit reached the watcher");
-                if changes_files(&event)
-                    && let Some(observed_owner) = event
-                        .paths
-                        .iter()
-                        .find_map(|path| watched_routine_owner(watched_space, path, &skip_dirs))
-                {
-                    break observed_owner;
-                }
-            };
-            emit_routine_invalidation(watched_space, &observed_owner, app.handle());
-            let payload = payload_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
-                expected
             );
             if kind == "collection"
                 && let Some(output) = std::env::var_os("SVODE_ROUTINE_EVENT_FIXTURE")
             {
-                std::fs::write(output, payload).unwrap();
+                std::fs::write(output, payload.to_string()).unwrap();
             }
         }
     }
@@ -2322,7 +2250,7 @@ mod tests {
                 name: "Root".to_string(),
                 description: String::new(),
                 icon: "folder".to_string(),
-                spaces: Some(vec![crate::space::types::SpaceRef {
+                spaces: Some(vec![svode_core::space_config::SpaceRef {
                     id: "child".to_string(),
                     path: "child".to_string(),
                     repo: None,
@@ -2457,7 +2385,7 @@ mod tests {
                 name: "Root".to_string(),
                 description: String::new(),
                 icon: "folder".to_string(),
-                spaces: Some(vec![crate::space::types::SpaceRef {
+                spaces: Some(vec![svode_core::space_config::SpaceRef {
                     id: "child".to_string(),
                     path: "child".to_string(),
                     repo: None,
@@ -2552,7 +2480,7 @@ mod tests {
                 name: "Root".to_string(),
                 description: String::new(),
                 icon: "folder".to_string(),
-                spaces: Some(vec![crate::space::types::SpaceRef {
+                spaces: Some(vec![svode_core::space_config::SpaceRef {
                     id: "child".to_string(),
                     path: "child".to_string(),
                     repo: None,
@@ -2670,3 +2598,7 @@ mod tests {
         assert_eq!(classification.parent_path, "");
     }
 }
+
+#[cfg(test)]
+#[path = "watcher_integration_tests.rs"]
+mod integration_tests;

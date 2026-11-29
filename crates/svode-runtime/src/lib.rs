@@ -1,5 +1,8 @@
 //! Transport-independent user interface operations for the Svode runtime.
 
+mod actor_observation;
+#[cfg(test)]
+mod actor_observation_tests;
 pub mod actors;
 pub mod agent_context;
 pub mod agent_sessions;
@@ -23,7 +26,9 @@ pub mod routines;
 pub mod signals;
 pub mod storage;
 pub mod stream;
+pub mod subscriptions;
 pub mod variables;
+pub mod watcher;
 
 use std::future::Future;
 

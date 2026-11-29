@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use svode_core::actors::resolver::{ActorActivity, ActorCandidate, ActorCatalog};
@@ -382,4 +383,40 @@ pub enum AgentActorMutationInput {
         #[serde(default)]
         mode: Option<ActorMode>,
     },
+}
+
+pub fn validate_registered_owner(
+    project: &Path,
+    owner: &Path,
+) -> Result<(PathBuf, PathBuf), AppError> {
+    let project = canonical_space_path(project)?;
+    let owner = canonical_space_path(owner)?;
+    svode_core::space_config::read(&owner)?;
+    if project == owner {
+        return Ok((project, owner));
+    }
+
+    let project_config = svode_core::space_config::read(&project)?;
+    let registered = project_config
+        .spaces
+        .unwrap_or_default()
+        .into_iter()
+        .any(|space| {
+            std::fs::canonicalize(project.join(space.path))
+                .map(|path| path == owner)
+                .unwrap_or(false)
+        });
+    if !registered {
+        return Err(AppError::PathNotAccessible(owner.display().to_string()));
+    }
+    Ok((project, owner))
+}
+
+pub fn canonical_space_path(path: &Path) -> Result<PathBuf, AppError> {
+    std::fs::canonicalize(path).map_err(|error| {
+        AppError::General(format!(
+            "failed to resolve agent actor Space {}: {error}",
+            path.display()
+        ))
+    })
 }

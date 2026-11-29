@@ -16,8 +16,8 @@ pub(crate) use acp_launch::RoutineAcpLaunches;
 pub(crate) use scheduler::RoutineSchedulerState;
 pub(crate) use store_state::RoutineStoreState;
 
+pub(crate) use svode_core::routines::model::CollectionEventOrigin;
 pub(crate) use svode_core::routines::model::ResolvedRoutineOwner;
-pub(crate) use svode_core::routines::model::{CollectionEventOrigin, CollectionEventSourceKind};
 pub(crate) use svode_core::routines::model::{RoutineInvalidationPayload, RoutineOwnerKind};
 
 pub(crate) fn emit_invalidation<R: tauri::Runtime>(

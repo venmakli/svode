@@ -7,7 +7,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::files::actor_observation::ActorObservation;
+    use crate::actor_observation::ActorObservation;
     use svode_core::actors::resolver::ActorCatalogState;
     use svode_core::git::actor_sources::ActorSources;
     use svode_core::git::cli::GitCli;

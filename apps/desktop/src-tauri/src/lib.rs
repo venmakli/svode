@@ -70,7 +70,6 @@ pub fn run() {
         }))
         .plugin(webview_file_drop::plugin())
         .manage(agent_context::AgentContextState::new())
-        .manage(files::FileWatcher::new())
         .manage(runtime::RuntimeSignals::default())
         .manage(agent_sessions::AgentSessionsState::new())
         .manage(agent_runtime_state)
@@ -106,7 +105,7 @@ pub fn run() {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview
                     .state::<runtime::RuntimeSignals>()
-                    .release(webview.app_handle(), webview.label());
+                    .release(webview.label());
                 webview
                     .state::<agent_runtime::AgentRuntimeState>()
                     .release_webview(webview.label());

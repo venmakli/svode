@@ -1,5 +1,5 @@
 use sqlx::SqlitePool;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -111,7 +111,8 @@ pub async fn publish_managed_path(
     .await
 }
 
-pub(crate) async fn publish_path_with_origin(
+#[cfg(test)]
+async fn publish_path_with_origin(
     state: &IndexState,
     updates: &IndexUpdateState,
     project: &Path,
@@ -128,27 +129,6 @@ pub(crate) async fn publish_path_with_origin(
         origin,
     )
     .await?)
-}
-
-pub(crate) async fn publish_removed_directory_with_origin(
-    state: &IndexState,
-    updates: &IndexUpdateState,
-    project: &Path,
-    abs_dir: &Path,
-    origin: CollectionEventOrigin,
-) -> Result<Vec<PathBuf>, AppError> {
-    let cli = crate::git::dates::detected_cli();
-    Ok(
-        svode_core::index::update::publish_removed_directory_with_origin(
-            &state.core,
-            &updates.core,
-            cli.as_ref(),
-            project,
-            abs_dir,
-            origin,
-        )
-        .await?,
-    )
 }
 
 /// Publish managed paths in the Project runtime, repairing the owning Space
@@ -226,17 +206,6 @@ pub async fn delete_page(
         &CollectionEventOrigin::managed(),
     )
     .await?)
-}
-
-/// Refresh only the normalized project Agent Context rows for an already-open
-/// owning pool. This is a write-path hook for the existing watcher invalidation
-/// seam; graph/search reads never call it.
-pub async fn refresh_agent_context_projection(
-    state: &IndexState,
-    space_dir: &Path,
-) -> Result<(), AppError> {
-    svode_core::index::update::refresh_agent_context_projection(&state.core, space_dir).await?;
-    Ok(())
 }
 
 /// Apply a batch of file changes reported by a git pull. The `key` identifies

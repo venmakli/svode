@@ -41,7 +41,7 @@ struct Reconciled {
 /// a resolution may wait for a Git process slot held by work that itself
 /// waits for the caller. The thread starts no signal after the stop and ends
 /// once its current work returns.
-pub(crate) struct ActorObservation {
+pub(super) struct ActorObservation {
     sender: mpsc::Sender<Message>,
     stopped: Arc<AtomicBool>,
 }
