@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import {
   listenWatchedSpaceDirty,
   listenWatchedSpaceFileEvent,
+  listenWatchedSpaceRefresh,
   readWatchedSpacePage,
   unwatchSpaceFiles,
   watchSpaceFiles,
@@ -100,6 +101,15 @@ export function useSpaceFileWatch() {
       if (!isSameSpaceFileEvent(event.payload, target.spacePath)) return;
       if (!event.payload.affectsTree) return;
       useSpaceStore.getState().markTreeDirty(target.spaceId);
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else unlisteners.push(unlisten);
+    });
+
+    listenWatchedSpaceRefresh(({ projectPath }) => {
+      const state = useSpaceStore.getState();
+      if (disposed || state.activeRootPath !== projectPath) return;
+      for (const target of targets.values()) state.markTreeDirty(target.spaceId);
     }).then((unlisten) => {
       if (disposed) unlisten();
       else unlisteners.push(unlisten);

@@ -562,6 +562,10 @@ pub fn hand_off_to_project_window(
 /// Frees the window of a project removed from the list.
 pub fn release_project_window(app: &AppHandle, project_id: &str) {
     if app.state::<AppWindowState>().release_project(project_id) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
+            routes.release_project(project_id);
+        }
         emit_project_windows_changed(app);
         remember_last_view(app);
     }
@@ -630,6 +634,12 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
 }
 
 fn stop_project_runtime(app: &AppHandle, project_id: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>()
+        && routes.release_project(project_id)
+    {
+        return;
+    }
     let Ok(config_dir) = app_config_dir(app) else {
         return;
     };

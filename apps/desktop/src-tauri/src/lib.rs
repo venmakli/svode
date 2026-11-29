@@ -113,6 +113,8 @@ pub fn run() {
                 app.path().app_config_dir()?,
             ));
             runtime::identity::EmbeddedHost::prepare(app.handle());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            app.manage(runtime::remote::RemoteRoutes::default());
             let projects = project_runtime::ProjectRuntimeState::default();
             let runtime = projects.runtime();
             app.manage(Arc::new(routines::RoutineStoreState::from_runtime(

@@ -1,3 +1,4 @@
+import * as m from "@/paraglide/messages.js";
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
 
 export function invokeRuntime<T>(
@@ -30,14 +31,20 @@ async function invokeRuntimeCall<T>(
       ...transport,
     });
   } catch (error) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "class" in error &&
-      error.class === "operation" &&
-      "evidence" in error
-    ) {
-      throw error.evidence;
+    if (error && typeof error === "object" && "class" in error) {
+      switch (error.class) {
+        case "operation":
+          if ("evidence" in error) throw error.evidence;
+          break;
+        case "runtime_unavailable":
+          throw new Error(m.runtime_error_connection_unavailable(), { cause: error });
+        case "runtime_restarted":
+          throw new Error(m.runtime_error_restarted(), { cause: error });
+        case "operation_outcome_unknown":
+          throw new Error(m.runtime_error_outcome_unknown(), { cause: error });
+        case "capability_unavailable":
+          throw new Error(m.runtime_error_capability_unavailable(), { cause: error });
+      }
     }
     throw error;
   }

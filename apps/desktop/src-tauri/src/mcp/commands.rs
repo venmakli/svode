@@ -46,6 +46,13 @@ pub fn mcp_set_active_context(
     active_space_id: Option<String>,
     active_space_path: Option<String>,
 ) -> Result<ActiveProjectContext, AppError> {
+    if let Err(error) = crate::project_runtime::require_embedded_project(
+        window.app_handle(),
+        Path::new(&project_path),
+    ) {
+        state.clear_window(window.label());
+        return Err(error);
+    }
     let context = active::build_context(project_path, active_space_id, active_space_path)?;
     state.set_for_window(window.label(), context.clone());
     Ok(context)

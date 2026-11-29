@@ -125,13 +125,15 @@ pub enum Address<'a> {
     },
     Host,
     SpaceSet(&'a [String]),
-    ReleaseSpace,
+    ReleaseSpace(Option<&'a str>),
     AgentWorkdir(&'a std::path::Path),
     DocumentPair {
         source: &'a str,
         target: &'a str,
     },
 }
+
+pub use registry::OperationRouting;
 
 pub trait AddressResolver {
     fn admit(
@@ -150,6 +152,8 @@ pub enum RuntimeError {
     AddressDenied,
     ControlMessageTooLarge,
     TransportBusy,
+    RuntimeUnavailable,
+    RuntimeRestarted,
     OperationKeyRequired,
     OperationKeyMismatch,
     OperationInstanceChanged,

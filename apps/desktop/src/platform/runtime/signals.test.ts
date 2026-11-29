@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import { listContentTreeChildren } from "@/platform/space/content-tree-api";
-import { listenFileSignal, listenScopedSignal, updateSpaceWatch } from "./signals";
+import { listenFileSignal, listenRuntimeSpaceRefresh, listenScopedSignal, updateSpaceWatch } from "./signals";
 
 test("the runtime establishes Space interest before taking the tree snapshot", async () => {
   const dom = new JSDOM("", { url: "http://localhost/" });
@@ -136,6 +136,45 @@ test("a scoped signal interest survives until its last consumer leaves", async (
     expect(updates).toEqual([true, false]);
     publish?.(signal);
     expect(received).toEqual(["navigation"]);
+  } finally {
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: previousWindow,
+    });
+    dom.window.close();
+  }
+});
+
+
+test("reconnect invalidation only reloads matching Spaces without fabricating a file event", async () => {
+  const dom = new JSDOM("", { url: "http://localhost/" });
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: dom.window,
+  });
+  let publish: ((signal: unknown) => void) | undefined;
+  mockNativeIpc((_command, args) => {
+    const { channel } = args as { channel: { onmessage: (signal: unknown) => void } };
+    publish = channel.onmessage;
+    return 42;
+  }, { rawRuntimeRequests: true });
+
+  try {
+    const reloads: string[] = [];
+    const dispose = await Promise.all([
+      listenRuntimeSpaceRefresh("/open", () => reloads.push("root")),
+      listenRuntimeSpaceRefresh("/open/child", () => reloads.push("child")),
+      listenRuntimeSpaceRefresh("/other", () => reloads.push("other")),
+      listenFileSignal("file:changed", () => reloads.push("file")),
+    ]);
+    publish?.({
+      name: "runtime:refresh",
+      payload: { projectPath: "/open", spaces: ["/open/child"] },
+    });
+    expect(reloads).toEqual(["root", "child"]);
+    for (const stop of dispose) stop();
   } finally {
     clearNativeMocks();
     Object.defineProperty(globalThis, "window", {

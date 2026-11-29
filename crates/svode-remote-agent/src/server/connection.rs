@@ -71,7 +71,7 @@ impl Drop for ClientPlacement {
 impl AddressResolver for ClientPlacement {
     async fn admit(&self, address: Address<'_>) -> Result<(), AppError> {
         let served = match address {
-            Address::Host | Address::ReleaseSpace => true,
+            Address::Host | Address::ReleaseSpace(_) => true,
             Address::Project(path) => self.placement.serves(Path::new(path)),
             Address::Space { space, project } | Address::SpaceConfig { space, project } => {
                 let root = self.placement.projects().project_for_path(Path::new(space));

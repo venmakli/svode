@@ -1,0 +1,247 @@
+//! Watches and notifications for the current project window.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+use svode_runtime::channel::{ChannelClient, RequestAddress, SignalNotification};
+use svode_runtime::signals::SignalScope;
+use svode_runtime::{Capability, RuntimeError};
+use tauri::{AppHandle, Manager};
+
+use super::client::RECONNECT_INTERVAL;
+use super::{RemoteProject, RemoteRoutes, channel_error};
+use crate::runtime::RuntimeSignals;
+
+impl RemoteProject {
+    pub(in crate::runtime) fn matches_scope(&self, scope: &SignalScope) -> bool {
+        match scope {
+            SignalScope::Project { project } | SignalScope::Space { project, .. } => {
+                self.contains(Path::new(project))
+            }
+            SignalScope::Host => false,
+        }
+    }
+
+    pub(in crate::runtime) async fn set_interest(
+        &self,
+        scope: SignalScope,
+        enabled: bool,
+    ) -> Result<(), RuntimeError> {
+        if !enabled {
+            let mut state = self.state.lock().await;
+            if let Some((target, capability)) = state.scopes.remove(&scope)
+                && capability != Capability::ProjectDetails
+                && !state.watches.values().any(|(watch, _)| *watch == target)
+                && let Some(client) = state.client.as_ref().filter(|client| !client.is_closed())
+            {
+                client
+                    .set_signal_interest(target, capability, false)
+                    .await
+                    .map_err(channel_error)?;
+            }
+            return Ok(());
+        }
+        let project = match &scope {
+            SignalScope::Project { project } | SignalScope::Space { project, .. } => project,
+            SignalScope::Host => return Err(RuntimeError::AddressDenied),
+        };
+        if !self.is_root(Path::new(project)) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let target = match &scope {
+            SignalScope::Project { .. } => (self.project_target(), Capability::ProjectDetails),
+            SignalScope::Space { space, .. } => {
+                (self.space_target(Path::new(space))?, Capability::Pages)
+            }
+            SignalScope::Host => return Err(RuntimeError::AddressDenied),
+        };
+        let client = self.connect(None).await?;
+        let mut state = self.state.lock().await;
+        self.require_client(&state, &client)?;
+        client
+            .set_signal_interest(target.0.clone(), target.1, true)
+            .await
+            .map_err(channel_error)?;
+        state.scopes.insert(scope, target);
+        Ok(())
+    }
+
+    pub(super) async fn watch_space(
+        &self,
+        target: RequestAddress,
+        params: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        let client = self.connect(None).await?;
+        let mut state = self.state.lock().await;
+        self.require_client(&state, &client)?;
+        let space = self
+            .space_path(&target)
+            .ok_or(RuntimeError::AddressDenied)?;
+        client
+            .set_signal_interest(target.clone(), Capability::Pages, true)
+            .await
+            .map_err(channel_error)?;
+        let watch_files = params
+            .get("watchFiles")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        client
+            .call(target.clone(), "watch_space", params)
+            .await
+            .map_err(channel_error)?;
+        state.watches.insert(space, (target, watch_files));
+        Ok(Value::Null)
+    }
+
+    pub(super) async fn unwatch_space(&self, path: &Path) -> Result<Value, RuntimeError> {
+        let path = self.root.join(self.relative(path)?);
+        let space = path.to_str().ok_or(RuntimeError::AddressDenied)?;
+        let mut state = self.state.lock().await;
+        if let Some((target, _)) = state.watches.remove(space)
+            && let Some(client) = state.client.as_ref().filter(|client| !client.is_closed())
+        {
+            client
+                .call(target.clone(), "unwatch_space", Map::new())
+                .await
+                .map_err(channel_error)?;
+            if !state.scopes.values().any(|(scope, _)| *scope == target) {
+                client
+                    .set_signal_interest(target, Capability::Pages, false)
+                    .await
+                    .map_err(channel_error)?;
+            } else {
+                // The explicit scope remains passively interested in files.
+                client
+                    .call(
+                        target,
+                        "watch_space",
+                        Map::from_iter([("watchFiles".into(), json!(false))]),
+                    )
+                    .await
+                    .map_err(channel_error)?;
+            }
+        }
+        Ok(Value::Null)
+    }
+
+    fn space_path(&self, target: &RequestAddress) -> Option<String> {
+        match target {
+            RequestAddress::Space {
+                project,
+                space_id: None,
+            } if *project == self.address => Some(self.root.to_string_lossy().into_owned()),
+            RequestAddress::Space {
+                project,
+                space_id: Some(id),
+            } if *project == self.address => self.spaces.lock().unwrap().get(id).cloned(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn relay(self: &Arc<Self>, app: &AppHandle, label: &str) {
+        let mut stop = self.stopped.subscribe();
+        let remote = Arc::clone(self);
+        let current = Arc::clone(self);
+        let app = app.clone();
+        let label = label.to_owned();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => {},
+                _ = remote.relay_signals(move |signal| {
+                    let routes = app.state::<RemoteRoutes>();
+                    // A response from a window's retired route is never delivered.
+                    routes.with_current(&label, &current, || {
+                        app.state::<RuntimeSignals>().deliver_remote(&label, signal);
+                    });
+                }) => {},
+            }
+        });
+    }
+
+    async fn relay_signals(&self, deliver: impl Fn(Value)) {
+        let mut previous: Option<Arc<ChannelClient>> = None;
+        loop {
+            let client = match self.connect(None).await {
+                Ok(client) => client,
+                Err(_) => {
+                    tokio::time::sleep(RECONNECT_INTERVAL).await;
+                    continue;
+                }
+            };
+            if previous
+                .as_ref()
+                .is_some_and(|old| !Arc::ptr_eq(old, &client))
+            {
+                deliver(self.refresh_signal().await);
+            }
+            previous = Some(client.clone());
+            while let Ok(signal) = client.next_signal().await {
+                if let Some(signal) = self.translate(&client, signal).await {
+                    let state = self.state.lock().await;
+                    if self.require_client(&state, &client).is_ok() {
+                        deliver(signal);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn refresh_signal(&self) -> Value {
+        let mut spaces: std::collections::BTreeSet<String> =
+            self.spaces.lock().unwrap().values().cloned().collect();
+        spaces.extend(self.state.lock().await.watches.keys().cloned());
+        json!({
+            "name": "runtime:refresh",
+            "payload": { "projectPath": self.root, "spaces": spaces }
+        })
+    }
+
+    pub(super) async fn translate(
+        &self,
+        client: &ChannelClient,
+        signal: SignalNotification,
+    ) -> Option<Value> {
+        let SignalNotification::Changed {
+            address,
+            name,
+            mut evidence,
+        } = signal
+        else {
+            self.reload_spaces(client).await?;
+            return Some(self.refresh_signal().await);
+        };
+        if let Some(space) = self.space_path(&address) {
+            evidence["space"] = json!(space);
+        } else if address == self.project_target() {
+            match name.as_str() {
+                "space:added" | "space:removed" | "space:status_changed" => {
+                    self.reload_spaces(client).await?;
+                    evidence["projectPath"] = json!(self.root);
+                    if name == "space:added" {
+                        let id = evidence["spaceId"].as_str()?;
+                        evidence["spacePath"] = json!(self.spaces.lock().unwrap().get(id)?);
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            return None;
+        }
+        Some(json!({ "name": name, "payload": evidence }))
+    }
+
+    async fn reload_spaces(&self, client: &ChannelClient) -> Option<()> {
+        let mut spaces = client
+            .call(self.project_target(), "list_spaces", Map::new())
+            .await
+            .ok()?;
+        let state = self.state.lock().await;
+        let active = state
+            .client
+            .as_ref()
+            .filter(|active| std::ptr::eq(active.as_ref(), client))?;
+        self.require_client(&state, active).ok()?;
+        self.install_spaces(&mut spaces).ok()
+    }
+}

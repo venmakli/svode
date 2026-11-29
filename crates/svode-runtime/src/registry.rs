@@ -121,6 +121,17 @@ pub(crate) async fn encode_result<T: serde::Serialize + Send + 'static>(
     }
 }
 
+/// Placement information projected from the same declaration as dispatch.
+#[derive(Clone, Copy)]
+pub struct OperationRouting {
+    pub capability: Capability,
+    pub scope: Scope,
+    pub kind: Kind,
+    pub channel_fields: Option<&'static [&'static str]>,
+    pub relative_fields: &'static [&'static str],
+    pub channel_stream: bool,
+}
+
 // Keep wire names, signatures, classification and dispatch in the same table.
 macro_rules! operations {
     (capability $capability:ident; $(
@@ -207,6 +218,38 @@ macro_rules! operations {
                 })
             }
 
+            // Test-only registries do not need to classify embedded clients.
+            #[cfg_attr(test, allow(dead_code))]
+            pub(crate) fn inspect<T>(
+                self,
+                params: &serde_json::Value,
+                inspect: impl FnOnce($crate::Address<'_>, $crate::OperationRouting) -> T,
+            ) -> Result<T, $crate::RuntimeError> {
+                match self {
+                    $($(
+                        Self::$variant => {
+                            #[derive(serde::Deserialize)]
+                            #[serde(rename_all = "camelCase")]
+                            #[allow(dead_code)]
+                            struct Parameters { $($param: $ty),* }
+                            #[allow(unused_variables)]
+                            let $args = <Parameters as serde::Deserialize>::deserialize(params)
+                                .map_err(|error| $crate::RuntimeError::InvalidParameters {
+                                    message: error.to_string(),
+                                })?;
+                            Ok(inspect($address, $crate::OperationRouting {
+                                capability: self.capability(),
+                                scope: self.scope(),
+                                kind: self.kind(),
+                                channel_fields: $crate::registry::channel_fields!($([$($field),*])?),
+                                relative_fields: &[$($($relative),+)?],
+                                channel_stream: self.uses_channel_stream(),
+                            }))
+                        }
+                    )*)+
+                }
+            }
+
             /// Activities have a platform adapter on embedded IPC and use the
             /// channel's positioned stream controls on a byte connection.
             pub fn uses_channel_stream(self) -> bool {
@@ -291,6 +334,11 @@ macro_rules! is_stream {
     };
 }
 
+macro_rules! channel_fields {
+    ([$($field:literal),*]) => { Some(&[$($field),*]) };
+    () => { None };
+}
+
 macro_rules! channel_bound {
     (positioned) => {
         true
@@ -369,6 +417,21 @@ macro_rules! register_operations {
             Err(RuntimeError::CapabilityUnavailable)
         }
 
+        /// Inspect the target of an existing embedded call before choosing
+        /// the placement that will execute it.
+        pub fn inspect_operation<T>(
+            operation: &str,
+            params: &Value,
+            inspect: impl FnOnce(Address<'_>, OperationRouting) -> T,
+        ) -> Result<T, RuntimeError> {
+            $(
+                if let Some(operation) = $group::Operation::lookup(operation) {
+                    return operation.inspect(params, inspect);
+                }
+            )+
+            Err(RuntimeError::CapabilityUnavailable)
+        }
+
         pub async fn dispatch(
             connection: &Connection,
             host: &(impl $($($group::$host +)+)+ AddressResolver + Sync),
@@ -396,5 +459,6 @@ macro_rules! register_operations {
 }
 
 pub(crate) use {
-    channel_bound, decode_channel, is_stream, operations, register_operations, space_address,
+    channel_bound, channel_fields, decode_channel, is_stream, operations, register_operations,
+    space_address,
 };

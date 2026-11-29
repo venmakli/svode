@@ -152,6 +152,10 @@ export function usePageDetailRefresh(options: PageDetailRefreshOptions) {
 
     const unlisten = listenPageSourceEvents({
       spacePath,
+      onRefresh: () => {
+        void refreshPage().catch(warn);
+        void refreshSchema().catch(warn);
+      },
       onEvent: (eventPath) => {
         if (
           isPageSourceEvent(eventPath, path) ||

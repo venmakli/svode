@@ -1,0 +1,403 @@
+//! Typed channel calls, reconnect admission and mutation recovery.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use svode_agents::identity::SessionKey;
+use svode_core::space_config::SpaceConfig;
+use svode_runtime::channel::{
+    ChannelClient, ChannelError, ClientClass, ClientHello, OperationKey, OperationOutcome,
+    RequestAddress, SUPPORTED_GENERATIONS,
+};
+use svode_runtime::local::{OwnerIdentity, Placement};
+use svode_runtime::stream::Stream;
+use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, RuntimeError, Scope};
+
+use crate::AppError;
+
+use super::{RemoteProject, channel_error, decode, remote_open_error};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
+const OUTCOME_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl RemoteProject {
+    pub(crate) async fn config(&self) -> Result<SpaceConfig, AppError> {
+        let client = self.connect(None).await.map_err(remote_open_error)?;
+        let config = client
+            .call(self.root_target(), "get_space_config", Map::new())
+            .await
+            .map_err(|error| remote_open_error(channel_error(error)))?;
+        decode(config).map_err(remote_open_error)
+    }
+
+    async fn owner(&self) -> Result<OwnerIdentity, RuntimeError> {
+        let owner = self.owner.clone();
+        let path = self.canonical.clone();
+        let evidence = tokio::task::spawn_blocking(move || owner.project_owner(&path))
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?
+            .map_err(|error| {
+                tracing::debug!(%error, "failed to verify separate project owner");
+                RuntimeError::RuntimeUnavailable
+            })?;
+        evidence
+            .filter(|owner| owner.placement == Placement::Standalone)
+            .ok_or(RuntimeError::RuntimeUnavailable)
+    }
+
+    pub(super) async fn connect(
+        &self,
+        expected: Option<OwnerIdentity>,
+    ) -> Result<Arc<ChannelClient>, RuntimeError> {
+        self.live()?;
+        let mut state = self.state.lock().await;
+        if let Some(client) = state.client.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(client.clone());
+        }
+        let owner = self.owner().await?;
+        if expected.is_some_and(|expected| expected != owner) {
+            return Err(RuntimeError::RuntimeRestarted);
+        }
+        let client = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let socket = svode_runtime::local::connect(self.identity.config_dir())
+                .await
+                .map_err(|error| {
+                    tracing::debug!(%error, "separate runtime socket unavailable");
+                    RuntimeError::RuntimeUnavailable
+                })?;
+            ChannelClient::connect(
+                socket,
+                ClientHello {
+                    client_class: ClientClass::Desktop,
+                    build: env!("CARGO_PKG_VERSION").into(),
+                    generations: SUPPORTED_GENERATIONS,
+                },
+            )
+            .await
+            .map_err(channel_error)
+        })
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+        let hello = client.hello();
+        if hello.machine.id != self.address.machine_id
+            || hello.caller != self.identity.identity().owner()
+            || hello.projection != Projection::Interface
+            || hello.instance_id != owner.instance_id
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let project_target = self.project_target();
+        if !hello.capabilities.contains(&Capability::ProjectDetails) {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        // Membership changes can race this first read.
+        client
+            .set_signal_interest(project_target.clone(), Capability::ProjectDetails, true)
+            .await
+            .map_err(channel_error)?;
+        let mut spaces = client
+            .call(project_target, "list_spaces", Map::new())
+            .await
+            .map_err(channel_error)?;
+        self.install_spaces(&mut spaces)?;
+        if self.owner().await? != owner {
+            return Err(RuntimeError::RuntimeRestarted);
+        }
+
+        for (target, capability) in state.scopes.values() {
+            let result = client
+                .set_signal_interest(target.clone(), *capability, true)
+                .await;
+            tolerate_gone_space(result)?;
+        }
+        for (target, watch_files) in state.watches.values() {
+            let result = client
+                .set_signal_interest(target.clone(), Capability::Pages, true)
+                .await;
+            tolerate_gone_space(result)?;
+            let result = client
+                .call(
+                    target.clone(),
+                    "watch_space",
+                    Map::from_iter([("watchFiles".into(), json!(watch_files))]),
+                )
+                .await
+                .map(|_| ());
+            tolerate_gone_space(result)?;
+        }
+        for runtime_id in state.catalogs.values_mut() {
+            let replacement = client
+                .call(
+                    RequestAddress::Host,
+                    "agent_sessions_hold_catalog",
+                    Map::new(),
+                )
+                .await
+                .map_err(channel_error)?;
+            *runtime_id = decode(replacement)?;
+        }
+        self.live()?;
+        state.drafts.clear();
+        let client = Arc::new(client);
+        state.client = Some(client.clone());
+        Ok(client)
+    }
+
+    fn target(&self, address: Address<'_>, scope: Scope) -> Result<RequestAddress, RuntimeError> {
+        match address {
+            Address::Host if scope == Scope::Project => Ok(self.project_target()),
+            Address::Host => Ok(RequestAddress::Host),
+            Address::Project(project) if self.is_root(Path::new(project)) => {
+                Ok(self.project_target())
+            }
+            Address::Space { space, project } | Address::SpaceConfig { space, project } => {
+                if project.is_some_and(|p| !p.is_empty() && !self.is_root(Path::new(p))) {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                self.space_target(Path::new(space))
+            }
+            Address::AgentWorkdir(path) => self.space_target(path),
+            Address::ReleaseSpace(Some(space)) => self.space_target(Path::new(space)),
+            Address::DocumentPair { source, target } => {
+                self.relative(Path::new(source))?;
+                self.relative(Path::new(target))?;
+                Ok(self.project_target())
+            }
+            _ => Err(RuntimeError::AddressDenied),
+        }
+    }
+
+    pub(in crate::runtime) async fn call(
+        self: &Arc<Self>,
+        operation: &str,
+        params: Value,
+        stream: Option<Stream>,
+    ) -> Result<Value, RuntimeError> {
+        if operation == "unwatch_space" {
+            let space = params
+                .get("space")
+                .and_then(Value::as_str)
+                .ok_or(RuntimeError::AddressDenied)?;
+            return self.unwatch_space(Path::new(space)).await;
+        }
+        let (declaration, target) =
+            svode_runtime::inspect_operation(operation, &params, |address, declaration| {
+                let target = if declaration.channel_fields.is_none() && !declaration.channel_stream
+                {
+                    Err(RuntimeError::CapabilityUnavailable)
+                } else {
+                    self.target(address, declaration.scope)
+                };
+                (declaration, target)
+            })?;
+        let target = target?;
+        let Value::Object(mut params) = params else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        let mut stop = self.stopped.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+            result = self.dispatch(operation, declaration, target, &mut params, stream) => result,
+        }
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        operation: &str,
+        declaration: OperationRouting,
+        target: RequestAddress,
+        params: &mut Map<String, Value>,
+        stream: Option<Stream>,
+    ) -> Result<Value, RuntimeError> {
+        if declaration.channel_stream {
+            return self.activity(operation, params, stream).await;
+        }
+        for field in declaration.channel_fields.unwrap_or_default() {
+            params.remove(*field);
+        }
+        for field in declaration.relative_fields {
+            let value = params.get_mut(*field).ok_or(RuntimeError::AddressDenied)?;
+            *value = self.relative_value(value)?;
+        }
+        if let Some(parts) = params.get_mut("prompt").and_then(Value::as_array_mut) {
+            for part in parts {
+                if part["kind"] == "file" || part["type"] == "file" {
+                    part["path"] = self.relative_value(&part["path"])?;
+                }
+            }
+        }
+        match operation {
+            "watch_space" => return self.watch_space(target, std::mem::take(params)).await,
+            "agent_sessions_hold_catalog"
+            | "agent_sessions_release_catalog"
+            | "agent_runtime_hold_draft"
+            | "agent_runtime_release_draft" => {
+                return self
+                    .agent_hold(operation, target, std::mem::take(params))
+                    .await;
+            }
+            _ => {}
+        }
+
+        let client = self.connect(None).await?;
+        if !client
+            .hello()
+            .capabilities
+            .contains(&declaration.capability)
+        {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+
+        if operation == "agent_runtime_start_session" {
+            let state = self.state.lock().await;
+            self.require_client(&state, &client)?;
+            if let Some(hold) = params.get_mut("hold") {
+                *hold = json!(hold.as_u64().and_then(|id| state.drafts.get(&id)));
+            }
+        }
+
+        let key = (declaration.kind == Kind::Create).then(|| client.operation_key());
+        let request = std::mem::take(params);
+        // Only a CAS write needs its input after an interrupted delivery.
+        let recovery = (operation == "write_page_body").then(|| request.clone());
+        let opened_id = request
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let reply = match key {
+            Some(key) => {
+                client
+                    .call_keyed(target.clone(), operation, request, key)
+                    .await
+            }
+            None => client.call(target.clone(), operation, request).await,
+        };
+        let value = match reply {
+            Ok(mut value) => {
+                let state = self.state.lock().await;
+                self.require_client(&state, &client)?;
+                if operation == "list_spaces" {
+                    self.install_spaces(&mut value)?;
+                }
+                value
+            }
+            Err(ChannelError::Operation(error)) => {
+                let state = self.state.lock().await;
+                self.require_client(&state, &client)?;
+                return Err(error);
+            }
+            Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
+                match (key, recovery, declaration.kind) {
+                    (Some(key), _, _) => self.recover_key(target, operation, key).await?,
+                    (None, Some(request), _) => self.recover_body(target, request).await?,
+                    (_, _, Kind::Read | Kind::Subscription) => {
+                        return Err(RuntimeError::RuntimeUnavailable);
+                    }
+                    _ => return Err(RuntimeError::OperationOutcomeUnknown),
+                }
+            }
+            Err(error) => return Err(channel_error(error)),
+        };
+        if let Some(session_id) = opened_id.or_else(|| {
+            value
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }) && let Ok(session) = decode::<SessionKey>(value["session"].clone())
+        {
+            self.state.lock().await.sessions.insert(session, session_id);
+        }
+        Ok(value)
+    }
+
+    fn relative_value(&self, path: &Value) -> Result<Value, RuntimeError> {
+        let path = Path::new(path.as_str().ok_or(RuntimeError::AddressDenied)?);
+        let relative = self.relative(path)?;
+        Ok(json!(relative.to_str().ok_or(RuntimeError::AddressDenied)?))
+    }
+
+    pub(super) async fn recover_key(
+        &self,
+        target: RequestAddress,
+        operation: &str,
+        key: OperationKey,
+    ) -> Result<Value, RuntimeError> {
+        tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            loop {
+                if let Ok(client) = self.connect(None).await {
+                    if client.hello().instance_id != key.instance_id {
+                        return Err(RuntimeError::OperationOutcomeUnknown);
+                    }
+                    match client
+                        .operation_outcome(target.clone(), operation, key)
+                        .await
+                    {
+                        Ok(OperationOutcome::Completed { value }) => return Ok(value),
+                        Ok(OperationOutcome::Failed { error }) => return Err(error),
+                        Ok(OperationOutcome::Unknown) => {
+                            return Err(RuntimeError::OperationOutcomeUnknown);
+                        }
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(RECONNECT_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or(Err(RuntimeError::OperationOutcomeUnknown))
+    }
+
+    pub(super) async fn recover_body(
+        &self,
+        target: RequestAddress,
+        request: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            loop {
+                if let Ok(client) = self.connect(None).await {
+                    let path = request
+                        .get("path")
+                        .ok_or(RuntimeError::OperationOutcomeUnknown)?;
+                    if let Ok(current) = client
+                        .call(
+                            target.clone(),
+                            "read_page",
+                            Map::from_iter([("path".into(), path.clone())]),
+                        )
+                        .await
+                    {
+                        // The read proves the current body and revision. It cannot
+                        // prove a rename, backlink rewrite, or the write's nonce.
+                        let body = request.get("content");
+                        let version = current.get("source_version").and_then(Value::as_str);
+                        if body.is_some()
+                            && current.get("body") == body
+                            && version.is_some()
+                            && current.get("source_version") != request.get("sourceVersion")
+                        {
+                            return Ok(json!({
+                                "new_path": null, "modified_files": [], "modified_sources": [],
+                                "source_version": version, "write_nonce": "",
+                            }));
+                        }
+                        return Err(RuntimeError::OperationOutcomeUnknown);
+                    }
+                }
+                tokio::time::sleep(RECONNECT_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or(Err(RuntimeError::OperationOutcomeUnknown))
+    }
+}
+
+fn tolerate_gone_space(result: Result<(), ChannelError>) -> Result<(), RuntimeError> {
+    match result {
+        Ok(()) | Err(ChannelError::Operation(RuntimeError::AddressDenied)) => Ok(()),
+        Err(error) => Err(channel_error(error)),
+    }
+}

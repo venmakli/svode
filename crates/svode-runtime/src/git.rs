@@ -287,7 +287,7 @@ operations! {
         SubscribeGitTransfer => subscribe_git_transfer(project_path: String)
           -> u64, AppError; Project, Subscription; |p| Address::Project(&p.project_path);
         UnsubscribeGitTransfer => unsubscribe_git_transfer(subscription_id: u64)
-          -> (), AppError; Project, Subscription; |_p| Address::ReleaseSpace;
+          -> (), AppError; Project, Subscription; |_p| Address::ReleaseSpace(None);
     }
     trait GitOperations {
         GitCheckAvailability => git_check_availability()

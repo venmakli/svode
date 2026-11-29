@@ -128,7 +128,13 @@ type VariablesChangeSignal =
       portableChanged: boolean;
     };
 
+export interface RuntimeRefreshSignal {
+  name: "runtime:refresh";
+  payload: { projectPath: string; spaces: string[] };
+}
+
 type RuntimeSignal =
+  | RuntimeRefreshSignal
   | { name: "app-settings:variables-changed"; payload: VariablesChangeSignal }
   | { name: "navigation:changed"; payload: { projectPath: string } }
   | { name: "mcp:status-changed"; payload: null }
@@ -399,4 +405,23 @@ export function listenScopedSignal(
   listener: SignalListener,
 ) {
   return runtimeSignals().listenScoped(scope, listener);
+}
+
+
+export function listenRuntimeRefresh(
+  handler: (refresh: RuntimeRefreshSignal["payload"]) => void,
+): Promise<() => void> {
+  return runtimeSignals().listen((signal) => {
+    if (signal.name === "runtime:refresh") handler(signal.payload);
+  });
+}
+
+
+export function listenRuntimeSpaceRefresh(
+  spacePath: string,
+  refresh: () => void,
+): Promise<() => void> {
+  return listenRuntimeRefresh(({ projectPath, spaces }) => {
+    if (spacePath === projectPath || spaces.includes(spacePath)) refresh();
+  });
 }

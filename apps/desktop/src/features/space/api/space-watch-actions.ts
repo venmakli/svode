@@ -9,8 +9,8 @@ import {
   listenContentRelocation,
   listenProjectSpacesChanged,
   type ContentRelocationEventDto,
-  type ProjectSpacesChangedEventDto,
 } from "@/platform/space/space-events-api";
+import { listenRuntimeRefresh } from "@/platform/runtime/signals";
 import type {
   SpaceDirtyEvent,
   SpaceFileEvent,
@@ -59,9 +59,9 @@ export function listenAgentContentRelocation(
 
 export function listenProjectSpaceChanges(
   projectPath: string,
-  handler: (event: ProjectSpacesChangedEventDto) => void,
+  handler: () => void,
 ): Promise<() => void> {
-  return listenProjectSpacesChanged(projectPath, (signal) =>
-    handler(signal.payload),
-  );
+  return listenProjectSpacesChanged(projectPath, handler);
 }
+
+export const listenWatchedSpaceRefresh = listenRuntimeRefresh;

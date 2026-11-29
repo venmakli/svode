@@ -40,16 +40,37 @@ pub(crate) async fn claim_project(
 ) -> Result<ProjectClaim, AppError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        require_embedded_project(app, project)?;
         let state = app.state::<crate::runtime::identity::EmbeddedHost>();
         let owner = state.local_owner().await?.clone();
         let path = project.to_path_buf();
-        crate::commands::blocking(move || Ok(owner.claim_project(&path)?)).await
+        let app = app.clone();
+        crate::commands::blocking(move || {
+            let canonical = std::fs::canonicalize(&path)?;
+            require_embedded_project(&app, &canonical)?;
+            Ok(owner.claim_project(&canonical)?)
+        })
+        .await
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (app, project);
         Ok(ProjectClaim)
     }
+}
+
+/// Reject embedded project work while a window is using the separate owner,
+/// including the interval after that process releases its lock.
+pub(crate) fn require_embedded_project(_app: &AppHandle, _path: &Path) -> Result<(), AppError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(routes) = _app.try_state::<crate::runtime::remote::RemoteRoutes>()
+        && routes.separate(_path)
+    {
+        return Err(AppError::General(
+            "The project is served by the separate runtime".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve the owning registered project for work that can outlive its window.
@@ -59,6 +80,7 @@ pub(crate) async fn claim_workdir(
 ) -> Result<Option<ProjectClaim>, AppError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        require_embedded_project(app, cwd)?;
         if let Some(root) = app.state::<ProjectRuntimeState>().project_for_path(cwd) {
             return claim_project(app, &root).await.map(Some);
         }
@@ -69,6 +91,7 @@ pub(crate) async fn claim_workdir(
             .app_config_dir()
             .map_err(|error| AppError::General(error.to_string()))?;
         let cwd = cwd.to_path_buf();
+        let app = app.clone();
         crate::commands::blocking(move || {
             let cwd = std::fs::canonicalize(&cwd).map_err(|_| {
                 AppError::PathNotAccessible(svode_core::system_path::user_facing_path(&cwd))
@@ -81,7 +104,10 @@ pub(crate) async fn claim_workdir(
                 .filter(|root| cwd.starts_with(root))
                 .max_by_key(|root| root.components().count());
             project
-                .map(|root| owner.claim_project(&root).map_err(AppError::from))
+                .map(|root| {
+                    require_embedded_project(&app, &root)?;
+                    Ok(owner.claim_project(&root)?)
+                })
                 .transpose()
         })
         .await

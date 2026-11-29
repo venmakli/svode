@@ -6,6 +6,7 @@ import {
   listenToEditorFileChanged,
   listenToEditorFileCreated,
   listenToEditorFileDeleted,
+  listenToEditorSourceRefresh,
   reindexEditorProject,
 } from "../api/editor-file-watch-api";
 
@@ -114,6 +115,10 @@ export function useFileWatcher({
       if (event.path !== activeDocRef.current || isOwnChange(event)) return;
       onActiveDocumentChanged(event.path);
     }, spacePath).then(trackUnlisten);
+
+    listenToEditorSourceRefresh(spacePath, () => {
+      if (activeDocRef.current) onActiveDocumentChanged(activeDocRef.current);
+    }).then(trackUnlisten);
 
     return () => {
       disposed = true;

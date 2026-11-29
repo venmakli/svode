@@ -104,6 +104,14 @@ impl ChannelClient {
         (&mut self.driver).await.map_err(|_| ChannelError::Closed)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.link.is_closed()
+    }
+
+    pub fn disconnect(&self) {
+        self.link.close();
+    }
+
     pub fn hello(&self) -> &ServerHello {
         &self.hello
     }

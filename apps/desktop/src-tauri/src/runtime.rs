@@ -43,6 +43,8 @@ const CAPABILITIES: &[Capability] = &[
 
 mod git_transfer;
 pub(crate) mod identity;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod remote;
 
 pub(crate) struct LocalRuntime<'a> {
     pub(crate) app: &'a AppHandle,
@@ -217,7 +219,7 @@ impl AddressResolver for LocalRuntime<'_> {
                 }
             }
             // Releasing interest stays valid after a Space's runtime closes.
-            Address::ReleaseSpace | Address::AgentWorkdir(_) | Address::Host => {}
+            Address::ReleaseSpace(_) | Address::AgentWorkdir(_) | Address::Host => {}
         }
         Ok(())
     }
@@ -318,6 +320,24 @@ pub(crate) async fn runtime_request(
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(remote) = remote_call_route(app, window_label, &operation, &params)? {
+                if matches!(operation.as_str(), "watch_space" | "unwatch_space")
+                    && connection_id
+                        .and_then(|id| signals.subscriber(label, id))
+                        .is_none()
+                {
+                    return Err(AppError::General("Runtime signal channel is closed".into()).into());
+                }
+                let result = remote.call(&operation, params, stream).await;
+                if !app
+                    .state::<remote::RemoteRoutes>()
+                    .current(window_label, &remote)
+                {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
+                return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
+            }
             svode_runtime::dispatch(
                 &host.embedded_connection(),
                 &LocalRuntime {
@@ -338,6 +358,22 @@ pub(crate) async fn runtime_request(
             let subscriber = connection_id
                 .and_then(|id| signals.subscriber(label, id))
                 .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(remote) = app
+                .state::<remote::RemoteRoutes>()
+                .window(window_label)
+                .filter(|remote| remote.matches_scope(&scope))
+            {
+                remote.set_interest(scope, enabled).await?;
+                return Ok(Response::new(InvokeResponseBody::Json("null".into())));
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if app
+                .state::<remote::RemoteRoutes>()
+                .separate_address(&scope.address())
+            {
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
             if enabled {
                 LocalRuntime {
                     app,
@@ -365,10 +401,30 @@ pub(crate) async fn runtime_request(
     Ok(Response::new(InvokeResponseBody::Json(body)))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_call_route(
+    app: &AppHandle,
+    window: &str,
+    operation: &str,
+    params: &serde_json::Value,
+) -> Result<Option<Arc<remote::RemoteProject>>, RuntimeError> {
+    let routes = app.state::<remote::RemoteRoutes>();
+    if !routes.may_route(window, params) {
+        return Ok(None);
+    }
+    svode_runtime::inspect_operation(operation, params, |address, operation| {
+        routes.for_call(window, &address, operation)
+    })?
+}
+
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct RuntimeSignals {
     subscriptions: SignalSubscriptions,
     git_transfers: svode_runtime::git::service::GitTransfers,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    channels: std::sync::Mutex<
+        std::collections::HashMap<String, Channel<tauri::ipc::InvokeResponseBody>>,
+    >,
 }
 
 impl RuntimeSignals {
@@ -376,15 +432,24 @@ impl RuntimeSignals {
         Self {
             subscriptions: Default::default(),
             git_transfers,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            channels: Default::default(),
         }
     }
 
-    fn connect(&self, label: &str, channel: Channel<Signal>) -> u64 {
+    fn connect(&self, label: &str, channel: Channel<InvokeResponseBody>) -> u64 {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.channels
+            .lock()
+            .unwrap()
+            .insert(label.to_owned(), channel.clone());
         let executor = tauri::async_runtime::handle();
         let (id, previous) = self
             .subscriptions
             .connect(executor.inner(), label, move |signal| {
-                if let Err(error) = channel.send(signal.clone()) {
+                if let Ok(body) = serde_json::to_string(signal)
+                    && let Err(error) = channel.send(InvokeResponseBody::Json(body))
+                {
                     tracing::debug!("runtime signal receiver is unavailable: {error}");
                 }
             });
@@ -396,7 +461,17 @@ impl RuntimeSignals {
         self.subscriptions.subscriber(label, id)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn deliver_remote(&self, label: &str, signal: serde_json::Value) {
+        let channel = self.channels.lock().unwrap().get(label).cloned();
+        if let Some(channel) = channel {
+            let _ = channel.send(InvokeResponseBody::Json(signal.to_string()));
+        }
+    }
+
     pub(crate) fn release(&self, label: &str) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.channels.lock().unwrap().remove(label);
         let executor = tauri::async_runtime::handle();
         self.release_transfers(self.subscriptions.disconnect(executor.inner(), label));
     }

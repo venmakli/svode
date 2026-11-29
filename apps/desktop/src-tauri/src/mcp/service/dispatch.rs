@@ -42,6 +42,19 @@ pub async fn call_tool_with_context(
     let target = request_context
         .as_ref()
         .map(|context| request_target(context, routine_caller));
+    let _claim = if let Some(target) = &target {
+        match crate::project_runtime::claim_project(&app, Path::new(&target.project_path)).await {
+            Ok(claim) => Some(claim),
+            Err(error) => {
+                return ToolCallResult::business_error(ToolError::new(
+                    "RUNTIME_UNAVAILABLE",
+                    error.to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let host = DesktopMcpHost::for_caller(app, context_override);
     if let Some(target) = &target {
         host.session

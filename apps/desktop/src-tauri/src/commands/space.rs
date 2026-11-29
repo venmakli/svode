@@ -257,25 +257,54 @@ async fn enter_project(
     entry: ProjectEntry,
     request: ProjectWindowRequest<svode_runtime::navigation::NavigationItem>,
 ) -> Result<EnterProjectResult, AppError> {
-    let id = sp_ref.id;
     let project_path = PathBuf::from(&sp_ref.path);
-    // A missing project fails before it is prepared or bound; one whose config
-    // cannot be read opens under its folder name.
-    project::read_registered_config(&project_path)?;
-
+    let id = &sp_ref.id;
     let mut opening_claim = None;
-    let binding = match crate::app_windows::window_binding(app, window_label, &id) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut incoming_config = None;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let incoming_config = None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut remote = None;
+    let binding = match crate::app_windows::window_binding(app, window_label, id) {
         WindowBinding::OtherWindow(owner) => {
             crate::app_windows::hand_off_to_project_window(app, &owner, &request)?;
             return Ok(EnterProjectResult::OtherWindow);
         }
         WindowBinding::Unchanged => {
-            crate::app_windows::bind_window_project(app, window_label, &id, entry.view())
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(remote) = routes.window(window_label) {
+                incoming_config = Some((remote.config().await?, None));
+            }
+            crate::app_windows::bind_window_project(app, window_label, id, entry.view())
         }
         WindowBinding::Bound { .. } => {
-            opening_claim = Some(crate::project_runtime::claim_project(app, &project_path).await?);
-            prepare_project(app, git_state, autocommit, &project_path).await?;
-            crate::app_windows::bind_window_project(app, window_label, &id, entry.view())
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            match crate::runtime::remote::open(app, &sp_ref).await? {
+                crate::runtime::remote::Opening::Embedded(claim) => opening_claim = Some(claim),
+                crate::runtime::remote::Opening::Remote(connection) => {
+                    incoming_config = Some((connection.config().await?, None));
+                    remote = Some(connection);
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                opening_claim =
+                    Some(crate::project_runtime::claim_project(app, &project_path).await?);
+            }
+            if opening_claim.is_some() {
+                // Check the source before preparing the embedded project.
+                project::read_registered_config(&project_path)?;
+                prepare_project(app, git_state, autocommit, &project_path).await?;
+            }
+            if app.get_webview_window(window_label).is_none() {
+                return Err(AppError::General(
+                    "The project window closed during opening".into(),
+                ));
+            }
+            crate::app_windows::bind_window_project(app, window_label, id, entry.view())
         }
     };
     if let WindowBinding::OtherWindow(owner) = binding {
@@ -283,12 +312,20 @@ async fn enter_project(
         return Ok(EnterProjectResult::OtherWindow);
     }
 
-    // Open root + every ready child-space pool, spawn full_reindex per pool
-    // (under reindex lock + bounded concurrency). Failure is logged but does
-    // not block project open — the user can always trigger a manual reindex
-    // later. Initial state is not a transit, so no `space:status_changed`
-    // emit is needed: the cache snapshot during open_project covers it.
-    // A window that already serves the project keeps its runtime running.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if matches!(binding, WindowBinding::Bound { .. }) {
+        if let Some(remote) = remote {
+            app.state::<crate::mcp::active::ActiveProjectState>()
+                .clear_window(window_label);
+            routes.bind(window_label, remote.clone());
+            remote.relay(app, window_label);
+            crate::app_windows::stop_runtime_unless_served(app, id);
+        } else {
+            routes.explicit_embedded(&project_path);
+        }
+    }
+
+    // Open only the stores for an embedded project.
     if let (WindowBinding::Bound { .. }, Some(claim)) = (binding, opening_claim) {
         match project_runtime
             .open_project(app, &project_path, claim)
@@ -297,7 +334,7 @@ async fn enter_project(
             Ok(()) => {}
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Err(error @ AppError::LocalOwnership(_)) => {
-                crate::app_windows::release_project_window(app, &id);
+                crate::app_windows::release_project_window(app, id);
                 return Err(error);
             }
             Err(error) => tracing::warn!(
@@ -305,16 +342,20 @@ async fn enter_project(
                 project_path.display()
             ),
         }
-        crate::app_windows::stop_runtime_unless_served(app, &id);
+        crate::app_windows::stop_runtime_unless_served(app, id);
     }
 
     if entry.records_open() {
-        registry::set_last_active(config_dir, &id)?;
-        registry::touch_last_opened(config_dir, &id)?;
+        registry::set_last_active(config_dir, id)?;
+        registry::touch_last_opened(config_dir, id)?;
         refresh_recent_projects_menu(app);
     }
 
-    let (cfg, config_unreadable) = project::read_registered_config(&project_path)?;
+    let (cfg, config_unreadable) = match incoming_config {
+        Some(config) => config,
+        None => project::read_registered_config(&project_path)?,
+    };
+    let id = sp_ref.id;
     let project = root_project_info(
         id,
         &project_path,
@@ -508,6 +549,20 @@ impl ProjectOperations for LocalRuntime<'_> {
                 sp_path,
             )));
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some((entry, remote)) =
+            crate::runtime::remote::existing_folder(&app, sp_path).await?
+        {
+            let config = remote.config().await?;
+            return Ok(root_project_info(
+                entry.id,
+                Path::new(&entry.path),
+                &config,
+                entry.last_opened,
+                None,
+            ));
+        }
+
         let _opening_claim = crate::project_runtime::claim_project(&app, sp_path).await?;
 
         // Track whether `.svode/` was present before we touched the folder —

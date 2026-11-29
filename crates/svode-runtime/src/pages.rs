@@ -156,7 +156,7 @@ operations! {
           -> (), AppError; Space, Subscription; |p| space_address!(p);
           @channel ["space" => space_path];
         UnwatchSpace => unwatch_space(space: String)
-          -> (), AppError; Space, Subscription; |p| Address::ReleaseSpace;
+          -> (), AppError; Space, Subscription; |p| Address::ReleaseSpace(Some(&p.space));
           @channel ["space" => space_path];
     }
 }

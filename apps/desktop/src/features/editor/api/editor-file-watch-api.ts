@@ -4,6 +4,7 @@ import {
   listenFileDeleted,
   type FileEventDto,
 } from "@/platform/filesystem/file-events-api";
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import { reindexProject } from "@/platform/space/space-api";
 
 export type EditorFileEvent = FileEventDto;
@@ -34,3 +35,6 @@ export function listenToEditorFileCreated(
 export function reindexEditorProject(projectPath: string): Promise<void> {
   return reindexProject(projectPath);
 }
+
+
+export const listenToEditorSourceRefresh = listenRuntimeSpaceRefresh;

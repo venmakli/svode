@@ -346,7 +346,7 @@ impl ResolvedAddress {
             (Self::Project(expected), Address::DocumentPair { source, target }) => {
                 Path::new(source).starts_with(expected) && Path::new(target).starts_with(expected)
             }
-            (Self::Space { .. }, Address::ReleaseSpace) => true,
+            (Self::Space { .. }, Address::ReleaseSpace(_)) => true,
             (Self::Space { space, .. }, Address::AgentWorkdir(cwd)) => space == cwd,
             (
                 Self::Space { project, space },
