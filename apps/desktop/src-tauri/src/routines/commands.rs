@@ -523,7 +523,7 @@ mod tests {
 
         let Some(EventDispatchPreflight::UpdateProperties { mutation_paths }) =
             event_dispatch_preflight(
-                &crate::agent_setup::AgentSetupState::new(
+                &svode_agents::host::AgentSetupHost::new(
                     &temp.path().join("data"),
                     temp.path().join("config"),
                 ),

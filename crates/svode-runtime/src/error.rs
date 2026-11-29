@@ -133,6 +133,20 @@ impl From<svode_agents::custom::CustomAgentError> for AppError {
     }
 }
 
+impl From<svode_agents::host::AgentSetupError> for AppError {
+    fn from(error: svode_agents::host::AgentSetupError) -> Self {
+        use svode_agents::host::AgentSetupError;
+        match error {
+            AgentSetupError::HomeUnavailable => Self::PathNotAccessible(error.to_string()),
+            AgentSetupError::InvalidConfig(message) => Self::General(message),
+            AgentSetupError::Io(error) => Self::Io(error),
+            AgentSetupError::Serde(error) => Self::Serde(error),
+            AgentSetupError::CustomAgent(error) => error.into(),
+            AgentSetupError::Adapter(error) => error.into(),
+        }
+    }
+}
+
 impl From<svode_core::agent_context::AgentContextError> for AppError {
     fn from(error: svode_core::agent_context::AgentContextError) -> Self {
         match error {

@@ -7,23 +7,23 @@ static SESSION: LazyLock<Arc<ProcessPath>> = LazyLock::new(Arc::default);
 
 /// A session snapshot for direct child processes; never mutates the host environment.
 #[derive(Default)]
-pub(crate) struct ProcessPath {
+pub struct ProcessPath {
     path: OnceCell<Option<OsString>>,
 }
 
 impl ProcessPath {
-    /// The snapshot shared by every child process of this app session, so the
+    /// The snapshot shared by every child process of this host process, so the
     /// login shell is read once. A GUI launch inherits only the launchd PATH.
-    pub(crate) fn session() -> Arc<Self> {
+    pub fn session() -> Arc<Self> {
         Arc::clone(&SESSION)
     }
 
-    pub(crate) async fn get(&self) -> Option<&OsStr> {
+    pub async fn get(&self) -> Option<&OsStr> {
         self.path.get_or_init(discover).await.as_deref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn fixed(path: Option<OsString>) -> Self {
+    /// A supplied PATH snapshot, with no login shell probe.
+    pub fn fixed(path: Option<OsString>) -> Self {
         Self {
             path: OnceCell::new_with(Some(path)),
         }

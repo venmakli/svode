@@ -504,7 +504,7 @@ impl DeviceAgentIdentityOperations for LocalRuntime<'_> {
     /// Labels of the registry agents and of this device's custom agents, by
     /// agent id.
     async fn agent_adapters_list_identities(&self) -> Result<Vec<AgentLabel>, AppError> {
-        let setup = self.app.state::<crate::agent_setup::AgentSetupState>();
+        let setup = self.app.state::<svode_agents::host::AgentSetupHost>();
         Ok(agent_labels(
             AgentAdapterRegistry.identities(),
             setup.custom_agents(),

@@ -1,8 +1,10 @@
 use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Stdio;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
-pub(crate) fn login_shell() -> String {
+pub fn login_shell() -> String {
     select_login_shell(std::env::var("SHELL").ok().as_deref(), |command| {
         if Path::new(command).is_absolute() {
             Path::new(command).is_file()
@@ -14,7 +16,8 @@ pub(crate) fn login_shell() -> String {
 
 /// Stdout of a short shell script, at most `max_bytes`, within `deadline`;
 /// the shell is killed when it hangs, fails or prints too much.
-pub(crate) async fn read_output(
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn read_output(
     mut command: tokio::process::Command,
     deadline: Duration,
     max_bytes: u64,
@@ -52,7 +55,7 @@ pub(crate) async fn read_output(
     result
 }
 
-pub(crate) fn select_login_shell(env_shell: Option<&str>, exists: impl Fn(&str) -> bool) -> String {
+fn select_login_shell(env_shell: Option<&str>, exists: impl Fn(&str) -> bool) -> String {
     if let Some(shell) = env_shell.filter(|shell| !shell.trim().is_empty() && exists(shell)) {
         return shell.to_string();
     }

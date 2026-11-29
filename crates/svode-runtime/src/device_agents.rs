@@ -1,7 +1,7 @@
-use serde::Serialize;
 use svode_agents::AgentCheck;
-use svode_agents::adapters::{AgentSetup, ChatOffer, LaunchUnavailable};
+use svode_agents::adapters::AgentSetup;
 use svode_agents::custom::{CustomAgentDefinition, CustomAgentSetup};
+use svode_agents::host::ChatAgents;
 use svode_core::agent_adapters::{AgentAdapterKind, AgentId, CustomAgentId};
 use svode_core::default_agent::DefaultAgent;
 
@@ -39,34 +39,6 @@ operations! {
         ListIdentities => agent_adapters_list_identities()
             -> Vec<AgentLabel>, AppError; Host, Read; |_p| Address::Host;
     }
-}
-
-/// One agent a new session offers for chat.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatAgent {
-    pub agent: String,
-    pub name: String,
-    pub offer: ChatOffer,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatAgents {
-    /// In the order of the agent settings: registry agents, then custom
-    /// agents in the order the user added them.
-    pub agents: Vec<ChatAgent>,
-    /// The agents the chat leaves out, in the same order, with why: only
-    /// the Agents collection reads them, for its readiness (DF-308).
-    pub unoffered: Vec<UnofferedChatAgent>,
-}
-
-/// An agent a new session does not offer, and why.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnofferedChatAgent {
-    pub agent: String,
-    pub reason: LaunchUnavailable,
 }
 
 /// An agent's id and the name every surface labels it with.

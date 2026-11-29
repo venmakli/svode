@@ -151,11 +151,11 @@ pub fn run() {
                 git_host,
             ));
             app.manage(service);
-            let agent_setup = agent_setup::AgentSetupState::new(
+            let agent_setup = svode_agents::host::AgentSetupHost::new(
                 &app.path().app_data_dir()?,
                 app.path().app_config_dir()?,
             );
-            agent_setup.publish_enabled_changes(app.handle().clone());
+            agent_setup::publish_enabled_changes(app.handle().clone(), &agent_setup);
             if let Err(error) = agent_setup.seed_default_agent() {
                 tracing::warn!("the initial default agent was not stored: {error}");
             }

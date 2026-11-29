@@ -9,7 +9,6 @@ use crate::runtime::LocalRuntime;
 use svode_runtime::agent_context::AgentContextOperations;
 
 use super::state::AgentContextState;
-use crate::agent_setup::AgentSetupState;
 use crate::document::source::{
     DocumentSourceDescriptor, DocumentSourceError, inspect_local_document_source,
     read_local_document_source,
@@ -17,7 +16,8 @@ use crate::document::source::{
 use crate::media::MediaSourceState;
 use crate::media::commands::{MediaSourceSessionDescriptor, issue_local_media_source};
 use crate::media::source::MediaSourceError;
-use crate::process::login_env::LoginEnvironment;
+use svode_agents::environment::LoginEnvironment;
+use svode_agents::host::AgentSetupHost;
 use svode_core::agent_context::model::{AgentContextSnapshot, MarkdownPreview};
 use svode_core::agent_context::scanner;
 use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind, SkillFilesBranch};
@@ -29,7 +29,7 @@ impl AgentContextOperations for LocalRuntime<'_> {
         space_path: String,
     ) -> Result<AgentContextSnapshot, AppError> {
         let state = self.app.state::<AgentContextState>();
-        let agents = self.app.state::<AgentSetupState>();
+        let agents = self.app.state::<AgentSetupHost>();
         discover_and_publish(&state, &agents, project_path, space_path).await
     }
 
@@ -39,7 +39,7 @@ impl AgentContextOperations for LocalRuntime<'_> {
         space_path: String,
     ) -> Result<AgentContextSnapshot, AppError> {
         let state = self.app.state::<AgentContextState>();
-        let agents = self.app.state::<AgentSetupState>();
+        let agents = self.app.state::<AgentSetupHost>();
         discover_and_publish(&state, &agents, project_path, space_path).await
     }
 
@@ -140,7 +140,7 @@ fn skill_directory(state: &AgentContextState, item_id: &str) -> Result<PathBuf, 
 /// A1), else from the app's.
 async fn discover_and_publish(
     state: &AgentContextState,
-    agents: &AgentSetupState,
+    agents: &AgentSetupHost,
     project_path: String,
     space_path: String,
 ) -> Result<AgentContextSnapshot, AppError> {

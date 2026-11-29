@@ -13,7 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep};
 
 use crate::process::hide_tokio_window;
-use crate::process::path_env::ProcessPath;
+use svode_agents::environment::ProcessPath;
 use svode_core::apps::manifest::{AppCommandRecipe, AppProcessRuntime};
 use svode_runtime::apps::{AppProcessLogs, AppProcessPhase};
 

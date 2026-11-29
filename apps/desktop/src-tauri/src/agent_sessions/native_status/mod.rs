@@ -37,9 +37,9 @@ use svode_agents::status::{SessionState, StopReason};
 use svode_core::agent_adapters::AgentId;
 
 use super::StoreRoot;
-use crate::process::login_env::LoginEnvironment;
 use process::{ProcessRecord, ProcessSignal, process_signals};
 use session_logs::SessionLogs;
+use svode_agents::environment::LoginEnvironment;
 
 /// What the native status reader read from the agent's store; always
 /// approximate.

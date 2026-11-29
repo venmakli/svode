@@ -2,29 +2,29 @@
 //! shell environment, as a terminal launch gets it, so keys from the shell
 //! profile work in chat as in the terminal. The shell starts with only the
 //! session basics, so variables of whatever launched Svode (such as a parent
-//! agent's session markers) never reach an agent. Read once per app session
+//! agent's session markers) never reach an agent. Read once per host process
 //! and kept in memory only; it is never stored, logged or diagnosed.
 
 use std::sync::{Arc, LazyLock};
 
-use svode_agents::LaunchEnvironment;
+use crate::LaunchEnvironment;
 use tokio::sync::OnceCell;
 
 static SESSION: LazyLock<Arc<LoginEnvironment>> = LazyLock::new(Arc::default);
 
 #[derive(Default)]
-pub(crate) struct LoginEnvironment {
+pub struct LoginEnvironment {
     environment: OnceCell<Option<LaunchEnvironment>>,
 }
 
 impl LoginEnvironment {
-    pub(crate) fn session() -> Arc<Self> {
+    pub fn session() -> Arc<Self> {
         Arc::clone(&SESSION)
     }
 
     /// `None` where there is no login shell or it could not be read: the
-    /// agent then inherits the app's environment.
-    pub(crate) async fn get(&self) -> Option<LaunchEnvironment> {
+    /// agent then inherits the host's environment.
+    pub async fn get(&self) -> Option<LaunchEnvironment> {
         self.environment.get_or_init(discover).await.clone()
     }
 }
@@ -41,7 +41,7 @@ async fn discover() -> Option<LaunchEnvironment> {
         Ok(environment) => Some(environment),
         Err(error) => {
             tracing::warn!(
-                "Could not read the login shell environment; agents inherit the app's: {error}"
+                "Could not read the login shell environment; agents inherit the host's: {error}"
             );
             None
         }

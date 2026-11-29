@@ -10,7 +10,6 @@ use super::host::{self, RoutineGitTarget};
 use super::{RoutineStoreState, lifecycle};
 use crate::AppError;
 use crate::agent_sessions::types::catalog_session_id;
-use crate::agent_setup::AgentSetupState;
 use crate::git::GitState;
 use crate::git::access::{RepositoryAccessState, require_repository_mutation_paths};
 use crate::index::IndexState;
@@ -19,6 +18,7 @@ use crate::navigation;
 use crate::project_runtime::ProjectRuntimeState;
 use crate::terminal::TerminalManager;
 use svode_agents::adapters::ChatOffer;
+use svode_agents::host::AgentSetupHost;
 use svode_agents::registry::{AdapterRuntimeRegistry, ManualRoutineLaunchInput};
 use svode_agents::{AcpLaunch, AgentRuntimeError, LaunchValues, SettingRefusal, SettingValue};
 use svode_core::agent_actors::executor::{
@@ -122,7 +122,7 @@ pub(crate) enum EventDispatchPreflight {
 }
 
 pub(crate) async fn event_dispatch_preflight(
-    setup: &AgentSetupState,
+    setup: &AgentSetupHost,
     owner: &ResolvedRoutineOwner,
     event: &QueuedRoutineEvent,
 ) -> Option<EventDispatchPreflight> {
@@ -196,7 +196,7 @@ pub(crate) async fn dispatch_scheduled(
 /// A device that is not ready leaves the slot or event to another device;
 /// values are checked only by the agent when the launch creates its session.
 pub(crate) async fn scheduled_dispatch_ready(
-    setup: &AgentSetupState,
+    setup: &AgentSetupHost,
     owner: &ResolvedRoutineOwner,
     definition: &RoutineDefinition,
 ) -> bool {
@@ -229,7 +229,7 @@ enum Readiness {
 /// participant's agent and checks the agent is ready by the rule of a new
 /// session, its launch plan carrying `env`. Starts no agent process.
 async fn executor_readiness(
-    setup: &AgentSetupState,
+    setup: &AgentSetupHost,
     owner: &ResolvedRoutineOwner,
     executor: Option<&str>,
     env: BTreeMap<String, String>,
@@ -519,7 +519,7 @@ async fn dispatch_in_turn(
         };
     }
 
-    let setup = app.state::<AgentSetupState>();
+    let setup = app.state::<AgentSetupHost>();
     let ready = match executor_readiness(
         &setup,
         &owner,
@@ -879,7 +879,7 @@ mod tests {
 
     /// A Project whose catalog has one Actor bound to the participant's
     /// agent, with a device setup of its own.
-    fn participant_project() -> (tempfile::TempDir, ResolvedRoutineOwner, AgentSetupState) {
+    fn participant_project() -> (tempfile::TempDir, ResolvedRoutineOwner, AgentSetupHost) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         write(&root.join(".svode/config.json"), r#"{"name":"Project"}"#);
@@ -903,7 +903,7 @@ mod tests {
             RoutineOwnerInputKind::RegisteredSpace,
         )
         .unwrap();
-        let setup = AgentSetupState::new(&temp.path().join("data"), temp.path().join("config"));
+        let setup = AgentSetupHost::new(&temp.path().join("data"), temp.path().join("config"));
         (temp, owner, setup)
     }
 

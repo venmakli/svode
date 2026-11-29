@@ -13,11 +13,11 @@ use super::terminal_sessions;
 use super::types::AgentSessionReentryResult;
 use crate::agent_runtime::AgentRuntimeState;
 use crate::agent_runtime::connections::AgentConnections;
-use crate::agent_setup::AgentSetupState;
 use crate::error::AppError;
-use crate::process::path_env::ProcessPath;
 use crate::runtime::LocalRuntime;
 use crate::terminal::TerminalManager;
+use svode_agents::environment::ProcessPath;
+use svode_agents::host::AgentSetupHost;
 use svode_runtime::agent_sessions::catalog::{
     AgentSessionsHotStatusResult, AgentSessionsListResult,
 };
@@ -31,7 +31,7 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         let state = self.app.state::<AgentSessionsState>();
         let terminal_manager = self.app.state::<TerminalManager>();
         let agent_runtime = self.app.state::<AgentRuntimeState>();
-        let agent_setup = self.app.state::<AgentSetupState>();
+        let agent_setup = self.app.state::<AgentSetupHost>();
         let connections = self.app.state::<Arc<AgentConnections>>();
         let root = super::scope::normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
@@ -116,7 +116,7 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         let state = self.app.state::<AgentSessionsState>();
         let terminal_manager = self.app.state::<TerminalManager>();
         let agent_runtime = self.app.state::<AgentRuntimeState>();
-        let agent_setup = self.app.state::<AgentSetupState>();
+        let agent_setup = self.app.state::<AgentSetupHost>();
         let connections = self.app.state::<Arc<AgentConnections>>();
         let root = super::scope::normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;

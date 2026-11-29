@@ -8,8 +8,8 @@ use tokio::sync::Mutex;
 
 use super::active::{self, ActiveProjectContext, ActiveProjectState};
 use crate::AppError;
-use crate::process::path_env::ProcessPath;
 use crate::runtime::{LocalRuntime, RuntimeSignals};
+use svode_agents::environment::ProcessPath;
 use svode_mcp::bridge;
 
 #[derive(Default)]

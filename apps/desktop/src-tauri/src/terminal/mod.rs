@@ -1626,7 +1626,7 @@ fn select_windows_shell(mut resolve: impl FnMut(&str) -> Option<String>) -> Shel
 #[cfg(not(windows))]
 fn default_shell() -> ShellCommand {
     ShellCommand {
-        program: crate::process::shell::login_shell(),
+        program: svode_agents::environment::login_shell(),
         args: vec!["-l".to_string()],
         kind: TerminalShellKind::Posix,
     }

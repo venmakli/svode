@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use svode_agents::activity::WriterState;
 use svode_agents::adapters::LaunchUnavailable;
 use svode_agents::custom::CustomAgentDefinition;
+use svode_agents::host::AgentSetupHost;
 use svode_agents::identity::SessionKey;
 use svode_agents::native_settings::{NativeSessionSettings, SessionValues, session_values};
 use svode_agents::prompt::PromptPart;
@@ -55,6 +56,28 @@ pub(crate) trait LaunchPlanner: Send + Sync {
     /// The agent declared `info` in an `initialize` of `launch`; a host that
     /// keeps it does so while `launch` is still the agent's plan.
     fn keep_declared<'a>(&'a self, launch: &'a AcpLaunch, info: &'a AgentInfo) -> KeepFuture<'a>;
+}
+
+impl LaunchPlanner for AgentSetupHost {
+    fn catalog_agents(&self) -> Vec<String> {
+        AgentSetupHost::catalog_agents(self)
+    }
+
+    fn plan<'a>(&'a self, agent: &'a str) -> PlanFuture<'a> {
+        Box::pin(AgentSetupHost::plan(self, agent))
+    }
+
+    fn plan_draft(&self, definition: CustomAgentDefinition) -> PlanFuture<'_> {
+        Box::pin(AgentSetupHost::plan_draft(self, definition))
+    }
+
+    fn declarations(&self) -> Vec<(String, AgentInfo)> {
+        AgentSetupHost::declarations(self)
+    }
+
+    fn keep_declared<'a>(&'a self, launch: &'a AcpLaunch, info: &'a AgentInfo) -> KeepFuture<'a> {
+        Box::pin(AgentSetupHost::keep_declared(self, launch, info))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

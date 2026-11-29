@@ -577,7 +577,7 @@ async fn a_draft_check_starts_the_command_and_reports_what_it_declares() {
 #[test]
 fn an_open_collection_keeps_the_agents_whose_acp_list_is_their_catalogue() {
     let dir = tempfile::tempdir().unwrap();
-    let setup = crate::agent_setup::AgentSetupState::new(dir.path(), dir.path().to_path_buf());
+    let setup = svode_agents::host::AgentSetupHost::new(dir.path(), dir.path().to_path_buf());
     assert_eq!(
         setup.catalog_agents(),
         [
@@ -602,7 +602,7 @@ async fn the_desktop_planner_refuses_a_disabled_or_unknown_agent() {
         r#"{"agents":{"codex":{"enabled":false}}}"#,
     )
     .unwrap();
-    let setup = crate::agent_setup::AgentSetupState::new(dir.path(), dir.path().to_path_buf());
+    let setup = svode_agents::host::AgentSetupHost::new(dir.path(), dir.path().to_path_buf());
     assert_eq!(setup.plan("codex").await, Err(LaunchUnavailable::Disabled));
     assert_eq!(
         setup.plan("future-agent").await,
