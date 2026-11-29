@@ -24,11 +24,12 @@ use svode_agents::{
 use svode_core::agent_adapters::AgentId;
 use svode_core::routines::model::{RoutineDispatchResult, RoutineLiveEvidence, RoutineRunLaunch};
 use svode_core::routines::operational::{self, NewRoutineRun};
+use svode_core::runtime::session_origin::PendingSessionOrigin;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::lifecycle::{RoutineRunLifecycleSink, RunOutcomeEvidence};
 use crate::AppError;
-use svode_runtime::agent_sessions::catalog_session_id;
+use svode_runtime::agent_sessions::{bind_session_origin, catalog_session_id};
 
 /// The live ACP launches of Routines in this process, by run id.
 pub(crate) struct RoutineAcpLaunches {
@@ -60,6 +61,7 @@ pub(super) struct AcpRun<'a> {
     /// The opaque Routine caller token, added to the agent's environment.
     pub token: String,
     pub project_path: &'a Path,
+    pub origin: Option<PendingSessionOrigin>,
     pub sink: Arc<RoutineRunLifecycleSink>,
 }
 
@@ -140,11 +142,25 @@ impl RoutineAcpLaunches {
             svode_mcp::MCP_ROUTINE_CALLER_TOKEN_ENV.to_string(),
             run.token.clone(),
         );
-        let (session, lease) = self
+        let (session, lease) = match self
             .agents
             .launch_session(run.new_run.launch_id, launch, run.cwd, &run.values)
             .await
-            .map_err(AcpStartFailure::Refused)?;
+        {
+            Ok((session, lease)) => (session, lease),
+            Err(refused) => {
+                if let Some(key) = &refused.left {
+                    bind_session_origin(run.origin, key)
+                        .await
+                        .map_err(AcpStartFailure::Failed)?;
+                }
+                return Err(AcpStartFailure::Refused(refused));
+            }
+        };
+        if let Err(error) = bind_session_origin(run.origin, &session).await {
+            let _ = self.agents.runtime().release_session(&session).await;
+            return Err(AcpStartFailure::Failed(error));
+        }
         let source_session_id = session.session_id.clone();
         let agent_session_id = catalog_session_id(&run.source, &session);
         let recorded = operational::create_run(

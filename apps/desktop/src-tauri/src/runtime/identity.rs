@@ -29,7 +29,7 @@ impl EmbeddedHost {
         });
     }
 
-    pub(super) async fn get(&self) -> Result<&Arc<RuntimeHost>, AppError> {
+    pub(crate) async fn get(&self) -> Result<&Arc<RuntimeHost>, AppError> {
         self.host
             .get_or_try_init(|| async {
                 let config = self.config_dir.clone();

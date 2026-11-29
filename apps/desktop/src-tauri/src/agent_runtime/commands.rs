@@ -20,8 +20,7 @@ use super::WebviewClients;
 use crate::error::AppError;
 use crate::runtime::LocalRuntime;
 use svode_core::agent_adapters::AgentId;
-use svode_runtime::agent_sessions::AgentSessionCatalog;
-use svode_runtime::agent_sessions::catalog_session_id;
+use svode_runtime::agent_sessions::{begin_session_origin, catalog_session_id};
 
 impl AgentRuntimeOperations for LocalRuntime<'_> {
     /// Opens a delivery of the session's snapshot and deltas; returns its id.
@@ -161,6 +160,15 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         session_dir(&cwd)?;
         let source = AgentId::parse(&agent)
             .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
+        let project_id = self
+            .app
+            .state::<crate::app_windows::AppWindowState>()
+            .bound_project_id(self.window_label);
+        let project = match project_id {
+            Some(id) => Some(PathBuf::from(self.registered_project(id).await?.path)),
+            None => None,
+        };
+        let origin = begin_session_origin(self.host, project, cwd.clone()).await?;
         match connections
             .start_session_with(
                 self.agent_client(&connections),
@@ -170,6 +178,7 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
                 &prompt,
                 hold,
                 mark,
+                origin,
             )
             .await?
         {
@@ -195,7 +204,7 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         intent: OpenIntent,
         settings: Vec<SettingValue>,
     ) -> Result<SessionOpening, AppError> {
-        let catalog = self.app.state::<AgentSessionCatalog>();
+        let catalog = self.session_catalog();
         let agents = self.app.state::<Arc<AgentSessionHost>>();
         catalog
             .open_chat(

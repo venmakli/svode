@@ -28,6 +28,11 @@ pub struct SessionKey {
 }
 
 impl SessionKey {
+    /// Stable storage key within the machine and owner of the evidence.
+    pub fn origin_storage_key(&self) -> String {
+        serde_json::to_string(self).expect("a session key contains only strings and an enum")
+    }
+
     /// Key of a session an ACP connection reported. Equal cwd, title or time
     /// never prove identity; only recorded id-equality evidence does.
     pub fn from_acp(agent: &str, acp_session_id: &str, acp_id_is_native: bool) -> Self {

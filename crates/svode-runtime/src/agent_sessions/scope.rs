@@ -61,7 +61,19 @@ impl ScopeIndex {
         Ok(Self { entries })
     }
 
-    fn resolve(&self, cwd: &Path) -> Option<AgentSessionScope> {
+    pub(super) fn resolve_origin(&self, space_id: Option<&str>) -> Option<AgentSessionScope> {
+        let mut entries = self
+            .entries
+            .iter()
+            .filter(|entry| entry.space_id.as_deref() == space_id);
+        let entry = entries.next()?;
+        entries
+            .next()
+            .is_none()
+            .then(|| entry.scope(AgentSessionScopeConfidence::Exact, &entry.path))
+    }
+
+    pub(super) fn resolve(&self, cwd: &Path) -> Option<AgentSessionScope> {
         let entry = self
             .entries
             .iter()
@@ -72,15 +84,21 @@ impl ScopeIndex {
             AgentSessionScopeConfidence::CwdPrefix
         };
 
-        Some(AgentSessionScope {
-            kind: entry.kind,
-            status: entry.status,
+        Some(entry.scope(confidence, cwd))
+    }
+}
+
+impl ScopeEntry {
+    fn scope(&self, confidence: AgentSessionScopeConfidence, cwd: &Path) -> AgentSessionScope {
+        AgentSessionScope {
+            kind: self.kind,
+            status: self.status,
             confidence,
-            project_path: entry.project_path.clone(),
-            space_id: entry.space_id.clone(),
-            space_path: entry.space_path.clone(),
+            project_path: self.project_path.clone(),
+            space_id: self.space_id.clone(),
+            space_path: self.space_path.clone(),
             cwd: Some(cwd.to_string_lossy().into_owned()),
-        })
+        }
     }
 }
 

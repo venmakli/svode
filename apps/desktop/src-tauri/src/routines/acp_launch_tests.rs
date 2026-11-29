@@ -8,6 +8,9 @@ use svode_core::routines::model::{
 };
 use svode_core::routines::operational::latest_run_record;
 use svode_core::routines::store_state::RoutineStoreState;
+use svode_core::runtime::session_origin::SessionOriginStore;
+use svode_runtime::agent_sessions::begin_session_origin;
+use svode_runtime::identity::RuntimeHost;
 use tempfile::{TempDir, tempdir};
 
 use super::*;
@@ -102,6 +105,17 @@ impl Fixture {
         launch: AcpLaunch,
         token: &str,
     ) -> Result<RoutineDispatchResult, AcpStartFailure> {
+        let config = self.temp.path().join("device");
+        let host = RuntimeHost::open(&config).unwrap();
+        svode_core::project::registry::register(&config, self.temp.path()).unwrap();
+        let origin = begin_session_origin(
+            &host,
+            Some(self.temp.path().to_path_buf()),
+            self.temp.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+        assert!(origin.is_some());
         self.launches
             .start(AcpRun {
                 pool: &self.pool,
@@ -132,9 +146,24 @@ impl Fixture {
                 prompt: "Review the backlog".into(),
                 token: token.into(),
                 project_path: self.temp.path(),
+                origin,
                 sink: self.sink.clone(),
             })
             .await
+    }
+
+    fn origin_for(&self, key: &SessionKey) -> Option<String> {
+        let config = self.temp.path().join("device");
+        let host = RuntimeHost::open(&config).unwrap();
+        let store = SessionOriginStore::new(
+            &config,
+            host.identity().machine.id,
+            host.embedded_connection().identity().participant_id,
+        );
+        store
+            .lookup(&key.origin_storage_key())
+            .unwrap()
+            .map(|origin| origin.project_id)
     }
 
     async fn run(&self) -> Option<RoutineRunRecord> {
@@ -194,6 +223,18 @@ async fn an_acp_launch_records_its_run_and_its_writer_and_token_live_with_the_co
     assert_eq!(run.agent_session_id, "codex:s1");
 
     let session = SessionKey::from_acp("codex", "s1", true);
+    assert_eq!(
+        fixture.origin_for(&session).as_deref(),
+        Some(
+            svode_core::project::registry::find_by_path(
+                &fixture.temp.path().join("device"),
+                fixture.temp.path(),
+            )
+            .unwrap()
+            .id
+            .as_str()
+        ),
+    );
     assert_eq!(
         fixture.runtime.writers().writer(&session),
         Some(Writer::Acp)
@@ -297,6 +338,10 @@ async fn a_connection_that_does_not_start_fails_before_the_prompt() {
     launch.program = PathBuf::from("/nonexistent/agent");
     before_prompt(fixture.start(launch, "token-one").await);
     assert!(fixture.run().await.is_none());
+    assert_eq!(
+        fixture.origin_for(&SessionKey::from_acp("codex", "s1", true)),
+        None
+    );
     assert!(
         fixture
             .runtime

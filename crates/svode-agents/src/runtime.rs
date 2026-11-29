@@ -15,6 +15,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use svode_core::agent_adapters::AgentAdapterKind;
 use svode_core::process::{ProcessTree, TreeStop};
+use svode_core::runtime::session_origin::PendingSessionOrigin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
@@ -1076,14 +1077,28 @@ impl AgentRuntime {
         self.apply_setting(session, value).await
     }
 
-    async fn create_session(
+    /// For a fresh Svode launch, bind its pending origin when session/new
+    /// has returned a canonical key, before settings or the first prompt.
+    pub(crate) async fn create_session(
         &self,
         id: ConnectionId,
         cwd: &Path,
         settings: &[SettingValue],
-        launch_claim: Option<WriterClaim>,
+        origin: Option<Arc<PendingSessionOrigin>>,
     ) -> Result<SessionKey, AgentRuntimeError> {
-        let session = self.start_session(id, cwd, launch_claim).await?;
+        let session = self.start_session(id, cwd, None).await?;
+        if let Some(origin) = origin {
+            let key = session.key();
+            let result = tokio::task::spawn_blocking(move || record_origin(&key, &origin))
+                .await
+                .map_err(origin_error)
+                .and_then(std::convert::identity);
+            if let Err(error) = result {
+                self.close_session(&session).await;
+                self.delete_unprompted(&session).await;
+                return Err(error);
+            }
+        }
         for value in settings {
             if let Err(error) = self.apply_setting(&session, value).await {
                 self.close_session(&session).await;
@@ -1148,11 +1163,7 @@ impl AgentRuntime {
     }
 
     fn register_created(&self, session: Arc<Session>) -> SessionKey {
-        let key = SessionKey::from_acp(
-            &session.connection.agent,
-            &session.acp_id,
-            session.connection.acp_id_is_native,
-        );
+        let key = session.key();
         let agent = session.connection.agent.clone();
         self.inner.register(key.clone(), session);
         self.inner.catalog.changed(&agent);
@@ -1824,6 +1835,16 @@ impl AgentRuntime {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
     ) -> Result<String, AgentRuntimeError> {
+        self.prompt_with_origin(key, parts, mark, None)
+    }
+
+    pub(crate) fn prompt_with_origin(
+        &self,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        origin: Option<&PendingSessionOrigin>,
+    ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
         if session.writer.lock().unwrap().is_none() {
@@ -1839,12 +1860,16 @@ impl AgentRuntime {
         let blocks = prompt::blocks(parts, images)?;
         let (text, segments) = prompt::message(parts);
         let turn_id = ulid::Ulid::new().to_string().to_ascii_lowercase();
-        session
-            .projection
-            .lock()
-            .unwrap()
-            .begin_turn(&turn_id, &text, segments)
-            .ok_or(AgentRuntimeError::TurnActive)?;
+        {
+            let mut projection = session.projection.lock().unwrap();
+            if projection.turn_active() {
+                return Err(AgentRuntimeError::TurnActive);
+            }
+            if let Some(origin) = origin {
+                record_origin(key, origin)?;
+            }
+            projection.begin_turn(&turn_id, &text, segments);
+        }
         session.first_prompt.lock().unwrap().get_or_insert(text);
         if session.unprompted.swap(false, Ordering::Relaxed)
             && session.connection.draft_session.deletes()
@@ -2353,7 +2378,25 @@ impl Inner {
     }
 }
 
+pub(crate) fn origin_error(error: impl std::fmt::Display) -> AgentRuntimeError {
+    AgentRuntimeError::SessionOrigin {
+        message: error.to_string(),
+    }
+}
+
+fn record_origin(key: &SessionKey, origin: &PendingSessionOrigin) -> Result<(), AgentRuntimeError> {
+    origin.bind(&key.origin_storage_key()).map_err(origin_error)
+}
+
 impl Session {
+    fn key(&self) -> SessionKey {
+        SessionKey::from_acp(
+            &self.connection.agent,
+            &self.acp_id,
+            self.connection.acp_id_is_native,
+        )
+    }
+
     /// How long nothing has held the session's data; zero while its writer,
     /// a live turn or a subscriber does.
     fn idle_for(&self, now: Instant) -> Duration {

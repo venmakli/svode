@@ -858,6 +858,13 @@ async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_acce
         ],
     );
     let project = tempfile::tempdir().unwrap();
+    let device = tempfile::tempdir().unwrap();
+    let host = crate::identity::RuntimeHost::open(device.path()).unwrap();
+    let project_id =
+        svode_core::project::registry::register(device.path(), project.path()).unwrap();
+    let origin = crate::agent_sessions::begin_session_origin(&host, None, project.path().into())
+        .await
+        .unwrap();
 
     let client = connections.open_client();
     let start = connections
@@ -869,6 +876,7 @@ async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_acce
             &[PromptPart::text("Fix the build\nnow")],
             None,
             None,
+            origin,
         )
         .await
         .unwrap();
@@ -876,6 +884,11 @@ async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_acce
         panic!("started: {start:?}");
     };
     assert_eq!(session.session_id, "n1");
+    let origins = crate::agent_sessions::origins::SessionOrigins::for_host(&host);
+    assert_eq!(
+        origins.lookup(&session).unwrap().unwrap().project_id,
+        project_id
+    );
     assert!(!turn_id.is_empty());
     let listed = runtime.sessions();
     assert_eq!(listed.len(), 1);
@@ -889,6 +902,7 @@ async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_acce
             project.path(),
             &[],
             &[PromptPart::text("hello")],
+            None,
             None,
             None,
         )
@@ -908,6 +922,7 @@ async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_acce
                 project.path(),
                 &[],
                 &[PromptPart::text("hello")],
+                None,
                 None,
                 None,
             )
@@ -970,6 +985,17 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
         None
     );
 
+    let host = crate::identity::RuntimeHost::open(other.path()).unwrap();
+    svode_core::project::registry::register(other.path(), project.path()).unwrap();
+    let origins = crate::agent_sessions::origins::SessionOrigins::for_host(&host);
+    assert_eq!(origins.lookup(&session).unwrap(), None);
+    let origin =
+        crate::agent_sessions::begin_session_origin(&host, None, project.path().to_path_buf())
+            .await
+            .unwrap();
+    assert!(origin.is_some());
+    assert_eq!(origins.lookup(&session).unwrap(), None);
+
     let start = connections
         .start_session_with(
             client,
@@ -979,6 +1005,7 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
             &[PromptPart::text("Fix the build")],
             Some(hold),
             None,
+            origin,
         )
         .await
         .unwrap();
@@ -992,6 +1019,15 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
         started, session,
         "the first send goes to the draft's session"
     );
+    let origin = origins
+        .lookup(&session)
+        .unwrap()
+        .expect("bound on first send");
+    assert_eq!(
+        origin.project_id,
+        origins.project_id(project.path()).unwrap().unwrap()
+    );
+    assert_eq!(origin.space_id, None);
     assert_eq!(runtime.sessions().len(), 1);
     // The draft became the session: releasing its hold keeps it.
     connections.release_draft(client, hold);

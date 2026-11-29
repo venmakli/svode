@@ -17,7 +17,7 @@ use tauri::{AppHandle, Manager, State};
 
 use super::{reentry, types::AgentSessionReentryResult};
 use crate::error::AppError;
-use crate::runtime::LocalRuntime;
+use crate::runtime::{LocalRuntime, identity::EmbeddedHost};
 use crate::terminal::TerminalManager;
 
 impl CatalogTerminals for TerminalManager {
@@ -35,6 +35,10 @@ impl CatalogTerminals for TerminalManager {
 }
 
 impl LocalRuntime<'_> {
+    pub(crate) fn session_catalog(&self) -> AgentSessionCatalog {
+        self.app.state::<AgentSessionCatalog>().for_host(self.host)
+    }
+
     pub(crate) fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
         Some(Arc::new(
             self.app.state::<TerminalManager>().inner().clone(),
@@ -48,7 +52,7 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         project_path: String,
     ) -> Result<AgentSessionsListResult, AppError> {
         let app = self.app;
-        let catalog = app.state::<AgentSessionCatalog>();
+        let catalog = self.session_catalog();
         let agents = app.state::<Arc<AgentSessionHost>>();
         let setup = app.state::<AgentSetupHost>();
         let root = normalize_project_path(&project_path)?;
@@ -65,7 +69,7 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         &self,
         project_path: String,
     ) -> Result<AgentSessionsListResult, AppError> {
-        let catalog = self.app.state::<AgentSessionCatalog>();
+        let catalog = self.session_catalog();
         let agents = self.app.state::<Arc<AgentSessionHost>>();
         let root = normalize_project_path(&project_path)?;
         catalog
@@ -78,7 +82,7 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         project_path: String,
     ) -> Result<AgentSessionsListResult, AppError> {
         let app = self.app;
-        let catalog = app.state::<AgentSessionCatalog>();
+        let catalog = self.session_catalog();
         let agents = app.state::<Arc<AgentSessionHost>>();
         let setup = app.state::<AgentSetupHost>();
         let root = normalize_project_path(&project_path)?;
@@ -115,7 +119,7 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         session_ids: Vec<String>,
     ) -> Result<AgentSessionsHotStatusResult, AppError> {
         let app = self.app;
-        let catalog = app.state::<AgentSessionCatalog>();
+        let catalog = self.session_catalog();
         let agents = app.state::<Arc<AgentSessionHost>>();
         let root = normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
@@ -137,7 +141,8 @@ pub async fn agent_sessions_reenter(
 ) -> Result<AgentSessionReentryResult, AppError> {
     let root = normalize_project_path(&project_path)?;
     crate::git::delivery::repair_scope_best_effort(&app, &root, &root).await;
-    let state = state.inner().clone();
+    let embedded = app.state::<EmbeddedHost>();
+    let state = state.for_host(embedded.get().await?);
     let terminal_manager = terminal_manager.inner().clone();
     let search_path = ProcessPath::session().get().await.map(OsStr::to_os_string);
     run_blocking(move || {

@@ -47,6 +47,8 @@ pub enum AgentRuntimeError {
     /// A prompt while a turn is active; there is no queue.
     #[error("a turn is already active in this session")]
     TurnActive,
+    #[error("cannot record the session origin: {message}")]
+    SessionOrigin { message: String },
     /// The answer does not fit what the agent asked; the request stays
     /// pending.
     #[error("the answer does not fit the request: {message}")]

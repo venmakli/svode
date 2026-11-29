@@ -6,6 +6,7 @@ mod host;
 mod live_status;
 mod native_catalog;
 mod native_status;
+mod origins;
 mod read_model;
 mod refresh;
 mod scope;
@@ -19,6 +20,7 @@ mod types;
 
 pub use host::{AgentSessionCatalog, CatalogTerminals};
 pub use live_status::external_liveness;
+pub use origins::{begin_session_origin, bind_session_origin};
 pub use scope::{normalize_project_path, resolve_safe_cwd};
 pub use terminal_outcomes::{SavedTerminalOutcome, read_terminal_outcomes, save_terminal_outcome};
 pub use types::{catalog_session_id, native_writer_key, terminal_resume_argv};

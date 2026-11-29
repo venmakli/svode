@@ -18,6 +18,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use svode_core::runtime::session_origin::PendingSessionOrigin;
+
 use super::AgentSetupHost;
 use crate::activity::WriterState;
 use crate::adapters::LaunchUnavailable;
@@ -429,8 +431,10 @@ impl AgentSessionHost {
         prompt: &[PromptPart],
         hold: Option<u64>,
         mark: Option<TurnMark>,
+        origin: Option<PendingSessionOrigin>,
     ) -> Result<SessionStart, AgentRuntimeError> {
         crate::prompt::check(prompt)?;
+        let origin = origin.map(Arc::new);
         if let Some(hold) = hold
             && let Some(session) = self.draft_session_for(client, hold, agent, cwd)
         {
@@ -439,7 +443,10 @@ impl AgentSessionHost {
                 .apply_before_first_prompt(&session, settings)
                 .await
             {
-                Ok(()) => self.runtime.prompt_with(&session, prompt, mark),
+                Ok(()) => {
+                    self.prompt_first(&session, prompt, mark, origin.clone())
+                        .await
+                }
                 Err(error) => Err(error),
             };
             match started {
@@ -467,10 +474,36 @@ impl AgentSessionHost {
         };
         let session = self
             .runtime
-            .new_session(lease.connection(), cwd, settings)
+            .create_session(lease.connection(), cwd, settings, origin)
             .await?;
-        let turn_id = self.runtime.prompt_with(&session, prompt, mark)?;
-        Ok(SessionStart::Started { session, turn_id })
+        match self.runtime.prompt_with(&session, prompt, mark) {
+            Ok(turn_id) => Ok(SessionStart::Started { session, turn_id }),
+            Err(error) => {
+                let _ = self.runtime.release_session(&session).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn prompt_first(
+        &self,
+        session: &SessionKey,
+        prompt: &[PromptPart],
+        mark: Option<TurnMark>,
+        origin: Option<Arc<PendingSessionOrigin>>,
+    ) -> Result<String, AgentRuntimeError> {
+        let Some(origin) = origin else {
+            return self.runtime.prompt_with(session, prompt, mark);
+        };
+        let runtime = self.runtime.clone();
+        let session = session.clone();
+        let prompt = prompt.to_vec();
+        self.executor
+            .spawn_blocking(move || {
+                runtime.prompt_with_origin(&session, &prompt, mark, Some(&origin))
+            })
+            .await
+            .map_err(crate::runtime::origin_error)?
     }
 
     /// The session the draft `hold` created for `agent` in `cwd`.

@@ -13,6 +13,7 @@ use super::cache::CatalogSnapshots;
 use super::native_catalog::{CatalogRoots, NativeCatalogSources, cursor_chats, cursor_ide};
 use super::native_status::hermes;
 use super::native_status::{self, NativeStatusReader};
+use super::origins::SessionOrigins;
 use super::terminal_outcomes::SavedTerminalOutcomes;
 
 use super::catalog::{AgentSessionsHotStatusResult, AgentSessionsListResult};
@@ -20,6 +21,7 @@ use super::refresh::{AgentSessionsReadCoordinator, AgentSessionsReadKind};
 use super::terminal_evidence::{AgentTerminalSurface, CurrentPtySession, LivePtyProcesses};
 use super::{chat, read_model, scope, terminal_agents, terminal_sessions};
 use crate::error::AppError;
+use crate::identity::RuntimeHost;
 
 /// The Sessions catalogue: each agent's ACP list, the native catalogue
 /// sources of agents that list their sessions from their store, the lists
@@ -30,6 +32,7 @@ use crate::error::AppError;
 pub struct AgentSessionCatalog {
     pub(super) home_dir: PathBuf,
     reads: AgentSessionsReadCoordinator,
+    pub(super) origins: Option<SessionOrigins>,
     pub(super) acp_lists: Arc<AcpListSources>,
     pub(super) native_catalogs: Arc<NativeCatalogSources>,
     pub(super) snapshots: Arc<CatalogSnapshots>,
@@ -88,6 +91,7 @@ impl AgentSessionCatalog {
             native_catalogs: Arc::new(NativeCatalogSources::new(roots)),
             home_dir,
             reads: AgentSessionsReadCoordinator::default(),
+            origins: None,
             acp_lists: Arc::new(AcpListSources::default()),
             snapshots: Arc::new(CatalogSnapshots::default()),
             terminal_outcomes: Arc::new(SavedTerminalOutcomes::default()),
@@ -118,6 +122,14 @@ pub trait CatalogTerminals: Send + Sync {
 }
 
 impl AgentSessionCatalog {
+    /// Project the catalogue of this runtime's authenticated local owner.
+    pub fn for_host(&self, host: &RuntimeHost) -> Self {
+        Self {
+            origins: Some(SessionOrigins::for_host(host)),
+            ..self.clone()
+        }
+    }
+
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
     }

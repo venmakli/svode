@@ -175,6 +175,10 @@ impl AppWindowState {
             .insert(label.to_string(), WindowOpenIntent::Home);
     }
 
+    pub(crate) fn bound_project_id(&self, label: &str) -> Option<String> {
+        self.lock().window_projects.get(label).cloned()
+    }
+
     fn project_window_label(&self, project_id: &str) -> Option<String> {
         self.lock().project_windows.get(project_id).cloned()
     }

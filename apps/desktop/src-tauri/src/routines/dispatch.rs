@@ -41,7 +41,7 @@ use svode_core::routines::operational::{
     self, NewRoutineRun, QueuedRoutineEvent, latest_run_record,
 };
 use svode_core::routines::service;
-use svode_runtime::agent_sessions::catalog_session_id;
+use svode_runtime::agent_sessions::{begin_session_origin, catalog_session_id};
 use svode_runtime::navigation::{NavigationItem, NavigationKey, NavigationRoutine};
 
 #[derive(Debug, Clone)]
@@ -591,6 +591,13 @@ async fn dispatch_in_turn(
     // no terminal (Stage 11 `03`, «Запуск Рутины»).
     let ReadyExecutor { executor, launch } = ready;
     let source = executor.agent.clone();
+    let host = app.state::<crate::runtime::identity::EmbeddedHost>();
+    let origin = begin_session_origin(
+        host.get().await?,
+        Some(owner.project_path.clone()),
+        PathBuf::from(&executor.launch_space_path),
+    )
+    .await?;
     let started = app
         .state::<RoutineAcpLaunches>()
         .start(AcpRun {
@@ -606,6 +613,7 @@ async fn dispatch_in_turn(
             prompt: AdapterRuntimeRegistry.acp_routine_prompt(&input),
             token: new_runtime_id(),
             project_path: &owner.project_path,
+            origin,
             sink: run.sink.clone(),
         })
         .await;

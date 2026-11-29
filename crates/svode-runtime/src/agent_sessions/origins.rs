@@ -1,0 +1,160 @@
+use std::path::{Path, PathBuf};
+
+use svode_agents::identity::SessionKey;
+use svode_core::project::registry::{self, RegistryError};
+use svode_core::runtime::session_origin::{
+    PendingSessionOrigin, SessionOrigin, SessionOriginStore,
+};
+
+use super::catalog::{AgentSessionScope, AgentSessionScopeConfidence};
+use super::scope::{ScopeIndex, load_child_spaces};
+use crate::error::AppError;
+use crate::identity::RuntimeHost;
+
+/// The local provider stores belong to the authenticated personal runtime.
+#[derive(Clone)]
+pub(super) struct SessionOrigins {
+    config_dir: PathBuf,
+    store: SessionOriginStore,
+}
+
+impl SessionOrigins {
+    pub(super) fn for_host(host: &RuntimeHost) -> Self {
+        let config_dir = host.config_dir().to_path_buf();
+        let caller = host.embedded_connection().identity();
+        let store = SessionOriginStore::new(
+            &config_dir,
+            host.identity().machine.id,
+            caller.participant_id,
+        );
+        Self { config_dir, store }
+    }
+
+    pub(super) fn project_id(&self, path: &Path) -> Result<Option<String>, AppError> {
+        match registry::find_by_path(&self.config_dir, path) {
+            Ok(entry) => Ok(Some(entry.id)),
+            Err(RegistryError::NotRegistered) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn lookup(&self, key: &SessionKey) -> Result<Option<SessionOrigin>, AppError> {
+        self.store
+            .lookup(&key.origin_storage_key())
+            .map_err(origin_error)
+    }
+
+    fn begin(
+        &self,
+        project_hint: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<Option<PendingSessionOrigin>, AppError> {
+        let cwd = cwd.canonicalize()?;
+        let mut best = None;
+        let mut ambiguous = false;
+
+        // The window's selected Project (or the Routine's owner) disambiguates
+        // Spaces registered in more than one Project.
+        if let Some(hint) = project_hint
+            && let Ok(root) = hint.canonicalize()
+            && let Some(scope) = scope(&root, &cwd)?
+        {
+            if scope.confidence == AgentSessionScopeConfidence::Exact {
+                return self.record(&root, scope.space_id);
+            }
+            best = Some((scope_depth(&scope), root, scope.space_id));
+        }
+
+        // Home/peek can start an agent for a Project outside the window's
+        // own active Project. A legacy call may carry only the working folder.
+        for entry in registry::read(&self.config_dir)?.spaces {
+            let Ok(root) = Path::new(&entry.path).canonicalize() else {
+                continue;
+            };
+            if !cwd.starts_with(&root) || best.as_ref().is_some_and(|(_, path, _)| path == &root) {
+                continue;
+            }
+            let Some(scope) = scope(&root, &cwd)? else {
+                continue;
+            };
+            let depth = scope_depth(&scope);
+            match best.as_ref().map(|(previous, _, _)| depth.cmp(previous)) {
+                Some(std::cmp::Ordering::Less) => {}
+                Some(std::cmp::Ordering::Equal) => ambiguous = true,
+                Some(std::cmp::Ordering::Greater) | None => {
+                    best = Some((depth, root, scope.space_id));
+                    ambiguous = false;
+                }
+            }
+        }
+        if ambiguous {
+            return Err(RegistryError::Ambiguous.into());
+        }
+
+        match best {
+            Some((_, path, space_id)) => self.record(&path, space_id),
+            None => Ok(None),
+        }
+    }
+
+    fn record(
+        &self,
+        project: &Path,
+        space_id: Option<String>,
+    ) -> Result<Option<PendingSessionOrigin>, AppError> {
+        let project_id = self
+            .project_id(project)?
+            .ok_or(RegistryError::NotRegistered)?;
+        self.store
+            .begin(SessionOrigin {
+                project_id,
+                space_id,
+            })
+            .map(Some)
+            .map_err(origin_error)
+    }
+}
+
+/// Record a Svode launch before creating or admitting its provider session.
+pub async fn begin_session_origin(
+    host: &RuntimeHost,
+    project_hint: Option<PathBuf>,
+    cwd: PathBuf,
+) -> Result<Option<PendingSessionOrigin>, AppError> {
+    let origins = SessionOrigins::for_host(host);
+    super::executor()
+        .spawn_blocking(move || origins.begin(project_hint.as_deref(), &cwd))
+        .await
+        .map_err(|error| AppError::General(error.to_string()))?
+}
+
+/// Bind a separately attributed launch, such as a Routine, as soon as
+/// the provider reports a session. A refusal can also leave provider evidence.
+pub async fn bind_session_origin(
+    origin: Option<PendingSessionOrigin>,
+    session: &SessionKey,
+) -> Result<(), AppError> {
+    let Some(origin) = origin else {
+        return Ok(());
+    };
+    let key = session.origin_storage_key();
+    super::executor()
+        .spawn_blocking(move || origin.bind(&key).map_err(origin_error))
+        .await
+        .map_err(|error| AppError::General(error.to_string()))?
+}
+
+fn origin_error(error: svode_core::runtime::session_origin::SessionOriginError) -> AppError {
+    AppError::General(error.to_string())
+}
+
+fn scope(project: &Path, cwd: &Path) -> Result<Option<AgentSessionScope>, AppError> {
+    let index = ScopeIndex::new(project, load_child_spaces(project)?)?;
+    Ok(index.resolve(cwd))
+}
+
+fn scope_depth(scope: &AgentSessionScope) -> usize {
+    Path::new(scope.space_path.as_deref().unwrap_or(&scope.project_path))
+        .components()
+        .count()
+}
