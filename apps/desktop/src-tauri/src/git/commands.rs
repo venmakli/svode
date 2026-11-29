@@ -505,7 +505,9 @@ impl GitOperations for crate::runtime::LocalRuntime<'_> {
     /// sync rhythm limits like the rest of background network (DF-285).
     async fn git_fetch_status(&self, space_path: String) -> Result<GitStatus, SharedError> {
         let app = self.app.clone();
-        super::sync_rhythm::fetch_status(&app, Path::new(&space_path)).await
+        super::delivery::service(&app)
+            .fetch_status(Path::new(&space_path))
+            .await
     }
 
     async fn git_commit_file(
@@ -609,7 +611,9 @@ impl GitOperations for crate::runtime::LocalRuntime<'_> {
     ) -> Result<flow::SyncReport, SharedError> {
         let app = self.app.clone();
         // Open content groups close before a sync (Stage 11 1.E).
-        super::auto_versions::close_all(&app, &[PathBuf::from(&space_path)]).await;
+        super::delivery::service(&app)
+            .close_versions(&[PathBuf::from(&space_path)])
+            .await;
         let background = background.unwrap_or(false);
         let result = flow::sync(
             app.state::<GitState>().runtime(),
@@ -620,10 +624,12 @@ impl GitOperations for crate::runtime::LocalRuntime<'_> {
         .await;
         if let Err(error) = &result {
             let what = if background { "background" } else { "explicit" };
-            super::sync_rhythm::warn_sync_failed(what, error);
+            svode_runtime::git::service::warn_sync_failed(what, error);
         }
         if !background {
-            super::sync_rhythm::explicit(&app, Path::new(&space_path)).await;
+            super::delivery::service(&app)
+                .explicit_sync_finished(Path::new(&space_path))
+                .await;
         }
         result
     }
@@ -650,13 +656,9 @@ impl GitOperations for crate::runtime::LocalRuntime<'_> {
                 .into());
             }
         };
-        super::sync_rhythm::trigger(
-            &app,
-            Some(self.window_label),
-            Path::new(&space_path),
-            trigger,
-        )
-        .await
+        super::delivery::service(&app)
+            .sync_trigger(Some(self.window_label), Path::new(&space_path), trigger)
+            .await
     }
 
     /// When the repository of `space_path` last synced successfully on this
@@ -666,7 +668,7 @@ impl GitOperations for crate::runtime::LocalRuntime<'_> {
         let state = self.app.state::<GitState>();
         let cli = state.require_cli()?;
         let repository = super::access::resolve_repository(&cli, Path::new(&space_path)).await?;
-        Ok(super::sync_rhythm::last_synced(&app, &repository))
+        Ok(super::delivery::service(&app).last_synced(&repository))
     }
 
     /// The uncommitted groups of `paths` (relative to `space_path`) with their
@@ -708,10 +710,10 @@ impl GitOperations for crate::runtime::LocalRuntime<'_> {
             Some(left) => {
                 let path = normalize_repo_relative(&left, RootMode::Reject)?;
                 for space in &spaces {
-                    super::auto_versions::left(&app, space, &path)?;
+                    super::delivery::service(&app).leave_page(space, &path)?;
                 }
             }
-            None => super::auto_versions::close_all(&app, &spaces).await,
+            None => super::delivery::service(&app).close_versions(&spaces).await,
         }
         Ok(())
     }

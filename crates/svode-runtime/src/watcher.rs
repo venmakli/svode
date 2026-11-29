@@ -37,8 +37,6 @@ pub trait WatchHost: ProjectHost + Clone + Send + Sync + 'static {
     fn watch_git_cli(&self) -> Result<GitCli, AppError>;
 
     fn publish_signal(&self, signal: &Signal);
-    fn git_touched(&self, space: &Path);
-    fn repository_changed(&self, space: &Path, repository: &Path);
     fn context_targets(&self, path: &Path) -> Vec<(String, String)>;
 
     fn has_byte_sources(&self) -> bool;
@@ -161,15 +159,18 @@ impl FileWatcher {
                 Err(error) => tracing::warn!("actor observation invalidation failed: {error}"),
             },
             move |repository| {
-                git_host.repository_changed(&watched_space, repository);
-                // Leaving a merge or a detached HEAD lets waiting edits
-                // become versions (Stage 11 1.E).
-                git_host.git_touched(&watched_space);
+                if let Some(git) = git_host.git() {
+                    git.repository_changed(&watched_space, repository);
+                    // Leaving merge or detached HEAD permits pending versions.
+                    git.files_touched(&watched_space);
+                }
             },
         )?;
 
         // Edits left from an earlier run become versions after the pause.
-        host.git_touched(&space_path);
+        if let Some(git) = host.git() {
+            git.files_touched(&space_path);
+        }
 
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = stopped.clone();
@@ -503,7 +504,9 @@ fn process_published_events(
         host.publish_signal(&Signal::variables(VariablesChange::Owner { owner_path }));
     }
     if any_dirty || system_changed {
-        host.git_touched(space_root);
+        if let Some(git) = host.git() {
+            git.files_touched(space_root);
+        }
     }
     if any_dirty {
         host.publish_signal(&Signal::Git(crate::git::GitSignal::SpaceDirty {

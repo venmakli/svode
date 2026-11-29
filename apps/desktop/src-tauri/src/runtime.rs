@@ -1,7 +1,7 @@
 //! Desktop's embedded placement and IPC adapter for the runtime registry.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use svode_runtime::identity::{ProjectAddressError, RuntimeHost};
 use svode_runtime::pages::WatchOperations;
@@ -314,13 +314,20 @@ pub(crate) async fn runtime_request(
     Ok(Response::new(InvokeResponseBody::Json(body)))
 }
 
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct RuntimeSignals {
     subscriptions: SignalSubscriptions,
-    git_transfers: Mutex<git_transfer::GitTransfers>,
+    git_transfers: svode_runtime::git::service::GitTransfers,
 }
 
 impl RuntimeSignals {
+    pub(crate) fn new(git_transfers: svode_runtime::git::service::GitTransfers) -> Self {
+        Self {
+            subscriptions: Default::default(),
+            git_transfers,
+        }
+    }
+
     fn connect(&self, label: &str, channel: Channel<Signal>) -> u64 {
         let executor = tauri::async_runtime::handle();
         let (id, previous) = self
@@ -345,10 +352,7 @@ impl RuntimeSignals {
 
     fn release_transfers(&self, connection: Option<u64>) {
         if let Some(id) = connection {
-            self.git_transfers
-                .lock()
-                .expect("Git transfer mutex poisoned")
-                .release_connection(id);
+            self.git_transfers.release_connection(id);
         }
     }
 

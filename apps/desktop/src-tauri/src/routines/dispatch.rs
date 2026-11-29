@@ -333,7 +333,7 @@ pub(super) async fn dispatch_routine(
     .await;
     // A started run ends its turn with its recorded outcome.
     if !matches!(result, Ok(RoutineDispatchResult::Started { .. })) {
-        crate::git::turns::end_later(app, turn);
+        crate::git::delivery::service(app).end_turn_later(turn);
     }
     result
 }

@@ -108,7 +108,7 @@ impl RoutineRunLifecycleSink {
     fn end_turn(&self) {
         let turn = self.turn.lock().ok().and_then(|mut turn| turn.take());
         if let (Some((app, _)), Some(turn)) = (&self.invalidation, turn) {
-            crate::git::turns::end_later(app, turn);
+            crate::git::delivery::service(app).end_turn_later(turn);
         }
     }
 

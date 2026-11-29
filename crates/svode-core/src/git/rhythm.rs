@@ -301,6 +301,34 @@ impl Rhythm {
         cadence.start(now)
     }
 
+    /// The last observing client left. Publication and retry keep their
+    /// cadence independently of client visibility.
+    pub fn remove_observer(&mut self, repo: &Path) -> bool {
+        let Some(cadence) = self.repositories.get_mut(repo) else {
+            return false;
+        };
+        cadence.visible = false;
+        if !cadence.publish
+            && cadence
+                .wake
+                .is_some_and(|(_, _, reason)| reason == Reason::Idle)
+        {
+            cadence.wake = None;
+            return true;
+        }
+        false
+    }
+
+    /// The repository stopped being served. Keep the last observation and
+    /// the network rate limit for a later opening.
+    pub fn retire(&mut self, repo: &Path) {
+        if let Some(cadence) = self.repositories.get_mut(repo) {
+            cadence.visible = false;
+            cadence.publish = false;
+            cadence.wake = None;
+        }
+    }
+
     /// The background sync of the repository ended.
     pub fn finished(&mut self, repo: &Path, outcome: Outcome, now: Instant) -> Step {
         let cadence = self.cadence(repo);

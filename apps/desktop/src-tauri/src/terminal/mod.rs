@@ -1084,7 +1084,7 @@ fn spawn_reader_loop(
             }
             finish_reader_surface(&agent_surfaces, &pty_id);
             release_writer(&writer_claims, &pty_id);
-            crate::git::turns::terminal_exited(&app, &pty_id);
+            crate::git::delivery::service(&app).observe_terminal(&pty_id, None);
 
             let _ = app.emit(
                 EXIT_EVENT,

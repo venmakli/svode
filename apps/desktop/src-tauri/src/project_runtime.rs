@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -49,10 +48,6 @@ impl ProjectRuntimeState {
         self.0.project_for_path(path)
     }
 
-    pub(crate) fn projects_sharing_repository(&self, repository: &Path) -> HashSet<String> {
-        self.0.projects_sharing_repository(repository)
-    }
-
     pub async fn reconcile_spaces(
         &self,
         app: &AppHandle,
@@ -80,6 +75,10 @@ impl ProjectRuntimeState {
 pub(crate) struct DesktopProjectHost(pub(crate) AppHandle);
 
 impl ProjectHost for DesktopProjectHost {
+    fn git(&self) -> Option<&svode_runtime::git::service::GitService> {
+        Some(crate::git::delivery::service(&self.0).inner().as_ref())
+    }
+
     async fn repair_project(&self, project: &Path) {
         crate::git::delivery::repair_project(&self.0, project).await;
     }
@@ -113,7 +112,7 @@ impl ProjectHost for DesktopProjectHost {
         let app = self.0.clone();
         let project = project.to_path_buf();
         tauri::async_runtime::spawn(async move {
-            crate::git::auto_versions::commit_space_creations(&app, &project).await;
+            crate::git::delivery::commit_space_creations(&app, &project).await;
         });
     }
 }
@@ -137,14 +136,6 @@ impl WatchHost for DesktopProjectHost {
 
     fn publish_signal(&self, signal: &Signal) {
         self.0.state::<RuntimeSignals>().publish(signal);
-    }
-
-    fn git_touched(&self, space: &Path) {
-        crate::git::auto_versions::touched(&self.0, space);
-    }
-
-    fn repository_changed(&self, space: &Path, repository: &Path) {
-        crate::git::delivery::emit_committed(&self.0, space, repository);
     }
 
     fn context_targets(&self, path: &Path) -> Vec<(String, String)> {

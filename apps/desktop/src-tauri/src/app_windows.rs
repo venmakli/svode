@@ -617,7 +617,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             active_state.remove_window(&label);
             crate::agent_runtime::release_webview(app, &label);
             crate::speech::commands::release_webview(app, &label);
-            crate::git::sync_rhythm::release_window(app, &label);
+            crate::git::delivery::service(app).release_client(&label);
             app.state::<crate::apps::AppSourceState>()
                 .release_webview(&label);
         }

@@ -19,6 +19,7 @@ use svode_core::system_path;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::git::service::GitService;
 use crate::project_sessions::{ProjectSessions, RequestSession};
 use crate::signals::{ActorSignal, ProjectSignal, Signal};
 use crate::watcher::FileWatcher;
@@ -29,6 +30,10 @@ const REINDEX_PARALLELISM: usize = 4;
 /// to the common runtime. Each notification describes a decision already made
 /// by the project service.
 pub trait ProjectHost {
+    fn git(&self) -> Option<&GitService> {
+        None
+    }
+
     fn repair_project(&self, project: &Path) -> impl Future<Output = ()> + Send;
     fn repair_scope(&self, project: &Path, dir: &Path) -> impl Future<Output = ()> + Send;
     fn release_index_keys(&self, keys: Vec<IndexKey>) -> impl Future<Output = ()> + Send;
@@ -228,8 +233,9 @@ impl ProjectRuntime {
         let dirs = self
             .observed_dirs(self.index.keys_for_project(project).await)
             .await;
-        self.retire_observations(project, dirs).await;
+        self.retire_observations(project, dirs.clone()).await;
         self.served_roots.lock().unwrap().remove(project);
+        self.retire_git(host, dirs).await;
         self.stop_project_index_tasks(project).await;
         let closed = self.index.close_project(project).await;
         host.release_index_keys(closed.into_iter().collect()).await;
@@ -246,6 +252,21 @@ impl ProjectRuntime {
         {
             self.routines.close_project(&canonical).await;
         }
+    }
+
+    async fn retire_git(&self, host: &impl ProjectHost, departed: HashSet<PathBuf>) {
+        let Some(git) = host.git().filter(|_| !departed.is_empty()) else {
+            return;
+        };
+        let projects = self.served_roots.lock().unwrap().clone();
+        let mut remaining = HashSet::new();
+        for project in projects {
+            remaining.extend(
+                self.observed_dirs(self.index.keys_for_project(&project).await)
+                    .await,
+            );
+        }
+        git.retire_project_paths(departed, remaining);
     }
 
     /// Called once the host has stopped accepting work and its scheduler has
@@ -372,11 +393,12 @@ impl ProjectRuntime {
         for dir in ready {
             dirs.remove(Path::new(&system_path::user_facing_path(&dir)));
         }
-        self.retire_observations(project, dirs).await;
+        self.retire_observations(project, dirs.clone()).await;
         for key in &departed {
             self.stop_index_task(key).await;
         }
         let rebuild = self.index.apply_spaces_change(project, &change).await;
+        self.retire_git(host, dirs).await;
         host.release_index_keys(departed).await;
         if let Err(error) = self.routines.reconcile_project(&self.index, project).await {
             tracing::warn!("routine pools did not follow the spaces of the project: {error}");

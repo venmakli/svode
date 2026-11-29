@@ -65,13 +65,10 @@ pub fn run() {
         }))
         .plugin(webview_file_drop::plugin())
         .manage(agent_context::AgentContextState::new())
-        .manage(runtime::RuntimeSignals::default())
         .manage(agent_sessions::AgentSessionsState::new())
         .manage(agent_runtime::WebviewClients::default())
         .manage(Arc::new(svode_core::page::nonce::WriteNonceRegistry::new()))
         .manage(git::GitState::new())
-        .manage(git::auto_versions::AutoVersionState::new())
-        .manage(git::sync_rhythm::SyncRhythmState::new())
         .manage(identity::IdentityState::new())
         .manage(routines::RoutineSchedulerState::new())
         .manage(project_list::ProjectListState::new())
@@ -145,18 +142,11 @@ pub fn run() {
             app.manage(terminal::TerminalManager::new(agents.runtime().writers()));
             app.manage(routines::RoutineAcpLaunches::new(agents.clone()));
             app.manage(agents.clone());
-            app_windows::build_main_window(app.handle())?;
-            app.manage(git::GitHostState::new(app.handle().clone()));
             app.manage(git::access::RepositoryAccessState::new(
                 app.handle().clone(),
             ));
-            let git_runtime = app.state::<git::GitState>().runtime().clone();
-            let git_host = app.state::<git::GitHostState>().handle().clone();
-            let service = Arc::new(svode_core::git::autocommit::AutocommitService::new(
-                git_runtime,
-                git_host,
-            ));
-            app.manage(service);
+            git::delivery::initialize(app.handle(), &app.path().app_config_dir()?);
+            app_windows::build_main_window(app.handle())?;
             let speech = speech::SpeechState::new(
                 &app.path().app_data_dir()?,
                 &app.package_info().version.to_string(),
@@ -172,7 +162,7 @@ pub fn run() {
             // ACP turns in a repository hold its content versions (Stage 11 1.E).
             agents
                 .runtime()
-                .observe_turns(Arc::new(git::turns::AcpTurns::new(app.handle().clone())));
+                .observe_turns(git::delivery::service(app.handle()).inner().clone());
             app.state::<routines::RoutineSchedulerState>()
                 .sync(app.handle());
             app.state::<project_list::ProjectListState>()
@@ -379,7 +369,7 @@ fn exit_waiting_steps(app_handle: &tauri::AppHandle) -> Vec<exit_sequence::Waiti
             app.state::<terminal::TerminalManager>().kill_all();
         }),
         step("automatic versions", |app| {
-            on_exit_thread(git::auto_versions::close_on_quit(app));
+            on_exit_thread(git::delivery::service(app).close_on_quit());
         }),
         step("autocommit flush", |app| {
             on_exit_thread(

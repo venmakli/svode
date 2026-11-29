@@ -388,7 +388,7 @@ pub(crate) async fn space_created(
     project: &Path,
 ) {
     reconcile_spaces(app, project_runtime, project).await;
-    crate::git::auto_versions::commit_space_creations(app, project).await;
+    crate::git::delivery::commit_space_creations(app, project).await;
 }
 
 // --- Clone project ---

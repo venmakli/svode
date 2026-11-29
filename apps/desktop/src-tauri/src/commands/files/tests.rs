@@ -1298,10 +1298,7 @@ async fn tree_order_save_of_one_section_keeps_the_others_and_versions_only_a_cha
     let written = "{\n  \".\": [\n    \"ideas\",\n    \"notes\"\n  ],\n  \"ideas\": [\n    \"z.md\",\n    \"a.md\"\n  ],\n  \"notes\": [\n    \"n2.md\",\n    \"n1.md\"\n  ]\n}";
     std::fs::write(&order_path, written).unwrap();
     let runtime = Arc::new(svode_core::git::state::GitRuntime::new());
-    let autocommit = AutocommitService::new(
-        runtime.clone(),
-        Arc::new(crate::git::auto_versions::QuietHost),
-    );
+    let autocommit = AutocommitService::new(runtime.clone(), Arc::new(QuietHost));
     let space_str = space.to_str().unwrap();
     let root = |names: &[&str]| {
         BTreeMap::from([(
@@ -2115,10 +2112,7 @@ async fn page_create_under_a_leaf_versions_the_conversion_the_creation_and_the_o
     let dela = root.join("dela");
     let atlas = root.join("atlas");
     let runtime = Arc::new(svode_core::git::state::GitRuntime::new());
-    let autocommit = AutocommitService::new(
-        runtime.clone(),
-        Arc::new(crate::git::auto_versions::QuietHost),
-    );
+    let autocommit = AutocommitService::new(runtime.clone(), Arc::new(QuietHost));
     let index_state = IndexState::new();
     for id in ["dela", "atlas"] {
         index_state
@@ -2195,4 +2189,78 @@ async fn page_create_under_a_leaf_versions_the_conversion_the_creation_and_the_o
             .any(|(_, paths)| paths.contains(&atlas.join("Cross.md"))),
         "{in_atlas:?}"
     );
+}
+
+/// A host that allows every mutation and delivers nothing.
+pub(crate) struct QuietHost;
+
+impl svode_core::git::transfer::TransferObserver for QuietHost {}
+
+impl svode_core::git::host::GitHost for QuietHost {
+    fn authorize_repository<'a>(
+        &'a self,
+        _: &'a Path,
+    ) -> svode_core::git::host::HostFuture<'a, Result<(), svode_core::git::GitError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn authorize_paths<'a>(
+        &'a self,
+        _: Vec<PathBuf>,
+    ) -> svode_core::git::host::HostFuture<'a, Result<(), svode_core::git::GitError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn invalidate_repository_access<'a>(
+        &'a self,
+        _: &'a svode_core::git::cli::GitCli,
+        _: &'a Path,
+    ) -> svode_core::git::host::HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn record_write_evidence<'a>(
+        &'a self,
+        _: &'a svode_core::git::cli::GitCli,
+        _: &'a Path,
+    ) -> svode_core::git::host::HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn refresh_synced_repository<'a>(
+        &'a self,
+        _: &'a svode_core::git::cli::GitCli,
+        _: &'a Path,
+    ) -> svode_core::git::host::HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn invalidate_actor_space<'a>(
+        &'a self,
+        _: &'a Path,
+    ) -> svode_core::git::host::HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn publish_commit(&self, _: &Path, _: &Path) {}
+
+    fn schedule_auto_sync(&self, _: &Path) {}
+
+    fn publish_sync_state(
+        &self,
+        _: &Path,
+        _: bool,
+        _: bool,
+        _: Option<&svode_core::git::flow::SyncReport>,
+        _: Option<&svode_core::git::operations::SharedError>,
+    ) {
+    }
+
+    fn publish_publication(
+        &self,
+        _: &Path,
+        _: &str,
+        _: Option<&svode_core::git::flow::ParentPublication>,
+    ) {
+    }
 }

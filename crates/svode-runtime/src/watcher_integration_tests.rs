@@ -1,5 +1,3 @@
-use std::sync::atomic::AtomicUsize;
-
 use serde_json::Value;
 use svode_core::git::GitError;
 use svode_core::space_config::{self, SpaceConfig, SpaceRef};
@@ -19,7 +17,6 @@ struct TestPlacement {
     nonces: WriteNonceRegistry,
     actors: ActorCatalogState,
     signals: SignalSubscriptions,
-    git_touches: AtomicUsize,
 }
 
 impl ProjectHost for TestHost {
@@ -55,12 +52,6 @@ impl WatchHost for TestHost {
     fn publish_signal(&self, signal: &Signal) {
         self.0.signals.publish(signal);
     }
-
-    fn git_touched(&self, _space: &Path) {
-        self.0.git_touches.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn repository_changed(&self, _space: &Path, _repository: &Path) {}
 
     fn context_targets(&self, _path: &Path) -> Vec<(String, String)> {
         Vec::new()
@@ -220,7 +211,6 @@ async fn two_clients_share_a_watch_and_peek_receives_changes_without_holding_it(
     second_start.unwrap();
     host.watch(first, &space, true).await.unwrap();
     assert_eq!(host.watch_count(&space), 2);
-    assert_eq!(host.0.git_touches.load(Ordering::Relaxed), 1);
     wait_for_observer(&root, &mut first_rx).await;
 
     host.0

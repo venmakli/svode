@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -195,9 +196,8 @@ impl svode_tools::host::ToolHost for DesktopMcpHost {
     fn git_host(&self) -> Option<&dyn svode_core::git::host::GitHost> {
         Some(
             self.app
-                .state::<crate::git::delivery::GitHostState>()
+                .state::<Arc<svode_runtime::git::service::GitService>>()
                 .inner()
-                .handle()
                 .as_ref(),
         )
     }
@@ -220,7 +220,7 @@ impl svode_tools::host::ToolHost for DesktopMcpHost {
             )
             .await;
         } else {
-            crate::git::auto_versions::commit_space_creations(&self.app, project).await;
+            crate::git::delivery::commit_space_creations(&self.app, project).await;
         }
     }
 

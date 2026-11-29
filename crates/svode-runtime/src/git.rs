@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+pub mod service;
+
 use serde::{Deserialize, Serialize};
 use svode_core::git::access::RepositoryAccessSnapshot;
 use svode_core::git::cli::GitAvailability;

@@ -1,0 +1,177 @@
+//! Repository timing, work boundaries and notification delivery shared by
+//! the embedded and standalone placements.
+
+mod delivery;
+mod sync;
+mod transfers;
+mod turns;
+mod versions;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use svode_core::git::GitError;
+use svode_core::git::autocommit::AutocommitService;
+use svode_core::git::cli::GitCli;
+use svode_core::git::host::{GitHost, HostFuture};
+use svode_core::git::state::GitRuntime;
+use svode_core::git::versions::MessageLanguage;
+use tokio::runtime::Handle;
+
+use super::{GitSignal, GitTransferUpdate};
+use crate::project_runtime::ProjectRuntime;
+pub use transfers::GitTransfers;
+
+/// Effects of the hosting installation. The service owns timing, Git
+/// operations and the routing of their results.
+pub trait GitEffects: Send + Sync {
+    fn message_language(&self) -> MessageLanguage;
+    fn client_visible(&self, client: &str) -> bool;
+    fn project_runtime(&self) -> &ProjectRuntime;
+    fn signal(&self, signal: GitSignal);
+
+    fn authorize_repository<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> HostFuture<'a, Result<(), GitError>>;
+    fn invalidate_repository_access<'a>(
+        &'a self,
+        cli: &'a GitCli,
+        repository: &'a Path,
+    ) -> HostFuture<'a, ()>;
+    fn record_write_evidence<'a>(
+        &'a self,
+        cli: &'a GitCli,
+        repository: &'a Path,
+    ) -> HostFuture<'a, ()>;
+    fn refresh_synced_repository<'a>(
+        &'a self,
+        cli: &'a GitCli,
+        repository: &'a Path,
+    ) -> HostFuture<'a, ()>;
+    fn invalidate_actor_space<'a>(&'a self, space: &'a Path) -> HostFuture<'a, ()>;
+    fn invalidate_committed_actors(&self, repository: &Path);
+    fn refresh_unsent_lfs(&self, repository: &Path);
+}
+
+#[derive(Clone)]
+pub struct GitService {
+    state: Arc<Inner>,
+    // A background operation keeps the publication revision at its start.
+    publication_revision: Option<u64>,
+}
+
+struct Inner {
+    runtime: Arc<GitRuntime>,
+    effects: Box<dyn GitEffects>,
+    executor: Handle,
+    last_sync_store: PathBuf,
+    versions: Mutex<versions::Planner>,
+    sync: Mutex<sync::Schedule>,
+    routes: Mutex<delivery::SyncRoutes>,
+    turns: Mutex<turns::TurnJobs>,
+    transfers: GitTransfers,
+    closing: AtomicBool,
+}
+
+impl GitService {
+    pub fn new(
+        runtime: Arc<GitRuntime>,
+        effects: impl GitEffects + 'static,
+        executor: Handle,
+        config_dir: &Path,
+    ) -> Self {
+        Self {
+            state: Arc::new(Inner {
+                runtime,
+                effects: Box::new(effects),
+                executor,
+                last_sync_store: config_dir.join(svode_core::git::last_sync::LAST_SYNC_FILE),
+                versions: Mutex::default(),
+                sync: Mutex::default(),
+                routes: Mutex::default(),
+                turns: Mutex::default(),
+                transfers: GitTransfers::default(),
+                closing: AtomicBool::new(false),
+            }),
+            publication_revision: None,
+        }
+    }
+
+    pub fn transfers(&self) -> &GitTransfers {
+        &self.state.transfers
+    }
+
+    pub fn autocommit(&self) -> AutocommitService {
+        AutocommitService::new(self.state.runtime.clone(), self.host_handle())
+    }
+
+    fn with_publication_revision(&self, revision: u64) -> Self {
+        Self {
+            state: self.state.clone(),
+            publication_revision: Some(revision),
+        }
+    }
+
+    fn host_handle(&self) -> Arc<dyn GitHost> {
+        Arc::new(self.clone())
+    }
+
+    fn closing(&self) -> bool {
+        self.state.closing.load(Ordering::Acquire)
+    }
+
+    /// Pause timers whose projects stopped being served. A live turn owns
+    /// its repository until its own end, independently of its observers.
+    pub(crate) fn retire_project_paths(
+        &self,
+        departed: HashSet<PathBuf>,
+        remaining: HashSet<PathBuf>,
+    ) {
+        let remaining: HashSet<_> = remaining
+            .iter()
+            .filter_map(|path| versions::repository_of(path))
+            .collect();
+        self.retire_repositories(
+            departed
+                .iter()
+                .filter_map(|path| versions::repository_of(path))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .filter(|repo| !remaining.contains(repo)),
+        );
+    }
+
+    fn retire_repositories(&self, repositories: impl IntoIterator<Item = PathBuf>) {
+        for repo in repositories {
+            if !svode_core::git::versions::turns::holds(&repo) {
+                self.retire_version_timer(&repo);
+                self.retire_sync_timer(&repo);
+            }
+        }
+    }
+
+    pub async fn close_on_quit(&self) {
+        self.state.closing.store(true, Ordering::Release);
+        self.cancel_sync_timers();
+        self.cancel_version_timers();
+        if tokio::time::timeout(Duration::from_secs(10), async {
+            self.await_turn_jobs().await;
+            self.flush_versions().await;
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("automatic versions on quit timed out; edits stay uncommitted");
+        }
+    }
+}
+
+/// Logs a failed sync with the typed publication refusal and blocked paths.
+pub use sync::warn_sync_failed;
+
+#[cfg(test)]
+mod tests;
