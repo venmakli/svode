@@ -2,24 +2,25 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::AgentSessionsState;
-use super::live_status::external_liveness;
-use super::read_model;
 use super::types::{
     AgentSessionReentryError, AgentSessionReentryErrorCode, AgentSessionReentryMode,
-    AgentSessionReentryResult, native_writer_key,
+    AgentSessionReentryResult,
 };
 use crate::error::AppError;
-use crate::terminal::{AgentTerminalSpawn, AgentTerminalSurface, quote_agent_shell_command};
+use crate::terminal::{AgentTerminalSpawn, quote_agent_shell_command};
 use svode_agents::writer::{UnknownLiveness, Writer, WriterClaim, WriterRefusal, WriterRegistry};
 use svode_core::agent_adapters::{AgentId, resolve_space_executable};
 use svode_core::system_path;
 use svode_runtime::agent_sessions::catalog::{
-    AgentSession, AgentSessionResumeCommand, AgentSessionScopeKind, AgentSessionScopeStatus,
+    AgentSession, AgentSessionResumeCommand, AgentSessionScopeKind,
+};
+use svode_runtime::agent_sessions::terminal_evidence::AgentTerminalSurface;
+use svode_runtime::agent_sessions::{
+    AgentSessionCatalog, external_liveness, native_writer_key, resolve_safe_cwd,
 };
 
 pub(crate) fn reenter_session<ResolveCli, SpawnShell>(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     project_path: String,
     session_id: String,
     terminal_surfaces: Vec<AgentTerminalSurface>,
@@ -31,7 +32,7 @@ where
     ResolveCli: FnMut(&AgentSession, &Path) -> Option<String>,
     SpawnShell: FnMut(AgentTerminalSpawn, WriterClaim) -> Result<String, AppError>,
 {
-    let list = match read_model::list_sessions(state, project_path, terminal_surfaces, Vec::new()) {
+    let list = match state.list_for_reentry(project_path, terminal_surfaces) {
         Ok(list) => list,
         Err(AppError::PathNotAccessible(path)) => {
             return Ok(error_result(
@@ -275,58 +276,6 @@ fn error_result(
     }
 }
 
-pub(super) fn resolve_safe_cwd(
-    session: &AgentSession,
-    project: &Path,
-) -> Result<String, Option<String>> {
-    let raw_candidates = cwd_candidates(session);
-    for raw in &raw_candidates {
-        if let Some(cwd) = canonical_existing_dir(raw, project) {
-            return Ok(cwd);
-        }
-    }
-
-    if matches!(session.scope_status, AgentSessionScopeStatus::Ready) {
-        if let Ok(project) = fs::canonicalize(project)
-            && project.is_dir()
-        {
-            return Ok(system_path::user_facing_path(&project));
-        }
-    }
-
-    Err(raw_candidates.into_iter().next())
-}
-
-fn cwd_candidates(session: &AgentSession) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(cwd) = session
-        .resume_command
-        .as_ref()
-        .and_then(|command| command.cwd.clone())
-    {
-        out.push(cwd);
-    }
-    if let Some(cwd) = &session.cwd
-        && !out.iter().any(|existing| existing == cwd)
-    {
-        out.push(cwd.clone());
-    }
-    out
-}
-
-fn canonical_existing_dir(raw: &str, project: &Path) -> Option<String> {
-    let path = PathBuf::from(raw);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        project.join(path)
-    };
-    let canonical = fs::canonicalize(path).ok()?;
-    canonical
-        .is_dir()
-        .then(|| system_path::user_facing_path(&canonical))
-}
-
 fn scope_config_dir(session: &AgentSession, project: &Path) -> PathBuf {
     if matches!(session.scope_kind, AgentSessionScopeKind::Space)
         && let Some(space_path) = &session.space_path
@@ -339,8 +288,10 @@ fn scope_config_dir(session: &AgentSession, project: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_sessions::AgentSessionsState;
-    use crate::terminal::AgentTerminalSurface;
+    use svode_runtime::agent_sessions::test_support::{
+        hermes_session as session, hermes_store as store, local_catalog, refresh_hermes, seed_acp,
+    };
+
     use svode_core::agent_adapters::AgentAdapterKind;
 
     // An empty search PATH keeps the developer's own CLIs out of the tests.
@@ -365,7 +316,7 @@ mod tests {
     }
 
     /// The session as Codex lists it over ACP.
-    fn listed(state: &AgentSessionsState, source_session_id: &str, cwd: &Path) {
+    fn listed(state: &AgentSessionCatalog, source_session_id: &str, cwd: &Path) {
         let list = svode_agents::catalog::SessionList {
             sessions: vec![svode_agents::catalog::ListedSession {
                 key: svode_agents::identity::SessionKey::from_acp("codex", source_session_id, true),
@@ -375,7 +326,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        state.acp_lists.apply("codex", Ok(list), 1);
+        seed_acp(state, "codex", list);
     }
 
     fn write_root_config(project: &Path, spaces: Vec<serde_json::Value>) {
@@ -427,7 +378,7 @@ mod tests {
         let project = temp.path().join("project");
         fs::create_dir_all(&project).expect("project");
 
-        let state = AgentSessionsState::with_home(home);
+        let state = local_catalog(home);
         listed(&state, "live", &project);
         let result = reenter_session(
             &state,
@@ -464,7 +415,7 @@ mod tests {
             .to_string(),
         );
 
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = local_catalog(home.clone());
         listed(&state, "done", &project);
         // No liveness evidence: terminal resume runs without a confirmation.
         let writers = WriterRegistry::default();
@@ -521,7 +472,7 @@ mod tests {
         fs::create_dir_all(&project).expect("project");
         write_active_codex_rollout(&home, ELSEWHERE);
 
-        let state = AgentSessionsState::with_home(home);
+        let state = local_catalog(home);
         listed(&state, ELSEWHERE, &project);
         let writers = WriterRegistry::default();
         let result = reenter_session(
@@ -557,7 +508,7 @@ mod tests {
         let project = temp.path().join("project");
         fs::create_dir_all(&project).expect("project");
 
-        let state = AgentSessionsState::with_home(home);
+        let state = local_catalog(home);
         listed(&state, "in-svode", &project);
         let writers = WriterRegistry::default();
         let _acp = writers
@@ -601,7 +552,7 @@ mod tests {
             })],
         );
 
-        let state = AgentSessionsState::with_home(home);
+        let state = local_catalog(home);
         listed(&state, "missing", &project.join("missing/sub"));
         let result = reenter_session(
             &state,
@@ -632,7 +583,7 @@ mod tests {
         let project = temp.path().join("project");
         fs::create_dir_all(&project).expect("project");
 
-        let state = AgentSessionsState::with_home(home);
+        let state = local_catalog(home);
         listed(&state, "no-cli", &project);
         let result = reenter_session(
             &state,
@@ -705,8 +656,6 @@ mod tests {
 
     #[test]
     fn a_hermes_conversation_continues_at_its_tip_in_its_profile() {
-        use crate::agent_sessions::native_status::hermes::tests::{session, store};
-
         let temp = tempfile::tempdir().expect("temp dir");
         let home = temp.path().join("home");
         let project = temp.path().join("project");
@@ -726,13 +675,12 @@ mod tests {
             .concat(),
         );
         store(&home.join(".hermes/state.db"), "");
-        let state = AgentSessionsState::with_home(home);
-        let reads = state.native_catalogs.refresh(&[AgentAdapterKind::Hermes]);
-        tauri::async_runtime::block_on(async {
-            for read in reads {
-                read.await.expect("read");
-            }
-        });
+        let state = local_catalog(home);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("catalogue test runtime")
+            .block_on(refresh_hermes(&state));
 
         let writers = WriterRegistry::default();
         let tip = native_writer_key(&AgentAdapterKind::Hermes.id(), "t");

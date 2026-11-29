@@ -21,11 +21,11 @@ use svode_agents::catalog::{ListBounds, ListedSession};
 use svode_agents::identity::{IdentityNamespace, SessionKey};
 use svode_agents::registry::{AdapterRuntimeRegistry, CatalogSource, NativeCatalogStore};
 use svode_core::agent_adapters::{AgentAdapterKind, AgentId};
-use tauri::async_runtime::JoinHandle;
+use tokio::task::JoinHandle;
 
 use super::StoreRoot;
 use super::native_status::hermes;
-use svode_runtime::agent_sessions::catalog::{
+use crate::agent_sessions::catalog::{
     AgentSessionDiagnosticSeverity, AgentSessionSourceReport, AgentSessionSourceStatus,
 };
 
@@ -179,12 +179,11 @@ impl NativeCatalogSources {
                 }
                 source.reading = true;
                 let this = self.clone();
-                reads.push(tauri::async_runtime::spawn(async move {
+                reads.push(crate::agent_sessions::executor().spawn(async move {
                     let started = Instant::now();
                     let roots = this.roots.clone();
-                    let mut read = tauri::async_runtime::spawn_blocking(move || {
-                        read_store(store, &roots.root(store))
-                    });
+                    let mut read =
+                        tokio::task::spawn_blocking(move || read_store(store, &roots.root(store)));
                     let result = match tokio::time::timeout(READ_TIMEOUT, &mut read).await {
                         Ok(joined) => joined,
                         Err(_) => {
@@ -402,7 +401,7 @@ fn read_of(source: AgentId, store: NativeCatalogStore, list: &SourceList) -> Nat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_sessions::native_status::hermes::tests::{session, store};
+    use crate::agent_sessions::native_status::hermes::fixture::{session, store};
 
     /// An absolute folder of a session on this OS.
     const W: &str = if cfg!(windows) { "C:/w" } else { "/w" };
@@ -549,7 +548,7 @@ mod tests {
     }
 
     fn settle(reads: Vec<JoinHandle<()>>) {
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             for read in reads {
                 read.await.unwrap();
             }

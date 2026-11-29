@@ -17,8 +17,6 @@ use portable_pty::{Child as PtyChild, CommandBuilder, MasterPty, PtySize, native
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::agent_sessions::terminal_outcomes::{SavedTerminalOutcome, save_terminal_outcome};
-use crate::agent_sessions::types::{native_writer_key, terminal_resume_argv};
 use crate::error::AppError;
 use svode_agents::status::{InteractionKind, SessionState, StatusConfidence, StopReason};
 use svode_agents::writer::{
@@ -26,8 +24,15 @@ use svode_agents::writer::{
 };
 use svode_core::system_path;
 use svode_runtime::agent_sessions::catalog::AgentSessionResumeCommand;
+#[cfg(test)]
+use svode_runtime::agent_sessions::terminal_evidence::agent_exit_outcome;
+use svode_runtime::agent_sessions::terminal_evidence::{
+    AgentTerminalStatusEvidence, AgentTerminalSurface, CurrentPtySession, LivePtyProcesses,
+};
+use svode_runtime::agent_sessions::{
+    SavedTerminalOutcome, native_writer_key, save_terminal_outcome, terminal_resume_argv,
+};
 
-pub(crate) use process_tree::PtyProcess;
 use pty_ready::PtyReady;
 
 const OUTPUT_EVENT: &str = "terminal:output";
@@ -230,73 +235,6 @@ struct AgentTerminalOutcomeEvidence {
     exit_code: Option<i32>,
     reason: String,
     observed_at: String,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AgentTerminalSurface {
-    pub pty_id: String,
-    pub agent_session_id: String,
-    #[serde(skip)]
-    pub(crate) mcp_project_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub source: AgentId,
-    pub source_session_id: String,
-    pub live: bool,
-    pub initial_agent_argv: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_agent_cwd: Option<String>,
-    pub shell_cwd: String,
-    pub created_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_output_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_input_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_evidence: Option<AgentTerminalStatusEvidence>,
-    /// The surface follows its session by the approximate source of Codex
-    /// (DF-163 R7), not by an exact record of its process.
-    #[serde(skip)]
-    pub(crate) approximate_binding: bool,
-}
-
-/// A live PTY with the running processes under its shell, the shell first
-/// and nearer processes before deeper ones (DF-163 R2).
-pub(crate) struct LivePtyProcesses {
-    pub pty_id: String,
-    /// The directory the shell was started in.
-    pub cwd: String,
-    pub processes: Vec<PtyProcess>,
-}
-
-/// The session the agent process in a live PTY runs now, by the native
-/// evidence of that process (DF-163 R2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CurrentPtySession {
-    pub pty_id: String,
-    pub agent_session_id: String,
-    pub source: AgentId,
-    pub source_session_id: String,
-    /// Told by the approximate source of Codex (DF-163 R7).
-    pub approximate: bool,
-}
-
-/// Status evidence of a managed PTY: an exit code is exact, a request
-/// recognized in the terminal text is approximate.
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AgentTerminalStatusEvidence {
-    pub state: SessionState,
-    pub confidence: StatusConfidence,
-    pub reason: String,
-    pub observed_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -970,7 +908,7 @@ impl TerminalManager {
             saved_outcome(surface, &outcome)
         });
         if let Some((project, saved)) = finished {
-            save_terminal_outcome(&project, &saved);
+            persist_terminal_outcome(&project, &saved);
         }
     }
 
@@ -1207,8 +1145,16 @@ fn finish_reader_surface(
         saved_outcome(surface, &outcome)
     });
     if let Some((project, saved)) = outcome {
-        save_terminal_outcome(&project, &saved);
+        persist_terminal_outcome(&project, &saved);
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "terminal-reader, Tokio blocking pool or desktop-exit thread, never the main thread"
+)]
+fn persist_terminal_outcome(project: &Path, outcome: &SavedTerminalOutcome) {
+    tauri::async_runtime::block_on(save_terminal_outcome(project, outcome));
 }
 
 /// The outcome as the catalogue saves it in the project the terminal is
@@ -1251,24 +1197,6 @@ fn outcome_status_evidence(
         confidence: StatusConfidence::Exact,
         reason,
         observed_at,
-    }
-}
-
-/// An exit code says only that the process ended: no stop reason on success,
-/// `error` on any non-zero code.
-pub(crate) fn agent_exit_outcome(exit_code: i32) -> (SessionState, String) {
-    if exit_code == 0 {
-        (
-            SessionState::Idle { stop_reason: None },
-            "initial agent command exited successfully".to_string(),
-        )
-    } else {
-        (
-            SessionState::Idle {
-                stop_reason: Some(StopReason::Error),
-            },
-            format!("initial agent command exited with code {exit_code}"),
-        )
     }
 }
 
@@ -2857,8 +2785,13 @@ mod tests {
 
     /// What a later start of the app reads from the project.
     fn saved_after_restart(project: &Path) -> Vec<SavedTerminalOutcome> {
-        crate::agent_sessions::terminal_outcomes::SavedTerminalOutcomes::default()
-            .of_project(project)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("catalogue test runtime")
+            .block_on(svode_runtime::agent_sessions::read_terminal_outcomes(
+                project,
+            ))
     }
 
     /// DF-164 acceptance 2: the outcome of a closed terminal, of the app

@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 use svode_agents::registry::{AdapterRuntimeRegistry, CatalogSource};
 use svode_core::agent_adapters::AgentAdapterKind;
-use tauri::async_runtime::JoinHandle;
+use tokio::task::JoinHandle;
 
 use super::acp_list::{AcpListSources, CatalogLister};
 use super::scope;
-use crate::terminal::LivePtyProcesses;
+use crate::agent_sessions::catalog::AgentSession;
+use crate::agent_sessions::terminal_evidence::LivePtyProcesses;
 use svode_agents::host::sessions::AgentSessionHost;
-use svode_runtime::agent_sessions::catalog::AgentSession;
 
 /// A live terminal of Svode with the agents whose processes run under its
 /// shell, the one nearest the shell first.
@@ -120,7 +120,7 @@ pub(super) fn without_session(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::terminal::PtyProcess;
+    use crate::agent_sessions::terminal_evidence::PtyProcess;
 
     /// A process of a terminal tree with its name and the names its command
     /// line gives it, as the process tree reads them.

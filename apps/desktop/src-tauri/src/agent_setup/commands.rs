@@ -14,11 +14,11 @@ use svode_runtime::device_agents::DeviceAgentOperations;
 use svode_runtime::signals::{DeviceAgentSignal, Signal};
 use tauri::{AppHandle, Manager, State};
 
-use crate::agent_sessions::AgentSessionsState;
 use crate::error::AppError;
 use crate::runtime::{LocalRuntime, RuntimeSignals};
 use crate::terminal::{TerminalManager, TerminalSession};
 use svode_agents::host::sessions::AgentSessionHost;
+use svode_runtime::agent_sessions::AgentSessionCatalog;
 
 /// Opens a terminal in the home directory with the agent's own sign-in
 /// command. The agent keeps its credentials; Svode never sees them (A5).
@@ -147,11 +147,11 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
         let app = self.app;
         let state = self.app.state::<AgentSetupHost>();
         let runtime = self.app.state::<Arc<AgentSessionHost>>();
-        let sessions = self.app.state::<AgentSessionsState>();
+        let sessions = self.app.state::<AgentSessionCatalog>();
         let (agent, declared) = state.add_custom_agent(definition, checked)?;
         let id = agent.id.agent_id().as_str();
         runtime.runtime().restore_declared(id, declared);
-        sessions.acp_lists.remember(id);
+        sessions.remember_agent(id);
         app.state::<RuntimeSignals>()
             .publish(&Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(())));
         custom_setup(&state, &runtime, &agent).await
@@ -186,12 +186,12 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
         let app = self.app;
         let state = self.app.state::<AgentSetupHost>();
         let runtime = self.app.state::<Arc<AgentSessionHost>>();
-        let sessions = self.app.state::<AgentSessionsState>();
+        let sessions = self.app.state::<AgentSessionCatalog>();
         state.remove_custom_agent(&agent)?;
         let id = agent.agent_id().as_str();
         runtime.forget_agent(id);
         runtime.runtime().restore_declared(id, None);
-        sessions.acp_lists.forget(id);
+        sessions.forget_agent(id);
         app.state::<RuntimeSignals>()
             .publish(&Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(())));
         Ok(())

@@ -28,7 +28,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::lifecycle::{RoutineRunLifecycleSink, RunOutcomeEvidence};
 use crate::AppError;
-use crate::agent_sessions::types::catalog_session_id;
+use svode_runtime::agent_sessions::catalog_session_id;
 
 /// The live ACP launches of Routines in this process, by run id.
 pub(crate) struct RoutineAcpLaunches {

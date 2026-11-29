@@ -1,6 +1,30 @@
+mod acp_list;
+mod cache;
 pub mod catalog;
+mod chat;
+mod host;
+mod live_status;
+mod native_catalog;
+mod native_status;
+mod read_model;
+mod refresh;
+mod scope;
+mod terminal_agents;
+pub mod terminal_evidence;
+mod terminal_outcomes;
+mod terminal_sessions;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+mod types;
+
+pub use host::{AgentSessionCatalog, CatalogTerminals};
+pub use live_status::external_liveness;
+pub use scope::{normalize_project_path, resolve_safe_cwd};
+pub use terminal_outcomes::{SavedTerminalOutcome, read_terminal_outcomes, save_terminal_outcome};
+pub use types::{catalog_session_id, native_writer_key, terminal_resume_argv};
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Serialize;
 use svode_agents::activity::{DetailOutcome, MediaOutcome};
@@ -17,6 +41,36 @@ use crate::error::AppError;
 use crate::registry::operations;
 use crate::{Address, RuntimeError};
 use catalog::{AgentSessionsHotStatusResult, AgentSessionsListResult};
+
+/// Roots of native stores may depend on the agent's environment.
+type StoreRoot = Arc<dyn Fn() -> PathBuf + Send + Sync>;
+
+fn executor() -> tokio::runtime::Handle {
+    #[cfg(any(test, feature = "test-support"))]
+    return tokio::runtime::Handle::try_current().unwrap_or_else(|_| test_executor());
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    tokio::runtime::Handle::current()
+}
+
+/// Synchronous catalogue readers run on the runtime's blocking pool.
+fn block_on_io<F: std::future::Future>(future: F) -> F::Output {
+    executor().block_on(future)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn test_executor() -> tokio::runtime::Handle {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+        .handle()
+        .clone()
+}
 
 /// What the first send of a new session draft did.
 #[derive(Debug, Serialize)]

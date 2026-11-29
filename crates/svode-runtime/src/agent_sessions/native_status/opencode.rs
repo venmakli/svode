@@ -309,7 +309,7 @@ pub(crate) mod fixture {
 
     /// Runs these statements on the store as its writer.
     pub(crate) fn execute(db: &Path, statements: &[String]) {
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             let pool = SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect_with(

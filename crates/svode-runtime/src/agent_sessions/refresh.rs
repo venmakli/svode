@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use tokio::sync::{Mutex, Semaphore, watch};
 
+use crate::agent_sessions::catalog::AgentSessionsListResult;
 use crate::error::AppError;
-use svode_runtime::agent_sessions::catalog::AgentSessionsListResult;
 
 const MAX_CONCURRENT_AGENT_SESSION_READS: usize = 1;
 
@@ -22,6 +22,14 @@ pub(crate) enum AgentSessionsReadKind {
 }
 
 impl AgentSessionsReadKind {
+    pub(super) fn operation(self) -> &'static str {
+        match self {
+            Self::Discovery => "agent_sessions_list",
+            Self::FullRefresh => "agent_sessions_refresh",
+            Self::Saved => "agent_sessions_list_saved",
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Discovery => "discovery",
@@ -348,11 +356,11 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
     use super::*;
-    use crate::agent_sessions::{AgentSessionsState, read_model};
-    use svode_runtime::agent_sessions::catalog::{
+    use crate::agent_sessions::catalog::{
         AgentSessionsCacheMode, AgentSessionsCacheReport, AgentSessionsListStatus,
         AgentSessionsSummary,
     };
+    use crate::agent_sessions::{AgentSessionCatalog, read_model};
 
     fn empty_result(project_path: &str) -> AgentSessionsListResult {
         AgentSessionsListResult {
@@ -394,7 +402,7 @@ mod tests {
     }
 
     /// Large last good lists of both agents, with no native logs.
-    fn list_large_catalogues(state: &AgentSessionsState, project: &Path, session_count: usize) {
+    fn list_large_catalogues(state: &AgentSessionCatalog, project: &Path, session_count: usize) {
         for agent in ["codex", "claude-code"] {
             let sessions = (0..session_count)
                 .map(|index| svode_agents::catalog::ListedSession {
@@ -713,7 +721,7 @@ mod tests {
         fs::create_dir_all(&project).expect("create project");
 
         let coordinator = AgentSessionsReadCoordinator::default();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         list_large_catalogues(&state, &project, SESSIONS_PER_SOURCE);
         let calls = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new((StdMutex::new(false), Condvar::new()));

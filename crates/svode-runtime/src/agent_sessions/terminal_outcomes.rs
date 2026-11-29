@@ -18,7 +18,7 @@ const TABLE: &str = "terminal_outcome";
 
 /// The last outcome a Svode terminal of a session ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SavedTerminalOutcome {
+pub struct SavedTerminalOutcome {
     pub agent_session_id: String,
     pub source: AgentId,
     pub source_session_id: String,
@@ -43,7 +43,7 @@ impl SavedTerminalOutcomes {
         let mut projects = self.projects.lock().unwrap();
         projects
             .entry(project.to_path_buf())
-            .or_insert_with(|| read_outcomes(project))
+            .or_insert_with(|| crate::agent_sessions::block_on_io(read_terminal_outcomes(project)))
             .clone()
     }
 }
@@ -51,11 +51,11 @@ impl SavedTerminalOutcomes {
 /// Saves the outcome as the last one of its session, in place of an earlier
 /// one of the same session. A path outside a Svode project keeps it in
 /// memory alone; a failed write leaves the catalogue as without it.
-pub(crate) fn save_terminal_outcome(project: &Path, outcome: &SavedTerminalOutcome) {
+pub async fn save_terminal_outcome(project: &Path, outcome: &SavedTerminalOutcome) {
     if !project.join(".svode").is_dir() {
         return;
     }
-    if let Err(error) = write_outcome(project, outcome) {
+    if let Err(error) = write_outcome(project, outcome).await {
         tracing::warn!(
             agent_session_id = outcome.agent_session_id,
             "agent terminal outcome write failed for {}: {error}",
@@ -64,59 +64,53 @@ pub(crate) fn save_terminal_outcome(project: &Path, outcome: &SavedTerminalOutco
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on a terminal-reader thread, on the tokio blocking pool (terminal_kill, agent session re-entry) or on the desktop-exit thread (TerminalManager::kill_all), never on the main thread"
-)]
-fn write_outcome(project: &Path, outcome: &SavedTerminalOutcome) -> Result<(), AppError> {
+async fn write_outcome(project: &Path, outcome: &SavedTerminalOutcome) -> Result<(), AppError> {
     let state_json = serde_json::to_string(&outcome.state)?;
-    tauri::async_runtime::block_on(async {
-        let pool = open_writable_cache_pool(&cache_db_path(project)).await?;
-        let result = async {
-            ensure_outcome_schema(&pool).await?;
-            let mut transaction = pool.begin().await?;
-            // The rows of the same session under any of the keys the
-            // catalogue matches a terminal by.
-            sqlx::query(
-                r#"
-                DELETE FROM terminal_outcome
-                WHERE agent_session_id = ?1
-                    OR (agent = ?2 AND source_session_id = ?3 AND ?3 <> '')
-                    OR (launch_id IS NOT NULL AND launch_id = ?4)
-                "#,
+    let pool = open_writable_cache_pool(&cache_db_path(project)).await?;
+    let result = async {
+        ensure_outcome_schema(&pool).await?;
+        let mut transaction = pool.begin().await?;
+        // The rows of the same session under any of the keys the
+        // catalogue matches a terminal by.
+        sqlx::query(
+            r#"
+            DELETE FROM terminal_outcome
+            WHERE agent_session_id = ?1
+                OR (agent = ?2 AND source_session_id = ?3 AND ?3 <> '')
+                OR (launch_id IS NOT NULL AND launch_id = ?4)
+            "#,
+        )
+        .bind(&outcome.agent_session_id)
+        .bind(outcome.source.as_str())
+        .bind(&outcome.source_session_id)
+        .bind(&outcome.launch_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO terminal_outcome (
+                agent_session_id, agent, source_session_id, launch_id,
+                state_json, exit_code, reason, observed_at
             )
-            .bind(&outcome.agent_session_id)
-            .bind(outcome.source.as_str())
-            .bind(&outcome.source_session_id)
-            .bind(&outcome.launch_id)
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO terminal_outcome (
-                    agent_session_id, agent, source_session_id, launch_id,
-                    state_json, exit_code, reason, observed_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(&outcome.agent_session_id)
-            .bind(outcome.source.as_str())
-            .bind(&outcome.source_session_id)
-            .bind(&outcome.launch_id)
-            .bind(&state_json)
-            .bind(outcome.exit_code)
-            .bind(&outcome.reason)
-            .bind(&outcome.observed_at)
-            .execute(&mut *transaction)
-            .await?;
-            transaction.commit().await?;
-            Ok::<_, AppError>(())
-        }
-        .await;
-        svode_core::index::db::close_pool(&pool).await;
-        result
-    })
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&outcome.agent_session_id)
+        .bind(outcome.source.as_str())
+        .bind(&outcome.source_session_id)
+        .bind(&outcome.launch_id)
+        .bind(&state_json)
+        .bind(outcome.exit_code)
+        .bind(&outcome.reason)
+        .bind(&outcome.observed_at)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok::<_, AppError>(())
+    }
+    .await;
+    svode_core::index::db::close_pool(&pool).await;
+    result
 }
 
 type OutcomeRow = (
@@ -132,16 +126,12 @@ type OutcomeRow = (
 
 /// The saved outcomes of the project; a missing, unreadable or damaged
 /// store gives none, with a diagnostic. The read writes nothing.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the tokio blocking pool of the agent sessions reads, never on the main thread"
-)]
-fn read_outcomes(project: &Path) -> Vec<SavedTerminalOutcome> {
+pub async fn read_terminal_outcomes(project: &Path) -> Vec<SavedTerminalOutcome> {
     let db_path = cache_db_path(project);
     if !db_path.is_file() {
         return Vec::new();
     }
-    let rows = tauri::async_runtime::block_on(async {
+    let rows = async {
         let pool = open_cache_pool(&db_path, false).await?;
         let rows = async {
             let saved: Option<String> = sqlx::query_scalar(
@@ -168,7 +158,8 @@ fn read_outcomes(project: &Path) -> Vec<SavedTerminalOutcome> {
         .await;
         svode_core::index::db::close_pool(&pool).await;
         rows
-    });
+    }
+    .await;
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) => {

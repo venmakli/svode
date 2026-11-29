@@ -8,41 +8,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 
+use svode_runtime::agent_sessions::terminal_evidence::PtyProcess;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 /// Interpreters an agent CLI runs under: the process table names the
 /// interpreter, and the script it runs names the CLI.
 const INTERPRETERS: [&str; 5] = ["node", "nodejs", "bun", "deno", "python"];
-
-/// A running process in the tree of a PTY shell.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PtyProcess {
-    pub pid: u32,
-    /// 0 for the shell itself, 1 for its children and so on.
-    pub depth: usize,
-    /// Seconds since the epoch; 0 when the start time cannot be read.
-    pub start_time: u64,
-    /// The name of its executable, as the process table tells it.
-    pub name: String,
-    /// The file names its command line gives it: what it was started as
-    /// and, for an interpreter, the script it runs (DF-225 R2).
-    pub command_names: Vec<String>,
-}
-
-impl PtyProcess {
-    /// Whether the process runs `executable`: by its name, what it was
-    /// started as or the script an interpreter runs, an extension such as
-    /// `.exe` or `.js` aside.
-    pub(crate) fn runs(&self, executable: &str) -> bool {
-        std::iter::once(&self.name)
-            .chain(&self.command_names)
-            .any(|name| {
-                Path::new(name)
-                    .file_stem()
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case(executable))
-            })
-    }
-}
 
 /// One running process of the table: pid, parent, start time and name.
 #[derive(Debug, Clone)]
@@ -202,15 +173,6 @@ mod tests {
         cmd.iter().map(OsString::from).collect()
     }
 
-    impl PtyProcess {
-        fn with_name(self, name: &str) -> Self {
-            Self {
-                name: name.to_string(),
-                ..self
-            }
-        }
-    }
-
     #[test]
     fn a_shell_tree_holds_its_descendants_nearest_first() {
         let table = [
@@ -247,12 +209,10 @@ mod tests {
 
     #[test]
     fn a_cli_is_told_by_its_name_what_it_was_started_as_or_the_script_its_interpreter_runs() {
-        let process = |name: &str, cmd: &[&str]| {
-            PtyProcess {
-                command_names: command_names(name, &args(cmd)),
-                ..process(1, 1, 1)
-            }
-            .with_name(name)
+        let process = |name: &str, cmd: &[&str]| PtyProcess {
+            name: name.to_string(),
+            command_names: command_names(name, &args(cmd)),
+            ..process(1, 1, 1)
         };
 
         // A native binary, also one whose file is named by its version.

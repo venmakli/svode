@@ -374,7 +374,7 @@ pub(crate) mod tests {
     pub(crate) fn store(root: &Path, sql: &str) {
         let db = root.join("User/globalStorage/state.vscdb");
         fs::create_dir_all(db.parent().unwrap()).unwrap();
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             let mut connection = SqliteConnection::connect_with(
                 &SqliteConnectOptions::new()
                     .filename(&db)

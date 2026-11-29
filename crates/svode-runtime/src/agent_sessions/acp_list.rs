@@ -18,12 +18,12 @@ use svode_agents::catalog::{CatalogConnection, ListedSession, SessionList};
 use svode_agents::registry::AdapterRuntimeRegistry;
 use svode_agents::{AgentRuntime, AgentRuntimeError, ConnectionId};
 use svode_core::agent_adapters::AgentId;
-use tauri::async_runtime::JoinHandle;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
 
 use svode_agents::host::sessions::AgentSessionHost;
 
-use svode_runtime::agent_sessions::catalog::{
+use crate::agent_sessions::catalog::{
     AgentSessionDiagnosticSeverity, AgentSessionSourceReport, AgentSessionSourceStatus,
 };
 
@@ -130,7 +130,7 @@ impl AcpListSources {
             .map(|agent| {
                 let (sources, connections, lister) =
                     (self.clone(), connections.clone(), lister.clone());
-                tauri::async_runtime::spawn(async move {
+                crate::agent_sessions::executor().spawn(async move {
                     match connections.raise_catalog_agent(&agent).await {
                         Ok(true) => {
                             for read in sources.refresh_agent(&lister, &agent) {
@@ -202,7 +202,7 @@ impl AcpListSources {
             let sources = self.clone();
             let lister = lister.clone();
             let folders = by_folder.then(|| folders.clone());
-            reads.push(tauri::async_runtime::spawn(async move {
+            reads.push(crate::agent_sessions::executor().spawn(async move {
                 let started = Instant::now();
                 let result = match folders {
                     Some(folders) => list_folders(&lister, connection, folders).await,

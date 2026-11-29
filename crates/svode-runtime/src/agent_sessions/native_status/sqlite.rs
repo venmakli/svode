@@ -27,10 +27,6 @@ pub(crate) type StoreQuery<'c, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::
 /// cannot open — missing, or a WAL store without `-shm` in a folder it may
 /// not write — is an error, which the agent's source reports as its
 /// diagnostic (N5).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the tokio blocking pool of the agent sessions reads and native catalogue refreshes, never on the main thread"
-)]
 pub(crate) fn read_only<T>(
     db: &Path,
     read: impl for<'c> FnOnce(&'c mut SqliteConnection) -> StoreQuery<'c, T>,
@@ -42,7 +38,7 @@ pub(crate) fn read_only<T>(
         .create_if_missing(false)
         .busy_timeout(BUSY_TIMEOUT)
         .pragma("query_only", "ON");
-    tauri::async_runtime::block_on(async move {
+    crate::agent_sessions::block_on_io(async move {
         let mut connection = SqliteConnection::connect_with(&options).await?;
         let result = async {
             let mut transaction = connection.begin().await?;
@@ -102,7 +98,7 @@ mod tests {
     /// A WAL store with one committed session, closed by its writer, whose
     /// `-wal` and `-shm` files are gone as after the agent exits.
     fn closed_store(db: &Path) {
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             let pool = writer(db).await;
             sqlx::query("CREATE TABLE sessions (name TEXT NOT NULL)")
                 .execute(&pool)
@@ -132,7 +128,7 @@ mod tests {
     fn a_read_sees_the_committed_state_and_does_not_block_a_live_writer() {
         let temp = tempfile::tempdir().expect("temp dir");
         let db = temp.path().join("state.db");
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             let pool = writer(&db).await;
             sqlx::query("CREATE TABLE sessions (name TEXT NOT NULL)")
                 .execute(&pool)

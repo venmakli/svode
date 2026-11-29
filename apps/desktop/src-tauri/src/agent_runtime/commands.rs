@@ -17,13 +17,11 @@ use svode_runtime::agent_sessions::{AgentRuntimeOperations, StartedSession};
 use tauri::Manager;
 
 use super::WebviewClients;
-use crate::agent_sessions::AgentSessionsState;
-use crate::agent_sessions::chat::{chat_target, native_session_settings};
-use crate::agent_sessions::types::catalog_session_id;
 use crate::error::AppError;
 use crate::runtime::LocalRuntime;
-use crate::terminal::TerminalManager;
 use svode_core::agent_adapters::AgentId;
+use svode_runtime::agent_sessions::AgentSessionCatalog;
+use svode_runtime::agent_sessions::catalog_session_id;
 
 impl AgentRuntimeOperations for LocalRuntime<'_> {
     /// Opens a delivery of the session's snapshot and deltas; returns its id.
@@ -197,46 +195,18 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         intent: OpenIntent,
         settings: Vec<SettingValue>,
     ) -> Result<SessionOpening, AppError> {
-        let sessions = self.app.state::<AgentSessionsState>();
-        let terminal_manager = self.app.state::<TerminalManager>();
-        let connections = self.app.state::<Arc<AgentSessionHost>>();
-        let sessions = sessions.inner().clone();
-        let terminal_manager = terminal_manager.inner().clone();
-        let runtime_sessions = connections.runtime().sessions();
-        let target = tokio::task::spawn_blocking(move || {
-            let target = chat_target(
-                &sessions,
+        let catalog = self.app.state::<AgentSessionCatalog>();
+        let agents = self.app.state::<Arc<AgentSessionHost>>();
+        catalog
+            .open_chat(
                 project_path,
-                &session_id,
-                terminal_manager.list_agent_surfaces()?,
-                runtime_sessions,
-            )?;
-            // A reading shows the values attaching would take from the session's
-            // own last turn (DF-171 R2).
-            Ok::<_, AppError>(target.map(|target| {
-                let native = (intent == OpenIntent::Read)
-                    .then(|| native_session_settings(&sessions, &target))
-                    .flatten();
-                (target, native)
-            }))
-        })
-        .await
-        .map_err(|error| AppError::General(format!("Agent sessions task failed: {error}")))??;
-        let Some((target, native)) = target else {
-            return Ok(SessionOpening::Unsupported);
-        };
-        Ok(connections
-            .open_session(
-                &target.agent,
-                &target.key,
-                target.directory(),
-                target.liveness,
-                target.turn_open,
+                session_id,
                 intent,
-                &settings,
-                native.as_ref(),
+                settings,
+                &agents,
+                self.catalog_terminals(),
             )
-            .await?)
+            .await
     }
 
     /// The chat stops driving the session between turns, so the terminal can

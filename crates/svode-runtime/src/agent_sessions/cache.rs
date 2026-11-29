@@ -161,16 +161,12 @@ fn sessions_hash(sessions: &[SavedSession]) -> Option<u64> {
     Some(hasher.finish())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the tokio blocking pool of the agent sessions reads, never on the main thread"
-)]
 fn read_saved_lists(project: &Path) -> HashMap<CatalogSourceKey, SavedList> {
     let db_path = cache_db_path(project);
     if !db_path.is_file() {
         return HashMap::new();
     }
-    let rows = tauri::async_runtime::block_on(async {
+    let rows = crate::agent_sessions::block_on_io(async {
         let pool = open_cache_pool(&db_path, false).await?;
         ensure_cache_schema(&pool).await?;
         let rows =
@@ -204,10 +200,6 @@ fn read_saved_lists(project: &Path) -> HashMap<CatalogSourceKey, SavedList> {
         .collect()
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the tokio blocking pool of the agent sessions reads, never on the main thread"
-)]
 fn write_saved_list(
     project: &Path,
     agent: &CatalogSourceKey,
@@ -216,7 +208,7 @@ fn write_saved_list(
     let db_path = cache_db_path(project);
     let list_json = serde_json::to_string(list)?;
     let saved_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    tauri::async_runtime::block_on(async {
+    crate::agent_sessions::block_on_io(async {
         let pool = open_writable_cache_pool(&db_path).await?;
         sqlx::query(
             r#"

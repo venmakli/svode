@@ -3,11 +3,13 @@ use std::path::{Component, Path, PathBuf};
 
 use svode_core::content_tree::{ProjectChild, list_project_children};
 use svode_core::page::SpaceReadiness;
+use svode_core::system_path;
 
-use crate::error::AppError;
-use svode_runtime::agent_sessions::catalog::{
-    AgentSessionScope, AgentSessionScopeConfidence, AgentSessionScopeKind, AgentSessionScopeStatus,
+use crate::agent_sessions::catalog::{
+    AgentSession, AgentSessionScope, AgentSessionScopeConfidence, AgentSessionScopeKind,
+    AgentSessionScopeStatus,
 };
+use crate::error::AppError;
 
 #[derive(Debug, Clone)]
 pub(super) struct ScopeIndex {
@@ -116,7 +118,7 @@ pub(super) fn resolve_scope(
     scope_index.resolve(&cwd)
 }
 
-pub(super) fn normalize_project_path(project_path: &str) -> Result<PathBuf, AppError> {
+pub fn normalize_project_path(project_path: &str) -> Result<PathBuf, AppError> {
     let path = PathBuf::from(project_path);
     let normalized = fs::canonicalize(&path)
         .map_err(|_| AppError::PathNotAccessible(path.to_string_lossy().into_owned()))?;
@@ -191,4 +193,53 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+pub fn resolve_safe_cwd(session: &AgentSession, project: &Path) -> Result<String, Option<String>> {
+    let raw_candidates = cwd_candidates(session);
+    for raw in &raw_candidates {
+        if let Some(cwd) = canonical_existing_dir(raw, project) {
+            return Ok(cwd);
+        }
+    }
+
+    if matches!(session.scope_status, AgentSessionScopeStatus::Ready) {
+        if let Ok(project) = fs::canonicalize(project)
+            && project.is_dir()
+        {
+            return Ok(system_path::user_facing_path(&project));
+        }
+    }
+
+    Err(raw_candidates.into_iter().next())
+}
+
+fn cwd_candidates(session: &AgentSession) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(cwd) = session
+        .resume_command
+        .as_ref()
+        .and_then(|command| command.cwd.clone())
+    {
+        out.push(cwd);
+    }
+    if let Some(cwd) = &session.cwd
+        && !out.iter().any(|existing| existing == cwd)
+    {
+        out.push(cwd.clone());
+    }
+    out
+}
+
+fn canonical_existing_dir(raw: &str, project: &Path) -> Option<String> {
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        project.join(path)
+    };
+    let canonical = fs::canonicalize(path).ok()?;
+    canonical
+        .is_dir()
+        .then(|| system_path::user_facing_path(&canonical))
 }

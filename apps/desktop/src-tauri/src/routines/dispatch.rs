@@ -9,7 +9,6 @@ use super::acp_launch::{AcpRun, AcpStartFailure, RoutineAcpLaunches};
 use super::host::{self, RoutineGitTarget};
 use super::{RoutineStoreState, lifecycle};
 use crate::AppError;
-use crate::agent_sessions::types::catalog_session_id;
 use crate::git::GitState;
 use crate::git::access::{RepositoryAccessState, require_repository_mutation_paths};
 use crate::index::IndexState;
@@ -42,6 +41,7 @@ use svode_core::routines::operational::{
     self, NewRoutineRun, QueuedRoutineEvent, latest_run_record,
 };
 use svode_core::routines::service;
+use svode_runtime::agent_sessions::catalog_session_id;
 use svode_runtime::navigation::{NavigationItem, NavigationKey, NavigationRoutine};
 
 #[derive(Debug, Clone)]

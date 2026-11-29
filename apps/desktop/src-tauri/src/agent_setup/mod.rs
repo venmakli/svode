@@ -18,23 +18,6 @@ pub(crate) fn publish_enabled_changes(app: AppHandle, host: &AgentSetupHost) {
 /// Agent setup of live tests in `root`: the pinned adapters of every agent
 /// installed from npm and every agent enabled.
 #[cfg(test)]
-pub(crate) async fn live_setup_with_pinned_adapters(root: &std::path::Path) -> AgentSetupHost {
-    use svode_agents::adapters::adapter_pin;
-    use svode_core::agent_adapters::AgentAdapterKind;
-
-    let setup = AgentSetupHost::new(&root.join("data"), root.join("config"));
-    for agent in AgentAdapterKind::ALL
-        .into_iter()
-        .filter(|agent| adapter_pin(*agent).is_some())
-    {
-        let started = std::time::Instant::now();
-        setup.enable(agent).await.unwrap();
-        println!("{agent:?}: adapter installed in {:?}", started.elapsed());
-    }
-    setup
-}
-
-#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -45,6 +28,7 @@ mod tests {
     use svode_core::agent_adapters::AgentAdapterKind;
 
     use super::*;
+    use svode_runtime::agent_sessions::test_support::live_setup_with_pinned_adapters;
 
     /// Live acceptance of the explicit check with the user's CLIs: installs
     /// the pinned adapters into a temporary app data directory, then checks

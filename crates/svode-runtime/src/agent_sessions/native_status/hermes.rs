@@ -614,8 +614,8 @@ impl NativeStatusSource for HermesStates {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod fixture {
     use super::*;
     use sqlx::Connection;
     use sqlx::sqlite::SqliteConnectOptions;
@@ -639,9 +639,9 @@ pub(crate) mod tests {
             acquired_at REAL NOT NULL, expires_at REAL NOT NULL);";
 
     /// A synthetic store: `sql` runs after the schema.
-    pub(crate) fn store(db: &Path, sql: &str) {
+    pub fn store(db: &Path, sql: &str) {
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             let mut connection = SqliteConnection::connect_with(
                 &SqliteConnectOptions::new()
                     .filename(db)
@@ -658,7 +658,7 @@ pub(crate) mod tests {
     }
 
     /// A session row; `extra` sets further columns as `column = value`.
-    pub(crate) fn session(id: &str, source: &str, cwd: Option<&str>, extra: &str) -> String {
+    pub fn session(id: &str, source: &str, cwd: Option<&str>, extra: &str) -> String {
         let cwd = cwd.map_or("NULL".to_string(), |cwd| format!("'{cwd}'"));
         let mut sql = format!(
             "INSERT INTO sessions (id, source, cwd, started_at, last_activity_at, message_count, title)
@@ -669,6 +669,11 @@ pub(crate) mod tests {
         }
         sql
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fixture::*, *};
 
     fn by_root(conversations: &[Conversation]) -> HashMap<&str, &Conversation> {
         conversations

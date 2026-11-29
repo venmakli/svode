@@ -10,7 +10,7 @@ use svode_agents::prompt::PromptPart;
 use svode_agents::registry::AdapterRuntimeRegistry;
 use svode_agents::{AcpLaunch, AgentCheck, AgentRuntime, RuntimeConfig, SettingValue};
 use svode_core::agent_adapters::AgentAdapterKind;
-use tauri::async_runtime::JoinHandle;
+use tokio::task::JoinHandle;
 
 use super::*;
 use svode_agents::activity::WriterState;
@@ -253,7 +253,7 @@ async fn an_unavailable_agent_is_never_started() {
 
 /// Live terminals of Svode: a shell tab with Claude Code under its node
 /// interpreter and two tabs with Codex under the shell.
-fn agent_ptys() -> Vec<crate::terminal::LivePtyProcesses> {
+fn agent_ptys() -> Vec<crate::agent_sessions::terminal_evidence::LivePtyProcesses> {
     use crate::agent_sessions::terminal_agents::tests::{process, pty};
     vec![
         pty(
@@ -288,7 +288,7 @@ fn hold_terminals(
     sources: &Arc<AcpListSources>,
     connections: &Arc<AgentSessionHost>,
     runtime: &AgentRuntime,
-    ptys: &[crate::terminal::LivePtyProcesses],
+    ptys: &[crate::agent_sessions::terminal_evidence::LivePtyProcesses],
 ) -> Vec<JoinHandle<()>> {
     use crate::agent_sessions::terminal_agents::{agent_terminals, hold_catalogs};
     hold_catalogs(sources, connections, runtime, &agent_terminals(ptys))
@@ -628,21 +628,22 @@ async fn the_desktop_planner_refuses_a_disabled_or_unknown_agent() {
 async fn live_the_acp_lists_are_the_catalogue_with_native_status() {
     use std::collections::{BTreeMap, HashSet};
 
+    use crate::agent_sessions::catalog::AgentSessionsCacheMode;
     use crate::agent_sessions::read_model::list_sessions;
-    use svode_runtime::agent_sessions::catalog::AgentSessionsCacheMode;
 
     let project = std::env::var("SVODE_LIVE_PROJECT").expect("SVODE_LIVE_PROJECT");
     let cache = crate::agent_sessions::cache::cache_db_path(&PathBuf::from(&project));
     let cache_existed = cache.exists();
     let dir = tempfile::tempdir().unwrap();
-    let setup = crate::agent_setup::live_setup_with_pinned_adapters(dir.path()).await;
+    let setup =
+        crate::agent_sessions::test_support::live_setup_with_pinned_adapters(dir.path()).await;
     let runtime = AgentRuntime::default();
     let connections = Arc::new(AgentSessionHost::new(
         runtime.clone(),
         setup,
         tokio::runtime::Handle::current(),
     ));
-    let state = crate::agent_sessions::AgentSessionsState::new();
+    let state = crate::agent_sessions::AgentSessionCatalog::new();
     // As the list commands do: an agent listing by folder reads these.
     let root = crate::agent_sessions::scope::normalize_project_path(&project).unwrap();
     state
@@ -655,7 +656,7 @@ async fn live_the_acp_lists_are_the_catalogue_with_native_status() {
     settle(state.acp_lists.raise(&connections, &runtime)).await;
     println!("raise and list: {:?}", started.elapsed());
 
-    let list = |state: &crate::agent_sessions::AgentSessionsState| {
+    let list = |state: &crate::agent_sessions::AgentSessionCatalog| {
         let (state, project) = (state.clone(), project.clone());
         async move {
             let started = std::time::Instant::now();
@@ -725,7 +726,7 @@ async fn live_the_acp_lists_are_the_catalogue_with_native_status() {
     println!("sessions of the project: {}", warm.sessions.len());
     assert_eq!(cold.sessions.len(), warm.sessions.len());
 
-    let restarted = crate::agent_sessions::AgentSessionsState::new();
+    let restarted = crate::agent_sessions::AgentSessionCatalog::new();
     let (saved, saved_took) = list(&restarted).await;
     println!("new process before any connection: {saved_took:?}");
     assert_eq!(saved.cache.mode, AgentSessionsCacheMode::StaleSnapshot);

@@ -4,7 +4,11 @@ use super::native_catalog::NativeListing;
 use super::native_status::{NativeSessionRead, NativeStatusEvidence, short_id};
 use super::terminal_outcomes::SavedTerminalOutcome;
 use super::types::{catalog_session_id, terminal_resume_argv};
-use crate::terminal::{AgentTerminalStatusEvidence, AgentTerminalSurface};
+use crate::agent_sessions::catalog::{
+    AgentSession, AgentSessionCapabilities, AgentSessionResumeCommand, AgentSessionRuntime,
+    AgentSessionScope, AgentSessionTitleSource,
+};
+use crate::agent_sessions::terminal_evidence::{AgentTerminalStatusEvidence, AgentTerminalSurface};
 use svode_agents::catalog::{ListedSession, RuntimeSession};
 use svode_agents::identity::{IdentityNamespace, SessionKey};
 use svode_agents::registry::{RoutineBlockEnd, strip_routine_block};
@@ -13,10 +17,6 @@ use svode_agents::status::{
 };
 use svode_agents::writer::ExternalLiveness;
 use svode_core::agent_adapters::{AgentAdapterKind, AgentId};
-use svode_runtime::agent_sessions::catalog::{
-    AgentSession, AgentSessionCapabilities, AgentSessionResumeCommand, AgentSessionRuntime,
-    AgentSessionScope, AgentSessionTitleSource,
-};
 
 pub(super) const SOURCE_LOG_ACTIVE_STALE_AFTER_SECS: i64 = 6 * 60 * 60;
 
@@ -42,7 +42,7 @@ fn shown_title(title: Option<&str>) -> Option<String> {
 /// moved to the session while another writer of Svode held it has none
 /// (DF-163 R3). There is no process scan, so everything else is unknown,
 /// never free.
-pub(super) fn external_liveness(session: &AgentSession) -> ExternalLiveness {
+pub fn external_liveness(session: &AgentSession) -> ExternalLiveness {
     let runs_in_terminal = session
         .runtime
         .as_ref()
@@ -549,7 +549,7 @@ fn surface_status_evidence(surface: &AgentTerminalSurface) -> Option<AgentTermin
 
     let finished_at = surface.finished_at.as_ref()?;
     let exit_code = surface.exit_code?;
-    let (state, reason) = crate::terminal::agent_exit_outcome(exit_code);
+    let (state, reason) = crate::agent_sessions::terminal_evidence::agent_exit_outcome(exit_code);
     Some(AgentTerminalStatusEvidence {
         state,
         confidence: StatusConfidence::Exact,

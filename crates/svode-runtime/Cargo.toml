@@ -5,8 +5,12 @@ edition = "2024"
 description = "Operation registry and client contract for Svode runtimes."
 
 [dependencies]
-notify = "7"
+chrono = { version = "0.4", features = ["serde"] }
 indexmap = { version = "2.13", features = ["serde"] }
+jsonc-parser = { version = "0.34", features = ["serde"] }
+md-5 = "0.11"
+notify = "7"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
@@ -14,12 +18,17 @@ svode-agents = { path = "../svode-agents" }
 svode-connect = { path = "../svode-connect" }
 svode-core = { path = "../svode-core" }
 svode-tools = { path = "../svode-tools" }
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "net", "process", "rt", "sync", "time"] }
 tracing = "0.1"
+url = "2.5.8"
 uuid = { version = "1", features = ["serde"] }
+
+[features]
+test-support = ["tokio/rt-multi-thread"]
 
 [dev-dependencies]
 svode-testkit = { path = "../svode-testkit" }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "net", "rt"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }

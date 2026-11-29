@@ -309,10 +309,10 @@ mod tests {
     use svode_core::agent_adapters::AgentAdapterKind;
 
     use super::*;
-    use crate::agent_sessions::AgentSessionsState;
+    use crate::agent_sessions::AgentSessionCatalog;
+    use crate::agent_sessions::catalog::AgentSession;
     use crate::agent_sessions::live_status::SOURCE_LOG_ACTIVE_STALE_AFTER_SECS;
     use crate::agent_sessions::native_status::session_logs::SessionLogs;
-    use svode_runtime::agent_sessions::catalog::AgentSession;
 
     const PERMISSION: SessionState = SessionState::RequiresAction {
         request: InteractionKind::Permission,
@@ -679,7 +679,7 @@ mod tests {
     /// A Grok Build session listed in the project with its events under the
     /// Grok home of `home`.
     fn listed_grok(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         home: &Path,
         project: &Path,
         sessions: &[(&str, Vec<Value>)],
@@ -720,7 +720,7 @@ mod tests {
         (temp, home, project)
     }
 
-    fn listed(state: &AgentSessionsState, project: &Path) -> Vec<AgentSession> {
+    fn listed(state: &AgentSessionCatalog, project: &Path) -> Vec<AgentSession> {
         crate::agent_sessions::read_model::list_sessions(
             state,
             project.to_string_lossy().into_owned(),
@@ -731,7 +731,7 @@ mod tests {
         .sessions
     }
 
-    fn liveness(state: &AgentSessionsState, project: &Path, id: &str) -> ExternalLiveness {
+    fn liveness(state: &AgentSessionCatalog, project: &Path, id: &str) -> ExternalLiveness {
         crate::agent_sessions::chat::chat_target(
             state,
             project.to_string_lossy().into_owned(),
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn an_open_turn_follows_the_tui_process_registered_for_its_session() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let mut tui = live_child();
         let stale =
             (Utc::now() - Duration::seconds(SOURCE_LOG_ACTIVE_STALE_AFTER_SECS + 60)).to_rfc3339();
@@ -811,7 +811,7 @@ mod tests {
         const BETWEEN_AT: &str = "2026-09-30T09:30:00Z";
         const LATER_TURN_AT: &str = "2026-09-30T11:00:00Z";
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let mut viewed = vec![
             turn_started("2026-09-30T08:59:00.000Z"),
             turn_ended(TURN_AT, "completed"),
@@ -889,7 +889,7 @@ mod tests {
     #[test]
     fn another_format_version_is_a_diagnostic_of_grok_build() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let mut other = turn_started(&ts(1));
         other["schema_version"] = json!("2.0");
         listed_grok(&state, &home, &project, &[("s1", vec![other])]);

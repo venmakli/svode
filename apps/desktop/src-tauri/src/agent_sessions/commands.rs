@@ -1,25 +1,46 @@
 use std::ffi::OsStr;
 use std::sync::Arc;
 
-use svode_runtime::agent_sessions::AgentSessionsOperations;
-use tauri::{AppHandle, Manager, State};
-
-use super::AgentSessionsState;
-use super::read_model;
-use super::reentry;
-use super::refresh::AgentSessionsReadKind;
-use super::terminal_agents;
-use super::terminal_sessions;
-use super::types::AgentSessionReentryResult;
-use crate::error::AppError;
-use crate::runtime::LocalRuntime;
-use crate::terminal::TerminalManager;
 use svode_agents::environment::ProcessPath;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::host::sessions::AgentSessionHost;
 use svode_runtime::agent_sessions::catalog::{
     AgentSessionsHotStatusResult, AgentSessionsListResult,
 };
+use svode_runtime::agent_sessions::terminal_evidence::{
+    AgentTerminalSurface, CurrentPtySession, LivePtyProcesses,
+};
+use svode_runtime::agent_sessions::{
+    AgentSessionCatalog, AgentSessionsOperations, CatalogTerminals, normalize_project_path,
+};
+use tauri::{AppHandle, Manager, State};
+
+use super::{reentry, types::AgentSessionReentryResult};
+use crate::error::AppError;
+use crate::runtime::LocalRuntime;
+use crate::terminal::TerminalManager;
+
+impl CatalogTerminals for TerminalManager {
+    fn list_agent_surfaces(&self) -> Result<Vec<AgentTerminalSurface>, AppError> {
+        TerminalManager::list_agent_surfaces(self)
+    }
+
+    fn live_pty_processes(&self) -> Result<Vec<LivePtyProcesses>, AppError> {
+        TerminalManager::live_pty_processes(self)
+    }
+
+    fn follow_current_sessions(&self, current: &[CurrentPtySession]) -> Result<(), AppError> {
+        TerminalManager::follow_current_sessions(self, current)
+    }
+}
+
+impl LocalRuntime<'_> {
+    pub(crate) fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
+        Some(Arc::new(
+            self.app.state::<TerminalManager>().inner().clone(),
+        ))
+    }
+}
 
 impl AgentSessionsOperations for LocalRuntime<'_> {
     async fn agent_sessions_list(
@@ -27,82 +48,28 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         project_path: String,
     ) -> Result<AgentSessionsListResult, AppError> {
         let app = self.app;
-        let state = self.app.state::<AgentSessionsState>();
-        let terminal_manager = self.app.state::<TerminalManager>();
-        let agent_setup = self.app.state::<AgentSetupHost>();
-        let connections = self.app.state::<Arc<AgentSessionHost>>();
-        let root = super::scope::normalize_project_path(&project_path)?;
+        let catalog = app.state::<AgentSessionCatalog>();
+        let agents = app.state::<Arc<AgentSessionHost>>();
+        let setup = app.state::<AgentSetupHost>();
+        let root = normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
-        state
-            .acp_lists
-            .add_folders(super::scope::project_folders(&root));
-        // Off the response path: this read shows the last good lists.
-        state.acp_lists.refresh(connections.runtime());
-        state
-            .native_catalogs
-            .refresh(&agent_setup.native_catalog_agents().await);
-        let state = state.inner().clone();
-        let terminal_manager = terminal_manager.inner().clone();
-        let runtime = connections.runtime().clone();
-        let connections = connections.inner().clone();
-        let project_key = root.to_string_lossy().into_owned();
-        let reads = state.reads.clone();
-        let result = reads
-            .run(
-                project_key,
-                AgentSessionsReadKind::Discovery,
-                "agent_sessions_list",
-                move || {
-                    let terminals =
-                        follow_terminals(&state, &terminal_manager, &connections, &runtime);
-                    let mut result = read_model::list_sessions(
-                        &state,
-                        project_path,
-                        terminal_manager.list_agent_surfaces()?,
-                        runtime.sessions(),
-                    )?;
-                    result.agent_terminals_without_session =
-                        terminal_agents::without_session(&root, &terminals, &result.sessions);
-                    Ok(result)
-                },
-            )
-            .await;
-        if let Ok(result) = &result {
-            crate::git::turns::observe_sessions(app, &result.sessions);
-        }
-        result
+        let result = catalog
+            .list(root, &agents, &setup, self.catalog_terminals())
+            .await?;
+        crate::git::turns::observe_sessions(app, &result.sessions);
+        Ok(result)
     }
 
-    /// The sessions of a project no window works with (Stage 10 `09`, invariant
-    /// 6): the lists this process holds and the ones saved in the project. It
-    /// starts no agent connection, reads no list again, repairs no Git and writes
-    /// nothing into the project.
+    /// A passive read of existing lists and the saved snapshot.
     async fn agent_sessions_list_saved(
         &self,
         project_path: String,
     ) -> Result<AgentSessionsListResult, AppError> {
-        let state = self.app.state::<AgentSessionsState>();
-        let terminal_manager = self.app.state::<TerminalManager>();
-        let agent_runtime = self.app.state::<Arc<AgentSessionHost>>();
-        let root = super::scope::normalize_project_path(&project_path)?;
-        let state = state.inner().clone();
-        let terminal_manager = terminal_manager.inner().clone();
-        let runtime = agent_runtime.runtime().clone();
-        let reads = state.reads.clone();
-        reads
-            .run(
-                root.to_string_lossy().into_owned(),
-                AgentSessionsReadKind::Saved,
-                "agent_sessions_list_saved",
-                move || {
-                    read_model::list_saved_sessions(
-                        &state,
-                        project_path,
-                        terminal_manager.list_agent_surfaces()?,
-                        runtime.sessions(),
-                    )
-                },
-            )
+        let catalog = self.app.state::<AgentSessionCatalog>();
+        let agents = self.app.state::<Arc<AgentSessionHost>>();
+        let root = normalize_project_path(&project_path)?;
+        catalog
+            .list_saved(root, &agents, self.catalog_terminals())
             .await
     }
 
@@ -111,76 +78,34 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         project_path: String,
     ) -> Result<AgentSessionsListResult, AppError> {
         let app = self.app;
-        let state = self.app.state::<AgentSessionsState>();
-        let terminal_manager = self.app.state::<TerminalManager>();
-        let agent_setup = self.app.state::<AgentSetupHost>();
-        let connections = self.app.state::<Arc<AgentSessionHost>>();
-        let root = super::scope::normalize_project_path(&project_path)?;
+        let catalog = app.state::<AgentSessionCatalog>();
+        let agents = app.state::<Arc<AgentSessionHost>>();
+        let setup = app.state::<AgentSetupHost>();
+        let root = normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
-        state
-            .acp_lists
-            .add_folders(super::scope::project_folders(&root));
-        // Off the response path: this read shows the last good lists.
-        state.acp_lists.refresh(connections.runtime());
-        state
-            .native_catalogs
-            .refresh(&agent_setup.native_catalog_agents().await);
-        let state = state.inner().clone();
-        let terminal_manager = terminal_manager.inner().clone();
-        let runtime = connections.runtime().clone();
-        let connections = connections.inner().clone();
-        let project_key = root.to_string_lossy().into_owned();
-        let reads = state.reads.clone();
-        let result = reads
-            .run(
-                project_key,
-                AgentSessionsReadKind::FullRefresh,
-                "agent_sessions_refresh",
-                move || {
-                    let terminals =
-                        follow_terminals(&state, &terminal_manager, &connections, &runtime);
-                    let mut result = read_model::list_sessions(
-                        &state,
-                        project_path,
-                        terminal_manager.list_agent_surfaces()?,
-                        runtime.sessions(),
-                    )?;
-                    result.agent_terminals_without_session =
-                        terminal_agents::without_session(&root, &terminals, &result.sessions);
-                    Ok(result)
-                },
-            )
-            .await;
-        if let Ok(result) = &result {
-            crate::git::turns::observe_sessions(app, &result.sessions);
-        }
-        result
+        let result = catalog
+            .refresh(root, &agents, &setup, self.catalog_terminals())
+            .await?;
+        crate::git::turns::observe_sessions(app, &result.sessions);
+        Ok(result)
     }
 
-    /// A Sessions collection opened in this webview: the catalogue connections
-    /// of agents that list their sessions over ACP start and stay until the
-    /// hold is released or the webview reloads.
     async fn agent_sessions_hold_catalog(&self) -> Result<u64, AppError> {
-        let state = self.app.state::<AgentSessionsState>();
-        let connections = self.app.state::<Arc<AgentSessionHost>>();
-        let hold = connections.hold_catalog(self.agent_client(&connections))?;
-        state.acp_lists.raise(&connections, connections.runtime());
-        Ok(hold)
+        let catalog = self.app.state::<AgentSessionCatalog>();
+        let agents = self.app.state::<Arc<AgentSessionHost>>();
+        catalog.hold(&agents, self.agent_client(&agents))
     }
 
-    /// An explicit refresh or the window's return to the foreground: starts the
-    /// catalogue connections an open collection needs and is not running;
-    /// without an open collection it starts nothing. Polls never call it.
     async fn agent_sessions_raise_catalog(&self) -> Result<(), AppError> {
-        let state = self.app.state::<AgentSessionsState>();
-        let connections = self.app.state::<Arc<AgentSessionHost>>();
-        state.acp_lists.raise(&connections, connections.runtime());
+        let catalog = self.app.state::<AgentSessionCatalog>();
+        let agents = self.app.state::<Arc<AgentSessionHost>>();
+        catalog.raise(&agents);
         Ok(())
     }
 
     async fn agent_sessions_release_catalog(&self, hold: u64) -> Result<(), AppError> {
-        let connections = self.app.state::<Arc<AgentSessionHost>>();
-        connections.release_catalog(self.agent_client(&connections), hold);
+        let agents = self.app.state::<Arc<AgentSessionHost>>();
+        agents.release_catalog(self.agent_client(&agents), hold);
         Ok(())
     }
 
@@ -190,43 +115,27 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         session_ids: Vec<String>,
     ) -> Result<AgentSessionsHotStatusResult, AppError> {
         let app = self.app;
-        let state = self.app.state::<AgentSessionsState>();
-        let terminal_manager = self.app.state::<TerminalManager>();
-        let connections = self.app.state::<Arc<AgentSessionHost>>();
-        let root = super::scope::normalize_project_path(&project_path)?;
+        let catalog = app.state::<AgentSessionCatalog>();
+        let agents = app.state::<Arc<AgentSessionHost>>();
+        let root = normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
-        let state = state.inner().clone();
-        let terminal_manager = terminal_manager.inner().clone();
-        let runtime = connections.runtime().clone();
-        let connections = connections.inner().clone();
-        let result = run_blocking(move || {
-            follow_terminals(&state, &terminal_manager, &connections, &runtime);
-            let result = read_model::hot_status(
-                &state,
-                project_path,
-                session_ids,
-                terminal_manager.list_agent_surfaces()?,
-                runtime.sessions(),
-            )?;
-            Ok(result)
-        })
-        .await;
-        if let Ok(result) = &result {
-            crate::git::turns::observe_sessions(app, &result.sessions);
-        }
-        result
+        let result = catalog
+            .hot_status(root, session_ids, &agents, self.catalog_terminals())
+            .await?;
+        crate::git::turns::observe_sessions(app, &result.sessions);
+        Ok(result)
     }
 }
 
 #[tauri::command]
 pub async fn agent_sessions_reenter(
     app: AppHandle,
-    state: State<'_, AgentSessionsState>,
+    state: State<'_, AgentSessionCatalog>,
     terminal_manager: State<'_, TerminalManager>,
     project_path: String,
     session_id: String,
 ) -> Result<AgentSessionReentryResult, AppError> {
-    let root = super::scope::normalize_project_path(&project_path)?;
+    let root = normalize_project_path(&project_path)?;
     crate::git::delivery::repair_scope_best_effort(&app, &root, &root).await;
     let state = state.inner().clone();
     let terminal_manager = terminal_manager.inner().clone();
@@ -241,7 +150,7 @@ pub async fn agent_sessions_reenter(
                 ));
             }
         };
-        let home_dir = state.home_dir.clone();
+        let home_dir = state.home_dir().to_path_buf();
 
         let writers = terminal_manager.writers().clone();
         reentry::reenter_session(
@@ -266,22 +175,6 @@ pub async fn agent_sessions_reenter(
         )
     })
     .await
-}
-
-/// The read boundary of the terminals of Svode: each live PTY follows the
-/// session its agent process runs (DF-163 R2), and the agents running in
-/// them hold their catalogue connections (DF-225 R1). Returns the terminals
-/// with such an agent.
-fn follow_terminals(
-    state: &super::AgentSessionsState,
-    terminals: &TerminalManager,
-    connections: &Arc<AgentSessionHost>,
-    runtime: &svode_agents::AgentRuntime,
-) -> Vec<terminal_agents::AgentTerminal> {
-    let ptys = terminal_sessions::follow_terminal_sessions(state, terminals);
-    let agent_terminals = terminal_agents::agent_terminals(&ptys);
-    terminal_agents::hold_catalogs(&state.acp_lists, connections, runtime, &agent_terminals);
-    agent_terminals
 }
 
 async fn run_blocking<T>(

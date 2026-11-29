@@ -294,7 +294,7 @@ mod tests {
     use svode_core::agent_adapters::AgentAdapterKind;
 
     use super::*;
-    use crate::agent_sessions::AgentSessionsState;
+    use crate::agent_sessions::AgentSessionCatalog;
     use crate::agent_sessions::native_status::{NativeReads, NativeStatusReader};
 
     const SECRET: &str = "secret words of the conversation";
@@ -803,7 +803,7 @@ mod tests {
             &project.join(".svode/config.json"),
             &json!({ "name": "Project", "spaces": [] }).to_string(),
         );
-        let state = AgentSessionsState::with_home(store.home());
+        let state = AgentSessionCatalog::with_home(store.home());
         let agent = AgentAdapterKind::QwenCode.id();
         let ids = ["terminal", "headless"];
         state.acp_lists.apply(

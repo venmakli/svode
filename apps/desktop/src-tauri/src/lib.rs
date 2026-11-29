@@ -65,7 +65,7 @@ pub fn run() {
         }))
         .plugin(webview_file_drop::plugin())
         .manage(agent_context::AgentContextState::new())
-        .manage(agent_sessions::AgentSessionsState::new())
+        .manage(svode_runtime::agent_sessions::AgentSessionCatalog::new())
         .manage(agent_runtime::WebviewClients::default())
         .manage(Arc::new(svode_core::page::nonce::WriteNonceRegistry::new()))
         .manage(git::GitState::new())
@@ -169,10 +169,8 @@ pub fn run() {
                 .follow(app.handle());
             #[cfg(target_os = "macos")]
             macos_fullscreen::install(app.handle());
-            agent_sessions::follow_acp_catalog_changes(
-                &app.state::<agent_sessions::AgentSessionsState>(),
-                agents.runtime().clone(),
-            );
+            app.state::<svode_runtime::agent_sessions::AgentSessionCatalog>()
+                .follow_acp_changes(tauri::async_runtime::handle().inner(), &agents);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let updated_from = installation::take_ownership(&handle).await;

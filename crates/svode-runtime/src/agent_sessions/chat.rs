@@ -11,13 +11,13 @@ use svode_agents::writer::ExternalLiveness;
 use svode_agents::{ExistingSessionDirectory, catalog::RuntimeSession};
 use svode_core::agent_adapters::{AgentAdapterKind, AgentId};
 
-use super::AgentSessionsState;
+use super::AgentSessionCatalog;
 use super::live_status::{external_liveness, native_turn_open};
 use super::read_model;
-use super::reentry::resolve_safe_cwd;
+use super::scope::resolve_safe_cwd;
 use super::types::catalog_session_key;
+use crate::agent_sessions::terminal_evidence::AgentTerminalSurface;
 use crate::error::AppError;
-use crate::terminal::AgentTerminalSurface;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatTarget {
@@ -45,7 +45,7 @@ impl ChatTarget {
 /// the chat or its record carries no runtime key, such as a launch whose
 /// agent has not named its session yet.
 pub fn chat_target(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     project_path: String,
     session_id: &str,
     terminal_surfaces: Vec<AgentTerminalSurface>,
@@ -102,7 +102,7 @@ pub fn chat_target(
 /// The model and reasoning of the target's last turn in its agent's native
 /// store, read now (DF-171 R2); Claude Code and Codex record them.
 pub fn native_session_settings(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     target: &ChatTarget,
 ) -> Option<NativeSessionSettings> {
     let agent = AgentId::parse(&target.agent).ok()?;

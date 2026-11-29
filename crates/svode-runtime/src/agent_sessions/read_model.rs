@@ -7,21 +7,21 @@ use svode_agents::identity::{IdentityNamespace, SessionKey};
 use svode_agents::status::SessionState;
 use svode_core::agent_adapters::AgentId;
 
-use super::AgentSessionsState;
+use super::AgentSessionCatalog;
 use super::cache::{CatalogSourceKey, SavedList, SavedSession};
 use super::live_status::{map_listed, map_runtime_session, overlay_runtime};
 use super::native_catalog::{CatalogEntry, NativeListing};
 use super::native_status::{NativeReads, parse_timestamp_str};
 use super::scope::{ScopeIndex, load_child_spaces, normalize_project_path, resolve_scope};
 use super::types::catalog_session_id;
-use crate::error::AppError;
-use crate::terminal::AgentTerminalSurface;
-use svode_runtime::agent_sessions::catalog::{
+use crate::agent_sessions::catalog::{
     AgentSession, AgentSessionDiagnosticSeverity, AgentSessionScope, AgentSessionSourceReport,
     AgentSessionSourceStatus, AgentSessionsCacheMode, AgentSessionsCacheReport,
     AgentSessionsHotStatusResult, AgentSessionsListResult, AgentSessionsListStatus,
     AgentSessionsSummary,
 };
+use crate::agent_sessions::terminal_evidence::AgentTerminalSurface;
+use crate::error::AppError;
 
 /// One catalogue source of an agent as the project's list builds it (Stage
 /// 10 `07` N2): its ACP list or a native store, read by this process or,
@@ -43,7 +43,7 @@ struct ScopedSession {
 }
 
 pub(crate) fn list_sessions(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     project_path: String,
     terminal_surfaces: Vec<AgentTerminalSurface>,
     runtime_sessions: Vec<RuntimeSession>,
@@ -61,7 +61,7 @@ pub(crate) fn list_sessions(
 /// of Home: the same merge over the lists this process already holds and the
 /// lists saved in the project, which it does not write.
 pub(crate) fn list_saved_sessions(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     project_path: String,
     terminal_surfaces: Vec<AgentTerminalSurface>,
     runtime_sessions: Vec<RuntimeSession>,
@@ -76,7 +76,7 @@ pub(crate) fn list_saved_sessions(
 }
 
 fn list(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     project_path: String,
     terminal_surfaces: Vec<AgentTerminalSurface>,
     runtime_sessions: Vec<RuntimeSession>,
@@ -175,7 +175,7 @@ fn list(
 }
 
 pub(crate) fn hot_status(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     project_path: String,
     session_ids: Vec<String>,
     terminal_surfaces: Vec<AgentTerminalSurface>,
@@ -241,7 +241,7 @@ pub(crate) fn hot_status(
 /// process, else the list saved for the project before the app started.
 /// The sources of one agent cover disjoint origins (Stage 10 `07` N2), so
 /// their sessions never share a key.
-fn catalogs(state: &AgentSessionsState, project: &Path) -> Vec<AgentCatalog> {
+fn catalogs(state: &AgentSessionCatalog, project: &Path) -> Vec<AgentCatalog> {
     let mut saved = state.snapshots.lists(project, |lists| {
         for (key, list) in lists {
             for session in &list.sessions {
@@ -399,7 +399,7 @@ fn scoped_sessions(
 /// Native status of the sessions whose id is the agent's native id; the
 /// store of an agent the user disabled is not read (Stage 10 `07` N1).
 fn read_native(
-    state: &AgentSessionsState,
+    state: &AgentSessionCatalog,
     source: &AgentId,
     sessions: &[ScopedSession],
 ) -> NativeReads {
@@ -495,10 +495,15 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::agent_sessions::AgentSessionsState;
+    use crate::agent_sessions::AgentSessionCatalog;
+    use crate::agent_sessions::catalog::{
+        AgentSessionScopeConfidence, AgentSessionScopeKind, AgentSessionScopeStatus,
+    };
     use crate::agent_sessions::live_status::SOURCE_LOG_ACTIVE_STALE_AFTER_SECS;
+    use crate::agent_sessions::terminal_evidence::{
+        AgentTerminalStatusEvidence, AgentTerminalSurface,
+    };
     use crate::agent_sessions::types::{catalog_session_key, terminal_resume_argv};
-    use crate::terminal::{AgentTerminalStatusEvidence, AgentTerminalSurface};
     use svode_agents::catalog::SessionList;
     use svode_agents::identity::SessionKey;
     use svode_agents::status::{
@@ -506,9 +511,6 @@ mod tests {
     };
     use svode_agents::writer::ExternalLiveness;
     use svode_core::agent_adapters::AgentAdapterKind;
-    use svode_runtime::agent_sessions::catalog::{
-        AgentSessionScopeConfidence, AgentSessionScopeKind, AgentSessionScopeStatus,
-    };
 
     use crate::agent_sessions::native_status::process::ProcessRecord;
     use crate::agent_sessions::native_status::{
@@ -617,7 +619,7 @@ mod tests {
 
     /// The agent's last good ACP list, as a read of its connection leaves it.
     fn acp_list(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         agent: &str,
         native: bool,
         sessions: Vec<(&str, &Path, Option<&str>)>,
@@ -639,7 +641,7 @@ mod tests {
 
     /// One Codex session listed in the project with its rollout.
     fn listed_codex(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         home: &Path,
         project: &Path,
         id: &str,
@@ -658,12 +660,12 @@ mod tests {
         (temp, home, project)
     }
 
-    fn list(state: &AgentSessionsState, project: &Path) -> AgentSessionsListResult {
+    fn list(state: &AgentSessionCatalog, project: &Path) -> AgentSessionsListResult {
         list_with(state, project, Vec::new())
     }
 
     fn list_with(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         project: &Path,
         surfaces: Vec<AgentTerminalSurface>,
     ) -> AgentSessionsListResult {
@@ -676,7 +678,7 @@ mod tests {
         .expect("list sessions")
     }
 
-    fn hot(state: &AgentSessionsState, project: &Path, id: &str) -> AgentSessionsHotStatusResult {
+    fn hot(state: &AgentSessionCatalog, project: &Path, id: &str) -> AgentSessionsHotStatusResult {
         hot_status(
             state,
             project.to_string_lossy().into_owned(),
@@ -745,7 +747,7 @@ mod tests {
     fn a_listed_session_of_an_earlier_terminal_launch_keeps_its_launch_marker() {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(1);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -781,7 +783,7 @@ mod tests {
             fs::create_dir_all(dir).expect("dir");
         }
         write_root_config(&project, vec![space_ref("dev-space", "dev", None)]);
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -835,7 +837,7 @@ mod tests {
                 space_ref("broken-space", "broken", None),
             ],
         );
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -885,7 +887,7 @@ mod tests {
                 .to_string(),
         );
 
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let result = list(&state, &project);
 
         assert!(result.sessions.is_empty());
@@ -897,7 +899,7 @@ mod tests {
     fn a_listed_native_session_gets_its_status_from_the_native_log_and_its_resume_command() {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(2);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -934,7 +936,7 @@ mod tests {
     #[test]
     fn a_listed_session_without_a_log_is_unknown() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(&state, "codex", true, vec![("no-log", &project, LISTED_AT)]);
 
         let result = list(&state, &project);
@@ -951,7 +953,7 @@ mod tests {
     fn the_last_good_list_is_shown_after_a_restart_until_the_agent_lists_again() {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(3);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -962,7 +964,7 @@ mod tests {
         let first = list(&state, &project);
         assert_eq!(first.sessions[0].status.state, SessionState::Running);
 
-        let restarted = AgentSessionsState::with_home(home.clone());
+        let restarted = AgentSessionCatalog::with_home(home.clone());
         let saved = list(&restarted, &project);
         assert_eq!(saved.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
         assert_eq!(saved.status, AgentSessionsListStatus::Ok);
@@ -1005,11 +1007,11 @@ mod tests {
     #[test]
     fn a_saved_list_stands_in_for_an_agent_whose_first_read_failed() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         acp_list(&state, "codex", true, vec![("saved", &project, LISTED_AT)]);
         list(&state, &project);
 
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         restarted
             .acp_lists
             .apply("codex", Err(svode_agents::AgentRuntimeError::Timeout), 0);
@@ -1040,7 +1042,7 @@ mod tests {
         files
     }
 
-    fn list_saved(state: &AgentSessionsState, project: &Path) -> AgentSessionsListResult {
+    fn list_saved(state: &AgentSessionCatalog, project: &Path) -> AgentSessionsListResult {
         list_saved_sessions(
             state,
             project.to_string_lossy().into_owned(),
@@ -1056,7 +1058,7 @@ mod tests {
     #[test]
     fn a_saved_read_shows_held_and_saved_lists_and_writes_nothing() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         acp_list(&state, "codex", true, vec![("held", &project, LISTED_AT)]);
         let before = files_of(&project);
 
@@ -1070,7 +1072,7 @@ mod tests {
         );
 
         list(&state, &project);
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         let saved = list_saved(&restarted, &project);
 
         assert_eq!(saved.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
@@ -1083,7 +1085,7 @@ mod tests {
     fn the_scanner_cache_of_an_earlier_version_is_dropped() {
         let (_temp, home, project) = project_dirs();
         let db = super::super::cache::cache_db_path(&project);
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             let pool = sqlx::SqlitePool::connect_with(
                 sqlx::sqlite::SqliteConnectOptions::new()
                     .filename(&db)
@@ -1102,12 +1104,12 @@ mod tests {
             pool.close().await;
         });
 
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         assert!(list(&state, &project).sessions.is_empty());
         acp_list(&state, "codex", true, vec![("s1", &project, LISTED_AT)]);
         list(&state, &project);
 
-        let tables: Vec<String> = tauri::async_runtime::block_on(async {
+        let tables: Vec<String> = crate::agent_sessions::block_on_io(async {
             let pool = sqlx::SqlitePool::connect_with(
                 sqlx::sqlite::SqliteConnectOptions::new().filename(&db),
             )
@@ -1129,7 +1131,7 @@ mod tests {
         fs::write(project.join(".svode/agent-sessions.db"), "not sqlite")
             .expect("corrupt cache fixture");
 
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         acp_list(
             &state,
             "codex",
@@ -1148,7 +1150,7 @@ mod tests {
                     .contains("agent-sessions.db.corrupt-"))
         );
 
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         assert!(
             list(&restarted, &project)
                 .sessions
@@ -1162,7 +1164,7 @@ mod tests {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(4);
         let session_id = format!("codex:{id}");
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -1220,7 +1222,7 @@ mod tests {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(12);
         let session_id = format!("codex:{id}");
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -1253,7 +1255,7 @@ mod tests {
         let session = by_id(&listed, &session_id);
         assert_eq!(session.status.state, failed);
         assert_eq!(session.status.source, StatusSource::NativeStatusReader);
-        let saved = list_saved(&AgentSessionsState::with_home(home), &project);
+        let saved = list_saved(&AgentSessionCatalog::with_home(home), &project);
         assert_eq!(by_id(&saved, &session_id).status.state, failed);
 
         for dto in [
@@ -1311,7 +1313,7 @@ mod tests {
     #[test]
     fn a_claude_code_session_keeps_the_time_of_its_last_turn_after_it_is_viewed() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let mut viewed = claude_turn("2026-09-30T08:59:00Z", TURN_AT);
         viewed.extend([
             serde_json::json!({"type": "system", "subtype": "turn_duration", "timestamp": TURN_AT}),
@@ -1347,7 +1349,7 @@ mod tests {
             TURN_AT,
             "hot status gives the time of the list"
         );
-        let restarted = AgentSessionsState::with_home(home.clone());
+        let restarted = AgentSessionCatalog::with_home(home.clone());
         let saved = list(&restarted, &project);
         assert_eq!(saved.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
         assert_eq!(
@@ -1375,7 +1377,7 @@ mod tests {
     #[test]
     fn claude_code_service_records_do_not_start_a_turn() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let mut served = claude_turn("2026-09-30T08:59:00Z", TURN_AT);
         served.extend([
             serde_json::json!({"type": "user", "message": {"role": "user", "content": "<task-notification>\n<status>killed</status>\n</task-notification>"}, "origin": {"kind": "task-notification"}, "promptSource": "system", "queueTranscriptOnly": true, "timestamp": VIEWED_AT}),
@@ -1423,7 +1425,7 @@ mod tests {
     #[test]
     fn a_codex_session_keeps_the_time_of_its_last_turn_after_it_is_viewed() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let (viewed, between) = (codex_id(40), codex_id(41));
         let settings = |timestamp: &str| {
             [
@@ -1476,7 +1478,7 @@ mod tests {
     #[test]
     fn the_listed_time_stands_without_a_conversation_record_of_the_log() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let (service_only, older_list) = (codex_id(42), codex_id(43));
         write_rollout(
             &home,
@@ -1537,7 +1539,7 @@ mod tests {
     #[test]
     fn agent_sessions_open_managed_shell_without_evidence_is_unknown() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -1565,7 +1567,7 @@ mod tests {
     #[test]
     fn agent_sessions_terminal_waiting_evidence_overlays_active_status() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -1600,7 +1602,7 @@ mod tests {
         let waiting_ts = recent_source_log_timestamp();
         let mut call = call;
         call["timestamp"] = serde_json::Value::from(waiting_ts.clone());
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -1676,7 +1678,7 @@ mod tests {
     fn agent_sessions_stale_source_log_active_is_unknown() {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(6);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -1702,7 +1704,7 @@ mod tests {
     fn agent_sessions_source_log_done_overrides_terminal_waiting_evidence() {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(9);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -1738,7 +1740,7 @@ mod tests {
     fn agent_sessions_terminal_exit_overrides_the_source_log_turn_it_ended() {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(10);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -1771,7 +1773,7 @@ mod tests {
     #[test]
     fn agent_sessions_terminal_completion_exit_code_overlays_failed_status() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -1802,7 +1804,7 @@ mod tests {
     #[test]
     fn agent_sessions_terminal_stopped_and_failed_evidence_is_explicit() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -1850,7 +1852,7 @@ mod tests {
         evidences: Vec<AgentTerminalStatusEvidence>,
     ) -> AgentSession {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -1941,7 +1943,7 @@ mod tests {
     #[test]
     fn a_session_terminal_closed_mid_turn_interrupts_the_session_exactly() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let prompt_at = timestamp_offset(chrono::Duration::minutes(-2));
         let closed_at = recent_source_log_timestamp();
         write(
@@ -2010,7 +2012,7 @@ mod tests {
     #[test]
     fn a_later_turn_supersedes_the_outcome_of_a_closed_session_terminal() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let closed_at = timestamp_offset(chrono::Duration::minutes(-2));
         let later_at = recent_source_log_timestamp();
         let continued = codex_id(41);
@@ -2106,7 +2108,7 @@ mod tests {
     #[test]
     fn a_session_terminal_closed_after_an_ended_turn_leaves_its_outcome() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let prompt_at = timestamp_offset(chrono::Duration::minutes(-3));
         let done_at = timestamp_offset(chrono::Duration::minutes(-2));
         let closed_at = recent_source_log_timestamp();
@@ -2231,7 +2233,7 @@ mod tests {
     #[test]
     fn a_live_session_terminal_is_its_runtime_before_a_closed_one() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -2257,7 +2259,7 @@ mod tests {
     }
 
     /// A Codex session of the project with a turn its log tells open.
-    fn listed_open_codex_turn(state: &AgentSessionsState, home: &Path, project: &Path, id: &str) {
+    fn listed_open_codex_turn(state: &AgentSessionCatalog, home: &Path, project: &Path, id: &str) {
         listed_codex(
             state,
             home,
@@ -2269,17 +2271,39 @@ mod tests {
         );
     }
 
-    /// The managed terminal of a session opened from `project`.
-    fn project_terminal(
-        terminals: &crate::terminal::TerminalManager,
+    fn closed_terminal(
         project: &Path,
         pty_id: &str,
         source: AgentId,
         source_session_id: &str,
-    ) {
+    ) -> AgentTerminalSurface {
         let mut terminal = surface(pty_id, source, source_session_id, None);
-        terminal.mcp_project_path = Some(project.to_string_lossy().into_owned());
-        terminals.insert_agent_surface_for_test(terminal);
+        let observed_at = recent_source_log_timestamp();
+        let state = idle(Some(StopReason::Interrupted));
+        let reason = "managed terminal closed before terminal outcome was observed";
+        terminal.live = false;
+        terminal.finished_at = Some(observed_at.clone());
+        terminal.failure_reason = Some(reason.to_owned());
+        terminal.status_evidence = Some(AgentTerminalStatusEvidence {
+            state,
+            confidence: StatusConfidence::Exact,
+            reason: reason.to_owned(),
+            observed_at: observed_at.clone(),
+        });
+        crate::agent_sessions::block_on_io(crate::agent_sessions::save_terminal_outcome(
+            project,
+            &crate::agent_sessions::SavedTerminalOutcome {
+                agent_session_id: terminal.agent_session_id.clone(),
+                source: terminal.source.clone(),
+                source_session_id: terminal.source_session_id.clone(),
+                launch_id: None,
+                state,
+                exit_code: None,
+                reason: reason.to_owned(),
+                observed_at,
+            },
+        ));
+        terminal
     }
 
     /// DF-164 acceptance 2: after a restart, without terminal surfaces, the
@@ -2289,7 +2313,7 @@ mod tests {
     #[test]
     fn saved_terminal_outcomes_give_the_same_status_after_a_restart() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let prompt_at = timestamp_offset(chrono::Duration::minutes(-2));
         write(
             &claude_transcript(&home, "c-closed"),
@@ -2314,28 +2338,24 @@ mod tests {
                 (&failed, &project, LISTED_AT),
             ],
         );
-        let terminals =
-            crate::terminal::TerminalManager::new(svode_agents::writer::WriterRegistry::default());
-        project_terminal(
-            &terminals,
-            &project,
-            "pty-claude",
-            AgentAdapterKind::ClaudeCode.id(),
-            "c-closed",
-        );
-        project_terminal(
-            &terminals,
-            &project,
-            "pty-codex",
-            AgentAdapterKind::Codex.id(),
-            &interrupted,
-        );
-        terminals.kill("pty-claude").unwrap();
-        terminals.kill("pty-codex").unwrap();
+        let mut surfaces = vec![
+            closed_terminal(
+                &project,
+                "pty-claude",
+                AgentAdapterKind::ClaudeCode.id(),
+                "c-closed",
+            ),
+            closed_terminal(
+                &project,
+                "pty-codex",
+                AgentAdapterKind::Codex.id(),
+                &interrupted,
+            ),
+        ];
         // A Routine launch whose agent was killed with SIGKILL.
         let failed_at = recent_source_log_timestamp();
         let reason = "initial agent command exited with code 137";
-        crate::agent_sessions::terminal_outcomes::save_terminal_outcome(
+        crate::agent_sessions::block_on_io(crate::agent_sessions::save_terminal_outcome(
             &project,
             &crate::agent_sessions::terminal_outcomes::SavedTerminalOutcome {
                 agent_session_id: format!("codex:{failed}"),
@@ -2347,7 +2367,7 @@ mod tests {
                 reason: reason.to_string(),
                 observed_at: failed_at.clone(),
             },
-        );
+        ));
         let mut routine = surface(
             "pty-routine",
             AgentAdapterKind::Codex.id(),
@@ -2362,11 +2382,10 @@ mod tests {
         routine.live = false;
         routine.finished_at = Some(failed_at);
         routine.exit_code = Some(137);
-        let mut surfaces = terminals.list_agent_surfaces().unwrap();
         surfaces.push(routine);
 
         let before = list_with(&state, &project, surfaces);
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         let saved = list_saved(&restarted, &project);
         let listed = list(&restarted, &project);
         let refreshed = list(&restarted, &project);
@@ -2417,7 +2436,7 @@ mod tests {
         let (_temp, home, project) = project_dirs();
         let ended = codex_id(48);
         let exited = codex_id(49);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let turn_at = timestamp_offset(chrono::Duration::minutes(-3));
         let done_at = timestamp_offset(chrono::Duration::minutes(-2));
         write_rollout(
@@ -2436,7 +2455,7 @@ mod tests {
             ],
         );
         // An outcome of the app's earlier run: the agent command ended.
-        crate::agent_sessions::terminal_outcomes::save_terminal_outcome(
+        crate::agent_sessions::block_on_io(crate::agent_sessions::save_terminal_outcome(
             &project,
             &crate::agent_sessions::terminal_outcomes::SavedTerminalOutcome {
                 agent_session_id: format!("codex:{exited}"),
@@ -2448,7 +2467,7 @@ mod tests {
                 reason: "initial agent command exited successfully".to_string(),
                 observed_at: done_at.clone(),
             },
-        );
+        ));
         assert_eq!(
             by_id(&list(&state, &project), &format!("codex:{exited}")).status,
             SessionStatus {
@@ -2457,19 +2476,10 @@ mod tests {
                 confidence: StatusConfidence::Exact,
             }
         );
-        let terminals =
-            crate::terminal::TerminalManager::new(svode_agents::writer::WriterRegistry::default());
-        for (pty_id, id) in [("pty-ended", &ended), ("pty-exited", &exited)] {
-            project_terminal(
-                &terminals,
-                &project,
-                pty_id,
-                AgentAdapterKind::Codex.id(),
-                id,
-            );
-            terminals.kill(pty_id).unwrap();
-        }
-        let surfaces = terminals.list_agent_surfaces().unwrap();
+        let surfaces = [("pty-ended", &ended), ("pty-exited", &exited)]
+            .into_iter()
+            .map(|(pty, id)| closed_terminal(&project, pty, AgentAdapterKind::Codex.id(), id))
+            .collect();
 
         let running = list_with(&state, &project, surfaces);
         let ended_id = format!("codex:{ended}");
@@ -2480,7 +2490,7 @@ mod tests {
         assert_eq!(session.status.state, idle(None));
         assert_eq!(session.status.source, StatusSource::ManagedPty);
 
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         let session = by_id(&list(&restarted, &project), &ended_id).clone();
         assert_eq!(session.status.state, idle(Some(StopReason::EndTurn)));
         assert_eq!(session.status.source, StatusSource::NativeStatusReader);
@@ -2496,21 +2506,17 @@ mod tests {
     fn an_unreadable_or_unwritable_outcome_store_leaves_the_status_as_without_it() {
         let (_temp, home, project) = project_dirs();
         let unreadable = codex_id(46);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_open_codex_turn(&state, &home, &project, &unreadable);
-        let terminals =
-            crate::terminal::TerminalManager::new(svode_agents::writer::WriterRegistry::default());
-        project_terminal(
-            &terminals,
+        closed_terminal(
             &project,
             "pty-unreadable",
             AgentAdapterKind::Codex.id(),
             &unreadable,
         );
-        terminals.kill("pty-unreadable").unwrap();
         fs::write(super::super::cache::cache_db_path(&project), "not sqlite").unwrap();
 
-        let restarted = AgentSessionsState::with_home(home.clone());
+        let restarted = AgentSessionCatalog::with_home(home.clone());
         listed_open_codex_turn(&restarted, &home, &project, &unreadable);
         let session_id = format!("codex:{unreadable}");
         let session = by_id(&list(&restarted, &project), &session_id).clone();
@@ -2524,26 +2530,22 @@ mod tests {
         let (_temp, home, project) = project_dirs();
         let unwritable = codex_id(47);
         fs::create_dir_all(super::super::cache::cache_db_path(&project)).unwrap();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_open_codex_turn(&state, &home, &project, &unwritable);
-        let terminals =
-            crate::terminal::TerminalManager::new(svode_agents::writer::WriterRegistry::default());
-        project_terminal(
-            &terminals,
+        let terminal = closed_terminal(
             &project,
             "pty-unwritable",
             AgentAdapterKind::Codex.id(),
             &unwritable,
         );
-        terminals.kill("pty-unwritable").unwrap();
         let session_id = format!("codex:{unwritable}");
 
-        let running = list_with(&state, &project, terminals.list_agent_surfaces().unwrap());
+        let running = list_with(&state, &project, vec![terminal]);
         assert_eq!(
             by_id(&running, &session_id).status.state,
             idle(Some(StopReason::Interrupted))
         );
-        let restarted = AgentSessionsState::with_home(home.clone());
+        let restarted = AgentSessionCatalog::with_home(home.clone());
         listed_open_codex_turn(&restarted, &home, &project, &unwritable);
         let session = by_id(&list(&restarted, &project), &session_id).clone();
         assert_eq!(session.status.state, SessionState::Running);
@@ -2556,7 +2558,7 @@ mod tests {
     fn the_list_and_its_snapshot_exclude_tool_input() {
         let (_temp, home, project) = project_dirs();
         let id = codex_id(11);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         listed_codex(
             &state,
             &home,
@@ -2587,7 +2589,7 @@ mod tests {
         assert!(!serialized.contains("SECRET"));
 
         let db = super::super::cache::cache_db_path(&project);
-        let saved: Vec<String> = tauri::async_runtime::block_on(async {
+        let saved: Vec<String> = crate::agent_sessions::block_on_io(async {
             let pool = sqlx::SqlitePool::connect_with(
                 sqlx::sqlite::SqliteConnectOptions::new().filename(&db),
             )
@@ -2610,7 +2612,7 @@ mod tests {
     #[test]
     fn an_agent_with_a_list_is_a_sessions_source_under_its_own_id() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "test-agent",
@@ -2643,7 +2645,7 @@ mod tests {
         write_rollout(&home, &same_id, vec![task_complete("2026-07-04T10:00:00Z")]);
         let elsewhere = temp.path().join("elsewhere");
 
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "codex",
@@ -2672,7 +2674,7 @@ mod tests {
         assert_eq!(child_session.title, "ACP in-child");
         assert_eq!(
             child_session.title_source,
-            svode_runtime::agent_sessions::catalog::AgentSessionTitleSource::CliTitle
+            crate::agent_sessions::catalog::AgentSessionTitleSource::CliTitle
         );
         assert_eq!(child_session.last_activity_at, "2026-09-30T10:00:00Z");
         assert!(child_session.resume_command.is_none());
@@ -2689,7 +2691,7 @@ mod tests {
     #[test]
     fn a_managed_terminal_never_attaches_to_a_session_in_the_acp_namespace() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(&state, "codex", false, vec![("s1", &project, LISTED_AT)]);
         let result = list_with(
             &state,
@@ -2710,7 +2712,7 @@ mod tests {
     #[test]
     fn a_stale_acp_source_keeps_its_last_sessions_and_leaves_the_others_untouched() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(
             &state,
             "claude-code",
@@ -2765,7 +2767,7 @@ mod tests {
     }
 
     fn list_with_runtime(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         project: &Path,
         runtime: Vec<RuntimeSession>,
     ) -> AgentSessionsListResult {
@@ -2786,7 +2788,7 @@ mod tests {
         let child = project.join("dev");
         fs::create_dir_all(&child).expect("child");
         write_root_config(&project, vec![space_ref("dev-space", "dev", None)]);
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let elsewhere = temp.path().join("elsewhere");
 
         let result = list_with_runtime(
@@ -2843,7 +2845,7 @@ mod tests {
     #[test]
     fn a_listed_session_the_runtime_drives_stays_one_record_with_the_runtime_status() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let id = codex_id(21);
         acp_list(
             &state,
@@ -2897,7 +2899,7 @@ mod tests {
     #[test]
     fn a_listed_session_the_runtime_drives_moves_its_time_only_with_its_turns() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let id = codex_id(23);
         acp_list(
             &state,
@@ -2947,7 +2949,7 @@ mod tests {
     #[test]
     fn a_runtime_record_without_its_listed_one_takes_the_time_of_its_turns() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let time = |last_turn_at: Option<&str>| {
             let runtime = RuntimeSession {
                 started_at: system_time("2026-10-16T08:00:00Z"),
@@ -2971,7 +2973,7 @@ mod tests {
     #[test]
     fn a_listed_session_opens_in_the_chat_under_its_key_in_its_directory() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let id = codex_id(22);
         acp_list(
             &state,
@@ -3043,7 +3045,7 @@ mod tests {
         let ordinary_child = PathBuf::from(svode_core::system_path::user_facing_path(&child));
         let project_str = ordinary_root.to_string_lossy().into_owned();
         assert_eq!(project_folders(&project), [project.clone(), child.clone()]);
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let records = vec![
             ("normal-root", ordinary_root.as_path(), LISTED_AT),
             ("legacy-root", project.as_path(), LISTED_AT),
@@ -3052,7 +3054,7 @@ mod tests {
             ("unrelated", outside.as_path(), LISTED_AT),
         ];
         acp_list(&state, "qwen-code", true, records.clone());
-        let assert_targets = |state: &AgentSessionsState| {
+        let assert_targets = |state: &AgentSessionCatalog| {
             let listed = list(state, &project);
             assert_eq!(listed.sessions.len(), 4);
             assert_eq!(
@@ -3116,7 +3118,7 @@ mod tests {
         assert_targets(&state);
         drop(state);
 
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         assert_eq!(
             list(&restarted, &project).cache.mode,
             AgentSessionsCacheMode::StaleSnapshot
@@ -3163,7 +3165,7 @@ mod tests {
     }
 
     fn hermes_with(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         project: &Path,
         reads: Result<Vec<(&str, NativeLogRead)>, String>,
     ) {
@@ -3189,12 +3191,12 @@ mod tests {
         );
     }
 
-    fn chat_liveness(state: &AgentSessionsState, project: &Path, id: &str) -> ExternalLiveness {
+    fn chat_liveness(state: &AgentSessionCatalog, project: &Path, id: &str) -> ExternalLiveness {
         chat_target_of(state, project, id).liveness
     }
 
     fn chat_target_of(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         project: &Path,
         id: &str,
     ) -> crate::agent_sessions::chat::ChatTarget {
@@ -3239,7 +3241,7 @@ mod tests {
     #[test]
     fn an_open_turn_of_an_agent_of_07_follows_the_process_that_holds_it() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let mut child = live_child();
         let mut exited = live_child();
         let exited_pid = exited.id();
@@ -3311,7 +3313,7 @@ mod tests {
     #[test]
     fn a_native_running_codex_turn_stays_another_writer() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let id = codex_id(31);
         listed_codex(
             &state,
@@ -3330,7 +3332,7 @@ mod tests {
     #[test]
     fn an_unreadable_native_store_is_a_diagnostic_of_its_agent_alone() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let id = codex_id(32);
         listed_codex(
             &state,
@@ -3380,7 +3382,7 @@ mod tests {
     #[test]
     fn an_unknown_status_value_is_an_unknown_session_without_a_diagnostic() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         hermes_with(
             &state,
             &project,
@@ -3406,17 +3408,17 @@ mod tests {
 
     /// The Hermes store of the device in `home`, read by the catalogue as
     /// the list triggers read it.
-    fn hermes_store(state: &AgentSessionsState, home: &Path, sql: &str) {
-        crate::agent_sessions::native_status::hermes::tests::store(
+    fn hermes_store(state: &AgentSessionCatalog, home: &Path, sql: &str) {
+        crate::agent_sessions::native_status::hermes::fixture::store(
             &home.join(".hermes/state.db"),
             sql,
         );
         read_hermes_store(state);
     }
 
-    fn read_hermes_store(state: &AgentSessionsState) {
+    fn read_hermes_store(state: &AgentSessionCatalog) {
         let reads = state.native_catalogs.refresh(&[AgentAdapterKind::Hermes]);
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             for read in reads {
                 read.await.expect("native catalogue read");
             }
@@ -3424,7 +3426,7 @@ mod tests {
     }
 
     fn hermes_session(id: &str, source: &str, cwd: &Path, extra: &str) -> String {
-        crate::agent_sessions::native_status::hermes::tests::session(
+        crate::agent_sessions::native_status::hermes::fixture::session(
             id,
             source,
             Some(&cwd.to_string_lossy()),
@@ -3463,7 +3465,7 @@ mod tests {
         let (temp, home, project) = project_dirs();
         let elsewhere = temp.path().join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         hermes_store(&state, &home, &hermes_conversations(&project, &elsewhere));
 
         let result = list(&state, &project);
@@ -3555,11 +3557,11 @@ mod tests {
         let (temp, home, project) = project_dirs();
         let elsewhere = temp.path().join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         hermes_store(&state, &home, &hermes_conversations(&project, &elsewhere));
         list(&state, &project);
 
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         let result = list(&restarted, &project);
         assert_eq!(result.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
         let chain = by_id(&result, "hermes:r");
@@ -3586,7 +3588,7 @@ mod tests {
     #[test]
     fn a_hermes_conversation_keeps_the_time_of_its_last_turn_after_its_process_ends() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let said = |id: &str, role: &str, at: i64| {
             format!(
                 "INSERT INTO messages (session_id, role, content, timestamp) \
@@ -3636,7 +3638,7 @@ mod tests {
             hot(&state, &project, "hermes:viewed").sessions[0].last_activity_at,
             time(1800000400)
         );
-        let restarted = AgentSessionsState::with_home(home.clone());
+        let restarted = AgentSessionCatalog::with_home(home.clone());
         let saved = list(&restarted, &project);
         assert_eq!(saved.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
         assert_eq!(
@@ -3662,7 +3664,7 @@ mod tests {
     #[test]
     fn a_hermes_turn_lease_of_a_live_process_is_another_writer() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let mut child = live_child();
         let now = Utc::now().timestamp() as f64;
         let lease = |id: &str, acquired_at: f64, expires_at: f64| {
@@ -3709,7 +3711,7 @@ mod tests {
     #[test]
     fn a_disabled_hermes_keeps_its_shown_sessions_and_its_store_is_not_read() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         hermes_store(
             &state,
             &home,
@@ -3737,7 +3739,7 @@ mod tests {
     #[test]
     fn a_hermes_store_of_an_unknown_format_is_its_diagnostic_alone() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let id = codex_id(41);
         listed_codex(
             &state,
@@ -3787,7 +3789,7 @@ mod tests {
     /// opencode's sessions listed in the project, read from this
     /// `opencode.db`.
     fn opencode_with(
-        state: &AgentSessionsState,
+        state: &AgentSessionCatalog,
         project: &Path,
         db: &Path,
         sessions: &[crate::agent_sessions::native_status::opencode::fixture::Session],
@@ -3812,9 +3814,9 @@ mod tests {
         );
     }
 
-    fn read_native_catalog(state: &AgentSessionsState, agent: AgentAdapterKind) {
+    fn read_native_catalog(state: &AgentSessionCatalog, agent: AgentAdapterKind) {
         let reads = state.native_catalogs.refresh(&[agent]);
-        tauri::async_runtime::block_on(async {
+        crate::agent_sessions::block_on_io(async {
             for read in reads {
                 read.await.expect("native catalogue read");
             }
@@ -3850,7 +3852,7 @@ mod tests {
             ]
             .concat(),
         );
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         acp_list(&state, "cursor", false, vec![("c1", &project, LISTED_AT)]);
         read_native_catalog(&state, AgentAdapterKind::Cursor);
 
@@ -3918,7 +3920,7 @@ mod tests {
         );
         assert!(elsewhere.resume_command.is_none());
 
-        let chat_target = |state: &AgentSessionsState, id: &str| {
+        let chat_target = |state: &AgentSessionCatalog, id: &str| {
             crate::agent_sessions::chat::chat_target(
                 state,
                 project.to_string_lossy().into_owned(),
@@ -3933,7 +3935,7 @@ mod tests {
         assert!(chat_target(&state, "cursor:acp:c1").is_some());
 
         // What the chat folders told is saved with the list.
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         let result = list(&restarted, &project);
         assert_eq!(result.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
         assert!(by_id(&result, "cursor:c1").capabilities.can_resume);
@@ -3996,7 +3998,7 @@ mod tests {
                 }))
                 .collect::<String>(),
         );
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         read_native_catalog(&state, AgentAdapterKind::Cursor);
 
         let result = list(&state, &project);
@@ -4039,7 +4041,7 @@ mod tests {
         let root = home.join(".cursor");
         let folder = folder_of(&project);
         chat(&root, &folder, "c1", meta(&project, None), true);
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(&state, "cursor", false, vec![("a1", &project, LISTED_AT)]);
         read_native_catalog(&state, AgentAdapterKind::Cursor);
         let mut newer = meta(&project, None);
@@ -4094,7 +4096,7 @@ mod tests {
             ]
             .concat(),
         );
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         acp_list(&state, "cursor", false, vec![("a1", &project, LISTED_AT)]);
         read_native_catalog(&state, AgentAdapterKind::Cursor);
         fs::remove_dir_all(&app_data).unwrap();
@@ -4134,7 +4136,7 @@ mod tests {
     #[test]
     fn an_opencode_session_shows_its_claimed_turn_and_the_outcome_of_its_last_one() {
         let (temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         let ms = |offset: chrono::Duration| (Utc::now() + offset).timestamp_millis();
         let recent = ms(chrono::Duration::minutes(-1));
         let stale = ms(chrono::Duration::seconds(
@@ -4182,7 +4184,7 @@ mod tests {
     #[test]
     fn an_opencode_store_without_a_needed_migration_is_its_diagnostic() {
         let (temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         opencode_with(
             &state,
             &project,
@@ -4243,8 +4245,8 @@ mod tests {
 
     /// `plain` is the title without the block as its source gives it.
     fn expect_routine_titles_shown(result: &AgentSessionsListResult, prefix: &str, plain: &str) {
+        use crate::agent_sessions::catalog::AgentSessionTitleSource;
         use crate::agent_sessions::native_status::short_id;
-        use svode_runtime::agent_sessions::catalog::AgentSessionTitleSource;
 
         let session = |id: &str| by_id(result, &format!("{prefix}{id}"));
         let shown = |id: &str| (session(id).title.clone(), session(id).title_source);
@@ -4294,7 +4296,7 @@ mod tests {
     #[test]
     fn listed_titles_show_without_the_routine_block_also_after_a_restart() {
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home.clone());
+        let state = AgentSessionCatalog::with_home(home.clone());
         let listed = SessionList {
             sessions: ROUTINE_TITLES
                 .iter()
@@ -4306,7 +4308,7 @@ mod tests {
         expect_routine_titles_shown(&list(&state, &project), "codex:", PLAIN_TITLE);
 
         // The last good list saved on disk keeps the listed titles.
-        let restarted = AgentSessionsState::with_home(home);
+        let restarted = AgentSessionCatalog::with_home(home);
         let saved = list(&restarted, &project);
         assert_eq!(saved.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
         expect_routine_titles_shown(&saved, "codex:", PLAIN_TITLE);
@@ -4316,7 +4318,7 @@ mod tests {
     fn runtime_titles_show_without_the_routine_block() {
         use crate::agent_sessions::native_status::short_id;
         let (_temp, home, project) = project_dirs();
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         // Listed without a title, the runtime title is laid over it.
         let listed = SessionList {
             sessions: ROUTINE_TITLES
@@ -4364,7 +4366,7 @@ mod tests {
                 true,
             );
         }
-        let state = AgentSessionsState::with_home(home);
+        let state = AgentSessionCatalog::with_home(home);
         read_native_catalog(&state, AgentAdapterKind::Cursor);
 
         // The native store's title is trimmed when read, as before.
