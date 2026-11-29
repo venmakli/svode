@@ -85,8 +85,11 @@ impl Fixture {
             request_timeout: Duration::from_secs(2),
             ..RuntimeConfig::default()
         });
+        let setup = svode_agents::host::AgentSetupHost::new(temp.path(), temp.path().into());
+        let agents =
+            AgentSessionHost::new(runtime.clone(), setup, tokio::runtime::Handle::current());
         Self {
-            launches: RoutineAcpLaunches::new(runtime.clone()),
+            launches: RoutineAcpLaunches::new(Arc::new(agents)),
             temp,
             pool,
             sink,

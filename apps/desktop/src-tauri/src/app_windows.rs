@@ -615,13 +615,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
                 emit_project_windows_changed(app);
             }
             active_state.remove_window(&label);
-            app.state::<crate::agent_runtime::AgentRuntimeState>()
-                .release_webview(&label);
-            if let Some(connections) = app
-                .try_state::<std::sync::Arc<crate::agent_runtime::connections::AgentConnections>>()
-            {
-                connections.release_webview(&label);
-            }
+            crate::agent_runtime::release_webview(app, &label);
             crate::speech::commands::release_webview(app, &label);
             crate::git::sync_rhythm::release_window(app, &label);
             app.state::<crate::apps::AppSourceState>()

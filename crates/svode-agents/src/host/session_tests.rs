@@ -1,14 +1,22 @@
 use std::time::Duration;
 
-use svode_agents::activity::{
+use crate::activity::{
     Change, ConnectionState, HistorySource, HistoryState, InteractionState, PendingInteraction,
     SessionDelta, SessionSnapshot, TurnPhase, TurnState, WriterState,
 };
-use svode_agents::identity::{IdentityNamespace, SessionKey};
-use svode_agents::status::{InteractionKind, SessionState, SessionStatus};
+use crate::identity::{IdentityNamespace, SessionKey};
+use crate::status::{InteractionKind, SessionState, SessionStatus};
 use tokio::sync::{broadcast, mpsc};
 
 use super::*;
+
+fn host(path: &Path) -> AgentSessionHost {
+    AgentSessionHost::for_installation(
+        path,
+        AgentSetupHost::new(path, path.to_path_buf()),
+        Handle::current(),
+    )
+}
 
 fn key() -> SessionKey {
     SessionKey {
@@ -66,18 +74,18 @@ fn permission(state: InteractionState) -> PendingInteraction {
 
 /// A delivery into a test sink; the sink stays open while `receiver` lives.
 fn deliver(
-    state: &AgentRuntimeState,
-    webview: &str,
+    state: &AgentSessionHost,
+    client: AgentClientId,
     snapshot: SessionSnapshot,
     deltas: broadcast::Receiver<SessionDelta>,
 ) -> (u64, mpsc::UnboundedReceiver<ActivityMessage>) {
     let (sender, receiver) = mpsc::unbounded_channel();
     let id = state.deliver(
-        webview,
+        client,
         SessionSubscription { snapshot, deltas },
         move |message| sender.send(message).is_ok(),
     );
-    (id, receiver)
+    (id.unwrap(), receiver)
 }
 
 async fn next(receiver: &mut mpsc::UnboundedReceiver<ActivityMessage>) -> ActivityMessage {
@@ -94,7 +102,7 @@ async fn closed(receiver: &mut mpsc::UnboundedReceiver<ActivityMessage>) {
     assert!(message.is_none(), "unexpected message {message:?}");
 }
 
-async fn wait_for_count(state: &AgentRuntimeState, count: usize) {
+async fn wait_for_count(state: &AgentSessionHost, count: usize) {
     for _ in 0..500 {
         if state.subscription_count() == count {
             return;
@@ -106,9 +114,11 @@ async fn wait_for_count(state: &AgentRuntimeState, count: usize) {
 
 #[tokio::test]
 async fn the_snapshot_comes_first_then_the_deltas_after_it_in_order() {
-    let state = AgentRuntimeState::new();
+    let directory = tempfile::tempdir().unwrap();
+    let state = host(directory.path());
+    let client = state.open_client();
     let (sender, deltas) = broadcast::channel(16);
-    let (_, mut receiver) = deliver(&state, "main", snapshot(4), deltas);
+    let (_, mut receiver) = deliver(&state, client, snapshot(4), deltas);
 
     let ActivityMessage::Snapshot(mut local) = next(&mut receiver).await else {
         panic!("the first message is the snapshot");
@@ -139,12 +149,14 @@ async fn the_snapshot_comes_first_then_the_deltas_after_it_in_order() {
 
 #[tokio::test]
 async fn a_lagging_delivery_shows_the_consumer_a_seq_gap() {
-    let state = AgentRuntimeState::new();
+    let directory = tempfile::tempdir().unwrap();
+    let state = host(directory.path());
+    let client = state.open_client();
     let (sender, deltas) = broadcast::channel(2);
     for seq in 1..=5 {
         sender.send(delta(seq)).unwrap();
     }
-    let (_, mut receiver) = deliver(&state, "main", snapshot(0), deltas);
+    let (_, mut receiver) = deliver(&state, client, snapshot(0), deltas);
 
     let ActivityMessage::Snapshot(mut local) = next(&mut receiver).await else {
         panic!("the first message is the snapshot");
@@ -157,15 +169,17 @@ async fn a_lagging_delivery_shows_the_consumer_a_seq_gap() {
 }
 
 #[tokio::test]
-async fn a_webview_reload_drops_only_its_own_deliveries() {
-    let state = AgentRuntimeState::new();
+async fn detaching_a_client_drops_only_its_own_deliveries() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = host(directory.path());
+    let client = state.open_client();
     let (sender, _) = broadcast::channel(16);
-    let (_, mut reloaded) = deliver(&state, "main", snapshot(0), sender.subscribe());
-    let (_, mut other) = deliver(&state, "project-2", snapshot(0), sender.subscribe());
+    let (_, mut reloaded) = deliver(&state, client, snapshot(0), sender.subscribe());
+    let (_, mut other) = deliver(&state, state.open_client(), snapshot(0), sender.subscribe());
     next(&mut reloaded).await;
     next(&mut other).await;
 
-    state.release_webview("main");
+    state.release_client(client);
     assert_eq!(state.subscription_count(), 1);
     closed(&mut reloaded).await;
     sender.send(delta(1)).unwrap();
@@ -174,22 +188,29 @@ async fn a_webview_reload_drops_only_its_own_deliveries() {
 
 #[tokio::test]
 async fn unsubscribe_and_a_failed_send_end_the_delivery() {
-    let state = AgentRuntimeState::new();
+    let directory = tempfile::tempdir().unwrap();
+    let state = host(directory.path());
+    let client = state.open_client();
     let (sender, _) = broadcast::channel(16);
-    let (id, mut receiver) = deliver(&state, "main", snapshot(0), sender.subscribe());
+    let (id, mut receiver) = deliver(&state, client, snapshot(0), sender.subscribe());
     next(&mut receiver).await;
-    state.unsubscribe(id);
+    let other = state.open_client();
+    state.unsubscribe(other, id);
+    assert_eq!(state.subscription_count(), 1);
+    state.unsubscribe(client, id);
     closed(&mut receiver).await;
-    state.unsubscribe(id);
+    state.unsubscribe(client, id);
 
-    state.deliver(
-        "main",
-        SessionSubscription {
-            snapshot: snapshot(0),
-            deltas: sender.subscribe(),
-        },
-        |_| false,
-    );
+    state
+        .deliver(
+            client,
+            SessionSubscription {
+                snapshot: snapshot(0),
+                deltas: sender.subscribe(),
+            },
+            |_| false,
+        )
+        .unwrap();
     wait_for_count(&state, 0).await;
     assert_eq!(
         sender.receiver_count(),
@@ -200,8 +221,10 @@ async fn unsubscribe_and_a_failed_send_end_the_delivery() {
 
 #[tokio::test]
 async fn subscribing_to_an_unknown_session_is_a_typed_error() {
-    let state = AgentRuntimeState::new();
-    let error = state.subscribe("main", &key(), |_| true).unwrap_err();
+    let directory = tempfile::tempdir().unwrap();
+    let state = host(directory.path());
+    let client = state.open_client();
+    let error = state.subscribe(client, &key(), |_| true).unwrap_err();
     assert_eq!(error, AgentRuntimeError::SessionNotFound);
     assert_eq!(state.subscription_count(), 0);
 }

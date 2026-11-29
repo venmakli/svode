@@ -1,4 +1,4 @@
-//! Desktop owner of agent connections (Stage 10 `02` C1/C3, `03` A1). An
+//! Host composition for agent sessions and connection holds (Stage 10 `02` C1/C3, `03` A1). An
 //! agent's ACP entrypoint starts only at a lifecycle boundary and only for
 //! an available agent: an open Sessions collection for the agents whose
 //! catalogue is their ACP list, a process of such an agent running in a
@@ -6,7 +6,7 @@
 //! in a new session draft (with the session it creates early where the
 //! agent has evidence for it), the creation of a session and opening one in
 //! the chat; a Routine launch acquires a connection of its own provenance
-//! in `routines::acp_launch`. Sharing by launch plan, the provenance split
+//! through the same host. Sharing by launch plan, the provenance split
 //! and closing for idleness belong to the runtime. The draft hold is the one
 //! draft-session seam: a new session draft, an Actor binding and the
 //! device's default agent hold an agent in a Space this way (Stage 11 `03`).
@@ -15,33 +15,41 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use svode_agents::activity::WriterState;
-use svode_agents::adapters::LaunchUnavailable;
-use svode_agents::custom::CustomAgentDefinition;
-use svode_agents::host::AgentSetupHost;
-use svode_agents::identity::SessionKey;
-use svode_agents::native_settings::{NativeSessionSettings, SessionValues, session_values};
-use svode_agents::prompt::PromptPart;
-use svode_agents::turns::TurnMark;
-use svode_agents::writer::{ExternalLiveness, UnknownLiveness, Writer, WriterRefusal};
-use svode_agents::{
+use super::AgentSetupHost;
+use crate::activity::WriterState;
+use crate::adapters::LaunchUnavailable;
+use crate::custom::CustomAgentDefinition;
+use crate::identity::SessionKey;
+use crate::native_settings::{NativeSessionSettings, SessionValues, session_values};
+use crate::prompt::PromptPart;
+use crate::turns::TurnMark;
+use crate::writer::{ExternalLiveness, UnknownLiveness, Writer, WriterRefusal};
+use crate::{
     AcpLaunch, AgentCheck, AgentInfo, AgentRuntime, AgentRuntimeError, ConnectionLease,
-    ExistingSessionDirectory, SettingValue,
+    ExistingSessionDirectory, LaunchRefused, LaunchValues, SessionSubscription, SettingValue,
 };
 use svode_core::agent_adapters::AgentAdapterKind;
-use svode_runtime::agent_sessions::{DraftAgent, OpenIntent, SessionOpening};
+use tokio::runtime::Handle;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
 
-pub(crate) type PlanFuture<'a> =
+use super::drafts::DraftStore;
+use super::session_types::{ActivityMessage, DraftAgent, OpenIntent, SessionOpening};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AgentClientId(u64);
+
+pub type PlanFuture<'a> =
     Pin<Box<dyn Future<Output = Result<AcpLaunch, LaunchUnavailable>> + Send + 'a>>;
-pub(crate) type KeepFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+pub type KeepFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// What the host knows about agents: which ones list their catalogue over
 /// ACP, how an available one launches and what it keeps of what agents
 /// declared.
-pub(crate) trait LaunchPlanner: Send + Sync {
+pub trait LaunchPlanner: Send + Sync {
     /// Agents whose `session/list` is their declared catalogue source.
     fn catalog_agents(&self) -> Vec<String>;
     /// The launch plan of an available agent, or why it is not available;
@@ -88,17 +96,29 @@ pub(crate) enum ConnectRefusal {
     Failed(AgentRuntimeError),
 }
 
-pub struct AgentConnections {
+pub struct AgentSessionHost {
     runtime: AgentRuntime,
     planner: Box<dyn LaunchPlanner>,
-    next_hold: AtomicU64,
-    catalog: Mutex<CatalogDemand>,
-    /// Hold id → the new session draft that chose the agent of the lease.
-    drafts: Mutex<HashMap<u64, DraftHold>>,
+    next_id: AtomicU64,
+    executor: Handle,
+    resources: Arc<Mutex<ClientResources>>,
+}
+
+#[derive(Default)]
+struct ClientResources {
+    clients: HashSet<AgentClientId>,
+    catalog: CatalogDemand,
+    drafts: HashMap<u64, DraftHold>,
+    deliveries: HashMap<u64, Delivery>,
+}
+
+struct Delivery {
+    client: AgentClientId,
+    task: JoinHandle<()>,
 }
 
 struct DraftHold {
-    webview: String,
+    client: AgentClientId,
     agent: String,
     _lease: ConnectionLease,
     /// The session the draft created before its first prompt.
@@ -132,8 +152,8 @@ pub enum SessionStart {
 /// the catalogue connections they keep, one per agent.
 #[derive(Default)]
 struct CatalogDemand {
-    /// Hold id → webview label.
-    holds: HashMap<u64, String>,
+    /// Hold id → client.
+    holds: HashMap<u64, AgentClientId>,
     /// Agents whose process runs in a terminal of Svode (DF-225 R1).
     terminals: HashSet<String>,
     leases: HashMap<String, ConnectionLease>,
@@ -153,17 +173,76 @@ impl CatalogDemand {
     }
 }
 
-impl AgentConnections {
-    pub(crate) fn new(runtime: AgentRuntime, planner: impl LaunchPlanner + 'static) -> Self {
+impl AgentSessionHost {
+    /// Compose the installation's agent runtime with its existing draft store.
+    pub fn for_installation(data_dir: &Path, planner: AgentSetupHost, executor: Handle) -> Self {
+        let runtime = AgentRuntime::default();
+        let (drafts, kept) = DraftStore::load(data_dir);
+        runtime.host_drafts(Arc::new(drafts), kept.declarations, kept.pending_deletions);
+        Self::new(runtime, planner, executor)
+    }
+
+    pub fn new(
+        runtime: AgentRuntime,
+        planner: impl LaunchPlanner + 'static,
+        executor: Handle,
+    ) -> Self {
         for (agent, info) in planner.declarations() {
             runtime.restore_declared(&agent, Some(info));
         }
         Self {
             runtime,
             planner: Box::new(planner),
-            next_hold: AtomicU64::new(0),
-            catalog: Mutex::default(),
-            drafts: Mutex::default(),
+            next_id: AtomicU64::new(0),
+            executor,
+            resources: Arc::default(),
+        }
+    }
+
+    pub fn runtime(&self) -> &AgentRuntime {
+        &self.runtime
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn open_client(&self) -> AgentClientId {
+        let client = AgentClientId(self.next_id());
+        self.resources.lock().unwrap().clients.insert(client);
+        client
+    }
+
+    /// Start a separately attributed launch. The caller keeps the lease while
+    /// recording its run and sends the first prompt through this same runtime.
+    pub async fn launch_session(
+        &self,
+        launch_id: &str,
+        launch: AcpLaunch,
+        cwd: &Path,
+        values: &LaunchValues,
+    ) -> Result<(SessionKey, ConnectionLease), LaunchRefused> {
+        let before_session = |error| LaunchRefused { error, left: None };
+        let claim = self
+            .runtime
+            .writers()
+            .claim_launch(launch_id, Writer::Acp)
+            .map_err(|refusal| before_session(AgentRuntimeError::WriterRefused { refusal }))?;
+        let lease = self.runtime.acquire(launch).await.map_err(before_session)?;
+        let session = self
+            .runtime
+            .new_launch_session(lease.connection(), cwd, values, claim)
+            .await?;
+        Ok((session, lease))
+    }
+
+    pub async fn shutdown(&self) {
+        // The runtime owns the final stop and any session outcome. Client
+        // deliveries stay alive long enough to see it.
+        self.runtime.shutdown().await;
+        let resources = std::mem::take(&mut *self.resources.lock().unwrap());
+        for delivery in resources.deliveries.into_values() {
+            delivery.task.abort();
         }
     }
 
@@ -217,13 +296,21 @@ impl AgentConnections {
     /// prompt leaves nothing in its native store, the draft's session is
     /// created in `cwd` now, so its settings and commands show in the
     /// draft; the catalogue lists it only after its first prompt.
-    pub async fn hold_draft(&self, webview: &str, agent: &str, cwd: &Path) -> DraftAgent {
+    pub async fn hold_draft(&self, client: AgentClientId, agent: &str, cwd: &Path) -> DraftAgent {
         let refused = |check| DraftAgent {
             hold: None,
             check,
             session: None,
             keeps_values_until_send: false,
         };
+        let closed = || {
+            refused(AgentCheck::FailedToStart {
+                message: AgentRuntimeError::ConnectionClosed.to_string(),
+            })
+        };
+        if !self.resources.lock().unwrap().clients.contains(&client) {
+            return closed();
+        }
         let (lease, launch) = match self.acquire_launch(agent).await {
             Ok(acquired) => acquired,
             Err(ConnectRefusal::Unavailable(reason)) => {
@@ -273,16 +360,20 @@ impl AgentConnections {
             }
         }
         let key = session.as_ref().map(|session| session.key.clone());
-        let hold = self.next_hold.fetch_add(1, Ordering::Relaxed) + 1;
-        self.drafts.lock().unwrap().insert(
-            hold,
-            DraftHold {
-                webview: webview.to_string(),
-                agent: agent.to_string(),
-                _lease: lease,
-                session,
-            },
-        );
+        let hold = self.next_id();
+        let draft = DraftHold {
+            client,
+            agent: agent.to_string(),
+            _lease: lease,
+            session,
+        };
+        let mut resources = self.resources.lock().unwrap();
+        if !resources.clients.contains(&client) {
+            drop(resources);
+            self.close_draft(draft);
+            return closed();
+        }
+        resources.drafts.insert(hold, draft);
         DraftAgent {
             keeps_values_until_send: key.is_some() && !launch.draft_session.changes_values(),
             hold: Some(hold),
@@ -292,9 +383,13 @@ impl AgentConnections {
     }
 
     /// The draft closed, chose another agent or Space, or became a session.
-    pub fn release_draft(&self, hold: u64) {
-        let draft = self.drafts.lock().unwrap().remove(&hold);
-        if let Some(draft) = draft {
+    pub fn release_draft(&self, client: AgentClientId, hold: u64) {
+        let mut resources = self.resources.lock().unwrap();
+        if let Some(draft) = resources.drafts.get(&hold)
+            && draft.client == client
+            && let Some(draft) = resources.drafts.remove(&hold)
+        {
+            drop(resources);
             self.close_draft(draft);
         }
     }
@@ -307,25 +402,12 @@ impl AgentConnections {
             return;
         };
         let runtime = self.runtime.clone();
-        tauri::async_runtime::spawn(async move {
+        self.executor.spawn(async move {
+            let _lease = draft._lease;
             if let Err(error) = runtime.release_session(&session.key).await {
                 tracing::warn!("a draft session was not closed: {error}");
             }
         });
-    }
-
-    /// [`Self::start_session_with`] of a prompt without a mark.
-    #[cfg(test)]
-    pub async fn start_session(
-        &self,
-        agent: &str,
-        cwd: &Path,
-        settings: &[SettingValue],
-        prompt: &[PromptPart],
-        hold: Option<u64>,
-    ) -> Result<SessionStart, AgentRuntimeError> {
-        self.start_session_with(agent, cwd, settings, prompt, hold, None)
-            .await
     }
 
     /// Creates a session of `agent` in `cwd` with the draft's setting values
@@ -340,6 +422,7 @@ impl AgentConnections {
     /// such as «Зафиксировать с агентом» (Stage 11 1.E).
     pub async fn start_session_with(
         &self,
+        client: AgentClientId,
         agent: &str,
         cwd: &Path,
         settings: &[SettingValue],
@@ -347,9 +430,9 @@ impl AgentConnections {
         hold: Option<u64>,
         mark: Option<TurnMark>,
     ) -> Result<SessionStart, AgentRuntimeError> {
-        svode_agents::prompt::check(prompt)?;
+        crate::prompt::check(prompt)?;
         if let Some(hold) = hold
-            && let Some(session) = self.draft_session_for(hold, agent, cwd)
+            && let Some(session) = self.draft_session_for(client, hold, agent, cwd)
         {
             let started = match self
                 .runtime
@@ -361,7 +444,7 @@ impl AgentConnections {
             };
             match started {
                 Ok(turn_id) => {
-                    if let Some(draft) = self.drafts.lock().unwrap().get_mut(&hold) {
+                    if let Some(draft) = self.resources.lock().unwrap().drafts.get_mut(&hold) {
                         draft.session = None;
                     }
                     return Ok(SessionStart::Started { session, turn_id });
@@ -391,16 +474,18 @@ impl AgentConnections {
     }
 
     /// The session the draft `hold` created for `agent` in `cwd`.
-    pub(crate) fn draft_session_for(
+    pub fn draft_session_for(
         &self,
+        client: AgentClientId,
         hold: u64,
         agent: &str,
         cwd: &Path,
     ) -> Option<SessionKey> {
-        let drafts = self.drafts.lock().unwrap();
-        let draft = drafts.get(&hold)?;
+        let resources = self.resources.lock().unwrap();
+        let draft = resources.drafts.get(&hold)?;
         let session = draft.session.as_ref()?;
-        (draft.agent == agent && session.cwd == cwd).then(|| session.key.clone())
+        (draft.client == client && draft.agent == agent && session.cwd == cwd)
+            .then(|| session.key.clone())
     }
 
     /// Opens an existing session of `agent` in the chat, a C1 boundary: a
@@ -520,25 +605,26 @@ impl AgentConnections {
         }
     }
 
-    /// A Sessions collection opened in `webview`; the caller raises the
-    /// catalogue connections.
-    pub fn hold_catalog(&self, webview: &str) -> u64 {
-        let hold = self.next_hold.fetch_add(1, Ordering::Relaxed) + 1;
-        self.catalog
-            .lock()
-            .unwrap()
-            .holds
-            .insert(hold, webview.to_string());
-        hold
+    /// Holds catalogue connections for one open Sessions collection.
+    pub fn hold_catalog(&self, client: AgentClientId) -> Result<u64, AgentRuntimeError> {
+        let mut resources = self.resources.lock().unwrap();
+        if !resources.clients.contains(&client) {
+            return Err(AgentRuntimeError::ConnectionClosed);
+        }
+        let hold = self.next_id();
+        resources.catalog.holds.insert(hold, client);
+        Ok(hold)
     }
 
-    /// The collection closed; with the last one its connections are left
-    /// to close after their idle time, but for those of agents running in
-    /// terminals of Svode.
-    pub fn release_catalog(&self, hold: u64) {
-        let mut catalog = self.catalog.lock().unwrap();
-        catalog.holds.remove(&hold);
-        catalog.release_unheld();
+    /// Releases a collection's hold. Other collections and managed terminal
+    /// processes retain their own reasons to hold the same connection.
+    pub fn release_catalog(&self, client: AgentClientId, hold: u64) {
+        let mut resources = self.resources.lock().unwrap();
+        let catalog = &mut resources.catalog;
+        if catalog.holds.get(&hold) == Some(&client) {
+            catalog.holds.remove(&hold);
+            catalog.release_unheld();
+        }
     }
 
     /// The agents whose process runs in a terminal of Svode now (DF-225 R1):
@@ -548,16 +634,14 @@ impl AgentConnections {
     /// Returns the agents held from now on whose connection is not open, for
     /// the caller to raise; an agent that does not list its catalogue or
     /// declared no list is not held.
-    pub(crate) fn hold_terminal_agents(
-        &self,
-        agents: impl IntoIterator<Item = String>,
-    ) -> Vec<String> {
+    pub fn hold_terminal_agents(&self, agents: impl IntoIterator<Item = String>) -> Vec<String> {
         let listing = self.listing_catalog_agents();
         let agents = agents
             .into_iter()
             .filter(|agent| listing.contains(agent))
             .collect::<HashSet<_>>();
-        let mut catalog = self.catalog.lock().unwrap();
+        let mut resources = self.resources.lock().unwrap();
+        let catalog = &mut resources.catalog;
         let previous = std::mem::replace(&mut catalog.terminals, agents);
         catalog.release_unheld();
         let mut raised = catalog
@@ -576,47 +660,106 @@ impl AgentConnections {
         raised
     }
 
-    /// A reloading or closing webview no longer shows its collections and
-    /// drafts.
-    pub fn release_webview(&self, webview: &str) {
-        let mut catalog = self.catalog.lock().unwrap();
-        catalog.holds.retain(|_, label| label != webview);
-        catalog.release_unheld();
-        drop(catalog);
-        let released: Vec<DraftHold> = {
-            let mut drafts = self.drafts.lock().unwrap();
-            let holds: Vec<u64> = drafts
+    /// Detach a client and its interests. Active turns and interactions
+    /// remain in the runtime for any client that next follows the session.
+    pub fn release_client(&self, client: AgentClientId) {
+        let drafts = {
+            let mut resources = self.resources.lock().unwrap();
+            resources.clients.remove(&client);
+            resources.deliveries.retain(|_, delivery| {
+                if delivery.client == client {
+                    delivery.task.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+            resources.catalog.holds.retain(|_, owner| *owner != client);
+            resources.catalog.release_unheld();
+            let drafts = &mut resources.drafts;
+            let holds: Vec<_> = drafts
                 .iter()
-                .filter(|(_, draft)| draft.webview == webview)
-                .map(|(hold, _)| *hold)
+                .filter_map(|(hold, draft)| (draft.client == client).then_some(*hold))
                 .collect();
             holds
                 .into_iter()
                 .filter_map(|hold| drafts.remove(&hold))
-                .collect()
+                .collect::<Vec<_>>()
         };
-        for draft in released {
+        for draft in drafts {
             self.close_draft(draft);
         }
     }
 
+    /// Deliver a session snapshot, followed by its deltas in sequence order.
+    pub fn subscribe(
+        &self,
+        client: AgentClientId,
+        session: &SessionKey,
+        send: impl FnMut(ActivityMessage) -> bool + Send + 'static,
+    ) -> Result<u64, AgentRuntimeError> {
+        self.deliver(client, self.runtime.subscribe(session)?, send)
+    }
+
+    fn deliver(
+        &self,
+        client: AgentClientId,
+        subscription: SessionSubscription,
+        send: impl FnMut(ActivityMessage) -> bool + Send + 'static,
+    ) -> Result<u64, AgentRuntimeError> {
+        let mut resources = self.resources.lock().unwrap();
+        if !resources.clients.contains(&client) {
+            return Err(AgentRuntimeError::ConnectionClosed);
+        }
+
+        let id = self.next_id();
+        let registry = Arc::downgrade(&self.resources);
+        // Register under the same lock used by the task on completion.
+        let task = self.executor.spawn(async move {
+            forward(subscription, send).await;
+            if let Some(registry) = registry.upgrade() {
+                registry.lock().unwrap().deliveries.remove(&id);
+            }
+        });
+        resources.deliveries.insert(id, Delivery { client, task });
+        Ok(id)
+    }
+
+    pub fn unsubscribe(&self, client: AgentClientId, id: u64) {
+        let mut resources = self.resources.lock().unwrap();
+        if resources
+            .deliveries
+            .get(&id)
+            .is_some_and(|delivery| delivery.client == client)
+            && let Some(delivery) = resources.deliveries.remove(&id)
+        {
+            delivery.task.abort();
+        }
+    }
+
+    #[cfg(test)]
+    fn subscription_count(&self) -> usize {
+        self.resources.lock().unwrap().deliveries.len()
+    }
+
     /// A disabled agent's catalogue is no longer kept.
     pub fn forget_agent(&self, agent: &str) {
-        self.catalog.lock().unwrap().leases.remove(agent);
+        self.resources.lock().unwrap().catalog.leases.remove(agent);
     }
 
     /// Agents whose catalogue connection an open collection or a terminal
     /// of Svode running them needs; none while neither is. An agent that
     /// declared no list, in this process or as the host keeps it, is not
     /// started for it again.
-    pub(crate) fn held_catalog_agents(&self) -> Vec<String> {
-        let catalog = self.catalog.lock().unwrap();
+    pub fn held_catalog_agents(&self) -> Vec<String> {
+        let resources = self.resources.lock().unwrap();
+        let catalog = &resources.catalog;
         if catalog.holds.is_empty() && catalog.terminals.is_empty() {
             return Vec::new();
         }
         let collection = !catalog.holds.is_empty();
         let terminals = catalog.terminals.clone();
-        drop(catalog);
+        drop(resources);
         self.listing_catalog_agents()
             .into_iter()
             .filter(|agent| collection || terminals.contains(agent))
@@ -641,9 +784,10 @@ impl AgentConnections {
     /// when it is open for an open collection or a terminal running the
     /// agent, `false` when nothing holds it or the agent is not available,
     /// and the error when its connection failed to start.
-    pub(crate) async fn raise_catalog_agent(&self, agent: &str) -> Result<bool, AgentRuntimeError> {
+    pub async fn raise_catalog_agent(&self, agent: &str) -> Result<bool, AgentRuntimeError> {
         {
-            let catalog = self.catalog.lock().unwrap();
+            let resources = self.resources.lock().unwrap();
+            let catalog = &resources.catalog;
             if !catalog.holds_agent(agent) {
                 return Ok(false);
             }
@@ -657,7 +801,8 @@ impl AgentConnections {
         }
         match self.acquire(agent).await {
             Ok(lease) => {
-                let mut catalog = self.catalog.lock().unwrap();
+                let mut resources = self.resources.lock().unwrap();
+                let catalog = &mut resources.catalog;
                 // The collection may have closed or the process exited
                 // meanwhile.
                 if !catalog.holds_agent(agent) {
@@ -719,3 +864,29 @@ fn opening(
         Err(error) => Err(error),
     }
 }
+
+async fn forward(subscription: SessionSubscription, mut send: impl FnMut(ActivityMessage) -> bool) {
+    let SessionSubscription {
+        snapshot,
+        mut deltas,
+    } = subscription;
+    if !send(ActivityMessage::Snapshot(Box::new(snapshot))) {
+        return;
+    }
+    loop {
+        match deltas.recv().await {
+            Ok(delta) => {
+                if !send(ActivityMessage::Delta(delta)) {
+                    return;
+                }
+            }
+            // A seq gap tells the consumer to open a fresh snapshot.
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

@@ -1,6 +1,10 @@
 //! Agent selection, settings and launch preparation on the machine that
 //! runs the agent. Desktop and windowless runtimes use the same owner.
 
+mod drafts;
+pub mod session_types;
+pub mod sessions;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};

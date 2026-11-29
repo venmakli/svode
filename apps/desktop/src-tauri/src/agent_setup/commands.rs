@@ -14,12 +14,11 @@ use svode_runtime::device_agents::DeviceAgentOperations;
 use svode_runtime::signals::{DeviceAgentSignal, Signal};
 use tauri::{AppHandle, Manager, State};
 
-use crate::agent_runtime::AgentRuntimeState;
-use crate::agent_runtime::connections::AgentConnections;
 use crate::agent_sessions::AgentSessionsState;
 use crate::error::AppError;
 use crate::runtime::{LocalRuntime, RuntimeSignals};
 use crate::terminal::{TerminalManager, TerminalSession};
+use svode_agents::host::sessions::AgentSessionHost;
 
 /// Opens a terminal in the home directory with the agent's own sign-in
 /// command. The agent keeps its credentials; Svode never sees them (A5).
@@ -52,7 +51,7 @@ pub async fn agent_setup_sign_in(
 
 async fn custom_setup(
     state: &AgentSetupHost,
-    runtime: &AgentRuntimeState,
+    runtime: &AgentSessionHost,
     agent: &CustomAgent,
 ) -> Result<CustomAgentSetup, AppError> {
     Ok(state
@@ -101,7 +100,7 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
     /// of the agent as they are.
     async fn agent_setup_disable(&self, agent: AgentAdapterKind) -> Result<AgentSetup, AppError> {
         let state = self.app.state::<AgentSetupHost>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         state.set_choice(agent.as_str(), false)?;
         connections.forget_agent(agent.as_str());
         state.announce_enabled_agents().await;
@@ -134,7 +133,7 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
     /// commands are looked up; nothing starts.
     async fn agent_custom_list(&self) -> Result<Vec<CustomAgentSetup>, AppError> {
         let state = self.app.state::<AgentSetupHost>();
-        let runtime = self.app.state::<AgentRuntimeState>();
+        let runtime = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.list_custom(runtime.runtime()).await?)
     }
 
@@ -147,7 +146,7 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
     ) -> Result<CustomAgentSetup, AppError> {
         let app = self.app;
         let state = self.app.state::<AgentSetupHost>();
-        let runtime = self.app.state::<AgentRuntimeState>();
+        let runtime = self.app.state::<Arc<AgentSessionHost>>();
         let sessions = self.app.state::<AgentSessionsState>();
         let (agent, declared) = state.add_custom_agent(definition, checked)?;
         let id = agent.id.agent_id().as_str();
@@ -170,11 +169,10 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
     ) -> Result<CustomAgentSetup, AppError> {
         let app = self.app;
         let state = self.app.state::<AgentSetupHost>();
-        let runtime = self.app.state::<AgentRuntimeState>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let runtime = self.app.state::<Arc<AgentSessionHost>>();
         let (agent, declared) = state.update_custom_agent(agent, definition, checked)?;
         let id = agent.id.agent_id().as_str();
-        connections.forget_agent(id);
+        runtime.forget_agent(id);
         runtime.runtime().restore_declared(id, declared);
         app.state::<RuntimeSignals>()
             .publish(&Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(())));
@@ -187,12 +185,11 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
     async fn agent_custom_remove(&self, agent: CustomAgentId) -> Result<(), AppError> {
         let app = self.app;
         let state = self.app.state::<AgentSetupHost>();
-        let runtime = self.app.state::<AgentRuntimeState>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let runtime = self.app.state::<Arc<AgentSessionHost>>();
         let sessions = self.app.state::<AgentSessionsState>();
         state.remove_custom_agent(&agent)?;
         let id = agent.agent_id().as_str();
-        connections.forget_agent(id);
+        runtime.forget_agent(id);
         runtime.runtime().restore_declared(id, None);
         sessions.acp_lists.forget(id);
         app.state::<RuntimeSignals>()
@@ -207,13 +204,12 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
         enabled: bool,
     ) -> Result<CustomAgentSetup, AppError> {
         let state = self.app.state::<AgentSetupHost>();
-        let runtime = self.app.state::<AgentRuntimeState>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let runtime = self.app.state::<Arc<AgentSessionHost>>();
         let custom = state.custom_agent(&agent)?;
         let id = agent.agent_id().as_str();
         state.set_choice(id, enabled)?;
         if !enabled {
-            connections.forget_agent(id);
+            runtime.forget_agent(id);
         }
         custom_setup(&state, &runtime, &custom).await
     }
@@ -228,7 +224,7 @@ impl DeviceAgentOperations for LocalRuntime<'_> {
         definition: CustomAgentDefinition,
     ) -> Result<AgentCheck, AppError> {
         let state = self.app.state::<AgentSetupHost>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         let definition = definition.normalized()?;
         let check = connections.check_draft(definition.clone()).await;
         state.remember_draft_check(agent, definition, &check);

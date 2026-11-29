@@ -13,11 +13,11 @@ use svode_core::agent_adapters::AgentAdapterKind;
 use tauri::async_runtime::JoinHandle;
 
 use super::*;
-use crate::agent_runtime::connections::{AgentConnections, KeepFuture, LaunchPlanner, PlanFuture};
 use svode_agents::activity::WriterState;
+use svode_agents::host::session_types::{OpenIntent, SessionOpening};
+use svode_agents::host::sessions::{AgentSessionHost, KeepFuture, LaunchPlanner, PlanFuture};
 use svode_agents::identity::SessionKey;
 use svode_agents::writer::{ExternalLiveness, UnknownLiveness, Writer};
-use svode_runtime::agent_sessions::{OpenIntent, SessionOpening};
 
 /// A `/bin/sh` ACP agent that declares `session/list` and answers it by
 /// `$SVODE_LIST`: `ok` with one session, `error`, or `hang`; with `none` it
@@ -104,11 +104,12 @@ fn runtime() -> AgentRuntime {
 fn owner(
     runtime: &AgentRuntime,
     plans: Vec<(&'static str, Result<AcpLaunch, LaunchUnavailable>)>,
-) -> (Arc<AgentConnections>, Arc<AcpListSources>) {
+) -> (Arc<AgentSessionHost>, Arc<AcpListSources>) {
     (
-        Arc::new(AgentConnections::new(
+        Arc::new(AgentSessionHost::new(
             runtime.clone(),
             ScriptedPlanner(plans),
+            tokio::runtime::Handle::current(),
         )),
         Arc::new(AcpListSources::default()),
     )
@@ -146,7 +147,8 @@ async fn an_open_collection_starts_its_agents_and_after_it_closes_they_idle_out(
     settle(sources.raise(&connections, &runtime)).await;
     assert!(open_agents(&runtime).is_empty());
 
-    let hold = connections.hold_catalog("main");
+    let client = connections.open_client();
+    let hold = connections.hold_catalog(client).unwrap();
     settle(sources.raise(&connections, &runtime)).await;
     assert_eq!(open_agents(&runtime), ["codex"]);
     assert_eq!(
@@ -161,7 +163,7 @@ async fn an_open_collection_starts_its_agents_and_after_it_closes_they_idle_out(
         "an open collection keeps it"
     );
 
-    connections.release_catalog(hold);
+    connections.release_catalog(client, hold);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(open_agents(&runtime).is_empty());
     // Closing an idle connection is normal: the last list stays, not stale.
@@ -176,7 +178,8 @@ async fn an_open_collection_starts_its_agents_and_after_it_closes_they_idle_out(
 async fn only_a_boundary_with_an_open_collection_restarts_a_lost_connection() {
     let runtime = runtime();
     let (connections, sources) = owner(&runtime, vec![("codex", Ok(scripted("codex", "ok")))]);
-    let hold = connections.hold_catalog("main");
+    let client = connections.open_client();
+    let hold = connections.hold_catalog(client).unwrap();
     settle(sources.raise(&connections, &runtime)).await;
     let lost = runtime.catalog_connections()[0].connection;
     runtime.close_connection(lost).await.unwrap();
@@ -190,7 +193,7 @@ async fn only_a_boundary_with_an_open_collection_restarts_a_lost_connection() {
     assert_eq!(open_agents(&runtime), ["codex"]);
     assert_ne!(runtime.catalog_connections()[0].connection, lost);
 
-    connections.release_catalog(hold);
+    connections.release_catalog(client, hold);
     let reopened = runtime.catalog_connections()[0].connection;
     runtime.close_connection(reopened).await.unwrap();
     settle(sources.raise(&connections, &runtime)).await;
@@ -209,7 +212,7 @@ async fn a_failing_or_slow_list_marks_only_its_own_source_stale() {
                 ("claude-code", Ok(scripted("claude-code", "ok"))),
             ],
         );
-        connections.hold_catalog("main");
+        connections.hold_catalog(connections.open_client()).unwrap();
         settle(sources.raise(&connections, &runtime)).await;
 
         assert_eq!(
@@ -236,7 +239,7 @@ async fn an_unavailable_agent_is_never_started() {
             ("claude-code", Err(LaunchUnavailable::AdapterNotInstalled)),
         ],
     );
-    connections.hold_catalog("main");
+    connections.hold_catalog(connections.open_client()).unwrap();
     settle(sources.raise(&connections, &runtime)).await;
     assert!(open_agents(&runtime).is_empty());
     assert!(sources.reads().is_empty());
@@ -283,7 +286,7 @@ fn agent_ptys() -> Vec<crate::terminal::LivePtyProcesses> {
 /// The read boundary of the terminals with these processes.
 fn hold_terminals(
     sources: &Arc<AcpListSources>,
-    connections: &Arc<AgentConnections>,
+    connections: &Arc<AgentSessionHost>,
     runtime: &AgentRuntime,
     ptys: &[crate::terminal::LivePtyProcesses],
 ) -> Vec<JoinHandle<()>> {
@@ -341,13 +344,14 @@ async fn an_agent_running_in_a_terminal_holds_one_catalogue_connection_while_it_
     );
 
     // An open collection keeps its connections apart from the terminals.
-    let hold = connections.hold_catalog("main");
+    let client = connections.open_client();
+    let hold = connections.hold_catalog(client).unwrap();
     settle(sources.raise(&connections, &runtime)).await;
     settle(hold_terminals(&sources, &connections, &runtime, &[])).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(sorted(open_agents(&runtime)), ["claude-code", "codex"]);
     settle(hold_terminals(&sources, &connections, &runtime, &ptys[..1])).await;
-    connections.release_catalog(hold);
+    connections.release_catalog(client, hold);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(open_agents(&runtime), ["claude-code"]);
 
@@ -476,7 +480,7 @@ async fn a_check_starts_initializes_and_closes_unless_a_collection_keeps_the_age
     assert_eq!(agent.name.as_deref(), Some("scripted"));
     assert!(open_agents(&runtime).is_empty(), "closed right after");
 
-    connections.hold_catalog("main");
+    connections.hold_catalog(connections.open_client()).unwrap();
     settle(sources.raise(&connections, &runtime)).await;
     let open = runtime.catalog_connections()[0].connection;
     assert!(matches!(
@@ -494,15 +498,17 @@ async fn a_check_starts_initializes_and_closes_unless_a_collection_keeps_the_age
 async fn a_reloading_webview_releases_only_its_own_collections() {
     let runtime = runtime();
     let (connections, sources) = owner(&runtime, vec![("codex", Ok(scripted("codex", "ok")))]);
-    connections.hold_catalog("main");
-    connections.hold_catalog("project-2");
+    let main = connections.open_client();
+    let other = connections.open_client();
+    connections.hold_catalog(main).unwrap();
+    connections.hold_catalog(other).unwrap();
     settle(sources.raise(&connections, &runtime)).await;
 
-    connections.release_webview("main");
+    connections.release_client(main);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(open_agents(&runtime), ["codex"]);
 
-    connections.release_webview("project-2");
+    connections.release_client(other);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(open_agents(&runtime).is_empty());
     runtime.shutdown().await;
@@ -518,7 +524,7 @@ async fn a_custom_agent_lists_under_its_own_id_and_one_without_a_list_starts_onc
             ("custom-plain", Ok(scripted("custom-plain", "none"))),
         ],
     );
-    connections.hold_catalog("main");
+    connections.hold_catalog(connections.open_client()).unwrap();
     settle(sources.raise(&connections, &runtime)).await;
 
     let lister = AgentId::parse("custom-lister").unwrap();
@@ -631,7 +637,11 @@ async fn live_the_acp_lists_are_the_catalogue_with_native_status() {
     let dir = tempfile::tempdir().unwrap();
     let setup = crate::agent_setup::live_setup_with_pinned_adapters(dir.path()).await;
     let runtime = AgentRuntime::default();
-    let connections = Arc::new(AgentConnections::new(runtime.clone(), setup));
+    let connections = Arc::new(AgentSessionHost::new(
+        runtime.clone(),
+        setup,
+        tokio::runtime::Handle::current(),
+    ));
     let state = crate::agent_sessions::AgentSessionsState::new();
     // As the list commands do: an agent listing by folder reads these.
     let root = crate::agent_sessions::scope::normalize_project_path(&project).unwrap();
@@ -639,7 +649,8 @@ async fn live_the_acp_lists_are_the_catalogue_with_native_status() {
         .acp_lists
         .add_folders(crate::agent_sessions::scope::project_folders(&root));
 
-    connections.hold_catalog("live");
+    let client = connections.open_client();
+    connections.hold_catalog(client).unwrap();
     let started = std::time::Instant::now();
     settle(state.acp_lists.raise(&connections, &runtime)).await;
     println!("raise and list: {:?}", started.elapsed());
@@ -720,7 +731,7 @@ async fn live_the_acp_lists_are_the_catalogue_with_native_status() {
     assert_eq!(saved.cache.mode, AgentSessionsCacheMode::StaleSnapshot);
     assert_eq!(saved.sessions.len(), warm.sessions.len());
 
-    connections.release_webview("live");
+    connections.release_client(client);
     runtime.shutdown().await;
     if !cache_existed {
         for suffix in ["", "-wal", "-shm"] {
@@ -804,11 +815,13 @@ async fn a_draft_starts_its_ready_agent_and_its_hold_keeps_the_connection() {
     );
 
     let cwd = std::env::temp_dir();
-    let draft = connections.hold_draft("main", "codex", &cwd).await;
+    let client = connections.open_client();
+    let other_client = connections.open_client();
+    let draft = connections.hold_draft(client, "codex", &cwd).await;
     assert!(matches!(draft.check, AgentCheck::Ready { .. }));
     assert_eq!(draft.session, None, "no evidence, no draft session");
     let hold = draft.hold.expect("a ready agent is held");
-    let unavailable = connections.hold_draft("main", "pi", &cwd).await;
+    let unavailable = connections.hold_draft(client, "pi", &cwd).await;
     assert_eq!(unavailable.hold, None);
     assert!(matches!(
         unavailable.check,
@@ -820,14 +833,14 @@ async fn a_draft_starts_its_ready_agent_and_its_hold_keeps_the_connection() {
     // The hold keeps the connection past its idle time; a draft creates no
     // session.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let again = connections.hold_draft("other", "codex", &cwd).await;
+    let again = connections.hold_draft(other_client, "codex", &cwd).await;
     let AgentCheck::Ready { .. } = again.check else {
         panic!("still ready");
     };
     assert_eq!(open_connections(&runtime, "codex"), 0);
 
-    connections.release_draft(hold);
-    connections.release_webview("other");
+    connections.release_draft(client, hold);
+    connections.release_client(other_client);
     tokio::time::sleep(Duration::from_millis(400)).await;
     runtime.shutdown().await;
 }
@@ -845,18 +858,20 @@ async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_acce
     );
     let project = tempfile::tempdir().unwrap();
 
+    let client = connections.open_client();
     let start = connections
-        .start_session(
+        .start_session_with(
+            client,
             "codex",
             project.path(),
             &[],
             &[PromptPart::text("Fix the build\nnow")],
             None,
+            None,
         )
         .await
         .unwrap();
-    let crate::agent_runtime::connections::SessionStart::Started { session, turn_id } = start
-    else {
+    let svode_agents::host::sessions::SessionStart::Started { session, turn_id } = start else {
         panic!("started: {start:?}");
     };
     assert_eq!(session.session_id, "n1");
@@ -867,28 +882,32 @@ async fn the_first_send_creates_the_session_and_lists_it_once_the_prompt_is_acce
     assert_eq!(listed[0].title.as_deref(), Some("Fix the build"));
 
     let unavailable = connections
-        .start_session(
+        .start_session_with(
+            client,
             "pi",
             project.path(),
             &[],
             &[PromptPart::text("hello")],
+            None,
             None,
         )
         .await
         .unwrap();
     assert!(matches!(
         unavailable,
-        crate::agent_runtime::connections::SessionStart::Unavailable { .. }
+        svode_agents::host::sessions::SessionStart::Unavailable { .. }
     ));
     // Sign-in is the agent's own: it refuses the session and nothing is
     // listed.
     assert!(matches!(
         connections
-            .start_session(
+            .start_session_with(
+                client,
                 "claude-code",
                 project.path(),
                 &[],
                 &[PromptPart::text("hello")],
+                None,
                 None,
             )
             .await,
@@ -929,8 +948,10 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
     );
     let project = tempfile::tempdir().unwrap();
 
+    let client = connections.open_client();
+    let other_client = connections.open_client();
     let draft = connections
-        .hold_draft("main", "codex", project.path())
+        .hold_draft(client, "codex", project.path())
         .await;
     let hold = draft.hold.expect("a ready agent is held");
     let session = draft.session.expect("the draft created its session");
@@ -944,21 +965,23 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
     // Another Space does not take the draft's session.
     let other = tempfile::tempdir().unwrap();
     assert_eq!(
-        connections.draft_session_for(hold, "codex", other.path()),
+        connections.draft_session_for(client, hold, "codex", other.path()),
         None
     );
 
     let start = connections
-        .start_session(
+        .start_session_with(
+            client,
             "codex",
             project.path(),
             &[],
             &[PromptPart::text("Fix the build")],
             Some(hold),
+            None,
         )
         .await
         .unwrap();
-    let crate::agent_runtime::connections::SessionStart::Started {
+    let svode_agents::host::sessions::SessionStart::Started {
         session: started, ..
     } = start
     else {
@@ -970,16 +993,16 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
     );
     assert_eq!(runtime.sessions().len(), 1);
     // The draft became the session: releasing its hold keeps it.
-    connections.release_draft(hold);
+    connections.release_draft(client, hold);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(runtime.writers().writer(&session), Some(Writer::Acp));
 
     // A draft closed without a send closes its session.
     let closed = connections
-        .hold_draft("other", "claude-code", project.path())
+        .hold_draft(other_client, "claude-code", project.path())
         .await;
     let unsent = closed.session.expect("the draft created its session");
-    connections.release_webview("other");
+    connections.release_client(other_client);
     for _ in 0..100 {
         if runtime.writers().writer(&unsent).is_none() {
             break;
@@ -991,12 +1014,12 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
 
     // Qwen Code's draft keeps its values until the first send (E6).
     let fixed = connections
-        .hold_draft("main", "qwen-code", project.path())
+        .hold_draft(client, "qwen-code", project.path())
         .await;
     assert!(fixed.session.is_some() && fixed.keeps_values_until_send);
     // An agent without draft-session evidence gets none.
     let without = connections
-        .hold_draft("main", "grok-build", project.path())
+        .hold_draft(client, "grok-build", project.path())
         .await;
     assert!(without.hold.is_some());
     assert_eq!(without.session, None);
@@ -1004,7 +1027,7 @@ async fn a_draft_creates_its_session_where_the_agent_has_evidence_and_the_first_
 
     // An agent that refuses the session until sign-in shows sign-in.
     let refused = connections
-        .hold_draft("main", "opencode", project.path())
+        .hold_draft(client, "opencode", project.path())
         .await;
     assert_eq!(refused.hold, None);
     assert!(matches!(refused.check, AgentCheck::AuthRequired { .. }));

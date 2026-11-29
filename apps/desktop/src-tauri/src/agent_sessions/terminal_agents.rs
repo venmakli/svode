@@ -18,8 +18,8 @@ use tauri::async_runtime::JoinHandle;
 
 use super::acp_list::{AcpListSources, CatalogLister};
 use super::scope;
-use crate::agent_runtime::connections::AgentConnections;
 use crate::terminal::LivePtyProcesses;
+use svode_agents::host::sessions::AgentSessionHost;
 use svode_runtime::agent_sessions::catalog::AgentSession;
 
 /// A live terminal of Svode with the agents whose processes run under its
@@ -74,7 +74,7 @@ fn lists_terminal_sessions(agent: AgentAdapterKind) -> bool {
 /// on is started unless its connection is open, and its list is read.
 pub(super) fn hold_catalogs(
     sources: &Arc<AcpListSources>,
-    connections: &Arc<AgentConnections>,
+    connections: &Arc<AgentSessionHost>,
     lister: &impl CatalogLister,
     terminals: &[AgentTerminal],
 ) -> Vec<JoinHandle<()>> {

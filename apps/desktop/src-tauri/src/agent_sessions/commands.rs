@@ -11,13 +11,12 @@ use super::refresh::AgentSessionsReadKind;
 use super::terminal_agents;
 use super::terminal_sessions;
 use super::types::AgentSessionReentryResult;
-use crate::agent_runtime::AgentRuntimeState;
-use crate::agent_runtime::connections::AgentConnections;
 use crate::error::AppError;
 use crate::runtime::LocalRuntime;
 use crate::terminal::TerminalManager;
 use svode_agents::environment::ProcessPath;
 use svode_agents::host::AgentSetupHost;
+use svode_agents::host::sessions::AgentSessionHost;
 use svode_runtime::agent_sessions::catalog::{
     AgentSessionsHotStatusResult, AgentSessionsListResult,
 };
@@ -30,22 +29,21 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         let app = self.app;
         let state = self.app.state::<AgentSessionsState>();
         let terminal_manager = self.app.state::<TerminalManager>();
-        let agent_runtime = self.app.state::<AgentRuntimeState>();
         let agent_setup = self.app.state::<AgentSetupHost>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         let root = super::scope::normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
         state
             .acp_lists
             .add_folders(super::scope::project_folders(&root));
         // Off the response path: this read shows the last good lists.
-        state.acp_lists.refresh(agent_runtime.runtime());
+        state.acp_lists.refresh(connections.runtime());
         state
             .native_catalogs
             .refresh(&agent_setup.native_catalog_agents().await);
         let state = state.inner().clone();
         let terminal_manager = terminal_manager.inner().clone();
-        let runtime = agent_runtime.runtime().clone();
+        let runtime = connections.runtime().clone();
         let connections = connections.inner().clone();
         let project_key = root.to_string_lossy().into_owned();
         let reads = state.reads.clone();
@@ -85,7 +83,7 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
     ) -> Result<AgentSessionsListResult, AppError> {
         let state = self.app.state::<AgentSessionsState>();
         let terminal_manager = self.app.state::<TerminalManager>();
-        let agent_runtime = self.app.state::<AgentRuntimeState>();
+        let agent_runtime = self.app.state::<Arc<AgentSessionHost>>();
         let root = super::scope::normalize_project_path(&project_path)?;
         let state = state.inner().clone();
         let terminal_manager = terminal_manager.inner().clone();
@@ -115,22 +113,21 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         let app = self.app;
         let state = self.app.state::<AgentSessionsState>();
         let terminal_manager = self.app.state::<TerminalManager>();
-        let agent_runtime = self.app.state::<AgentRuntimeState>();
         let agent_setup = self.app.state::<AgentSetupHost>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         let root = super::scope::normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
         state
             .acp_lists
             .add_folders(super::scope::project_folders(&root));
         // Off the response path: this read shows the last good lists.
-        state.acp_lists.refresh(agent_runtime.runtime());
+        state.acp_lists.refresh(connections.runtime());
         state
             .native_catalogs
             .refresh(&agent_setup.native_catalog_agents().await);
         let state = state.inner().clone();
         let terminal_manager = terminal_manager.inner().clone();
-        let runtime = agent_runtime.runtime().clone();
+        let runtime = connections.runtime().clone();
         let connections = connections.inner().clone();
         let project_key = root.to_string_lossy().into_owned();
         let reads = state.reads.clone();
@@ -165,10 +162,9 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
     /// hold is released or the webview reloads.
     async fn agent_sessions_hold_catalog(&self) -> Result<u64, AppError> {
         let state = self.app.state::<AgentSessionsState>();
-        let agent_runtime = self.app.state::<AgentRuntimeState>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
-        let hold = connections.hold_catalog(self.webview_label);
-        state.acp_lists.raise(&connections, agent_runtime.runtime());
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
+        let hold = connections.hold_catalog(self.agent_client(&connections))?;
+        state.acp_lists.raise(&connections, connections.runtime());
         Ok(hold)
     }
 
@@ -177,15 +173,14 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
     /// without an open collection it starts nothing. Polls never call it.
     async fn agent_sessions_raise_catalog(&self) -> Result<(), AppError> {
         let state = self.app.state::<AgentSessionsState>();
-        let agent_runtime = self.app.state::<AgentRuntimeState>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
-        state.acp_lists.raise(&connections, agent_runtime.runtime());
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
+        state.acp_lists.raise(&connections, connections.runtime());
         Ok(())
     }
 
     async fn agent_sessions_release_catalog(&self, hold: u64) -> Result<(), AppError> {
-        let connections = self.app.state::<Arc<AgentConnections>>();
-        connections.release_catalog(hold);
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
+        connections.release_catalog(self.agent_client(&connections), hold);
         Ok(())
     }
 
@@ -197,13 +192,12 @@ impl AgentSessionsOperations for LocalRuntime<'_> {
         let app = self.app;
         let state = self.app.state::<AgentSessionsState>();
         let terminal_manager = self.app.state::<TerminalManager>();
-        let agent_runtime = self.app.state::<AgentRuntimeState>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         let root = super::scope::normalize_project_path(&project_path)?;
         crate::git::delivery::repair_scope_best_effort(app, &root, &root).await;
         let state = state.inner().clone();
         let terminal_manager = terminal_manager.inner().clone();
-        let runtime = agent_runtime.runtime().clone();
+        let runtime = connections.runtime().clone();
         let connections = connections.inner().clone();
         let result = run_blocking(move || {
             follow_terminals(&state, &terminal_manager, &connections, &runtime);
@@ -281,7 +275,7 @@ pub async fn agent_sessions_reenter(
 fn follow_terminals(
     state: &super::AgentSessionsState,
     terminals: &TerminalManager,
-    connections: &Arc<AgentConnections>,
+    connections: &Arc<AgentSessionHost>,
     runtime: &svode_agents::AgentRuntime,
 ) -> Vec<terminal_agents::AgentTerminal> {
     let ptys = terminal_sessions::follow_terminal_sessions(state, terminals);

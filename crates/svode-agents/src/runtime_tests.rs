@@ -10,6 +10,7 @@ use crate::activity::{
     Change, DetailBlock, FieldInput, HistorySource, HistoryState, ItemKind, ItemStatus,
     MediaOutcome, MessageSegment, ToolKind, TurnPhase, UnavailableReason,
 };
+use crate::host::{AgentSetupHost, session_types::ActivityMessage, sessions::AgentSessionHost};
 use crate::identity::IdentityNamespace;
 use crate::interaction::FieldValue;
 use crate::prompt::PromptPart;
@@ -796,6 +797,131 @@ fn option(id: &str) -> InteractionAnswer {
     InteractionAnswer::Option {
         option_id: id.into(),
     }
+}
+
+#[tokio::test]
+async fn a_detached_client_can_rejoin_a_live_turn_and_its_pending_interaction() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::default();
+    let host = Arc::new(AgentSessionHost::new(
+        runtime.clone(),
+        AgentSetupHost::new(directory.path(), directory.path().to_path_buf()),
+        tokio::runtime::Handle::current(),
+    ));
+    let turns = observed(&runtime);
+    turns.release.add_permits(1);
+    let (connection, key, mut agent) = session(&runtime).await;
+    let subscribe = |client| {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        host.subscribe(client, &key, move |message| sender.send(message).is_ok())
+            .unwrap();
+        receiver
+    };
+    let first_client = host.open_client();
+    let mut first = subscribe(first_client);
+    let mut other = subscribe(host.open_client());
+    let turn_id = host
+        .runtime()
+        .prompt(&key, &[PromptPart::text("work")])
+        .unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    agent.send(permission(json!("client-rejoin"))).await;
+
+    async fn next_pending(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ActivityMessage>,
+    ) -> (String, u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let Some(ActivityMessage::Snapshot(mut snapshot)) = receiver.recv().await else {
+                panic!("the snapshot comes first");
+            };
+            loop {
+                if let Some(pending) = &snapshot.pending {
+                    return (pending.id.clone(), snapshot.seq);
+                }
+                let Some(ActivityMessage::Delta(delta)) = receiver.recv().await else {
+                    panic!("the next message is a delta");
+                };
+                assert!(snapshot.apply(&delta));
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let (pending, seq) = next_pending(&mut first).await;
+    assert_eq!(next_pending(&mut other).await, (pending.clone(), seq));
+    host.release_client(first_client);
+    assert!(matches!(
+        host.subscribe(first_client, &key, |_| true),
+        Err(AgentRuntimeError::ConnectionClosed)
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while first.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+
+    let mut rejoined = subscribe(host.open_client());
+    let Some(ActivityMessage::Snapshot(mut snapshot)) =
+        tokio::time::timeout(Duration::from_secs(5), rejoined.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("a returning client gets a fresh snapshot");
+    };
+    assert_eq!(snapshot.turn.turn_id.as_deref(), Some(turn_id.as_str()));
+    assert_eq!(snapshot.pending.as_ref().unwrap().id, pending);
+    assert!(snapshot.seq >= seq);
+    assert!(matches!(
+        host.runtime().writers().claim(
+            &key,
+            Writer::Pty,
+            ExternalLiveness::Free,
+            UnknownLiveness::Confirmed
+        ),
+        Err(WriterRefusal::WriterActive {
+            writer: Writer::Acp
+        })
+    ));
+
+    assert_eq!(
+        host.runtime().answer(&key, &pending, option("allow")),
+        Ok(AnswerOutcome::Accepted)
+    );
+    assert_eq!(
+        host.runtime().answer(&key, &pending, option("reject")),
+        Ok(AnswerOutcome::NotPending {
+            state: Some(InteractionState::Answered)
+        })
+    );
+    assert_eq!(agent.recv().await["id"], "client-rejoin");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while snapshot.pending.is_some() {
+            let Some(ActivityMessage::Delta(delta)) = rejoined.recv().await else {
+                panic!("the rejoined client still receives deltas");
+            };
+            assert!(snapshot.apply(&delta));
+        }
+    })
+    .await
+    .unwrap();
+
+    let shutdown = tokio::spawn(async move { host.shutdown().await });
+    agent.expect("session/cancel").await;
+    agent
+        .reply(&prompt, json!({ "stopReason": "cancelled" }))
+        .await;
+    shutdown.await.unwrap();
+    turns.until(2).await;
+    assert_eq!(
+        turns.events(),
+        [("began".into(), None), ("ended".into(), None)]
+    );
+    assert_eq!(runtime.writers().writer(&key), None);
+    assert_eq!(
+        runtime.connection_status(connection).unwrap().state,
+        ConnectionState::Closed
+    );
 }
 
 #[tokio::test]

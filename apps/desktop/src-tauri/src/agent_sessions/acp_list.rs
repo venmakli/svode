@@ -21,7 +21,7 @@ use svode_core::agent_adapters::AgentId;
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::agent_runtime::connections::AgentConnections;
+use svode_agents::host::sessions::AgentSessionHost;
 
 use svode_runtime::agent_sessions::catalog::{
     AgentSessionDiagnosticSeverity, AgentSessionSourceReport, AgentSessionSourceStatus,
@@ -109,7 +109,7 @@ impl AcpListSources {
     /// its connection is open.
     pub(crate) fn raise(
         self: &Arc<Self>,
-        connections: &Arc<AgentConnections>,
+        connections: &Arc<AgentSessionHost>,
         lister: &impl CatalogLister,
     ) -> Vec<JoinHandle<()>> {
         self.raise_agents(connections, lister, connections.held_catalog_agents())
@@ -121,7 +121,7 @@ impl AcpListSources {
     /// fails to start marks only its own source `stale`.
     pub(crate) fn raise_agents(
         self: &Arc<Self>,
-        connections: &Arc<AgentConnections>,
+        connections: &Arc<AgentSessionHost>,
         lister: &impl CatalogLister,
         agents: Vec<String>,
     ) -> Vec<JoinHandle<()>> {

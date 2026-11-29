@@ -55,12 +55,16 @@ mod tests {
     async fn live_check_starts_initializes_and_closes_the_users_agents() {
         use std::time::Instant;
 
-        use crate::agent_runtime::connections::AgentConnections;
+        use svode_agents::host::sessions::AgentSessionHost;
 
         let dir = tempfile::tempdir().unwrap();
         let setup = live_setup_with_pinned_adapters(dir.path()).await;
         let runtime = AgentRuntime::default();
-        let connections = AgentConnections::new(runtime.clone(), setup.clone());
+        let connections = AgentSessionHost::new(
+            runtime.clone(),
+            setup.clone(),
+            tokio::runtime::Handle::current(),
+        );
         let described = AgentAdapterKind::ALL
             .into_iter()
             .filter(|agent| AdapterRuntimeRegistry.acp_entrypoint(*agent).is_some());
@@ -91,7 +95,7 @@ mod tests {
     async fn live_hermes_acp_as_a_custom_agent() {
         use std::time::Instant;
 
-        use crate::agent_runtime::connections::AgentConnections;
+        use svode_agents::host::sessions::AgentSessionHost;
 
         let dir = tempfile::tempdir().unwrap();
         let setup = AgentSetupHost::new(dir.path(), dir.path().to_path_buf());
@@ -102,7 +106,11 @@ mod tests {
             env: BTreeMap::new(),
         };
         let runtime = AgentRuntime::default();
-        let connections = AgentConnections::new(runtime.clone(), setup.clone());
+        let connections = AgentSessionHost::new(
+            runtime.clone(),
+            setup.clone(),
+            tokio::runtime::Handle::current(),
+        );
 
         let started = Instant::now();
         let draft_check = connections.check_draft(draft.clone()).await;
@@ -129,7 +137,7 @@ mod tests {
         assert!(facts.executable_path.is_some());
         assert_eq!(facts.declared, Some(info));
 
-        connections.hold_catalog("main");
+        connections.hold_catalog(connections.open_client()).unwrap();
         assert_eq!(
             connections.held_catalog_agents(),
             ["codex", "claude-code", id.as_str()]
@@ -174,7 +182,7 @@ done"#;
     #[cfg(unix)]
     #[tokio::test]
     async fn desktop_and_windowless_host_resolve_and_check_the_same_saved_agent() {
-        use crate::agent_runtime::connections::{AgentConnections, LaunchPlanner};
+        use svode_agents::host::sessions::{AgentSessionHost, LaunchPlanner};
 
         let dir = tempfile::tempdir().unwrap();
         let desktop_setup = AgentSetupHost::new(dir.path(), dir.path().to_path_buf());
@@ -196,7 +204,11 @@ done"#;
         windowless.shutdown().await;
 
         let desktop = AgentRuntime::default();
-        let connections = AgentConnections::new(desktop.clone(), desktop_setup);
+        let connections = AgentSessionHost::new(
+            desktop.clone(),
+            desktop_setup,
+            tokio::runtime::Handle::current(),
+        );
         assert_eq!(connections.check(id).await, check);
         desktop.shutdown().await;
     }
@@ -204,7 +216,7 @@ done"#;
     #[cfg(unix)]
     #[tokio::test]
     async fn what_a_custom_agent_declared_outlives_a_restart_without_starting_it() {
-        use crate::agent_runtime::connections::AgentConnections;
+        use svode_agents::host::sessions::AgentSessionHost;
 
         let dir = tempfile::tempdir().unwrap();
         let setup = AgentSetupHost::new(dir.path(), dir.path().to_path_buf());
@@ -214,7 +226,11 @@ done"#;
         assert_eq!(unknown, None, "added without a check");
         let id = agent.id.agent_id().as_str().to_string();
         let runtime = AgentRuntime::default();
-        let connections = AgentConnections::new(runtime.clone(), setup.clone());
+        let connections = AgentSessionHost::new(
+            runtime.clone(),
+            setup.clone(),
+            tokio::runtime::Handle::current(),
+        );
 
         // A draft check of another definition is no saved agent's.
         let AgentCheck::Ready { agent: lister } = connections
@@ -229,22 +245,27 @@ done"#;
 
         // The first connection of the agent, such as a new session draft,
         // keeps what it declared.
-        let draft = connections.hold_draft("main", &id, dir.path()).await;
+        let client = connections.open_client();
+        let draft = connections.hold_draft(client, &id, dir.path()).await;
         let AgentCheck::Ready { agent: plain } = draft.check else {
             panic!("the agent starts: {:?}", draft.check);
         };
         assert!(!plain.capabilities.list_sessions);
         assert_eq!(setup.declarations(), [(id.clone(), plain.clone())]);
-        connections.release_draft(draft.hold.unwrap());
+        connections.release_draft(client, draft.hold.unwrap());
         runtime.shutdown().await;
 
         // After a restart the row and the catalogue know it before the
         // agent starts: an open collection does not start it.
         let runtime = AgentRuntime::default();
         let setup = AgentSetupHost::new(dir.path(), dir.path().to_path_buf());
-        let connections = AgentConnections::new(runtime.clone(), setup.clone());
+        let connections = AgentSessionHost::new(
+            runtime.clone(),
+            setup.clone(),
+            tokio::runtime::Handle::current(),
+        );
         assert_eq!(runtime.declared(&id), Some(plain.clone()));
-        connections.hold_catalog("main");
+        connections.hold_catalog(connections.open_client()).unwrap();
         assert!(!connections.held_catalog_agents().contains(&id));
 
         // The user's check keeps a changed declaration.

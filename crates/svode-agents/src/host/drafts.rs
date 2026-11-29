@@ -1,14 +1,14 @@
-//! Desktop keeping of what the agent runtime leaves to its host for
+//! Installation-local persistence for
 //! announcements without a started session (Stage 11 `03`): the agents'
 //! last declarations per model and the draft sessions still to delete, in
 //! the app data of the device, outside projects and Git. The rules belong
-//! to `svode_agents::drafts` and the runtime.
+//! to `crate::drafts` and the runtime.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::drafts::{AgentDeclaration, DraftHost, PendingDeletion};
 use serde::{Deserialize, Serialize};
-use svode_agents::drafts::{AgentDeclaration, DraftHost, PendingDeletion};
 
 const DRAFTS_FILE: &str = "agent-drafts.json";
 

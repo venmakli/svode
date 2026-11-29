@@ -5,19 +5,18 @@ use std::sync::Arc;
 
 use svode_agents::activity::{DetailOutcome, MediaOutcome};
 use svode_agents::drafts::AgentDeclaration;
+use svode_agents::host::session_types::{DraftAgent, OpenIntent, SessionOpening};
+use svode_agents::host::sessions::{AgentClientId, AgentSessionHost, SessionStart};
 use svode_agents::identity::SessionKey;
 use svode_agents::interaction::{AnswerOutcome, InteractionAnswer};
 use svode_agents::prompt::PromptPart;
 use svode_agents::turns::TurnMark;
 use svode_agents::{AgentCheck, SettingValue};
 use svode_runtime::RuntimeError;
-use svode_runtime::agent_sessions::{
-    AgentRuntimeOperations, DraftAgent, OpenIntent, SessionOpening, StartedSession,
-};
+use svode_runtime::agent_sessions::{AgentRuntimeOperations, StartedSession};
 use tauri::Manager;
 
-use super::AgentRuntimeState;
-use super::connections::{AgentConnections, SessionStart};
+use super::WebviewClients;
 use crate::agent_sessions::AgentSessionsState;
 use crate::agent_sessions::chat::{chat_target, native_session_settings};
 use crate::agent_sessions::types::catalog_session_id;
@@ -29,7 +28,7 @@ use svode_core::agent_adapters::AgentId;
 impl AgentRuntimeOperations for LocalRuntime<'_> {
     /// Opens a delivery of the session's snapshot and deltas; returns its id.
     async fn agent_runtime_subscribe(&self, session: SessionKey) -> Result<u64, RuntimeError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         let stream = self
             .stream
             .clone()
@@ -37,15 +36,15 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
                 message: "A runtime stream channel is required".into(),
             })?;
         Ok(state
-            .subscribe(self.webview_label, &session, move |message| {
+            .subscribe(self.agent_client(&state), &session, move |message| {
                 stream.send(message)
             })
             .map_err(AppError::from)?)
     }
 
     async fn agent_runtime_unsubscribe(&self, subscription: u64) -> Result<(), AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
-        state.unsubscribe(subscription);
+        let state = self.app.state::<Arc<AgentSessionHost>>();
+        state.unsubscribe(self.agent_client(&state), subscription);
         Ok(())
     }
 
@@ -54,7 +53,7 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         session: SessionKey,
         item_id: String,
     ) -> Result<DetailOutcome, AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.runtime().detail(&session, &item_id))
     }
 
@@ -66,7 +65,7 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         item_id: String,
         segment_id: String,
     ) -> Result<MediaOutcome, AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.runtime().media(&session, &item_id, &segment_id))
     }
 
@@ -79,7 +78,7 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         prompt: Vec<PromptPart>,
         mark: Option<TurnMark>,
     ) -> Result<String, AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.runtime().prompt_with(&session, &prompt, mark)?)
     }
 
@@ -90,12 +89,12 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         session: SessionKey,
         value: SettingValue,
     ) -> Result<(), AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.runtime().set_setting(&session, &value).await?)
     }
 
     async fn agent_runtime_cancel(&self, session: SessionKey) -> Result<(), AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.runtime().cancel(&session)?)
     }
 
@@ -105,14 +104,14 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         interaction: String,
         answer: InteractionAnswer,
     ) -> Result<AnswerOutcome, AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.runtime().answer(&session, &interaction, answer)?)
     }
 
     /// The user's explicit check of an agent: starts it, runs `initialize` and
     /// closes it unless something else needs the connection.
     async fn agent_runtime_check(&self, agent: String) -> Result<AgentCheck, AppError> {
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         Ok(connections.check(&agent).await)
     }
 
@@ -125,10 +124,10 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         agent: String,
         cwd: PathBuf,
     ) -> Result<DraftAgent, AppError> {
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         session_dir(&cwd)?;
         Ok(connections
-            .hold_draft(self.webview_label, &agent, &cwd)
+            .hold_draft(self.agent_client(&connections), &agent, &cwd)
             .await)
     }
 
@@ -138,13 +137,13 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         &self,
         agent: String,
     ) -> Result<Vec<AgentDeclaration>, AppError> {
-        let state = self.app.state::<AgentRuntimeState>();
+        let state = self.app.state::<Arc<AgentSessionHost>>();
         Ok(state.runtime().last_declarations(&agent))
     }
 
     async fn agent_runtime_release_draft(&self, hold: u64) -> Result<(), AppError> {
-        let connections = self.app.state::<Arc<AgentConnections>>();
-        connections.release_draft(hold);
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
+        connections.release_draft(self.agent_client(&connections), hold);
         Ok(())
     }
 
@@ -160,12 +159,20 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
         hold: Option<u64>,
         mark: Option<TurnMark>,
     ) -> Result<StartedSession, AppError> {
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         session_dir(&cwd)?;
         let source = AgentId::parse(&agent)
             .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
         match connections
-            .start_session_with(&agent, &cwd, &settings, &prompt, hold, mark)
+            .start_session_with(
+                self.agent_client(&connections),
+                &agent,
+                &cwd,
+                &settings,
+                &prompt,
+                hold,
+                mark,
+            )
             .await?
         {
             SessionStart::Started { session, turn_id } => Ok(StartedSession::Started {
@@ -192,11 +199,10 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
     ) -> Result<SessionOpening, AppError> {
         let sessions = self.app.state::<AgentSessionsState>();
         let terminal_manager = self.app.state::<TerminalManager>();
-        let runtime = self.app.state::<AgentRuntimeState>();
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         let sessions = sessions.inner().clone();
         let terminal_manager = terminal_manager.inner().clone();
-        let runtime_sessions = runtime.runtime().sessions();
+        let runtime_sessions = connections.runtime().sessions();
         let target = tokio::task::spawn_blocking(move || {
             let target = chat_target(
                 &sessions,
@@ -236,8 +242,16 @@ impl AgentRuntimeOperations for LocalRuntime<'_> {
     /// The chat stops driving the session between turns, so the terminal can
     /// continue it.
     async fn agent_runtime_release_session(&self, session: SessionKey) -> Result<(), AppError> {
-        let connections = self.app.state::<Arc<AgentConnections>>();
+        let connections = self.app.state::<Arc<AgentSessionHost>>();
         Ok(connections.release_session(&session).await?)
+    }
+}
+
+impl LocalRuntime<'_> {
+    pub(crate) fn agent_client(&self, host: &AgentSessionHost) -> AgentClientId {
+        self.app
+            .state::<WebviewClients>()
+            .client(host, self.webview_label)
     }
 }
 

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{SecondsFormat, Utc};
 use sqlx::SqlitePool;
 use svode_agents::activity::{Change, ConnectionState};
+use svode_agents::host::sessions::AgentSessionHost;
 use svode_agents::identity::SessionKey;
 use svode_agents::prompt::PromptPart;
 use svode_agents::status::{SessionState, StopReason};
@@ -31,7 +32,7 @@ use crate::agent_sessions::types::catalog_session_id;
 
 /// The live ACP launches of Routines in this process, by run id.
 pub(crate) struct RoutineAcpLaunches {
-    runtime: AgentRuntime,
+    agents: Arc<AgentSessionHost>,
     live: Mutex<HashMap<String, LiveLaunch>>,
 }
 
@@ -72,9 +73,9 @@ pub(super) enum AcpStartFailure {
 }
 
 impl RoutineAcpLaunches {
-    pub(crate) fn new(runtime: AgentRuntime) -> Self {
+    pub(crate) fn new(agents: Arc<AgentSessionHost>) -> Self {
         Self {
-            runtime,
+            agents,
             live: Mutex::default(),
         }
     }
@@ -87,7 +88,7 @@ impl RoutineAcpLaunches {
 
     /// Runs whose ACP session holds its writer.
     pub(crate) fn live_run_ids(&self) -> HashSet<String> {
-        let writers = self.runtime.writers();
+        let writers = self.agents.runtime().writers();
         let mut live = self.live.lock().unwrap();
         live.retain(|_, launch| self.connection_open(launch.connection));
         live.iter()
@@ -117,7 +118,8 @@ impl RoutineAcpLaunches {
     }
 
     fn connection_open(&self, connection: ConnectionId) -> bool {
-        self.runtime
+        self.agents
+            .runtime()
             .connection_status(connection)
             .is_some_and(|status| status.state != ConnectionState::Closed)
     }
@@ -131,14 +133,6 @@ impl RoutineAcpLaunches {
         &self,
         run: AcpRun<'_>,
     ) -> Result<RoutineDispatchResult, AcpStartFailure> {
-        let before_prompt = |error| AcpStartFailure::Refused(LaunchRefused { error, left: None });
-        let claim = self
-            .runtime
-            .writers()
-            .claim_launch(run.new_run.launch_id, Writer::Acp)
-            .map_err(|refusal| {
-                before_prompt(svode_agents::AgentRuntimeError::WriterRefused { refusal })
-            })?;
         // The token is the launch's own provenance: no connection of
         // another origin shares the process that carries it.
         let mut launch = run.launch;
@@ -146,11 +140,9 @@ impl RoutineAcpLaunches {
             svode_mcp::MCP_ROUTINE_CALLER_TOKEN_ENV.to_string(),
             run.token.clone(),
         );
-        // Held while the launch's turn runs.
-        let lease = self.runtime.acquire(launch).await.map_err(before_prompt)?;
-        let session = self
-            .runtime
-            .new_launch_session(lease.connection(), run.cwd, &run.values, claim)
+        let (session, lease) = self
+            .agents
+            .launch_session(run.new_run.launch_id, launch, run.cwd, &run.values)
             .await
             .map_err(AcpStartFailure::Refused)?;
         let source_session_id = session.session_id.clone();
@@ -175,7 +167,7 @@ impl RoutineAcpLaunches {
             refusal: None,
         };
         if let Err(error) = recorded {
-            let _ = self.runtime.release_session(&session).await;
+            let _ = self.agents.runtime().release_session(&session).await;
             return Err(AcpStartFailure::Failed(error.into()));
         }
         let finished = Arc::new(AtomicBool::new(false));
@@ -196,13 +188,14 @@ impl RoutineAcpLaunches {
             },
         );
         if let Err(error) = self
-            .runtime
+            .agents
+            .runtime()
             .prompt(&session, &[PromptPart::text(run.prompt)])
         {
             // Nothing reached the agent, but the run is recorded: it fails
             // rather than starting a second launch.
             self.live.lock().unwrap().remove(&routine_run_id);
-            let _ = self.runtime.release_session(&session).await;
+            let _ = self.agents.runtime().release_session(&session).await;
             let message = format!("the first prompt was not accepted: {error}");
             record_outcome(
                 run.sink,
@@ -215,7 +208,7 @@ impl RoutineAcpLaunches {
             return Ok(ids(message));
         }
         tauri::async_runtime::spawn(follow_run(
-            self.runtime.clone(),
+            self.agents.runtime().clone(),
             session,
             lease,
             run.sink,

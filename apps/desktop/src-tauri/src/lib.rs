@@ -42,6 +42,7 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
+use svode_agents::host::sessions::AgentSessionHost;
 use svode_runtime::error;
 pub use svode_runtime::error::AppError;
 
@@ -50,12 +51,6 @@ pub fn run() {
     logging::init();
 
     tracing::info!("Starting Svode desktop app");
-
-    let agent_runtime_state = agent_runtime::AgentRuntimeState::new();
-    // Managed agent PTYs and ACP sessions share one writer registry.
-    let terminal_manager = terminal::TerminalManager::new(agent_runtime_state.runtime().writers());
-    let routine_acp_launches =
-        routines::RoutineAcpLaunches::new(agent_runtime_state.runtime().clone());
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -72,7 +67,7 @@ pub fn run() {
         .manage(agent_context::AgentContextState::new())
         .manage(runtime::RuntimeSignals::default())
         .manage(agent_sessions::AgentSessionsState::new())
-        .manage(agent_runtime_state)
+        .manage(agent_runtime::WebviewClients::default())
         .manage(Arc::new(svode_core::page::nonce::WriteNonceRegistry::new()))
         .manage(git::GitState::new())
         .manage(git::auto_versions::AutoVersionState::new())
@@ -85,8 +80,6 @@ pub fn run() {
         .manage(mcp::active::ActiveProjectState::new())
         .manage(mcp::commands::McpConfigState::new())
         .manage(actors::ActorCatalogState::new())
-        .manage(terminal_manager)
-        .manage(routine_acp_launches)
         .manage(media::MediaSourceState::new())
         .manage(apps::AppSourceState::new())
         .manage(apps::AppProcessState::new())
@@ -106,14 +99,7 @@ pub fn run() {
                 webview
                     .state::<runtime::RuntimeSignals>()
                     .release(webview.label());
-                webview
-                    .state::<agent_runtime::AgentRuntimeState>()
-                    .release_webview(webview.label());
-                if let Some(connections) =
-                    webview.try_state::<Arc<agent_runtime::connections::AgentConnections>>()
-                {
-                    connections.release_webview(webview.label());
-                }
+                agent_runtime::release_webview(webview.app_handle(), webview.label());
                 speech::commands::reload_webview(webview.app_handle(), webview.label());
                 webview
                     .state::<apps::AppSourceState>()
@@ -142,6 +128,23 @@ pub fn run() {
                 runtime.index_updates().clone(),
             ));
             app.manage(projects);
+            let agent_data = app.path().app_data_dir()?;
+            let agent_setup =
+                svode_agents::host::AgentSetupHost::new(&agent_data, app.path().app_config_dir()?);
+            agent_setup::publish_enabled_changes(app.handle().clone(), &agent_setup);
+            if let Err(error) = agent_setup.seed_default_agent() {
+                tracing::warn!("the initial default agent was not stored: {error}");
+            }
+            app.manage(agent_setup.clone());
+            let agents = Arc::new(AgentSessionHost::for_installation(
+                &agent_data,
+                agent_setup,
+                tauri::async_runtime::handle().inner().clone(),
+            ));
+            // Managed PTYs use the same writer registry as the ACP host.
+            app.manage(terminal::TerminalManager::new(agents.runtime().writers()));
+            app.manage(routines::RoutineAcpLaunches::new(agents.clone()));
+            app.manage(agents.clone());
             app_windows::build_main_window(app.handle())?;
             app.manage(git::GitHostState::new(app.handle().clone()));
             app.manage(git::access::RepositoryAccessState::new(
@@ -154,54 +157,31 @@ pub fn run() {
                 git_host,
             ));
             app.manage(service);
-            let agent_setup = svode_agents::host::AgentSetupHost::new(
-                &app.path().app_data_dir()?,
-                app.path().app_config_dir()?,
-            );
-            agent_setup::publish_enabled_changes(app.handle().clone(), &agent_setup);
-            if let Err(error) = agent_setup.seed_default_agent() {
-                tracing::warn!("the initial default agent was not stored: {error}");
-            }
-            app.manage(agent_setup.clone());
             let speech = speech::SpeechState::new(
                 &app.path().app_data_dir()?,
                 &app.package_info().version.to_string(),
             );
             speech.refresh_measurements(speech::commands::events(app.handle()));
             app.manage(speech);
-            // Last declarations and draft deletions of the device (Stage 11 `03`).
-            let (drafts, kept) =
-                agent_runtime::drafts::DraftStore::load(&app.path().app_data_dir()?);
-            app.state::<agent_runtime::AgentRuntimeState>()
-                .runtime()
-                .host_drafts(Arc::new(drafts), kept.declarations, kept.pending_deletions);
-            app.manage(Arc::new(agent_runtime::connections::AgentConnections::new(
-                app.state::<agent_runtime::AgentRuntimeState>()
-                    .runtime()
-                    .clone(),
-                agent_setup,
-            )));
             if let Err(error) = native_file_drop::clear_materialized_file_drops(app.handle()) {
                 tracing::warn!("failed to clear dropped-file cache during setup: {error}");
             }
             if let Err(error) = app_windows::rebuild_app_menu(app.handle()) {
                 tracing::warn!("failed to rebuild app menu during setup: {error}");
             }
+            // ACP turns in a repository hold its content versions (Stage 11 1.E).
+            agents
+                .runtime()
+                .observe_turns(Arc::new(git::turns::AcpTurns::new(app.handle().clone())));
             app.state::<routines::RoutineSchedulerState>()
                 .sync(app.handle());
             app.state::<project_list::ProjectListState>()
                 .follow(app.handle());
             #[cfg(target_os = "macos")]
             macos_fullscreen::install(app.handle());
-            // ACP turns in a repository hold its content versions (Stage 11 1.E).
-            app.state::<agent_runtime::AgentRuntimeState>()
-                .runtime()
-                .observe_turns(Arc::new(git::turns::AcpTurns::new(app.handle().clone())));
             agent_sessions::follow_acp_catalog_changes(
                 &app.state::<agent_sessions::AgentSessionsState>(),
-                app.state::<agent_runtime::AgentRuntimeState>()
-                    .runtime()
-                    .clone(),
+                agents.runtime().clone(),
             );
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -387,11 +367,7 @@ fn exit_waiting_steps(app_handle: &tauri::AppHandle) -> Vec<exit_sequence::Waiti
     };
     vec![
         step("agent sessions", |app| {
-            on_exit_thread(
-                app.state::<agent_runtime::AgentRuntimeState>()
-                    .runtime()
-                    .shutdown(),
-            );
+            on_exit_thread(app.state::<Arc<AgentSessionHost>>().shutdown());
         }),
         step("speech recognition", |app| {
             on_exit_thread(app.state::<speech::SpeechState>().shutdown());
@@ -433,7 +409,7 @@ fn on_exit_thread<F: std::future::Future>(future: F) -> F::Output {
 /// without waiting for them (DF-365 R3 step 3, R4).
 fn force_stop_managed_processes(app_handle: &tauri::AppHandle) {
     app_handle
-        .state::<agent_runtime::AgentRuntimeState>()
+        .state::<Arc<AgentSessionHost>>()
         .runtime()
         .kill_process_trees();
     app_handle
