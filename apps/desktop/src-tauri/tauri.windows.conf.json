@@ -1,5 +1,12 @@
 {
   "bundle": {
+    "externalBin": [
+      "binaries/svode-lfs",
+      "binaries/svode-mcp",
+      "binaries/svode",
+      "binaries/svode-launcher",
+      "binaries/svode-speech"
+    ],
     "resources": {
       "speech-libs": "."
     }

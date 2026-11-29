@@ -41,9 +41,13 @@
       "binaries/svode-mcp",
       "binaries/svode",
       "binaries/svode-launcher",
+      "binaries/svode-remote-agent",
       "binaries/svode-speech"
     ],
-    "resources": { "payload/svode/": "plugins/svode/" },
+    "resources": {
+      "payload/svode/": "plugins/svode/",
+      "standalone-digests.json": "standalone-digests.json"
+    },
     "macOS": {
       "entitlements": "./Entitlements.plist"
     },

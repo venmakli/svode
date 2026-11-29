@@ -119,7 +119,12 @@ impl Machine {
 
 fn runtime_files(binaries: &Path, payload: &Path, marker: &str) {
     fs::create_dir_all(binaries).unwrap();
-    for name in ["svode", "svode-mcp", "svode-lfs"] {
+    for name in [
+        "svode",
+        "svode-mcp",
+        "svode-lfs",
+        svode_install::REMOTE_AGENT_BINARY,
+    ] {
         let path = binaries.join(name);
         svode_testkit::write_executable(&path, format!("#!/bin/sh\necho \"{name} {marker} $*\"\n"))
             .unwrap();
@@ -179,6 +184,12 @@ fn a_clean_standalone_install_needs_no_desktop_and_gives_stable_launchers_and_pa
 
     let layout = machine.layout();
     assert_eq!(machine.svode(), "svode A --version\n");
+    let remote_agent = machine
+        .command(&layout.active_binary(svode_install::REMOTE_AGENT_BINARY))
+        .arg("--version")
+        .run();
+    assert!(remote_agent.status.success(), "{}", stderr(&remote_agent));
+    assert_eq!(stdout(&remote_agent), "svode-remote-agent A --version\n");
     assert_eq!(
         layout.active().unwrap().record.kind,
         RuntimeKind::Standalone
@@ -301,6 +312,10 @@ fn standalone_then_desktop_makes_the_desktop_active_and_keeps_the_standalone_run
 
     let layout = machine.layout();
     assert_eq!(machine.svode(), "svode D --version\n");
+    assert_eq!(
+        fs::read_link(layout.active_binary(svode_install::REMOTE_AGENT_BINARY)).unwrap(),
+        binaries.join(svode_install::REMOTE_AGENT_BINARY),
+    );
     assert_eq!(payload_marker(&layout), "D");
     assert_eq!(
         layout.standalone().unwrap().record.kind,
@@ -331,6 +346,49 @@ fn standalone_then_desktop_makes_the_desktop_active_and_keeps_the_standalone_run
         RuntimeKind::Standalone
     );
     assert_eq!(payload_marker(&layout), "B");
+}
+
+#[test]
+fn the_previous_layout_still_runs_its_launchers_and_desktop_can_refresh_it() {
+    let machine = Machine::new();
+    let (binaries, payload) = machine.desktop("D");
+    take_desktop(&machine, &binaries, &payload);
+    let layout = machine.layout();
+    let old = layout.active().unwrap();
+    fs::remove_file(old.binary(svode_install::REMOTE_AGENT_BINARY)).unwrap();
+
+    assert_eq!(machine.svode(), "svode D --version\n");
+    let mcp = machine
+        .command(&layout.launcher("svode-mcp"))
+        .arg("--version")
+        .run();
+    assert_eq!(stdout(&mcp), "svode-mcp D --version\n");
+    assert_eq!(layout.active().unwrap().dir, old.dir);
+
+    assert!(matches!(
+        take_desktop(&machine, &binaries, &payload),
+        Ownership::Taken { previous: Some(_) }
+    ));
+    assert!(
+        layout
+            .active()
+            .unwrap()
+            .runs(svode_install::REMOTE_AGENT_BINARY)
+    );
+}
+
+#[test]
+fn a_new_archive_without_the_remote_agent_leaves_the_active_runtime_alone() {
+    let machine = Machine::new();
+    assert!(machine.install(&machine.archive("A")).status.success());
+    let before = machine.layout().active().unwrap();
+    let archive = machine.archive("B");
+    fs::remove_file(archive.join("bin").join(svode_install::REMOTE_AGENT_BINARY)).unwrap();
+    let output = machine.install(&archive);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains(svode_install::REMOTE_AGENT_BINARY));
+    assert_eq!(machine.layout().active().unwrap().dir, before.dir);
+    assert_eq!(machine.svode(), "svode A --version\n");
 }
 
 #[test]

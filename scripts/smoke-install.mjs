@@ -146,6 +146,19 @@ try {
     run(join(stable, "bin/svode-mcp"), ["--version"]).trim() === version,
     `the svode-mcp launcher runs svode-mcp ${version}`,
   );
+  check(
+    run(join(stable, "current/bin/svode-remote-agent"), ["--version"]).trim() ===
+      `svode-remote-agent ${version}`,
+    `the active installation runs svode-remote-agent ${version}`,
+  );
+  const lfs = spawnSync(join(stable, "current/bin/svode-lfs"), [], {
+    cwd: home,
+    env,
+    input: '{"event":"terminate"}\n',
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  check(lfs.status === 0, `the installed Git LFS agent starts and terminates (${lfs.stderr})`);
   checkPayload(join(stable, "current/plugins/svode"), version);
   check(true, "the stable payload address holds the complete payload of the runtime version");
   check(!existsSync(join(stable, "config.json")), "the stable location is not a Svode project");

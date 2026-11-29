@@ -42,16 +42,85 @@ jobs:
   quality:
     uses: ./.github/workflows/check.yml
 
+  standalone:
+    needs: [release_notes, quality]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: Build and smoke-install the native runtime archive
+        shell: bash
+        env:
+          STANDALONE_TARGET: ${{ matrix.target }}
+        run: |
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$STANDALONE_TARGET"
+          cargo build --locked --release -p svode-cli -p svode-mcp -p svode-lfs -p svode-install -p svode-remote-agent
+          archive="$(node scripts/standalone-archive.mjs target/release "$RUNNER_TEMP/standalone")"
+          test "$archive" = "$RUNNER_TEMP/standalone/svode-${GITHUB_REF_NAME#v}-$STANDALONE_TARGET.tar.gz"
+          node scripts/smoke-install.mjs "$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-archive-${{ matrix.target }}
+          path: ${{ runner.temp }}/standalone/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-digest-${{ matrix.target }}
+          path: ${{ runner.temp }}/standalone/*.sha256.json
+          if-no-files-found: error
+
   # One draft release that every platform uploads into, since the macOS app is
   # packed outside tauri-action.
   create_release:
     needs:
       - release_notes
-      - quality
+      - standalone
     runs-on: ubuntu-22.04
     outputs:
       id: ${{ steps.create.outputs.id }}
     steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/standalone
+          pattern: standalone-archive-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/standalone-digests
+          pattern: standalone-digest-*
+          merge-multiple: true
+      - name: Compare downloaded archives with the Desktop trust data
+        shell: bash
+        run: |
+          table="$RUNNER_TEMP/standalone-digests.json"
+          node scripts/standalone-digests.mjs "$RUNNER_TEMP/standalone-digests" "${GITHUB_REF_NAME#v}" > "$table"
+          SVODE_TEST_ARCHIVES="$RUNNER_TEMP/standalone" SVODE_TEST_ARCHIVE_DIGESTS="$table" \
+            cargo test --locked -p svode-install --lib verifies_the_standalone_build_artifacts -- --ignored
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-client-digests
+          path: ${{ runner.temp }}/standalone-digests.json
+          if-no-files-found: error
       - name: Create the draft release
         id: create
         shell: bash
@@ -73,6 +142,11 @@ jobs:
             --jq .id)"
           test -n "$id"
           echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Upload the standalone archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$RUNNER_TEMP"/standalone/*.tar.gz
 
   build:
     needs:
@@ -91,6 +165,11 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-client-digests
+          path: apps/desktop/src-tauri
 
       - name: Resolve build commit
         id: build_meta

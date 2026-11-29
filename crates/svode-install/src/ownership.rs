@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::InstallError;
 use crate::layout::{self, Launchers, Layout, Runtime, RuntimeKind, RuntimeRecord};
-use crate::{LAUNCHER_BINARY, PAYLOAD};
+use crate::{LAUNCHER_BINARY, PAYLOAD, REMOTE_AGENT_BINARY};
 
 /// The runtime of a running desktop app.
 #[derive(Debug, Clone)]
@@ -44,6 +44,7 @@ pub fn take_desktop_ownership(
     if let Some(active) = &previous
         && active.record == record
         && active.has_payload()
+        && active.runs(REMOTE_AGENT_BINARY)
     {
         layout.install_launchers(&launcher, Launchers::Owner)?;
         return Ok(Ownership::Unchanged);

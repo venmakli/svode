@@ -7,15 +7,16 @@
 // validation on clean checkouts.
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const binariesDir = resolve(__dirname, "../src-tauri/binaries");
+const tauriDir = resolve(__dirname, "../src-tauri");
+const binariesDir = resolve(tauriDir, "binaries");
 // Windows bundles the speech engine libraries as resources, which Tauri's
 // build script requires to exist.
-const speechLibsDir = resolve(__dirname, "../src-tauri/speech-libs");
+const speechLibsDir = resolve(tauriDir, "speech-libs");
 
 function rustcHostTriple() {
   const output = execFileSync("rustc", ["-vV"], { encoding: "utf8" });
@@ -38,7 +39,9 @@ function placeholderContent(triple) {
 
 const triple = process.env.TAURI_ENV_TARGET_TRIPLE || rustcHostTriple();
 const suffix = exeSuffixForTarget(triple);
-const sidecars = ["svode-lfs", "svode-mcp", "svode", "svode-launcher", "svode-speech"];
+const config = triple.includes("windows") ? "tauri.windows.conf.json" : "tauri.conf.json";
+const { bundle } = JSON.parse(readFileSync(resolve(tauriDir, config), "utf8"));
+const sidecars = bundle.externalBin.map((bin) => basename(bin));
 
 mkdirSync(binariesDir, { recursive: true });
 if (triple.includes("windows")) {

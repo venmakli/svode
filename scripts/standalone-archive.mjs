@@ -1,24 +1,24 @@
 #!/usr/bin/env node
-// The standalone Svode runtime as one local archive: the `svode`, `svode-mcp`
-// and `svode-lfs` binaries of <bin dir> next to the plugin payload of the
-// same product version.
+// Build an archive of the native standalone runtime and its plugin payload.
 //
 //   svode-<version>-<target triple>/
-//     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher
+//     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher, bin/svode-remote-agent
 //     plugins/svode/
 //
 // usage: node scripts/standalone-archive.mjs <bin dir> <out dir>
-// Writes <out dir>/svode-<version>-<target triple>.tar.gz and prints its
-// path. Needs tar and rustc (for the host target triple). `scripts/install.sh`
-// installs the archive.
+// Prints the archive path. Writes a SHA-256 record beside the archive for the
+// release build to embed in Desktop before either artifact is distributed.
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
+  createReadStream,
   existsSync,
   mkdirSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import {
@@ -27,7 +27,8 @@ import {
   productVersion,
 } from "./plugin-payload.mjs";
 
-const RUNTIME = ["svode", "svode-mcp", "svode-lfs", "svode-launcher"];
+const VERSIONED = ["svode", "svode-mcp", "svode-launcher", "svode-remote-agent"];
+const RUNTIME = [...VERSIONED, "svode-lfs"];
 const [binDir, outDir] = process.argv.slice(2).map((arg) => resolve(arg));
 if (!binDir || !outDir) {
   console.error(
@@ -37,7 +38,7 @@ if (!binDir || !outDir) {
 }
 
 const version = productVersion();
-for (const bin of ["svode", "svode-mcp", "svode-launcher"]) {
+for (const bin of VERSIONED) {
   const reported = execFileSync(join(binDir, bin), ["--version"], {
     encoding: "utf8",
   })
@@ -73,4 +74,10 @@ execFileSync("tar", ["-czf", archive, "-C", outDir, name], {
   env: { ...process.env, COPYFILE_DISABLE: "1" },
 });
 rmSync(stage, { recursive: true, force: true });
+const hash = createHash("sha256");
+for await (const chunk of createReadStream(archive)) hash.update(chunk);
+writeFileSync(
+  `${archive}.sha256.json`,
+  `${JSON.stringify({ version, target: triple, sha256: hash.digest("hex") })}\n`,
+);
 console.log(archive);

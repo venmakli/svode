@@ -13,7 +13,7 @@
 //!   standalone -> runtimes/<id>   the installed standalone runtime, if any
 //!   runtimes/<id>/
 //!     runtime.json                kind and version
-//!     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher
+//!     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher, bin/svode-remote-agent
 //!     plugins/svode/              the plugin payload of that version
 //! ```
 //!
@@ -23,6 +23,7 @@
 //! launchers can tell the agent what happened. `~/.svode/config.json` is
 //! never created: it would make the home directory a Svode project.
 
+pub mod archive;
 #[cfg(unix)]
 pub mod diagnostic;
 mod error;
@@ -45,9 +46,17 @@ pub use ownership::{
 /// Launchers of the stable location, by the file name they run as.
 pub const LAUNCHERS: [&str; 2] = ["svode", "svode-mcp"];
 /// Binaries of every runtime, next to each other.
-pub const RUNTIME_BINARIES: [&str; 4] = ["svode", "svode-mcp", "svode-lfs", "svode-launcher"];
+pub const RUNTIME_BINARIES: [&str; 5] = [
+    "svode",
+    "svode-mcp",
+    "svode-lfs",
+    LAUNCHER_BINARY,
+    REMOTE_AGENT_BINARY,
+];
 /// The binary that the launchers are copies of.
 pub const LAUNCHER_BINARY: &str = "svode-launcher";
+/// The separately served runtime, executable through the active runtime.
+pub const REMOTE_AGENT_BINARY: &str = "svode-remote-agent";
 /// Plugin payload inside a runtime and inside an unpacked archive.
 pub const PAYLOAD: &str = "plugins/svode";
 /// Version of this installation code, the product version.

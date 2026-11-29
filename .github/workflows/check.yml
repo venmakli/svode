@@ -100,12 +100,17 @@ jobs:
         run: cargo test -p svode-connect
       - name: Agent runtime tests without the desktop crate
         run: cargo test -p svode-agents
+      - name: Build the standalone fixture for the Desktop router
+        run: |
+          cargo build -p svode-remote-agent
+          install -m 755 target/debug/svode-remote-agent "$RUNNER_TEMP/svode-remote-agent"
+          echo "SVODE_TEST_REMOTE_AGENT=$RUNNER_TEMP/svode-remote-agent" >> "$GITHUB_ENV"
       # Building the desktop crate copies the sidecar placeholders over the
-      # svode, svode-mcp and svode-launcher binaries their packages' tests
+      # svode, svode-mcp, svode-remote-agent and svode-launcher binaries their packages' tests
       # run, so those packages are tested by their own steps above and in
       # standalone-linux, without the desktop crate.
       - name: Workspace tests
-        run: cargo test --workspace --exclude svode-speech --exclude svode-cli --exclude svode-mcp --exclude svode-install
+        run: cargo test --workspace --exclude svode-speech --exclude svode-cli --exclude svode-mcp --exclude svode-install --exclude svode-remote-agent
       - name: Clippy
         run: |
           cargo clippy --workspace --exclude svode-speech -- \
@@ -333,11 +338,11 @@ jobs:
           git --version
           git lfs version
       - name: Build the standalone binaries
-        run: cargo build -p svode-cli -p svode-mcp -p svode-lfs -p svode-install
+        run: cargo build -p svode-cli -p svode-mcp -p svode-lfs -p svode-install -p svode-remote-agent
       - name: The binaries link no desktop GUI library
         run: |
-          ldd target/debug/svode target/debug/svode-mcp
-          if ldd target/debug/svode target/debug/svode-mcp | grep -Ei 'gtk|webkit|appindicator|rsvg'; then
+          ldd target/debug/svode target/debug/svode-mcp target/debug/svode-remote-agent
+          if ldd target/debug/svode target/debug/svode-mcp target/debug/svode-remote-agent | grep -Ei 'gtk|webkit|appindicator|rsvg'; then
             exit 1
           fi
       # Stage 12 E3 (DF-367): what the system password store answers on a
@@ -373,6 +378,10 @@ jobs:
         run: cargo test -p svode-cli --test storage_process --test secret_process -- --nocapture
       - name: Every command and tool through real processes
         run: cargo test -p svode-cli -p svode-mcp -p svode-install -p svode-connect
+      - name: Native runtime ownership and standalone channel
+        run: |
+          cargo test -p svode-runtime --test local_runtime
+          cargo test -p svode-remote-agent
       - name: Packaging smoke
         run: node scripts/smoke-standalone.mjs target/debug
       - name: Standalone archive with the plugin payload of the same version, installed for a user without Svode
@@ -383,6 +392,9 @@ jobs:
           tar -xzf "$archive" -C target/standalone/unpacked
           root="$(find target/standalone/unpacked -mindepth 1 -maxdepth 1 -type d)"
           node scripts/plugin-payload.mjs check "$root/plugins/svode" "$root/bin/svode"
+          printf '[%s]\n' "$(cat "$archive.sha256.json")" > target/standalone/standalone-digests.json
+          SVODE_TEST_ARCHIVES="$PWD/target/standalone" SVODE_TEST_ARCHIVE_DIGESTS="$PWD/target/standalone/standalone-digests.json" \
+            cargo test -p svode-install --lib verifies_the_standalone_build_artifacts -- --ignored
           node scripts/smoke-install.mjs "$archive"
 
   audit:

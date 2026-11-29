@@ -45,7 +45,13 @@ fn binary() -> Option<PathBuf> {
         .parent()?
         .parent()?
         .join("svode-remote-agent");
-    if binary.is_file() {
+    // Cargo check may put Tauri's sidecar placeholder beside these tests.
+    // A real fixture is passed explicitly when this check is required in CI.
+    if std::process::Command::new(&binary)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
         Some(binary)
     } else {
         eprintln!("build svode-remote-agent or set SVODE_TEST_REMOTE_AGENT for the process check");
