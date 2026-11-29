@@ -177,6 +177,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_writer_acquires_the_guard_after_release() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repositories = repositories(&[temp.path()]);
+        let paths = [temp.path().join("Page.md")];
+        let held = acquire(&repositories, &paths).await.unwrap();
+        let waiting = acquire(&repositories, &paths);
+        tokio::pin!(waiting);
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        drop(held);
+        waiting.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_nested_scope_reuses_the_guards_of_its_task() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().to_path_buf();

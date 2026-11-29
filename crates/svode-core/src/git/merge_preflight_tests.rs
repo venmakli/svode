@@ -730,55 +730,54 @@ async fn a_conflict_the_preflight_did_not_see_leaves_no_merge_state() {
 }
 
 #[tokio::test]
-async fn a_source_write_during_the_integration_step_waits_or_finds_the_source_busy() {
-    for (sleep, busy) in [("3", true), ("0.5", false)] {
-        let f = Fixture::new().await;
-        let started = f.temp.path().join("started");
-        f.hooks(
-            "pre-merge-commit",
-            &format!("#!/bin/sh\ntouch '{}'\nsleep {sleep}\n", started.display()),
-        );
-        f.incoming(&[("notes.txt", "theirs\n")]);
-        f.commit(&f.local, &[("other.md", "mine\n")]);
-        let before = f.head(&f.local);
+async fn a_source_writer_sees_the_merge_lock_until_integration_finishes() {
+    let f = Fixture::new().await;
+    let started = f.temp.path().join("started");
+    let release = f.temp.path().join("release");
+    f.hooks(
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\n",
+            started.display(),
+            release.display(),
+        ),
+    );
+    f.incoming(&[("notes.txt", "theirs\n")]);
+    f.commit(&f.local, &[("other.md", "mine\n")]);
+    let before = f.head(&f.local);
 
-        let sync = tokio::spawn({
-            let cli = f.cli.clone();
-            let local = f.local.clone();
-            async move { sync::sync_with(&cli, &local, SyncMode::Background).await }
-        });
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !started.exists() {
-            assert!(Instant::now() < deadline, "the merge did not start");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let sync = tokio::spawn({
+        let cli = f.cli.clone();
+        let local = f.local.clone();
+        async move { sync::sync_with(&cli, &local, SyncMode::Background).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !started.exists() {
+        if Instant::now() >= deadline {
+            std::fs::write(&release, b"").unwrap();
+            panic!("the merge did not start");
         }
-        let repository = std::fs::canonicalize(&f.local).unwrap();
-        let page = repository.join("other.md");
-        let write = write_guard::acquire(
-            &std::collections::BTreeSet::from([repository]),
-            std::slice::from_ref(&page),
-        )
-        .await;
-
-        if busy {
-            match write {
-                Err(GitError::SourceBusy { path }) => {
-                    assert_eq!(path, page.display().to_string())
-                }
-                other => panic!("{:?}", other.map(|_| ())),
-            }
-        } else {
-            // The writer waited until the step left the merged files.
-            assert!(write.is_ok());
-            assert_ne!(f.head(&f.local), before);
-            assert!(!f.merging(&f.local));
-            drop(write);
-        }
-        assert!(matches!(
-            sync.await.unwrap().unwrap(),
-            SyncResult::Success { .. }
-        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let repository = std::fs::canonicalize(&f.local).unwrap();
+    let page = repository.join("other.md");
+    let repositories = std::collections::BTreeSet::from([repository]);
+    let write = write_guard::acquire(&repositories, std::slice::from_ref(&page))
+        .await
+        .map(drop);
+    std::fs::write(&release, b"").unwrap();
+
+    assert!(matches!(
+        sync.await.unwrap().unwrap(),
+        SyncResult::Success { .. }
+    ));
+    assert!(matches!(
+        write,
+        Err(GitError::SourceBusy { path }) if path == page.display().to_string()
+    ));
+    assert_ne!(f.head(&f.local), before);
+    assert!(!f.merging(&f.local));
+    write_guard::acquire(&repositories, &[page]).await.unwrap();
 }
 
 // ---- Automatic versions during the stop (1.E, n. 2) ----
