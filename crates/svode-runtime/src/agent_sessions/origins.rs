@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use svode_agents::identity::SessionKey;
 use svode_core::project::registry::{self, RegistryError};
 use svode_core::runtime::session_origin::{
@@ -11,10 +13,18 @@ use super::scope::{ScopeIndex, load_child_spaces};
 use crate::error::AppError;
 use crate::identity::RuntimeHost;
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CatalogOwner {
+    pub machine_id: uuid::Uuid,
+    pub participant_id: uuid::Uuid,
+}
+
 /// The local provider stores belong to the authenticated personal runtime.
 #[derive(Clone)]
 pub(super) struct SessionOrigins {
     config_dir: PathBuf,
+    pub(super) owner: CatalogOwner,
     store: SessionOriginStore,
 }
 
@@ -22,12 +32,16 @@ impl SessionOrigins {
     pub(super) fn for_host(host: &RuntimeHost) -> Self {
         let config_dir = host.config_dir().to_path_buf();
         let caller = host.embedded_connection().identity();
-        let store = SessionOriginStore::new(
-            &config_dir,
-            host.identity().machine.id,
-            caller.participant_id,
-        );
-        Self { config_dir, store }
+        let owner = CatalogOwner {
+            machine_id: host.identity().machine.id,
+            participant_id: caller.participant_id,
+        };
+        let store = SessionOriginStore::new(&config_dir, owner.machine_id, owner.participant_id);
+        Self {
+            config_dir,
+            owner,
+            store,
+        }
     }
 
     pub(super) fn project_id(&self, path: &Path) -> Result<Option<String>, AppError> {

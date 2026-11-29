@@ -20,6 +20,7 @@ use svode_core::agent_adapters::AgentId;
 
 use super::native_catalog::NativeListing;
 use super::native_status::NativeLogRead;
+use super::origins::CatalogOwner;
 use crate::error::AppError;
 
 #[derive(Default)]
@@ -89,6 +90,14 @@ impl CatalogSourceKey {
 pub(crate) struct SavedList {
     pub read_at: DateTime<Utc>,
     pub sessions: Vec<SavedSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) owner: Option<CatalogOwner>,
+}
+
+impl SavedList {
+    pub(super) fn accessible_by(&self, owner: Option<CatalogOwner>) -> bool {
+        self.owner.is_none() || self.owner == owner
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,7 +127,7 @@ impl CatalogSnapshots {
         loaded(&lists);
         let written = lists
             .iter()
-            .filter_map(|(agent, list)| Some((agent.clone(), sessions_hash(&list.sessions)?)))
+            .filter_map(|(agent, list)| Some((agent.clone(), snapshot_hash(list)?)))
             .collect();
         projects.insert(
             project.to_path_buf(),
@@ -133,7 +142,7 @@ impl CatalogSnapshots {
     /// Keeps the source's list of the project and writes it when its
     /// sessions differ from the last written ones.
     pub(crate) fn save(&self, project: &Path, agent: &CatalogSourceKey, list: SavedList) {
-        let Some(hash) = sessions_hash(&list.sessions) else {
+        let Some(hash) = snapshot_hash(&list) else {
             return;
         };
         let mut projects = self.projects.lock().unwrap();
@@ -154,8 +163,8 @@ impl CatalogSnapshots {
     }
 }
 
-fn sessions_hash(sessions: &[SavedSession]) -> Option<u64> {
-    let json = serde_json::to_string(sessions).ok()?;
+fn snapshot_hash(list: &SavedList) -> Option<u64> {
+    let json = serde_json::to_string(&(list.owner, &list.sessions)).ok()?;
     let mut hasher = DefaultHasher::new();
     json.hash(&mut hasher);
     Some(hasher.finish())

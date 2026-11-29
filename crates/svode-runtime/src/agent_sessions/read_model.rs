@@ -12,7 +12,7 @@ use super::cache::{CatalogSourceKey, SavedList, SavedSession};
 use super::live_status::{map_listed, map_runtime_session, overlay_runtime};
 use super::native_catalog::{CatalogEntry, NativeListing};
 use super::native_status::{NativeReads, parse_timestamp_str};
-use super::origins::SessionOrigins;
+use super::origins::{CatalogOwner, SessionOrigins};
 use super::scope::{ScopeIndex, load_child_spaces, normalize_project_path, resolve_scope};
 use super::types::catalog_session_id;
 use crate::agent_sessions::catalog::{
@@ -33,6 +33,7 @@ struct AgentCatalog {
     report: AgentSessionSourceReport,
     read_at: Option<DateTime<Utc>>,
     snapshot: bool,
+    origin_eligible: bool,
 }
 
 /// A listed session of the project with its scope and last activity.
@@ -79,6 +80,7 @@ impl<'a> CatalogScope<'a> {
         key: &SessionKey,
         aliases: &[String],
         folders: impl IntoIterator<Item = &'b Path>,
+        origin_eligible: bool,
     ) -> Result<Option<ScopedIdentity>, ()> {
         let mut bound_keys = Vec::new();
         let mut origin = None;
@@ -91,7 +93,8 @@ impl<'a> CatalogScope<'a> {
                 let Some(matched) = origins.lookup(&key).map_err(|_| ())? else {
                     continue;
                 };
-                if self.project_id.as_deref() != Some(&matched.project_id)
+                if !origin_eligible
+                    || self.project_id.as_deref() != Some(&matched.project_id)
                     || origin.as_ref().is_some_and(|origin| origin != &matched)
                 {
                     return Err(());
@@ -168,7 +171,13 @@ fn list(
     for catalog in catalogs {
         let source = catalog.key.agent.clone();
         let mut report = catalog.report;
-        let scoped = scoped_sessions(&scope, catalog.sessions, &mut report, &mut seen_bound);
+        let scoped = scoped_sessions(
+            &scope,
+            catalog.sessions,
+            &mut report,
+            &mut seen_bound,
+            catalog.origin_eligible,
+        );
         let mut native = read_native(state, &source, &scoped);
         if let Some(problem) = &native.problem {
             report_native_problem(&mut report, problem);
@@ -178,7 +187,7 @@ fn list(
         // into the project.
         if let Some(read_at) = catalog
             .read_at
-            .filter(|_| save_lists && !source.is_custom())
+            .filter(|_| save_lists && !catalog.snapshot && !source.is_custom())
         {
             let saved = scoped
                 .iter()
@@ -197,6 +206,7 @@ fn list(
                 SavedList {
                     read_at,
                     sessions: saved,
+                    owner: state.origins.as_ref().map(|origins| origins.owner),
                 },
             );
         }
@@ -277,7 +287,13 @@ pub(crate) fn hot_status(
             .collect::<Vec<_>>();
         checked_sessions += listed.len();
         let mut report = catalog.report;
-        let scoped = scoped_sessions(&scope, listed, &mut report, &mut seen_bound);
+        let scoped = scoped_sessions(
+            &scope,
+            listed,
+            &mut report,
+            &mut seen_bound,
+            catalog.origin_eligible,
+        );
         let mut native = read_native(state, &source, &scoped);
         updated_sessions += native.reparsed;
         for session in scoped {
@@ -314,8 +330,9 @@ pub(crate) fn hot_status(
 /// The sources of one agent cover disjoint origins (Stage 10 `07` N2), so
 /// their sessions never share a key.
 fn catalogs(state: &AgentSessionCatalog, project: &Path) -> Vec<AgentCatalog> {
+    let owner = state.origins.as_ref().map(|origins| origins.owner);
     let mut saved = state.snapshots.lists(project, |lists| {
-        for (key, list) in lists {
+        for (key, list) in lists.iter().filter(|(_, list)| list.owner == owner) {
             for session in &list.sessions {
                 if let Some(read) = &session.native {
                     state.native_status.seed(
@@ -341,6 +358,7 @@ fn catalogs(state: &AgentSessionCatalog, project: &Path) -> Vec<AgentCatalog> {
             report: read.report,
             read_at: read.read_at,
             snapshot: false,
+            origin_eligible: true,
         });
     let native = state
         .native_catalogs
@@ -355,6 +373,7 @@ fn catalogs(state: &AgentSessionCatalog, project: &Path) -> Vec<AgentCatalog> {
             report: read.report,
             read_at: read.read_at,
             snapshot: false,
+            origin_eligible: true,
         });
     let mut catalogs = Vec::new();
     for mut catalog in acp.chain(native) {
@@ -362,7 +381,7 @@ fn catalogs(state: &AgentSessionCatalog, project: &Path) -> Vec<AgentCatalog> {
         if catalog.read_at.is_none()
             && let Some(list) = saved_list
         {
-            show_saved(&mut catalog, list);
+            show_saved(&mut catalog, list, owner);
         }
         catalogs.push(catalog);
     }
@@ -373,15 +392,21 @@ fn catalogs(state: &AgentSessionCatalog, project: &Path) -> Vec<AgentCatalog> {
             sessions: Vec::new(),
             read_at: None,
             snapshot: false,
+            origin_eligible: true,
         };
-        show_saved(&mut catalog, list);
+        show_saved(&mut catalog, list, owner);
         catalogs.push(catalog);
     }
     catalogs.sort_by(|left, right| left.key.cmp(&right.key));
     catalogs
 }
 
-fn show_saved(catalog: &mut AgentCatalog, list: SavedList) {
+fn show_saved(catalog: &mut AgentCatalog, list: SavedList, owner: Option<CatalogOwner>) {
+    if !list.accessible_by(owner) {
+        report_unresolved_origin(&mut catalog.report, list.sessions.len());
+        return;
+    }
+    catalog.origin_eligible = list.owner == owner;
     catalog.sessions = list
         .sessions
         .into_iter()
@@ -441,6 +466,7 @@ fn scoped_sessions(
     listed: Vec<CatalogEntry>,
     report: &mut AgentSessionSourceReport,
     seen_bound: &mut HashSet<SessionKey>,
+    origin_eligible: bool,
 ) -> Vec<ScopedSession> {
     listed
         .into_iter()
@@ -455,6 +481,7 @@ fn scoped_sessions(
                 std::iter::once(&listed.cwd)
                     .chain(folders)
                     .map(|cwd| cwd.as_path()),
+                origin_eligible,
             ) {
                 Ok(Some(identity)) => identity,
                 Ok(None) => {
@@ -560,7 +587,7 @@ fn apply_runtime_sessions(
         if requested.is_some_and(|ids| !ids.contains(&id)) {
             continue;
         }
-        match catalog_scope.resolve(&runtime.key, &[], [runtime.cwd.as_path()]) {
+        match catalog_scope.resolve(&runtime.key, &[], [runtime.cwd.as_path()], true) {
             Ok(Some(identity)) => {
                 sessions.push(map_runtime_session(source, runtime, identity.scope))
             }
@@ -939,6 +966,99 @@ mod tests {
         );
         let updated = hot(&state, &first, ids);
         assert_eq!(updated.sessions[0].space_id.as_deref(), Some("original-id"));
+    }
+
+    #[test]
+    fn session_origin_rejects_provider_snapshots_copied_from_another_installation() {
+        use crate::agent_sessions::{begin_session_origin, bind_session_origin, block_on_io};
+        use crate::identity::RuntimeHost;
+        use svode_core::project::registry;
+
+        let (temp, home, project) = project_dirs();
+        let copied = temp.path().join("copied");
+        write_root_config(&copied, Vec::new());
+
+        let owner_config = temp.path().join("owner-config");
+        let host = RuntimeHost::open(&owner_config).unwrap();
+        registry::register(&owner_config, &project).unwrap();
+        let key = SessionKey::from_acp("codex", "private-session", true);
+        let origin = block_on_io(begin_session_origin(&host, None, project.clone())).unwrap();
+        block_on_io(bind_session_origin(origin, &key)).unwrap();
+        let state = AgentSessionCatalog::with_home(home.clone()).for_host(&host);
+        acp_list(
+            &state,
+            "codex",
+            true,
+            vec![("private-session", &copied, LISTED_AT)],
+        );
+        assert_eq!(list(&state, &project).sessions.len(), 1);
+        fs::copy(
+            super::super::cache::cache_db_path(&project),
+            super::super::cache::cache_db_path(&copied),
+        )
+        .unwrap();
+
+        let other_config = temp.path().join("other-config");
+        let other_host = RuntimeHost::open(&other_config).unwrap();
+        registry::register(&other_config, &copied).unwrap();
+        assert_ne!(
+            host.embedded_connection().identity(),
+            other_host.embedded_connection().identity()
+        );
+        let foreign = AgentSessionCatalog::with_home(home).for_host(&other_host);
+        let result = list(&foreign, &copied);
+        assert!(result.sessions.is_empty());
+        assert_eq!(result.summary.unresolved_candidates, 1);
+        assert!(
+            result
+                .sources
+                .iter()
+                .flat_map(|source| &source.diagnostics)
+                .any(|diagnostic| diagnostic.code == "session-origin-unresolved")
+        );
+    }
+
+    #[test]
+    fn session_origin_keeps_untagged_legacy_rows_without_using_them_for_managed_sessions() {
+        use crate::agent_sessions::{begin_session_origin, bind_session_origin, block_on_io};
+        use crate::identity::RuntimeHost;
+        use svode_core::project::registry;
+
+        let (temp, home, project) = project_dirs();
+        let config = temp.path().join("device");
+        let host = RuntimeHost::open(&config).unwrap();
+        registry::register(&config, &project).unwrap();
+
+        let legacy = AgentSessionCatalog::with_home(home.clone());
+        acp_list(
+            &legacy,
+            "codex",
+            true,
+            vec![
+                ("legacy", &project, LISTED_AT),
+                ("managed", &project, LISTED_AT),
+            ],
+        );
+        assert_eq!(list(&legacy, &project).sessions.len(), 2);
+        let key = SessionKey::from_acp("codex", "managed", true);
+        let origin = block_on_io(begin_session_origin(&host, None, project.clone())).unwrap();
+        block_on_io(bind_session_origin(origin, &key)).unwrap();
+
+        let state = AgentSessionCatalog::with_home(home.clone()).for_host(&host);
+        let result = list(&state, &project);
+        assert_eq!(result.sessions.len(), 1);
+        assert_eq!(result.sessions[0].id, "codex:legacy");
+        assert_eq!(result.summary.unresolved_candidates, 1);
+
+        let resumed = AgentSessionCatalog::with_home(home).for_host(&host);
+        assert_eq!(list(&resumed, &project).summary.unresolved_candidates, 1);
+        acp_list(
+            &resumed,
+            "codex",
+            true,
+            vec![("managed", &project, LISTED_AT)],
+        );
+        assert_eq!(list(&resumed, &project).sessions[0].id, "codex:managed");
     }
 
     fn by_id<'a>(result: &'a AgentSessionsListResult, id: &str) -> &'a AgentSession {
