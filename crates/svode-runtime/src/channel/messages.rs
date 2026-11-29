@@ -1,3 +1,6 @@
+use super::events::SignalNotification;
+use super::flow::Transfer;
+use super::positioned::StreamQuery;
 use serde::{Deserialize, Deserializer, Serialize, de::value::StringDeserializer};
 use serde_json::{Map, Value};
 use svode_core::runtime::identity::{CallerIdentity, MachineIdentity};
@@ -86,6 +89,27 @@ pub(crate) enum ClientMessage {
         operation: String,
         params: Map<String, Value>,
     },
+    StreamedRequest {
+        id: u64,
+        address: RequestAddress,
+        operation: String,
+        transfer: Transfer,
+    },
+    Interest {
+        id: u64,
+        address: RequestAddress,
+        capability: Capability,
+        enabled: bool,
+    },
+    OpenStream {
+        id: u64,
+        address: RequestAddress,
+        capability: Capability,
+        query: StreamQuery,
+    },
+    Cancel {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -94,9 +118,10 @@ pub(crate) enum ServerMessage {
     Welcome(ServerHello),
     Rejected { error: Rejection },
     Reply { id: u64, outcome: Reply },
+    Signal { event: SignalNotification },
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Rejection {
     HandshakeRequired,
@@ -113,20 +138,7 @@ pub enum Rejection {
 pub(crate) enum Reply {
     Ok { value: Value },
     Error { error: RuntimeError },
-}
-
-impl Reply {
-    pub(super) fn from_result(result: Result<Value, RuntimeError>) -> Self {
-        match result {
-            Ok(value) => Self::Ok { value },
-            Err(error) => Self::Error { error },
-        }
-    }
-
-    pub(super) fn into_result(self) -> Result<Value, RuntimeError> {
-        match self {
-            Self::Ok { value } => Ok(value),
-            Self::Error { error } => Err(error),
-        }
-    }
+    Body { transfer: Transfer },
+    Stream { stream_id: u32, length: Option<u64> },
+    Cancelled,
 }

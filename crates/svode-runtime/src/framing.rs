@@ -10,7 +10,7 @@ const JSON: u8 = b'J';
 const BINARY: u8 = b'B';
 const HEADER_LEN: usize = 5;
 const BINARY_METADATA_LEN: usize = 12;
-const MAX_PAYLOAD_LEN: usize = 16 * 1024;
+pub(crate) const MAX_PAYLOAD_LEN: usize = 16 * 1024;
 const MAX_FRAME_LEN: usize = 1 + BINARY_METADATA_LEN + MAX_PAYLOAD_LEN;
 
 #[derive(Debug, PartialEq, Eq)]

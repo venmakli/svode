@@ -37,6 +37,11 @@ impl SignalSubscriptions {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn connection_count(&self) -> usize {
+        self.clients.lock().unwrap().len()
+    }
+
     pub fn subscriber(&self, client: &str, id: u64) -> Option<Arc<SignalSubscriber>> {
         self.with_subscriber(client, id, Arc::clone)
     }
@@ -184,6 +189,16 @@ impl SignalSubscriber {
             .expect("runtime interest mutex poisoned")
             .remove(space);
         drop(previous);
+    }
+
+    /// Receive signals from an existing watcher without owning the watcher.
+    pub(crate) fn set_passive_file_interest(&self, space: &str, enabled: bool) {
+        let mut spaces = self.spaces.lock().expect("runtime interest mutex poisoned");
+        if enabled {
+            spaces.entry(space.to_owned()).or_insert(None);
+        } else if matches!(spaces.get(space), Some(None)) {
+            spaces.remove(space);
+        }
     }
 
     pub fn set_signal_interest(&self, scope: SignalScope, enabled: bool) -> Result<(), AppError> {

@@ -3,7 +3,7 @@ use std::{future::Future, pin::Pin};
 use serde_json::{Map, Value};
 
 use crate::{
-    Capability, Connection, Projection, RuntimeError, Scope, channel::ResolvedAddress,
+    Capability, Connection, Kind, Projection, RuntimeError, Scope, channel::ResolvedAddress,
     select_operation,
 };
 
@@ -55,11 +55,30 @@ impl<'host> ChannelRegistry<'host> {
         }
     }
 
+    pub(crate) fn admit_capability(
+        &self,
+        connection: &Connection,
+        capability: Capability,
+    ) -> Result<(), RuntimeError> {
+        if connection.projection() != Projection::Interface {
+            return Err(RuntimeError::ProjectionDenied);
+        }
+        if self
+            .groups
+            .iter()
+            .any(|group| group.capability == capability)
+        {
+            Ok(())
+        } else {
+            Err(RuntimeError::CapabilityUnavailable)
+        }
+    }
+
     pub(crate) fn admit(
         &self,
         connection: &Connection,
         name: &str,
-    ) -> Result<(Scope, &ChannelCapability<'host>), RuntimeError> {
+    ) -> Result<(Scope, Kind, &ChannelCapability<'host>), RuntimeError> {
         let operation = select_operation(connection, name, |capability| {
             self.groups
                 .iter()
@@ -70,7 +89,7 @@ impl<'host> ChannelRegistry<'host> {
             .iter()
             .find(|group| group.capability == operation.capability())
             .ok_or(RuntimeError::CapabilityUnavailable)?;
-        Ok((operation.scope(), group))
+        Ok((operation.scope(), operation.kind(), group))
     }
 }
 
@@ -80,6 +99,27 @@ pub(crate) fn decode_parameters<T: serde::de::DeserializeOwned>(
     serde_json::from_value(params).map_err(|error| RuntimeError::InvalidParameters {
         message: error.to_string(),
     })
+}
+
+pub(crate) async fn encode_result<T: serde::Serialize + Send + 'static>(
+    result: T,
+    on_channel: bool,
+) -> Result<String, RuntimeError> {
+    let encode = move || {
+        serde_json::to_string(&result).map_err(|error| RuntimeError::ResponseEncoding {
+            message: error.to_string(),
+        })
+    };
+    if on_channel {
+        // Encoding large snapshots must not occupy the connection driver.
+        tokio::task::spawn_blocking(encode).await.map_err(|error| {
+            RuntimeError::ResponseEncoding {
+                message: error.to_string(),
+            }
+        })?
+    } else {
+        encode()
+    }
 }
 
 // Keep wire names, signatures, classification and dispatch in the same table.
@@ -182,6 +222,7 @@ macro_rules! operations {
                                                 $([$($field => $context),*])?
                                             ),
                                     };
+                                    let on_channel = bound.is_some();
                                     let actual_address = $address;
                                     if let Some(bound) = bound {
                                         bound.check(&actual_address)?;
@@ -189,9 +230,7 @@ macro_rules! operations {
                                     host.admit(actual_address).await?;
                                     let Parameters { $($param),* } = $args;
                                     let result = host.$method($($param),*).await?;
-                                    serde_json::to_string(&result).map_err(|error| {
-                                        $crate::RuntimeError::ResponseEncoding { message: error.to_string() }
-                                    })
+                                    $crate::registry::encode_result(result, on_channel).await
                                 })
                             }
 
@@ -269,6 +308,12 @@ macro_rules! register_operations {
             fn scope(self) -> Scope {
                 match self {
                     $(Self::$group(operation) => operation.scope(),)+
+                }
+            }
+
+            fn kind(self) -> $crate::Kind {
+                match self {
+                    $(Self::$group(operation) => operation.kind(),)+
                 }
             }
         }

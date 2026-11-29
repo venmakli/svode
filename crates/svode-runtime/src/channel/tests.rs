@@ -1,18 +1,35 @@
 use std::{
     fs,
-    sync::atomic::{AtomicUsize, Ordering},
+    future::{Future, pending},
+    io,
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
+use futures_util::future::BoxFuture;
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use svode_core::attachments::format::AttachmentAvailability;
+use svode_core::page::identity::SourceShape;
 use svode_core::project::registry;
 use svode_core::runtime::identity::CallerIdentity;
-use tokio::io::{BufStream, DuplexStream, duplex};
+use tokio::io::{BufStream, DuplexStream, ReadBuf, duplex};
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use crate::attachments::{AttachmentOperations, AttachmentOwnerIdentity, AttachmentsSnapshot};
+use crate::attachments::{
+    AttachmentItem, AttachmentKind, AttachmentOperations, AttachmentOwnerIdentity,
+    AttachmentsSnapshot,
+};
 use crate::error::AppError;
 use crate::identity::ProjectAddress;
-use crate::{AddressResolver, Capability, Projection, attachments};
+use crate::signals::{AttachmentsInvalidation, AttachmentsInvalidationPayload, Signal};
+use crate::subscriptions::SignalSubscriptions;
+use crate::{AddressResolver, Capability, ChannelRegistry, Projection, attachments};
 
 use super::*;
 
@@ -23,6 +40,14 @@ struct Fixture {
     other: PathBuf,
     calls: AtomicUsize,
     admissions: AtomicUsize,
+    signals: SignalSubscriptions,
+    progressed: Arc<AtomicUsize>,
+    source_dropped: Arc<AtomicUsize>,
+    finished_file: Arc<AtomicBool>,
+    read_snapshot: Notify,
+    return_snapshot: Notify,
+    started_call: Notify,
+    dropped_call: AtomicUsize,
 }
 
 impl Fixture {
@@ -43,6 +68,14 @@ impl Fixture {
             other,
             calls: AtomicUsize::new(0),
             admissions: AtomicUsize::new(0),
+            signals: SignalSubscriptions::default(),
+            progressed: Arc::default(),
+            source_dropped: Arc::default(),
+            finished_file: Arc::default(),
+            read_snapshot: Notify::new(),
+            return_snapshot: Notify::new(),
+            started_call: Notify::new(),
+            dropped_call: AtomicUsize::new(0),
         }
     }
 
@@ -57,8 +90,16 @@ impl Fixture {
     }
 
     async fn serve(&self, io: DuplexStream, connection: &Connection) -> Result<(), ChannelError> {
+        self.serve_resources(BufStream::new(io), connection).await
+    }
+
+    async fn serve_resources(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        connection: &Connection,
+    ) -> Result<(), ChannelError> {
         serve_channel(
-            BufStream::new(io),
+            io,
             &self.runtime,
             connection,
             &self.registry(),
@@ -66,8 +107,25 @@ impl Fixture {
             |caller, _, entry| {
                 caller.identity() == self.runtime.identity().owner() && entry.id == "served"
             },
+            ChannelResources {
+                signals: Some(&self.signals),
+                streams: Some(self),
+            },
         )
         .await
+    }
+
+    fn publish(&self) {
+        self.signals
+            .publish(&Signal::attachments(AttachmentsInvalidation {
+                project_path: self.root.to_str().unwrap().into(),
+                evidence: AttachmentsInvalidationPayload {
+                    space_path: self.root.to_str().unwrap().into(),
+                    owner_path: String::new(),
+                    generation: 1,
+                    changes: Vec::new(),
+                },
+            }));
     }
 
     fn assert_no_dispatch(&self) {
@@ -101,9 +159,26 @@ impl AttachmentOperations for Fixture {
         if let Some(path) = owner_path {
             return Err(AppError::FileNotFound(path));
         }
+        let mut items = Vec::new();
         let generation = match branch_path.as_deref() {
             Some("large") => "a".repeat(17 * 1024),
-            _ => fs::read_to_string(Path::new(&project_path).join("generation"))?,
+            Some("collection") => {
+                items = (0..6000).map(collection_row).collect();
+                "collection".into()
+            }
+            Some("snapshot") => {
+                let value = fs::read_to_string(self.root.join("generation"))?;
+                self.read_snapshot.notify_one();
+                self.return_snapshot.notified().await;
+                value
+            }
+            Some("blocked") => {
+                let _guard = CountDrop(&self.dropped_call);
+                self.started_call.notify_one();
+                pending().await
+            }
+            Some(value) => value.to_owned(),
+            None => fs::read_to_string(Path::new(&project_path).join("generation"))?,
         };
         Ok(AttachmentsSnapshot {
             generation,
@@ -114,7 +189,7 @@ impl AttachmentOperations for Fixture {
                 owner_path: String::new(),
                 repository_path: String::new(),
             },
-            items: Vec::new(),
+            items,
             diagnostics: Vec::new(),
         })
     }
@@ -139,7 +214,7 @@ async fn handshake_and_registry_replies_roundtrip_on_the_same_channel() {
     let connection = fixture.runtime.embedded_connection();
     let (server, client) = duplex(83);
     let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
-        let mut client = ChannelClient::connect(
+        let client = ChannelClient::connect(
             BufStream::new(client),
             hello(Generations { min: 0, max: 3 }),
         )
@@ -180,18 +255,15 @@ async fn handshake_and_registry_replies_roundtrip_on_the_same_channel() {
             .unwrap(),
         );
 
-        assert!(matches!(
-            client
-                .call(
-                    address.clone(),
-                    "attachments_list",
-                    object(json!({"branchPath": "large"})),
-                )
-                .await,
-            Err(ChannelError::Operation(
-                RuntimeError::ControlMessageTooLarge
-            ))
-        ));
+        let large = client
+            .call(
+                address.clone(),
+                "attachments_list",
+                object(json!({"branchPath": "large"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(large["generation"].as_str().unwrap().len(), 17 * 1024);
         assert_eq!(
             client
                 .call(address, "attachments_list", Map::new())
@@ -230,7 +302,7 @@ async fn negotiated_scope_and_capabilities_cannot_be_overridden_by_requests() {
     let connection = fixture.runtime.embedded_connection();
     let (server, client) = duplex(256);
     let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
-        let mut client = ChannelClient::connect(client, hello(SUPPORTED_GENERATIONS))
+        let client = ChannelClient::connect(client, hello(SUPPORTED_GENERATIONS))
             .await
             .unwrap();
         let foreign = RequestAddress::Project {
@@ -304,7 +376,7 @@ async fn hello_class_cannot_acquire_another_projection_or_participant() {
     let connection = Connection::authenticated(Projection::Agent, caller);
     let (server, client) = duplex(128);
     let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
-        let mut client = ChannelClient::connect(client, hello(SUPPORTED_GENERATIONS))
+        let client = ChannelClient::connect(client, hello(SUPPORTED_GENERATIONS))
             .await
             .unwrap();
         assert_eq!(client.hello().projection, Projection::Agent);
@@ -441,7 +513,7 @@ async fn a_reply_with_another_request_id_discards_the_channel() {
             assert!(read_frame(&mut server).await.unwrap().is_none());
         },
         async {
-            let mut client = ChannelClient::connect(client, hello(SUPPORTED_GENERATIONS))
+            let client = ChannelClient::connect(client, hello(SUPPORTED_GENERATIONS))
                 .await
                 .unwrap();
             let address = fixture.target("served");
@@ -456,5 +528,780 @@ async fn a_reply_with_another_request_id_discards_the_channel() {
                 Err(ChannelError::Closed)
             ));
         },
+    );
+}
+
+const FILE_LEN: usize = 50_000_000;
+const WINDOW: usize = 1024 * 1024;
+const ATTACHMENTS: Capability = Capability::Attachments;
+
+struct CountDrop<'a>(&'a AtomicUsize);
+
+impl Drop for CountDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn collection_row(id: usize) -> AttachmentItem {
+    let path = format!("Collection/Row {id}.md");
+    AttachmentItem {
+        key: id.to_string(),
+        path: path.clone(),
+        source_shape: SourceShape::File,
+        kind: AttachmentKind::Page,
+        content_path: Some(path.clone()),
+        owner_path: Some("Collection".into()),
+        source_path: path,
+        has_app: false,
+        has_children: false,
+        icon: None,
+        format: "markdown".into(),
+        availability: AttachmentAvailability::Available,
+        display_name: format!("Row {id}"),
+        modified: "2026-11-27".into(),
+        size_bytes: Some(128),
+    }
+}
+
+struct FileFixture {
+    offset: usize,
+    length: usize,
+    progress: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    pacing: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl AsyncRead for FileFixture {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let size = buffer.remaining().min(self.length - self.offset);
+        if size == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(timer) = &mut self.pacing {
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let interval =
+                Duration::from_nanos((size as u64 * 1_000_000_000) / (8 * WINDOW as u64));
+            timer.as_mut().reset(tokio::time::Instant::now() + interval);
+        }
+        for (index, byte) in buffer.initialize_unfilled_to(size).iter_mut().enumerate() {
+            *byte = file_byte(self.offset + index);
+        }
+        buffer.advance(size);
+        self.offset += size;
+        self.progress.store(self.offset, Ordering::Relaxed);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for FileFixture {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn file_byte(index: usize) -> u8 {
+    (index % 251) as u8
+}
+
+fn item(position: u64, initial: bool) -> PositionedItem {
+    let value = json!({ "text": format!("item {position}") });
+    if initial {
+        PositionedItem::Snapshot { position, value }
+    } else {
+        PositionedItem::Delta { position, value }
+    }
+}
+
+impl ChannelStreamProvider for Fixture {
+    fn open<'a>(
+        &'a self,
+        caller: &'a Connection,
+        target: &'a ResolvedAddress,
+        capability: Capability,
+        query: &'a StreamQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<StreamSource, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!(caller.identity(), self.runtime.identity().owner());
+            assert!(matches!(target, ResolvedAddress::Project(path) if path == &self.root));
+            assert_eq!(capability, ATTACHMENTS);
+            match query {
+                StreamQuery::Bytes { object } => {
+                    let length = match object.as_str() {
+                        "file" | "paced-file" => FILE_LEN,
+                        "short" => 4096,
+                        _ => return Err(RuntimeError::AddressDenied),
+                    };
+                    Ok(StreamSource::bytes(
+                        FileFixture {
+                            offset: 0,
+                            length,
+                            progress: self.progressed.clone(),
+                            dropped: self.source_dropped.clone(),
+                            pacing: (object == "paced-file")
+                                .then(|| Box::pin(sleep(Duration::ZERO))),
+                        },
+                        Some(length as u64),
+                    ))
+                }
+                StreamQuery::Positioned { object, after } => match object.as_str() {
+                    "activity" => {
+                        let done = self.finished_file.clone();
+                        Ok(StreamSource::positioned(stream::unfold(
+                            (0, done),
+                            |(position, done)| async move {
+                                if position > 0 {
+                                    sleep(Duration::from_millis(20)).await;
+                                }
+                                if done.load(Ordering::Relaxed) {
+                                    return None;
+                                }
+                                Some((item(position, position == 0), (position + 1, done)))
+                            },
+                        )))
+                    }
+                    "gap" => {
+                        let items = if let Some(after) = after {
+                            vec![item(after + 2, false)]
+                        } else {
+                            vec![item(12, true), item(13, false)]
+                        };
+                        Ok(StreamSource::positioned(stream::iter(items)))
+                    }
+                    "resume" | "another-session" => {
+                        let start = after.map_or(12, |position| position + 1);
+                        Ok(StreamSource::positioned(stream::iter([item(
+                            start,
+                            after.is_none(),
+                        )])))
+                    }
+                    _ => Err(RuntimeError::AddressDenied),
+                },
+            }
+        })
+    }
+}
+
+async fn wait_until(condition: impl Fn() -> bool) {
+    timeout(Duration::from_secs(3), async {
+        while !condition() {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("expected connection resource state");
+}
+
+async fn short_call(
+    client: &ChannelClient,
+    address: &RequestAddress,
+    text: &str,
+) -> Result<Value, ChannelError> {
+    client
+        .call(
+            address.clone(),
+            "attachments_list",
+            object(json!({"branchPath": text})),
+        )
+        .await
+}
+
+async fn workload(
+    server_io: impl AsyncRead + AsyncWrite + Unpin,
+    client_io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    paced: bool,
+) {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let served = fixture.serve_resources(server_io, &connection);
+    let interactions = async {
+        let client = ChannelClient::connect(client_io, hello(SUPPORTED_GENERATIONS))
+            .await
+            .unwrap();
+        let address = fixture.target("served");
+        client
+            .set_signal_interest(address.clone(), ATTACHMENTS, true)
+            .await
+            .unwrap();
+        let file_name = if paced { "paced-file" } else { "file" };
+        let mut file = client
+            .open_bytes(address.clone(), ATTACHMENTS, file_name.into())
+            .await
+            .unwrap();
+        assert_eq!(file.length(), Some(FILE_LEN as u64));
+        let first = file.read_unconfirmed().await.unwrap().unwrap();
+        assert!(!first.0.is_empty());
+        let input_calls = AtomicUsize::new(0);
+        let saves = AtomicUsize::new(0);
+        let file_transfer = async {
+            wait_until(|| fixture.progressed.load(Ordering::Relaxed) >= WINDOW).await;
+            sleep(Duration::from_millis(500)).await;
+            assert_eq!(fixture.progressed.load(Ordering::Relaxed), WINDOW);
+            assert!(input_calls.load(Ordering::Relaxed) > 0);
+            assert!(saves.load(Ordering::Relaxed) > 0);
+            let mut offset = 0;
+            let mut sha = Sha256::new();
+            let mut delayed = FuturesUnordered::<BoxFuture<'_, ByteConfirmation>>::new();
+            let mut pending = Some(first);
+            loop {
+                if let Some((data, confirmation)) = pending.take() {
+                    sha.update(&data);
+                    offset += data.len();
+                    if paced {
+                        delayed.push(Box::pin(async move {
+                            sleep(Duration::from_millis(80)).await;
+                            confirmation
+                        }));
+                    } else {
+                        confirmation.confirm();
+                    }
+                }
+                tokio::select! {
+                    Some(confirmation) = delayed.next() => confirmation.confirm(),
+                    block = file.read_unconfirmed() => {
+                        match block.unwrap() {
+                            Some(chunk) => pending = Some(chunk),
+                            None => break,
+                        }
+                    }
+                }
+            }
+            assert_eq!(offset, FILE_LEN);
+            assert_eq!(
+                format!("{:x}", sha.finalize()),
+                "ac133d1cddbbf3141b9272ab8e4bd153fa3142187b11746db5df561fca4e0056"
+            );
+            drop(file);
+            fixture.finished_file.store(true, Ordering::Relaxed);
+        };
+        let input = async {
+            let mut clock = tokio::time::interval(Duration::from_millis(30));
+            let mut timings = Vec::new();
+            while !fixture.finished_file.load(Ordering::Relaxed) {
+                clock.tick().await;
+                let input = format!("input {}", timings.len());
+                let started = Instant::now();
+                assert_eq!(
+                    short_call(&client, &address, &input).await.unwrap()["generation"],
+                    input
+                );
+                timings.push(started.elapsed());
+                input_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            timings
+        };
+        let autosave = async {
+            let mut clock = tokio::time::interval(Duration::from_millis(150));
+            let mut timings = Vec::new();
+            while !fixture.finished_file.load(Ordering::Relaxed) {
+                clock.tick().await;
+                let body = format!("save {} {}", timings.len(), "x".repeat(2 * 1024));
+                let started = Instant::now();
+                assert_eq!(
+                    short_call(&client, &address, &body).await.unwrap()["generation"],
+                    body
+                );
+                timings.push(started.elapsed());
+                saves.fetch_add(1, Ordering::Relaxed);
+            }
+            timings
+        };
+        let collection = async {
+            let started = Instant::now();
+            let collection = short_call(&client, &address, "collection").await.unwrap();
+            let rows = collection["items"].as_array().unwrap();
+            assert_eq!(rows.len(), 6000);
+            for (index, item) in rows.iter().enumerate() {
+                assert_eq!(item["key"], index.to_string());
+            }
+            started.elapsed()
+        };
+        let large_roundtrip = async {
+            let large = "X♥".repeat(20_000);
+            assert_eq!(
+                short_call(&client, &address, &large).await.unwrap()["generation"],
+                large
+            );
+        };
+        let activity = async {
+            let mut stream = client
+                .follow(address.clone(), ATTACHMENTS, "activity".into(), None)
+                .await
+                .unwrap();
+            let mut expected = 0;
+            while let Some(event) = stream.next().await.unwrap() {
+                let position = match event {
+                    PositionedItem::Snapshot { position, .. } if expected == 0 => position,
+                    PositionedItem::Delta { position, .. } if expected > 0 => position,
+                    event => panic!("unexpected activity {event:?}"),
+                };
+                assert_eq!(position, expected);
+                expected += 1;
+            }
+            assert!(expected >= 2);
+            expected
+        };
+        let signals = async {
+            let snapshot = short_call(&client, &address, "snapshot");
+            let update = async {
+                fixture.read_snapshot.notified().await;
+                fs::write(fixture.root.join("generation"), "changed-after-snapshot").unwrap();
+                fixture.publish();
+                fixture.return_snapshot.notify_one();
+            };
+            let (snapshot, ()) = tokio::join!(snapshot, update);
+            assert_eq!(snapshot.unwrap()["generation"], "from-host");
+            assert!(matches!(
+                client.next_signal().await.unwrap(),
+                SignalNotification::Changed {
+                    address: actual,
+                    name,
+                    evidence: Value::Null,
+                } if actual == address && name == "attachments:invalidated"
+            ));
+            assert_eq!(
+                client
+                    .call(address.clone(), "attachments_list", Map::new())
+                    .await
+                    .unwrap()["generation"],
+                "changed-after-snapshot"
+            );
+        };
+        let started = Instant::now();
+        let ((), input_times, save_times, collection, (), activity, ()) = tokio::join!(
+            file_transfer,
+            input,
+            autosave,
+            collection,
+            large_roundtrip,
+            activity,
+            signals
+        );
+        let p95 = |mut timings: Vec<Duration>| {
+            timings.sort();
+            timings[(timings.len() * 95).div_ceil(100) - 1]
+        };
+        eprintln!(
+            "50 MB paced={paced}, elapsed {:?}, collection {collection:?}, activity {activity}, input p95 {:?}, save p95 {:?}",
+            started.elapsed(),
+            p95(input_times),
+            p95(save_times),
+        );
+        client.close().await.unwrap();
+    };
+    let (served, ()) = timeout(Duration::from_secs(40), async {
+        tokio::join!(served, interactions)
+    })
+    .await
+    .expect("multiplexed file and requests must finish");
+    served.unwrap();
+    assert_eq!(fixture.source_dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.signals.connection_count(), 0);
+}
+
+#[tokio::test]
+async fn paused_fifty_megabyte_transfer_does_not_delay_other_work() {
+    let (server, client) = duplex(16 * 1024);
+    workload(BufStream::new(server), BufStream::new(client), false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_load_crosses_raw_child_stdio_pipes() {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let mut to_server = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut to_client = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let server = tokio::io::join(
+        to_server.stdout.take().unwrap(),
+        to_client.stdin.take().unwrap(),
+    );
+    let client = tokio::io::join(
+        to_client.stdout.take().unwrap(),
+        to_server.stdin.take().unwrap(),
+    );
+    workload(server, client, true).await;
+    assert!(to_server.wait().await.unwrap().success());
+    assert!(to_client.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn resume_is_scoped_to_instance_and_a_position_gap_gets_a_snapshot() {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let (server, io) = duplex(127);
+    let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
+        let client = ChannelClient::connect(io, hello(SUPPORTED_GENERATIONS))
+            .await
+            .unwrap();
+        let address = fixture.target("served");
+        let saved = ResumePosition {
+            instance_id: client.hello().instance_id,
+            position: 8,
+            address: address.clone(),
+            capability: ATTACHMENTS,
+            object: "resume".into(),
+        };
+        let mut replay = client
+            .follow(
+                address.clone(),
+                ATTACHMENTS,
+                "resume".into(),
+                Some(saved.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            replay.next().await.unwrap(),
+            Some(PositionedItem::Delta { position: 9, .. })
+        ));
+        assert_eq!(replay.resume_position().unwrap().position, 9);
+        drop(replay);
+        let mut different = client
+            .follow(
+                address.clone(),
+                ATTACHMENTS,
+                "another-session".into(),
+                Some(saved.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            different.next().await.unwrap(),
+            Some(PositionedItem::Snapshot { position: 12, .. })
+        ));
+        drop(different);
+        let mut gap = client
+            .follow(
+                address.clone(),
+                ATTACHMENTS,
+                "gap".into(),
+                Some(ResumePosition {
+                    object: "gap".into(),
+                    ..saved.clone()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            gap.next().await.unwrap(),
+            Some(PositionedItem::Snapshot { position: 12, .. })
+        ));
+        assert!(matches!(
+            gap.next().await.unwrap(),
+            Some(PositionedItem::Delta { position: 13, .. })
+        ));
+        drop(gap);
+        let obsolete = ResumePosition {
+            instance_id: Uuid::new_v4(),
+            ..saved
+        };
+        let mut restarted = client
+            .follow(address, ATTACHMENTS, "resume".into(), Some(obsolete))
+            .await
+            .unwrap();
+        assert!(matches!(
+            restarted.next().await.unwrap(),
+            Some(PositionedItem::Snapshot { position: 12, .. })
+        ));
+        assert!(restarted.next().await.unwrap().is_none());
+        drop(restarted);
+        client.close().await.unwrap();
+    });
+    served.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_reports_the_request_outcome_and_retires_stream_and_interest_owners() {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let (server, io) = duplex(211);
+    let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
+        let client = ChannelClient::connect(io, hello(SUPPORTED_GENERATIONS))
+            .await
+            .unwrap();
+        let address = fixture.target("served");
+        client
+            .set_signal_interest(address.clone(), ATTACHMENTS, true)
+            .await
+            .unwrap();
+        assert_eq!(fixture.signals.connection_count(), 1);
+        let cancelled = client
+            .call_cancellable(
+                address.clone(),
+                "attachments_list",
+                object(json!({"branchPath": "blocked"})),
+                fixture.started_call.notified(),
+            )
+            .await;
+        assert!(matches!(cancelled, Err(ChannelError::Cancelled)));
+        assert_eq!(fixture.dropped_call.load(Ordering::Relaxed), 1);
+        let mut file = client
+            .open_bytes(address.clone(), ATTACHMENTS, "file".into())
+            .await
+            .unwrap();
+        assert!(file.read().await.unwrap().is_some());
+        drop(file);
+        wait_until(|| fixture.source_dropped.load(Ordering::Relaxed) == 1).await;
+        assert_eq!(
+            short_call(&client, &address, "still-connected")
+                .await
+                .unwrap()["generation"],
+            "still-connected"
+        );
+        let unconsumed = client
+            .open_bytes(address, ATTACHMENTS, "file".into())
+            .await
+            .unwrap();
+        drop(client);
+        wait_until(|| fixture.source_dropped.load(Ordering::Relaxed) == 2).await;
+        drop(unconsumed);
+    });
+    assert!(matches!(
+        served,
+        Ok(()) | Err(ChannelError::Frame(FrameError::Truncated))
+    ));
+    assert_eq!(fixture.signals.connection_count(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_stream_announcements_are_ordered_and_reusable() {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let (server, io) = duplex(47);
+    let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
+        let client = ChannelClient::connect(io, hello(SUPPORTED_GENERATIONS))
+            .await
+            .unwrap();
+        let address = fixture.target("served");
+        for _ in 0..3 {
+            let read = || async {
+                let mut file = client
+                    .open_bytes(address.clone(), ATTACHMENTS, "short".into())
+                    .await
+                    .unwrap();
+                let mut received = 0;
+                while let Some(chunk) = file.read().await.unwrap() {
+                    received += chunk.len();
+                }
+                assert_eq!(received, 4096);
+            };
+            tokio::join!(read(), read(), read());
+        }
+        client.close().await.unwrap();
+    });
+    served.unwrap();
+    assert_eq!(fixture.source_dropped.load(Ordering::Relaxed), 9);
+}
+
+#[tokio::test]
+async fn a_foreign_or_unserved_scope_cannot_install_interest_or_open_a_stream() {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let (server, io) = duplex(89);
+    let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
+        let client = ChannelClient::connect(io, hello(SUPPORTED_GENERATIONS))
+            .await
+            .unwrap();
+        for address in [
+            fixture.target("other"),
+            RequestAddress::Project {
+                project: ProjectAddress {
+                    machine_id: Uuid::new_v4(),
+                    project_id: "served".into(),
+                },
+            },
+        ] {
+            assert!(matches!(
+                client
+                    .set_signal_interest(address.clone(), ATTACHMENTS, true)
+                    .await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+            assert!(matches!(
+                client.open_bytes(address, ATTACHMENTS, "file".into()).await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+        }
+        assert!(matches!(
+            client
+                .set_signal_interest(fixture.target("served"), Capability::Pages, true)
+                .await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
+    });
+    served.unwrap();
+    assert_eq!(fixture.progressed.load(Ordering::Relaxed), 0);
+    fixture.assert_no_dispatch();
+}
+
+async fn raw_hello(io: &mut DuplexStream) {
+    write_control(io, &ClientMessage::Hello(hello(SUPPORTED_GENERATIONS)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_control(io).await,
+        Ok(Some(ServerMessage::Welcome(_)))
+    ));
+}
+
+#[tokio::test]
+async fn wrong_block_offset_fails_the_connection_without_invoking_the_owner() {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let (server, mut io) = duplex(211);
+    let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
+        raw_hello(&mut io).await;
+        write_control(
+            &mut io,
+            &ClientMessage::StreamedRequest {
+                id: 1,
+                address: fixture.target("served"),
+                operation: "attachments_list".into(),
+                transfer: super::flow::Transfer {
+                    stream_id: 1,
+                    length: 90,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let credit: Value = read_control(&mut io).await.unwrap().unwrap();
+        assert_eq!(
+            credit,
+            json!({ "type": "stream_credit", "stream_id": 1, "consumed": 0 })
+        );
+        write_frame(
+            &mut io,
+            &Frame::Binary {
+                stream_id: 1,
+                offset: 1,
+                payload: vec![255],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(read_frame(&mut io).await.unwrap().is_none());
+    });
+    assert!(matches!(served, Err(ChannelError::InvalidFlow)));
+    fixture.assert_no_dispatch();
+}
+
+#[tokio::test]
+async fn repeated_credit_does_not_extend_the_window_and_unsent_bytes_cannot_be_acknowledged() {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let (server, mut io) = duplex(16 * 1024);
+    let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
+        raw_hello(&mut io).await;
+        write_control(
+            &mut io,
+            &ClientMessage::OpenStream {
+                id: 1,
+                address: fixture.target("served"),
+                capability: ATTACHMENTS,
+                query: StreamQuery::Bytes {
+                    object: "file".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let reply: ServerMessage = read_control(&mut io).await.unwrap().unwrap();
+        let ServerMessage::Reply {
+            outcome: Reply::Stream { stream_id, .. },
+            ..
+        } = reply
+        else {
+            panic!("file stream")
+        };
+        let credit = json!({ "type": "stream_credit", "stream_id": stream_id, "consumed": 0 });
+        write_control(&mut io, &credit).await.unwrap();
+        write_control(&mut io, &credit).await.unwrap();
+        let mut received = 0;
+        while received < WINDOW {
+            let Some(Frame::Binary {
+                stream_id: stream,
+                offset,
+                payload,
+            }) = read_frame(&mut io).await.unwrap()
+            else {
+                panic!("binary frame");
+            };
+            assert_eq!(stream, stream_id);
+            assert_eq!(offset, received as u64);
+            received += payload.len();
+        }
+        assert_eq!(received, WINDOW);
+        write_control(&mut io, &credit).await.unwrap();
+        // An inline control can still be sent and answered with the full
+        // file window withheld and the duplicate acknowledgement in flight.
+        write_control(
+            &mut io,
+            &ClientMessage::Request {
+                id: 2,
+                address: fixture.target("served"),
+                operation: "attachments_list".into(),
+                params: Map::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut io).await.unwrap(),
+            Some(ServerMessage::Reply {
+                id: 2,
+                outcome: Reply::Ok { .. }
+            }),
+        ));
+        assert_eq!(fixture.progressed.load(Ordering::Relaxed), WINDOW);
+        write_control(
+            &mut io,
+            &json!({
+                "type": "stream_credit",
+                "stream_id": stream_id,
+                "consumed": WINDOW + 1,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(read_frame(&mut io).await.unwrap().is_none());
+    });
+    assert!(matches!(served, Err(ChannelError::InvalidFlow)));
+    assert_eq!(fixture.source_dropped.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_slow_signal_sink_coalesces_overflow_to_one_refresh() {
+    let queue = super::events::SignalQueue::default();
+    for sequence in 0..100 {
+        queue.push(SignalNotification::Changed {
+            address: RequestAddress::Host,
+            name: "changed".into(),
+            evidence: json!(sequence),
+        });
+    }
+    assert!(matches!(queue.next().await, SignalNotification::Refresh));
+    assert!(
+        timeout(Duration::from_millis(20), queue.next())
+            .await
+            .is_err()
     );
 }

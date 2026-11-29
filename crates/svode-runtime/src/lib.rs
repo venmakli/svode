@@ -143,6 +143,7 @@ pub enum RuntimeError {
     CapabilityUnavailable,
     AddressDenied,
     ControlMessageTooLarge,
+    TransportBusy,
     ResponseEncoding { message: String },
 }
 

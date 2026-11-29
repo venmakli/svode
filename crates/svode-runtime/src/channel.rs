@@ -1,7 +1,13 @@
 //! Generation 1 handshake and registry calls over the runtime byte channel.
 
+mod client;
+mod events;
+mod flow;
 mod messages;
+mod positioned;
+mod server;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,14 +17,26 @@ use svode_core::page::resolve_space_target;
 use svode_core::project::registry::RegistryEntry;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
-use crate::framing::{Frame, FrameError, read_frame, write_frame};
+use crate::framing::{Frame, FrameError, MAX_PAYLOAD_LEN, read_frame, write_frame};
 use crate::identity::RuntimeHost;
-use crate::registry::Invocation;
-use crate::{Address, ChannelRegistry, Connection, RuntimeError, Scope};
+use crate::signals::SignalScope;
+use crate::{Address, Connection, RuntimeError, Scope};
 
+pub use client::ChannelClient;
+pub use events::SignalNotification;
+pub use flow::{ByteConfirmation, ByteStream, StreamEnd};
+use flow::{Link, Writer};
+use messages::ServerMessage;
 pub use messages::{ClientClass, ClientHello, Generations, Rejection, RequestAddress, ServerHello};
-use messages::{ClientMessage, Reply, ServerMessage};
+#[cfg(test)]
+use messages::{ClientMessage, Reply};
+pub use positioned::{
+    ChannelStreamProvider, PositionedItem, PositionedStream, ResumePosition, StreamQuery,
+    StreamSource,
+};
+pub use server::{ChannelResources, serve_channel};
 
 pub const GENERATION: u16 = 1;
 pub const SUPPORTED_GENERATIONS: Generations = Generations {
@@ -40,177 +58,58 @@ pub enum ChannelError {
     RequestIdsExhausted,
     #[error("runtime refused the handshake or message: {0:?}")]
     Rejected(Rejection),
+    #[error("runtime transfer exceeds the connection's resource limits")]
+    TransferLimit,
+    #[error("invalid runtime stream offset, credit, or lifecycle")]
+    InvalidFlow,
+    #[error("runtime stream ended with {0:?}")]
+    StreamClosed(StreamEnd),
+    #[error("runtime request was cancelled")]
+    Cancelled,
+    #[error("runtime stream has a position gap")]
+    PositionGap,
     #[error("runtime operation failed: {0:?}")]
     Operation(RuntimeError),
 }
 
-/// The client uses one channel from hello through registry replies.
-pub struct ChannelClient<S> {
-    io: Option<S>,
-    hello: ServerHello,
-    next_id: u64,
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> ChannelClient<S> {
-    pub async fn connect(mut io: S, hello: ClientHello) -> Result<Self, ChannelError> {
-        let generations = hello.generations;
-        write_control(&mut io, &ClientMessage::Hello(hello)).await?;
-        match read_control(&mut io).await?.ok_or(ChannelError::Closed)? {
-            ServerMessage::Welcome(hello)
-                if hello.generation == GENERATION && generations.includes(hello.generation) =>
-            {
-                Ok(Self {
-                    io: Some(io),
-                    hello,
-                    next_id: 1,
-                })
-            }
-            ServerMessage::Rejected { error } => Err(ChannelError::Rejected(error)),
-            _ => Err(ChannelError::InvalidMessage),
+async fn run_link<S, F, Fut>(
+    io: S,
+    link: &Arc<Link>,
+    writer: Writer,
+    signals: &events::SignalQueue,
+    dispatch: F,
+) -> Result<(), ChannelError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(mpsc::Receiver<Frame>) -> Fut,
+    Fut: Future<Output = Result<(), ChannelError>>,
+{
+    let (mut input, output) = tokio::io::split(io);
+    let (received, inbox) = mpsc::channel(32);
+    let reader = async {
+        while let Some(frame) = read_frame(&mut input).await? {
+            received
+                .send(frame)
+                .await
+                .map_err(|_| ChannelError::Closed)?;
         }
-    }
-
-    pub fn hello(&self) -> &ServerHello {
-        &self.hello
-    }
-
-    pub async fn call(
-        &mut self,
-        address: RequestAddress,
-        operation: impl Into<String>,
-        params: Map<String, Value>,
-    ) -> Result<Value, ChannelError> {
-        let id = self.next_id;
-        self.next_id = id.checked_add(1).ok_or(ChannelError::RequestIdsExhausted)?;
-        let mut io = self.io.take().ok_or(ChannelError::Closed)?;
-        let request = ClientMessage::Request {
-            id,
-            address,
-            operation: operation.into(),
-            params,
-        };
-        match write_control(&mut io, &request).await {
-            Ok(()) => {}
-            Err(error @ ChannelError::Frame(FrameError::JsonTooLarge)) => {
-                self.io = Some(io);
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        }
-        match read_control(&mut io).await?.ok_or(ChannelError::Closed)? {
-            ServerMessage::Reply {
-                id: reply_id,
-                outcome,
-            } if id == reply_id => {
-                self.io = Some(io);
-                outcome.into_result().map_err(ChannelError::Operation)
-            }
-            ServerMessage::Rejected { error } => Err(ChannelError::Rejected(error)),
-            ServerMessage::Reply { .. } => Err(ChannelError::UnexpectedReply),
-            ServerMessage::Welcome(_) => Err(ChannelError::InvalidMessage),
-        }
-    }
-}
-
-/// Run one accepted connection. The transport adapter establishes the peer's
-/// identity, projection and serving policy before passing the stream here.
-pub async fn serve_channel(
-    mut io: impl AsyncRead + AsyncWrite + Unpin,
-    runtime: &Arc<RuntimeHost>,
-    connection: &Connection,
-    registry: &ChannelRegistry<'_>,
-    build: &str,
-    may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
-) -> Result<(), ChannelError> {
-    let hello = match read_control(&mut io).await {
-        Ok(None) => return Ok(()),
-        Ok(Some(ClientMessage::Hello(hello))) => hello,
-        Ok(Some(ClientMessage::Request { .. })) => {
-            return reject(&mut io, Rejection::HandshakeRequired).await;
-        }
-        Err(ChannelError::InvalidMessage) => {
-            return reject(&mut io, Rejection::InvalidMessage).await;
-        }
-        Err(error) => return Err(error),
+        drop(received);
+        Ok::<_, ChannelError>(())
     };
-
-    if hello.generations.min > hello.generations.max {
-        return reject(&mut io, Rejection::InvalidGenerations).await;
-    }
-    if !hello.generations.includes(GENERATION) {
-        return reject(
-            &mut io,
-            Rejection::IncompatibleGenerations {
-                client: hello.generations,
-                runtime: SUPPORTED_GENERATIONS,
-            },
-        )
-        .await;
-    }
-
-    tracing::debug!(
-        client = ?hello.client_class,
-        build = ?hello.build,
-        generation = GENERATION,
-        "runtime byte channel negotiated"
-    );
-    let runtime_identity = runtime.identity();
-    let welcome = ServerMessage::Welcome(ServerHello {
-        generation: GENERATION,
-        machine: runtime_identity.machine.clone(),
-        instance_id: runtime_identity.instance_id,
-        build: build.to_owned(),
-        capabilities: registry.capabilities(connection),
-        projection: connection.projection(),
-        caller: connection.identity(),
-    });
-    write_control(&mut io, &welcome).await?;
-    loop {
-        let (id, address, operation, params) = match read_control(&mut io).await {
-            Ok(None) => return Ok(()),
-            Ok(Some(ClientMessage::Request {
-                id,
-                address,
-                operation,
-                params,
-            })) => (id, address, operation, params),
-            Ok(Some(ClientMessage::Hello(_))) | Err(ChannelError::InvalidMessage) => {
-                return reject(&mut io, Rejection::InvalidMessage).await;
+    let read_and_dispatch = async {
+        let dispatcher = dispatch(inbox);
+        tokio::pin!(reader, dispatcher);
+        tokio::select! {
+            result = &mut dispatcher => result,
+            result = &mut reader => {
+                result?;
+                dispatcher.await
             }
-            Err(error) => return Err(error),
-        };
-
-        let result = async {
-            let (scope, group) = registry.admit(connection, &operation)?;
-            let address = address
-                .resolve(scope, runtime, connection, &may_serve)
-                .await?;
-            let result =
-                (group.dispatch)(&operation, Invocation::Channel { params, address }).await?;
-            serde_json::from_str(&result).map_err(|error| RuntimeError::ResponseEncoding {
-                message: error.to_string(),
-            })
         }
-        .await;
-        let reply = ServerMessage::Reply {
-            id,
-            outcome: Reply::from_result(result),
-        };
-        match write_control(&mut io, &reply).await {
-            Err(ChannelError::Frame(FrameError::JsonTooLarge)) => {
-                write_control(
-                    &mut io,
-                    &ServerMessage::Reply {
-                        id,
-                        outcome: Reply::Error {
-                            error: RuntimeError::ControlMessageTooLarge,
-                        },
-                    },
-                )
-                .await?;
-            }
-            result => result?,
-        }
+    };
+    tokio::select! {
+        result = read_and_dispatch => result,
+        result = writer.run(output, link, signals) => result,
     }
 }
 
@@ -223,9 +122,7 @@ async fn read_control<T: DeserializeOwned>(
 ) -> Result<Option<T>, ChannelError> {
     match read_frame(io).await? {
         None => Ok(None),
-        Some(Frame::Json(object)) => serde_json::from_value(Value::Object(object))
-            .map(Some)
-            .map_err(|_| ChannelError::InvalidMessage),
+        Some(Frame::Json(object)) => decode(object).map(Some),
         Some(Frame::Binary { .. }) => Err(ChannelError::InvalidMessage),
     }
 }
@@ -234,21 +131,54 @@ async fn write_control(
     io: &mut (impl AsyncWrite + Unpin),
     message: &impl Serialize,
 ) -> Result<(), ChannelError> {
-    let Value::Object(object) = serde_json::to_value(message).map_err(FrameError::Json)? else {
-        return Err(ChannelError::InvalidMessage);
-    };
-    write_frame(io, &Frame::Json(object)).await?;
+    write_frame(io, &control_frame(message)?).await?;
     io.flush().await.map_err(FrameError::Io)?;
     Ok(())
 }
 
-pub(crate) enum ResolvedAddress {
+fn decode<T: DeserializeOwned>(object: Map<String, Value>) -> Result<T, ChannelError> {
+    serde_json::from_value(Value::Object(object)).map_err(|_| ChannelError::InvalidMessage)
+}
+
+fn control_frame(message: &impl Serialize) -> Result<Frame, ChannelError> {
+    match serde_json::to_value(message).map_err(FrameError::Json)? {
+        Value::Object(object) => Ok(Frame::Json(object)),
+        _ => Err(ChannelError::InvalidMessage),
+    }
+}
+
+fn fits_control(frame: &Frame) -> Result<bool, ChannelError> {
+    let Frame::Json(object) = frame else {
+        return Err(ChannelError::InvalidMessage);
+    };
+    Ok(serde_json::to_vec(object).map_err(FrameError::Json)?.len() <= MAX_PAYLOAD_LEN)
+}
+
+/// Drop all connection-owned transport resources, including if the host
+/// cancels its connection task.
+struct CloseLink(Arc<Link>);
+
+impl Drop for CloseLink {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+pub enum ResolvedAddress {
     Host,
     Project(PathBuf),
     Space { project: PathBuf, space: PathBuf },
 }
 
 impl RequestAddress {
+    fn scope(&self) -> Scope {
+        match self {
+            Self::Host => Scope::Host,
+            Self::Project { .. } => Scope::Project,
+            Self::Space { .. } => Scope::Space,
+        }
+    }
+
     async fn resolve(
         &self,
         scope: Scope,
@@ -291,6 +221,24 @@ impl RequestAddress {
 }
 
 impl ResolvedAddress {
+    fn signal_scope(&self) -> Result<SignalScope, RuntimeError> {
+        let as_string = |path: &Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or(RuntimeError::AddressDenied)
+        };
+        match self {
+            Self::Host => Ok(SignalScope::Host),
+            Self::Project(project) => Ok(SignalScope::Project {
+                project: as_string(project)?,
+            }),
+            Self::Space { project, space } => Ok(SignalScope::Space {
+                project: as_string(project)?,
+                space: as_string(space)?,
+            }),
+        }
+    }
+
     pub(crate) fn project_path(&self) -> Result<Value, RuntimeError> {
         let path = match self {
             Self::Project(path) | Self::Space { project: path, .. } => path,

@@ -5351,6 +5351,7 @@ name = "svode-runtime"
 version = "0.0.1"
 dependencies = [
  "chrono",
+ "futures-util",
  "indexmap 2.13.0",
  "jsonc-parser",
  "md-5",
@@ -5358,6 +5359,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "svode-agents",
  "svode-connect",

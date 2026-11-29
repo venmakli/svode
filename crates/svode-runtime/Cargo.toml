@@ -6,6 +6,7 @@ description = "Operation registry and client contract for Svode runtimes."
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 indexmap = { version = "2.13", features = ["serde"] }
 jsonc-parser = { version = "0.34", features = ["serde"] }
 md-5 = "0.11"
@@ -20,7 +21,7 @@ svode-core = { path = "../svode-core" }
 svode-tools = { path = "../svode-tools" }
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = "0.1"
 url = "2.5.8"
 uuid = { version = "1", features = ["serde"] }
@@ -29,6 +30,7 @@ uuid = { version = "1", features = ["serde"] }
 test-support = ["tokio/rt-multi-thread"]
 
 [dev-dependencies]
+sha2 = "0.10"
 svode-testkit = { path = "../svode-testkit" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }
