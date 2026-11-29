@@ -9,7 +9,12 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use svode_core::git::GitError;
 use svode_core::git::autocommit::AutocommitService;
+use svode_core::git::cli::GitCli;
+use svode_core::git::flow::{ParentPublication, SyncReport};
+use svode_core::git::host::{GitHost, HostFuture};
+use svode_core::git::operations::SharedError;
 use svode_core::git::policy::{GitUserPolicy, write_user_policy};
 use svode_core::git::state::GitRuntime;
 use svode_core::git::versions::MessageLanguage;
@@ -19,8 +24,6 @@ use svode_core::project::space::{SpaceCreate, create};
 use svode_core::storage::config::SpaceGitType;
 
 use super::*;
-use crate::git::auto_versions::QuietHost;
-use crate::index::update::test_update_state;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -43,9 +46,7 @@ struct Project {
     root: PathBuf,
     runtime: Arc<GitRuntime>,
     host: Arc<QuietHost>,
-    index: IndexState,
-    routines: RoutineStoreState,
-    project_runtime: ProjectRuntimeState,
+    project_runtime: ProjectRuntime,
 }
 
 /// The window effects a reconciliation asked for, recorded instead of done.
@@ -58,13 +59,13 @@ struct Recorded {
     commits: Mutex<Vec<PathBuf>>,
 }
 
-impl SpacesEffects for Recorded {
+impl ProjectHost for Recorded {
+    async fn repair_project(&self, _project: &Path) {}
+
+    async fn release_index_keys(&self, _keys: Vec<IndexKey>) {}
+
     async fn repair_scope(&self, _project: &Path, dir: &Path) {
         self.repaired.lock().unwrap().push(dir.to_path_buf());
-    }
-
-    fn rebuild(&self, key: IndexKey) {
-        self.rebuilt.lock().unwrap().push(key);
     }
 
     async fn space_unready(&self, key: IndexKey) {
@@ -136,18 +137,16 @@ impl Project {
             root,
             runtime: Arc::new(GitRuntime::new()),
             host: Arc::new(QuietHost),
-            index: IndexState::new(),
-            routines: RoutineStoreState::new(),
-            project_runtime: ProjectRuntimeState::new(),
+            project_runtime: ProjectRuntime::default(),
         }
     }
 
     async fn open(&self) {
-        self.index.open_project(&self.root).await.unwrap();
-        self.routines
-            .reconcile_project(&self.index, &self.root)
+        self.project_runtime
+            .open_project(&Recorded::default(), &self.root)
             .await
             .unwrap();
+        self.project_runtime.await_index_tasks().await;
     }
 
     /// A Space created the way another process creates it: the core
@@ -177,7 +176,7 @@ impl Project {
         let effects = Recorded::default();
         let change = self
             .project_runtime
-            .pick_up_spaces_with(&self.index, &self.routines, &self.root, &effects)
+            .reconcile_spaces(&effects, &self.root, true)
             .await
             .unwrap();
         self.rebuild(&effects).await;
@@ -190,7 +189,7 @@ impl Project {
         let effects = Recorded::default();
         let change = self
             .project_runtime
-            .reconcile_spaces_with(&self.index, &self.routines, &self.root, &effects)
+            .reconcile_spaces(&effects, &self.root, false)
             .await
             .unwrap();
         self.rebuild(&effects).await;
@@ -198,12 +197,8 @@ impl Project {
     }
 
     async fn rebuild(&self, effects: &Recorded) {
-        for key in effects.rebuilt() {
-            test_update_state()
-                .run_full_reindex(&self.index, &key)
-                .await
-                .unwrap();
-        }
+        let rebuilt = self.project_runtime.await_index_tasks().await;
+        *effects.rebuilt.lock().unwrap() = rebuilt;
     }
 
     fn service(&self) -> AutocommitService {
@@ -222,7 +217,12 @@ impl Project {
     }
 
     async fn pages(&self, key: &IndexKey) -> Vec<String> {
-        let pool = self.index.core.existing_pool(key).await.unwrap();
+        let pool = self
+            .project_runtime
+            .index()
+            .existing_pool(key)
+            .await
+            .unwrap();
         sqlx::query_scalar("SELECT file_path FROM pages ORDER BY file_path")
             .fetch_all(&pool)
             .await
@@ -230,7 +230,11 @@ impl Project {
     }
 
     async fn routine_keys(&self) -> Vec<IndexKey> {
-        let mut keys = self.routines.core().open_keys_for_project(&self.root).await;
+        let mut keys = self
+            .project_runtime
+            .routines()
+            .open_keys_for_project(&self.root)
+            .await;
         keys.sort_by_key(|key| format!("{key:?}"));
         keys
     }
@@ -296,8 +300,9 @@ async fn spaces_another_process_adds_open_their_pools_and_leave_the_root_index()
     // `SpaceRef` is seen.
     let inline = project.create("ext-inline", SpaceGitType::Inline).await;
     std::fs::write(project.root.join("ext-inline/probe.md"), "# Probe\n").unwrap();
-    test_update_state()
-        .run_full_reindex(&project.index, &project.root_key())
+    project
+        .project_runtime
+        .repair_space(&project.root_key())
         .await
         .unwrap();
     assert!(
@@ -332,8 +337,8 @@ async fn spaces_another_process_adds_open_their_pools_and_leave_the_root_index()
     for id in [&inline, &independent, &submodule] {
         assert!(
             project
-                .index
-                .core
+                .project_runtime
+                .index()
                 .existing_pool(&project.key(id))
                 .await
                 .is_some()
@@ -402,8 +407,8 @@ async fn a_removed_space_ref_closes_its_pools_and_an_unreadable_config_keeps_the
     project.open().await;
     assert!(
         project
-            .index
-            .core
+            .project_runtime
+            .index()
             .existing_pool(&project.key(&gone))
             .await
             .is_some()
@@ -430,8 +435,8 @@ async fn a_removed_space_ref_closes_its_pools_and_an_unreadable_config_keeps_the
     assert_eq!(effects.commit_requests(), 0);
     assert!(
         project
-            .index
-            .core
+            .project_runtime
+            .index()
             .existing_pool(&project.key(&gone))
             .await
             .is_none()
@@ -458,8 +463,8 @@ async fn a_removed_space_ref_closes_its_pools_and_an_unreadable_config_keeps_the
     assert_eq!(*effects.unready.lock().unwrap(), [project.key(&lost)]);
     assert!(
         project
-            .index
-            .core
+            .project_runtime
+            .index()
             .existing_pool(&project.key(&lost))
             .await
             .is_none()
@@ -467,29 +472,47 @@ async fn a_removed_space_ref_closes_its_pools_and_an_unreadable_config_keeps_the
     assert!(!project.routine_keys().await.contains(&project.key(&lost)));
 
     // A config in the middle of a merge closes nothing.
-    std::fs::write(
-        project.root.join(".svode/config.json"),
-        "<<<<<<< ours\n{\"name\":\"Root\"}\n=======\n",
-    )
-    .unwrap();
+    let config_path = project.root.join(".svode/config.json");
+    let good_config = std::fs::read(&config_path).unwrap();
+    std::fs::write(&config_path, "<<<<<<< ours\n{\"name\":\"Root\"}\n=======\n").unwrap();
     let effects = Recorded::default();
     assert!(
         project
             .project_runtime
-            .pick_up_spaces_with(&project.index, &project.routines, &project.root, &effects)
+            .reconcile_spaces(&effects, &project.root, true)
             .await
             .is_err()
     );
     assert!(effects.events().is_empty() && effects.rebuilt().is_empty());
     assert!(
         project
-            .index
-            .core
+            .project_runtime
+            .index()
             .existing_pool(&project.key(&kept))
             .await
             .is_some()
     );
     assert!(project.routine_keys().await.contains(&project.key(&kept)));
+
+    std::fs::write(config_path, good_config).unwrap();
+    project.create("after-pull", SpaceGitType::Inline).await;
+    project
+        .project_runtime
+        .refresh_after_root_pull(&effects, &project.root)
+        .await
+        .unwrap();
+    project.rebuild(&effects).await;
+    assert_eq!(effects.events().len(), 1);
+    assert_eq!(effects.events()[0].0, "space:added");
+    assert!(
+        project
+            .project_runtime
+            .index()
+            .spaces_change(&project.root)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -576,8 +599,8 @@ async fn a_space_created_through_the_bridge_capability_is_followed_like_the_wind
     assert_eq!(effects.events(), [("space:added".to_string(), id.clone())]);
     assert!(
         project
-            .index
-            .core
+            .project_runtime
+            .index()
             .existing_pool(&project.key(&id))
             .await
             .is_some()
@@ -665,7 +688,8 @@ async fn a_space_created_while_the_project_was_closed_commits_at_opening_before_
     project.open().await;
     assert!(
         project
-            .index
+            .project_runtime
+            .index()
             .spaces_change(&project.root)
             .await
             .unwrap()
@@ -706,4 +730,135 @@ async fn a_space_created_while_the_project_was_closed_commits_at_opening_before_
             .committed("HEAD~1")
             .contains(&"ext/page.md".to_string())
     );
+}
+
+#[tokio::test]
+async fn short_read_finishes_during_handover_and_other_project_keeps_its_stores() {
+    let first = Project::new(GitUserPolicy::default()).await;
+    let second = Project::new(GitUserPolicy::default()).await;
+    let runtime = &first.project_runtime;
+    let effects = Recorded::default();
+    let lease = runtime
+        .sessions()
+        .get_or_create(&first.root, runtime.index())
+        .await
+        .unwrap();
+    lease.open_project(&first.root).await.unwrap();
+    let first_key = first.root_key();
+    lease
+        .prepare_index(std::slice::from_ref(&first_key))
+        .await
+        .unwrap();
+    let short_pool = lease.index().existing_pool(&first_key).await.unwrap();
+
+    let open = runtime.open_project(&effects, &first.root);
+    let finish_read = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.index().is_project_open(&first.root).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the served cache is registered before the short lease ends");
+        assert!(!short_pool.is_closed());
+        assert!(
+            runtime
+                .sessions()
+                .get_or_create(&first.root, runtime.index())
+                .await
+                .is_none()
+        );
+        runtime.open_project(&effects, &second.root).await.unwrap();
+        let page = sqlx::query_scalar::<_, String>(
+            "SELECT file_path FROM pages WHERE file_path = 'note.md'",
+        )
+        .fetch_one(&short_pool)
+        .await
+        .unwrap();
+        assert_eq!(page, "note.md");
+        drop(lease);
+    };
+    let (opened, ()) = tokio::join!(open, finish_read);
+    opened.unwrap();
+    assert!(short_pool.is_closed());
+
+    let second_key = second.root_key();
+    let second_index = runtime.index().existing_pool(&second_key).await.unwrap();
+    let second_routines = runtime
+        .routines()
+        .get_or_create(&second_key, &second.root)
+        .await
+        .unwrap();
+
+    runtime.close_project(&effects, &first.root, false).await;
+    assert!(runtime.index().existing_pool(&first_key).await.is_none());
+    assert!(
+        runtime
+            .routines()
+            .open_keys_for_project(&first.root)
+            .await
+            .is_empty()
+    );
+    assert_eq!(runtime.project_for_path(&first.root), None);
+    assert_eq!(
+        runtime.project_for_path(&second.root),
+        Some(second.root.clone())
+    );
+    assert!(!second_index.is_closed());
+    assert!(!second_routines.is_closed());
+
+    runtime.close_all(&effects).await;
+    assert!(second_index.is_closed());
+    assert!(second_routines.is_closed());
+}
+
+/// A host that allows every mutation and delivers nothing.
+pub(crate) struct QuietHost;
+
+impl svode_core::git::transfer::TransferObserver for QuietHost {}
+
+impl GitHost for QuietHost {
+    fn authorize_repository<'a>(&'a self, _: &'a Path) -> HostFuture<'a, Result<(), GitError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn authorize_paths<'a>(&'a self, _: Vec<PathBuf>) -> HostFuture<'a, Result<(), GitError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn invalidate_repository_access<'a>(
+        &'a self,
+        _: &'a GitCli,
+        _: &'a Path,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn record_write_evidence<'a>(&'a self, _: &'a GitCli, _: &'a Path) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn refresh_synced_repository<'a>(&'a self, _: &'a GitCli, _: &'a Path) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn invalidate_actor_space<'a>(&'a self, _: &'a Path) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn publish_commit(&self, _: &Path, _: &Path) {}
+
+    fn schedule_auto_sync(&self, _: &Path) {}
+
+    fn publish_sync_state(
+        &self,
+        _: &Path,
+        _: bool,
+        _: bool,
+        _: Option<&SyncReport>,
+        _: Option<&SharedError>,
+    ) {
+    }
+
+    fn publish_publication(&self, _: &Path, _: &str, _: Option<&ParentPublication>) {}
 }

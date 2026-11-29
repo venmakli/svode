@@ -155,6 +155,45 @@ impl RoutineStoreState {
         }
     }
 
+    pub async fn reconcile_project(
+        &self,
+        index_state: &crate::index::state::IndexRuntimeState,
+        project: &Path,
+    ) -> Result<(), super::service::RoutineServiceError> {
+        let desired = index_state
+            .keys_for_project(project)
+            .await
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let stale = self
+            .open_keys_for_project(project)
+            .await
+            .into_iter()
+            .filter(|key| !desired.contains(key))
+            .collect::<Vec<_>>();
+        for key in stale {
+            self.close_key(&key).await;
+        }
+        for key in desired {
+            let dir = index_state.dir_for_key(&key).await?;
+            self.get_or_create(&key, &dir).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn close_all(&self) {
+        let keys = self
+            .open_locks
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.close_key(&key).await;
+        }
+    }
+
     pub async fn open_keys_for_project(&self, project: &Path) -> Vec<IndexKey> {
         self.pools
             .lock()

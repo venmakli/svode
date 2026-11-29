@@ -14,7 +14,9 @@ svode-connect = { path = "../svode-connect" }
 svode-core = { path = "../svode-core" }
 svode-tools = { path = "../svode-tools" }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
+tracing = "0.1"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt"] }

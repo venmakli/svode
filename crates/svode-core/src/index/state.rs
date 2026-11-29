@@ -242,6 +242,24 @@ impl IndexRuntimeState {
         self.verifications.lock().await.remove(key);
     }
 
+    pub async fn project_roots(&self) -> HashSet<PathBuf> {
+        let mut roots = self
+            .spaces_cache
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect::<HashSet<_>>();
+        roots.extend(
+            self.pools
+                .lock()
+                .await
+                .project_roots()
+                .map(Path::to_path_buf),
+        );
+        roots
+    }
+
     pub async fn close_project(&self, project: &Path) -> HashSet<IndexKey> {
         let keys =
             super::lifecycle::close(self.pools.clone().lock_owned().await, None, Some(project))

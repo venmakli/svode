@@ -27,7 +27,6 @@ mod page;
 mod process;
 mod project_list;
 mod project_runtime;
-mod project_sessions;
 mod properties;
 mod repo_path;
 mod routines;
@@ -82,11 +81,9 @@ pub fn run() {
         .manage(identity::IdentityState::new())
         .manage(routines::RoutineSchedulerState::new())
         .manage(project_list::ProjectListState::new())
-        .manage(project_runtime::ProjectRuntimeState::new())
         .manage(app_windows::AppWindowState::new())
         .manage(space::settings::AppSettingsState::new())
         .manage(mcp::active::ActiveProjectState::new())
-        .manage(project_sessions::ProjectSessions::new())
         .manage(mcp::commands::McpConfigState::new())
         .manage(actors::ActorCatalogState::new())
         .manage(terminal_manager)
@@ -132,11 +129,17 @@ pub fn run() {
             if let Ok(dir) = app.path().app_log_dir() {
                 logging::open_log_files(&dir);
             }
+            let projects = project_runtime::ProjectRuntimeState::default();
+            let runtime = projects.runtime();
+            app.manage(Arc::new(routines::RoutineStoreState::from_runtime(
+                runtime.routines().clone(),
+            )));
+            app.manage(index::IndexState::from_runtime(runtime.index().clone()));
+            app.manage(index::update::IndexUpdateState::from_runtime(
+                runtime.index_updates().clone(),
+            ));
+            app.manage(projects);
             app_windows::build_main_window(app.handle())?;
-            let routine_stores = Arc::new(routines::RoutineStoreState::new());
-            app.manage(routine_stores.clone());
-            app.manage(index::IndexState::new());
-            app.manage(index::update::IndexUpdateState::new(routine_stores));
             app.manage(git::GitHostState::new(app.handle().clone()));
             app.manage(git::access::RepositoryAccessState::new(
                 app.handle().clone(),
@@ -405,8 +408,11 @@ fn exit_waiting_steps(app_handle: &tauri::AppHandle) -> Vec<exit_sequence::Waiti
                     .flush_all(),
             );
         }),
-        step("project MCP sessions", |app| {
-            on_exit_thread(app.state::<project_sessions::ProjectSessions>().close_all());
+        step("project runtime", |app| {
+            on_exit_thread(
+                app.state::<project_runtime::ProjectRuntimeState>()
+                    .close_all(app),
+            );
         }),
     ]
 }

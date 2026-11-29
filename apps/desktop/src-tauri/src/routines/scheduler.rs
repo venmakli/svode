@@ -243,16 +243,11 @@ impl ExclusionLog {
     }
 }
 
-/// Closes the operational stores of a project, opened under its registered
-/// or its canonical path.
 async fn close_stores(app: &AppHandle, project_path: &Path) {
-    let stores = app.state::<Arc<RoutineStoreState>>();
-    stores.close_project(project_path).await;
-    if let Ok(canonical) = std::fs::canonicalize(project_path)
-        && canonical != project_path
-    {
-        stores.close_project(&canonical).await;
-    }
+    app.state::<crate::project_runtime::ProjectRuntimeState>()
+        .runtime()
+        .close_routine_stores(project_path)
+        .await;
 }
 
 /// Host effects of a scheduler tick: execution evidence, repository access

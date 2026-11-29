@@ -43,8 +43,8 @@ pub use svode_core::index::IndexKey;
 
 pub use svode_runtime::pages::ResolvedDocLink;
 
+#[cfg(test)]
 pub use svode_core::index::resolver::ProjectSpacesCache;
-use svode_core::index::resolver::child_space_name;
 
 fn normalize_abs_path(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
@@ -64,42 +64,6 @@ fn normalize_abs_path(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// A Space `spaces` on disk lists and the runtime does not serve yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddedSpace {
-    pub id: String,
-    pub folder: String,
-    pub status: SpaceStatus,
-}
-
-/// A served Space whose status on disk changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedSpace {
-    pub id: String,
-    pub folder: String,
-    pub old: SpaceStatus,
-    pub new: SpaceStatus,
-}
-
-/// The difference between `spaces` on disk and the Spaces a runtime serves.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpacesChange {
-    pub added: Vec<AddedSpace>,
-    pub removed: Vec<String>,
-    pub changed: Vec<ChangedSpace>,
-}
-
-impl SpacesChange {
-    pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
-    }
-
-    /// A Space folder joined or left the project.
-    pub fn moves_folders(&self) -> bool {
-        !self.added.is_empty() || !self.removed.is_empty()
-    }
-}
-
 /// Desktop runtime state for index orchestration and LFS notifications.
 #[derive(Clone)]
 pub struct IndexState {
@@ -113,9 +77,14 @@ pub struct IndexState {
 }
 
 impl IndexState {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::from_runtime(svode_core::index::state::IndexRuntimeState::default())
+    }
+
+    pub(crate) fn from_runtime(core: svode_core::index::state::IndexRuntimeState) -> Self {
         Self {
-            core: svode_core::index::state::IndexRuntimeState::default(),
+            core,
             lfs_states: Arc::new(Mutex::new(HashMap::new())),
             lfs_downloads: Arc::default(),
         }
@@ -267,8 +236,7 @@ impl IndexState {
     }
 
     pub async fn invalidate_project_backlinks(&self, project: &Path) {
-        let keys = self.keys_for_project(&project.to_path_buf()).await;
-        self.core.invalidate_backlinks_for(&keys).await;
+        self.core.invalidate_project_backlinks(project).await;
     }
 
     pub async fn resolve_doc_link(
@@ -472,219 +440,30 @@ impl IndexState {
     }
 
     /// Drop the pool and runtime backlink index for a key.
+    #[cfg(test)]
     async fn close_key(&self, key: &IndexKey) {
         self.core.close_key(key).await;
-        self.close_key_runtime(key).await;
+        self.release_lfs_keys([key.clone()]).await;
     }
 
-    async fn close_key_runtime(&self, key: &IndexKey) {
-        self.lfs_states.lock().await.remove(key);
+    #[cfg(test)]
+    pub async fn close_project(&self, project: &Path) {
+        self.release_lfs_keys(self.core.close_project(project).await)
+            .await;
     }
 
+    #[cfg(test)]
     pub async fn open_project(&self, project: &Path) -> Result<Vec<IndexKey>, AppError> {
-        let cache = ProjectSpacesCache::from_project(project)?;
-        let ready_ids: Vec<String> = cache
-            .status_by_id
-            .iter()
-            .filter(|(_, s)| matches!(s, SpaceStatus::Ready))
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        // Drop any pools previously associated with this project before we
-        // overwrite the cache (re-open after reconfig, etc.).
-        self.close_project(project).await;
-
-        self.core.replace_project_cache(project, cache).await;
-        self.invalidate_project_backlinks(project).await;
-
-        let mut keys: Vec<IndexKey> = vec![IndexKey::Root(project.to_path_buf())];
-        for space_id in &ready_ids {
-            keys.push(IndexKey::Space {
-                project: project.to_path_buf(),
-                space_id: space_id.clone(),
-            });
-        }
-
-        // Eagerly open pools so subsequent IPCs see them.
-        for key in &keys {
-            if let Err(e) = self.get_or_create(key).await {
-                tracing::warn!("open pool failed for {:?}: {e}", key);
-            }
-        }
-
+        let (keys, closed) = self.core.open_project(project).await?;
+        self.release_lfs_keys(closed).await;
         Ok(keys)
     }
 
-    /// Close every pool belonging to `project`.
-    pub async fn close_project(&self, project: &Path) {
-        let keys_to_close = self.core.close_project(project).await;
-        for key in keys_to_close {
-            self.close_key_runtime(&key).await;
+    pub(crate) async fn release_lfs_keys(&self, keys: impl IntoIterator<Item = IndexKey> + Send) {
+        let mut states = self.lfs_states.lock().await;
+        for key in keys {
+            states.remove(&key);
         }
-    }
-
-    /// Folders that the walker for `key` must skip — child-space directories
-    /// (each space owns its own pool, so root must not index them, and
-    /// nested-space layout would have its own list per level).
-    /// Handle `space:added`. Refreshes the resolver cache, opens the pool,
-    /// schedules a `full_reindex`. No-op if `status != Ready` (pool stays
-    /// closed, status_by_id records the ghost state for resolver errors).
-    async fn on_space_added(
-        &self,
-        project: &Path,
-        space_id: &str,
-        folder_name: &str,
-        status: SpaceStatus,
-    ) -> Option<IndexKey> {
-        let display = matches!(status, SpaceStatus::Ready)
-            .then(|| child_space_name(&project.join(folder_name), folder_name));
-        self.core
-            .upsert_space(project, space_id, folder_name, status, display)
-            .await;
-        self.invalidate_project_backlinks(project).await;
-
-        if !matches!(status, SpaceStatus::Ready) {
-            return None;
-        }
-
-        let key = IndexKey::Space {
-            project: project.to_path_buf(),
-            space_id: space_id.to_string(),
-        };
-        if let Err(e) = self.get_or_create(&key).await {
-            tracing::warn!("on_space_added: get_or_create failed: {e}");
-            return None;
-        }
-        Some(key)
-    }
-
-    /// Handle `space:removed`. Drops cache + pool. Idempotent: ghost-state
-    /// removals never had a pool open.
-    async fn on_space_removed(&self, project: &Path, space_id: &str) {
-        self.core.remove_space(project, space_id).await;
-        self.invalidate_project_backlinks(project).await;
-        let key = IndexKey::Space {
-            project: project.to_path_buf(),
-            space_id: space_id.to_string(),
-        };
-        self.close_key(&key).await;
-    }
-
-    /// Handle `space:status_changed`. ready ↔ missing/broken transitions
-    /// open/close the pool to match.
-    async fn on_space_status_changed(
-        &self,
-        project: &Path,
-        space_id: &str,
-        new_status: SpaceStatus,
-    ) -> Option<IndexKey> {
-        let display = if matches!(new_status, SpaceStatus::Ready) {
-            self.core
-                .folder_for_space(project, space_id)
-                .await
-                .map(|folder| child_space_name(&project.join(&folder), &folder))
-        } else {
-            None
-        };
-        self.core
-            .change_space_status(project, space_id, new_status, display)
-            .await;
-        self.invalidate_project_backlinks(project).await;
-        let key = IndexKey::Space {
-            project: project.to_path_buf(),
-            space_id: space_id.to_string(),
-        };
-        match new_status {
-            SpaceStatus::Ready => {
-                if let Err(e) = self.get_or_create(&key).await {
-                    tracing::warn!("status_changed→Ready: get_or_create failed: {e}");
-                    return None;
-                }
-                Some(key)
-            }
-            SpaceStatus::Missing | SpaceStatus::Broken => {
-                self.close_key(&key).await;
-                None
-            }
-        }
-    }
-
-    /// How the `spaces` of `project` on disk differ from the Spaces this
-    /// runtime serves: added ones, departed ones and status changes. A
-    /// project this runtime does not serve has no change. An unreadable
-    /// config is an error and leaves the served Spaces as they are.
-    pub async fn spaces_change(&self, project: &Path) -> Result<SpacesChange, AppError> {
-        let known = {
-            let cache = self.core.spaces_cache.lock().await;
-            let Some(item) = cache.get(project) else {
-                return Ok(SpacesChange::default());
-            };
-            item.status_by_id.clone()
-        };
-        let fresh = ProjectSpacesCache::from_project(project)?;
-        let mut change = SpacesChange::default();
-        for (id, status) in &fresh.status_by_id {
-            match known.get(id) {
-                None => change.added.push(AddedSpace {
-                    id: id.clone(),
-                    folder: fresh.folder_by_id.get(id).cloned().unwrap_or_default(),
-                    status: *status,
-                }),
-                Some(old) if old != status => change.changed.push(ChangedSpace {
-                    id: id.clone(),
-                    folder: fresh.folder_by_id.get(id).cloned().unwrap_or_default(),
-                    old: *old,
-                    new: *status,
-                }),
-                _ => {}
-            }
-        }
-        change.removed = known
-            .keys()
-            .filter(|id| !fresh.status_by_id.contains_key(*id))
-            .cloned()
-            .collect();
-        change.added.sort_by(|a, b| a.id.cmp(&b.id));
-        change.changed.sort_by(|a, b| a.id.cmp(&b.id));
-        change.removed.sort();
-        Ok(change)
-    }
-
-    /// Applies `change` to the resolver cache and the pools: opens the pools
-    /// of new ready Spaces, closes departed ones, follows status changes and
-    /// returns the pools to rebuild. When the set of Space folders changed,
-    /// the root rebuilds too, so the pages of a folder that became a Space
-    /// leave the root index and those of a departed Space return to it.
-    pub async fn apply_spaces_change(
-        &self,
-        project: &Path,
-        change: &SpacesChange,
-    ) -> Vec<IndexKey> {
-        let mut rebuild = Vec::new();
-        for id in &change.removed {
-            self.on_space_removed(project, id).await;
-        }
-        for space in &change.added {
-            if let Some(key) = self
-                .on_space_added(project, &space.id, &space.folder, space.status)
-                .await
-            {
-                rebuild.push(key);
-            }
-        }
-        for space in &change.changed {
-            if let Some(key) = self
-                .on_space_status_changed(project, &space.id, space.new)
-                .await
-            {
-                rebuild.push(key);
-            }
-        }
-        if change.moves_folders() {
-            rebuild.push(IndexKey::Root(project.to_path_buf()));
-        }
-        self.invalidate_project_backlinks(project).await;
-        rebuild
     }
 
     /// Snapshot every `IndexKey` belonging to this project — the root key
@@ -794,18 +573,29 @@ mod tests {
         );
         assert_eq!(page_paths(&state, &keys[0]).await, ["later.md", "note.md"]);
 
+        let change = |old, new| svode_core::index::project::SpacesChange {
+            changed: vec![svode_core::index::project::ChangedSpace {
+                id: "child".into(),
+                folder: "child".into(),
+                old,
+                new,
+            }],
+            ..Default::default()
+        };
         assert!(
             state
-                .on_space_status_changed(&project, "child", SpaceStatus::Missing)
+                .core
+                .apply_spaces_change(&project, &change(SpaceStatus::Ready, SpaceStatus::Missing))
                 .await
-                .is_none()
+                .is_empty()
         );
         let missing = state.core.freshness(std::slice::from_ref(&child_key)).await;
         assert_eq!(missing.unwrap_err().diagnostics[0].code, "pool_unavailable");
-        let ready = state
-            .on_space_status_changed(&project, "child", SpaceStatus::Ready)
-            .await
-            .unwrap();
+        let mut rebuild = state
+            .core
+            .apply_spaces_change(&project, &change(SpaceStatus::Missing, SpaceStatus::Ready))
+            .await;
+        let ready = rebuild.pop().unwrap();
         state.run_full_reindex(&ready).await.unwrap();
         let child = state.core.freshness(&[ready]).await.unwrap();
         assert!(child.verified_at.is_some());

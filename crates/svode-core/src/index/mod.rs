@@ -11,6 +11,7 @@ pub mod link_mutations;
 pub mod manifest;
 pub mod model;
 pub mod page_projection;
+pub mod project;
 pub mod reconcile;
 pub mod reindex;
 pub mod resolver;

@@ -16,7 +16,7 @@ use crate::git::access::{RepositoryAccessState, require_repository_mutation_path
 use crate::index::IndexState;
 use crate::index::update::IndexUpdateState;
 use crate::navigation;
-use crate::project_sessions::ProjectSessions;
+use crate::project_runtime::ProjectRuntimeState;
 use crate::terminal::TerminalManager;
 use svode_agents::adapters::ChatOffer;
 use svode_agents::registry::{AdapterRuntimeRegistry, ManualRoutineLaunchInput};
@@ -447,7 +447,9 @@ async fn dispatch_in_turn(
         // open: its write publishes into the session that serves the project
         // without a window, as a write of Svode MCP does (Stage 10 `09`).
         let session = app
-            .state::<ProjectSessions>()
+            .state::<ProjectRuntimeState>()
+            .runtime()
+            .sessions()
             .get_or_create(&owner.project_path, &index_state.core)
             .await;
         let runtime = match &session {

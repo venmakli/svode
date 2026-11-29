@@ -30,9 +30,7 @@ use svode_tools::host::{
 use svode_tools::result::ToolCallResult;
 
 use super::*;
-use crate::index::IndexState;
-use crate::index::service::{read_project_knowledge, repair_project};
-use crate::index::update::test_update_state;
+use crate::project_runtime::ProjectRuntime;
 use svode_core::index::knowledge::{KnowledgeFilters, KnowledgeResponse};
 
 /// Recheck window of the core session, waited out to see a later check.
@@ -42,14 +40,13 @@ const RECHECK: Duration = Duration::from_millis(2100);
 /// windows and the registry of on-demand sessions.
 struct Desktop {
     /// Index state of the windows; `index` is its core runtime.
-    window: IndexState,
+    projects: ProjectRuntime,
     index: IndexRuntimeState,
     updates: IndexUpdateState,
     nonces: WriteNonceRegistry,
     actors: ActorCatalogState,
     git: GitRuntime,
     routines: Arc<RoutineStoreState>,
-    sessions: ProjectSessions,
 }
 
 impl Desktop {
@@ -58,17 +55,16 @@ impl Desktop {
     }
 
     fn with_idle(idle: Duration) -> Self {
-        let routines = Arc::new(RoutineStoreState::new());
-        let window = IndexState::new();
+        let projects = ProjectRuntime::with_idle(idle);
+        let routines = projects.routines().clone();
         Self {
-            index: window.core.clone(),
-            window,
-            updates: IndexUpdateState::new(routines.clone()),
+            index: projects.index().clone(),
+            updates: projects.index_updates().clone(),
+            projects,
             nonces: WriteNonceRegistry::new(),
             actors: ActorCatalogState::new(),
             git: GitRuntime::new(),
             routines,
-            sessions: ProjectSessions::with_idle(idle),
         }
     }
 
@@ -79,7 +75,7 @@ impl Desktop {
             session: RequestSession::default(),
         };
         host.session
-            .attach_existing(&self.sessions, &self.index, project)
+            .attach_existing(self.projects.sessions(), &self.index, project)
             .await;
         call_tool(&host, Some(&target(project)), name, arguments).await
     }
@@ -105,16 +101,20 @@ impl Desktop {
         for key in self.index.keys_for_project(project).await {
             self.index.get_or_create(&key).await.unwrap();
         }
-        self.sessions.close(project).await;
+        self.projects.sessions().close(project).await;
     }
 
     async fn close_window(&self, project: &Path) {
         self.index.close_project(project).await;
-        self.sessions.close(project).await;
+        self.projects.sessions().close(project).await;
     }
 
     async fn lease(&self, project: &Path) -> SessionLease {
-        self.sessions.existing(project, &self.index).await.unwrap()
+        self.projects
+            .sessions()
+            .existing(project, &self.index)
+            .await
+            .unwrap()
     }
 
     /// Paths the search of the Search modal finds by title and content.
@@ -135,21 +135,20 @@ impl Desktop {
         query: &str,
         filters: KnowledgeFilters,
     ) -> KnowledgeResponse {
-        read_project_knowledge(
-            &self.window,
-            &self.sessions,
-            project,
-            Some(KnowledgeScope::Project),
-            Some(query),
-            None,
-            None,
-            None,
-            None,
-            None,
-            filters,
-        )
-        .await
-        .unwrap()
+        self.projects
+            .read_project_knowledge(
+                project,
+                Some(KnowledgeScope::Project),
+                Some(query),
+                None,
+                None,
+                None,
+                None,
+                None,
+                filters,
+            )
+            .await
+            .unwrap()
     }
 }
 
@@ -177,7 +176,12 @@ impl ToolHost for BridgeHost<'_> {
         scope: &KnowledgeScope,
     ) -> Result<IndexFreshness, ToolError> {
         self.session
-            .prepare_index(&self.desktop.sessions, &self.desktop.index, project, scope)
+            .prepare_index(
+                self.desktop.projects.sessions(),
+                &self.desktop.index,
+                project,
+                scope,
+            )
             .await
     }
 
@@ -216,7 +220,7 @@ impl ToolHost for BridgeHost<'_> {
 
     fn read_runtime(&self) -> ReadRuntime<'_> {
         ReadRuntime {
-            index: self.session.index(&self.desktop.index),
+            index: self.session.selected_index(&self.desktop.index),
             actors: &self.desktop.actors,
             git: &self.desktop.git,
         }
@@ -468,14 +472,17 @@ async fn an_unopened_project_is_served_by_an_on_demand_session() {
     // it writes only derived and device-local stores under `.svode`.
     assert!(!desktop.index.is_project_open(project).await);
     assert!(desktop.index.existing_pool(&root(project)).await.is_none());
-    assert_eq!(desktop.sessions.projects().await, [project.clone()]);
+    assert_eq!(
+        desktop.projects.sessions().projects().await,
+        [project.clone()]
+    );
     assert_eq!(sources(project), before);
     assert_eq!(git(project, &["rev-parse", "HEAD"]), head);
     assert_eq!(
         git(project, &["status", "--porcelain", "--untracked-files=no"]),
         ""
     );
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
     assert_released(project);
     assert_released(&project.join("child"));
 }
@@ -556,7 +563,7 @@ async fn the_session_follows_the_headless_freshness_rule() {
         );
         assert_eq!(paths(&partial), ["archive/old.md", "extra.md", "notes.md"]);
     }
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
 }
 
 #[tokio::test]
@@ -573,7 +580,7 @@ async fn managed_mutations_publish_into_an_existing_session_only() {
             json!({ "path": "tasks/alpha.md", "fields": { "Status": "Doing" } }),
         )
         .await;
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
 
     let done = json!({
         "collectionPath": "tasks",
@@ -607,7 +614,7 @@ async fn managed_mutations_publish_into_an_existing_session_only() {
     assert!(fields.contains("Done"), "{fields}");
     let next = desktop.ok(project, "query_collection_items", done).await;
     assert_eq!(titles(&next), ["Alpha", "Beta"]);
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
 }
 
 #[tokio::test]
@@ -622,7 +629,7 @@ async fn source_reads_take_index_dates_only_from_an_existing_session() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
 
     desktop
         .ok(project, "search_pages", json!({ "query": "Needle" }))
@@ -641,7 +648,7 @@ async fn source_reads_take_index_dates_only_from_an_existing_session() {
     let indexed = desktop.ok(project, "read_page", read).await;
     assert_eq!(indexed["page"]["meta"]["updated"], "indexed-updated");
     assert_ne!(git_updated, "indexed-updated");
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
 }
 
 #[tokio::test]
@@ -670,7 +677,7 @@ async fn a_window_takes_the_project_over_and_hands_it_back() {
     };
     tokio::join!(handover, finish);
     assert!(session_pool.is_closed());
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
 
     // The window runtime answers as in 5.2: from the index it opened, not
     // checked by this process while its reconciliation cycle runs.
@@ -685,7 +692,7 @@ async fn a_window_takes_the_project_over_and_hands_it_back() {
     assert_eq!(open["index"]["verifiedAt"], Value::Null);
     assert_eq!(open["index"]["diagnostics"][0]["code"], "pool_checking");
     assert_eq!(paths(&open), ["notes.md"]);
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
 
     // After the window closes, the next read creates a new session.
     desktop.close_window(project).await;
@@ -693,9 +700,12 @@ async fn a_window_takes_the_project_over_and_hands_it_back() {
         .ok(project, "search_pages", json!({ "query": "Needle" }))
         .await;
     verified_at(&again);
-    assert_eq!(desktop.sessions.projects().await, [project.clone()]);
-    desktop.sessions.close_all().await;
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert_eq!(
+        desktop.projects.sessions().projects().await,
+        [project.clone()]
+    );
+    desktop.projects.sessions().close_all().await;
+    assert!(desktop.projects.sessions().projects().await.is_empty());
     assert_released(project);
 }
 
@@ -707,11 +717,14 @@ async fn an_idle_session_is_closed_and_reopened_by_the_next_read() {
     desktop
         .ok(project, "search_pages", json!({ "query": "Needle" }))
         .await;
-    assert_eq!(desktop.sessions.projects().await, [project.clone()]);
+    assert_eq!(
+        desktop.projects.sessions().projects().await,
+        [project.clone()]
+    );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     // The closer leaves the registry first, then releases the pools.
-    while !desktop.sessions.projects().await.is_empty()
+    while !desktop.projects.sessions().projects().await.is_empty()
         || project.join(".svode/index.db-wal").exists()
     {
         assert!(
@@ -726,7 +739,7 @@ async fn an_idle_session_is_closed_and_reopened_by_the_next_read() {
         .await;
     verified_at(&again);
     assert_eq!(paths(&again), ["notes.md"]);
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
 }
 
 #[tokio::test]
@@ -762,7 +775,7 @@ async fn a_cancelled_cold_build_leaves_no_completed_check() {
         .await;
     verified_at(&items);
     assert_eq!(titles(&items), ["Alpha", "Beta"]);
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
 }
 
 #[tokio::test]
@@ -807,7 +820,7 @@ async fn an_index_that_cannot_be_prepared_is_unavailable_for_its_space_only() {
         )
         .await;
     assert_ne!(ghost["code"], "INDEX_UNAVAILABLE", "{ghost}");
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
 
     // A project a window opened before its first build is unavailable, not
     // empty, until its runtime builds the index.
@@ -827,7 +840,7 @@ async fn an_index_that_cannot_be_prepared_is_unavailable_for_its_space_only() {
         .ok(project, "search_pages", json!({ "query": "Needle" }))
         .await;
     assert_eq!(paths(&built), ["notes.md"]);
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
     desktop.close_window(project).await;
 }
 
@@ -910,7 +923,10 @@ async fn search_of_a_project_without_a_window_is_served_by_its_session() {
     // it writes only the device-local index under `.svode`.
     assert!(!desktop.index.is_project_open(project).await);
     assert!(desktop.index.existing_pool(&root(project)).await.is_none());
-    assert_eq!(desktop.sessions.projects().await, [project.clone()]);
+    assert_eq!(
+        desktop.projects.sessions().projects().await,
+        [project.clone()]
+    );
     assert_eq!(sources(project), before);
     assert_eq!(git(project, &["rev-parse", "HEAD"]), head);
     assert_eq!(
@@ -935,7 +951,7 @@ async fn search_of_a_project_without_a_window_is_served_by_its_session() {
     );
     assert!(desktop.index.existing_pool(&root(project)).await.is_none());
 
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
     assert_released(project);
     assert_released(&project.join("child"));
 }
@@ -950,7 +966,7 @@ async fn search_of_a_project_with_a_window_reads_the_window_runtime() {
     // Search neither builds nor checks the index a window runtime keeps.
     let unbuilt = desktop.search(project, "Notes").await;
     assert!(unbuilt.is_empty(), "{unbuilt:?}");
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
 
     let pool = desktop.index.existing_pool(&root(project)).await.unwrap();
     full_reindex::<GitCli>(None, &pool, project, &["child".to_string()])
@@ -958,7 +974,7 @@ async fn search_of_a_project_with_a_window_reads_the_window_runtime() {
         .unwrap();
     assert_eq!(desktop.search(project, "Notes").await, ["notes.md"]);
     assert_eq!(desktop.search(project, "Needle root").await, ["notes.md"]);
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
     desktop.close_window(project).await;
 }
 
@@ -973,7 +989,7 @@ async fn a_window_takes_a_search_session_over_after_its_read() {
     let request = RequestSession::default();
     let read_project = request
         .prepare_search(
-            &desktop.sessions,
+            desktop.projects.sessions(),
             &desktop.index,
             project,
             &KnowledgeScope::Project,
@@ -981,7 +997,7 @@ async fn a_window_takes_a_search_session_over_after_its_read() {
         .await
         .unwrap();
     let session_pool = request
-        .index(&desktop.index)
+        .selected_index(&desktop.index)
         .existing_pool(&root(project))
         .await
         .unwrap();
@@ -989,7 +1005,7 @@ async fn a_window_takes_a_search_session_over_after_its_read() {
     let finish = async {
         tokio::task::yield_now().await;
         let response = svode_core::index::service::read_project_knowledge(
-            request.index(&desktop.index),
+            request.selected_index(&desktop.index),
             &read_project,
             Some(KnowledgeScope::Project),
             Some("Notes"),
@@ -1006,11 +1022,11 @@ async fn a_window_takes_a_search_session_over_after_its_read() {
     };
     tokio::join!(handover, finish);
     assert!(session_pool.is_closed());
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
 
     // The next read is served by the window runtime.
     desktop.search(project, "Notes").await;
-    assert!(desktop.sessions.projects().await.is_empty());
+    assert!(desktop.projects.sessions().projects().await.is_empty());
     desktop.close_window(project).await;
     assert_released(project);
 }
@@ -1021,10 +1037,13 @@ async fn an_idle_search_session_is_closed_and_reopened_by_the_next_read() {
     let project = &fixture.project;
     let desktop = Desktop::with_idle(Duration::from_millis(200));
     desktop.search(project, "Notes").await;
-    assert_eq!(desktop.sessions.projects().await, [project.clone()]);
+    assert_eq!(
+        desktop.projects.sessions().projects().await,
+        [project.clone()]
+    );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !desktop.sessions.projects().await.is_empty()
+    while !desktop.projects.sessions().projects().await.is_empty()
         || project.join(".svode/index.db-wal").exists()
     {
         assert!(
@@ -1035,7 +1054,7 @@ async fn an_idle_search_session_is_closed_and_reopened_by_the_next_read() {
     }
     assert_released(project);
     assert_eq!(desktop.search(project, "Notes").await, ["notes.md"]);
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
 }
 
 #[tokio::test]
@@ -1057,17 +1076,11 @@ async fn search_repairs_the_index_of_a_project_without_a_window_in_its_session()
         .unwrap();
     assert_eq!(desktop.search(project, "Damaged").await, ["notes.md"]);
 
-    repair_project(
-        desktop.window.clone(),
-        test_update_state().clone(),
-        &desktop.sessions,
-        project.clone(),
-    )
-    .await;
+    desktop.projects.repair_project(project).await;
     assert!(desktop.search(project, "Damaged").await.is_empty());
     assert_eq!(desktop.search(project, "Notes").await, ["notes.md"]);
     assert!(!desktop.index.is_project_open(project).await);
     assert!(desktop.index.existing_pool(&root(project)).await.is_none());
-    desktop.sessions.close_all().await;
+    desktop.projects.sessions().close_all().await;
     assert_released(project);
 }

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,6 +12,12 @@ pub struct RoutineStoreState {
 }
 
 impl RoutineStoreState {
+    pub(crate) fn from_runtime(
+        core: Arc<svode_core::routines::store_state::RoutineStoreState>,
+    ) -> Self {
+        Self { core }
+    }
+
     pub(crate) fn core_handle(&self) -> Arc<svode_core::routines::store_state::RoutineStoreState> {
         self.core.clone()
     }
@@ -20,6 +25,7 @@ impl RoutineStoreState {
     pub(crate) fn core(&self) -> &svode_core::routines::store_state::RoutineStoreState {
         &self.core
     }
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -41,35 +47,9 @@ impl RoutineStoreState {
         self.get_or_create(key, &space_dir).await
     }
 
+    #[cfg(test)]
     pub async fn close_project(&self, project: &Path) {
         self.core.close_project(project).await;
-    }
-
-    pub async fn reconcile_project(
-        &self,
-        index_state: &IndexState,
-        project: &Path,
-    ) -> Result<(), AppError> {
-        let desired = index_state
-            .keys_for_project(&project.to_path_buf())
-            .await
-            .into_iter()
-            .collect::<HashSet<_>>();
-        let stale = self
-            .core
-            .open_keys_for_project(project)
-            .await
-            .into_iter()
-            .filter(|key| !desired.contains(key))
-            .collect::<Vec<_>>();
-        for key in stale {
-            self.core.close_key(&key).await;
-        }
-        for key in desired {
-            let dir = index_state.dir_for_key(&key).await?;
-            self.core.get_or_create(&key, &dir).await?;
-        }
-        Ok(())
     }
 
     #[cfg(test)]

@@ -1,0 +1,549 @@
+//! Project service shared by the embedded and standalone runtimes.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+
+use svode_core::git::state::detected_cli;
+use svode_core::index::IndexKey;
+use svode_core::index::knowledge::{KnowledgeFilters, KnowledgeResponse, KnowledgeScope};
+use svode_core::index::project::SpacesChange;
+use svode_core::index::resolver::SpaceStatus;
+use svode_core::index::state::IndexRuntimeState;
+use svode_core::index::update::{IndexUpdateError, IndexUpdateState};
+use svode_core::page::PageSourceError;
+use svode_core::routines::store_state::RoutineStoreState;
+use svode_core::runtime::session::SessionError;
+use svode_core::system_path;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::project_sessions::{ProjectSessions, RequestSession};
+use crate::signals::ProjectSignal;
+
+const REINDEX_PARALLELISM: usize = 4;
+
+/// Effects supplied by the host until watcher, Git and storage delivery move
+/// to the common runtime. Each notification describes a decision already made
+/// by the project service.
+pub trait ProjectHost {
+    fn repair_project(&self, project: &Path) -> impl Future<Output = ()> + Send;
+    fn repair_scope(&self, project: &Path, dir: &Path) -> impl Future<Output = ()> + Send;
+    fn release_index_keys(&self, keys: Vec<IndexKey>) -> impl Future<Output = ()> + Send;
+    fn space_unready(&self, key: IndexKey) -> impl Future<Output = ()> + Send;
+    fn publish(&self, signal: ProjectSignal);
+    fn commit_creations(&self, project: &Path);
+}
+
+pub struct ProjectRuntime {
+    index: IndexRuntimeState,
+    routines: Arc<RoutineStoreState>,
+    updates: IndexUpdateState,
+    sessions: ProjectSessions,
+    // A project stays served if its configuration or cache cannot be opened.
+    served_roots: Mutex<HashSet<PathBuf>>,
+    lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
+    index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
+}
+
+enum IndexJob {
+    Reconcile(Arc<Semaphore>),
+    Rebuild,
+}
+
+impl Default for ProjectRuntime {
+    fn default() -> Self {
+        let routines = Arc::new(RoutineStoreState::new());
+        Self {
+            index: IndexRuntimeState::default(),
+            updates: IndexUpdateState::new(routines.clone()),
+            routines,
+            sessions: ProjectSessions::new(),
+            served_roots: Mutex::default(),
+            lifecycle: Mutex::default(),
+            index_tasks: Mutex::default(),
+        }
+    }
+}
+
+impl ProjectRuntime {
+    pub fn index(&self) -> &IndexRuntimeState {
+        &self.index
+    }
+
+    pub fn routines(&self) -> &Arc<RoutineStoreState> {
+        &self.routines
+    }
+
+    pub fn index_updates(&self) -> &IndexUpdateState {
+        &self.updates
+    }
+
+    pub fn sessions(&self) -> &ProjectSessions {
+        &self.sessions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_idle(idle: std::time::Duration) -> Self {
+        Self {
+            sessions: ProjectSessions::with_idle(idle),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    async fn await_index_tasks(&self) -> Vec<IndexKey> {
+        let tasks = std::mem::take(&mut *self.index_tasks.lock().unwrap());
+        let mut rebuilt = Vec::new();
+        for (key, task) in tasks {
+            task.await.unwrap();
+            rebuilt.push(key);
+        }
+        rebuilt
+    }
+
+    fn lifecycle_gate(&self, project: &Path) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.lifecycle.lock().unwrap();
+        if let Some(gate) = gates.get(project).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(AsyncMutex::default());
+        gates.insert(project.to_path_buf(), Arc::downgrade(&gate));
+        gate
+    }
+
+    pub async fn open_project(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+    ) -> Result<(), PageSourceError> {
+        let gate = self.lifecycle_gate(project);
+        let _lifecycle = gate.lock().await;
+        self.stop_project_index_tasks(project).await;
+        host.repair_project(project).await;
+
+        let prepared = self.index.open_project(project).await;
+        self.served_roots
+            .lock()
+            .unwrap()
+            .insert(project.to_path_buf());
+        // Existing short-lived requests keep their original lease; new
+        // requests see the prepared project after the cache is published.
+        self.sessions.close(project).await;
+        let (keys, closed) = prepared?;
+        host.release_index_keys(closed.into_iter().collect()).await;
+        for key in &keys {
+            let result = match self.index.dir_for_key(key).await {
+                Ok(dir) => self.routines.get_or_create(key, &dir).await.map(|_| ()),
+                Err(error) => {
+                    tracing::warn!(?key, "cannot resolve routines pool directory: {error}");
+                    continue;
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(?key, "open routines pool failed: {error}");
+            }
+        }
+        let semaphore = Arc::new(Semaphore::new(REINDEX_PARALLELISM));
+        for key in keys {
+            self.spawn_index_task(key, IndexJob::Reconcile(semaphore.clone()));
+        }
+        host.commit_creations(project);
+        Ok(())
+    }
+
+    /// During the Desktop transition a separately held Routine scheduler
+    /// keeps the operational stores alive after the window releases a project.
+    pub async fn close_project(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+        keep_routine_stores: bool,
+    ) {
+        let gate = self.lifecycle_gate(project);
+        let _lifecycle = gate.lock().await;
+        self.served_roots.lock().unwrap().remove(project);
+        self.stop_project_index_tasks(project).await;
+        let closed = self.index.close_project(project).await;
+        host.release_index_keys(closed.into_iter().collect()).await;
+        self.sessions.close(project).await;
+        if !keep_routine_stores {
+            self.close_routine_stores(project).await;
+        }
+    }
+
+    pub async fn close_routine_stores(&self, project: &Path) {
+        self.routines.close_project(project).await;
+        if let Ok(canonical) = std::fs::canonicalize(project)
+            && canonical != project
+        {
+            self.routines.close_project(&canonical).await;
+        }
+    }
+
+    /// Called once the host has stopped accepting work and its scheduler has
+    /// released its stores. Include caches opened without a served project.
+    pub async fn close_all(&self, host: &impl ProjectHost) {
+        let mut projects = self.served_roots.lock().unwrap().clone();
+        projects.extend(self.index.project_roots().await);
+        for project in projects {
+            self.close_project(host, &project, false).await;
+        }
+        self.sessions.close_all().await;
+        self.routines.close_all().await;
+    }
+
+    pub fn project_for_path(&self, path: &Path) -> Option<PathBuf> {
+        let path = system_path::user_facing_path(path);
+        let path = Path::new(&path);
+        self.served_roots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|root| path.starts_with(Path::new(&system_path::user_facing_path(root))))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+    }
+
+    pub fn projects_sharing_repository(&self, repository: &Path) -> HashSet<String> {
+        let repository = system_path::user_facing_path(repository);
+        let repo_path = Path::new(&repository);
+        let mut projects = self
+            .served_roots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|root| system_path::user_facing_path(root))
+            .filter(|root| {
+                let root = Path::new(root);
+                repo_path.starts_with(root) || root.starts_with(repo_path)
+            })
+            .collect::<HashSet<_>>();
+        projects.insert(repository);
+        projects
+    }
+
+    pub async fn reconcile_spaces(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+        external: bool,
+    ) -> Result<SpacesChange, PageSourceError> {
+        let gate = self.lifecycle_gate(project);
+        let _lifecycle = gate.lock().await;
+        self.reconcile_spaces_locked(host, project, external).await
+    }
+
+    pub async fn refresh_after_root_pull(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+    ) -> Result<(), PageSourceError> {
+        let gate = self.lifecycle_gate(project);
+        let _lifecycle = gate.lock().await;
+        self.stop_project_index_tasks(project).await;
+        host.repair_project(project).await;
+        self.reconcile_spaces_locked(host, project, true).await?;
+        Ok(())
+    }
+
+    async fn reconcile_spaces_locked(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+        external: bool,
+    ) -> Result<SpacesChange, PageSourceError> {
+        let change = self.index.spaces_change(project).await?;
+        if change.is_empty() {
+            return Ok(change);
+        }
+        for dir in change_ready_dirs(project, &change) {
+            host.repair_scope(project, &dir).await;
+        }
+        let departed = change_departed_keys(project, &change);
+        for key in &departed {
+            self.stop_index_task(key).await;
+        }
+        let rebuild = self.index.apply_spaces_change(project, &change).await;
+        host.release_index_keys(departed).await;
+        if let Err(error) = self.routines.reconcile_project(&self.index, project).await {
+            tracing::warn!("routine pools did not follow the spaces of the project: {error}");
+        }
+        for space in &change.changed {
+            if matches!(space.new, SpaceStatus::Missing | SpaceStatus::Broken) {
+                host.space_unready(IndexKey::Space {
+                    project: project.to_path_buf(),
+                    space_id: space.id.clone(),
+                })
+                .await;
+            }
+        }
+        for key in rebuild {
+            self.spawn_index_task(key, IndexJob::Rebuild);
+        }
+        for signal in space_events(project, &change) {
+            host.publish(signal);
+        }
+        if external && !change.added.is_empty() {
+            host.commit_creations(project);
+        }
+        Ok(change)
+    }
+
+    /// Knowledge snapshot, search and neighbors. An unserved project is read
+    /// from its short-lived session, as for an MCP read.
+    pub async fn read_project_knowledge(
+        &self,
+        project: &Path,
+        scope: Option<KnowledgeScope>,
+        query: Option<&str>,
+        node_offset: Option<usize>,
+        edge_offset: Option<usize>,
+        node_limit: Option<usize>,
+        edge_limit: Option<usize>,
+        search_limit: Option<usize>,
+        filters: KnowledgeFilters,
+    ) -> Result<KnowledgeResponse, SessionError> {
+        let request = RequestSession::default();
+        let project = request
+            .prepare_search(
+                &self.sessions,
+                &self.index,
+                project,
+                scope.as_ref().unwrap_or(&KnowledgeScope::Project),
+            )
+            .await?;
+        Ok(svode_core::index::service::read_project_knowledge(
+            request.selected_index(&self.index),
+            &project,
+            scope,
+            query,
+            node_offset,
+            edge_offset,
+            node_limit,
+            edge_limit,
+            search_limit,
+            filters,
+        )
+        .await)
+    }
+
+    pub async fn repair_space(&self, key: &IndexKey) -> Result<(), IndexUpdateError> {
+        let git = detected_cli();
+        self.updates
+            .repair_space(&self.index, key, git.as_ref())
+            .await
+    }
+
+    pub async fn repair_project(&self, project: &Path) {
+        if RequestSession::default()
+            .repair_index(&self.sessions, &self.index, project)
+            .await
+        {
+            return;
+        }
+        let semaphore = Arc::new(Semaphore::new(REINDEX_PARALLELISM));
+        let mut tasks = JoinSet::new();
+        for key in self.index.keys_for_project(project).await {
+            let index = self.index.clone();
+            let updates = self.updates.clone();
+            let semaphore = semaphore.clone();
+            tasks.spawn(async move {
+                let _permit = semaphore.acquire_owned().await.ok();
+                let git = detected_cli();
+                if let Err(error) = updates.repair_space(&index, &key, git.as_ref()).await {
+                    tracing::warn!(?key, "project index repair failed: {error}");
+                }
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                tracing::warn!("project index repair task failed: {error}");
+            }
+        }
+    }
+
+    fn spawn_index_task(&self, key: IndexKey, job: IndexJob) {
+        let index = self.index.clone();
+        let updates = self.updates.clone();
+        let task_key = key.clone();
+        let task = tokio::spawn(async move {
+            let git = detected_cli();
+            let result = match job {
+                IndexJob::Reconcile(semaphore) => {
+                    let Ok(_permit) = semaphore.acquire_owned().await else {
+                        return;
+                    };
+                    updates
+                        .reconcile_space(&index, &task_key, git.as_ref())
+                        .await
+                }
+                IndexJob::Rebuild => updates.repair_space(&index, &task_key, git.as_ref()).await,
+            };
+            if let Err(error) = result {
+                tracing::warn!(key = ?task_key, "background index update failed: {error}");
+            }
+        });
+        self.replace_index_task(key, task);
+    }
+
+    fn replace_index_task(&self, key: IndexKey, task: JoinHandle<()>) {
+        if let Some(previous) = self.index_tasks.lock().unwrap().insert(key, task) {
+            previous.abort();
+        }
+    }
+
+    async fn stop_index_task(&self, key: &IndexKey) {
+        let task = self.index_tasks.lock().unwrap().remove(key);
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn stop_project_index_tasks(&self, project: &Path) {
+        let stopped = {
+            let mut tasks = self.index_tasks.lock().unwrap();
+            tasks
+                .extract_if(|key, task| {
+                    if key.project() == project {
+                        task.abort();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .map(|(_, task)| task)
+                .collect::<Vec<_>>()
+        };
+        for task in stopped {
+            let _ = task.await;
+        }
+    }
+}
+/// Directories of the Spaces `change` makes ready.
+fn change_ready_dirs(project: &Path, change: &SpacesChange) -> Vec<PathBuf> {
+    let added = change
+        .added
+        .iter()
+        .filter(|space| space.status == SpaceStatus::Ready)
+        .map(|space| &space.folder);
+    let ready = change
+        .changed
+        .iter()
+        .filter(|space| space.new == SpaceStatus::Ready)
+        .map(|space| &space.folder);
+    added
+        .chain(ready)
+        .map(|folder| project.join(folder))
+        .collect()
+}
+
+/// Pools whose background tasks stop: departed Spaces and Spaces that are
+/// no longer ready.
+fn change_departed_keys(project: &Path, change: &SpacesChange) -> Vec<IndexKey> {
+    let departed = change.removed.iter().cloned();
+    let unready = change
+        .changed
+        .iter()
+        .filter(|space| space.new != SpaceStatus::Ready)
+        .map(|space| space.id.clone());
+    departed
+        .chain(unready)
+        .map(|space_id| IndexKey::Space {
+            project: project.to_path_buf(),
+            space_id,
+        })
+        .collect()
+}
+
+/// Changes the interested views use to follow the project's Space list.
+fn space_events(project: &Path, change: &SpacesChange) -> Vec<ProjectSignal> {
+    let project_path = system_path::user_facing_path(project);
+    let added = change.added.iter().map(|space| ProjectSignal::SpaceAdded {
+        project_path: project_path.clone(),
+        space_id: space.id.clone(),
+        space_path: system_path::user_facing_path(&project.join(&space.folder)),
+        status: space.status,
+    });
+    let removed = change
+        .removed
+        .iter()
+        .map(|space_id| ProjectSignal::SpaceRemoved {
+            project_path: project_path.clone(),
+            space_id: space_id.clone(),
+        });
+    let changed = change
+        .changed
+        .iter()
+        .map(|space| ProjectSignal::SpaceStatusChanged {
+            project_path: project_path.clone(),
+            space_id: space.id.clone(),
+            old_status: space.old,
+            new_status: space.new,
+        });
+    removed.chain(added).chain(changed).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    struct DropSignal(Option<oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    fn pending_task() -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
+        let (sender, receiver) = oneshot::channel();
+        // Created before spawning so an abort before the first poll still
+        // signals.
+        let signal = DropSignal(Some(sender));
+        let task = tokio::spawn(async move {
+            let _signal = signal;
+            pending::<()>().await;
+        });
+        (task, receiver)
+    }
+
+    #[tokio::test]
+    async fn replacing_and_closing_runtime_tasks_is_owner_scoped() {
+        let runtime = ProjectRuntime::default();
+        let first_project = PathBuf::from("/first");
+        let second_project = PathBuf::from("/second");
+        let first_key = IndexKey::Root(first_project.clone());
+        let second_key = IndexKey::Root(second_project.clone());
+
+        let (first, first_stopped) = pending_task();
+        runtime.replace_index_task(first_key.clone(), first);
+        tokio::task::yield_now().await;
+        let (replacement, replacement_stopped) = pending_task();
+        runtime.replace_index_task(first_key, replacement);
+        tokio::task::yield_now().await;
+        first_stopped.await.unwrap();
+
+        let (other, mut other_stopped) = pending_task();
+        runtime.replace_index_task(second_key, other);
+        tokio::task::yield_now().await;
+        runtime.stop_project_index_tasks(&first_project).await;
+        replacement_stopped.await.unwrap();
+        assert!(other_stopped.try_recv().is_err());
+
+        runtime.stop_project_index_tasks(&second_project).await;
+        other_stopped.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+#[path = "project_runtime_spaces_tests.rs"]
+mod spaces_tests;

@@ -12,7 +12,8 @@ use svode_tools::host::{
     ContentRelocation, RoutineCaller, RoutineRunner, RoutineRuntime,
 };
 
-use crate::project_sessions::{ProjectSessions, RequestSession};
+use crate::project_runtime::ProjectRuntimeState;
+use svode_runtime::project_sessions::RequestSession;
 
 pub async fn call_tool_with_context(
     app: AppHandle,
@@ -44,7 +45,7 @@ pub async fn call_tool_with_context(
     if let Some(target) = &target {
         host.session
             .attach_existing(
-                &host.app.state::<ProjectSessions>(),
+                host.app.state::<ProjectRuntimeState>().runtime().sessions(),
                 host.desktop_index(),
                 Path::new(&target.project_path),
             )
@@ -101,7 +102,7 @@ impl svode_tools::host::ToolHost for DesktopMcpHost {
     ) -> Result<svode_core::index::freshness::IndexFreshness, ToolError> {
         self.session
             .prepare_index(
-                &self.app.state::<ProjectSessions>(),
+                self.app.state::<ProjectRuntimeState>().runtime().sessions(),
                 self.desktop_index(),
                 project,
                 scope,
@@ -139,7 +140,7 @@ impl svode_tools::host::ToolHost for DesktopMcpHost {
 
     fn read_runtime(&self) -> svode_tools::host::ReadRuntime<'_> {
         svode_tools::host::ReadRuntime {
-            index: self.session.index(self.desktop_index()),
+            index: self.session.selected_index(self.desktop_index()),
             actors: self.app.state::<crate::actors::ActorCatalogState>().inner(),
             git: self.app.state::<GitState>().inner().runtime(),
         }

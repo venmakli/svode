@@ -5,9 +5,8 @@ use tauri::Manager;
 
 use crate::error::AppError;
 use crate::index::service;
-use crate::index::update::IndexUpdateState;
 use crate::index::{IndexKey, IndexState};
-use crate::project_sessions::ProjectSessions;
+use crate::project_runtime::ProjectRuntimeState;
 use crate::runtime::LocalRuntime;
 use svode_core::index::knowledge::{KnowledgeFilters, KnowledgeResponse, KnowledgeScope};
 use svode_core::index::service::{SearchResponse, SearchScope};
@@ -23,22 +22,20 @@ impl IndexOperations for LocalRuntime<'_> {
             Some(space_id) => IndexKey::Space { project, space_id },
             None => IndexKey::Root(project),
         };
-        service::repair_space(
-            &self.app.state::<IndexState>(),
-            &self.app.state::<IndexUpdateState>(),
-            &key,
-        )
-        .await
+        Ok(self
+            .app
+            .state::<ProjectRuntimeState>()
+            .runtime()
+            .repair_space(&key)
+            .await?)
     }
 
     async fn reindex_project(&self, project_path: String) -> Result<(), AppError> {
-        service::repair_project(
-            self.app.state::<IndexState>().inner().clone(),
-            self.app.state::<IndexUpdateState>().inner().clone(),
-            &self.app.state::<ProjectSessions>(),
-            PathBuf::from(project_path),
-        )
-        .await;
+        self.app
+            .state::<ProjectRuntimeState>()
+            .runtime()
+            .repair_project(&PathBuf::from(project_path))
+            .await;
         Ok(())
     }
 
@@ -79,20 +76,22 @@ impl IndexOperations for LocalRuntime<'_> {
         search_limit: Option<usize>,
         filters: Option<KnowledgeFilters>,
     ) -> Result<KnowledgeResponse, AppError> {
-        service::read_project_knowledge(
-            &self.app.state::<IndexState>(),
-            &self.app.state::<ProjectSessions>(),
-            &PathBuf::from(project_path),
-            scope,
-            query.as_deref(),
-            node_offset,
-            edge_offset,
-            node_limit,
-            edge_limit,
-            search_limit,
-            filters.unwrap_or_default(),
-        )
-        .await
+        Ok(self
+            .app
+            .state::<ProjectRuntimeState>()
+            .runtime()
+            .read_project_knowledge(
+                &PathBuf::from(project_path),
+                scope,
+                query.as_deref(),
+                node_offset,
+                edge_offset,
+                node_limit,
+                edge_limit,
+                search_limit,
+                filters.unwrap_or_default(),
+            )
+            .await?)
     }
 
     async fn search_project_files(

@@ -14,6 +14,8 @@ pub mod index;
 pub mod mcp;
 pub mod navigation;
 pub mod pages;
+pub mod project_runtime;
+pub mod project_sessions;
 pub mod projects;
 mod registry;
 pub mod routines;

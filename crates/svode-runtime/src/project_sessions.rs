@@ -1,8 +1,8 @@
-//! Runtime sessions of the projects the desktop serves without a window.
+//! Short-lived runtime sessions for registered projects without service.
 //!
 //! An index-backed read of a project that no window has open, by the bridge
 //! or by Search of a window, is served by a core `ProjectSession` of that
-//! project inside the desktop process, with the headless freshness rule: the
+//! project, with the headless freshness rule: the
 //! first read builds or reconciles the pools before it answers, a later one
 //! checks them again once the last check is older than a short window. A
 //! session starts no watcher, Routine scheduler or run and delivers nothing
@@ -33,7 +33,7 @@ use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 
 /// Period without requests after which a session is closed. Not a public
 /// contract.
-const IDLE_CLOSE: Duration = Duration::from_secs(300);
+pub(crate) const IDLE_CLOSE: Duration = Duration::from_secs(300);
 
 /// Upper bound of waiting for the requests still using a closing session.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -44,10 +44,9 @@ pub struct ProjectSessions {
 
 struct Inner {
     idle: Duration,
-    sessions: Mutex<HashMap<PathBuf, Entry>>,
+    sessions: Mutex<HashMap<PathBuf, Arc<Entry>>>,
 }
 
-#[derive(Clone)]
 struct Entry {
     session: Arc<ProjectSession>,
     /// Held shared by every request on the session, exclusively by close.
@@ -56,7 +55,7 @@ struct Entry {
 }
 
 /// Use of a session by one request; the session stays open while it lives.
-pub(crate) struct SessionLease {
+pub struct SessionLease {
     session: Arc<ProjectSession>,
     last_use: Arc<StdMutex<Instant>>,
     _in_use: OwnedRwLockReadGuard<()>,
@@ -102,7 +101,7 @@ impl ProjectSessions {
         Self::with_idle(IDLE_CLOSE)
     }
 
-    fn with_idle(idle: Duration) -> Self {
+    pub(crate) fn with_idle(idle: Duration) -> Self {
         Self {
             inner: Arc::new(Inner {
                 idle,
@@ -113,13 +112,17 @@ impl ProjectSessions {
 
     /// Lease of the session of `project`, if one exists and no window has
     /// the project open in `desktop`.
-    async fn existing(&self, project: &Path, desktop: &IndexRuntimeState) -> Option<SessionLease> {
+    pub(crate) async fn existing(
+        &self,
+        project: &Path,
+        desktop: &IndexRuntimeState,
+    ) -> Option<SessionLease> {
         let key = project_key(project);
         let sessions = self.inner.sessions.lock().await;
         if desktop.is_project_open(project).await {
             return None;
         }
-        sessions.get(&key).map(Entry::lease)
+        sessions.get(&key).map(|entry| entry.lease())
     }
 
     /// Lease of the session of `project`, created when none exists; `None`
@@ -127,7 +130,7 @@ impl ProjectSessions {
     /// the registry lock, so a session is never created after the window's
     /// handover closed the previous one. A Routine write of a project without
     /// a window publishes into it as well.
-    pub(crate) async fn get_or_create(
+    pub async fn get_or_create(
         &self,
         project: &Path,
         desktop: &IndexRuntimeState,
@@ -140,16 +143,16 @@ impl ProjectSessions {
         if let Some(entry) = sessions.get(&key) {
             return Some(entry.lease());
         }
-        let entry = Entry {
+        let entry = Arc::new(Entry {
             session: Arc::new(ProjectSession::new()),
             in_use: Arc::new(RwLock::new(())),
             last_use: Arc::new(StdMutex::new(Instant::now())),
-        };
+        });
         let lease = entry.lease();
         tokio::spawn(close_when_idle(
             Arc::downgrade(&self.inner),
             key.clone(),
-            entry.clone(),
+            Arc::downgrade(&entry),
         ));
         sessions.insert(key, entry);
         Some(lease)
@@ -178,7 +181,7 @@ impl ProjectSessions {
     }
 
     #[cfg(test)]
-    async fn projects(&self) -> Vec<PathBuf> {
+    pub(crate) async fn projects(&self) -> Vec<PathBuf> {
         self.inner.sessions.lock().await.keys().cloned().collect()
     }
 }
@@ -202,7 +205,7 @@ impl Entry {
     /// Waits a bounded time for the requests still using the session, then
     /// closes its pools and Routine stores. A request that outlives the wait
     /// keeps the session until it finishes; its pools are released with it.
-    async fn close(self) {
+    async fn close(&self) {
         let closed = tokio::time::timeout(CLOSE_WAIT, async {
             let _exclusive = self.in_use.clone().write_owned().await;
             self.session.close().await;
@@ -214,14 +217,15 @@ impl Entry {
     }
 }
 
-async fn close_when_idle(registry: Weak<Inner>, project: PathBuf, entry: Entry) {
+async fn close_when_idle(registry: Weak<Inner>, project: PathBuf, lease: Weak<Entry>) {
     loop {
-        let Some(inner) = registry.upgrade() else {
+        let (Some(inner), Some(entry)) = (registry.upgrade(), lease.upgrade()) else {
             return;
         };
         let idle = inner.idle;
         let remaining = idle.saturating_sub(idle_for(&entry.last_use));
         if !remaining.is_zero() {
+            drop(entry);
             drop(inner);
             tokio::time::sleep(remaining).await;
             continue;
@@ -229,12 +233,13 @@ async fn close_when_idle(registry: Weak<Inner>, project: PathBuf, entry: Entry) 
         let mut sessions = inner.sessions.lock().await;
         if !sessions
             .get(&project)
-            .is_some_and(|current| Arc::ptr_eq(&current.session, &entry.session))
+            .is_some_and(|current| Arc::ptr_eq(current, &entry))
         {
             return;
         }
         let Ok(_exclusive) = entry.in_use.clone().try_write_owned() else {
             drop(sessions);
+            drop(entry);
             drop(inner);
             tokio::time::sleep(idle).await;
             continue;
@@ -253,13 +258,13 @@ async fn close_when_idle(registry: Weak<Inner>, project: PathBuf, entry: Entry) 
 /// the session it picked, once. A request started before a window opens the
 /// project finishes on it; one without a session uses the desktop runtime.
 #[derive(Default)]
-pub(crate) struct RequestSession(OnceLock<SessionLease>);
+pub struct RequestSession(OnceLock<SessionLease>);
 
 impl RequestSession {
     /// Picks the existing session of the target project, so source reads
     /// get its index dates and managed mutations publish into it. It never
     /// creates one.
-    pub(crate) async fn attach_existing(
+    pub async fn attach_existing(
         &self,
         sessions: &ProjectSessions,
         desktop: &IndexRuntimeState,
@@ -273,7 +278,7 @@ impl RequestSession {
     /// Prepares the pools of an index-backed read. A project a window has
     /// open reports the pools its runtime keeps; any other one is served by
     /// its session, created on the first index-backed read.
-    pub(crate) async fn prepare_index(
+    pub async fn prepare_index(
         &self,
         sessions: &ProjectSessions,
         desktop: &IndexRuntimeState,
@@ -293,7 +298,7 @@ impl RequestSession {
     /// is; any other one from its session, picked as for a bridge read,
     /// once the session checked the pools of `scope`. A Space or pool that
     /// cannot be prepared is reported by the read itself, as in a window.
-    pub(crate) async fn prepare_search(
+    pub async fn prepare_search(
         &self,
         sessions: &ProjectSessions,
         desktop: &IndexRuntimeState,
@@ -315,7 +320,7 @@ impl RequestSession {
     /// Rebuilds every pool of a project no window has open in its session,
     /// as Search repairs the index of a window runtime. `false` when a
     /// window has the project open: its runtime repairs it.
-    pub(crate) async fn repair_index(
+    pub async fn repair_index(
         &self,
         sessions: &ProjectSessions,
         desktop: &IndexRuntimeState,
@@ -363,7 +368,7 @@ impl RequestSession {
     /// Brings the session pools a managed mutation publishes into in line
     /// with the files, as a headless session does. The desktop runtime of an
     /// open project is kept current by its watcher.
-    pub(crate) async fn prepare_mutation(&self, paths: &[PathBuf]) {
+    pub async fn prepare_mutation(&self, paths: &[PathBuf]) {
         if let Some(session) = self.0.get()
             && let Err(error) = session.prepare_mutation(paths).await
         {
@@ -372,15 +377,12 @@ impl RequestSession {
     }
 
     /// Index state the request reads from.
-    pub(crate) fn index<'a>(&'a self, desktop: &'a IndexRuntimeState) -> &'a IndexRuntimeState {
+    pub fn selected_index<'a>(&'a self, desktop: &'a IndexRuntimeState) -> &'a IndexRuntimeState {
         self.0.get().map_or(desktop, |session| session.index())
     }
 
     /// Runtime a managed mutation of the request publishes into.
-    pub(crate) fn mutation_runtime<'a>(
-        &'a self,
-        desktop: MutationRuntime<'a>,
-    ) -> MutationRuntime<'a> {
+    pub fn mutation_runtime<'a>(&'a self, desktop: MutationRuntime<'a>) -> MutationRuntime<'a> {
         match self.0.get() {
             Some(session) => MutationRuntime {
                 index: session.index(),
@@ -392,13 +394,13 @@ impl RequestSession {
     }
 
     /// Open pool of a read target; the request never creates one here.
-    pub(crate) async fn index_pool(
+    pub async fn index_pool(
         &self,
         desktop: &IndexRuntimeState,
         key: &IndexKey,
         space_path: &Path,
     ) -> Option<SqlitePool> {
-        let index = self.index(desktop);
+        let index = self.selected_index(desktop);
         if let Some(pool) = index.existing_pool(key).await {
             return Some(pool);
         }

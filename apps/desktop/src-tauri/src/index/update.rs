@@ -1,5 +1,6 @@
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::error::AppError;
@@ -7,7 +8,9 @@ use crate::git::dates::derive_date_overrides;
 use crate::index::normalize_rel_result;
 use crate::index::reindex::{build_page_with_dates, markdown_projection, markdown_source_record};
 use crate::index::{IndexKey, IndexState};
-use crate::routines::{CollectionEventOrigin, RoutineStoreState};
+use crate::routines::CollectionEventOrigin;
+#[cfg(test)]
+use crate::routines::RoutineStoreState;
 use svode_core::content_tree::policy::TreeIgnorePolicy;
 
 #[derive(Clone)]
@@ -24,10 +27,15 @@ pub(crate) fn test_update_state() -> &'static IndexUpdateState {
 }
 
 impl IndexUpdateState {
+    #[cfg(test)]
     pub fn new(routine_stores: Arc<RoutineStoreState>) -> Self {
         Self {
             core: svode_core::index::update::IndexUpdateState::new(routine_stores.core_handle()),
         }
+    }
+
+    pub(crate) fn from_runtime(core: svode_core::index::update::IndexUpdateState) -> Self {
+        Self { core }
     }
 
     pub(crate) fn core(&self) -> &svode_core::index::update::IndexUpdateState {
@@ -42,6 +50,7 @@ impl IndexUpdateState {
         Ok(self.core.routines_pool(&index_state.core, key).await?)
     }
 
+    #[cfg(test)]
     pub async fn run_reconciliation(
         &self,
         index_state: &IndexState,

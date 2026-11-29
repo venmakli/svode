@@ -47,6 +47,10 @@ impl CleanupOwner {
 }
 
 impl IndexPools {
+    pub(super) fn project_roots(&self) -> impl Iterator<Item = &Path> {
+        self.owners.keys().map(IndexKey::project)
+    }
+
     pub fn physical_count(&self) -> usize {
         self.physical.len()
     }
