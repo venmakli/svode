@@ -5,10 +5,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use svode_runtime::identity::{ProjectAddressError, RuntimeHost};
 use svode_runtime::pages::WatchOperations;
 use svode_runtime::signals::{Signal, SignalScope, SignalTarget};
 use svode_runtime::stream::Stream;
-use svode_runtime::{Address, AddressResolver, Capability, Connection, Request, RuntimeError};
+use svode_runtime::{Address, AddressResolver, Capability, Request, RuntimeError};
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId, Response};
 use tauri::{AppHandle, Manager, Webview};
 
@@ -17,7 +18,7 @@ use crate::files::FileWatcher;
 use crate::index::IndexState;
 use crate::project_runtime::ProjectRuntimeState;
 use svode_core::index::resolver::SpaceStatus;
-use svode_core::project::registry;
+use svode_core::project::registry::{RegistryEntry, RegistryError};
 use svode_core::system_path::user_facing_path;
 
 const CAPABILITIES: &[Capability] = &[
@@ -40,9 +41,11 @@ const CAPABILITIES: &[Capability] = &[
 ];
 
 mod git_transfer;
+pub(crate) mod identity;
 
 pub(crate) struct LocalRuntime<'a> {
     pub(crate) app: &'a AppHandle,
+    pub(crate) host: &'a Arc<RuntimeHost>,
     pub(crate) webview_label: &'a str,
     pub(crate) window_label: &'a str,
     pub(crate) stream: Option<Stream>,
@@ -50,14 +53,27 @@ pub(crate) struct LocalRuntime<'a> {
 }
 
 impl LocalRuntime<'_> {
-    async fn registered_roots(&self) -> Result<Vec<PathBuf>, AppError> {
-        let config = self
-            .app
-            .path()
-            .app_config_dir()
-            .map_err(|error| AppError::General(error.to_string()))?;
+    pub(crate) async fn registered_project(&self, id: String) -> Result<RegistryEntry, AppError> {
+        let host = self.host.clone();
         crate::commands::blocking(move || {
-            Ok(registry::read(&config)?
+            let address = host.local_project_address(id);
+            match host.resolve_project(&address) {
+                Ok(project) => Ok(project),
+                Err(ProjectAddressError::Registry(RegistryError::NotRegistered)) => {
+                    Err(AppError::SpaceNotFound(address.project_id))
+                }
+                Err(ProjectAddressError::Registry(error)) => Err(error.into()),
+                Err(error) => Err(AppError::General(error.to_string())),
+            }
+        })
+        .await
+    }
+
+    async fn registered_roots(&self) -> Result<Vec<PathBuf>, AppError> {
+        let host = self.host.clone();
+        crate::commands::blocking(move || {
+            Ok(host
+                .projects()?
                 .spaces
                 .into_iter()
                 .map(|entry| PathBuf::from(entry.path))
@@ -238,6 +254,8 @@ pub(crate) async fn runtime_request(
     let window = webview.window();
     let window_label = window.label();
     let signals = app.state::<RuntimeSignals>();
+    let embedded = app.state::<identity::EmbeddedHost>();
+    let host = embedded.get().await?;
     let body = match request {
         Request::Call { operation, params } => {
             let stream = channel.map(|id| {
@@ -245,9 +263,10 @@ pub(crate) async fn runtime_request(
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
             svode_runtime::dispatch(
-                &Connection::embedded_owner(),
+                &host.embedded_connection(),
                 &LocalRuntime {
                     app,
+                    host,
                     webview_label: label,
                     window_label,
                     stream,
@@ -266,6 +285,7 @@ pub(crate) async fn runtime_request(
             if enabled {
                 LocalRuntime {
                     app,
+                    host,
                     webview_label: label,
                     window_label,
                     stream: None,
@@ -521,6 +541,7 @@ impl RuntimeSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use svode_runtime::Connection;
 
     #[test]
     fn dispatch_future_does_not_store_host_operations_inline() {

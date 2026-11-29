@@ -129,6 +129,10 @@ pub fn run() {
             if let Ok(dir) = app.path().app_log_dir() {
                 logging::open_log_files(&dir);
             }
+            app.manage(runtime::identity::EmbeddedHost::new(
+                app.path().app_config_dir()?,
+            ));
+            runtime::identity::EmbeddedHost::prepare(app.handle());
             let projects = project_runtime::ProjectRuntimeState::default();
             let runtime = projects.runtime();
             app.manage(Arc::new(routines::RoutineStoreState::from_runtime(

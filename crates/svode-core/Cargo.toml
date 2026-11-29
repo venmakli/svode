@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["process", "time", "macros", "rt", "io-util
 tracing = "0.1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 ulid = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
 tempfile = "3"
 url = "2.5.8"
 jsonc-parser = { version = "0.34", features = ["serde"] }
@@ -44,6 +45,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 

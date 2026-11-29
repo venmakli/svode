@@ -2,4 +2,5 @@
 //! owns its runtime handles and the device-local settings of the install.
 
 pub mod device;
+pub mod identity;
 pub mod session;

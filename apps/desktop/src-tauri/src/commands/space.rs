@@ -252,17 +252,12 @@ async fn enter_project(
     git_state: &GitState,
     autocommit: &AutocommitService,
     project_runtime: &ProjectRuntimeState,
-    id: String,
+    config_dir: &Path,
+    sp_ref: RegistryEntry,
     entry: ProjectEntry,
     request: ProjectWindowRequest<svode_runtime::navigation::NavigationItem>,
 ) -> Result<EnterProjectResult, AppError> {
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| AppError::General(e.to_string()))?;
-
-    let sp_ref =
-        registry::find(&config_dir, &id)?.ok_or_else(|| AppError::SpaceNotFound(id.clone()))?;
+    let id = sp_ref.id;
     let project_path = PathBuf::from(&sp_ref.path);
     // A missing project fails before it is prepared or bound; one whose config
     // cannot be read opens under its folder name.
@@ -287,8 +282,8 @@ async fn enter_project(
     }
 
     if entry.records_open() {
-        registry::set_last_active(&config_dir, &id)?;
-        registry::touch_last_opened(&config_dir, &id)?;
+        registry::set_last_active(config_dir, &id)?;
+        registry::touch_last_opened(config_dir, &id)?;
         refresh_recent_projects_menu(app);
     }
 
@@ -447,13 +442,9 @@ pub fn ensure_assets_scope(app: AppHandle, space_path: String) -> Result<(), App
 
 impl ProjectOperations for LocalRuntime<'_> {
     async fn list_projects(&self) -> Result<Vec<SpaceInfo>, AppError> {
-        let app = self.app.clone();
+        let host = self.host.clone();
         blocking(move || {
-            let config_dir = app
-                .path()
-                .app_config_dir()
-                .map_err(|e| AppError::General(e.to_string()))?;
-            let reg = registry::read(&config_dir)?;
+            let reg = host.projects()?;
             Ok(reg.spaces.iter().map(listed_project_info).collect())
         })
         .await
@@ -633,6 +624,7 @@ impl ProjectOperations for LocalRuntime<'_> {
         Ok(())
     }
     async fn open_project(&self, id: String) -> Result<EnterProjectResult, AppError> {
+        let project = self.registered_project(id).await?;
         let app = self.app.clone();
         let git_state = self.app.state::<GitState>();
         let autocommit = self.app.state::<Arc<AutocommitService>>();
@@ -643,7 +635,8 @@ impl ProjectOperations for LocalRuntime<'_> {
             &git_state,
             &autocommit,
             &project_runtime,
-            id,
+            self.host.config_dir(),
+            project,
             ProjectEntry::Open,
             ProjectWindowRequest::Focus,
         )
@@ -659,13 +652,15 @@ impl ProjectOperations for LocalRuntime<'_> {
         let autocommit = self.app.state::<Arc<AutocommitService>>();
         let project_runtime = self.app.state::<ProjectRuntimeState>();
         let request = decode_window_request(request)?;
+        let project = self.registered_project(id).await?;
         enter_project(
             &app,
             self.window_label,
             &git_state,
             &autocommit,
             &project_runtime,
-            id,
+            self.host.config_dir(),
+            project,
             ProjectEntry::HomeActivation,
             request,
         )

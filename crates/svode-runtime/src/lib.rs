@@ -10,6 +10,7 @@ pub mod device_agents;
 pub mod error;
 pub mod framing;
 pub mod git;
+pub mod identity;
 pub mod index;
 pub mod mcp;
 pub mod navigation;
@@ -29,6 +30,7 @@ use std::future::Future;
 use registry::register_operations;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use svode_core::runtime::identity::CallerIdentity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Projection {
@@ -39,13 +41,12 @@ pub enum Projection {
 /// Created by the accepting host from the caller it authenticated.
 pub struct Connection {
     projection: Projection,
+    identity: CallerIdentity,
 }
 
 impl Connection {
-    pub fn embedded_owner() -> Self {
-        Self {
-            projection: Projection::Interface,
-        }
+    pub fn identity(&self) -> CallerIdentity {
+        self.identity
     }
 }
 

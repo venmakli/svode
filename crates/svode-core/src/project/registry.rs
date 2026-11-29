@@ -196,6 +196,20 @@ pub fn find(dir: &Path, id: &str) -> Result<Option<RegistryEntry>, RegistryError
     Ok(read(dir)?.spaces.into_iter().find(|entry| entry.id == id))
 }
 
+/// Resolve an issued ID only when it identifies exactly one entry.
+pub fn resolve_id(dir: &Path, id: &str) -> Result<RegistryEntry, RegistryError> {
+    if id.is_empty() {
+        return Err(RegistryError::NotRegistered);
+    }
+    let registry = read(dir)?;
+    let mut entries = registry.spaces.into_iter().filter(|entry| entry.id == id);
+    let entry = entries.next().ok_or(RegistryError::NotRegistered)?;
+    if entries.next().is_some() {
+        return Err(RegistryError::Ambiguous);
+    }
+    Ok(entry)
+}
+
 /// Remove the Project `id` from the list.
 pub fn remove(dir: &Path, id: &str) -> Result<(), RegistryError> {
     mutate(dir, |registry| {
