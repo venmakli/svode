@@ -68,7 +68,7 @@ impl OperationOutcomes {
         target: RequestAddress,
         operation: String,
         digest: [u8; 32],
-        invoke: OperationFuture<'static>,
+        admit: impl FnOnce() -> Result<OperationFuture<'static>, RuntimeError>,
     ) -> Result<OutcomeReceiver, RuntimeError> {
         match self.0.lock().unwrap().entry(ScopedKey::new(caller, key)) {
             Entry::Occupied(entry) => {
@@ -82,6 +82,7 @@ impl OperationOutcomes {
                 Ok(previous.result.clone())
             }
             Entry::Vacant(entry) => {
+                let invoke = admit()?;
                 let (complete, result) = watch::channel(None);
                 entry.insert(Record {
                     target,

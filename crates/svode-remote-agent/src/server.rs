@@ -1,19 +1,29 @@
 mod connection;
+mod launch;
 mod project_host;
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
+use serde_json::{Map, json};
 use svode_core::project::registry;
 use svode_core::runtime::device;
 use svode_runtime::channel::{
-    ChannelClient, ChannelResources, ClientClass, ClientHello, RequestAddress,
+    ChannelClient, ChannelError, ChannelResources, ClientClass, ClientHello, RequestAddress,
     SUPPORTED_GENERATIONS, serve_channel_with_registry,
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
-use svode_runtime::local::{LocalListener, LocalStart, ProjectLease, start_or_connect};
+use svode_runtime::lifecycle::{
+    Lifecycle, LifecycleStatus, STATUS_OPERATION, STOP_OPERATION, StopOutcome,
+};
+use svode_runtime::local::{
+    self, LocalError, LocalListener, LocalStart, ProjectLease, lock_startup, start_or_connect,
+};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -22,65 +32,229 @@ use project_host::ProjectPlacement;
 
 const BUILD: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLIENTS: usize = 64;
+const IDLE_GRACE: Duration = Duration::from_secs(3);
+const START_TIMEOUT: Duration = Duration::from_secs(12);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
-    let Some(paths) = parse(args)? else {
-        return Ok(());
-    };
+pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
+    let mut args = args.into_iter().peekable();
+    let command = args.peek().and_then(|value| value.to_str());
+    match command {
+        Some("--help" | "-h") => println!(
+            "Usage:
+  svode-remote-agent start [--project <folder> ...]
+  svode-remote-agent status
+  svode-remote-agent stop [--confirm <token>]
+  svode-remote-agent --project <folder> [--project <folder> ...]
+  svode-remote-agent --version"
+        ),
+        Some("--version" | "-V") => println!("svode-remote-agent {BUILD}"),
+        _ => return run_installation(args).await,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run_installation(
+    mut args: std::iter::Peekable<impl Iterator<Item = OsString>>,
+) -> Result<ExitCode> {
     let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
-    let data = device::data_dir().ok_or("No Svode data directory is available")?;
-    let runtime = Arc::new(RuntimeHost::open(&config)?);
-    match start_or_connect(runtime.clone()).await? {
-        LocalStart::Serve(listener) => serve(listener, runtime, data, paths).await,
-        LocalStart::Connected(io) => {
-            // A second invocation never takes ownership away from the winner.
-            // Confirm the winner actually serves this invocation's selection.
-            let instance = tokio::time::timeout(Duration::from_secs(30), async {
-                let client = ChannelClient::connect(io, hello()).await?;
-                for path in paths {
-                    let project = registry::find_by_path(&config, &path)?;
-                    client
-                        .call(
-                            RequestAddress::Space {
-                                project: ProjectAddress {
-                                    machine_id: client.hello().machine.id,
-                                    project_id: project.id,
-                                },
-                                space_id: None,
-                            },
-                            "get_space_config",
-                            Default::default(),
-                        )
-                        .await
-                        .map_err(|error| {
-                            format!("Running runtime did not serve {}: {error}", path.display())
-                        })?;
-                }
-                Ok::<_, Box<dyn std::error::Error>>(client.hello().instance_id)
-            })
-            .await??;
-            println!("Connected to Svode runtime {instance}");
-            Ok(())
+    let command = args.peek().and_then(|value| value.to_str());
+    match command {
+        Some("status") => {
+            if args.count() != 1 {
+                return Err("status takes no arguments".into());
+            }
+            match join(&config).await? {
+                Some(client) => print_json(&status(&client).await?)?,
+                None => print_json(&json!({ "outcome": "not_running" }))?,
+            }
         }
+        Some("stop") => {
+            let confirmation = match args.skip(1).collect::<Vec<_>>().as_slice() {
+                [] => None,
+                [option, token] if option == "--confirm" => Some(
+                    token
+                        .to_str()
+                        .ok_or("Invalid stop confirmation")?
+                        .to_owned(),
+                ),
+                _ => return Err("Use stop [--confirm <token>]".into()),
+            };
+            let Some(client) = join(&config).await? else {
+                print_json(&json!({ "outcome": "not_running" }))?;
+                return Ok(ExitCode::SUCCESS);
+            };
+            let reply = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                client.call(
+                    RequestAddress::Host,
+                    STOP_OPERATION,
+                    Map::from_iter([("confirmation".into(), json!(confirmation))]),
+                ),
+            )
+            .await??;
+            let outcome: StopOutcome = serde_json::from_value(reply)?;
+            print_json(&outcome)?;
+            return Ok(match outcome {
+                StopOutcome::Stopping => ExitCode::SUCCESS,
+                StopOutcome::NeedsConfirmation { .. } => ExitCode::from(2),
+            });
+        }
+        Some("start") => {
+            let paths = parse_projects(args.skip(1))?;
+            let (client, started) = start(&config, paths).await?;
+            let report = status(&client).await?;
+            // A connection accepted just before a stop might still answer
+            // status while its instance closes admission. It is not a join.
+            if report.stopping {
+                return Err(
+                    "The runtime is stopping. Retry the explicit start after it exits.".into(),
+                );
+            }
+            print_json(
+                &json!({ "outcome": if started { "started" } else { "joined" }, "status": report }),
+            )?;
+        }
+        _ => {
+            let data = device::data_dir().ok_or("No Svode data directory is available")?;
+            let managed = command == Some(launch::MANAGED_ARGUMENT);
+            let spec = if managed {
+                if args.count() != 1 {
+                    return Err("Invalid managed server arguments".into());
+                }
+                launch::read_spec(&config)?
+            } else {
+                let paths = parse_projects(args)?;
+                if paths.is_empty() {
+                    return Err("Specify one or more existing projects with --project".into());
+                }
+                launch::LaunchSpec {
+                    paths,
+                    guarantees: launch::foreground(),
+                }
+            };
+            let runtime = Arc::new(RuntimeHost::open(&config)?);
+            match start_or_connect(runtime.clone()).await? {
+                LocalStart::Serve(listener) => {
+                    serve(listener, runtime, data, spec, managed).await?
+                }
+                LocalStart::Connected(io) => {
+                    let client =
+                        tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello()))
+                            .await??;
+                    verify_projects(&client, &runtime, &spec.paths).await?;
+                    println!("Connected to Svode runtime {}", client.hello().instance_id);
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn join(config: &Path) -> Result<Option<ChannelClient>> {
+    let io = match local::connect(config).await {
+        Ok(io) => io,
+        Err(LocalError::Io(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    match tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello())).await? {
+        Ok(client) => Ok(Some(client)),
+        Err(ChannelError::Closed) => Ok(None),
+        Err(ChannelError::Frame(svode_runtime::framing::FrameError::Io(error)))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
-fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Vec<PathBuf>>> {
-    let mut args = args.into_iter().peekable();
-    match args.peek().and_then(|arg| arg.to_str()) {
-        Some("--help" | "-h") => {
-            println!(
-                "Usage: svode-remote-agent --project <folder> [--project <folder> ...]\n\nServe existing local Svode projects over the installation's private channel."
-            );
-            return Ok(None);
-        }
-        Some("--version" | "-V") => {
-            println!("svode-remote-agent {BUILD}");
-            return Ok(None);
-        }
-        _ => {}
+async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, bool)> {
+    let runtime = RuntimeHost::open(config)?;
+    let _launch_lock = lock_startup(config).await?;
+    if let Some(client) = join(config).await? {
+        verify_projects(&client, &runtime, &paths).await?;
+        return Ok((client, false));
     }
+    launch::start(
+        &_launch_lock,
+        &runtime.identity().machine.id.to_string(),
+        paths.clone(),
+    )
+    .await?;
+    let client = tokio::time::timeout(START_TIMEOUT, async {
+        loop {
+            if let Some(client) = join(config).await? {
+                verify_projects(&client, &runtime, &paths).await?;
+                break Ok::<_, Box<dyn std::error::Error>>(client);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .map_err(|_| "The user runtime did not become ready. Check the service logs.")??;
+    Ok((client, true))
+}
+
+async fn verify_projects(
+    client: &ChannelClient,
+    runtime: &RuntimeHost,
+    paths: &[PathBuf],
+) -> Result<()> {
+    if client.hello().machine.id != runtime.identity().machine.id
+        || client.hello().caller != runtime.identity().owner()
+    {
+        return Err("The running runtime did not authenticate this installation".into());
+    }
+    for path in paths {
+        let project = registry::find_by_path(runtime.config_dir(), path)?;
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            client.call(
+                RequestAddress::Space {
+                    project: ProjectAddress {
+                        machine_id: client.hello().machine.id,
+                        project_id: project.id,
+                    },
+                    space_id: None,
+                },
+                "get_space_config",
+                Map::new(),
+            ),
+        )
+        .await?
+        .map_err(|error| format!("Running runtime did not serve {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+async fn status(client: &ChannelClient) -> Result<LifecycleStatus> {
+    let value = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        client.call(RequestAddress::Host, STATUS_OPERATION, Map::new()),
+    )
+    .await??;
+    Ok(serde_json::from_value(value)?)
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
+fn parse_projects(mut args: impl Iterator<Item = OsString>) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::<PathBuf>::new();
     while let Some(option) = args.next() {
         if option != "--project" {
@@ -93,10 +267,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Vec<PathBuf>
             paths.push(path);
         }
     }
-    if paths.is_empty() {
-        return Err("Specify one or more existing projects with --project".into());
-    }
-    Ok(Some(paths))
+    Ok(paths)
 }
 
 fn claim(listener: &LocalListener, paths: Vec<PathBuf>) -> Result<Vec<(PathBuf, ProjectLease)>> {
@@ -114,11 +285,13 @@ async fn serve(
     listener: Box<LocalListener>,
     runtime: Arc<RuntimeHost>,
     data: PathBuf,
-    paths: Vec<PathBuf>,
+    spec: launch::LaunchSpec,
+    managed: bool,
 ) -> Result<()> {
+    let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
     let mut terminated = signal(SignalKind::terminate())?;
     let mut interrupted = signal(SignalKind::interrupt())?;
-    let claims = claim(&listener, paths)?;
+    let claims = claim(&listener, spec.paths)?;
     // Validate all existing registrations before preparing stores or registering
     // a missing project. Ambiguous aliases must not create a second address.
     let missing = claims
@@ -144,11 +317,19 @@ async fn serve(
     placement.follow_agents();
 
     let mut clients = JoinSet::new();
+    let idle = tokio::time::sleep(IDLE_GRACE);
+    tokio::pin!(idle);
     let result = loop {
         tokio::select! {
+            biased;
             _ = terminated.recv() => break Ok(()),
             _ = interrupted.recv() => break Ok(()),
-            _ = clients.join_next(), if !clients.is_empty() => {},
+            _ = lifecycle.until_shutdown() => break Ok(()),
+            _ = clients.join_next(), if !clients.is_empty() => {
+                if clients.is_empty() {
+                    idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
+                }
+            },
             accepted = listener.accept(), if clients.len() < MAX_CLIENTS => {
                 let (io, caller) = match accepted {
                     Ok(accepted) => accepted,
@@ -157,12 +338,13 @@ async fn serve(
                 };
                 let placement = placement.clone();
                 let runtime = runtime.clone();
+                let lifecycle = lifecycle.clone();
                 clients.spawn(async move {
                     let result = serve_channel_with_registry(
                         io,
                         &runtime,
                         &caller,
-                        |subscriber| ClientPlacement::registry(placement.clone(), subscriber),
+                        |subscriber| ClientPlacement::registry(placement.clone(), subscriber, lifecycle),
                         BUILD,
                         |_, _, registration| placement.serves(Path::new(&registration.path)),
                         ChannelResources {
@@ -176,6 +358,12 @@ async fn serve(
                     }
                 });
             }
+            _ = &mut idle, if managed && clients.is_empty() => {
+                if lifecycle.stop_if_idle() {
+                    break Ok(());
+                }
+                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
+            },
         }
     };
     clients.shutdown().await;

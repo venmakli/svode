@@ -17,7 +17,17 @@ pub(crate) enum Invocation {
     },
 }
 
-type ChannelDispatch = dyn Fn(&str, Invocation) -> OperationFuture<'static> + Send + Sync;
+pub(crate) struct ChannelReply {
+    pub(crate) encoded: String,
+    pub(crate) stop: Option<crate::lifecycle::StopReceipt>,
+}
+
+type ChannelDispatch = dyn Fn(
+        &str,
+        Invocation,
+    ) -> futures_util::future::BoxFuture<'static, Result<ChannelReply, RuntimeError>>
+    + Send
+    + Sync;
 type ChannelAdmission = dyn Fn(ResolvedAddress) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>
     + Send
     + Sync;
@@ -33,6 +43,7 @@ pub struct ChannelCapability {
 /// The placement binds owners for the capabilities it can actually serve.
 pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
+    pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
 }
 
 impl ChannelRegistry {
@@ -48,7 +59,20 @@ impl ChannelRegistry {
             );
             registered.push(group);
         }
-        Self { groups: registered }
+        Self {
+            groups: registered,
+            lifecycle: None,
+        }
+    }
+
+    pub fn with_lifecycle(mut self, lifecycle: crate::lifecycle::Lifecycle) -> Self {
+        assert!(
+            self.lifecycle.is_none(),
+            "only one runtime lifecycle may be bound"
+        );
+        self.groups.push(lifecycle.bind_channel());
+        self.lifecycle = Some(lifecycle);
+        self
     }
 
     pub(crate) fn capabilities(&self, connection: &Connection) -> Vec<Capability> {
@@ -206,7 +230,10 @@ macro_rules! operations {
                     dispatch: Box::new(move |name, invocation| {
                         let operation = Self::lookup(name).expect("operation selected from this group");
                         let host = host.clone();
-                        Box::pin(async move { operation.dispatch(host.as_ref(), invocation).await })
+                        Box::pin(async move {
+                            let encoded = operation.dispatch(host.as_ref(), invocation).await?;
+                            Ok($crate::registry::ChannelReply { encoded, stop: None })
+                        })
                     }),
                     authorize_outcome: Box::new(move |target| {
                         let host = admission.clone();

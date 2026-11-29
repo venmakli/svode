@@ -1,0 +1,149 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use svode_core::runtime::device;
+use svode_runtime::lifecycle::{
+    BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
+};
+use svode_runtime::local::LocalStartup;
+use tokio::process::Command;
+
+use super::Result;
+
+pub(super) const MANAGED_ARGUMENT: &str = "--serve-on-demand";
+pub(super) const SPEC_FILE: &str = "demand.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LaunchSpec {
+    pub paths: Vec<PathBuf>,
+    pub guarantees: Guarantees,
+}
+
+pub(super) fn foreground() -> Guarantees {
+    report(
+        Supervisor::Foreground,
+        LoginSurvival::Unknown,
+        HostCondition::ForegroundProcess,
+        OwnerAction::ConnectExplicitly,
+    )
+}
+
+fn report(
+    supervisor: Supervisor,
+    last_logout: LoginSurvival,
+    condition: HostCondition,
+    action: OwnerAction,
+) -> Guarantees {
+    Guarantees {
+        mode: RuntimeMode::OnDemand,
+        supervisor,
+        last_logout,
+        boot_start: BootStart::NotStarted,
+        condition,
+        action,
+    }
+}
+
+pub(super) async fn start(
+    lock: &LocalStartup,
+    installation_id: &str,
+    paths: Vec<PathBuf>,
+) -> Result<()> {
+    let environment = launch_environment();
+    let binary = std::env::current_exe()?;
+    let directory = lock.directory();
+    #[cfg(target_os = "linux")]
+    let manager = linux::Manager::detect().await?;
+    #[cfg(target_os = "macos")]
+    let manager = macos::Manager::detect().await?;
+    let spec = LaunchSpec {
+        paths,
+        guarantees: manager.guarantees(),
+    };
+    replace_file(&directory.join(SPEC_FILE), |file| {
+        serde_json::to_writer(file, &spec).map_err(io::Error::other)
+    })?;
+    manager
+        .start(directory, installation_id, &binary, &environment)
+        .await
+}
+
+pub(super) fn read_spec(config: &Path) -> Result<LaunchSpec> {
+    let mut spec: LaunchSpec =
+        serde_json::from_reader(File::open(config.join(".rt").join(SPEC_FILE))?)?;
+    for path in &mut spec.paths {
+        *path = path.canonicalize()?;
+    }
+    spec.paths.sort();
+    spec.paths.dedup();
+    Ok(spec)
+}
+
+fn launch_environment() -> Vec<(&'static str, OsString)> {
+    [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "PATH",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        device::PRODUCT_IDENTIFIER_ENV,
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+    .collect()
+}
+
+fn uid() -> u32 {
+    // SAFETY: geteuid accesses no memory owned by the caller.
+    unsafe { libc::geteuid() }
+}
+
+fn replace_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let temporary = path.with_extension("next");
+    let _ = fs::remove_file(&temporary);
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        write(&mut file)?;
+        file.flush()?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+async fn run(command: &mut Command) -> Result<Output> {
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    Ok(tokio::time::timeout(Duration::from_secs(5), command.output()).await??)
+}
+
+fn succeeded(output: Output, action: &str) -> Result<()> {
+    if !output.status.success() {
+        return Err(format!(
+            "{action} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}

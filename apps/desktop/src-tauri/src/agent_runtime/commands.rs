@@ -54,7 +54,12 @@ impl AgentHost for LocalRuntime<'_> {
         self.stream.clone()
     }
 
-    async fn claim_turn(&self, cwd: &Path) -> Result<Option<TurnHold>, AppError> {
+    async fn claim_turn(
+        &self,
+        cwd: &Path,
+        _agent: &str,
+        _session: Option<&SessionKey>,
+    ) -> Result<Option<TurnHold>, AppError> {
         let claim = crate::project_runtime::claim_workdir(self.app, cwd).await?;
         Ok(crate::project_runtime::turn_hold(claim))
     }

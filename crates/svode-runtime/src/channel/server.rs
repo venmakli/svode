@@ -13,8 +13,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::identity::RuntimeHost;
+use crate::lifecycle::{Work, WorkLease};
 use crate::outcomes;
-use crate::registry::{Invocation, encode_result};
+use crate::registry::{ChannelReply, Invocation, encode_result};
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
 use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
 
@@ -184,11 +185,20 @@ struct PendingCall {
 
 enum Response {
     Encoded(String),
+    Stop(ChannelReply),
     Acknowledged,
     Stream(StreamSource),
 }
 
 impl Server<'_> {
+    fn admit_work(&self, work: Work) -> Result<Option<WorkLease>, RuntimeError> {
+        self.registry
+            .lifecycle
+            .as_ref()
+            .map(|owner| owner.admit(work))
+            .transpose()
+    }
+
     async fn dispatch(
         &self,
         mut inbox: mpsc::Receiver<crate::framing::Frame>,
@@ -252,6 +262,7 @@ impl Server<'_> {
                         let result = Abortable::new(self.execute(request, &cancellable), register).await;
                         let result = match result {
                             Ok(Ok(Response::Encoded(value))) => replies.encoded(id, value).await,
+                            Ok(Ok(Response::Stop(reply))) => replies.stopping(id, reply).await,
                             Ok(Ok(Response::Acknowledged)) => replies.send(id, Reply::Ok { value: Value::Null }).await,
                             Ok(Ok(Response::Stream(source))) => replies.stream(id, source).await,
                             Ok(Err(error)) => replies.send(id, Reply::Error { error }).await,
@@ -303,6 +314,10 @@ impl Server<'_> {
                 if let Some(key) = key {
                     (group.authorize_outcome)(resolved.clone()).await?;
                     let (params, digest) = outcomes::fingerprint(params).await?;
+                    let work = Work::Operation {
+                        operation: operation.clone(),
+                        address: address.clone(),
+                    };
                     let call = (group.dispatch)(
                         &operation,
                         Invocation::Channel {
@@ -316,7 +331,13 @@ impl Server<'_> {
                         address,
                         operation,
                         digest,
-                        call,
+                        || {
+                            let lease = self.admit_work(work)?;
+                            Ok(Box::pin(async move {
+                                let _lease = lease;
+                                Ok(call.await?.encoded)
+                            }))
+                        },
                     )?;
                     cancellable.store(false, Ordering::Relaxed);
                     return outcomes::wait(result).await.map(Response::Encoded);
@@ -324,6 +345,14 @@ impl Server<'_> {
                 // These owners can commit or start work before their future
                 // returns. Once invoked, report their outcome even if the
                 // caller requested cancellation.
+                let _lease = if kind == Kind::Change && group.capability != Capability::Lifecycle {
+                    self.admit_work(Work::Operation {
+                        operation: operation.clone(),
+                        address,
+                    })?
+                } else {
+                    None
+                };
                 if kind != Kind::Read {
                     cancellable.store(false, Ordering::Relaxed);
                 }
@@ -335,7 +364,11 @@ impl Server<'_> {
                     },
                 )
                 .await?;
-                Ok(Response::Encoded(result))
+                if result.stop.is_some() {
+                    Ok(Response::Stop(result))
+                } else {
+                    Ok(Response::Encoded(result.encoded))
+                }
             }
             Request::Outcome {
                 address,
@@ -439,6 +472,15 @@ impl Replies<'_> {
             .chain(Cursor::new(encoded.into_bytes()))
             .chain(Cursor::new(suffix));
         self.body(id, reader, length).await
+    }
+
+    async fn stopping(self, id: u64, reply: ChannelReply) -> Result<(), ChannelError> {
+        let _receipt = reply.stop;
+        let value =
+            serde_json::from_str(&reply.encoded).map_err(crate::framing::FrameError::Json)?;
+        self.link
+            .send_and_flush(self.frame(id, Reply::Ok { value })?)
+            .await
     }
 
     async fn send(self, id: u64, outcome: Reply) -> Result<(), ChannelError> {

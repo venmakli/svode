@@ -58,23 +58,37 @@ struct StateDir {
 
 impl StateDir {
     fn open(config: &Path) -> Result<Self, LocalError> {
-        // SAFETY: geteuid takes no parameters and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        let path = config.join(".rt");
         fs::create_dir_all(config)?;
-        let config_info = fs::metadata(config)?;
-        if config_info.uid() != uid || config_info.mode() & 0o022 != 0 {
-            return Err(LocalError::UnsafePath(config.to_path_buf()));
-        }
-        match DirBuilder::new().mode(0o700).create(&path) {
+        let directory = Self::inspect_config(config)?;
+        match DirBuilder::new().mode(0o700).create(&directory.path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        let directory = Self { path, uid };
-        let info = fs::symlink_metadata(&directory.path)?;
-        directory.verify(&directory.path, &info, Metadata::is_dir)?;
-        Ok(directory)
+        directory.verify_directory()
+    }
+
+    fn existing(config: &Path) -> Result<Self, LocalError> {
+        Self::inspect_config(config)?.verify_directory()
+    }
+
+    fn inspect_config(config: &Path) -> Result<Self, LocalError> {
+        // SAFETY: geteuid takes no parameters and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let info = fs::metadata(config)?;
+        if info.uid() != uid || info.mode() & 0o022 != 0 {
+            return Err(LocalError::UnsafePath(config.to_path_buf()));
+        }
+        Ok(Self {
+            path: config.join(".rt"),
+            uid,
+        })
+    }
+
+    fn verify_directory(self) -> Result<Self, LocalError> {
+        let info = fs::symlink_metadata(&self.path)?;
+        self.verify(&self.path, &info, Metadata::is_dir)?;
+        Ok(self)
     }
 
     fn verify(
@@ -154,8 +168,40 @@ pub enum LocalStart {
 /// Join a running local runtime. This path never elects or starts a server.
 pub async fn connect(config_dir: &Path) -> Result<UnixStream, LocalError> {
     let config = config_dir.to_owned();
-    let dir = tokio::task::spawn_blocking(move || StateDir::open(&config)).await??;
+    let dir = tokio::task::spawn_blocking(move || StateDir::existing(&config)).await??;
     dir.connect().await
+}
+
+/// Serializes explicit launch requests and their manager configuration.
+pub struct LocalStartup {
+    _lock: File,
+    dir: PathBuf,
+}
+
+impl LocalStartup {
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
+}
+
+pub async fn lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
+    let config = config_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dir = StateDir::open(&config)?;
+        let lock = dir.lock_file("start", true)?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !try_exclusive(&lock)? {
+            if Instant::now() >= deadline {
+                return Err(LocalError::OwnershipBusy);
+            }
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+        Ok(LocalStartup {
+            _lock: lock,
+            dir: dir.path,
+        })
+    })
+    .await?
 }
 
 /// Elect a single listener or attach to the current owner. A contender may

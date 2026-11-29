@@ -16,6 +16,7 @@ pub mod framing;
 pub mod git;
 pub mod identity;
 pub mod index;
+pub mod lifecycle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod local;
 pub mod mcp;
@@ -89,6 +90,7 @@ pub enum Capability {
     Routines,
     Projects,
     ProjectDetails,
+    Lifecycle,
     Git,
     Storage,
     Variables,

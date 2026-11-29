@@ -5352,6 +5352,9 @@ name = "svode-remote-agent"
 version = "0.0.11"
 dependencies = [
  "futures-util",
+ "libc",
+ "plist",
+ "serde",
  "serde_json",
  "svode-agents",
  "svode-core",

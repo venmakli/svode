@@ -21,6 +21,7 @@ use svode_runtime::channel::{
 };
 use svode_runtime::error::AppError;
 use svode_runtime::identity::RuntimeHost;
+use svode_runtime::lifecycle::{Lifecycle, Work};
 use svode_runtime::pages::operations_host::{PageHost, PagePathChange};
 use svode_runtime::signals::{ContentRelocation, Signal};
 use svode_runtime::stream::Stream;
@@ -38,18 +39,21 @@ pub(super) struct ClientPlacement {
     placement: ProjectPlacement,
     client: AgentClientId,
     subscriber: Option<Arc<SignalSubscriber>>,
+    lifecycle: Lifecycle,
 }
 
 impl ClientPlacement {
     pub(super) fn registry(
         placement: ProjectPlacement,
         subscriber: Option<Arc<SignalSubscriber>>,
+        lifecycle: Lifecycle,
     ) -> ChannelRegistry {
         let client = placement.agents().open_client();
         let host = Arc::new(Self {
             placement,
             client,
             subscriber,
+            lifecycle: lifecycle.clone(),
         });
         ChannelRegistry::new([
             pages::Operation::bind_channel(host.clone())
@@ -59,6 +63,7 @@ impl ClientPlacement {
             agent_sessions::Operation::bind_channel(host)
                 .expect("AgentSessions has a complete channel binding"),
         ])
+        .with_lifecycle(lifecycle)
     }
 }
 
@@ -212,16 +217,30 @@ impl AgentHost for ClientPlacement {
         None
     }
 
-    async fn claim_turn(&self, cwd: &Path) -> Result<Option<TurnHold>, AppError> {
+    async fn claim_turn(
+        &self,
+        cwd: &Path,
+        agent: &str,
+        session: Option<&SessionKey>,
+    ) -> Result<Option<TurnHold>, AppError> {
         let project = self
             .session_project(cwd)
             .await?
             .ok_or_else(outside_project)?;
-        self.placement
+        let project_lease = self
+            .placement
             .projects()
             .hold_repository(&project)
-            .map(Some)
-            .ok_or_else(outside_project)
+            .ok_or_else(outside_project)?;
+        let work = self
+            .lifecycle
+            .admit(Work::AgentTurn {
+                agent: agent.to_owned(),
+                session: session.cloned(),
+                cwd: cwd.to_owned(),
+            })
+            .map_err(|_| AppError::General("The runtime is stopping".into()))?;
+        Ok(Some(Arc::new((project_lease, work))))
     }
 
     async fn repair_catalog_scope(&self, root: &Path) {

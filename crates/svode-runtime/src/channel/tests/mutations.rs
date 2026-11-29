@@ -11,6 +11,10 @@ use svode_core::page::write::{self, PageRuntime, PageWrite};
 use svode_core::routines::store_state::RoutineStoreState;
 use tokio::task::JoinHandle;
 
+use crate::lifecycle::{
+    BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
+    Supervisor, Work,
+};
 use crate::pages::PageRead;
 use crate::registry::operations;
 
@@ -43,6 +47,7 @@ operations! {
 
 struct Mutations {
     paths: Arc<Fixture>,
+    lifecycle: Lifecycle,
     allowed: AtomicBool,
     create_count: AtomicUsize,
     create_started: Notify,
@@ -61,6 +66,17 @@ impl Mutations {
             fs::write(root.join(PAGE), "---\ntitle: Page\n---\nOriginal").unwrap();
         }
         Arc::new(Self {
+            lifecycle: Lifecycle::new(
+                paths.runtime.identity().instance_id,
+                Guarantees {
+                    mode: RuntimeMode::OnDemand,
+                    supervisor: Supervisor::Detached,
+                    last_logout: LoginSurvival::Unknown,
+                    boot_start: BootStart::NotStarted,
+                    condition: HostCondition::NoUserManager,
+                    action: OwnerAction::ConfigureSupervisor,
+                },
+            ),
             paths,
             allowed: AtomicBool::new(true),
             create_count: AtomicUsize::new(0),
@@ -82,7 +98,8 @@ impl Mutations {
         let (server, client) = duplex(211);
         assert_eq!(Operation::Create.name(), CREATE);
         assert_eq!(Operation::Create.capability(), Capability::Pages);
-        let registry = ChannelRegistry::new([Operation::bind_channel(self.clone()).unwrap()]);
+        let registry = ChannelRegistry::new([Operation::bind_channel(self.clone()).unwrap()])
+            .with_lifecycle(self.lifecycle.clone());
         let server = tokio::spawn(async move {
             serve_channel(
                 BufStream::new(server),
@@ -282,6 +299,18 @@ async fn keyed_mutation_survives_disconnect_and_reconciles_with_the_same_partici
             first_call.abort();
             assert!(first_call.await.unwrap_err().is_cancelled());
             first_server.await.unwrap().unwrap();
+            // Acceptance owns a lease before the job has opened its own
+            // domain resources. Losing the waiting channel cannot retire it.
+            assert!(!fixture.lifecycle.stop_if_idle());
+            let work = fixture.lifecycle.status().work;
+            assert_eq!(work.len(), 1);
+            assert_eq!(
+                work[0].work,
+                Work::Operation {
+                    operation: CREATE.into(),
+                    address: address.clone()
+                }
+            );
             assert!(!fixture.paths.root.join("created").exists());
             assert!(matches!(
                 reconnected
@@ -293,6 +322,7 @@ async fn keyed_mutation_survives_disconnect_and_reconciles_with_the_same_partici
             fixture.finish_create.notify_one();
             assert_eq!(repeat.await.unwrap(), "created");
         }
+        assert!(fixture.lifecycle.status().work.is_empty());
         assert!(matches!(
             reconnected.operation_outcome(address.clone(), CREATE, key).await.unwrap(),
             OperationOutcome::Completed { value } if value == "created"

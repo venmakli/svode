@@ -39,6 +39,8 @@ pub trait AgentHost: Sync {
     fn claim_turn(
         &self,
         cwd: &Path,
+        agent: &str,
+        session: Option<&SessionKey>,
     ) -> impl Future<Output = Result<Option<TurnHold>, AppError>> + Send;
     fn repair_catalog_scope(&self, root: &Path) -> impl Future<Output = ()> + Send;
     fn observe_session_rows(&self, sessions: &[AgentSession]);
@@ -126,7 +128,9 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         let prompt = self.resolve_prompt(prompt, project_path.as_deref().map(Path::new))?;
         let state = self.sessions();
         let cwd = state.runtime().session_workdir(&session)?;
-        let claim = self.claim_turn(&cwd).await?;
+        let claim = self
+            .claim_turn(&cwd, &session.agent, Some(&session))
+            .await?;
         Ok(state
             .runtime()
             .prompt_holding(&session, &prompt, mark, claim)?)
@@ -225,7 +229,7 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
             .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
         let project = self.session_project(&cwd).await?;
         let prompt = self.resolve_prompt(prompt, project.as_deref())?;
-        let claim = self.claim_turn(&cwd).await?;
+        let claim = self.claim_turn(&cwd, &agent, None).await?;
         let origin = begin_session_origin(self.identity_host(), project, cwd.clone()).await?;
         match connections
             .start_session_holding(

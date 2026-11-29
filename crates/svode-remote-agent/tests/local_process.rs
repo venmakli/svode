@@ -18,6 +18,10 @@ use svode_runtime::channel::{
     SUPPORTED_GENERATIONS, SignalNotification,
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::lifecycle::{
+    BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
+    STATUS_OPERATION, STOP_OPERATION, StopOutcome, Supervisor, Work,
+};
 use svode_runtime::local::{self, LocalError, LocalOwner, Placement};
 use svode_runtime::{Capability, RuntimeError, agent_sessions, pages, project_details};
 use tokio::process::{Child, Command as AsyncCommand};
@@ -101,29 +105,8 @@ async fn exercise_process() {
     std::os::unix::fs::symlink(&other, &alias).unwrap();
     let other_address = register(&installation, &alias, "other", &embedded);
     let denied = register(&installation, &unserved, "unserved", &embedded);
-    let fake = fixture.path().join("test-acp");
-    svode_testkit::write_executable(&fake, include_str!("fixtures/agent.py")).unwrap();
     let release_turn = fixture.path().join("finish-turn");
-    let setup = AgentSetupHost::new(&installation.data, installation.config().to_owned());
-    for adapter in AgentAdapterKind::ALL {
-        setup.set_choice(adapter.as_str(), false).unwrap();
-    }
-    let agent = setup
-        .add_custom_agent(
-            CustomAgentDefinition {
-                name: "Process fixture".into(),
-                command: fake.to_str().unwrap().into(),
-                args: vec![release_turn.to_str().unwrap().into()],
-                env: Default::default(),
-            },
-            false,
-        )
-        .unwrap()
-        .0
-        .id
-        .agent_id()
-        .as_str()
-        .to_owned();
+    let agent = fixture_agent(&installation, fixture.path(), &release_turn);
 
     let projects = [project.as_path(), other.as_path()];
     let mut process = installation
@@ -142,7 +125,8 @@ async fn exercise_process() {
         [
             Capability::Pages,
             Capability::ProjectDetails,
-            Capability::AgentSessions
+            Capability::AgentSessions,
+            Capability::Lifecycle
         ]
     );
 
@@ -565,6 +549,197 @@ async fn assert_project_signals(
             .unwrap()
             .iter()
             .any(|space| space["id"] == added.id)
+    );
+}
+
+fn fixture_agent(installation: &Installation, directory: &Path, release_turn: &Path) -> String {
+    let fake = directory.join("test-acp");
+    svode_testkit::write_executable(&fake, include_str!("fixtures/agent.py")).unwrap();
+    let setup = AgentSetupHost::new(&installation.data, installation.config().to_owned());
+    for adapter in AgentAdapterKind::ALL {
+        setup.set_choice(adapter.as_str(), false).unwrap();
+    }
+    setup
+        .add_custom_agent(
+            CustomAgentDefinition {
+                name: "Process fixture".into(),
+                command: fake.to_str().unwrap().into(),
+                args: vec![release_turn.to_str().unwrap().into()],
+                env: Default::default(),
+            },
+            false,
+        )
+        .unwrap()
+        .0
+        .id
+        .agent_id()
+        .as_str()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_process_keeps_work_after_the_last_client_and_stops_on_exact_confirmation() {
+    timeout(Duration::from_secs(40), exercise_managed_process())
+        .await
+        .expect("managed runtime finishes within its process budget");
+}
+
+async fn exercise_managed_process() {
+    let installation = Installation::isolated();
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("primary");
+    make_project(&project, "Primary", None);
+
+    let status = installation
+        .command(&[])
+        .arg("status")
+        .output()
+        .await
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.stdout).unwrap()["outcome"],
+        "not_running"
+    );
+    assert!(!installation.config().join(".rt").exists());
+    assert!(!installation.config().join("runtime-identity.json").exists());
+
+    let release = fixture.path().join("finish-turn");
+    let agent = fixture_agent(&installation, fixture.path(), &release);
+    let root = RuntimeHost::open(installation.config()).unwrap();
+    let registered = register(&installation, &project, "primary", &root);
+    let launch = local::lock_startup(installation.config()).await.unwrap();
+    fs::write(
+        launch.directory().join("demand.json"),
+        serde_json::to_vec(&json!({
+            "paths": [&project],
+            "guarantees": Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(launch);
+
+    let spawn = || {
+        installation
+            .command(&[])
+            .arg("--serve-on-demand")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut process = spawn();
+    let first = connect(&installation, &mut process).await;
+    let old_instance = first.hello().instance_id;
+    let saved_machine = first.hello().machine.id;
+    let joined = installation
+        .command(&[])
+        .arg("start")
+        .arg("--project")
+        .arg(&project)
+        .output()
+        .await
+        .unwrap();
+    assert!(joined.status.success(), "{joined:?}");
+    let joined: Value = serde_json::from_slice(&joined.stdout).unwrap();
+    assert_eq!(joined["outcome"], "joined");
+    assert_eq!(joined["status"]["instanceId"], old_instance.to_string());
+    assert_eq!(joined["status"]["guarantees"]["bootStart"], "not_started");
+    let run_turn = |body: &str| {
+        object(json!({
+            "agent": agent, "settings": [], "prompt": [{"type": "text", "text": body}]
+        }))
+    };
+    let accepted = first
+        .call_keyed(
+            space_scope(&registered, None),
+            "agent_runtime_start_session",
+            run_turn("work during disconnect"),
+            first.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted["outcome"], "started");
+    wait_for_file(&release.with_extension("entered")).await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(3400)).await;
+    assert!(
+        process.try_wait().unwrap().is_none(),
+        "live work must keep the headless runtime alive"
+    );
+
+    let inspect = connect(&installation, &mut process).await;
+    assert_eq!(inspect.hello().instance_id, old_instance);
+    let reply: StopOutcome = serde_json::from_value(
+        call(&inspect, RequestAddress::Host, STOP_OPERATION, json!({})).await,
+    )
+    .unwrap();
+    let StopOutcome::NeedsConfirmation { status } = reply else {
+        panic!("expected live work to confirm")
+    };
+    assert!(
+        status
+            .work
+            .iter()
+            .any(|item| matches!(&item.work, Work::AgentTurn { agent: id, .. } if id == &agent))
+    );
+    let forced = call(
+        &inspect,
+        RequestAddress::Host,
+        STOP_OPERATION,
+        json!({"confirmation": status.confirmation}),
+    )
+    .await;
+    assert_eq!(forced, json!({"outcome":"stopping"}));
+    assert!(
+        timeout(Duration::from_secs(8), process.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        local::connect(installation.config()).await.is_err(),
+        "join-only cannot restart a stopped server"
+    );
+
+    let mut replacement = spawn();
+    let second = connect(&installation, &mut replacement).await;
+    assert_ne!(old_instance, second.hello().instance_id);
+    assert_eq!(saved_machine, second.hello().machine.id);
+    let status: LifecycleStatus = serde_json::from_value(
+        call(&second, RequestAddress::Host, STATUS_OPERATION, json!({})).await,
+    )
+    .unwrap();
+    assert!(status.work.is_empty());
+    fs::remove_file(release.with_extension("entered")).unwrap();
+    let started = second
+        .call_keyed(
+            space_scope(&registered, None),
+            "agent_runtime_start_session",
+            run_turn("work drains naturally"),
+            second.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["outcome"], "started");
+    wait_for_file(&release.with_extension("entered")).await;
+    drop(second);
+    fs::write(&release, []).unwrap();
+    assert!(
+        timeout(Duration::from_secs(9), replacement.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success(),
+        "idle server retires autonomously"
     );
 }
 
