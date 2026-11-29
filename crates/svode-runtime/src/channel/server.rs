@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use uuid::Uuid;
 use crate::identity::RuntimeHost;
 use crate::outcomes;
 use crate::registry::{Invocation, encode_result};
-use crate::subscriptions::SignalSubscriptions;
+use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
 use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
 
 use super::events::{Interests, SignalQueue};
@@ -38,10 +39,33 @@ pub struct ChannelResources<'a> {
 /// Run one accepted connection. The transport adapter authenticates the peer
 /// and supplies its serving policy and shared resource owners.
 pub async fn serve_channel(
-    mut io: impl AsyncRead + AsyncWrite + Unpin,
+    io: impl AsyncRead + AsyncWrite + Unpin,
     runtime: &Arc<RuntimeHost>,
     connection: &Connection,
     registry: &ChannelRegistry,
+    build: &str,
+    may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
+    resources: ChannelResources<'_>,
+) -> Result<(), ChannelError> {
+    serve_channel_with_registry(
+        io,
+        runtime,
+        connection,
+        move |_| registry,
+        build,
+        may_serve,
+        resources,
+    )
+    .await
+}
+
+/// Build the channel's capability owners after authenticating its handshake.
+/// Watch calls and invalidation interests share the same subscriber lifetime.
+pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
+    mut io: impl AsyncRead + AsyncWrite + Unpin,
+    runtime: &Arc<RuntimeHost>,
+    connection: &Connection,
+    build_registry: impl FnOnce(Option<Arc<SignalSubscriber>>) -> R,
     build: &str,
     may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
     resources: ChannelResources<'_>,
@@ -76,6 +100,12 @@ pub async fn serve_channel(
         generation = GENERATION,
         "runtime byte channel negotiated"
     );
+    let signals = Arc::new(SignalQueue::default());
+    let interests = resources
+        .signals
+        .map(|sources| Interests::connect(sources, signals.clone()));
+    let registry = build_registry(interests.as_ref().map(Interests::subscriber));
+    let registry = registry.borrow();
     let identity = runtime.identity();
     write_control(
         &mut io,
@@ -93,15 +123,12 @@ pub async fn serve_channel(
 
     let (link, writer) = Link::new();
     let _closed = CloseLink(link.clone());
-    let signals = Arc::new(SignalQueue::default());
     let host = Server {
         runtime,
         caller: connection,
         registry,
         may_serve: &may_serve,
-        interests: resources
-            .signals
-            .map(|sources| Interests::connect(sources, signals.clone())),
+        interests,
         streams: resources.streams,
     };
     run_link(io, &link, writer, &signals, |inbox| {

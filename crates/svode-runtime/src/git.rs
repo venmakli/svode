@@ -1,3 +1,4 @@
+pub mod access;
 use std::collections::BTreeMap;
 
 pub mod service;
@@ -419,4 +420,20 @@ mod tests {
             json!({ "class": "operation", "code": kind, "evidence": legacy })
         );
     }
+}
+
+/// Version messages use the installation's current author language.
+pub fn message_language(
+    config_dir: &std::path::Path,
+) -> svode_core::git::versions::MessageLanguage {
+    use svode_core::git::versions::MessageLanguage;
+
+    let read = || {
+        svode_core::variables::files::check_pending(config_dir).ok()?;
+        let data = std::fs::read(config_dir.join("settings.json")).ok()?;
+        let settings: serde_json::Value = serde_json::from_slice(&data).ok()?;
+        let locale = settings.get("appearance")?.get("language")?.as_str()?;
+        matches!(locale, "en" | "ru").then(|| MessageLanguage::from_locale(locale))
+    };
+    read().unwrap_or_default()
 }

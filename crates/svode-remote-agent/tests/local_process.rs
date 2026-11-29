@@ -1,0 +1,699 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use svode_agents::activity::{SessionDelta, SessionSnapshot, TurnPhase};
+use svode_agents::custom::CustomAgentDefinition;
+use svode_agents::host::AgentSetupHost;
+use svode_agents::identity::SessionKey;
+use svode_core::agent_adapters::AgentAdapterKind;
+use svode_core::project::{registry, scaffold};
+use svode_core::runtime::device;
+use svode_runtime::channel::{
+    ChannelClient, ChannelError, ClientClass, ClientHello, PositionedItem, RequestAddress,
+    SUPPORTED_GENERATIONS, SignalNotification,
+};
+use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::local::{self, LocalError, LocalOwner, Placement};
+use svode_runtime::{Capability, RuntimeError, agent_sessions, pages, project_details};
+use tokio::process::{Child, Command as AsyncCommand};
+use tokio::time::timeout;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_svode-remote-agent");
+
+struct Installation {
+    config: tempfile::TempDir,
+    data: PathBuf,
+}
+
+impl Installation {
+    fn isolated() -> Self {
+        let config_base = device::config_dir().unwrap();
+        let config_base = config_base.parent().unwrap();
+        fs::create_dir_all(config_base).unwrap();
+        let config = tempfile::Builder::new()
+            .prefix("svode-test-")
+            .tempdir_in(config_base)
+            .unwrap();
+        let data = device::data_dir()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(config.path().file_name().unwrap());
+        fs::create_dir_all(&data).unwrap();
+        Self { config, data }
+    }
+
+    fn config(&self) -> &Path {
+        self.config.path()
+    }
+
+    fn id(&self) -> &std::ffi::OsStr {
+        self.config().file_name().unwrap()
+    }
+
+    fn command(&self, projects: &[&Path]) -> AsyncCommand {
+        let mut command = AsyncCommand::new(BINARY);
+        command.env(device::PRODUCT_IDENTIFIER_ENV, self.id());
+        for project in projects {
+            command.arg("--project").arg(project);
+        }
+        command.kill_on_drop(true);
+        command
+    }
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        if self.data != self.config.path() {
+            let _ = fs::remove_dir_all(&self.data);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_byte_clients_share_real_project_and_session_owners() {
+    timeout(Duration::from_secs(55), exercise_process())
+        .await
+        .expect("process scenarios finish within their retry budget");
+}
+
+async fn exercise_process() {
+    let installation = Installation::isolated();
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("primary");
+    let other = fixture.path().join("other");
+    let unserved = fixture.path().join("unserved");
+    let origin = make_project(&project, "Primary", Some("notes"));
+    make_project(&other, "Other", None);
+    make_project(&unserved, "Unserved", None);
+    let notes = project.join("notes");
+    let file = notes.join("Diary.md");
+    fs::write(&file, "Initial body\n").unwrap();
+
+    let embedded = RuntimeHost::open(installation.config()).unwrap();
+    let primary = register(&installation, &project, "primary", &embedded);
+    let alias = fixture.path().join("registered-alias");
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    let other_address = register(&installation, &alias, "other", &embedded);
+    let denied = register(&installation, &unserved, "unserved", &embedded);
+    let fake = fixture.path().join("test-acp");
+    svode_testkit::write_executable(&fake, include_str!("fixtures/agent.py")).unwrap();
+    let release_turn = fixture.path().join("finish-turn");
+    let setup = AgentSetupHost::new(&installation.data, installation.config().to_owned());
+    for adapter in AgentAdapterKind::ALL {
+        setup.set_choice(adapter.as_str(), false).unwrap();
+    }
+    let agent = setup
+        .add_custom_agent(
+            CustomAgentDefinition {
+                name: "Process fixture".into(),
+                command: fake.to_str().unwrap().into(),
+                args: vec![release_turn.to_str().unwrap().into()],
+                env: Default::default(),
+            },
+            false,
+        )
+        .unwrap()
+        .0
+        .id
+        .agent_id()
+        .as_str()
+        .to_owned();
+
+    let projects = [project.as_path(), other.as_path()];
+    let mut process = installation
+        .command(&projects)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let first = connect(&installation, &mut process).await;
+    let second = connect(&installation, &mut process).await;
+    assert_eq!(first.hello().instance_id, second.hello().instance_id);
+    assert_ne!(first.hello().instance_id, embedded.identity().instance_id);
+    assert_eq!(first.hello().machine.id, embedded.identity().machine.id);
+    assert_eq!(first.hello().caller, embedded.identity().owner());
+    assert_eq!(
+        first.hello().capabilities,
+        [
+            Capability::Pages,
+            Capability::ProjectDetails,
+            Capability::AgentSessions
+        ]
+    );
+
+    let joined = installation.command(&projects).output().await.unwrap();
+    assert!(joined.status.success(), "{joined:?}");
+    assert!(
+        String::from_utf8_lossy(&joined.stdout).contains(&first.hello().instance_id.to_string())
+    );
+    let embedded_claim = LocalOwner::embedded(&embedded).unwrap();
+    assert!(matches!(
+        embedded_claim.claim_project(&project),
+        Err(LocalError::ProjectOwned(owner))
+        if owner.placement == Placement::Standalone && owner.instance_id == first.hello().instance_id
+    ));
+
+    let project_target = project_scope(&primary);
+    let other_target = project_scope(&other_address);
+    let space = space_scope(&primary, origin.clone());
+    let other_root = space_scope(&other_address, None);
+    let listed = call(&first, project_target.clone(), "list_spaces", json!({})).await;
+    assert_eq!(listed[0]["id"], origin.as_deref().unwrap());
+    let config = call(&first, other_root, "get_space_config", json!({})).await;
+    assert_eq!(config["name"], "Other");
+
+    assert!(matches!(
+        first
+            .call(
+                space_scope(&denied, None),
+                "read_page",
+                object(json!({"path": "README.md"}))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    assert!(matches!(
+        first
+            .call(project_target.clone(), "search_index", Map::new())
+            .await,
+        Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+    ));
+    for operation in pages::Operation::ALL {
+        assert_eq!(operation.capability(), Capability::Pages);
+        assert!(!operation.uses_channel_stream(), "{operation:?}");
+    }
+    for operation in project_details::Operation::ALL {
+        assert_eq!(operation.capability(), Capability::ProjectDetails);
+    }
+    let activity_adapters: Vec<_> = agent_sessions::Operation::ALL
+        .iter()
+        .filter(|operation| operation.uses_channel_stream())
+        .map(|operation| operation.name())
+        .collect();
+    assert_eq!(
+        activity_adapters,
+        ["agent_runtime_subscribe", "agent_runtime_unsubscribe"]
+    );
+
+    assert_structural_operations(&first, &project_target, &space, &notes).await;
+
+    for client in [&first, &second] {
+        client
+            .set_signal_interest(space.clone(), Capability::Pages, true)
+            .await
+            .unwrap();
+        call(client, space.clone(), "watch_space", json!({})).await;
+    }
+    let tree = call(&first, space.clone(), "list_tree_children", json!({})).await;
+    assert!(
+        tree.as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "Diary.md")
+    );
+    let page = call(
+        &first,
+        space.clone(),
+        "read_page",
+        json!({"path": "Diary.md"}),
+    )
+    .await;
+    assert_eq!(
+        page,
+        call(
+            &second,
+            space.clone(),
+            "read_page",
+            json!({"path": "Diary.md"})
+        )
+        .await
+    );
+    let version = page["source_version"].as_str().unwrap();
+    let large = "shared source ".repeat(3500);
+    let saved = call(
+        &first,
+        space.clone(),
+        "write_page_body",
+        json!({"path": "Diary.md", "content": large, "sourceVersion": version}),
+    )
+    .await;
+    let nonce = saved["writeNonce"]
+        .as_str()
+        .or_else(|| saved["write_nonce"].as_str())
+        .unwrap();
+    let internal = file_signal(&second, &space, "Diary.md", Some(nonce)).await;
+    assert_eq!(internal["writeNonce"], nonce);
+    let saved_body = call(
+        &second,
+        space.clone(),
+        "read_page",
+        json!({"path": "Diary.md"}),
+    )
+    .await;
+    assert_eq!(saved_body["body"], large);
+
+    assert!(matches!(
+        second.call(space.clone(), "write_page_body", object(json!({
+            "path": "Diary.md", "content": "would overwrite", "sourceVersion": version,
+        }))).await,
+        Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "source_stale"
+    ));
+    let link = notes.join("escape");
+    std::os::unix::fs::symlink(&unserved, link).unwrap();
+    assert!(matches!(
+        first
+            .call(
+                space.clone(),
+                "get_scope_owner_facts",
+                object(json!({"path": "escape/README.md"}))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+
+    // An external process replaces the source after both subscriptions'
+    // initial reads. Both clients must see the same invalidation.
+    let _ = file_signal(&first, &space, "Diary.md", Some(nonce)).await;
+    Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s\\n' 'External body' > \"$1\"; mv \"$1\" \"$2\"",
+            "replace",
+        ])
+        .arg(notes.join("replacement.tmp"))
+        .arg(&file)
+        .status()
+        .map(|status| assert!(status.success()))
+        .unwrap();
+    let (a, b) = tokio::join!(
+        file_signal(&first, &space, "Diary.md", None),
+        file_signal(&second, &space, "Diary.md", None)
+    );
+    assert_eq!(a["writeNonce"], Value::Null);
+    assert_eq!(b["writeNonce"], Value::Null);
+    let page = call(
+        &second,
+        space.clone(),
+        "read_page",
+        json!({"path": "Diary.md"}),
+    )
+    .await;
+    assert_eq!(page["body"].as_str().unwrap().trim(), "External body");
+
+    let draft = call(
+        &first,
+        space.clone(),
+        "agent_runtime_hold_draft",
+        json!({"agent": agent}),
+    )
+    .await;
+    let hold = draft["hold"]
+        .as_u64()
+        .expect("connection held by the draft");
+    let bad_prompt = json!({
+        "agent": agent, "settings": [], "hold": hold,
+        "prompt": [{"type": "file", "path": unserved.join("README.md"), "name": "Other"}]
+    });
+    assert!(matches!(
+        first.call_keyed(space.clone(), "agent_runtime_start_session", object(bad_prompt), first.operation_key()).await,
+        Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "path_not_accessible"
+    ));
+    let key = first.operation_key();
+    let request = object(json!({
+        "agent": agent, "settings": [], "hold": hold,
+        "prompt": [{"type": "text", "text": "One turn"}]
+    }));
+    let started = first
+        .call_keyed(
+            space.clone(),
+            "agent_runtime_start_session",
+            request.clone(),
+            key.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["outcome"], "started", "{started:?}");
+    let repeated = second
+        .call_keyed(space, "agent_runtime_start_session", request, key)
+        .await
+        .unwrap();
+    assert_eq!(started, repeated);
+    let session: SessionKey = serde_json::from_value(started["session"].clone()).unwrap();
+    wait_for_file(&release_turn.with_extension("entered")).await;
+    assert_eq!(
+        fs::read_to_string(release_turn.with_extension("entered")).unwrap(),
+        "One turn"
+    );
+
+    assert!(matches!(
+        second
+            .follow(
+                other_target.clone(),
+                Capability::AgentSessions,
+                session.origin_storage_key(),
+                None
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::Operation { .. }))
+    ));
+    assert!(matches!(
+        second
+            .call(
+                other_target,
+                "agent_runtime_cancel",
+                object(json!({"session": session}))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::Operation { .. }))
+    ));
+    let catalog = call(
+        &second,
+        project_target.clone(),
+        "agent_sessions_list",
+        json!({}),
+    )
+    .await;
+    let rows = catalog["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{catalog:?}");
+    assert_eq!(rows[0]["id"], started["sessionId"]);
+    assert_eq!(rows[0]["spaceId"].as_str(), origin.as_deref());
+
+    let object = session.origin_storage_key();
+    // Wait for the first ACP update to be folded into the owner before
+    // comparing the two snapshots of its paused turn.
+    let mut before = second
+        .follow(
+            project_target.clone(),
+            Capability::AgentSessions,
+            object.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    loop {
+        let item = before.next().await.unwrap().unwrap();
+        let value = match item {
+            PositionedItem::Snapshot { value, .. } | PositionedItem::Delta { value, .. } => value,
+            PositionedItem::Gap => continue,
+        };
+        if value.to_string().contains("Before disconnect.") {
+            break;
+        }
+    }
+    drop(before);
+    let mut left = first
+        .follow(
+            project_target.clone(),
+            Capability::AgentSessions,
+            object.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut right = second
+        .follow(
+            project_target.clone(),
+            Capability::AgentSessions,
+            object.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let left_snapshot = snapshot(left.next().await.unwrap().unwrap());
+    let mut snapshot_after = snapshot(right.next().await.unwrap().unwrap());
+    assert_eq!(left_snapshot, snapshot_after);
+    assert_eq!(snapshot_after.turn.phase, TurnPhase::Running);
+    drop(left);
+    drop(first);
+    fs::write(&release_turn, []).unwrap();
+    while snapshot_after.turn.phase != TurnPhase::None {
+        let PositionedItem::Delta { position, value } = right.next().await.unwrap().unwrap() else {
+            panic!("the connected second client receives consecutive live deltas");
+        };
+        let delta: SessionDelta = serde_json::from_value(value).unwrap();
+        assert_eq!(delta.seq, position);
+        assert!(snapshot_after.apply(&delta));
+    }
+    assert!(
+        serde_json::to_string(&snapshot_after)
+            .unwrap()
+            .contains("After disconnect.")
+    );
+    assert_eq!(snapshot_after.session, session);
+    let resume = right.resume_position();
+    let returned = connect(&installation, &mut process).await;
+    let mut resumed = returned
+        .follow(
+            project_target.clone(),
+            Capability::AgentSessions,
+            object,
+            resume,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot(resumed.next().await.unwrap().unwrap()),
+        snapshot_after
+    );
+
+    drop(resumed);
+    drop(right);
+    assert_project_signals(&second, &primary, &project).await;
+    drop(returned);
+    drop(second);
+    let pid = process.id().unwrap().to_string();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(process.wait().await.unwrap().success());
+    assert!(embedded_claim.claim_project(&project).is_ok());
+}
+
+async fn assert_structural_operations(
+    client: &ChannelClient,
+    project: &RequestAddress,
+    space: &RequestAddress,
+    directory: &Path,
+) {
+    let created = client
+        .call_keyed(
+            space.clone(),
+            "create_page",
+            object(json!({ "title": "Created" })),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    let path = created["path"].as_str().unwrap();
+    assert!(directory.join(path).is_file());
+    let target = "Renamed.md";
+    assert!(matches!(
+        client.call(space.clone(), "rename_content", object(json!({ "from": path, "to": target }))).await,
+        Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "title_rename_required"
+    ));
+    call(
+        client,
+        space.clone(),
+        "update_page_field",
+        json!({ "filePath": path, "field": "title", "value": "Renamed" }),
+    )
+    .await;
+    assert!(!directory.join(path).exists());
+    assert!(directory.join(target).is_file());
+    let link = call(
+        client,
+        project.clone(),
+        "make_relative_link",
+        json!({
+            "sourceDocPath": "notes/Diary.md", "targetDocPath": "notes/Renamed.md",
+        }),
+    )
+    .await;
+    assert_eq!(link, target);
+}
+
+async fn assert_project_signals(
+    client: &ChannelClient,
+    project: &ProjectAddress,
+    directory: &Path,
+) {
+    let target = project_scope(project);
+    client
+        .set_signal_interest(target.clone(), Capability::ProjectDetails, true)
+        .await
+        .unwrap();
+    call(client, space_scope(project, None), "watch_space", json!({})).await;
+    scaffold::scaffold(
+        &directory.join("extra"),
+        "Extra",
+        "",
+        "",
+        scaffold::Storage::Inherited,
+    )
+    .unwrap();
+    let added = scaffold::connect_child(directory, "extra", "Extra", "", None).unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let SignalNotification::Changed {
+                address,
+                name,
+                evidence,
+            } = client.next_signal().await.unwrap()
+                && address == target
+                && name == "space:added"
+            {
+                assert_eq!(evidence["spaceId"], added.id);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("metadata subscribers receive a new Space");
+    let listed = call(client, target, "list_spaces", json!({})).await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|space| space["id"] == added.id)
+    );
+}
+
+fn make_project(root: &Path, name: &str, child: Option<&str>) -> Option<String> {
+    scaffold::scaffold(root, name, "", "", scaffold::Storage::Own).unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    child.map(|child| {
+        let path = root.join(child);
+        scaffold::scaffold(&path, "Notes", "", "", scaffold::Storage::Inherited).unwrap();
+        scaffold::connect_child(root, child, child, "", None)
+            .unwrap()
+            .id
+    })
+}
+
+fn register(
+    installation: &Installation,
+    path: &Path,
+    id: &str,
+    runtime: &RuntimeHost,
+) -> ProjectAddress {
+    registry::add(installation.config(), id, path.to_str().unwrap()).unwrap();
+    runtime.local_project_address(id.into())
+}
+
+fn project_scope(project: &ProjectAddress) -> RequestAddress {
+    RequestAddress::Project {
+        project: project.clone(),
+    }
+}
+
+fn space_scope(project: &ProjectAddress, space_id: Option<String>) -> RequestAddress {
+    RequestAddress::Space {
+        project: project.clone(),
+        space_id,
+    }
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+async fn call(
+    client: &ChannelClient,
+    address: RequestAddress,
+    operation: &str,
+    args: Value,
+) -> Value {
+    client
+        .call(address, operation, object(args))
+        .await
+        .unwrap_or_else(|error| panic!("{operation}: {error:?}"))
+}
+
+async fn connect(installation: &Installation, process: &mut Child) -> ChannelClient {
+    timeout(Duration::from_secs(12), async {
+        loop {
+            assert!(
+                process.try_wait().unwrap().is_none(),
+                "standalone runtime exited"
+            );
+            if let Ok(io) = local::connect(installation.config()).await {
+                return ChannelClient::connect(
+                    io,
+                    ClientHello {
+                        generations: SUPPORTED_GENERATIONS,
+                        client_class: ClientClass::Desktop,
+                        build: "integration-test".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("standalone runtime accepts connections")
+}
+
+async fn wait_for_file(path: &Path) {
+    timeout(Duration::from_secs(8), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agent entered the turn");
+}
+
+async fn file_signal(
+    client: &ChannelClient,
+    target: &RequestAddress,
+    path: &str,
+    nonce: Option<&str>,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let SignalNotification::Changed {
+                address,
+                name,
+                evidence,
+            } = client.next_signal().await.unwrap()
+                && &address == target
+                && name.starts_with("file:")
+                && evidence["path"] == path
+                && evidence["writeNonce"].as_str() == nonce
+            {
+                return evidence;
+            }
+        }
+    })
+    .await
+    .expect("native observer sends a scoped signal")
+}
+
+fn snapshot(item: PositionedItem) -> SessionSnapshot {
+    let PositionedItem::Snapshot { position, value } = item else {
+        panic!("expected an atomic activity snapshot");
+    };
+    let snapshot: SessionSnapshot = serde_json::from_value(value).unwrap();
+    assert_eq!(snapshot.seq, position);
+    snapshot
+}

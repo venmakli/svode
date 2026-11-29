@@ -1,0 +1,384 @@
+//! Shared connections, activity and catalogue calls. The placement supplies
+//! its own client's holds and any observations from managed terminals.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use svode_agents::activity::{DetailOutcome, MediaOutcome};
+use svode_agents::drafts::AgentDeclaration;
+use svode_agents::host::AgentSetupHost;
+use svode_agents::host::session_types::{DraftAgent, OpenIntent, SessionOpening};
+use svode_agents::host::sessions::{AgentClientId, AgentSessionHost, SessionStart};
+use svode_agents::identity::SessionKey;
+use svode_agents::interaction::{AnswerOutcome, InteractionAnswer};
+use svode_agents::prompt::PromptPart;
+use svode_agents::turns::{TurnHold, TurnMark};
+use svode_agents::{AgentCheck, SettingValue};
+use svode_core::agent_adapters::AgentId;
+
+use crate::RuntimeError;
+use crate::error::AppError;
+use crate::identity::RuntimeHost;
+use crate::stream::Stream;
+
+use super::catalog::{AgentSession, AgentSessionsHotStatusResult, AgentSessionsListResult};
+use super::{
+    AgentRuntimeOperations, AgentSessionCatalog, AgentSessionsOperations, CatalogTerminals,
+    StartedSession, begin_session_origin, catalog_session_id, normalize_project_path,
+};
+
+pub trait AgentHost: Sync {
+    fn identity_host(&self) -> &RuntimeHost;
+    fn sessions(&self) -> &Arc<AgentSessionHost>;
+    fn setup(&self) -> &AgentSetupHost;
+    fn session_catalog(&self) -> AgentSessionCatalog;
+    fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>>;
+    fn agent_client(&self) -> AgentClientId;
+    fn activity_stream(&self) -> Option<Stream>;
+    fn claim_turn(
+        &self,
+        cwd: &Path,
+    ) -> impl Future<Output = Result<Option<TurnHold>, AppError>> + Send;
+    fn repair_catalog_scope(&self, root: &Path) -> impl Future<Output = ()> + Send;
+    fn observe_session_rows(&self, sessions: &[AgentSession]);
+
+    /// Embedded clients supply window context. Byte clients resolve the
+    /// Space's canonical path before entering the shared owner.
+    fn session_project(
+        &self,
+        cwd: &Path,
+    ) -> impl Future<Output = Result<Option<PathBuf>, AppError>> + Send;
+
+    fn resolve_prompt(
+        &self,
+        parts: Vec<PromptPart>,
+        _project: Option<&Path>,
+    ) -> Result<Vec<PromptPart>, AppError> {
+        Ok(parts)
+    }
+
+    fn authorize_session(
+        &self,
+        session: &SessionKey,
+        project: Option<&str>,
+    ) -> Result<(), AppError>;
+}
+
+impl<T: AgentHost> AgentRuntimeOperations for T {
+    /// Opens a delivery of the session's snapshot and deltas; returns its id.
+    async fn agent_runtime_subscribe(&self, session: SessionKey) -> Result<u64, RuntimeError> {
+        let state = self.sessions();
+        let stream = self
+            .activity_stream()
+            .ok_or_else(|| RuntimeError::InvalidParameters {
+                message: "A runtime stream channel is required".into(),
+            })?;
+        Ok(state
+            .subscribe(self.agent_client(), &session, move |message| {
+                stream.send(message)
+            })
+            .map_err(AppError::from)?)
+    }
+
+    async fn agent_runtime_unsubscribe(&self, subscription: u64) -> Result<(), AppError> {
+        let state = self.sessions();
+        state.unsubscribe(self.agent_client(), subscription);
+        Ok(())
+    }
+
+    async fn agent_runtime_detail(
+        &self,
+        session: SessionKey,
+        item_id: String,
+        project_path: Option<String>,
+    ) -> Result<DetailOutcome, AppError> {
+        self.authorize_session(&session, project_path.as_deref())?;
+        let state = self.sessions();
+        Ok(state.runtime().detail(&session, &item_id))
+    }
+
+    /// The data of a media segment the runtime holds for an item (Stage 10
+    /// `08` R1).
+    async fn agent_runtime_media(
+        &self,
+        session: SessionKey,
+        item_id: String,
+        segment_id: String,
+        project_path: Option<String>,
+    ) -> Result<MediaOutcome, AppError> {
+        self.authorize_session(&session, project_path.as_deref())?;
+        let state = self.sessions();
+        Ok(state.runtime().media(&session, &item_id, &segment_id))
+    }
+
+    /// Returns the turn id once the runtime accepted the prompt. `mark` is the
+    /// request of the composer draft the prompt was sent from, such as
+    /// «Зафиксировать с агентом» (Stage 11 1.E); a plain prompt has none.
+    async fn agent_runtime_prompt(
+        &self,
+        session: SessionKey,
+        prompt: Vec<PromptPart>,
+        mark: Option<TurnMark>,
+        project_path: Option<String>,
+    ) -> Result<String, AppError> {
+        self.authorize_session(&session, project_path.as_deref())?;
+        let prompt = self.resolve_prompt(prompt, project_path.as_deref().map(Path::new))?;
+        let state = self.sessions();
+        let cwd = state.runtime().session_workdir(&session)?;
+        let claim = self.claim_turn(&cwd).await?;
+        Ok(state
+            .runtime()
+            .prompt_holding(&session, &prompt, mark, claim)?)
+    }
+
+    /// Changes a declared setting of the session (C6); returns once the agent
+    /// confirmed the value.
+    async fn agent_runtime_set_setting(
+        &self,
+        session: SessionKey,
+        value: SettingValue,
+        project_path: Option<String>,
+    ) -> Result<(), AppError> {
+        self.authorize_session(&session, project_path.as_deref())?;
+        let state = self.sessions();
+        Ok(state.runtime().set_setting(&session, &value).await?)
+    }
+
+    async fn agent_runtime_cancel(
+        &self,
+        session: SessionKey,
+        project_path: Option<String>,
+    ) -> Result<(), AppError> {
+        self.authorize_session(&session, project_path.as_deref())?;
+        let state = self.sessions();
+        Ok(state.runtime().cancel(&session)?)
+    }
+
+    async fn agent_runtime_answer(
+        &self,
+        session: SessionKey,
+        interaction: String,
+        answer: InteractionAnswer,
+        project_path: Option<String>,
+    ) -> Result<AnswerOutcome, AppError> {
+        self.authorize_session(&session, project_path.as_deref())?;
+        let state = self.sessions();
+        Ok(state.runtime().answer(&session, &interaction, answer)?)
+    }
+
+    /// The user's explicit check of an agent: starts it, runs `initialize` and
+    /// closes it unless something else needs the connection.
+    async fn agent_runtime_check(&self, agent: String) -> Result<AgentCheck, AppError> {
+        let connections = self.sessions();
+        Ok(connections.check(&agent).await)
+    }
+
+    /// A draft chose `agent` in the Space `cwd` — a new session draft, an Actor
+    /// binding or the device's default agent: its connection starts (a C1
+    /// boundary) so its readiness shows before the first prompt, with the
+    /// draft's session where the agent has evidence for it (Stage 11 `03`).
+    async fn agent_runtime_hold_draft(
+        &self,
+        agent: String,
+        cwd: PathBuf,
+    ) -> Result<DraftAgent, AppError> {
+        let connections = self.sessions();
+        session_dir(&cwd)?;
+        self.session_project(&cwd).await?;
+        Ok(connections
+            .hold_draft(self.agent_client(), &agent, &cwd)
+            .await)
+    }
+
+    /// What `agent` declared last on this device, per model, the latest first:
+    /// the values a draft shows without a draft session (Stage 11 `03`).
+    async fn agent_runtime_last_declarations(
+        &self,
+        agent: String,
+    ) -> Result<Vec<AgentDeclaration>, AppError> {
+        let state = self.sessions();
+        Ok(state.runtime().last_declarations(&agent))
+    }
+
+    async fn agent_runtime_release_draft(&self, hold: u64) -> Result<(), AppError> {
+        let connections = self.sessions();
+        connections.release_draft(self.agent_client(), hold);
+        Ok(())
+    }
+
+    /// The first send of a new session draft: the session the draft `hold`
+    /// created, or a new one in `cwd` with the draft's setting values, takes the
+    /// prompt.
+    async fn agent_runtime_start_session(
+        &self,
+        agent: String,
+        cwd: PathBuf,
+        settings: Vec<SettingValue>,
+        prompt: Vec<PromptPart>,
+        hold: Option<u64>,
+        mark: Option<TurnMark>,
+    ) -> Result<StartedSession, AppError> {
+        let connections = self.sessions();
+        session_dir(&cwd)?;
+        let source = AgentId::parse(&agent)
+            .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
+        let project = self.session_project(&cwd).await?;
+        let prompt = self.resolve_prompt(prompt, project.as_deref())?;
+        let claim = self.claim_turn(&cwd).await?;
+        let origin = begin_session_origin(self.identity_host(), project, cwd.clone()).await?;
+        match connections
+            .start_session_holding(
+                self.agent_client(),
+                &agent,
+                &cwd,
+                &settings,
+                &prompt,
+                hold,
+                mark,
+                origin,
+                claim,
+            )
+            .await?
+        {
+            SessionStart::Started { session, turn_id } => Ok(StartedSession::Started {
+                session_id: catalog_session_id(&source, &session),
+                session,
+                turn_id,
+            }),
+            SessionStart::Unavailable { reason } => Ok(StartedSession::Unavailable { reason }),
+        }
+    }
+
+    /// Opens a listed session of the project in the chat (Stage 10 `04`,
+    /// opening and continuing) for `intent`: reading its history, attaching
+    /// it for the first send or attaching it as the user confirmed. Liveness
+    /// and the open turn are read now, so a send decides on what holds when it
+    /// attaches (DF-231 R2). `settings` are the values the user chose before
+    /// it, applied before any prompt. Never sends a prompt.
+    async fn agent_runtime_open_session(
+        &self,
+        project_path: String,
+        session_id: String,
+        intent: OpenIntent,
+        settings: Vec<SettingValue>,
+    ) -> Result<SessionOpening, AppError> {
+        let catalog = self.session_catalog();
+        let agents = self.sessions();
+        catalog
+            .open_chat(
+                project_path,
+                session_id,
+                intent,
+                settings,
+                agents,
+                self.catalog_terminals(),
+            )
+            .await
+    }
+
+    /// The chat stops driving the session between turns, so the terminal can
+    /// continue it.
+    async fn agent_runtime_release_session(
+        &self,
+        session: SessionKey,
+        project_path: Option<String>,
+    ) -> Result<(), AppError> {
+        self.authorize_session(&session, project_path.as_deref())?;
+        let connections = self.sessions();
+        Ok(connections.release_session(&session).await?)
+    }
+}
+
+impl<T: AgentHost> AgentSessionsOperations for T {
+    async fn agent_sessions_list(
+        &self,
+        project_path: String,
+    ) -> Result<AgentSessionsListResult, AppError> {
+        let catalog = self.session_catalog();
+        let agents = self.sessions();
+        let setup = self.setup();
+        let root = normalize_project_path(&project_path)?;
+        self.repair_catalog_scope(&root).await;
+        let result = catalog
+            .list(root, agents, setup, self.catalog_terminals())
+            .await?;
+        self.observe_session_rows(&result.sessions);
+        Ok(result)
+    }
+
+    /// A passive read of existing lists and the saved snapshot.
+    async fn agent_sessions_list_saved(
+        &self,
+        project_path: String,
+    ) -> Result<AgentSessionsListResult, AppError> {
+        let catalog = self.session_catalog();
+        let agents = self.sessions();
+        let root = normalize_project_path(&project_path)?;
+        catalog
+            .list_saved(root, agents, self.catalog_terminals())
+            .await
+    }
+
+    async fn agent_sessions_refresh(
+        &self,
+        project_path: String,
+    ) -> Result<AgentSessionsListResult, AppError> {
+        let catalog = self.session_catalog();
+        let agents = self.sessions();
+        let setup = self.setup();
+        let root = normalize_project_path(&project_path)?;
+        self.repair_catalog_scope(&root).await;
+        let result = catalog
+            .refresh(root, agents, setup, self.catalog_terminals())
+            .await?;
+        self.observe_session_rows(&result.sessions);
+        Ok(result)
+    }
+
+    async fn agent_sessions_hold_catalog(&self) -> Result<u64, AppError> {
+        let catalog = self.session_catalog();
+        let agents = self.sessions();
+        catalog.hold(agents, self.agent_client())
+    }
+
+    async fn agent_sessions_raise_catalog(&self) -> Result<(), AppError> {
+        let catalog = self.session_catalog();
+        let agents = self.sessions();
+        catalog.raise(agents);
+        Ok(())
+    }
+
+    async fn agent_sessions_release_catalog(&self, hold: u64) -> Result<(), AppError> {
+        let agents = self.sessions();
+        agents.release_catalog(self.agent_client(), hold);
+        Ok(())
+    }
+
+    async fn agent_sessions_hot_status(
+        &self,
+        project_path: String,
+        session_ids: Vec<String>,
+    ) -> Result<AgentSessionsHotStatusResult, AppError> {
+        let catalog = self.session_catalog();
+        let agents = self.sessions();
+        let root = normalize_project_path(&project_path)?;
+        self.repair_catalog_scope(&root).await;
+        let result = catalog
+            .hot_status(root, session_ids, agents, self.catalog_terminals())
+            .await?;
+        self.observe_session_rows(&result.sessions);
+        Ok(result)
+    }
+}
+
+/// A session works in an existing absolute directory.
+fn session_dir(cwd: &std::path::Path) -> Result<(), AppError> {
+    if cwd.is_absolute() && cwd.is_dir() {
+        Ok(())
+    } else {
+        Err(AppError::PathNotAccessible(
+            cwd.to_string_lossy().into_owned(),
+        ))
+    }
+}

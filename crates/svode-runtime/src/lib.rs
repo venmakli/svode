@@ -22,6 +22,7 @@ pub mod mcp;
 pub mod navigation;
 mod outcomes;
 pub mod pages;
+pub mod project_details;
 pub mod project_runtime;
 pub mod project_sessions;
 pub mod projects;
@@ -87,6 +88,7 @@ pub enum Capability {
     Actors,
     Routines,
     Projects,
+    ProjectDetails,
     Git,
     Storage,
     Variables,
@@ -124,6 +126,7 @@ pub enum Address<'a> {
     Host,
     SpaceSet(&'a [String]),
     ReleaseSpace,
+    AgentWorkdir(&'a std::path::Path),
     DocumentPair {
         source: &'a str,
         target: &'a str,
@@ -195,6 +198,7 @@ register_operations! {
     index: [IndexOperations],
     agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
     routines: [RoutineOperations],
+    project_details: [ProjectDetailsOperations],
     projects: [ProjectOperations, CloneSpaceOperation],
     git: [GitTransferOperations, GitOperations, RepositoryAccessOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
     apps: [AppOperations],

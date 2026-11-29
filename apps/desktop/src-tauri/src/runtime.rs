@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use svode_runtime::identity::{ProjectAddressError, RuntimeHost};
-use svode_runtime::pages::WatchOperations;
+use svode_runtime::pages::operations_host::{PageHost, PagePathChange};
 use svode_runtime::signals::Signal;
 #[cfg(test)]
 use svode_runtime::signals::SignalScope;
@@ -28,6 +28,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::AgentSessions,
     Capability::Routines,
     Capability::Projects,
+    Capability::ProjectDetails,
     Capability::Git,
     Capability::Apps,
     Capability::Attachments,
@@ -216,34 +217,84 @@ impl AddressResolver for LocalRuntime<'_> {
                 }
             }
             // Releasing interest stays valid after a Space's runtime closes.
-            Address::ReleaseSpace | Address::Host => {}
+            Address::ReleaseSpace | Address::AgentWorkdir(_) | Address::Host => {}
         }
         Ok(())
     }
 }
 
-impl WatchOperations for LocalRuntime<'_> {
-    async fn watch_space(&self, space: String, watch_files: Option<bool>) -> Result<(), AppError> {
-        let subscriber = self
-            .subscriber
-            .clone()
-            .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
-        let host = DesktopProjectHost(self.app.clone());
-        let executor = tauri::async_runtime::handle().inner().clone();
-        let watch_files = watch_files.unwrap_or(true);
-        crate::commands::blocking(move || subscriber.watch(host, executor, space, watch_files))
-            .await
+pub(crate) struct EmbeddedPathChange {
+    app: AppHandle,
+    space: String,
+    _guard: crate::navigation::PathChange,
+}
+
+impl PagePathChange for EmbeddedPathChange {
+    fn moved(&mut self, from: &str, to: &str, _converted: bool) {
+        crate::navigation::artifact_moved(&self.app, &self.space, from, to);
+    }
+}
+
+impl PageHost for LocalRuntime<'_> {
+    type Watch = DesktopProjectHost;
+    type PathChange = EmbeddedPathChange;
+
+    fn page_index(&self) -> &svode_core::index::state::IndexRuntimeState {
+        &self.app.state::<IndexState>().inner().core
     }
 
-    async fn unwatch_space(&self, space: String) -> Result<(), AppError> {
-        let Some(subscriber) = self.subscriber.clone() else {
-            return Ok(());
-        };
-        crate::commands::blocking(move || {
-            subscriber.unwatch(&space);
-            Ok(())
-        })
-        .await
+    fn page_updates(&self) -> &svode_core::index::update::IndexUpdateState {
+        self.app
+            .state::<crate::index::update::IndexUpdateState>()
+            .inner()
+            .core()
+    }
+
+    fn page_nonces(&self) -> &svode_core::page::nonce::WriteNonceRegistry {
+        self.app
+            .state::<Arc<svode_core::page::nonce::WriteNonceRegistry>>()
+            .inner()
+    }
+
+    fn page_autocommit(&self) -> &svode_core::git::autocommit::AutocommitService {
+        self.app
+            .state::<Arc<svode_core::git::autocommit::AutocommitService>>()
+            .inner()
+    }
+
+    fn page_git_cli(&self) -> Option<svode_core::git::cli::GitCli> {
+        crate::git::require_cli(&self.app.state::<crate::git::GitState>()).ok()
+    }
+
+    async fn authorize_mutation(
+        &self,
+        path: &Path,
+    ) -> Result<svode_core::git::access::RepositoryAccessSnapshot, AppError> {
+        crate::git::access::require_repository_mutation(self.app, path).await
+    }
+
+    fn start_path_change(&self, space: &str) -> Self::PathChange {
+        EmbeddedPathChange {
+            app: self.app.clone(),
+            space: space.to_owned(),
+            _guard: crate::navigation::path_change(space),
+        }
+    }
+
+    fn artifact_removed(&self, space: &str) {
+        crate::navigation::artifact_removed(self.app, space);
+    }
+
+    fn watch_host(&self) -> Self::Watch {
+        DesktopProjectHost(self.app.clone())
+    }
+
+    fn signal_subscriber(&self) -> Option<Arc<SignalSubscriber>> {
+        self.subscriber.clone()
+    }
+
+    fn executor(&self) -> tokio::runtime::Handle {
+        tauri::async_runtime::handle().inner().clone()
     }
 }
 

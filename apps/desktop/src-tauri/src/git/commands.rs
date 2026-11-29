@@ -190,8 +190,7 @@ pub(crate) fn message_language(app: &AppHandle) -> MessageLanguage {
     app.path()
         .app_config_dir()
         .ok()
-        .and_then(|dir| crate::space::settings::read_app_preferences(&dir).ok())
-        .map(|preferences| MessageLanguage::from_locale(&preferences.language))
+        .map(|dir| svode_runtime::git::message_language(&dir))
         .unwrap_or_default()
 }
 

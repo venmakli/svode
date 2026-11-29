@@ -16,7 +16,7 @@ use crate::index::{IndexKey, IndexState};
 use crate::project_runtime::ProjectRuntimeState;
 use crate::routines::RoutineSchedulerState;
 use crate::runtime::LocalRuntime;
-use crate::space::{config, content_tree, project, settings, types::*};
+use crate::space::{config, project, settings, types::*};
 use svode_core::git::autocommit::{AutocommitService, SystemCommitKind};
 use svode_core::git::path::normalize_space_folder;
 use svode_core::git::{local_repair, ops};
@@ -684,9 +684,6 @@ impl ProjectOperations for LocalRuntime<'_> {
         )
         .await
     }
-    async fn list_spaces(&self, space_path: String) -> Result<Vec<SpaceInfo>, AppError> {
-        blocking(move || content_tree::list_child_spaces(Path::new(&space_path))).await
-    }
     async fn reorder_spaces(
         &self,
         project_path: String,
@@ -718,7 +715,7 @@ impl ProjectOperations for LocalRuntime<'_> {
             }
         }
 
-        content_tree::list_child_spaces(&parent)
+        svode_runtime::project_details::list_spaces(&parent)
     }
     async fn create_space(
         &self,
@@ -1000,13 +997,6 @@ impl ProjectOperations for LocalRuntime<'_> {
         }
 
         Ok(())
-    }
-    async fn get_space_config(&self, space_path: String) -> Result<SpaceConfig, AppError> {
-        blocking(move || {
-            let path = Path::new(&space_path);
-            config::read_space_config(path)
-        })
-        .await
     }
     async fn save_space_config(
         &self,

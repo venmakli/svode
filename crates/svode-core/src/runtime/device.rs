@@ -15,8 +15,17 @@ pub const PRODUCT_IDENTIFIER_ENV: &str = "SVODE_PRODUCT_IDENTIFIER";
 /// joined with the product identifier, as the desktop app resolves it.
 /// `None` when the OS has no config directory for the user.
 pub fn config_dir() -> Option<PathBuf> {
+    installation_dir(dirs::config_dir()?)
+}
+
+/// Device-local data for the agents of this installation.
+pub fn data_dir() -> Option<PathBuf> {
+    installation_dir(dirs::data_dir()?)
+}
+
+fn installation_dir(base: PathBuf) -> Option<PathBuf> {
     let identifier = std::env::var(PRODUCT_IDENTIFIER_ENV).ok();
-    config_dir_in(dirs::config_dir()?.as_path(), identifier.as_deref())
+    config_dir_in(&base, identifier.as_deref())
 }
 
 /// Repository access evidence store of the install, shared with the desktop

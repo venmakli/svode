@@ -164,33 +164,6 @@ pub fn delete_space(
     config::write_space_config(parent_path, &parent_config)
 }
 
-/// List spaces of a space by reading its config and resolving paths.
-pub fn list_spaces(parent_path: &Path) -> Result<Vec<SpaceInfo>, AppError> {
-    Ok(
-        svode_core::content_tree::list_project_children(parent_path)?
-            .into_iter()
-            .map(|child| SpaceInfo {
-                id: child.id,
-                name: child.name,
-                icon: child.icon,
-                description: child.description,
-                path: system_path::user_facing_path(&child.path),
-                has_spaces: child.has_spaces,
-                has_schema: child.has_schema,
-                has_app: child.has_app,
-                last_opened: None,
-                status: match child.status {
-                    svode_core::page::SpaceReadiness::Ready => SpaceStatus::Ready,
-                    svode_core::page::SpaceReadiness::Missing => SpaceStatus::Missing,
-                    svode_core::page::SpaceReadiness::Broken => SpaceStatus::Broken,
-                },
-                lfs_state: LfsState::NotApplicable,
-                config_unreadable: child.config_unreadable,
-            })
-            .collect(),
-    )
-}
-
 /// Update the repo URL for a space in the parent config.
 pub fn reconcile_space_url(
     parent_path: &Path,
@@ -222,13 +195,14 @@ pub fn remove_missing_space(parent_path: &Path, space_id: &str) -> Result<(), Ap
 #[cfg(test)]
 mod tests {
     use super::{
-        delete_space, has_schema_capability, import_existing_submodule_spaces, list_spaces,
+        delete_space, has_schema_capability, import_existing_submodule_spaces,
         read_registered_config, reconcile_space_url, remove_missing_space,
     };
     use crate::space::types::{SpaceStatus, Unreadable};
     use std::path::Path;
     use svode_core::git::ops::SubmoduleConfig;
     use svode_core::project::scaffold::{self, Storage};
+    use svode_runtime::project_details::list_spaces;
 
     /// Connect an inline child space the way a registration does.
     fn connect_inline(project: &Path, folder: &str) -> String {

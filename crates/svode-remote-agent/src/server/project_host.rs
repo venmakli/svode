@@ -1,0 +1,381 @@
+use std::path::Path;
+use std::sync::{Arc, Weak};
+
+use svode_agents::host::AgentSetupHost;
+use svode_agents::host::sessions::AgentSessionHost;
+use svode_core::actors::resolver::ActorCatalogState;
+use svode_core::git::GitError;
+use svode_core::git::access::{
+    ACCESS_STORE_FILE, RepositoryAccessSnapshot, RepositoryAccessState, local_repository_root,
+};
+use svode_core::git::autocommit::AutocommitService;
+use svode_core::git::cli::GitCli;
+use svode_core::git::host::HostFuture;
+use svode_core::git::state::GitRuntime;
+use svode_core::git::versions::MessageLanguage;
+use svode_core::index::IndexKey;
+use svode_core::page::nonce::WriteNonceRegistry;
+use svode_runtime::agent_sessions::AgentSessionCatalog;
+use svode_runtime::error::AppError;
+use svode_runtime::git::{GitSignal, service::GitService};
+use svode_runtime::identity::RuntimeHost;
+use svode_runtime::project_runtime::{ProjectHost, ProjectRuntime};
+use svode_runtime::signals::{AttachmentsInvalidationPayload, ProjectSignal, Signal};
+use svode_runtime::subscriptions::SignalSubscriptions;
+use svode_runtime::watcher::{ByteSourceChanges, WatchHost};
+use tokio::runtime::Handle;
+
+#[derive(Clone)]
+pub(super) struct ProjectPlacement(Arc<Installation>);
+
+struct Installation {
+    identity: Arc<RuntimeHost>,
+    projects: Arc<ProjectRuntime>,
+    repositories: Arc<Repositories>,
+    signals: Arc<SignalSubscriptions>,
+    git: Arc<GitService>,
+    autocommit: AutocommitService,
+    nonces: WriteNonceRegistry,
+    setup: AgentSetupHost,
+    agents: Arc<AgentSessionHost>,
+    catalog: AgentSessionCatalog,
+    executor: Handle,
+}
+
+struct Repositories {
+    cli: Arc<GitRuntime>,
+    access: RepositoryAccessState,
+    actors: ActorCatalogState,
+}
+
+impl ProjectPlacement {
+    pub(super) fn new(identity: Arc<RuntimeHost>, data: &Path) -> Self {
+        let executor = Handle::current();
+        let setup = AgentSetupHost::new(data, identity.config_dir().to_path_buf());
+        let agents = Arc::new(AgentSessionHost::for_installation(
+            data,
+            setup.clone(),
+            executor.clone(),
+        ));
+        let catalog = AgentSessionCatalog::new().for_host(&identity);
+        let projects = Arc::new(ProjectRuntime::default());
+        let signals = Arc::new(SignalSubscriptions::default());
+        let repositories = Arc::new(Repositories {
+            cli: Arc::new(GitRuntime::new()),
+            access: RepositoryAccessState::new(),
+            actors: ActorCatalogState::new(),
+        });
+        Self(Arc::new_cyclic(|installation| {
+            let git = Arc::new(GitService::new(
+                repositories.cli.clone(),
+                GitPlacement {
+                    installation: installation.clone(),
+                    projects: projects.clone(),
+                },
+                executor.clone(),
+                identity.config_dir(),
+            ));
+            agents.runtime().observe_turns(git.clone());
+            Installation {
+                identity,
+                projects,
+                signals,
+                repositories,
+                autocommit: git.autocommit(),
+                git,
+                nonces: WriteNonceRegistry::default(),
+                setup,
+                agents,
+                catalog,
+                executor,
+            }
+        }))
+    }
+
+    pub(super) fn identity(&self) -> &RuntimeHost {
+        &self.0.identity
+    }
+
+    pub(super) fn projects(&self) -> &ProjectRuntime {
+        &self.0.projects
+    }
+
+    pub(super) fn signals(&self) -> &Arc<SignalSubscriptions> {
+        &self.0.signals
+    }
+
+    pub(super) fn agents(&self) -> &Arc<AgentSessionHost> {
+        &self.0.agents
+    }
+
+    pub(super) fn setup(&self) -> &AgentSetupHost {
+        &self.0.setup
+    }
+
+    pub(super) fn catalog(&self) -> AgentSessionCatalog {
+        self.0.catalog.clone()
+    }
+
+    pub(super) fn autocommit(&self) -> &AutocommitService {
+        &self.0.autocommit
+    }
+
+    pub(super) fn executor(&self) -> &Handle {
+        &self.0.executor
+    }
+
+    pub(super) fn follow_agents(&self) {
+        self.0
+            .catalog
+            .follow_acp_changes(self.executor(), self.agents());
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.agents().shutdown().await;
+        self.0.git.close_on_quit().await;
+        self.projects().close_all(self).await;
+    }
+
+    pub(super) fn serves(&self, path: &Path) -> bool {
+        path.canonicalize()
+            .is_ok_and(|path| self.projects().owns_project(&path))
+    }
+
+    pub(super) async fn authorize_repository(
+        &self,
+        path: &Path,
+    ) -> Result<RepositoryAccessSnapshot, GitError> {
+        let cli = self.0.repositories.cli.require_cli()?;
+        let store = self.identity().config_dir().join(ACCESS_STORE_FILE);
+        self.0
+            .repositories
+            .access
+            .require_mutation(&cli, path, &store)
+            .await
+    }
+
+    fn invalidate_actors(&self, repository: &Path) {
+        match self.actor_catalog().mark_repository_dirty(repository) {
+            Ok(evidence) => {
+                for signal in self.projects().actor_invalidation_signals(evidence) {
+                    self.publish_signal(&signal);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "actor observation invalidation failed"),
+        }
+    }
+}
+
+impl ProjectHost for ProjectPlacement {
+    fn git(&self) -> Option<&GitService> {
+        Some(&self.0.git)
+    }
+
+    async fn repair_project(&self, project: &Path) {
+        self.0.git.repair_project(project).await;
+    }
+
+    async fn repair_scope(&self, project: &Path, dir: &Path) {
+        self.0.git.repair_scope_best_effort(project, dir).await;
+    }
+
+    // Desktop-specific LFS download and WebView asset delivery hold these keys.
+    async fn release_index_keys(&self, _keys: Vec<IndexKey>) {}
+
+    async fn space_unready(&self, _key: IndexKey) {}
+
+    fn publish(&self, signal: ProjectSignal) {
+        self.publish_signal(&Signal::Project(signal));
+    }
+
+    fn commit_creations(&self, project: &Path) {
+        let hold = self.projects().hold_repository(project);
+        let placement = self.clone();
+        let project = project.to_path_buf();
+        self.executor().spawn(async move {
+            let _hold = hold;
+            placement
+                .0
+                .git
+                .commit_space_creations(placement.autocommit(), &project)
+                .await;
+        });
+    }
+}
+
+impl WatchHost for ProjectPlacement {
+    fn project_runtime(&self) -> &ProjectRuntime {
+        self.projects()
+    }
+
+    fn write_nonces(&self) -> &WriteNonceRegistry {
+        &self.0.nonces
+    }
+
+    fn actor_catalog(&self) -> &ActorCatalogState {
+        &self.0.repositories.actors
+    }
+
+    fn watch_git_cli(&self) -> Result<GitCli, AppError> {
+        Ok(self.0.repositories.cli.require_cli()?)
+    }
+
+    fn publish_signal(&self, signal: &Signal) {
+        self.signals().publish(signal);
+    }
+
+    fn context_targets(&self, _path: &Path) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn has_byte_sources(&self) -> bool {
+        false
+    }
+
+    fn collect_byte_source_changes(
+        &self,
+        _path: &Path,
+        _removed: bool,
+        _changes: &mut ByteSourceChanges,
+    ) {
+    }
+
+    fn publish_byte_source_changes(&self, _changes: ByteSourceChanges) {}
+
+    fn invalidate_attachment_sources(&self, _evidence: &AttachmentsInvalidationPayload) {}
+}
+
+struct GitPlacement {
+    installation: Weak<Installation>,
+    projects: Arc<ProjectRuntime>,
+}
+
+impl GitPlacement {
+    fn placement(&self) -> Option<ProjectPlacement> {
+        self.installation.upgrade().map(ProjectPlacement)
+    }
+}
+
+impl svode_runtime::git::service::GitEffects for GitPlacement {
+    fn message_language(&self) -> MessageLanguage {
+        self.placement()
+            .map(|placement| {
+                svode_runtime::git::message_language(placement.identity().config_dir())
+            })
+            .unwrap_or_default()
+    }
+
+    fn client_visible(&self, _client: &str) -> bool {
+        false
+    }
+
+    fn project_runtime(&self) -> &ProjectRuntime {
+        &self.projects
+    }
+
+    fn signal(&self, signal: GitSignal) {
+        if let Some(placement) = self.placement() {
+            placement.publish_signal(&Signal::Git(signal));
+        }
+    }
+
+    fn authorize_repository<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> HostFuture<'a, Result<(), GitError>> {
+        Box::pin(async move {
+            let placement = self
+                .placement()
+                .ok_or_else(|| GitError::General("Runtime closed".into()))?;
+            placement.authorize_repository(repository).await.map(|_| ())
+        })
+    }
+
+    fn invalidate_repository_access<'a>(
+        &'a self,
+        cli: &'a GitCli,
+        repository: &'a Path,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(placement) = self.placement()
+                && let Err(error) = placement
+                    .0
+                    .repositories
+                    .access
+                    .invalidate(cli, repository)
+                    .await
+            {
+                tracing::warn!(%error, "repository access invalidation failed");
+            }
+        })
+    }
+
+    fn record_write_evidence<'a>(
+        &'a self,
+        cli: &'a GitCli,
+        repository: &'a Path,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(placement) = self.placement() {
+                let store = placement.identity().config_dir().join(ACCESS_STORE_FILE);
+                if let Err(error) = placement
+                    .0
+                    .repositories
+                    .access
+                    .record_writable_evidence(cli, repository, &store)
+                    .await
+                {
+                    tracing::warn!(%error, "repository write evidence was not recorded");
+                }
+            }
+        })
+    }
+
+    fn refresh_synced_repository<'a>(
+        &'a self,
+        cli: &'a GitCli,
+        repository: &'a Path,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(placement) = self.placement() else {
+                return;
+            };
+            self.record_write_evidence(cli, repository).await;
+            let projects = placement.projects();
+            if let Some(key) = projects.index().key_for_space_dir(repository).await {
+                if let IndexKey::Root(project) = &key
+                    && let Err(error) = projects.refresh_after_root_pull(&placement, project).await
+                {
+                    tracing::warn!(%error, "root Spaces were not refreshed after sync");
+                }
+                if let Err(error) = projects.repair_space(&key).await {
+                    tracing::warn!(%error, "repository index was not refreshed after sync");
+                }
+                projects
+                    .index()
+                    .invalidate_project_backlinks(key.project())
+                    .await;
+            }
+            placement.invalidate_actors(repository);
+        })
+    }
+
+    fn invalidate_actor_space<'a>(&'a self, space: &'a Path) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(placement) = self.placement() else {
+                return;
+            };
+            if let Ok(repository) = local_repository_root(space) {
+                placement.invalidate_actors(&repository);
+            }
+        })
+    }
+
+    fn invalidate_committed_actors(&self, repository: &Path) {
+        if let Some(placement) = self.placement() {
+            placement.invalidate_actors(repository);
+        }
+    }
+
+    fn refresh_unsent_lfs(&self, _repository: &Path) {}
+}

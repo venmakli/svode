@@ -23,7 +23,6 @@ pub mod mcp;
 mod media;
 mod native_file_drop;
 mod navigation;
-mod page;
 mod process;
 mod project_list;
 mod project_runtime;
@@ -34,7 +33,6 @@ mod runtime;
 mod space;
 mod speech;
 mod storage;
-mod structure;
 mod terminal;
 mod webview_file_drop;
 

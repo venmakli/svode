@@ -1,0 +1,356 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use svode_agents::AgentRuntimeError;
+use svode_agents::host::AgentSetupHost;
+use svode_agents::host::sessions::{AgentClientId, AgentSessionHost};
+use svode_agents::identity::SessionKey;
+use svode_agents::prompt::PromptPart;
+use svode_agents::turns::TurnHold;
+use svode_core::git::access::RepositoryAccessSnapshot;
+use svode_core::git::autocommit::AutocommitService;
+use svode_core::git::cli::GitCli;
+use svode_core::git::path::contained_file;
+use svode_core::index::{state::IndexRuntimeState, update::IndexUpdateState};
+use svode_core::page::nonce::WriteNonceRegistry;
+use svode_runtime::agent_sessions::catalog::AgentSession;
+use svode_runtime::agent_sessions::operations_host::AgentHost;
+use svode_runtime::agent_sessions::{AgentSessionCatalog, CatalogTerminals};
+use svode_runtime::channel::{
+    ChannelStreamProvider, PositionedItem, ResolvedAddress, StreamQuery, StreamSource,
+};
+use svode_runtime::error::AppError;
+use svode_runtime::identity::RuntimeHost;
+use svode_runtime::pages::operations_host::{PageHost, PagePathChange};
+use svode_runtime::signals::{ContentRelocation, Signal};
+use svode_runtime::stream::Stream;
+use svode_runtime::subscriptions::{SignalSubscriber, SignalSubscriptions};
+use svode_runtime::watcher::WatchHost;
+use svode_runtime::{
+    Address, AddressResolver, Capability, ChannelRegistry, Connection, RuntimeError,
+    agent_sessions, pages, project_details,
+};
+use tokio::runtime::Handle;
+
+use super::project_host::ProjectPlacement;
+
+pub(super) struct ClientPlacement {
+    placement: ProjectPlacement,
+    client: AgentClientId,
+    subscriber: Option<Arc<SignalSubscriber>>,
+}
+
+impl ClientPlacement {
+    pub(super) fn registry(
+        placement: ProjectPlacement,
+        subscriber: Option<Arc<SignalSubscriber>>,
+    ) -> ChannelRegistry {
+        let client = placement.agents().open_client();
+        let host = Arc::new(Self {
+            placement,
+            client,
+            subscriber,
+        });
+        ChannelRegistry::new([
+            pages::Operation::bind_channel(host.clone())
+                .expect("Pages have a complete channel binding"),
+            project_details::Operation::bind_channel(host.clone())
+                .expect("ProjectDetails has a complete channel binding"),
+            agent_sessions::Operation::bind_channel(host)
+                .expect("AgentSessions has a complete channel binding"),
+        ])
+    }
+}
+
+impl Drop for ClientPlacement {
+    fn drop(&mut self) {
+        self.placement.agents().release_client(self.client);
+    }
+}
+
+impl AddressResolver for ClientPlacement {
+    async fn admit(&self, address: Address<'_>) -> Result<(), AppError> {
+        let served = match address {
+            Address::Host | Address::ReleaseSpace => true,
+            Address::Project(path) => self.placement.serves(Path::new(path)),
+            Address::Space { space, project } | Address::SpaceConfig { space, project } => {
+                let root = self.placement.projects().project_for_path(Path::new(space));
+                root.is_some_and(|root| {
+                    project.is_none_or(|project| Path::new(project) == root)
+                        && self.placement.serves(&root)
+                })
+            }
+            Address::AgentWorkdir(cwd) => self
+                .placement
+                .projects()
+                .project_for_path(cwd)
+                .is_some_and(|root| self.placement.serves(&root)),
+            Address::DocumentPair { source, target } => {
+                let projects = self.placement.projects();
+                projects
+                    .project_for_path(Path::new(source))
+                    .is_some_and(|root| {
+                        projects.project_for_path(Path::new(target)).as_ref() == Some(&root)
+                            && self.placement.serves(&root)
+                    })
+            }
+            Address::SpaceSet(_) => false,
+        };
+        if !served {
+            return Err(AppError::PathNotAccessible(
+                "Project is outside this runtime's service".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl PageHost for ClientPlacement {
+    type Watch = ProjectPlacement;
+    type PathChange = PathChange;
+
+    fn page_index(&self) -> &IndexRuntimeState {
+        self.placement.projects().index()
+    }
+
+    fn page_updates(&self) -> &IndexUpdateState {
+        self.placement.projects().index_updates()
+    }
+
+    fn page_nonces(&self) -> &WriteNonceRegistry {
+        self.placement.write_nonces()
+    }
+
+    fn page_autocommit(&self) -> &AutocommitService {
+        self.placement.autocommit()
+    }
+
+    fn page_git_cli(&self) -> Option<GitCli> {
+        self.placement.watch_git_cli().ok()
+    }
+
+    async fn authorize_mutation(&self, path: &Path) -> Result<RepositoryAccessSnapshot, AppError> {
+        Ok(self.placement.authorize_repository(path).await?)
+    }
+
+    fn start_path_change(&self, space: &str) -> Self::PathChange {
+        self.placement
+            .publish_signal(&Signal::relocation(space.to_owned(), None));
+        PathChange {
+            signals: self.placement.signals().clone(),
+            space: space.to_owned(),
+            moves: Vec::new(),
+        }
+    }
+
+    fn artifact_removed(&self, _space: &str) {}
+
+    fn watch_host(&self) -> ProjectPlacement {
+        self.placement.clone()
+    }
+
+    fn signal_subscriber(&self) -> Option<Arc<SignalSubscriber>> {
+        self.subscriber.clone()
+    }
+
+    fn executor(&self) -> Handle {
+        self.placement.executor().clone()
+    }
+}
+
+pub(super) struct PathChange {
+    signals: Arc<SignalSubscriptions>,
+    space: String,
+    moves: Vec<ContentRelocation>,
+}
+
+impl PagePathChange for PathChange {
+    fn moved(&mut self, from: &str, to: &str, converted: bool) {
+        if from != to {
+            self.moves.push(ContentRelocation {
+                from: from.into(),
+                to: to.into(),
+                converted,
+            });
+        }
+    }
+}
+
+impl Drop for PathChange {
+    fn drop(&mut self) {
+        self.signals
+            .publish(&Signal::relocation(self.space.clone(), Some(&self.moves)));
+    }
+}
+
+impl AgentHost for ClientPlacement {
+    fn identity_host(&self) -> &RuntimeHost {
+        self.placement.identity()
+    }
+
+    fn sessions(&self) -> &Arc<AgentSessionHost> {
+        self.placement.agents()
+    }
+
+    fn setup(&self) -> &AgentSetupHost {
+        self.placement.setup()
+    }
+
+    fn session_catalog(&self) -> AgentSessionCatalog {
+        self.placement.catalog()
+    }
+
+    fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
+        None
+    }
+
+    fn agent_client(&self) -> AgentClientId {
+        self.client
+    }
+
+    fn activity_stream(&self) -> Option<Stream> {
+        None
+    }
+
+    async fn claim_turn(&self, cwd: &Path) -> Result<Option<TurnHold>, AppError> {
+        let project = self
+            .session_project(cwd)
+            .await?
+            .ok_or_else(outside_project)?;
+        self.placement
+            .projects()
+            .hold_repository(&project)
+            .map(Some)
+            .ok_or_else(outside_project)
+    }
+
+    async fn repair_catalog_scope(&self, root: &Path) {
+        svode_runtime::project_runtime::ProjectHost::repair_scope(&self.placement, root, root)
+            .await;
+    }
+
+    fn observe_session_rows(&self, _sessions: &[AgentSession]) {}
+
+    async fn session_project(&self, cwd: &Path) -> Result<Option<PathBuf>, AppError> {
+        self.placement
+            .projects()
+            .project_for_path(cwd)
+            .filter(|project| self.placement.serves(project))
+            .map(Some)
+            .ok_or_else(outside_project)
+    }
+
+    fn authorize_session(
+        &self,
+        session: &SessionKey,
+        project: Option<&str>,
+    ) -> Result<(), AppError> {
+        authorize_session(
+            &self.placement,
+            session,
+            Path::new(project.ok_or_else(outside_project)?),
+        )
+    }
+
+    fn resolve_prompt(
+        &self,
+        parts: Vec<PromptPart>,
+        project: Option<&Path>,
+    ) -> Result<Vec<PromptPart>, AppError> {
+        let root = project.ok_or_else(outside_project)?;
+        parts
+            .into_iter()
+            .map(|part| match part {
+                PromptPart::File { path, name } => {
+                    let path = contained_file(root, path.to_str().ok_or_else(outside_project)?)?;
+                    Ok(PromptPart::File { path, name })
+                }
+                text => Ok(text),
+            })
+            .collect()
+    }
+}
+
+fn outside_project() -> AppError {
+    AppError::PathNotAccessible("Address is outside the served project".into())
+}
+
+fn authorize_session(
+    placement: &ProjectPlacement,
+    key: &SessionKey,
+    project: &Path,
+) -> Result<(), AppError> {
+    let cwd = placement.agents().runtime().session_workdir(key)?;
+    if placement.projects().project_for_path(&cwd).as_deref() != Some(project) {
+        return Err(AgentRuntimeError::SessionNotFound.into());
+    }
+    Ok(())
+}
+
+impl ChannelStreamProvider for ProjectPlacement {
+    fn open<'a>(
+        &'a self,
+        _caller: &'a Connection,
+        target: &'a ResolvedAddress,
+        capability: Capability,
+        query: &'a StreamQuery,
+    ) -> futures_util::future::BoxFuture<'a, Result<StreamSource, RuntimeError>> {
+        Box::pin(async move {
+            let (
+                Capability::AgentSessions,
+                ResolvedAddress::Project(project),
+                StreamQuery::Positioned { object, .. },
+            ) = (capability, target, query)
+            else {
+                return Err(RuntimeError::CapabilityUnavailable);
+            };
+            let session: SessionKey =
+                serde_json::from_str(object).map_err(|_| RuntimeError::InvalidParameters {
+                    message: "Invalid session stream identifier".into(),
+                })?;
+            authorize_session(self, &session, project)?;
+            let subscription = self
+                .agents()
+                .runtime()
+                .subscribe(&session)
+                .map_err(AppError::from)?;
+            let snapshot = serde_json::to_value(&subscription.snapshot).map_err(|error| {
+                RuntimeError::ResponseEncoding {
+                    message: error.to_string(),
+                }
+            })?;
+            let position = subscription.snapshot.seq;
+            // Every new subscription starts with the atomic snapshot from
+            // the same source as embedded delivery. No replay is kept by the channel.
+            let items = futures_util::stream::unfold(
+                (
+                    Some(PositionedItem::Snapshot {
+                        position,
+                        value: snapshot,
+                    }),
+                    subscription.deltas,
+                ),
+                |(first, mut deltas)| async move {
+                    let item = match first {
+                        Some(snapshot) => snapshot,
+                        None => match deltas.recv().await {
+                            Ok(delta) => match serde_json::to_value(&delta) {
+                                Ok(value) => PositionedItem::Delta {
+                                    position: delta.seq,
+                                    value,
+                                },
+                                Err(_) => PositionedItem::Gap,
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                PositionedItem::Gap
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        },
+                    };
+                    Some((item, (None, deltas)))
+                },
+            );
+            Ok(StreamSource::positioned(items))
+        })
+    }
+}

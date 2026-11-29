@@ -129,6 +129,9 @@ macro_rules! operations {
               -> $result:ty, $error:ty; $scope:ident, $kind:ident;
               |$args:ident| $address:expr;
               $(@version $version:literal;)?
+              $(@stream $stream:ident;)?
+              $(@relative [$($relative:literal),+];)?
+              $(@contained [$($contained:literal),+];)?
               $(@channel [$($field:literal => $context:ident),* $(,)?];)?)*
         }
     )+) => {
@@ -179,14 +182,16 @@ macro_rules! operations {
                 host: std::sync::Arc<impl $($host +)+ $crate::AddressResolver + Send + Sync + 'static>,
             ) -> Option<$crate::ChannelCapability> {
                 if !Self::ALL.iter().all(|operation| match operation {
-                    $($(Self::$variant => $crate::registry::channel_bound!($([$($field),*])?),)*)+
+                    $($(Self::$variant => $crate::registry::channel_bound!($($stream)? $([$($field),*])?),)*)+
                 }) {
                     return None;
                 }
                 let admission = host.clone();
                 Some($crate::ChannelCapability {
                     capability: $crate::Capability::$capability,
-                    select: |name| Self::lookup(name).map(|op| (op.scope(), op.kind())),
+                    select: |name| Self::lookup(name)
+                        .filter(|op| !op.uses_channel_stream())
+                        .map(|op| (op.scope(), op.kind())),
                     dispatch: Box::new(move |name, invocation| {
                         let operation = Self::lookup(name).expect("operation selected from this group");
                         let host = host.clone();
@@ -200,6 +205,14 @@ macro_rules! operations {
                         })
                     }),
                 })
+            }
+
+            /// Activities have a platform adapter on embedded IPC and use the
+            /// channel's positioned stream controls on a byte connection.
+            pub fn uses_channel_stream(self) -> bool {
+                match self {
+                    $($(Self::$variant => $crate::registry::is_stream!($($stream)?),)*)+
+                }
             }
 
             pub(crate) fn dispatch(
@@ -227,6 +240,12 @@ macro_rules! operations {
                                             None,
                                         ),
                                         $crate::registry::Invocation::Channel { params, address } => {
+                                            $(
+                                                let params = address.document_pair_parameters(params, &[$($relative),+])?;
+                                            )?
+                                            $(
+                                                address.check_contained_parameters(&params, &[$($contained),+]).await?;
+                                            )?
                                             $(
                                                 if !params.get($version).and_then(serde_json::Value::as_str)
                                                     .is_some_and(|value| !value.is_empty())
@@ -263,7 +282,19 @@ macro_rules! operations {
     };
 }
 
+macro_rules! is_stream {
+    (positioned) => {
+        true
+    };
+    () => {
+        false
+    };
+}
+
 macro_rules! channel_bound {
+    (positioned) => {
+        true
+    };
     ([$($field:literal),*]) => {
         true
     };
@@ -278,6 +309,7 @@ macro_rules! decode_channel {
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct StrictParameters { $($name: $ty),* }
 
+        #[allow(unused_mut)]
         let mut params = $params;
         $(
             if params.contains_key($field) {
@@ -363,4 +395,6 @@ macro_rules! register_operations {
     };
 }
 
-pub(crate) use {channel_bound, decode_channel, operations, register_operations, space_address};
+pub(crate) use {
+    channel_bound, decode_channel, is_stream, operations, register_operations, space_address,
+};

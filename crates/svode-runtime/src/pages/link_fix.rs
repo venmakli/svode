@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use crate::error::AppError;
-use crate::repo_path::{RootMode, normalize_repo_relative};
 use svode_core::git::cli::GitCli;
+use svode_core::git::path::{RootMode, normalize_repo_relative};
 
-pub use svode_runtime::pages::LinkFixSuggestion;
+use super::LinkFixSuggestion;
 
 pub(crate) async fn suggestions(
     cli: Option<&GitCli>,
@@ -108,7 +108,8 @@ fn similar_path_suggestions(space_dir: &Path, broken_path: &str) -> Result<Vec<S
         .to_lowercase();
     let mut candidates = Vec::new();
     for file in svode_core::index::backlinks::collect_md_files(space_dir, &[])? {
-        let rel = crate::repo_path::repo_relative_from_base(space_dir, &file, RootMode::Reject)?;
+        let rel =
+            svode_core::git::path::repo_relative_from_base(space_dir, &file, RootMode::Reject)?;
         let stem = Path::new(&rel)
             .file_stem()
             .and_then(|stem| stem.to_str())

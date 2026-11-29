@@ -94,8 +94,6 @@ operations! {
           -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
         ActivateHomeProject => activate_home_project(id: String, request: ProjectWindowRequest<serde_json::Value>)
           -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
-        ListSpaces => list_spaces(space_path: String)
-          -> Vec<SpaceInfo>, AppError; Project, Read; |p| Address::Project(&p.space_path);
         ReorderSpaces => reorder_spaces(project_path: String, ordered_space_ids: Vec<String>)
           -> Vec<SpaceInfo>, AppError; Project, Change; |p| Address::Project(&p.project_path);
         CreateSpace => create_space(parent_path: String, name: String, icon: String, folder_name: String, git_type: SpaceGitType)
@@ -108,8 +106,6 @@ operations! {
           -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
         EnsureSpaceScaffold => ensure_space_scaffold(project_path: String, space_path: String)
           -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: Some(&p.project_path) };
-        GetSpaceConfig => get_space_config(space_path: String)
-          -> SpaceConfig, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space_path, project: None };
         SaveSpaceConfig => save_space_config(space_path: String, config_data: SpaceConfig, project_path: Option<String>)
           -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: p.project_path.as_deref() };
         CloneMissingSpace => clone_missing_space(project_path: String, space_id: String)

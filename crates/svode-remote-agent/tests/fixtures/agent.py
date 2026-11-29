@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""A local ACP provider with a turn controlled by the process test."""
+
+import json
+import pathlib
+import sys
+import time
+
+
+def send(value):
+    print(json.dumps({"jsonrpc": "2.0", **value}), flush=True)
+
+
+def chunk(session, text):
+    send(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": session,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        }
+    )
+
+
+release = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        result = {"sessionId": "fixture-session"}
+    elif method == "session/prompt":
+        session = message["params"]["sessionId"]
+        chunk(session, "Before disconnect. ")
+        entered = release.with_suffix(".entered")
+        writing = release.with_suffix(".writing")
+        writing.write_text(message["params"]["prompt"][0]["text"])
+        writing.replace(entered)
+        deadline = time.monotonic() + 20
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not release.exists():
+            sys.exit("test did not release the turn")
+        chunk(session, "After disconnect.")
+        result = {"stopReason": "end_turn"}
+    else:
+        send({"id": message["id"], "error": {"code": -32601, "message": "Unknown method"}})
+        continue
+    send({"id": message["id"], "result": result})

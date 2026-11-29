@@ -11,7 +11,7 @@ pub mod update;
 use crate::runtime::RuntimeSignals;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use svode_runtime::signals::{LfsStateChange, Signal, StorageSignal};
 use tauri::{AppHandle, Manager};
@@ -19,10 +19,10 @@ use tokio::sync::Mutex;
 
 use crate::error::AppError;
 use crate::repo_path::{RootMode, normalize_repo_relative};
+#[cfg(test)]
 use crate::space::types::SpaceStatus;
 #[cfg(test)]
 use svode_core::index::backlinks::BacklinkIndex;
-use svode_core::index::backlinks::{is_external_or_anchor_url, markdown_url_path};
 use svode_core::storage::lfs::LfsState;
 use svode_core::storage::lfs_download::LfsStatus;
 use svode_core::storage::lfs_unsent::LfsUnsent;
@@ -31,38 +31,14 @@ use svode_core::system_path;
 use crate::storage::lfs::LfsDownloads;
 
 /// Normalize a relative path to forward slashes for cross-platform DB storage.
-pub(crate) fn normalize_rel(path: &str) -> String {
-    normalize_rel_result(path).unwrap_or_else(|_| path.replace('\\', "/"))
-}
-
 pub(crate) fn normalize_rel_result(path: &str) -> Result<String, AppError> {
     normalize_repo_relative(path, RootMode::Reject)
 }
 
 pub use svode_core::index::IndexKey;
 
-pub use svode_runtime::pages::ResolvedDocLink;
-
 #[cfg(test)]
 pub use svode_core::index::resolver::ProjectSpacesCache;
-
-fn normalize_abs_path(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
-            Component::CurDir => {}
-            Component::Normal(s) => out.push(s),
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(out)
-}
 
 /// Desktop runtime state for index orchestration and LFS notifications.
 #[derive(Clone)]
@@ -196,13 +172,6 @@ impl IndexState {
         Ok(self.core.resolve(project, abs_path).await?)
     }
 
-    /// Display name for this pool's source: project name for `Root`, child
-    /// `SpaceConfig.name` for `Space`. Falls back to folder name if the cache
-    /// has no entry (treated as a soft miss).
-    pub async fn space_name(&self, key: &IndexKey) -> String {
-        self.core.space_name(key).await
-    }
-
     /// Returns the directory whose `.svode/index.db` backs this key — i.e.,
     /// the root project path or the ready child-space path.
     pub async fn dir_for_key(&self, key: &IndexKey) -> Result<PathBuf, AppError> {
@@ -227,153 +196,8 @@ impl IndexState {
             .await?)
     }
 
-    pub async fn space_path_of(
-        &self,
-        project: &Path,
-        space_id: Option<&str>,
-    ) -> Result<PathBuf, AppError> {
-        Ok(self.core.space_path_of(project, space_id).await?)
-    }
-
     pub async fn invalidate_project_backlinks(&self, project: &Path) {
         self.core.invalidate_project_backlinks(project).await;
-    }
-
-    pub async fn resolve_doc_link(
-        &self,
-        project: &Path,
-        source_space_id: Option<&str>,
-        source_path: &str,
-        url: &str,
-    ) -> Result<ResolvedDocLink, AppError> {
-        if is_external_or_anchor_url(url) {
-            return Ok(ResolvedDocLink {
-                target_space_id: source_space_id.map(ToString::to_string),
-                target_space_path: None,
-                target_path: None,
-                status: "external".to_string(),
-                exists: false,
-                space_name: String::new(),
-            });
-        }
-        self.resolve_doc_link_path(
-            project,
-            source_space_id,
-            source_path,
-            &markdown_url_path(url),
-        )
-        .await
-    }
-
-    /// Resolve a link path returned by the link parser, which is already
-    /// percent-decoded and must not be decoded again.
-    pub async fn resolve_doc_link_path(
-        &self,
-        project: &Path,
-        source_space_id: Option<&str>,
-        source_path: &str,
-        target_link: &str,
-    ) -> Result<ResolvedDocLink, AppError> {
-        let source_key = self
-            .key_for_project_space_id(project, source_space_id)
-            .await?;
-        let source_dir = self.dir_for_key(&source_key).await?;
-        let source_rel = normalize_rel_result(source_path)?;
-        let source_parent_rel = Path::new(&source_rel).parent().unwrap_or(Path::new(""));
-        let source_parent_abs = source_dir.join(source_parent_rel);
-        let Some(target_abs) = normalize_abs_path(&source_parent_abs.join(target_link)) else {
-            return Ok(ResolvedDocLink {
-                target_space_id: None,
-                target_space_path: None,
-                target_path: None,
-                status: "broken".to_string(),
-                exists: false,
-                space_name: String::new(),
-            });
-        };
-        if !target_abs.starts_with(project) {
-            return Ok(ResolvedDocLink {
-                target_space_id: None,
-                target_space_path: None,
-                target_path: None,
-                status: "broken".to_string(),
-                exists: false,
-                space_name: String::new(),
-            });
-        }
-
-        let rel = target_abs.strip_prefix(project).map_err(|_| {
-            AppError::Index(format!(
-                "path outside project root: {}",
-                target_abs.display()
-            ))
-        })?;
-        let segments: Vec<String> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => s.to_str().map(ToString::to_string),
-                _ => None,
-            })
-            .collect();
-        if segments.is_empty() {
-            return Ok(ResolvedDocLink {
-                target_space_id: None,
-                target_space_path: Some(system_path::user_facing_path(project)),
-                target_path: None,
-                status: "broken".to_string(),
-                exists: false,
-                space_name: self
-                    .space_name(&IndexKey::Root(project.to_path_buf()))
-                    .await,
-            });
-        }
-
-        let cache_guard = self.core.spaces_cache.lock().await;
-        let cache = cache_guard.get(project).cloned().unwrap_or_default();
-        drop(cache_guard);
-
-        if let Some(space_id) = cache.by_folder.get(&segments[0]) {
-            let folder = &segments[0];
-            let target_rel = normalize_rel(&segments[1..].join("/"));
-            let status = cache
-                .status_by_id
-                .get(space_id)
-                .copied()
-                .unwrap_or(SpaceStatus::Broken);
-            let target_space_path = project.join(folder);
-            let space_name = cache
-                .name_by_id
-                .get(space_id)
-                .cloned()
-                .unwrap_or_else(|| folder.clone());
-            let exists = matches!(status, SpaceStatus::Ready)
-                && !target_rel.is_empty()
-                && target_space_path.join(&target_rel).exists();
-            let status = match status {
-                SpaceStatus::Ready => "ready",
-                SpaceStatus::Missing => "missing",
-                SpaceStatus::Broken => "broken",
-            };
-            return Ok(ResolvedDocLink {
-                target_space_id: Some(space_id.clone()),
-                target_space_path: Some(system_path::user_facing_path(&target_space_path)),
-                target_path: Some(target_rel),
-                status: status.to_string(),
-                exists,
-                space_name,
-            });
-        }
-
-        let target_rel = normalize_rel_result(&segments.join("/"))?;
-        let exists = target_abs.exists();
-        Ok(ResolvedDocLink {
-            target_space_id: None,
-            target_space_path: Some(system_path::user_facing_path(project)),
-            target_path: Some(target_rel),
-            status: "ready".to_string(),
-            exists,
-            space_name: cache.root_name,
-        })
     }
 
     pub async fn update_file_backlinks(
@@ -398,10 +222,6 @@ impl IndexState {
             .core
             .remove_file_backlinks(project, source_space_id, source_rel_path)
             .await?)
-    }
-
-    pub async fn ensure_project_backlinks_built(&self, project: &Path) -> Result<(), AppError> {
-        Ok(self.core.ensure_project_backlinks_built(project).await?)
     }
 
     /// Get (or create) the per-key reindex serialization lock.
@@ -706,23 +526,38 @@ mod tests {
         fs::write(project.join("a%20b.md"), "Literal.\n").unwrap();
         let state = IndexState::new();
 
-        let resolved = state
-            .resolve_doc_link(project, None, "tasks/Ship.md", "../Roadmap%20Draft.md#Next")
-            .await
-            .unwrap();
+        let resolved = svode_runtime::pages::link_resolution::resolve_doc_link(
+            &state.core,
+            project,
+            None,
+            "tasks/Ship.md",
+            "../Roadmap%20Draft.md#Next",
+        )
+        .await
+        .unwrap();
         assert_eq!(resolved.target_path.as_deref(), Some("Roadmap Draft.md"));
         assert!(resolved.exists);
-        let missing = state
-            .resolve_doc_link(project, None, "Index.md", "Nope%20Here.md")
-            .await
-            .unwrap();
+        let missing = svode_runtime::pages::link_resolution::resolve_doc_link(
+            &state.core,
+            project,
+            None,
+            "Index.md",
+            "Nope%20Here.md",
+        )
+        .await
+        .unwrap();
         assert_eq!(missing.target_path.as_deref(), Some("Nope Here.md"));
         assert!(!missing.exists);
         // A parsed path is already decoded: `a%2520b.md` was parsed to `a%20b.md`.
-        let parsed = state
-            .resolve_doc_link_path(project, None, "Index.md", "a%20b.md")
-            .await
-            .unwrap();
+        let parsed = svode_runtime::pages::link_resolution::resolve_doc_link_path(
+            &state.core,
+            project,
+            None,
+            "Index.md",
+            "a%20b.md",
+        )
+        .await
+        .unwrap();
         assert_eq!(parsed.target_path.as_deref(), Some("a%20b.md"));
         assert!(parsed.exists);
     }

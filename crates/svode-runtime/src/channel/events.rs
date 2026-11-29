@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 
 use crate::Capability;
 use crate::framing::{Frame, MAX_PAYLOAD_LEN};
-use crate::signals::{RelocationSignal, Signal, SignalScope, SignalTarget};
+use crate::signals::{ProjectSignal, RelocationSignal, Signal, SignalScope, SignalTarget};
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
 
 use super::messages::ServerMessage;
@@ -118,6 +118,10 @@ impl<'a> Interests<'a> {
         }
     }
 
+    pub(super) fn subscriber(&self) -> Arc<SignalSubscriber> {
+        self.subscriber.clone()
+    }
+
     pub(super) fn set(
         &self,
         issued: RequestAddress,
@@ -225,6 +229,24 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
                     json!({ "phase": "finished", "relocations": relocations })
                 }
             },
+        ),
+        Signal::Project(ProjectSignal::SpaceAdded {
+            space_id, status, ..
+        }) => (
+            Some("space:added".into()),
+            json!({ "spaceId": space_id, "status": status }),
+        ),
+        Signal::Project(ProjectSignal::SpaceRemoved { space_id, .. }) => {
+            (Some("space:removed".into()), json!({ "spaceId": space_id }))
+        }
+        Signal::Project(ProjectSignal::SpaceStatusChanged {
+            space_id,
+            old_status,
+            new_status,
+            ..
+        }) => (
+            Some("space:status_changed".into()),
+            json!({ "spaceId": space_id, "oldStatus": old_status, "newStatus": new_status }),
         ),
         // The remaining payloads are local evidence. The typed address and
         // event name are sufficient to reload the appropriate source.

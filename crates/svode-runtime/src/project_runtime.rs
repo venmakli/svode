@@ -357,6 +357,16 @@ impl ProjectRuntime {
         }
     }
 
+    /// Revalidate the owned folder before admitting work by its registry path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn owns_project(&self, project: &Path) -> bool {
+        self.claims
+            .lock()
+            .unwrap()
+            .get(project)
+            .is_some_and(|claim| claim.validate(project).is_ok())
+    }
+
     pub fn project_for_path(&self, path: &Path) -> Option<PathBuf> {
         let path = system_path::user_facing_path(path);
         let path = Path::new(&path);

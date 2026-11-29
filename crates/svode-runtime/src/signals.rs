@@ -6,7 +6,7 @@ use svode_core::index::resolver::SpaceStatus;
 use svode_core::routines::model::RoutineInvalidationPayload;
 use svode_core::storage::lfs_download::LfsStatus;
 use svode_core::variables::Change;
-use svode_tools::host::ContentRelocation;
+pub use svode_tools::host::ContentRelocation;
 
 use crate::git::GitSignal;
 use crate::{Address, Capability};
@@ -317,7 +317,8 @@ impl Signal {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
             Self::Attachments { .. } => Capability::Attachments,
             Self::Routine { .. } => Capability::Routines,
-            Self::Project(_) => Capability::Projects,
+            Self::Project(ProjectSignal::RegistryChanged(_)) => Capability::Projects,
+            Self::Project(_) => Capability::ProjectDetails,
             Self::DeviceAgents(_) => Capability::DeviceAgents,
             Self::Actors(_) => Capability::Actors,
             Self::AgentContext { .. } => Capability::AgentContext,

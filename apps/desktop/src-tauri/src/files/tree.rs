@@ -3,11 +3,13 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 
+#[cfg(test)]
 use crate::AppError;
 
 #[cfg(test)]
 use svode_core::content_tree::TreeChildKind;
-pub use svode_core::content_tree::{TreeChildNode, TreeNode};
+#[cfg(test)]
+use svode_core::content_tree::{TreeChildNode, TreeNode};
 pub(crate) use svode_core::content_tree::{
     child_folder_names, has_direct_schema, read_frontmatter_meta_head,
     read_frontmatter_meta_head_with_fallback,
@@ -15,12 +17,15 @@ pub(crate) use svode_core::content_tree::{
 #[cfg(test)]
 use svode_core::page::identity::SourceShape;
 
+#[cfg(test)]
 pub use svode_runtime::pages::TreeLoadError;
 
+#[cfg(test)]
 pub fn build_tree(space: &str) -> Result<Vec<TreeNode>, AppError> {
     svode_core::content_tree::build_tree(space).map_err(Into::into)
 }
 
+#[cfg(test)]
 pub fn list_tree_children_checked(
     space: &str,
     parent_path: Option<&str>,

@@ -1,4 +1,4 @@
-//! Desktop host adapter for core structural operations: supplies the shared
+//! Runtime adapter for core structural operations: supplies the shared
 //! runtime handles and Git date provider, and delivers the resulting history to
 //! the autocommit service.
 
@@ -15,9 +15,9 @@ use svode_core::structure::{
 };
 
 use crate::error::AppError;
-use crate::index::{IndexState, update::IndexUpdateState};
 use svode_core::git::autocommit::AutocommitService;
 use svode_core::git::cli::GitCli;
+use svode_core::index::{state::IndexRuntimeState as IndexState, update::IndexUpdateState};
 
 pub use svode_core::structure::delete_mutation_paths;
 pub use svode_core::structure::{
@@ -33,7 +33,7 @@ use svode_core::structure::{
 
 /// Queue a structural change for the pending batch of `space_path`. A Space
 /// outside an open Project records no history.
-pub(crate) fn maybe_autocommit_structural_paths(
+pub fn maybe_autocommit_structural_paths(
     autocommit: &AutocommitService,
     project_path: Option<&str>,
     space_path: &str,
@@ -51,8 +51,8 @@ pub(crate) fn maybe_autocommit_structural_paths(
     );
 }
 
-/// Delivers a structural operation's history to the Desktop autocommit service.
-pub(crate) struct AutocommitSink<'a>(pub(crate) &'a AutocommitService);
+/// Delivers a structural operation's history to the shared autocommit service.
+pub struct AutocommitSink<'a>(pub(crate) &'a AutocommitService);
 
 impl StructuralCommitSink for AutocommitSink<'_> {
     fn schedule(
@@ -85,7 +85,7 @@ impl StructuralCommitSink for AutocommitSink<'_> {
     }
 }
 
-pub(crate) fn sink(autocommit: Option<&AutocommitService>) -> Option<AutocommitSink<'_>> {
+pub fn sink(autocommit: Option<&AutocommitService>) -> Option<AutocommitSink<'_>> {
     autocommit.map(AutocommitSink)
 }
 
@@ -96,8 +96,8 @@ fn runtime<'a>(
     sink: Option<&'a AutocommitSink<'a>>,
 ) -> StructureRuntime<'a, GitCli> {
     StructureRuntime {
-        index: &state.core,
-        updates: updates.core(),
+        index: state,
+        updates,
         git_dates,
         commits: sink.map(|sink| sink as &dyn StructuralCommitSink),
     }
@@ -110,7 +110,7 @@ pub async fn move_page_mutation_paths(
     from: &str,
     to_parent: &str,
 ) -> Result<Vec<PathBuf>, AppError> {
-    Ok(core_move_page_mutation_paths(&state.core, space, project_path, from, to_parent).await?)
+    Ok(core_move_page_mutation_paths(state, space, project_path, from, to_parent).await?)
 }
 
 pub async fn rename_mutation_paths(
@@ -120,7 +120,7 @@ pub async fn rename_mutation_paths(
     from: &str,
     to: &str,
 ) -> Result<Vec<PathBuf>, AppError> {
-    Ok(core_rename_mutation_paths(&state.core, space, project_path, from, to).await?)
+    Ok(core_rename_mutation_paths(state, space, project_path, from, to).await?)
 }
 
 pub async fn backlink_mutation_paths(
@@ -130,7 +130,7 @@ pub async fn backlink_mutation_paths(
     from: &str,
     folder_rename: bool,
 ) -> Result<Vec<PathBuf>, AppError> {
-    Ok(core_backlink_mutation_paths(&state.core, space, project_path, from, folder_rename).await?)
+    Ok(core_backlink_mutation_paths(state, space, project_path, from, folder_rename).await?)
 }
 
 pub async fn delete(
@@ -141,7 +141,7 @@ pub async fn delete(
     updates: &IndexUpdateState,
     autocommit: Option<&AutocommitService>,
 ) -> Result<DeleteOutcome, AppError> {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     Ok(svode_core::structure::delete(
         space,
@@ -180,7 +180,7 @@ where
     F: FnOnce(Vec<PathBuf>) -> Fut,
     Fut: Future<Output = Result<Vec<PathBuf>, AppError>>,
 {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     svode_core::structure::create_page(
         request,
@@ -201,7 +201,7 @@ where
     F: FnOnce(Vec<PathBuf>) -> Fut,
     Fut: Future<Output = Result<Vec<PathBuf>, AppError>>,
 {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     svode_core::structure::create_collection(
         request,
@@ -219,7 +219,7 @@ pub async fn convert_to_folder(
     updates: &IndexUpdateState,
     autocommit: Option<&AutocommitService>,
 ) -> Result<ConvertToFolderOutcome, AppError> {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     Ok(svode_core::structure::convert_to_folder(
         space,
@@ -238,7 +238,7 @@ pub async fn convert_to_leaf(
     updates: &IndexUpdateState,
     autocommit: Option<&AutocommitService>,
 ) -> Result<ConvertToLeafOutcome, AppError> {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     Ok(svode_core::structure::convert_to_leaf(
         space,
@@ -257,7 +257,7 @@ pub async fn convert_to_collection(
     updates: &IndexUpdateState,
     autocommit: Option<&AutocommitService>,
 ) -> Result<ConvertToCollectionOutcome, AppError> {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     Ok(svode_core::structure::convert_to_collection(
         space,
@@ -277,7 +277,7 @@ pub async fn rename(
     updates: &IndexUpdateState,
     autocommit: Option<&AutocommitService>,
 ) -> Result<RenameOutcome, AppError> {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     Ok(svode_core::structure::rename(
         space,
@@ -298,7 +298,7 @@ pub async fn move_page(
     updates: &IndexUpdateState,
     autocommit: Option<&AutocommitService>,
 ) -> Result<MovePageOutcome, AppError> {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     Ok(svode_core::structure::move_page(
         space,
@@ -318,7 +318,7 @@ pub async fn duplicate(
     updates: &IndexUpdateState,
     autocommit: Option<&AutocommitService>,
 ) -> Result<Page, AppError> {
-    let cli = crate::git::dates::detected_cli();
+    let cli = svode_core::git::state::detected_cli();
     let sink = sink(autocommit);
     Ok(svode_core::structure::duplicate(
         space,

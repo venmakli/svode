@@ -53,7 +53,7 @@ pub(crate) async fn execute_managed_import(
     plan: ManagedImportPlan,
 ) -> Result<ManagedImportResult, AppError> {
     let cli = git_state.detected().cloned();
-    let sink = crate::structure::sink(autocommit.map(AsRef::as_ref));
+    let sink = svode_runtime::pages::structural::sink(autocommit.map(AsRef::as_ref));
     let runtime = ImportRuntime {
         index: &index_state.core,
         updates: index_updates.core(),

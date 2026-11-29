@@ -5347,6 +5347,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "svode-remote-agent"
+version = "0.0.11"
+dependencies = [
+ "futures-util",
+ "serde_json",
+ "svode-agents",
+ "svode-core",
+ "svode-runtime",
+ "svode-testkit",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "svode-runtime"
 version = "0.0.1"
 dependencies = [

@@ -37,7 +37,7 @@ pub use positioned::{
     ChannelStreamProvider, PositionedItem, PositionedStream, ResumePosition, StreamQuery,
     StreamSource,
 };
-pub use server::{ChannelResources, serve_channel};
+pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
 
 pub const GENERATION: u16 = 1;
 pub const SUPPORTED_GENERATIONS: Generations = Generations {
@@ -206,7 +206,11 @@ impl RequestAddress {
 
         let project = PathBuf::from(project.path);
         let Self::Space { space_id, .. } = self else {
-            return Ok(ResolvedAddress::Project(project));
+            return tokio::task::spawn_blocking(move || std::fs::canonicalize(project))
+                .await
+                .map_err(|_| RuntimeError::AddressDenied)?
+                .map(ResolvedAddress::Project)
+                .map_err(|_| RuntimeError::AddressDenied);
         };
         let space_id = space_id.clone();
         let resolved = tokio::task::spawn_blocking(move || {
@@ -264,12 +268,86 @@ impl ResolvedAddress {
             .ok_or(RuntimeError::AddressDenied)
     }
 
+    pub(crate) fn space_path(&self) -> Result<Value, RuntimeError> {
+        let Self::Space { space, .. } = self else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        space
+            .to_str()
+            .map(|path| Value::String(path.to_owned()))
+            .ok_or(RuntimeError::AddressDenied)
+    }
+
+    pub(crate) async fn check_contained_parameters(
+        &self,
+        params: &Map<String, Value>,
+        fields: &[&str],
+    ) -> Result<(), RuntimeError> {
+        use svode_core::git::path::{RootMode, contained_file, normalize_repo_relative};
+
+        let Self::Space { space, .. } = self else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        let paths = fields
+            .iter()
+            .filter_map(|field| params.get(*field).and_then(Value::as_str))
+            .map(|path| normalize_repo_relative(path, RootMode::Allow))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        let root = space.clone();
+        tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .filter(|path| path != ".")
+                .try_for_each(|path| {
+                    contained_file(&root, &path)
+                        .map(|_| ())
+                        .map_err(|_| RuntimeError::AddressDenied)
+                })
+        })
+        .await
+        .map_err(|_| RuntimeError::AddressDenied)?
+    }
+
+    pub(crate) fn document_pair_parameters(
+        &self,
+        mut params: Map<String, Value>,
+        fields: &[&str],
+    ) -> Result<Map<String, Value>, RuntimeError> {
+        use svode_core::git::path::{RootMode, normalize_repo_relative};
+
+        let Self::Project(project) = self else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        for field in fields {
+            let path = params.get_mut(*field).ok_or(RuntimeError::AddressDenied)?;
+            let relative = normalize_repo_relative(
+                path.as_str().ok_or(RuntimeError::AddressDenied)?,
+                RootMode::Reject,
+            )
+            .map_err(|_| RuntimeError::AddressDenied)?;
+            let document = project.join(relative);
+            *path = Value::String(
+                document
+                    .to_str()
+                    .ok_or(RuntimeError::AddressDenied)?
+                    .to_owned(),
+            );
+        }
+        Ok(params)
+    }
+
     // Recheck the address in the decoded owner arguments after binding the
     // wire target. A declaration cannot authorize a different local scope.
     pub(crate) fn check(&self, decode: &Address<'_>) -> Result<(), RuntimeError> {
         let same_path = match (self, decode) {
             (Self::Host, Address::Host) => true,
             (Self::Project(expected), Address::Project(project)) => expected == Path::new(project),
+            (Self::Project(expected), Address::DocumentPair { source, target }) => {
+                Path::new(source).starts_with(expected) && Path::new(target).starts_with(expected)
+            }
+            (Self::Space { .. }, Address::ReleaseSpace) => true,
+            (Self::Space { space, .. }, Address::AgentWorkdir(cwd)) => space == cwd,
             (
                 Self::Space { project, space },
                 Address::Space {

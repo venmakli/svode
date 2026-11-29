@@ -3,16 +3,17 @@ use crate::index;
 use crate::index::IndexKey;
 use crate::space::config::write_space_config;
 use crate::space::types::SpaceConfig;
-use pages::{
-    WritePageAuthorization, restore_page_file_shared, validate_project_links,
-    write_page_body_shared,
-};
+use pages::{restore_page_file_shared, validate_project_links, write_page_body_shared};
 use sqlx::SqlitePool;
+use std::collections::BTreeMap;
 use std::fs;
+use svode_core::collections::engine::ItemFieldBatchIntent;
 use svode_core::content_tree::policy::TreeIgnorePolicy;
 use svode_core::content_tree::reorder_content;
+use svode_core::page::{fields::PageFieldUpdate, nonce::WriteNonceRegistry};
 use svode_core::space_config::TreeSpaceConfig;
 use svode_runtime::pages::PageRead;
+use svode_runtime::pages::{operations_host as pages, structural, writes};
 use tempfile::TempDir;
 
 fn updates() -> &'static IndexUpdateState {
@@ -32,7 +33,7 @@ async fn update_title(
         std::collections::BTreeMap::from([("title".to_string(), serde_json::json!(title))]);
     let space_str = space.to_string_lossy().into_owned();
     let project = project.map(|project| project.to_string_lossy().into_owned());
-    crate::page::update_fields(
+    writes::update_fields(
         PageFieldUpdate {
             space: &space_str,
             path,
@@ -40,8 +41,8 @@ async fn update_title(
             values: &values,
             intent: ItemFieldBatchIntent::Literal,
         },
-        index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         nonces,
         None,
         |mut paths| {
@@ -71,8 +72,8 @@ async fn collection_create_is_one_structural_action_under_a_leaf_parent() {
     )
     .unwrap();
     let root = tmp.path().to_string_lossy().into_owned();
-    let outcome = crate::structure::create_collection(
-        crate::structure::CollectionCreate {
+    let outcome = structural::create_collection(
+        structural::CollectionCreate {
             space: root.clone(),
             parent_path: Some("Parent.md".into()),
             title: "Tasks".into(),
@@ -84,8 +85,8 @@ async fn collection_create_is_one_structural_action_under_a_leaf_parent() {
             allocate_unique_title: false,
             project: None,
         },
-        &IndexState::new(),
-        updates(),
+        &IndexState::new().core,
+        updates().core(),
         None,
         |paths| async move { Ok(paths) },
     )
@@ -118,8 +119,8 @@ async fn collection_create_with_a_unique_title_skips_a_folder_of_the_same_name()
     std::fs::create_dir_all(tmp.path().join("untitled")).unwrap();
     std::fs::write(tmp.path().join("untitled/Note.md"), "Kept\n").unwrap();
     let root = tmp.path().to_string_lossy().into_owned();
-    let outcome = crate::structure::create_collection(
-        crate::structure::CollectionCreate {
+    let outcome = structural::create_collection(
+        structural::CollectionCreate {
             space: root,
             parent_path: None,
             title: "Untitled".into(),
@@ -131,8 +132,8 @@ async fn collection_create_with_a_unique_title_skips_a_folder_of_the_same_name()
             allocate_unique_title: true,
             project: None,
         },
-        &IndexState::new(),
-        updates(),
+        &IndexState::new().core,
+        updates().core(),
         None,
         |paths| async move { Ok(paths) },
     )
@@ -177,8 +178,8 @@ async fn collection_create_rejects_invalid_schema_before_source_effects() {
     )
     .unwrap();
     let root = tmp.path().to_string_lossy().into_owned();
-    let result = crate::structure::create_collection(
-        crate::structure::CollectionCreate {
+    let result = structural::create_collection(
+        structural::CollectionCreate {
             space: root,
             parent_path: None,
             title: "Tasks".into(),
@@ -190,8 +191,8 @@ async fn collection_create_rejects_invalid_schema_before_source_effects() {
             allocate_unique_title: false,
             project: None,
         },
-        &IndexState::new(),
-        updates(),
+        &IndexState::new().core,
+        updates().core(),
         None,
         |paths| async move { Ok(paths) },
     )
@@ -225,8 +226,8 @@ async fn collection_create_materializes_two_way_reverse_schema() {
     )
     .unwrap();
     let root = tmp.path().to_string_lossy().into_owned();
-    let outcome = crate::structure::create_collection(
-        crate::structure::CollectionCreate {
+    let outcome = structural::create_collection(
+        structural::CollectionCreate {
             space: root,
             parent_path: None,
             title: "Tasks".into(),
@@ -238,8 +239,8 @@ async fn collection_create_materializes_two_way_reverse_schema() {
             allocate_unique_title: false,
             project: None,
         },
-        &IndexState::new(),
-        updates(),
+        &IndexState::new().core,
+        updates().core(),
         None,
         |paths| async move { Ok(paths) },
     )
@@ -272,8 +273,8 @@ async fn collection_create_rolls_back_after_reverse_schema_conflict() {
     )
     .unwrap();
     let root = tmp.path().to_string_lossy().into_owned();
-    let result = crate::structure::create_collection(
-        crate::structure::CollectionCreate {
+    let result = structural::create_collection(
+        structural::CollectionCreate {
             space: root,
             parent_path: None,
             title: "Tasks".into(),
@@ -285,8 +286,8 @@ async fn collection_create_rolls_back_after_reverse_schema_conflict() {
             allocate_unique_title: false,
             project: None,
         },
-        &IndexState::new(),
-        updates(),
+        &IndexState::new().core,
+        updates().core(),
         None,
         |paths| async move { Ok(paths) },
     )
@@ -324,7 +325,7 @@ async fn page_read_dates_without_registered_pool_preserve_all_native_roles() {
         fs::write(tmp.path().join(path), source).unwrap();
         let mut page = store::read(space, path).unwrap();
         let expected = serde_json::to_value(&page).unwrap();
-        apply_indexed_page_dates(&state, space, path, &mut page).await;
+        pages::apply_indexed_page_dates(&state.core, space, path, &mut page).await;
         assert_eq!(serde_json::to_value(page).unwrap(), expected);
         assert_eq!(fs::read_to_string(tmp.path().join(path)).unwrap(), source);
     }
@@ -372,14 +373,14 @@ fn collect_markdown_rel_paths(tmp: &TempDir, root: &Path) -> Vec<String> {
     rels
 }
 
-async fn delete_for_test(tmp: &TempDir, path: &str) -> crate::structure::DeleteOutcome {
+async fn delete_for_test(tmp: &TempDir, path: &str) -> structural::DeleteOutcome {
     let index_state = IndexState::new();
-    crate::structure::delete(
+    structural::delete(
         tmp.path().to_str().unwrap(),
         path,
         None,
-        &index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         None,
     )
     .await
@@ -454,12 +455,12 @@ async fn shared_delete_page_removes_targeted_index_rows_and_fts() {
         .unwrap();
     let pool = indexed_pool(&state, space).await;
 
-    let result = crate::structure::delete(
+    let result = structural::delete(
         space.to_str().unwrap(),
         "Note.md",
         Some(space.to_str().unwrap()),
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await
@@ -619,12 +620,12 @@ async fn targeted_duplicate_indexes_created_tree_only() {
         .unwrap();
     let pool = indexed_pool(&state, space).await;
 
-    let page = crate::structure::duplicate(
+    let page = structural::duplicate(
         space.to_str().unwrap(),
         "Original.md",
         Some(space.to_str().unwrap()),
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await
@@ -973,12 +974,12 @@ async fn shared_convert_to_collection_preserves_leaf_and_refreshes_index_tree() 
         .unwrap();
     let pool = indexed_pool(&state, space).await;
 
-    let result = crate::structure::convert_to_collection(
+    let result = structural::convert_to_collection(
         space.to_str().unwrap(),
         "Topic.md",
         Some(space.to_str().unwrap()),
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await
@@ -1030,22 +1031,22 @@ async fn shared_convert_to_collection_supports_folder_document_and_bare_folder()
     .unwrap();
     std::fs::create_dir_all(space.join("Bare")).unwrap();
 
-    let folder_result = crate::structure::convert_to_collection(
+    let folder_result = structural::convert_to_collection(
         space.to_str().unwrap(),
         "Folder/README.md",
         Some(space.to_str().unwrap()),
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await
     .expect("convert folder document");
-    let bare_result = crate::structure::convert_to_collection(
+    let bare_result = structural::convert_to_collection(
         space.to_str().unwrap(),
         "Bare",
         Some(space.to_str().unwrap()),
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await
@@ -1069,12 +1070,12 @@ async fn shared_convert_to_collection_rejects_existing_collection_readme() {
     std::fs::write(space.join("Tasks").join("README.md"), "tasks").unwrap();
     std::fs::write(space.join("Tasks").join("schema.yaml"), "columns: []\n").unwrap();
 
-    let result = crate::structure::convert_to_collection(
+    let result = structural::convert_to_collection(
         space.to_str().unwrap(),
         "Tasks/README.md",
         Some(space.to_str().unwrap()),
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await;
@@ -1092,12 +1093,12 @@ async fn shared_convert_to_collection_preserves_leaf_when_target_folder_exists()
     std::fs::write(space.join("Topic.md"), "topic-body").unwrap();
     std::fs::create_dir(space.join("Topic")).unwrap();
 
-    let result = crate::structure::convert_to_collection(
+    let result = structural::convert_to_collection(
         space.to_str().unwrap(),
         "Topic.md",
         Some(space.to_str().unwrap()),
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await;
@@ -1115,12 +1116,12 @@ async fn shared_delete_page_returns_error_for_missing_path() {
     let tmp = TempDir::new().unwrap();
     let index_state = IndexState::new();
 
-    let result = crate::structure::delete(
+    let result = structural::delete(
         tmp.path().to_str().unwrap(),
         "Missing.md",
         None,
-        &index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         None,
     )
     .await;
@@ -1247,7 +1248,8 @@ fn tree_order_save_refuses_an_unreadable_order_file() {
     std::fs::write(&order_path, conflicted).unwrap();
 
     let order = std::collections::BTreeMap::from([(".".to_string(), vec!["a.md".to_string()])]);
-    let error = crate::space::content_tree::replace_order_sections(space, order).unwrap_err();
+    let error =
+        AppError::from(svode_core::content_tree::replace_order_sections(space, order).unwrap_err());
 
     let value = serde_json::to_value(&error).unwrap();
     assert_eq!(value["kind"], "tree_order_unreadable");
@@ -1275,12 +1277,12 @@ fn tree_order_save_keeps_the_place_of_file_sections() {
     };
 
     let unchanged =
-        crate::space::content_tree::replace_order_sections(space, order(&["a1.md", "a2.md"]));
+        svode_core::content_tree::replace_order_sections(space, order(&["a1.md", "a2.md"]));
     assert!(!unchanged.unwrap());
     assert_eq!(std::fs::read_to_string(&order_path).unwrap(), written);
 
     let changed =
-        crate::space::content_tree::replace_order_sections(space, order(&["a2.md", "a1.md"]));
+        svode_core::content_tree::replace_order_sections(space, order(&["a2.md", "a1.md"]));
     assert!(changed.unwrap());
     assert_eq!(
         std::fs::read_to_string(&order_path).unwrap(),
@@ -1307,7 +1309,7 @@ async fn tree_order_save_of_one_section_keeps_the_others_and_versions_only_a_cha
         )])
     };
 
-    tree_links::save_order_sections(
+    pages::save_order_sections(
         space_str,
         root(&["ideas", "notes"]),
         Some(space_str),
@@ -1318,7 +1320,7 @@ async fn tree_order_save_of_one_section_keeps_the_others_and_versions_only_a_cha
     assert_eq!(std::fs::read_to_string(&order_path).unwrap(), written);
     assert!(runtime.pending().peek_under(space).is_empty());
 
-    tree_links::save_order_sections(
+    pages::save_order_sections(
         space_str,
         root(&["notes", "ideas"]),
         Some(space_str),
@@ -1354,26 +1356,26 @@ async fn shared_rename_rejects_parent_change_and_preserves_sibling_position() {
     svode_core::content_tree::replace_order_sections(space, order).unwrap();
     let index_state = IndexState::new();
 
-    let invalid = crate::structure::rename(
+    let invalid = structural::rename(
         space.to_str().unwrap(),
         "a",
         "target/a",
         None,
-        &index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         None,
     )
     .await;
     assert!(invalid.is_err());
     assert!(space.join("a").is_dir());
 
-    crate::structure::rename(
+    structural::rename(
         space.to_str().unwrap(),
         "a",
         "renamed",
         None,
-        &index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         None,
     )
     .await
@@ -1405,12 +1407,12 @@ async fn a_leaf_turned_into_a_folder_page_keeps_its_place_among_its_siblings() {
     svode_core::content_tree::replace_order_sections(space, order).unwrap();
     let space = space.to_str().unwrap();
 
-    let converted = crate::structure::convert_to_folder(
+    let converted = structural::convert_to_folder(
         space,
         "X.md",
         None,
-        &IndexState::new(),
-        updates(),
+        &IndexState::new().core,
+        updates().core(),
         None,
     )
     .await
@@ -1439,25 +1441,34 @@ async fn shared_move_folder_and_leaf_conversion_use_the_structural_owner() {
     std::fs::write(tmp.path().join("Page.md"), "---\ntitle: Page\n---\nbody").unwrap();
     let state = IndexState::new();
 
-    let moved =
-        crate::structure::move_page(space, "Page.md", "target", None, &state, updates(), None)
-            .await
-            .unwrap()
-            .new_path;
+    let moved = structural::move_page(
+        space,
+        "Page.md",
+        "target",
+        None,
+        &state.core,
+        updates().core(),
+        None,
+    )
+    .await
+    .unwrap()
+    .new_path;
     assert_eq!(moved, "target/Page.md");
 
-    let nested = crate::structure::convert_to_folder(space, &moved, None, &state, updates(), None)
-        .await
-        .unwrap()
-        .page
-        .path;
+    let nested =
+        structural::convert_to_folder(space, &moved, None, &state.core, updates().core(), None)
+            .await
+            .unwrap()
+            .page
+            .path;
     assert_eq!(nested, "target/Page/README.md");
 
-    let leaf = crate::structure::convert_to_leaf(space, &nested, None, &state, updates(), None)
-        .await
-        .unwrap()
-        .page
-        .path;
+    let leaf =
+        structural::convert_to_leaf(space, &nested, None, &state.core, updates().core(), None)
+            .await
+            .unwrap()
+            .page
+            .path;
     assert_eq!(leaf, "target/Page.md");
     assert!(tmp.path().join(&leaf).is_file());
 }
@@ -1571,15 +1582,18 @@ async fn write_page_keeps_the_path_of_a_page_with_a_deferred_filename() {
         .as_str()
         .to_string();
     let saved = write_page_body_shared(
-        WritePageAuthorization::Preauthorized,
         space_str.clone(),
         "Old name.md".into(),
         "Edited\n".into(),
         None,
         Some(version),
-        &index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         &nonces,
+        |mut paths| async {
+            paths.push(PathBuf::from(space));
+            Ok(paths)
+        },
     )
     .await
     .unwrap();
@@ -1605,15 +1619,18 @@ async fn write_page_passes_the_source_version_and_returns_the_version_of_its_res
     let (index_state, nonces) = (IndexState::new(), WriteNonceRegistry::new());
     let save = |content: &'static str, version: Option<String>| {
         write_page_body_shared(
-            WritePageAuthorization::Preauthorized,
             space_str.clone(),
             "Page.md".into(),
             content.into(),
             None,
             version,
-            &index_state,
-            updates(),
+            &index_state.core,
+            updates().core(),
             &nonces,
+            |mut paths| async {
+                paths.push(PathBuf::from(space));
+                Ok(paths)
+            },
         )
     };
 
@@ -1665,8 +1682,8 @@ async fn restore_page_file_is_refused_by_repository_access_before_writing() {
             "docs/a.md".into(),
             "---\ntitle: A\n---\nKept edit\n".into(),
             Some(space_str.clone()),
-            &index_state,
-            updates(),
+            &index_state.core,
+            updates().core(),
             &nonces,
             move |paths: Vec<PathBuf>| async move {
                 assert_eq!(paths, vec![expected]);
@@ -1721,7 +1738,7 @@ async fn df_251_project_link_validation_reports_definition_targets() {
     .unwrap();
     let state = IndexState::new();
 
-    let validation = validate_project_links(&state, project, project, "docs/Index.md")
+    let validation = validate_project_links(&state.core, project, project, "docs/Index.md")
         .await
         .unwrap()
         .into_iter()
@@ -1768,7 +1785,7 @@ async fn collection_item_reads_carry_the_item_with_the_same_unique_id_number() {
     let schema = |path: &'static str| {
         let state = &state;
         async move {
-            let read = pages::page_schema_read(state, space, path)
+            let read = pages::page_schema_read(&state.core, space, path)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1846,16 +1863,23 @@ async fn delete_content_through_the_root_space_refuses_a_child_space_path() {
     let state = IndexState::new();
 
     for path in ["eng/README.md", "eng/Spec.md", "eng"] {
-        let planned = crate::structure::delete_mutation_paths(space, Some(space), path)
+        let planned = structural::delete_mutation_paths(space, Some(space), path)
             .map_err(AppError::from)
             .expect_err(path);
         assert!(
             matches!(&planned, AppError::PathInOtherSpace { space_id, .. } if space_id == "eng"),
             "{path}: {planned:?}"
         );
-        let deleted = crate::structure::delete(space, path, Some(space), &state, updates(), None)
-            .await
-            .expect_err(path);
+        let deleted = structural::delete(
+            space,
+            path,
+            Some(space),
+            &state.core,
+            updates().core(),
+            None,
+        )
+        .await
+        .expect_err(path);
         assert!(
             matches!(&deleted, AppError::PathInOtherSpace { space_id, .. } if space_id == "eng"),
             "{path}: {deleted:?}"
@@ -2015,13 +2039,13 @@ async fn structural_outcomes_name_the_source_in_the_disk_spelling() {
     std::fs::write(tmp.path().join("Solo/README.md"), "---\ntitle: Solo\n---\n").unwrap();
     let state = IndexState::new();
 
-    let renamed = crate::structure::rename(
+    let renamed = structural::rename(
         space,
         "target/inner",
         "target/Renamed",
         None,
-        &state,
-        updates(),
+        &state.core,
+        updates().core(),
         None,
     )
     .await
@@ -2029,27 +2053,46 @@ async fn structural_outcomes_name_the_source_in_the_disk_spelling() {
     assert_eq!(renamed.old_path, "Target/Inner");
     assert_eq!(renamed.new_path, "Target/Renamed");
 
-    let moved =
-        crate::structure::move_page(space, "page.md", "target", None, &state, updates(), None)
-            .await
-            .unwrap();
+    let moved = structural::move_page(
+        space,
+        "page.md",
+        "target",
+        None,
+        &state.core,
+        updates().core(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(moved.old_path, "Page.md");
     assert_eq!(moved.new_path, "Target/Page.md");
 
-    let leaf =
-        crate::structure::convert_to_leaf(space, "solo/readme.md", None, &state, updates(), None)
-            .await
-            .unwrap();
+    let leaf = structural::convert_to_leaf(
+        space,
+        "solo/readme.md",
+        None,
+        &state.core,
+        updates().core(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(leaf.old_path, "Solo/README.md");
     assert_eq!(leaf.page.path, "Solo.md");
 
     for name in ["Folder.md", "Gone.md"] {
         std::fs::write(tmp.path().join(name), "---\ntitle: T\n---\n").unwrap();
     }
-    let folder =
-        crate::structure::convert_to_folder(space, "FOLDER.md", None, &state, updates(), None)
-            .await
-            .unwrap();
+    let folder = structural::convert_to_folder(
+        space,
+        "FOLDER.md",
+        None,
+        &state.core,
+        updates().core(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(folder.old_path, "Folder.md");
     assert_eq!(folder.page.path, "Folder/README.md");
 
@@ -2129,10 +2172,10 @@ async fn page_create_under_a_leaf_versions_the_conversion_the_creation_and_the_o
 
     // A refused repository of the other Space registers nothing.
     let refused = atlas.clone();
-    let error = crate::structure::create_page(
+    let error = structural::create_page(
         page_create_under_leaf(&dela, &root),
-        &index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         Some(&autocommit),
         |paths| async move {
             if paths.iter().any(|path| path.starts_with(&refused)) {
@@ -2147,10 +2190,10 @@ async fn page_create_under_a_leaf_versions_the_conversion_the_creation_and_the_o
     assert!(dela.join("Ideas/X.md").is_file());
     assert!(runtime.pending().peek_under(&root).is_empty());
 
-    let outcome = crate::structure::create_page(
+    let outcome = structural::create_page(
         page_create_under_leaf(&dela, &root),
-        &index_state,
-        updates(),
+        &index_state.core,
+        updates().core(),
         Some(&autocommit),
         |paths| async move { Ok(paths) },
     )

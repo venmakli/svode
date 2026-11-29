@@ -55,8 +55,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Arc<Self> {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        let other = dir.path().join("other");
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("project");
+        let other = base.join("other");
         let config = dir.path().join("installation");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&other).unwrap();

@@ -1,0 +1,20 @@
+[package]
+name = "svode-remote-agent"
+version = "0.0.11"
+edition = "2024"
+authors = ["Kamnev Ilya"]
+repository = "https://github.com/venmakli/svode"
+description = "The headless placement of the Svode runtime."
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json = "1"
+svode-agents = { path = "../svode-agents" }
+svode-core = { path = "../svode-core" }
+svode-runtime = { path = "../svode-runtime" }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+svode-testkit = { path = "../svode-testkit" }
