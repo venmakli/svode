@@ -180,7 +180,7 @@ def driver_available():
     try:
         W3C.request("/status", timeout=2)
         return True
-    except URLError:
+    except (URLError, OSError):
         return False
 
 
@@ -245,7 +245,7 @@ def main():
                     ["tauri-driver"], stdout=driver_log, stderr=driver_log,
                     start_new_session=True,
                 )
-                eventually("tauri-driver /status", driver_available, timeout=15)
+                eventually("tauri-driver /status", driver_available, timeout=30)
                 web = W3C(desktop)
                 web.click(button("QA Remote"))
                 select_page(web, "Remote Page")
