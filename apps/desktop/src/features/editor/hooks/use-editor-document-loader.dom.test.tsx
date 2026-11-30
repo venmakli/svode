@@ -299,7 +299,7 @@ test("a load that completes from the cache again in the open editor validates li
   }
 });
 
-test("a load replaced by another document does not set its key", async () => {
+test("a cold Page opens with animation frames suspended and ignores a superseded read", async () => {
   const stale = "notes/stale.md";
   const current = "notes/current.md";
   const disk = new Map([
@@ -308,10 +308,15 @@ test("a load replaced by another document does not set its key", async () => {
   ]);
   const view = await harness(disk);
   try {
+    const resumeFrames = window.requestAnimationFrame;
+    window.requestAnimationFrame = () => 1;
     const release = view.holdRead(stale);
     await view.start(stale, null);
     await view.settle(() => view.reads.includes(stale));
-    expect(await view.open(current, null)).toBe("Current body");
+    expect(view.reads).toEqual([stale]);
+    expect(await view.open(current, disk.get(current)!)).toBe("Current body");
+    expect(view.loading.at(-1)).toBe(false);
+    window.requestAnimationFrame = resumeFrames;
     release();
     await view.settle(() => false);
 

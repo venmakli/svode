@@ -62,16 +62,6 @@ interface UseEditorDocumentLoaderResult {
   titleRef: MutableRef<string>;
 }
 
-function waitForNextFrame(): Promise<void> {
-  if (typeof window === "undefined") {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve) => {
-    window.requestAnimationFrame(() => resolve());
-  });
-}
-
 function adoptPageBaseline(cacheKey: string, page: Page) {
   if (!page.source_version) return;
   setDocumentBaseline(cacheKey, {
@@ -374,7 +364,10 @@ export function useEditorDocumentLoader({
       void (async () => {
         const source = initialForDocument ? "initial-page" : "read-page";
         try {
-          await waitForNextFrame();
+          // Give the loading state a turn before parsing. A hidden WebView
+          // can process tasks while animation frames are suspended.
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          if (sequence !== loadSeqRef.current) return;
           const page =
             initialForDocument ??
             (await readPage({ spacePath, path: currentDocument }));
