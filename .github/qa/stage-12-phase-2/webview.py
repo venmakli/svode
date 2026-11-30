@@ -91,9 +91,19 @@ class W3C:
     def append(self, text):
         editor = self.find(EDITOR)
         self.call(f"/element/{editor}/click", "POST", {})
-        # W3C Control + End, release modifiers, then type into the real editor.
-        keys = "\ue009\ue010\ue000" + text
-        self.call(f"/element/{editor}/value", "POST", {"text": keys, "value": list(keys)})
+        # The fixture is one line. Use explicit key-up events so WebKit cannot
+        # carry a modifier into Svode's global shortcuts.
+        keys = ["\ue010", *text]
+        events = [
+            {"type": action, "value": key}
+            for key in keys
+            for action in ("keyDown", "keyUp")
+        ]
+        self.call("/actions", "POST", {"actions": [
+            {"type": "key", "id": "qa-editor-keyboard", "actions": events},
+        ]})
+        self.call("/actions", "DELETE")
+        self.expected_editor_text(text.strip())
 
     def screenshot(self, destination):
         destination.write_bytes(base64.b64decode(self.call("/screenshot")))
