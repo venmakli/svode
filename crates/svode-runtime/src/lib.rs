@@ -166,6 +166,10 @@ pub enum RuntimeError {
     OperationKeyMismatch,
     OperationInstanceChanged,
     OperationOutcomeUnknown,
+    CreationOutcomeUnknown { key: channel::OperationKey },
+    IncompatibleRuntime { update_host: bool },
+    RemoteConnectionUnavailable,
+    RemoteCapabilityUnavailable { update_host: bool },
     ResponseEncoding { message: String },
 }
 

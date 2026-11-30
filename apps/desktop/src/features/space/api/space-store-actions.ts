@@ -12,7 +12,10 @@ import {
   saveContentTreeOrder,
 } from "@/platform/space/content-tree-api";
 import { clearMcpActiveContext, setMcpActiveContext } from "@/platform/mcp";
-import { trackOwnContentRelocation } from "@/features/page/page-api";
+import {
+  confirmPageCreation,
+  trackOwnContentRelocation,
+} from "@/features/page/page-api";
 import {
   createProject,
   createSpace,
@@ -141,13 +144,15 @@ export function createSpacePage(input: {
   title: string;
   projectPath: string | null;
 }) {
-  return createPage({
-    space: input.spacePath,
-    parentPath: input.parentPath,
-    title: input.title,
-    allocateUniqueTitle: true,
-    projectPath: input.projectPath,
-  });
+  return confirmPageCreation(
+    createPage({
+      space: input.spacePath,
+      parentPath: input.parentPath,
+      title: input.title,
+      allocateUniqueTitle: true,
+      projectPath: input.projectPath,
+    }),
+  );
 }
 
 export function listSpaceContentTree(spacePath: string) {

@@ -17,6 +17,8 @@ fn test_id() -> String {
 struct ServedCopy {
     address: ProjectAddress,
     root: PathBuf,
+    instance: Mutex<String>,
+    created: Mutex<Option<(Value, Value)>>,
     file: Mutex<(String, usize)>,
     tree: &'static str,
     reading: Notify,
@@ -32,6 +34,8 @@ impl ServedCopy {
             }))
             .unwrap(),
             root: root.to_owned(),
+            instance: Mutex::new(test_id()),
+            created: Mutex::new(None),
             file: Mutex::new((body.into(), 1)),
             tree,
             reading: Notify::new(),
@@ -55,13 +59,12 @@ impl ServedCopy {
                     },
                 )
                 .await
-                .map_err(channel_error)
             })
         })
     }
 
     async fn serve(&self, mut channel: DuplexStream) {
-        let instance_id = test_id();
+        let instance_id = self.instance.lock().unwrap().clone();
         let Some(Frame::Json(hello)) = read_frame(&mut channel).await.unwrap() else {
             panic!("expected hello");
         };
@@ -83,7 +86,20 @@ impl ServedCopy {
             assert_eq!(address["project"], json!(self.address));
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
+            if operation == "create_page" && request["type"] == "request" {
+                let mut created = self.created.lock().unwrap();
+                assert!(created.is_none(), "creation was sent again");
+                *created = Some((request["key"].clone(), json!({ "path": "Created.md" })));
+                // Accept the create and lose the response before the client reads it.
+                return;
+            }
             let value = match operation.as_str().unwrap() {
+                "create_page" if request["type"] == "operation_outcome" => {
+                    let created = self.created.lock().unwrap();
+                    let (key, value) = created.as_ref().expect("an accepted create");
+                    assert_eq!(&request["key"], key);
+                    json!({ "status": "completed", "value": value })
+                }
                 "interest" | "watch_space" => Value::Null,
                 "list_spaces" => json!([{
                     "id": "same/child:space",
@@ -308,4 +324,69 @@ async fn exercise_two_copies() {
     assert_eq!(snapshot["body"], "Saved A");
     assert_eq!(snapshot["source_version"], "2");
     assert_eq!(fs::read_to_string(page).unwrap(), "Local source");
+}
+
+#[tokio::test]
+async fn external_window_checks_an_accepted_create_after_a_lost_reply() {
+    tokio::time::timeout(Duration::from_secs(5), exercise_lost_creation())
+        .await
+        .expect("the managed channel recovers before the test deadline");
+}
+
+async fn exercise_lost_creation() {
+    let local = tempfile::tempdir().unwrap();
+    let copy = ServedCopy::new(local.path(), "Plan", "Source");
+    let routes = RemoteRoutes::default();
+    let key = routes.prepare_copy(copy.address.clone(), copy.connector());
+    let route = choose(&routes, &key).await;
+    let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let relay = {
+        let route = route.clone();
+        tokio::spawn(async move {
+            route
+                .relay_signals(|notice| {
+                    let _ = send.send(notice);
+                })
+                .await
+        })
+    };
+    let connected = recv.recv().await.unwrap();
+    assert_eq!(connected["payload"]["projectPath"], key);
+    assert_eq!(connected["payload"]["status"]["phase"], "connected");
+    let create = json!({
+        "space": key, "projectPath": key, "parentPath": null, "title": "Created"
+    });
+    let Err(RuntimeError::CreationOutcomeUnknown { key: operation_key }) =
+        route.call("create_page", create.clone(), None).await
+    else {
+        panic!("the accepted create must be checked by key");
+    };
+    let reconnecting = recv.recv().await.unwrap();
+    assert_eq!(reconnecting["payload"]["status"]["phase"], "reconnecting");
+    assert_eq!(
+        route
+            .check_page_creation(create.clone(), operation_key)
+            .await
+            .unwrap()["path"],
+        "Created.md"
+    );
+    assert_eq!(
+        route.connection_status(&key).unwrap()["machineName"],
+        "Copy"
+    );
+    *copy.instance.lock().unwrap() = test_id();
+    route.connect(None).await.unwrap().disconnect();
+    loop {
+        let notice = recv.recv().await.unwrap();
+        if notice["name"] == "runtime:connection"
+            && notice["payload"]["status"]["phase"] == "restarted"
+        {
+            break;
+        }
+    }
+    assert!(matches!(
+        route.check_page_creation(create, operation_key).await,
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
+    relay.abort();
 }

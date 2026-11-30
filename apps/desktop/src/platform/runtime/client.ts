@@ -8,6 +8,22 @@ import {
 } from "./copy-address";
 
 export class RuntimeCapabilityUnavailableError extends Error {}
+export class RemoteRuntimeActionError extends Error {}
+export class RuntimeCopySupersededError extends Error {}
+
+export class RuntimeCreationNeedsCheck extends Error {
+  constructor(
+    private readonly readOutcome: () => Promise<unknown>,
+    cause: unknown,
+  ) {
+    super(m.runtime_error_outcome_unknown(), { cause });
+  }
+
+  /** The outcome operation reads the result type of the original call. */
+  check<T = unknown>(): Promise<T> {
+    return this.readOutcome() as Promise<T>;
+  }
+}
 
 export function invokeRuntime<T>(
   operation: string,
@@ -40,17 +56,35 @@ async function invokeRuntimeCall<T>(
     )
       ? getActiveCopySession()
       : undefined;
+  return invokeRuntimeRequest<T>(
+    { type: "call", operation, params },
+    transport,
+    copySession,
+  );
+}
+
+async function invokeRuntimeRequest<T>(
+  request: Record<string, unknown>,
+  transport: Record<string, unknown> = {},
+  copySession?: number,
+): Promise<T> {
+  if (!isCurrentCopySession(copySession)) {
+    throw new RuntimeCopySupersededError(m.runtime_error_restarted());
+  }
   try {
     const result = await invokeCommand<T>("runtime_request", {
-      request: { type: "call", operation, params },
+      request,
       ...transport,
       ...(copySession === undefined ? {} : { copySession }),
     });
     if (!isCurrentCopySession(copySession)) {
-      throw new Error(m.runtime_error_restarted());
+      throw new RuntimeCopySupersededError(m.runtime_error_restarted());
     }
     return result;
   } catch (error) {
+    if (!isCurrentCopySession(copySession)) {
+      throw new RuntimeCopySupersededError(m.runtime_error_restarted());
+    }
     if (error && typeof error === "object" && "class" in error) {
       switch (error.class) {
         case "operation":
@@ -64,6 +98,42 @@ async function invokeRuntimeCall<T>(
           throw new Error(m.runtime_error_restarted(), { cause: error });
         case "operation_outcome_unknown":
           throw new Error(m.runtime_error_outcome_unknown(), { cause: error });
+        case "creation_outcome_unknown":
+          if ("key" in error && request.operation === "create_page") {
+            throw new RuntimeCreationNeedsCheck(
+              () =>
+                invokeRuntimeRequest(
+                  {
+                    type: "check_page_creation",
+                    params: request.params,
+                    key: error.key,
+                  },
+                  {},
+                  copySession,
+                ),
+              error,
+            );
+          }
+          break;
+        case "incompatible_runtime":
+          throw new RemoteRuntimeActionError(
+            "update_host" in error && error.update_host
+              ? m.runtime_connection_update_host()
+              : m.runtime_connection_update_client(),
+            { cause: error },
+          );
+        case "remote_connection_unavailable":
+          throw new RemoteRuntimeActionError(
+            m.page_save_reason_disconnected(),
+            { cause: error },
+          );
+        case "remote_capability_unavailable":
+          throw new RemoteRuntimeActionError(
+            "update_host" in error && error.update_host
+              ? m.runtime_error_remote_surface_update_host()
+              : m.runtime_error_remote_surface_unavailable(),
+            { cause: error },
+          );
         case "capability_unavailable":
           throw new RuntimeCapabilityUnavailableError(
             m.runtime_error_capability_unavailable(),

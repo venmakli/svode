@@ -1,4 +1,6 @@
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { PageCreationUnconfirmed } from "@/features/page/page-api";
+import { RemoteRuntimeActionError } from "@/platform/runtime/client";
 import {
   createTreeExpansionCoordinator,
   projectExpansionPaths,
@@ -618,6 +620,11 @@ export function createSpaceTreeState<T extends SpaceTreeStoreState>(
         }
         return page;
       } catch (err) {
+        if (
+          err instanceof PageCreationUnconfirmed ||
+          err instanceof RemoteRuntimeActionError
+        )
+          throw err;
         console.error("Failed to create page:", err);
         return null;
       }

@@ -10,6 +10,7 @@ use svode_runtime::{Capability, RuntimeError};
 use tauri::{AppHandle, Manager};
 
 use super::client::RECONNECT_INTERVAL;
+use super::status::ConnectionPhase;
 use super::{RemoteProject, RemoteRoutes, channel_error};
 use crate::runtime::RuntimeSignals;
 
@@ -167,16 +168,26 @@ impl RemoteProject {
         });
     }
 
-    async fn relay_signals(&self, deliver: impl Fn(Value)) {
+    pub(super) async fn relay_signals(&self, deliver: impl Fn(Value)) {
         let mut previous: Option<Arc<ChannelClient>> = None;
         loop {
             let client = match self.connect(None).await {
                 Ok(client) => client,
-                Err(_) => {
+                Err(error) => {
+                    self.publish_connection_state(error.into(), None, &deliver);
                     tokio::time::sleep(RECONNECT_INTERVAL).await;
                     continue;
                 }
             };
+            let phase = if previous
+                .as_ref()
+                .is_some_and(|old| old.hello().instance_id != client.hello().instance_id)
+            {
+                ConnectionPhase::Restarted
+            } else {
+                ConnectionPhase::Connected
+            };
+            self.publish_connection_state(phase, Some(&client.hello().machine.name), &deliver);
             if previous
                 .as_ref()
                 .is_some_and(|old| !Arc::ptr_eq(old, &client))
@@ -192,6 +203,7 @@ impl RemoteProject {
                     }
                 }
             }
+            self.publish_connection_state(ConnectionPhase::Reconnecting, None, &deliver);
         }
     }
 

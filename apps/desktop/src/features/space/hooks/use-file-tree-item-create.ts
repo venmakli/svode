@@ -1,7 +1,9 @@
 import { toast } from "sonner";
+import { RemoteRuntimeActionError } from "@/platform/runtime/client";
 import * as m from "@/paraglide/messages.js";
 import { publishPageFilenameWarnings } from "@/features/page";
 import {
+  PageCreationUnconfirmed,
   convertPageToLeaf,
   duplicatePage,
   takenNameMessage,
@@ -86,6 +88,11 @@ export function useFileTreeItemCreate({
       signalCreatedArtifact(spaceId, page.path);
       toast.success(m.toast_page_created());
     } catch (err) {
+      if (err instanceof PageCreationUnconfirmed) return;
+      if (err instanceof RemoteRuntimeActionError) {
+        toast.error(err.message);
+        return;
+      }
       console.error("Failed to create page:", err);
       toast.error(takenNameMessage(err, space.name) ?? m.toast_error());
     }
@@ -106,6 +113,11 @@ export function useFileTreeItemCreate({
       openPage(readmePath, spaceId);
       signalCreatedArtifact(spaceId, readmePath);
     } catch (err) {
+      if (err instanceof PageCreationUnconfirmed) return;
+      if (err instanceof RemoteRuntimeActionError) {
+        toast.error(err.message);
+        return;
+      }
       console.error("Failed to make page:", err);
       toast.error(takenNameMessage(err, space.name) ?? m.toast_error());
     }

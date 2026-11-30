@@ -1,3 +1,4 @@
+import { PageCreationUnconfirmed } from "../lib/creation-outcome";
 import {
   createContext,
   useCallback,
@@ -306,6 +307,7 @@ export function PageDetailProvider({
           projectPath,
         });
       } catch (createError) {
+        if (createError instanceof PageCreationUnconfirmed) throw createError;
         // Another writer or a partially successful create may have made the head.
         nextPage = await readPage({ spacePath, path: readmePath }).catch(() => {
           throw createError;

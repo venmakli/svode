@@ -1,10 +1,14 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
+import { RemoteRuntimeActionError } from "@/platform/runtime/client";
 import * as m from "@/paraglide/messages.js";
 import { createCollection } from "@/features/collection";
 import { useOpenScopeOwner } from "@/features/artifact";
 import { publishPageFilenameWarnings } from "@/features/page";
-import { takenNameMessage } from "@/features/page/page-api";
+import {
+  PageCreationUnconfirmed,
+  takenNameMessage,
+} from "@/features/page/page-api";
 import { useOpenPage } from "@/features/page/navigation";
 import { createTreeFolder } from "../api/content-tree-actions";
 import { useSpaceActions } from "./use-space-actions";
@@ -38,10 +42,7 @@ export function useSpaceScopeActions({
     async (scope: ScopeTarget) => {
       if (onBeforeNavigation && !(await onBeforeNavigation())) return;
       try {
-        const page = await createPage(
-          scope.path,
-          String(m.editor_untitled()),
-        );
+        const page = await createPage(scope.path, String(m.editor_untitled()));
         if (page) {
           publishPageFilenameWarnings(page.warnings);
           onActivateContent();
@@ -49,6 +50,11 @@ export function useSpaceScopeActions({
           signalCreatedArtifact(scope.id, page.path);
         }
       } catch (err) {
+        if (err instanceof PageCreationUnconfirmed) return;
+        if (err instanceof RemoteRuntimeActionError) {
+          toast.error(err.message);
+          return;
+        }
         console.error("Failed to create page:", err);
         toast.error(
           takenNameMessage(err, spaceName(scope.path)) ?? m.toast_error(),

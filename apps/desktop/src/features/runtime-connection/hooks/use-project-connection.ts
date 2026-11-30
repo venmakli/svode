@@ -1,0 +1,60 @@
+import { useEffect, useState } from "react";
+import {
+  readProjectConnection,
+  retryProjectConnection,
+  type ProjectConnectionStatus,
+} from "@/platform/runtime/connection";
+import { listenProjectConnection } from "@/platform/runtime/signals";
+
+export function useProjectConnection(projectPath: string) {
+  const [retrying, setRetrying] = useState(false);
+  const [snapshot, setSnapshot] = useState<{
+    path: string;
+    status: ProjectConnectionStatus | null;
+  }>();
+
+  useEffect(() => {
+    let disposed = false;
+    let received = false;
+    let release: (() => void) | undefined;
+    void (async () => {
+      try {
+        const stop = await listenProjectConnection((notice) => {
+          if (disposed || notice.projectPath !== projectPath) return;
+          received = true;
+          setSnapshot({ path: projectPath, status: notice.status });
+        });
+        if (disposed) {
+          stop();
+          return;
+        }
+        release = stop;
+        const status = await readProjectConnection(projectPath);
+        if (!disposed && !received) setSnapshot({ path: projectPath, status });
+      } catch {
+        // A retired WebView cannot receive a new snapshot.
+      }
+    })();
+    return () => {
+      disposed = true;
+      release?.();
+    };
+  }, [projectPath]);
+
+  async function retry() {
+    setRetrying(true);
+    try {
+      await retryProjectConnection(projectPath);
+    } catch {
+      // The window relay owns connection status, including rejected retries.
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  return {
+    status: snapshot?.path === projectPath ? snapshot.status : null,
+    retrying,
+    retry,
+  };
+}

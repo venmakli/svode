@@ -32,6 +32,9 @@ mod activity;
 mod client;
 pub(super) mod copy;
 mod signals;
+mod status;
+
+use status::ConnectionState;
 
 #[derive(Default)]
 pub(crate) struct RemoteRoutes {
@@ -308,6 +311,7 @@ pub(crate) struct RemoteProject {
     stopped: watch::Sender<bool>,
     spaces: Mutex<HashMap<String, String>>,
     state: AsyncMutex<Connected>,
+    connection_state: Mutex<ConnectionState>,
 }
 
 impl RemoteProject {
@@ -329,6 +333,7 @@ impl RemoteProject {
             stopped: watch::channel(false).0,
             spaces: Mutex::default(),
             state: AsyncMutex::default(),
+            connection_state: Mutex::default(),
         }
     }
 
@@ -343,6 +348,7 @@ impl RemoteProject {
             stopped: watch::channel(false).0,
             spaces: Mutex::default(),
             state: AsyncMutex::default(),
+            connection_state: Mutex::default(),
         }
     }
 
@@ -350,7 +356,7 @@ impl RemoteProject {
         self.copy_session().is_some()
     }
 
-    pub(super) fn copy_session(&self) -> Option<u64> {
+    pub(in crate::runtime) fn copy_session(&self) -> Option<u64> {
         match &self.placement {
             ProjectPlacement::External { session, .. } => Some(*session),
             ProjectPlacement::Local { .. } => None,
@@ -533,6 +539,19 @@ fn channel_error(error: ChannelError) -> RuntimeError {
             tracing::debug!(%error, "separate project runtime channel failed");
             RuntimeError::RuntimeUnavailable
         }
+    }
+}
+
+fn external_channel_open_error(error: ChannelError) -> RuntimeError {
+    match error {
+        ChannelError::Rejected(svode_runtime::channel::Rejection::IncompatibleGenerations {
+            client,
+            runtime,
+        }) => RuntimeError::IncompatibleRuntime {
+            update_host: runtime.max < client.min,
+        },
+        ChannelError::Rejected(_) => RuntimeError::AddressDenied,
+        error => channel_error(error),
     }
 }
 

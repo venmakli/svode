@@ -44,6 +44,9 @@ const CAPABILITIES: &[Capability] = &[
 
 pub(crate) mod copy_address;
 mod git_transfer;
+mod window_connection;
+
+use window_connection::DesktopRequest;
 pub(crate) mod identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod remote;
@@ -305,7 +308,7 @@ impl PageHost for LocalRuntime<'_> {
 #[tauri::command]
 pub(crate) async fn runtime_request(
     webview: Webview,
-    request: Request,
+    request: DesktopRequest,
     channel: Option<JavaScriptChannelId>,
     connection_id: Option<u64>,
     copy_session: Option<u64>,
@@ -316,6 +319,13 @@ pub(crate) async fn runtime_request(
     let label = webview.label();
     let window = webview.window();
     let window_label = window.label();
+    let request = match request {
+        DesktopRequest::Runtime(request) => request,
+        DesktopRequest::Window(request) => {
+            let result = request.handle(app, window_label, copy_session).await?;
+            return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+        }
+    };
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
@@ -358,6 +368,9 @@ pub(crate) async fn runtime_request(
                     return Err(AppError::General("Runtime signal channel is closed".into()).into());
                 }
                 let result = remote.call(&operation, params, stream).await;
+                let result = remote
+                    .describe_action_error(result, app.package_info())
+                    .await;
                 if !app
                     .state::<remote::RemoteRoutes>()
                     .current(window_label, &remote)

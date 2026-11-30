@@ -13,6 +13,7 @@ import {
   isCurrentCopySession,
   isRemoteCopyKey,
 } from "./copy-address";
+import type { ProjectConnectionStatus } from "./connection";
 
 export type FileSignalName = "file:created" | "file:changed" | "file:deleted";
 
@@ -138,7 +139,13 @@ export interface RuntimeRefreshSignal {
   payload: { projectPath: string; spaces: string[] };
 }
 
+interface ProjectConnectionNotice {
+  projectPath: string;
+  status: ProjectConnectionStatus;
+}
+
 type RuntimeSignal =
+  | { name: "runtime:connection"; payload: ProjectConnectionNotice }
   | RuntimeRefreshSignal
   | { name: "app-settings:variables-changed"; payload: VariablesChangeSignal }
   | { name: "navigation:changed"; payload: { projectPath: string } }
@@ -430,6 +437,14 @@ export function listenScopedSignal(
   listener: SignalListener,
 ) {
   return runtimeSignals().listenScoped(scope, listener);
+}
+
+export function listenProjectConnection(
+  handler: (notice: ProjectConnectionNotice) => void,
+): Promise<() => void> {
+  return runtimeSignals().listen((signal) => {
+    if (signal.name === "runtime:connection") handler(signal.payload);
+  });
 }
 
 export function listenRuntimeRefresh(

@@ -28,6 +28,7 @@ import type {
   WritePageResult,
 } from "../model/types";
 import { normalizePagePath } from "../lib/path";
+import { confirmPageCreation } from "../lib/creation-outcome";
 
 export interface ReadPageInput {
   spacePath: string;
@@ -139,15 +140,17 @@ export function getPageDetailState(
 }
 
 export async function createPage(input: CreatePageInput): Promise<Page> {
-  const page = await createPageDto({
-    space: input.spacePath,
-    parentPath: input.parentPath,
-    title: input.title,
-    contextualDefaults: input.contextualDefaults ?? null,
-    allocateUniqueTitle: input.allocateUniqueTitle ?? false,
-    asReadme: input.asReadme ?? false,
-    projectPath: input.projectPath ?? null,
-  });
+  const page = await confirmPageCreation(
+    createPageDto({
+      space: input.spacePath,
+      parentPath: input.parentPath,
+      title: input.title,
+      contextualDefaults: input.contextualDefaults ?? null,
+      allocateUniqueTitle: input.allocateUniqueTitle ?? false,
+      asReadme: input.asReadme ?? false,
+      projectPath: input.projectPath ?? null,
+    }),
+  );
   return pageFromDto(page);
 }
 

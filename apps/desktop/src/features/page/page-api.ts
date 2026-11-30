@@ -1,5 +1,9 @@
 export * from "./api/page-api";
 export {
+  confirmPageCreation,
+  PageCreationUnconfirmed,
+} from "./lib/creation-outcome";
+export {
   trackOwnContentDeletion,
   trackOwnContentRelocation,
 } from "./model/own-path-change";

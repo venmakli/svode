@@ -10,7 +10,7 @@ use serde::Serialize;
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::storage::lfs::LfsState;
 use svode_runtime::RuntimeError;
-use svode_runtime::channel::ChannelClient;
+use svode_runtime::channel::{ChannelClient, ChannelError};
 use svode_runtime::identity::ProjectAddress;
 use svode_runtime::projects::{EnterProjectResult, ProjectWindowRequest, SpaceInfo};
 use tauri::{AppHandle, Manager};
@@ -21,7 +21,7 @@ use crate::runtime::copy_address::project_key;
 use super::{RemoteProject, RemoteRoutes};
 
 pub(crate) type CopyConnector = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<ChannelClient, RuntimeError>> + Send>>
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<ChannelClient, ChannelError>> + Send>>
         + Send
         + Sync,
 >;

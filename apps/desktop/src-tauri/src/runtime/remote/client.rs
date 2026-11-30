@@ -17,7 +17,10 @@ use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, Run
 
 use crate::AppError;
 
-use super::{ProjectPlacement, RemoteProject, channel_error, decode, remote_open_error};
+use super::{
+    ProjectPlacement, RemoteProject, channel_error, decode, external_channel_open_error,
+    remote_open_error,
+};
 use crate::runtime::copy_address::{related_key, space_key};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -140,7 +143,10 @@ impl RemoteProject {
         expected: Option<OwnerIdentity>,
     ) -> Result<(ChannelClient, Option<OwnerIdentity>), RuntimeError> {
         let (client, owner) = match &self.placement {
-            ProjectPlacement::External { connector, .. } => ((connector)().await?, None),
+            ProjectPlacement::External { connector, .. } => (
+                (connector)().await.map_err(external_channel_open_error)?,
+                None,
+            ),
             ProjectPlacement::Local { identity, .. } => {
                 let owner = self.owner().await?;
                 if expected.is_some_and(|expected| expected != owner) {
@@ -360,6 +366,9 @@ impl RemoteProject {
             }
             Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
                 match (key, recovery, declaration.kind) {
+                    (Some(key), _, _) if operation == "create_page" && self.is_external() => {
+                        return Err(RuntimeError::CreationOutcomeUnknown { key });
+                    }
                     (Some(key), _, _) => self.recover_key(target, operation, key).await?,
                     (None, Some(request), _) => self.recover_body(target, request).await?,
                     (_, _, Kind::Read | Kind::Subscription) => {
@@ -380,6 +389,22 @@ impl RemoteProject {
             self.state.lock().await.sessions.insert(session, session_id);
         }
         Ok(value)
+    }
+
+    pub(in crate::runtime) async fn retry_connection(&self) -> Result<(), RuntimeError> {
+        self.connect(None).await.map(|_| ())
+    }
+
+    pub(in crate::runtime) async fn check_page_creation(
+        &self,
+        params: Value,
+        key: OperationKey,
+    ) -> Result<Value, RuntimeError> {
+        let target =
+            svode_runtime::inspect_operation("create_page", &params, |address, routing| {
+                self.target(address, routing.scope)
+            })??;
+        self.recover_key(target, "create_page", key).await
     }
 
     fn relative_value(&self, path: &Value) -> Result<Value, RuntimeError> {

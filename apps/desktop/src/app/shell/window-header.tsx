@@ -21,6 +21,8 @@ import { useTrafficLightInset } from "./hooks/use-fullscreen";
 import { useShellStore } from "./model";
 import { cn } from "@/shared/lib/utils";
 import { GitSyncStatusWidget } from "@/features/git/app-shell";
+import { ProjectConnectionControl } from "@/features/runtime-connection";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { MainBreadcrumbs } from "@/features/space/app-shell";
 import { ProjectExternalOpenButton } from "@/features/external-open";
 import { HomeSidebarHeader } from "@/features/home";
@@ -130,6 +132,7 @@ export function WindowHeader() {
 
   // Home without an active project shows no project chrome.
   const projectShown = activeRootPath !== null;
+  const projectIsRemote = isRemoteCopyKey(activeRootPath);
   // A surface that publishes its own breadcrumbs, such as an expanded item,
   // replaces those of the selection.
   const showBreadcrumbs =
@@ -205,6 +208,12 @@ export function WindowHeader() {
         {projectShown && sessionChanges ? (
           <ChangesControl target={sessionChanges} />
         ) : null}
+        {activeRootPath && projectIsRemote && (
+          <ProjectConnectionControl
+            key={activeRootPath}
+            projectPath={activeRootPath}
+          />
+        )}
         {projectShown && repositoryPath ? (
           <GitSyncStatusWidget
             repositoryPath={repositoryPath}
@@ -214,7 +223,7 @@ export function WindowHeader() {
             onOpenSpace={openRepositorySpace}
           />
         ) : null}
-        {activeRootPath ? (
+        {activeRootPath && !projectIsRemote ? (
           <ProjectExternalOpenButton
             projectPath={activeRootPath}
             objectGroup={contribution?.openWith}

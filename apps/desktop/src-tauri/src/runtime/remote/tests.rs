@@ -148,6 +148,7 @@ async fn exercise_routes(binary: PathBuf) {
     let mut process = installed.spawn();
     let remote = open_remote(&root, &owner, &entry, &routes).await;
     routes.bind("main", remote.clone());
+    assert!(remote.connection_status(&entry.path).is_none());
     assert!(matches!(
         open_with_owner(root.clone(), owner.clone(), &local_entry, Some(&routes))
             .await
@@ -322,7 +323,10 @@ async fn exercise_routes(binary: PathBuf) {
     relay.disconnect();
     assert_eq!(
         remote
-            .recover_key(wire_target.clone(), "create_page", key)
+            .check_page_creation(
+                json!({ "space": child, "parentPath": null, "title": "Recovered once" }),
+                key
+            )
             .await
             .unwrap(),
         accepted

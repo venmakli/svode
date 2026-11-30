@@ -1,10 +1,15 @@
 import { toast } from "sonner";
 import * as m from "@/paraglide/messages.js";
+import { RemoteRuntimeActionError } from "@/platform/runtime/client";
 import { takenNameMessage } from "./taken-name-error";
+import { PageCreationUnconfirmed } from "./creation-outcome";
 
 export function handleError(error: unknown) {
+  if (error instanceof PageCreationUnconfirmed) return;
   console.error(error);
-  toast.error(m.toast_error());
+  toast.error(
+    error instanceof RemoteRuntimeActionError ? error.message : m.toast_error(),
+  );
 }
 
 /**
@@ -15,8 +20,13 @@ export function handleStructuralError(
   error: unknown,
   spaceName: string | null,
 ) {
+  if (error instanceof PageCreationUnconfirmed) return;
   console.error(error);
-  toast.error(takenNameMessage(error, spaceName) ?? m.toast_error());
+  toast.error(
+    error instanceof RemoteRuntimeActionError
+      ? error.message
+      : (takenNameMessage(error, spaceName) ?? m.toast_error()),
+  );
 }
 
 export type PageHeaderSaveField =
@@ -31,8 +41,13 @@ export function showPageHeaderSaveError(
   field: PageHeaderSaveField,
   error: unknown,
 ) {
+  if (error instanceof PageCreationUnconfirmed) return;
   console.error(error);
-  toast.error(pageHeaderSaveErrorMessage(field));
+  toast.error(
+    error instanceof RemoteRuntimeActionError
+      ? error.message
+      : pageHeaderSaveErrorMessage(field),
+  );
 }
 
 function pageHeaderSaveErrorMessage(field: PageHeaderSaveField) {
