@@ -856,7 +856,7 @@ async fn exercise_installation_update() {
         "1.1.0"
     );
     assert!(!status["work"].as_array().unwrap().is_empty());
-    assert!(status["updateConfirmation"].is_string());
+    let first_confirmation = status["updateConfirmation"].as_str().unwrap();
 
     drop(first);
     fs::write(&release, []).unwrap();
@@ -877,7 +877,59 @@ async fn exercise_installation_update() {
     let recovered = connect(&installation, &mut process).await;
     assert_ne!(recovered.hello().instance_id, current);
     assert_eq!(process.id(), Some(pid));
-    call(&recovered, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+
+    fs::remove_file(&release).unwrap();
+    fs::remove_file(release.with_extension("entered")).unwrap();
+    let turn = recovered
+        .call_keyed(
+            space_scope(&registered, None),
+            "agent_runtime_start_session",
+            object(json!({
+                "agent": agent, "settings": [], "prompt": [{"type": "text", "text": "Wait for explicit consent"}]
+            })),
+            recovered.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn["outcome"], "started");
+    wait_for_file(&release.with_extension("entered")).await;
+    assert!(matches!(
+        install_standalone(&layout, &update, "1.3.0").unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    let stale = command()
+        .args(["update", "--confirm", first_confirmation])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+    let report: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(report["installation"]["active"]["version"], "1.1.0");
+    assert_eq!(
+        report["installation"]["pending"]["candidate"]["version"],
+        "1.3.0"
+    );
+    assert!(
+        report["work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|work| { work["kind"] == "agent_turn" && work["agent"] == agent })
+    );
+    let confirmation = report["updateConfirmation"].as_str().unwrap();
+    assert_ne!(first_confirmation, confirmation);
+    let confirmed = command()
+        .args(["update", "--confirm", confirmation])
+        .output()
+        .await
+        .unwrap();
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    wait_for_installation(&layout, "1.3.0", false).await;
+    let updated = connect(&installation, &mut process).await;
+    assert_ne!(updated.hello().instance_id, recovered.hello().instance_id);
+    assert_eq!(process.id(), Some(pid));
+    assert!(!release.exists());
+    call(&updated, RequestAddress::Host, STOP_OPERATION, json!({})).await;
     assert!(process.wait().await.unwrap().success());
 }
 
