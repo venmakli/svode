@@ -1,0 +1,44 @@
+--- a/crates/svode-runtime/src/channel/server.rs
++++ b/crates/svode-runtime/src/channel/server.rs
+@@ -110,0 +111,8 @@
++    let qa_session = Uuid::new_v4();
++    let qa_dir = std::path::PathBuf::from(std::env::var_os("SVODE_QA_PEER_DIR").expect("QA fixture directory"));
++    let omitted = std::fs::read_to_string(qa_dir.join("omit")).unwrap_or_default();
++    let offered: Vec<_> = registry.capabilities(connection).into_iter()
++        .filter(|cap| serde_json::to_value(cap).unwrap().as_str() != Some(omitted.trim()))
++        .collect();
++    eprintln!("SVODE-QA {}", serde_json::json!({"kind":"welcome","session":qa_session,
++        "instance":identity.instance_id,"capabilities":offered}));
+@@ -118 +126 @@
+-            capabilities: registry.capabilities(connection),
++            capabilities: offered,
+@@ -127,0 +136,2 @@
++        qa_session,
++        qa_dir: &qa_dir,
+@@ -143,0 +154,2 @@
++    qa_session: Uuid,
++    qa_dir: &'a std::path::Path,
+@@ -250,0 +263,7 @@
++                    let op = match &request {
++                        Request::Call { operation, .. } | Request::Outcome { operation, .. } => operation.clone(),
++                        Request::Interest { .. } => "subscribe".to_owned(),
++                        Request::Open { .. } => "stream".to_owned(),
++                    };
++                    eprintln!("SVODE-QA {}", serde_json::json!({"kind":"request","session":self.qa_session,
++                        "id":id,"op":op}));
+@@ -264 +283,14 @@
+-                            Ok(Ok(Response::Encoded(value))) => replies.encoded(id, value).await,
++                            Ok(Ok(Response::Encoded(value))) => {
++                                if matches!(op.as_str(), "read_page" | "write_page_body") {
++                                    let obj: Value = serde_json::from_str(&value).unwrap();
++                                    let version = obj.get("sourceVersion").or_else(|| obj.get("source_version"));
++                                    eprintln!("SVODE-QA {}", serde_json::json!({"kind":"completed","session":self.qa_session,
++                                        "id":id,"op":op,"version":version}));
++                                }
++                                if op == "write_page_body" && std::fs::remove_file(self.qa_dir.join("drop-next-write")).is_ok() {
++                                    eprintln!("SVODE-QA {}", serde_json::json!({"kind":"dropped","session":self.qa_session,"id":id}));
++                                    Err(ChannelError::Closed)
++                                } else {
++                                    replies.encoded(id, value).await
++                                }
++                            }

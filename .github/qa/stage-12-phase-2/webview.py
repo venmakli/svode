@@ -204,8 +204,9 @@ def prove_identity(application, remote):
 
 
 def main():
-    if len(sys.argv) != 4:
-        raise SystemExit("usage: webview.py DESKTOP_BINARY STANDALONE_BINARY EVIDENCE_DIR")
+    fault_peer = sys.argv[4:] == ["--fault-peer"]
+    if len(sys.argv) != 4 and not fault_peer:
+        raise SystemExit("usage: webview.py DESKTOP_BINARY STANDALONE_BINARY EVIDENCE_DIR [--fault-peer]")
     desktop = Path(sys.argv[1]).resolve(strict=True)
     remote = Path(sys.argv[2]).resolve(strict=True)
     evidence = Path(sys.argv[3]).resolve()
@@ -247,6 +248,10 @@ def main():
         process = None
         driver = None
         web = None
+        if fault_peer:
+            controls = root / "fault-controls"
+            controls.mkdir()
+            os.environ["SVODE_QA_PEER_DIR"] = str(controls)
         with (evidence / "standalone.log").open("w") as runtime_log, (evidence / "webdriver.log").open("w") as driver_log:
             try:
                 process, original = start_runtime(remote, external, runtime_log)
@@ -257,6 +262,10 @@ def main():
                 )
                 eventually("tauri-driver /status", driver_available, timeout=30)
                 web = W3C(desktop)
+                if fault_peer:
+                    from window_recovery import check_recovery
+                    check_recovery(web, external, controls, evidence / "standalone.log", evidence, original)
+                    return
                 web.click(button("QA Remote"))
                 select_page(web, "Remote Page")
                 web.expected_editor_text("Remote initial fixture")

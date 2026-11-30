@@ -119,6 +119,17 @@ jobs:
           xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session -- \
             python3 .github/qa/stage-12-phase-2/webview.py "$PWD/target/debug/svode-desktop" \
               "$RUNNER_TEMP/svode-remote-agent" "$qa_log" 2>&1 | tee "$qa_log/run.log"
+      - name: Verify handshake refusal and a lost write reply in the actual WebView
+        run: |
+          qa_log="$RUNNER_TEMP/stage-12-linux-webview/recovery"
+          mkdir -p "$qa_log"
+          peer_patch=.github/qa/stage-12-phase-2/fixture-peer.patch
+          git apply --unidiff-zero "$peer_patch"
+          trap 'git apply --reverse --unidiff-zero "$peer_patch"' EXIT
+          cargo build --locked -p svode-remote-agent
+          xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session -- \
+            python3 .github/qa/stage-12-phase-2/webview.py "$PWD/target/debug/svode-desktop" \
+              "$PWD/target/debug/svode-remote-agent" "$qa_log" --fault-peer 2>&1 | tee "$qa_log/run.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
