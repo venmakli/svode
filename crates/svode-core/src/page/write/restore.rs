@@ -12,9 +12,9 @@ use super::{PageRuntime, PageWriteOutcome, SourceSnapshot, checkpoint};
 use crate::content_tree::policy::{TreeIgnorePolicy, TreePathKind};
 use crate::page::dates::GitDateExecutor;
 use crate::page::filename::portable_component_key;
-use crate::page::source::normalize_page_path;
+use crate::page::source::{normalize_page_path, published_source_version};
 use crate::page::store::{PageWarning, WriteResult};
-use crate::page::{PageError, current_source_version, ensure_path_in_space};
+use crate::page::{PageError, ensure_path_in_space};
 
 pub struct PageRestore<'a> {
     pub space: &'a str,
@@ -45,8 +45,7 @@ where
     ensure_path_in_space(request.space, request.path).map_err(Err::from)?;
     let path = restorable_path(request.space, request.path).map_err(Err::from)?;
     missing_folders(Path::new(request.space), &path).map_err(Err::from)?;
-    let target = Path::new(request.space).join(&path);
-    let authorized = authorize(vec![target.clone()]).await?;
+    let authorized = authorize(vec![Path::new(request.space).join(&path)]).await?;
     let nonces = runtime.nonces;
     let mut outcome = crate::git::access::scope_authorized_mutation_paths(
         authorized,
@@ -54,10 +53,14 @@ where
             nonces
                 .with_source_publication(|| {
                     let outcome = apply(request.space, &path, request.content)?;
-                    nonces.register(
-                        target.canonicalize().unwrap_or_else(|_| target.clone()),
-                        outcome.result.write_nonce.clone(),
-                    );
+                    if let Some(version) = outcome.result.source_version.as_deref() {
+                        nonces.register(
+                            Path::new(request.space),
+                            &path,
+                            version,
+                            outcome.result.write_nonce.clone(),
+                        );
+                    }
                     Ok(outcome)
                 })
                 .map_err(Err::from)
@@ -206,11 +209,10 @@ fn apply(space: &str, path: &str, content: &str) -> Result<PageWriteOutcome, Pag
                 error => error,
             }));
         }
-        let source_version = current_source_version(root, path)
-            .ok()
-            .map(|version| version.as_str().to_string());
+        let source_version = published_source_version(root, path, content.as_bytes());
         Ok(PageWriteOutcome {
             source_path: path.to_string(),
+            published_version: source_version.clone(),
             result: WriteResult {
                 new_path: None,
                 modified_files: Vec::new(),

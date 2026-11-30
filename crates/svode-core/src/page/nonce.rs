@@ -1,16 +1,16 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::{SourceVersion, current_source_version};
+
 const TTL: Duration = Duration::from_secs(3);
 
-/// Short-TTL registry of (canonical_abs_path → nonce) pairs populated by
-/// `write_page_body` and consumed by the file watcher. Lets the watcher attach a
-/// `writeNonce` to `file:changed` payloads so the editor can filter its own
-/// echoes after an auto-save write.
+/// Pending Page writes whose exact published version can identify a watcher echo.
 pub struct WriteNonceRegistry {
-    entries: Mutex<HashMap<PathBuf, (WriteOriginMetadata, Instant)>>,
+    entries: Mutex<HashMap<PathBuf, PendingWrite>>,
     source_publication: Mutex<()>,
 }
 
@@ -19,6 +19,14 @@ pub struct WriteOriginMetadata {
     pub nonce: String,
     pub routine_run_id: Option<String>,
     pub origin: String,
+}
+
+struct PendingWrite {
+    origin: WriteOriginMetadata,
+    space: PathBuf,
+    path: String,
+    version: SourceVersion,
+    registered: Instant,
 }
 
 impl WriteNonceRegistry {
@@ -39,43 +47,59 @@ impl WriteNonceRegistry {
         operation()
     }
 
-    /// Register a nonce for the given absolute path; overwrites any previous entry.
-    pub fn register(&self, abs_path: PathBuf, nonce: String) {
-        self.register_with_origin(abs_path, nonce, None, "managed");
+    /// Only the source for which the writer knows the published bytes can
+    /// suppress a reload. Other affected paths receive ordinary invalidations.
+    pub fn register(&self, space: &Path, path: &str, version: &str, nonce: String) {
+        self.register_with_origin(
+            space,
+            path,
+            version,
+            WriteOriginMetadata {
+                nonce,
+                routine_run_id: None,
+                origin: "managed".to_string(),
+            },
+        );
     }
 
     pub fn register_with_origin(
         &self,
-        abs_path: PathBuf,
-        nonce: String,
-        routine_run_id: Option<String>,
-        origin: impl Into<String>,
+        space: &Path,
+        path: &str,
+        version: &str,
+        origin: WriteOriginMetadata,
     ) {
-        let mut map = self.entries.lock().unwrap();
-        self.sweep(&mut map);
-        map.insert(
-            abs_path,
-            (
-                WriteOriginMetadata {
-                    nonce,
-                    routine_run_id,
-                    origin: origin.into(),
-                },
-                Instant::now(),
-            ),
+        let joined = space.join(path);
+        let absolute = joined.canonicalize().unwrap_or(joined);
+        let mut entries = self.entries.lock().unwrap();
+        Self::sweep(&mut entries);
+        entries.insert(
+            absolute,
+            PendingWrite {
+                origin,
+                space: space.to_owned(),
+                path: path.to_owned(),
+                version: SourceVersion::from_token(version),
+                registered: Instant::now(),
+            },
         );
     }
 
-    pub fn take_metadata(&self, abs_path: &std::path::Path) -> Option<WriteOriginMetadata> {
-        let mut map = self.entries.lock().unwrap();
-        self.sweep(&mut map);
-        let (metadata, _) = map.remove(abs_path)?;
-        Some(metadata)
+    pub fn take_metadata(&self, abs_path: &Path) -> Option<WriteOriginMetadata> {
+        let pending = {
+            let mut entries = self.entries.lock().unwrap();
+            Self::sweep(&mut entries);
+            entries.remove(abs_path)?
+        };
+        // One watcher batch can report both our save and a later external
+        // replacement. Only the published version is our echo.
+        let current = current_source_version(&pending.space, &pending.path).ok()?;
+        (current == pending.version).then_some(pending.origin)
     }
 
-    fn sweep(&self, map: &mut HashMap<PathBuf, (WriteOriginMetadata, Instant)>) {
+    fn sweep(entries: &mut HashMap<PathBuf, PendingWrite>) {
         let now = Instant::now();
-        map.retain(|_, (_, t)| now.duration_since(*t) <= TTL);
+        entries.retain(|_, entry| now.duration_since(entry.registered) <= TTL);
     }
 }
 
@@ -132,40 +156,24 @@ mod tests {
     }
 
     #[test]
-    fn origin_metadata_preserves_frontend_nonce_and_routine_lineage() {
+    fn routine_lineage_only_matches_the_version_written_by_the_routine() {
         let registry = WriteNonceRegistry::new();
-        let path = PathBuf::from("/tmp/svode-routine-origin.md");
-        registry.register_with_origin(
-            path.clone(),
-            "nonce-1".to_string(),
-            Some("routine-run-1".to_string()),
-            "routine_update_properties",
-        );
-
-        assert_eq!(
-            registry.take_metadata(&path),
-            Some(WriteOriginMetadata {
-                nonce: "nonce-1".to_string(),
-                routine_run_id: Some("routine-run-1".to_string()),
-                origin: "routine_update_properties".to_string(),
-            })
-        );
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("Page.md");
+        std::fs::write(&path, "Routine result").unwrap();
+        let version = current_source_version(&root, "Page.md").unwrap();
+        let origin = WriteOriginMetadata {
+            nonce: "nonce-1".to_string(),
+            routine_run_id: Some("routine-run-1".to_string()),
+            origin: "routine_update_properties".to_string(),
+        };
+        registry.register_with_origin(&root, "Page.md", version.as_str(), origin.clone());
+        assert_eq!(registry.take_metadata(&path), Some(origin.clone()));
         assert!(registry.take_metadata(&path).is_none());
-    }
 
-    #[test]
-    fn legacy_registration_maps_to_managed_origin() {
-        let registry = WriteNonceRegistry::new();
-        let path = PathBuf::from("/tmp/svode-managed-origin.md");
-        registry.register(path.clone(), "nonce-2".to_string());
-
-        assert_eq!(
-            registry.take_metadata(&path),
-            Some(WriteOriginMetadata {
-                nonce: "nonce-2".to_string(),
-                routine_run_id: None,
-                origin: "managed".to_string(),
-            })
-        );
+        std::fs::write(&path, "External edit before registration").unwrap();
+        registry.register_with_origin(&root, "Page.md", version.as_str(), origin);
+        assert!(registry.take_metadata(&path).is_none());
     }
 }

@@ -501,14 +501,18 @@ async fn dispatch_in_turn(
         .await;
         return match mutation {
             Ok(outcome) => {
-                let joined = owner.space_path.join(&outcome.page.path);
-                let canonical = std::fs::canonicalize(&joined).unwrap_or(joined);
-                nonces.register_with_origin(
-                    canonical,
-                    new_runtime_id(),
-                    Some(execution_run_id.clone()),
-                    "routine_update_properties",
-                );
+                if let Some(version) = outcome.written_version.as_deref() {
+                    nonces.register_with_origin(
+                        &owner.space_path,
+                        &outcome.page.path,
+                        version,
+                        svode_core::page::nonce::WriteOriginMetadata {
+                            nonce: new_runtime_id(),
+                            routine_run_id: Some(execution_run_id.clone()),
+                            origin: "routine_update_properties".to_string(),
+                        },
+                    );
+                }
                 Ok(RoutineDispatchResult::Completed)
             }
             Err(error) => Ok(RoutineDispatchResult::Failed {

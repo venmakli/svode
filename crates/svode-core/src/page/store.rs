@@ -865,8 +865,13 @@ pub fn write_under_name_lock(
             }
         };
 
+    // Report the bytes this write published, even if an external writer
+    // replaces the path before our response or the watcher batch.
+    let version = |path: &str, source: &str| {
+        super::source::published_source_version(Path::new(space), path, source.as_bytes())
+    };
     if !metadata_requested {
-        persistence::write_body_preserving_frontmatter(
+        let source = persistence::write_body_preserving_frontmatter(
             &abs_path,
             &existing,
             parsed_existing,
@@ -878,7 +883,7 @@ pub fn write_under_name_lock(
             modified_sources: Vec::new(),
             write_nonce,
             warnings: Vec::new(),
-            source_version: None,
+            source_version: version(path, &source),
         });
     }
 
@@ -938,12 +943,12 @@ pub fn write_under_name_lock(
                 modified_sources: Vec::new(),
                 write_nonce,
                 warnings: Vec::new(),
-                source_version: None,
+                source_version: version(path, &existing),
             });
         }
     }
 
-    persistence::write_serialized(&abs_path, &meta, content)?;
+    let source = persistence::write_serialized(&abs_path, &meta, content)?;
     #[cfg(test)]
     crate::page::write::checkpoint("body")?;
 
@@ -960,7 +965,7 @@ pub fn write_under_name_lock(
             modified_sources: Vec::new(),
             write_nonce,
             warnings: Vec::new(),
-            source_version: None,
+            source_version: version(path, &source),
         });
     }
 
@@ -1121,6 +1126,7 @@ pub fn write_under_name_lock(
         let _ = index.update_file(Path::new(space), current_path);
     }
 
+    let source_version = version(current_path, &source);
     Ok(WriteResult {
         new_path,
         modified_sources: modified_files
@@ -1133,7 +1139,7 @@ pub fn write_under_name_lock(
         modified_files,
         write_nonce,
         warnings,
-        source_version: None,
+        source_version,
     })
 }
 
