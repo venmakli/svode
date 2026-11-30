@@ -128,11 +128,11 @@ def change_file(path, source):
 
 
 def button(label):
-    return f"//button[normalize-space(.) = '{label}']"
+    return f"//button[@data-sidebar='menu-button' and span[normalize-space(.) = '{label}']]"
 
 
 def select_page(driver, title):
-    locator = f"//*[@data-svode-resource-drag-source and normalize-space(.) = '{title}']"
+    locator = f"//*[@data-svode-resource-drag-source and .//span[normalize-space(.) = '{title}']]"
     if not driver.find_visible(locator):
         # The tree action becomes visible when the Artifacts header is hovered.
         driver.hover("//*[@data-slot='sidebar-group-label' and normalize-space(.)='Artifacts']")

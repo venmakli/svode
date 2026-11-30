@@ -5,6 +5,7 @@ on:
     branches:
       - qa/stage-12-phase-2-linux-runtime
       - qa/stage-12-phase-2-linux-systemd
+      - qa/stage-12-phase-2-linux-webview
 
 permissions:
   contents: read
@@ -19,6 +20,7 @@ concurrency:
 
 jobs:
   lifecycle:
+    if: ${{ github.ref_name != 'qa/stage-12-phase-2-linux-webview' }}
     name: Linux x86_64 runtime lifecycle
     runs-on: ubuntu-22.04
     timeout-minutes: 35
@@ -72,7 +74,7 @@ jobs:
           retention-days: 7
 
   webview:
-    if: ${{ github.ref_name == 'qa/stage-12-phase-2-linux-runtime' }}
+    if: ${{ github.ref_name != 'qa/stage-12-phase-2-linux-systemd' }}
     name: Linux x86_64 Tauri window
     runs-on: ubuntu-22.04
     timeout-minutes: 40
@@ -87,6 +89,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: stage-12-linux-webview-qa
+          cache-on-failure: true
       - uses: oven-sh/setup-bun@v2
       - name: Install WebKitGTK, WebDriver and a virtual display
         run: |
