@@ -26,7 +26,9 @@ use svode_runtime::lifecycle::{
     STATUS_OPERATION, STOP_OPERATION, StopOutcome, Supervisor, Work,
 };
 use svode_runtime::local::{self, LocalError, LocalOwner, Placement};
+use svode_runtime::ssh_bridge::wait_for_ready;
 use svode_runtime::{Capability, RuntimeError, agent_sessions, pages, project_details};
+use tokio::io::{BufReader, join};
 use tokio::process::{Child, Command as AsyncCommand};
 use tokio::time::timeout;
 
@@ -84,6 +86,114 @@ impl Drop for Installation {
             let _ = fs::remove_dir_all(&self.data);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_bridge_relays_two_clients_before_a_project_is_open() {
+    timeout(Duration::from_secs(20), exercise_stdio_bridge())
+        .await
+        .expect("bridges finish within the test budget");
+}
+
+async fn exercise_stdio_bridge() {
+    let installation = Installation::isolated();
+    let dormant = installation
+        .command(&[])
+        .args(["stdio-bridge", "--join-only"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!dormant.status.success());
+    assert!(dormant.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&dormant.stderr).contains("runtime is not running"));
+    assert_eq!(fs::read_dir(installation.config()).unwrap().count(), 0);
+    assert!(
+        registry::read(installation.config())
+            .unwrap()
+            .spaces
+            .is_empty()
+    );
+
+    // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
+    let launch = local::lock_startup(installation.config()).await.unwrap();
+    fs::write(
+        launch.directory().join("demand.json"),
+        serde_json::to_vec(&json!({
+            "paths": [],
+            "guarantees": Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(launch);
+    let mut runtime = installation
+        .command(&[])
+        .arg("--serve-on-demand")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let direct = connect(&installation, &mut runtime).await;
+
+    let ((first, mut first_bridge), (second, mut second_bridge)) = tokio::join!(
+        connect_bridge(&installation, &[]),
+        connect_bridge(&installation, &["--join-only"])
+    );
+    assert_eq!(first.hello().instance_id, direct.hello().instance_id);
+    assert_eq!(second.hello().instance_id, first.hello().instance_id);
+    assert_eq!(second.hello().machine, first.hello().machine);
+    assert_eq!(second.hello().caller, first.hello().caller);
+    assert!(
+        registry::read(installation.config())
+            .unwrap()
+            .spaces
+            .is_empty()
+    );
+    drop(direct);
+
+    drop(first);
+    assert!(first_bridge.wait().await.unwrap().success());
+    let reply = call(&second, RequestAddress::Host, STATUS_OPERATION, json!({})).await;
+    assert!(reply["work"].as_array().unwrap().is_empty());
+
+    // The bridge must exit even if its client's stdin pipe is still open.
+    let stopped = call(&second, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+    assert_eq!(stopped, json!({"outcome": "stopping"}));
+    assert!(runtime.wait().await.unwrap().success());
+    assert!(second_bridge.wait().await.unwrap().success());
+}
+
+async fn connect_bridge(installation: &Installation, flags: &[&str]) -> (ChannelClient, Child) {
+    let mut process = installation
+        .command(&[])
+        .arg("stdio-bridge")
+        .args(flags)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    wait_for_ready(&mut output, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let input = process.stdin.take().unwrap();
+    let client = ChannelClient::connect(
+        join(output, input),
+        ClientHello {
+            generations: SUPPORTED_GENERATIONS,
+            client_class: ClientClass::Desktop,
+            build: "stdio-bridge-test".into(),
+        },
+    )
+    .await
+    .unwrap();
+    (client, process)
 }
 
 #[tokio::test(flavor = "multi_thread")]

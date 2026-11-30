@@ -31,6 +31,7 @@ pub mod projects;
 mod registry;
 pub mod routines;
 pub mod signals;
+pub mod ssh_bridge;
 pub mod storage;
 pub mod stream;
 pub mod subscriptions;

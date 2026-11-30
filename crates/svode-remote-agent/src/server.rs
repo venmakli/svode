@@ -1,4 +1,5 @@
 mod access;
+mod bridge;
 mod connection;
 mod launch;
 mod project_host;
@@ -28,6 +29,7 @@ use svode_runtime::lifecycle::{
 use svode_runtime::local::{
     self, LocalError, LocalListener, LocalStart, ProjectLease, lock_startup, start_or_connect,
 };
+use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -53,6 +55,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
   svode-remote-agent status
   svode-remote-agent stop [--confirm <token>]
   svode-remote-agent update [--confirm <token>]
+  svode-remote-agent stdio-bridge [--join-only]
   svode-remote-agent service enable [--project <folder> ...] [--confirm <token>]
   svode-remote-agent service status
   svode-remote-agent service disable [--confirm <token>]
@@ -60,6 +63,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
   svode-remote-agent --version"
         ),
         Some("--version" | "-V") => println!("svode-remote-agent {BUILD}"),
+        Some("stdio-bridge") => {
+            bridge::run(args.skip(1))?;
+        }
         _ => {
             let executor = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -213,9 +219,9 @@ async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<Local
     .await??)
 }
 
-async fn join(config: &Path) -> Result<Option<ChannelClient>> {
-    let io = match local::connect(config).await {
-        Ok(io) => io,
+async fn connect_existing(config: &Path) -> Result<Option<UnixStream>> {
+    match local::connect(config).await {
+        Ok(io) => Ok(Some(io)),
         Err(LocalError::Io(error))
             if matches!(
                 error.kind(),
@@ -224,9 +230,15 @@ async fn join(config: &Path) -> Result<Option<ChannelClient>> {
                     | io::ErrorKind::NotConnected
             ) =>
         {
-            return Ok(None);
+            Ok(None)
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn join(config: &Path) -> Result<Option<ChannelClient>> {
+    let Some(io) = connect_existing(config).await? else {
+        return Ok(None);
     };
 
     match tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello())).await? {
