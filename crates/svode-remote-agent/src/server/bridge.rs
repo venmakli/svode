@@ -2,7 +2,7 @@ use std::ffi::OsString;
 
 use svode_core::runtime::device;
 use svode_runtime::ssh_bridge::READY_LINE;
-use tokio::io::{self, AsyncWriteExt};
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
 use super::{Result, connect_existing, start};
 
@@ -45,9 +45,21 @@ async fn relay(join_only: bool) -> Result<()> {
     output.write_all(READY_LINE).await?;
     output.flush().await?;
     let (mut from_runtime, mut to_runtime) = socket.split();
-    tokio::select! {
-        result = io::copy(&mut input, &mut to_runtime) => result?,
-        result = io::copy(&mut from_runtime, &mut output) => result?,
+    let forward_output = async {
+        let mut buffer = [0; 8 * 1024];
+        loop {
+            let read = from_runtime.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok::<_, io::Error>(());
+            }
+            output.write_all(&buffer[..read]).await?;
+            // Stdout is line-buffered, and a binary frame may have no newline.
+            output.flush().await?;
+        }
     };
+    tokio::select! {
+        result = io::copy(&mut input, &mut to_runtime) => { result?; }
+        result = forward_output => result?,
+    }
     Ok(())
 }

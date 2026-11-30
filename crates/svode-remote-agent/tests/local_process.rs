@@ -6,6 +6,7 @@ mod acp;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -20,12 +21,13 @@ use svode_runtime::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, PositionedItem, RequestAddress,
     SUPPORTED_GENERATIONS, SignalNotification,
 };
+use svode_runtime::framing::{Frame, read_frame, write_frame};
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
     STATUS_OPERATION, STOP_OPERATION, StopOutcome, Supervisor, Work,
 };
-use svode_runtime::local::{self, LocalError, LocalOwner, Placement};
+use svode_runtime::local::{self, LocalError, LocalOwner, LocalStart, Placement};
 use svode_runtime::ssh_bridge::wait_for_ready;
 use svode_runtime::{Capability, RuntimeError, agent_sessions, pages, project_details};
 use tokio::io::{BufReader, join};
@@ -93,6 +95,43 @@ async fn stdio_bridge_relays_two_clients_before_a_project_is_open() {
     timeout(Duration::from_secs(20), exercise_stdio_bridge())
         .await
         .expect("bridges finish within the test budget");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_bridge_delivers_a_short_binary_frame_without_eof() {
+    let installation = Installation::isolated();
+    let host = Arc::new(RuntimeHost::open(installation.config()).unwrap());
+    let LocalStart::Serve(listener) = local::start_or_connect(host).await.unwrap() else {
+        panic!("isolated installation should have its own socket");
+    };
+    let mut bridge = spawn_bridge(&installation, &["--join-only"]);
+    let mut output = BufReader::new(bridge.stdout.take().unwrap());
+    let deadline = Duration::from_secs(4);
+    wait_for_ready(&mut output, deadline).await.unwrap();
+    let (mut runtime, _) = timeout(deadline, listener.accept()).await.unwrap().unwrap();
+    // The framing header and payload contain no LF, and neither peer closes.
+    let frame = Frame::Binary {
+        stream_id: 1,
+        offset: 0,
+        payload: vec![0, 255, 128, 1],
+    };
+    write_frame(&mut runtime, &frame).await.unwrap();
+    assert_eq!(
+        timeout(deadline, read_frame(&mut output))
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(frame)
+    );
+    assert!(bridge.try_wait().unwrap().is_none());
+    drop(bridge.stdin.take());
+    assert!(
+        timeout(deadline, bridge.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 async fn exercise_stdio_bridge() {
@@ -170,14 +209,7 @@ async fn exercise_stdio_bridge() {
 }
 
 async fn connect_bridge(installation: &Installation, flags: &[&str]) -> (ChannelClient, Child) {
-    let mut process = installation
-        .command(&[])
-        .arg("stdio-bridge")
-        .args(flags)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut process = spawn_bridge(installation, flags);
     let mut output = BufReader::new(process.stdout.take().unwrap());
     wait_for_ready(&mut output, Duration::from_secs(4))
         .await
@@ -194,6 +226,17 @@ async fn connect_bridge(installation: &Installation, flags: &[&str]) -> (Channel
     .await
     .unwrap();
     (client, process)
+}
+
+fn spawn_bridge(installation: &Installation, flags: &[&str]) -> Child {
+    installation
+        .command(&[])
+        .arg("stdio-bridge")
+        .args(flags)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
