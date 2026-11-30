@@ -213,6 +213,7 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
     let archive = machine.archive("legacy");
     install_standalone(&layout, &archive, "0.0.7").unwrap();
     let runtime = layout.active().unwrap();
+    assert!(runtime.record.ssh_bridge);
     let manifest = runtime.dir.join("runtime.json");
     let mut record = runtime.record;
     record.ssh_bridge = false;
@@ -255,7 +256,9 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
     assert!(matches!(
         machine.inspect_host().installation,
         HostInstallation::Installed { active, pending: None }
-            if active.kind == RuntimeKind::Desktop && active.version == "0.0.8"
+            if active.kind == RuntimeKind::Desktop
+                && active.version == "0.0.8"
+                && active.ssh_bridge
     ));
     assert_eq!(fs::read(&manifest).unwrap(), bridged);
 }

@@ -66,7 +66,7 @@ pub const LAUNCHER_BINARY: &str = "svode-launcher";
 pub const REMOTE_AGENT_BINARY: &str = "svode-remote-agent";
 /// Whether the runtime distributed with this installer has the stdio bridge.
 #[cfg(unix)]
-const BUNDLE_HAS_SSH_BRIDGE: bool = false;
+const BUNDLE_HAS_SSH_BRIDGE: bool = true;
 /// Plugin payload inside a runtime and inside an unpacked archive.
 pub const PAYLOAD: &str = "plugins/svode";
 /// Version of this installation code, the product version.
