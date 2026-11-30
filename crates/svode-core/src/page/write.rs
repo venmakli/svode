@@ -100,6 +100,9 @@ pub struct PageWriteOutcome {
     /// rename.
     pub source_path: String,
     pub result: WriteResult,
+    /// Version from the serialized Page bytes. A relocation may also rewrite
+    /// links, so its subsequent readback alone cannot prove a watcher echo.
+    pub(crate) published_version: Option<String>,
     pub changed_paths: Vec<PathBuf>,
 }
 
@@ -480,17 +483,30 @@ fn apply_sources(request: PageWrite<'_>, plan: WritePlan) -> Result<PageWriteOut
                 .iter()
                 .map(|source| source.path.clone())
                 .collect();
+            let current =
+                Path::new(request.space).join(result.new_path.as_deref().unwrap_or(request.path));
+            let published_version = result
+                .source_version
+                .clone()
+                .filter(|_| changed_paths.contains(&current));
             Ok(PageWriteOutcome {
                 source_path: request.path.to_string(),
+                published_version,
                 result,
                 changed_paths,
             })
         })();
         let mut outcome = operation.map_err(|error| snapshot.rollback(error))?;
         let current = outcome.result.new_path.as_deref().unwrap_or(request.path);
-        outcome.result.source_version = current_source_version(Path::new(request.space), current)
-            .ok()
-            .map(|version| version.as_str().to_string());
+        if outcome.result.new_path.is_some() {
+            outcome.result.source_version =
+                current_source_version(Path::new(request.space), current)
+                    .ok()
+                    .map(|version| version.as_str().to_string());
+            if outcome.result.source_version != outcome.published_version {
+                outcome.published_version = None;
+            }
+        }
         Ok(outcome)
     })
 }

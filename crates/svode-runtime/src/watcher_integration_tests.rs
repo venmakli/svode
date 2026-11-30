@@ -216,7 +216,7 @@ async fn two_clients_share_a_watch_and_peek_receives_changes_without_holding_it(
     host.0
         .nonces
         .with_source_publication(|| {
-            svode_core::page::store::write_under_name_lock(
+            let saved = svode_core::page::store::write_under_name_lock(
                 &space,
                 "note.md",
                 "Saved in Svode\n",
@@ -230,7 +230,12 @@ async fn two_clients_share_a_watch_and_peek_receives_changes_without_holding_it(
                 None,
                 None,
             )?;
-            host.0.nonces.register(source.clone(), "edit-1".into());
+            host.0.nonces.register(
+                &root,
+                "note.md",
+                saved.source_version.as_deref().unwrap(),
+                "edit-1".into(),
+            );
             Ok(())
         })
         .unwrap();
@@ -286,6 +291,91 @@ async fn two_clients_share_a_watch_and_peek_receives_changes_without_holding_it(
     host.disconnect("second");
     host.disconnect("home");
     host.0.projects.close_all(&host).await;
+}
+
+#[tokio::test]
+async fn external_replacement_in_the_autosave_batch_reaches_both_clients() {
+    use svode_core::page::dates::SystemGitDateExecutor;
+    use svode_core::page::write::{PageRuntime, PageWrite, write};
+
+    let (_temporary, root) = init_project();
+    let source = root.join("Note.md");
+    std::fs::write(&source, "Original").unwrap();
+    let host = TestHost::default();
+    host.0.projects.open_project(&host, &root).await.unwrap();
+    let space = user_facing_path(&root);
+    let (writer, mut writer_rx) = host.connect("writer");
+    let (reader, mut reader_rx) = host.connect("reader");
+    for client in [writer, reader] {
+        host.watch(client, &space, false).await.unwrap();
+    }
+    let saved = write(
+        PageWrite {
+            space: &space,
+            path: "Note.md",
+            content: "Saved",
+            title: None,
+            icon: None,
+            extra: None,
+            metadata: None,
+            field_batch: None,
+            skip_rename: true,
+            project: Some(&space),
+            source_version: None,
+        },
+        PageRuntime {
+            index: host.0.projects.index(),
+            updates: host.0.projects.index_updates(),
+            nonces: host.write_nonces(),
+            git_dates: None::<&SystemGitDateExecutor>,
+        },
+        |paths| async { Ok::<_, svode_core::page::PageError>(paths) },
+    )
+    .await
+    .unwrap();
+
+    let replacement = root.join("Note.qa-tmp");
+    std::fs::write(&replacement, "External").unwrap();
+    std::fs::rename(&replacement, &source).unwrap();
+    let rename = |from, to| {
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(from)
+            .add_path(to)
+    };
+    let events = [
+        rename(
+            root.join(".Note.md.0123456789abcdefghijklmnop.tmp"),
+            source.clone(),
+        ),
+        rename(replacement, source.clone()),
+    ];
+    let observer = host.clone();
+    let executor = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        process_events(
+            &events,
+            &AtomicBool::new(false),
+            &space,
+            &observer,
+            &executor,
+            &mut false,
+            &mut 0,
+        );
+    })
+    .await
+    .unwrap();
+    for receiver in [&mut writer_rx, &mut reader_rx] {
+        let signal = wait_for(receiver, "file:changed", |signal| {
+            signal["path"] == "Note.md"
+        })
+        .await;
+        assert_ne!(
+            signal["writeNonce"], saved.result.write_nonce,
+            "the writer would discard the external version"
+        );
+        assert!(signal.get("writeNonce").is_none());
+    }
+    assert_eq!(std::fs::read_to_string(source).unwrap(), "External");
 }
 
 #[tokio::test]

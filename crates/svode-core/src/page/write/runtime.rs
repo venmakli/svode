@@ -87,15 +87,23 @@ where
     let space = request.space.to_string();
     let path = request.path.to_string();
     let project = request.project.map(str::to_string);
+    let scope = Path::new(request.space);
     let mut outcome = crate::git::access::scope_authorized_mutation_paths(
         authorized,
         async {
             nonces
                 .with_source_publication(|| {
                     let outcome = apply_sources(request, plan)?;
-                    for path in &outcome.changed_paths {
+                    let current = outcome
+                        .result
+                        .new_path
+                        .as_deref()
+                        .unwrap_or(&outcome.source_path);
+                    if let Some(version) = outcome.published_version.as_deref() {
                         nonces.register(
-                            path.canonicalize().unwrap_or_else(|_| path.clone()),
+                            scope,
+                            current,
+                            version,
                             outcome.result.write_nonce.clone(),
                         );
                     }

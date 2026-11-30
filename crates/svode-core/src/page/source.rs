@@ -257,6 +257,13 @@ pub fn current_source_version(space: &Path, path: &str) -> Result<SourceVersion,
     Ok(version_of(&target, &bytes))
 }
 
+/// Version of the bytes published at the existing target, including its
+/// canonical identity. A concurrent replacement cannot supply the write's bytes.
+pub(super) fn published_source_version(space: &Path, path: &str, bytes: &[u8]) -> Option<String> {
+    let target = resolve_page_target(space, path).ok()?;
+    Some(version_of(&target, bytes).0)
+}
+
 /// Version the source of `path` would have with `bytes`, also for a path
 /// whose file does not exist.
 pub(crate) fn source_version_for(

@@ -553,6 +553,34 @@ async fn a_write_from_an_outdated_version_is_stale_without_effects() {
 }
 
 #[tokio::test]
+async fn replacement_before_the_save_response_keeps_the_writers_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let source = root.join("Page.md");
+    fs::write(&source, "Original").unwrap();
+    let (state, nonces) = (IndexState::default(), WriteNonceRegistry::new());
+    let saved_version = crate::page::source_version_for(&root, "Page.md", b"Saved").unwrap();
+    let target = source.clone();
+    inject_effect(
+        "order",
+        Box::new(move || fs::write(target, "External").unwrap()),
+    );
+
+    let outcome = save(&root, "Page.md", "Saved", None, &state, &nonces)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.result.source_version.as_deref(),
+        Some(saved_version.as_str())
+    );
+    assert!(nonces.take_metadata(&source).is_none());
+    let next = save_from(&root, "Page.md", "Next", &saved_version, &state, &nonces).await;
+    assert!(matches!(next, Err(PageError::SourceStale { .. })));
+    assert_eq!(fs::read_to_string(source).unwrap(), "External");
+}
+
+#[tokio::test]
 async fn a_write_to_a_repository_held_by_another_writer_is_busy_without_effects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

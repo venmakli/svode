@@ -102,7 +102,7 @@ pub(super) fn write_body_preserving_frontmatter(
     existing: &str,
     parsed: ParseStatus,
     body: &str,
-) -> Result<(), PageError> {
+) -> Result<String, PageError> {
     let full_content = match parsed {
         ParseStatus::Valid { .. } => {
             frontmatter::replace_body_preserving_frontmatter(existing, body)?
@@ -112,16 +112,17 @@ pub(super) fn write_body_preserving_frontmatter(
     if existing != full_content {
         replace_file(abs_path, full_content.as_bytes())?;
     }
-    Ok(())
+    Ok(full_content)
 }
 
 pub(super) fn write_serialized(
     abs_path: &Path,
     meta: &PageMeta,
     body: &str,
-) -> Result<(), PageError> {
-    replace_file(abs_path, frontmatter::serialize(meta, body).as_bytes())?;
-    Ok(())
+) -> Result<String, PageError> {
+    let source = frontmatter::serialize(meta, body);
+    replace_file(abs_path, source.as_bytes())?;
+    Ok(source)
 }
 
 /// Publishes the new bytes of one existing source by replacing the file
@@ -204,7 +205,7 @@ pub(super) fn refresh_markdown_copy_metadata(
         meta.mark_title_present();
         meta.title = title.to_string();
     }
-    write_serialized(path, &meta, &body)
+    write_serialized(path, &meta, &body).map(|_| ())
 }
 
 #[cfg(test)]

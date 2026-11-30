@@ -26,6 +26,8 @@ pub struct PageFieldOutcome {
     /// rename.
     pub source_path: String,
     pub page: store::Page,
+    /// The version derived from the bytes this Page mutation serialized.
+    pub written_version: Option<String>,
     pub changed_paths: Vec<PathBuf>,
 }
 
@@ -61,6 +63,7 @@ where
     let authorize = &authorize;
     let PageWriteOutcome {
         result,
+        published_version,
         changed_paths,
         ..
     } = super::write::on_current_source(path, || async move {
@@ -97,6 +100,7 @@ where
     Ok(PageFieldOutcome {
         source_path: path.to_string(),
         page,
+        written_version: published_version,
         changed_paths,
     })
 }
