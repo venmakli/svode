@@ -123,8 +123,16 @@ impl Layout {
     fn runtime_behind(&self, link: &str) -> Option<Runtime> {
         let target = fs::read_link(self.root.join(link)).ok()?;
         let dir = self.root.join(target);
+        self.read_runtime(dir)
+    }
+
+    pub(crate) fn read_runtime(&self, dir: PathBuf) -> Option<Runtime> {
         let record = serde_json::from_slice(&fs::read(dir.join(RECORD)).ok()?).ok()?;
         Some(Runtime { dir, record })
+    }
+
+    pub(crate) fn runtime_dir(&self, id: &str) -> PathBuf {
+        self.root.join(RUNTIMES).join(id)
     }
 
     /// The stable location must never sit inside a Svode project: when the
@@ -216,6 +224,10 @@ impl Layout {
         remove_file(&self.root.join(STANDALONE))
     }
 
+    pub(crate) fn remove_active_link(&self) -> Result<(), InstallError> {
+        remove_file(&self.root.join(CURRENT))
+    }
+
     /// Writes the launchers as copies of `source`, each replaced by rename
     /// so a launcher that is starting keeps working.
     pub(crate) fn install_launchers(
@@ -256,11 +268,12 @@ impl Layout {
         let Ok(entries) = fs::read_dir(&runtimes) else {
             return Ok(());
         };
-        let keep = [self.active(), self.standalone()]
+        let mut keep = [self.active(), self.standalone()]
             .into_iter()
             .flatten()
             .map(|runtime| runtime.dir)
             .collect::<HashSet<_>>();
+        keep.extend(self.pending_directories()?);
         for entry in entries.flatten() {
             let path = entry.path();
             if !keep.contains(&path) {
@@ -273,6 +286,7 @@ impl Layout {
     /// Removes everything the stable location holds: launchers, links and
     /// runtimes. Unknown files stay, and so does a directory holding them.
     pub(crate) fn remove_all(&self) -> Result<(), InstallError> {
+        self.remove_pending()?;
         for name in LAUNCHERS {
             remove_file(&self.launcher(name))?;
         }

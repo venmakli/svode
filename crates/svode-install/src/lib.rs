@@ -33,6 +33,8 @@ mod layout;
 mod ownership;
 #[cfg(unix)]
 pub mod shell_path;
+#[cfg(unix)]
+mod update;
 
 pub use error::InstallError;
 #[cfg(unix)]
@@ -40,8 +42,11 @@ pub use layout::{Layout, Runtime, RuntimeKind, RuntimeRecord};
 #[cfg(unix)]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
-    install_standalone, resolve_launch, take_desktop_ownership, uninstall_standalone,
+    install_delivered, install_standalone, resolve_launch, take_desktop_ownership,
+    uninstall_standalone,
 };
+#[cfg(unix)]
+pub use update::{InstallStatus, PendingUpdate, RuntimeLease, ServingBundle};
 
 /// Launchers of the stable location, by the file name they run as.
 pub const LAUNCHERS: [&str; 2] = ["svode", "svode-mcp"];

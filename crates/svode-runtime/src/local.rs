@@ -313,13 +313,22 @@ impl LocalListener {
     /// A connection can reach the shared protocol only after the OS peer's
     /// account has been verified. The client hello confers no privileges.
     pub async fn accept(&self) -> Result<(LocalChannel, Connection), LocalError> {
-        let (stream, _) = self.listener.accept().await?;
-        require_peer(&stream, self.owner.uid())?;
-        let channel = LocalChannel {
-            stream,
-            _owner: self.owner.clone(),
-        };
-        Ok((channel, self.host.embedded_connection()))
+        loop {
+            let (stream, _) = self.listener.accept().await?;
+            match require_peer(&stream, self.owner.uid()) {
+                Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotConnected => {
+                    // A client can abandon a startup probe before macOS
+                    // supplies its peer credentials.
+                    continue;
+                }
+                result => result?,
+            }
+            let channel = LocalChannel {
+                stream,
+                _owner: self.owner.clone(),
+            };
+            return Ok((channel, self.host.embedded_connection()));
+        }
     }
 }
 

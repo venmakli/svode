@@ -23,6 +23,14 @@ pub async fn take_ownership(app: &AppHandle) -> Option<String> {
                     svode_install::Ownership::Taken {
                         previous: Some(previous),
                     } if previous.version != version => Some(previous.version),
+                    svode_install::Ownership::Pending { active } => {
+                        tracing::info!(
+                            active = %active.version,
+                            candidate = %version,
+                            "Installed update is waiting for the Svode runtime"
+                        );
+                        None
+                    }
                     _ => None,
                 }
             }

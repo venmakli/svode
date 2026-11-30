@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use serde_json::Value;
-use svode_install::{DesktopRuntime, Layout, Ownership, RuntimeKind, take_desktop_ownership};
+use svode_install::{
+    DesktopRuntime, Layout, Ownership, REMOTE_AGENT_BINARY, RuntimeKind, ServingBundle,
+    StandaloneInstall, install_delivered, install_standalone, take_desktop_ownership,
+};
 use tempfile::TempDir;
 
 const LAUNCHER: &str = env!("CARGO_BIN_EXE_svode-launcher");
@@ -169,6 +172,178 @@ fn runtime_dirs(layout: &Layout) -> usize {
     fs::read_dir(layout.root().join("runtimes"))
         .unwrap()
         .count()
+}
+
+#[test]
+fn a_pending_update_is_inspectable_and_failed_startup_restores_the_active_bundle() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let a = machine.archive("A");
+    let b = machine.archive("B");
+    assert_eq!(
+        install_standalone(&layout, &a, "1.1.0").unwrap(),
+        StandaloneInstall::Active { previous: None }
+    );
+    let former = layout.active().unwrap().dir;
+    let executable = layout
+        .active_binary(REMOTE_AGENT_BINARY)
+        .canonicalize()
+        .unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("installed process must retain its bundle");
+    };
+    assert!(matches!(
+        install_delivered(&layout, &b, "1.2.0").unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    assert_eq!(
+        install_delivered(&layout, &a, "1.0.0").unwrap_err().code,
+        "INSTALL_DOWNGRADE"
+    );
+    // A fresh process can recover the outcome of a lost installer response.
+    let output = machine
+        .command(&a.join("bin/svode-launcher"))
+        .arg("status")
+        .run();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let saved: svode_install::InstallStatus = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(saved.active.unwrap().version, "1.1.0");
+    let pending = saved.pending.unwrap();
+    assert_eq!(pending.candidate.version, "1.2.0");
+    assert_eq!(machine.svode(), "svode A --version\n");
+    assert_eq!(payload_marker(&layout), "A");
+    assert!(
+        !layout
+            .stop_when_unstaged(|| panic!("a prepared version must restart"))
+            .unwrap()
+    );
+    assert!(
+        layout
+            .reserve_restart(|_| panic!("live work has no consent"), || true)
+            .unwrap()
+            .is_none()
+    );
+    layout
+        .confirm_update(&pending.id, "stale-inventory".into())
+        .unwrap();
+    assert!(
+        layout
+            .reserve_restart(
+                |token| {
+                    assert_eq!(token, Some("stale-inventory"));
+                    false
+                },
+                || true
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !layout
+            .install_status()
+            .unwrap()
+            .pending
+            .unwrap()
+            .confirmation_queued
+    );
+    let id = layout
+        .reserve_restart(
+            |token| {
+                assert_eq!(token, None);
+                true
+            },
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, pending.id);
+    let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
+    drop(transaction);
+    assert_eq!(machine.svode(), "svode B --version\n");
+    assert_eq!(payload_marker(&layout), "B");
+    assert_eq!(
+        layout.install_status().unwrap().active_id.as_deref(),
+        Some(id.as_str())
+    );
+    assert!(!layout.apply_idle_update().unwrap());
+    assert_eq!(
+        install_delivered(&layout, &b, "1.3.0").unwrap_err().code,
+        "INSTALL_UPDATE_IN_PROGRESS"
+    );
+    assert!(
+        matches!(layout.serving_bundle(&candidate.canonicalize().unwrap(), None),
+            Err(error) if error.code == "INSTALL_UPDATE_IN_PROGRESS"
+        )
+    );
+    drop(handoff);
+    assert_eq!(
+        layout
+            .cancel_restart(&id, "candidate could not run")
+            .unwrap()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        executable,
+    );
+    assert_eq!(layout.active().unwrap().dir, former);
+    assert_eq!(layout.standalone().unwrap().dir, former);
+    assert_eq!(machine.svode(), "svode A --version\n");
+    assert_eq!(payload_marker(&layout), "A");
+    assert_eq!(
+        layout
+            .install_status()
+            .unwrap()
+            .pending
+            .unwrap()
+            .error
+            .as_deref(),
+        Some("candidate could not run")
+    );
+}
+
+#[test]
+fn the_delivered_standalone_cannot_override_pending_or_active_desktop_ownership() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let archive = machine.archive("A");
+    install_standalone(&layout, &archive, "1.1.0").unwrap();
+    let executable = layout
+        .active_binary(REMOTE_AGENT_BINARY)
+        .canonicalize()
+        .unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("installed process must retain its bundle");
+    };
+    assert!(matches!(
+        install_delivered(&layout, &archive, "1.2.0").unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    let (binaries, payload) = machine.desktop("D");
+    assert!(matches!(
+        take_desktop(&machine, &binaries, &payload),
+        Ownership::Pending { .. }
+    ));
+    let pending = layout.install_status().unwrap().pending.unwrap();
+    assert_eq!(pending.candidate.kind, RuntimeKind::Desktop);
+    assert_eq!(
+        install_delivered(&layout, &archive, "1.3.0")
+            .unwrap_err()
+            .code,
+        "INSTALL_OWNER_CHANGED"
+    );
+    assert_eq!(
+        layout.install_status().unwrap().pending.unwrap().id,
+        pending.id
+    );
+    drop(lease);
+    assert!(layout.apply_idle_update().unwrap());
+    assert_eq!(machine.svode(), "svode D --version\n");
+    assert_eq!(
+        install_delivered(&layout, &archive, "1.3.0")
+            .unwrap_err()
+            .code,
+        "INSTALL_OWNER_CHANGED"
+    );
 }
 
 #[test]

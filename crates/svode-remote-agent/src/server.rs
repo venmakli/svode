@@ -1,6 +1,7 @@
 mod connection;
 mod launch;
 mod project_host;
+mod update;
 
 use std::ffi::OsString;
 use std::io;
@@ -13,6 +14,7 @@ use serde::Serialize;
 use serde_json::{Map, json};
 use svode_core::project::registry;
 use svode_core::runtime::device;
+use svode_install::Layout;
 use svode_runtime::channel::{
     ChannelClient, ChannelError, ChannelResources, ClientClass, ClientHello, RequestAddress,
     SUPPORTED_GENERATIONS, serve_channel_with_registry,
@@ -37,7 +39,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
+pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
+    let mut restart = update::Restart::from_environment()?;
     let mut args = args.into_iter().peekable();
     let command = args.peek().and_then(|value| value.to_str());
     match command {
@@ -46,17 +49,28 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
   svode-remote-agent start [--project <folder> ...]
   svode-remote-agent status
   svode-remote-agent stop [--confirm <token>]
+  svode-remote-agent update [--confirm <token>]
   svode-remote-agent --project <folder> [--project <folder> ...]
   svode-remote-agent --version"
         ),
         Some("--version" | "-V") => println!("svode-remote-agent {BUILD}"),
-        _ => return run_installation(args).await,
+        _ => {
+            let executor = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let result = executor.block_on(run_installation(args, &mut restart));
+            if let (Err(error), Some(restart)) = (&result, restart) {
+                restart.rollback(error.as_ref())?;
+            }
+            return result;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
 async fn run_installation(
     mut args: std::iter::Peekable<impl Iterator<Item = OsString>>,
+    restart: &mut Option<update::Restart>,
 ) -> Result<ExitCode> {
     let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
     let command = args.peek().and_then(|value| value.to_str());
@@ -65,10 +79,22 @@ async fn run_installation(
             if args.count() != 1 {
                 return Err("status takes no arguments".into());
             }
-            match join(&config).await? {
-                Some(client) => print_json(&status(&client).await?)?,
-                None => print_json(&json!({ "outcome": "not_running" }))?,
-            }
+            let lifecycle = match join(&config).await? {
+                Some(client) => Some(status(&client).await?),
+                None => None,
+            };
+            print_json(&update::inspect(lifecycle.as_ref())?)?;
+        }
+        Some("update") => {
+            let args = args.skip(1).collect::<Vec<_>>();
+            let confirmation = match args.as_slice() {
+                [] => None,
+                [option, token] if option == "--confirm" => {
+                    Some(token.to_str().ok_or("Invalid update confirmation")?)
+                }
+                _ => return Err("Use update [--confirm <token>]".into()),
+            };
+            return update::apply(&config, confirmation).await;
         }
         Some("stop") => {
             let confirmation = match args.skip(1).collect::<Vec<_>>().as_slice() {
@@ -135,11 +161,14 @@ async fn run_installation(
                 }
             };
             let runtime = Arc::new(RuntimeHost::open(&config)?);
-            match start_or_connect(runtime.clone()).await? {
+            match local_start(runtime.clone(), restart.is_some()).await? {
                 LocalStart::Serve(listener) => {
-                    serve(listener, runtime, data, spec, managed).await?
+                    serve(listener, runtime, data, spec, managed, restart).await?
                 }
                 LocalStart::Connected(io) => {
+                    if restart.is_some() {
+                        return Err("Another Svode runtime claimed the replacement endpoint".into());
+                    }
                     let client =
                         tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello()))
                             .await??;
@@ -152,13 +181,28 @@ async fn run_installation(
     Ok(ExitCode::SUCCESS)
 }
 
+async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<LocalStart> {
+    Ok(tokio::time::timeout(START_TIMEOUT, async move {
+        loop {
+            match start_or_connect(runtime.clone()).await? {
+                placement @ LocalStart::Serve(_) => return Ok::<_, LocalError>(placement),
+                placement @ LocalStart::Connected(_) if !replacing => return Ok(placement),
+                LocalStart::Connected(_) => tokio::time::sleep(Duration::from_millis(30)).await,
+            }
+        }
+    })
+    .await??)
+}
+
 async fn join(config: &Path) -> Result<Option<ChannelClient>> {
     let io = match local::connect(config).await {
         Ok(io) => io,
         Err(LocalError::Io(error))
             if matches!(
                 error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotConnected
             ) =>
         {
             return Ok(None);
@@ -186,6 +230,28 @@ async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, boo
     let _launch_lock = lock_startup(config).await?;
     if let Some(client) = join(config).await? {
         verify_projects(&client, &runtime, &paths).await?;
+        return Ok((client, false));
+    }
+    Layout::user()?.apply_idle_update()?;
+    if Layout::user()?
+        .install_status()?
+        .pending
+        .is_some_and(|pending| pending.restarting)
+    {
+        let client = tokio::time::timeout(START_TIMEOUT, async {
+            loop {
+                if let Some(client) = join(config).await? {
+                    let report = status(&client).await?;
+                    if !report.stopping {
+                        verify_projects(&client, &runtime, &paths).await?;
+                        return Ok::<_, Box<dyn std::error::Error>>(client);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .map_err(|_| "The installed runtime is still restarting. Read status before retrying.")??;
         return Ok((client, false));
     }
     launch::start(
@@ -287,7 +353,15 @@ async fn serve(
     data: PathBuf,
     spec: launch::LaunchSpec,
     managed: bool,
+    restart: &mut Option<update::Restart>,
 ) -> Result<()> {
+    let mut installed = update::Installed::register(restart.as_ref())?;
+    if let Some(handoff) = restart.as_mut() {
+        if installed.is_none() {
+            return Err("The replacement is not the active Svode bundle".into());
+        }
+        handoff.enrolled();
+    }
     let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
     let mut terminated = signal(SignalKind::terminate())?;
     let mut interrupted = signal(SignalKind::interrupt())?;
@@ -315,8 +389,15 @@ async fn serve(
             .await?;
     }
     placement.follow_agents();
+    if let Some(handoff) = restart.as_ref() {
+        handoff.finish()?;
+        *restart = None;
+    }
 
     let mut clients = JoinSet::new();
+    let mut update_check = tokio::time::interval(Duration::from_millis(250));
+    update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut replacement = None;
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
     let result = loop {
@@ -325,6 +406,18 @@ async fn serve(
             _ = terminated.recv() => break Ok(()),
             _ = interrupted.recv() => break Ok(()),
             _ = lifecycle.until_shutdown() => break Ok(()),
+            _ = update_check.tick(), if installed.is_some() => {
+                if let Some(installed) = &installed {
+                    match installed.reserve(&lifecycle) {
+                        Ok(Some(id)) => {
+                            replacement = Some(id);
+                            break Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!(%error, "Could not prepare the installed update"),
+                    }
+                }
+            }
             _ = clients.join_next(), if !clients.is_empty() => {
                 if clients.is_empty() {
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
@@ -359,15 +452,23 @@ async fn serve(
                 });
             }
             _ = &mut idle, if managed && clients.is_empty() => {
-                if lifecycle.stop_if_idle() {
-                    break Ok(());
+                let retired = match &mut installed {
+                    Some(installed) => installed.idle_exit(&lifecycle),
+                    None => Ok(lifecycle.stop_if_idle()),
+                };
+                match retired {
+                    Ok(true) => break Ok(()),
+                    Err(error) => break Err(error),
+                    Ok(false) => idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE),
                 }
-                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
             },
         }
     };
     clients.shutdown().await;
     placement.shutdown().await;
+    if let (Some(installed), Some(id)) = (installed, replacement) {
+        return installed.restart(&id);
+    }
     result
 }
 

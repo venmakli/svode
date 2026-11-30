@@ -62,7 +62,7 @@ pub(super) async fn start(
     paths: Vec<PathBuf>,
 ) -> Result<()> {
     let environment = launch_environment();
-    let binary = std::env::current_exe()?;
+    let binary = super::update::supervisor_executable(std::env::current_exe()?);
     let directory = lock.directory();
     #[cfg(target_os = "linux")]
     let manager = linux::Manager::detect().await?;

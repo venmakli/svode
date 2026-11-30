@@ -5305,6 +5305,7 @@ dependencies = [
 name = "svode-install"
 version = "0.0.11"
 dependencies = [
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5358,6 +5359,7 @@ dependencies = [
  "serde_json",
  "svode-agents",
  "svode-core",
+ "svode-install",
  "svode-runtime",
  "svode-testkit",
  "tempfile",

@@ -35,7 +35,8 @@ mod unix {
     use svode_install::shell_path::{self, PathEntry, Shell};
     use svode_install::{
         InstallError, Layout, RuntimeKind, RuntimeRecord, StandaloneInstall, StandaloneRemoval,
-        Unavailable, VERSION, diagnostic, install_standalone, resolve_launch, uninstall_standalone,
+        Unavailable, VERSION, diagnostic, install_delivered, install_standalone, resolve_launch,
+        uninstall_standalone,
     };
 
     /// Runs `name` of the active runtime with `args`. When that is not
@@ -67,11 +68,14 @@ mod unix {
   svode-launcher install     Install or update the standalone Svode runtime this
                              binary belongs to (the unpacked archive around it)
   svode-launcher uninstall   Remove the standalone Svode runtime
+  svode-launcher status      Read the active and pending installation as JSON
   svode-launcher --version";
 
     pub fn installer(args: &[String]) -> i32 {
         let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["install"] => install(),
+            ["install"] => install(false),
+            ["install", "--delivered"] => install(true),
+            ["status"] | ["status", "--json"] => status(),
             ["uninstall"] => uninstall(),
             ["--version" | "-V"] => {
                 println!("svode-launcher {VERSION}");
@@ -98,7 +102,12 @@ mod unix {
         }
     }
 
-    fn install() -> Result<String, InstallError> {
+    fn status() -> Result<String, InstallError> {
+        serde_json::to_string(&Layout::user()?.install_status()?)
+            .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))
+    }
+
+    fn install(delivered: bool) -> Result<String, InstallError> {
         let exe = std::env::current_exe()
             .and_then(|exe| exe.canonicalize())
             .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))?;
@@ -110,7 +119,12 @@ mod unix {
         })?;
         let layout = Layout::user()?;
         let launchers = launchers(&layout);
-        let mut report = match install_standalone(&layout, source, VERSION)? {
+        let install = if delivered {
+            install_delivered
+        } else {
+            install_standalone
+        };
+        let mut report = match install(&layout, source, VERSION)? {
             StandaloneInstall::Active { previous } => format!(
                 "Installed the standalone Svode runtime {VERSION}{}; it is the active runtime.\n{launchers}{}",
                 replaced(previous.as_ref()),
@@ -119,6 +133,10 @@ mod unix {
                     "sync",
                     "Updated the connected agent clients to this version; open agent sessions get it after a restart."
                 )
+            ),
+            StandaloneInstall::Pending { active } => format!(
+                "Prepared Svode {VERSION}. Svode {} remains active until the runtime finishes its work.\n{launchers}",
+                active.version
             ),
             StandaloneInstall::UpdatedInactive { desktop } => format!(
                 "Updated the standalone Svode runtime to {VERSION}. Svode Desktop {desktop} is installed and stays the active runtime; the standalone runtime takes over when Svode Desktop is removed.\n{launchers}"
@@ -204,9 +222,13 @@ mod unix {
     fn integration(layout: &Layout, verb: &str, changed: &str) -> String {
         let failed =
             |reason: String| format!("\nThe agent client connections were not updated: {reason}");
-        let binary = match resolve_launch(layout, "svode") {
-            Ok(binary) => binary,
-            Err(unavailable) => return failed(unavailable.message),
+        let runtime = layout
+            .active()
+            .filter(|runtime| runtime.runs("svode"))
+            .or_else(|| layout.standalone().filter(|runtime| runtime.runs("svode")));
+        let binary = match runtime {
+            Some(runtime) => runtime.binary("svode"),
+            None => return failed("No working Svode runtime is installed".into()),
         };
         let mut command = Command::new(&binary);
         command.args(["integration", verb, "--json"]);

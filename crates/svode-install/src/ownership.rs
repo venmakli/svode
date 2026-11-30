@@ -24,6 +24,8 @@ pub enum Ownership {
     Unchanged,
     /// The stable location now points to this desktop runtime.
     Taken { previous: Option<RuntimeRecord> },
+    /// The active bundle is still serving work and will switch on retirement.
+    Pending { active: RuntimeRecord },
 }
 
 /// Makes the desktop runtime the active one, also over a standalone runtime
@@ -34,6 +36,8 @@ pub fn take_desktop_ownership(
 ) -> Result<Ownership, InstallError> {
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
+    let _transaction = layout.installation_lock()?;
+    layout.prepare_update()?;
     let launcher = desktop.binaries.join(LAUNCHER_BINARY);
     let record = RuntimeRecord {
         kind: RuntimeKind::Desktop,
@@ -46,24 +50,30 @@ pub fn take_desktop_ownership(
         && active.has_payload()
         && active.runs(REMOTE_AGENT_BINARY)
     {
-        layout.install_launchers(&launcher, Launchers::Owner)?;
+        layout.install_launchers(&launcher, Launchers::Missing)?;
         return Ok(Ownership::Unchanged);
     }
+    layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
     let runtime = layout.create_runtime(&record, |dir| {
         layout::fill_runtime(dir, desktop.binaries, desktop.payload, true)
     })?;
-    layout.install_launchers(&launcher, Launchers::Owner)?;
-    layout.activate(&runtime)?;
-    layout.collect_garbage()?;
-    Ok(Ownership::Taken {
-        previous: previous.map(|runtime| runtime.record),
-    })
+    if layout.stage_update(&runtime)? {
+        Ok(Ownership::Taken {
+            previous: previous.map(|runtime| runtime.record),
+        })
+    } else {
+        Ok(Ownership::Pending {
+            active: previous.ok_or_else(missing_active)?.record,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StandaloneInstall {
     /// The standalone runtime is installed and active.
     Active { previous: Option<RuntimeRecord> },
+    /// The runtime will activate the prepared bundle when its work ends.
+    Pending { active: RuntimeRecord },
     /// A desktop app is active: the installed standalone runtime was updated
     /// and stays inactive.
     UpdatedInactive { desktop: String },
@@ -79,9 +89,37 @@ pub fn install_standalone(
     source: &Path,
     version: &str,
 ) -> Result<StandaloneInstall, InstallError> {
+    install_archive(layout, source, version, false)
+}
+
+/// A delivered update was approved for a standalone installation.
+pub fn install_delivered(
+    layout: &Layout,
+    source: &Path,
+    version: &str,
+) -> Result<StandaloneInstall, InstallError> {
+    install_archive(layout, source, version, true)
+}
+
+fn install_archive(
+    layout: &Layout,
+    source: &Path,
+    version: &str,
+    delivered: bool,
+) -> Result<StandaloneInstall, InstallError> {
     layout.check_not_project()?;
     let (binaries, payload) = (source.join("bin"), source.join(PAYLOAD));
     layout::check_source(&binaries, &payload)?;
+    let _transaction = layout.installation_lock()?;
+    layout.prepare_update()?;
+    let desktop = active_desktop(layout);
+    if (delivered && desktop.is_some()) || layout.has_desktop_update()? {
+        return Err(InstallError::new(
+            "INSTALL_OWNER_CHANGED",
+            "Svode Desktop owns this installation. Update the desktop app on this machine.",
+        ));
+    }
+    layout.require_newer(version, RuntimeKind::Standalone)?;
     let launcher = binaries.join(LAUNCHER_BINARY);
     let record = RuntimeRecord {
         kind: RuntimeKind::Standalone,
@@ -94,7 +132,8 @@ pub fn install_standalone(
         })
     };
 
-    if let Some(desktop) = active_desktop(layout) {
+    if let Some(desktop) = desktop {
+        layout.guard_standby_change()?;
         layout.install_launchers(&launcher, Launchers::Missing)?;
         let desktop = desktop.record.version;
         if layout.standalone().is_none() {
@@ -107,11 +146,20 @@ pub fn install_standalone(
 
     let previous = layout.active().map(|runtime| runtime.record);
     let runtime = create()?;
-    layout.install_launchers(&launcher, Launchers::Owner)?;
-    layout.set_standalone(&runtime)?;
-    layout.activate(&runtime)?;
-    layout.collect_garbage()?;
-    Ok(StandaloneInstall::Active { previous })
+    if layout.stage_update(&runtime)? {
+        Ok(StandaloneInstall::Active { previous })
+    } else {
+        Ok(StandaloneInstall::Pending {
+            active: previous.ok_or_else(missing_active)?,
+        })
+    }
+}
+
+fn missing_active() -> InstallError {
+    InstallError::new(
+        "INVALID_RUNTIME",
+        "The serving installation has no active bundle",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,17 +183,27 @@ pub fn uninstall_standalone(
     layout: &Layout,
     before_removal: impl FnOnce(&Layout),
 ) -> Result<StandaloneRemoval, InstallError> {
+    let _transaction = layout.installation_lock()?;
+    let idle = layout.try_idle_installation()?;
     if let Some(desktop) = active_desktop(layout) {
         let desktop = desktop.record.version;
         if layout.standalone().is_none() {
             return Ok(StandaloneRemoval::NotInstalled { desktop });
         }
+        layout.guard_standby_change()?;
+        layout.remove_pending()?;
         layout.remove_standalone_link()?;
         layout.collect_garbage()?;
         return Ok(StandaloneRemoval::Inactive { desktop });
     }
     let existed = layout.root().exists();
     if existed {
+        if idle.is_none() {
+            return Err(InstallError::new(
+                "INSTALL_RUNTIME_BUSY",
+                "Stop the serving runtime before removing its installation",
+            ));
+        }
         before_removal(layout);
     }
     layout.remove_all()?;
@@ -189,11 +247,29 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
     if active.as_ref().is_some_and(|runtime| runtime.runs(name)) {
         return Ok(layout.active_binary(name));
     }
-    if let Some(standalone) = layout.standalone().filter(|runtime| runtime.runs(name)) {
-        return Ok(match layout.activate(&standalone) {
-            Ok(()) => layout.active_binary(name),
-            Err(_) => standalone.binary(name),
-        });
+    if layout
+        .standalone()
+        .is_some_and(|runtime| runtime.runs(name))
+    {
+        let _transaction = layout
+            .installation_lock()
+            .map_err(|error| Unavailable::from_error(&error))?;
+        if layout.active().is_some_and(|runtime| runtime.runs(name)) {
+            return Ok(layout.active_binary(name));
+        }
+        let _idle = layout
+            .try_idle_installation()
+            .map_err(|error| Unavailable::from_error(&error))?
+            .ok_or_else(|| {
+                Unavailable::from_error(&InstallError::new(
+                    "INSTALL_RUNTIME_BUSY",
+                    "The previous installation is still serving work",
+                ))
+            })?;
+        layout
+            .promote_standalone(name)
+            .map_err(|error| Unavailable::from_error(&error))?;
+        return Ok(layout.active_binary(name));
     }
     Err(match active {
         Some(Runtime {

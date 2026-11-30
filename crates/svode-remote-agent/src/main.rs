@@ -4,9 +4,8 @@ mod server;
 use std::process::ExitCode;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::main]
-async fn main() -> ExitCode {
-    match server::run(std::env::args_os().skip(1)).await {
+fn main() -> ExitCode {
+    match server::run(std::env::args_os().skip(1)) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("svode-remote-agent: {error}");

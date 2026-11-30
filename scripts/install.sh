@@ -78,7 +78,11 @@ mkdir "$unpacked"
 tar -xzf "$input" -C "$unpacked"
 for root in "$unpacked"/svode-*; do
   if [ -x "$root/bin/svode-launcher" ]; then
-    "$root/bin/svode-launcher" install
+    if [ -n "$expected" ]; then
+      "$root/bin/svode-launcher" install --delivered
+    else
+      "$root/bin/svode-launcher" install
+    fi
     exit
   fi
 done

@@ -204,6 +204,15 @@ impl Lifecycle {
         true
     }
 
+    /// Retirement of the active installation uses the same work fence and
+    /// exact work inventory as a deliberate stop.
+    pub fn stop_for_update(&self, confirmation: Option<&str>) -> bool {
+        match confirmation {
+            Some(token) => self.request_stop(Some(token.to_owned())).1.is_some(),
+            None => self.stop_if_idle(),
+        }
+    }
+
     pub async fn until_shutdown(&self) {
         let _ = self.0.shutdown.subscribe().wait_for(|stop| *stop).await;
     }
@@ -371,11 +380,23 @@ mod tests {
             let owner = lifecycle();
             let admitting = owner.clone();
             let lease = tokio::task::spawn_blocking(move || admitting.admit(work()));
-            let stopped = owner.stop_if_idle();
+            let stopped = owner.stop_for_update(None);
             assert_ne!(stopped, lease.await.unwrap().is_ok());
             if !stopped {
                 assert!(owner.stop_if_idle());
             }
         }
+    }
+
+    #[test]
+    fn an_update_confirmation_cannot_interrupt_newly_admitted_work() {
+        let owner = lifecycle();
+        let _accepted = owner.admit(work()).unwrap();
+        let former = owner.status().confirmation;
+        let _new = owner.admit(work()).unwrap();
+        assert!(!owner.stop_for_update(Some(&former)));
+        assert!(!owner.status().stopping);
+        assert!(owner.stop_for_update(Some(&owner.status().confirmation)));
+        assert!(owner.admit(work()).is_err());
     }
 }

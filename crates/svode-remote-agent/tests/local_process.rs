@@ -13,6 +13,9 @@ use svode_agents::identity::SessionKey;
 use svode_core::agent_adapters::AgentAdapterKind;
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
+use svode_install::{
+    Layout, PAYLOAD, REMOTE_AGENT_BINARY, RUNTIME_BINARIES, StandaloneInstall, install_standalone,
+};
 use svode_runtime::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, PositionedItem, RequestAddress,
     SUPPORTED_GENERATIONS, SignalNotification,
@@ -28,6 +31,10 @@ use tokio::process::{Child, Command as AsyncCommand};
 use tokio::time::timeout;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_svode-remote-agent");
+
+fn runtime_binary() -> PathBuf {
+    std::env::var_os("SVODE_TEST_REMOTE_AGENT").map_or_else(|| BINARY.into(), PathBuf::from)
+}
 
 struct Installation {
     config: tempfile::TempDir,
@@ -61,7 +68,7 @@ impl Installation {
     }
 
     fn command(&self, projects: &[&Path]) -> AsyncCommand {
-        let mut command = AsyncCommand::new(BINARY);
+        let mut command = AsyncCommand::new(runtime_binary());
         command.env(device::PRODUCT_IDENTIFIER_ENV, self.id());
         for project in projects {
             command.arg("--project").arg(project);
@@ -317,7 +324,7 @@ async fn exercise_process() {
             space.clone(),
             "agent_runtime_start_session",
             request.clone(),
-            key.clone(),
+            key,
         )
         .await
         .unwrap();
@@ -763,6 +770,152 @@ fn make_project(root: &Path, name: &str, child: Option<&str>) -> Option<String> 
     })
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn installed_process_keeps_accepted_work_and_restarts_with_the_staged_bundle() {
+    timeout(Duration::from_secs(40), exercise_installation_update())
+        .await
+        .expect("installation update finishes within its process budget");
+}
+
+async fn exercise_installation_update() {
+    // Use a short private HOME because of the Unix socket address limit.
+    let fixture = tempfile::Builder::new()
+        .prefix("svode-up-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = fixture.path();
+    let config_base = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        home.join("config")
+    };
+    fs::create_dir_all(&config_base).unwrap();
+    let config = tempfile::Builder::new()
+        .prefix("qa-")
+        .tempdir_in(&config_base)
+        .unwrap();
+    let data = if cfg!(target_os = "macos") {
+        config.path().to_owned()
+    } else {
+        home.join("data").join(config.path().file_name().unwrap())
+    };
+    fs::create_dir_all(&data).unwrap();
+    let installation = Installation { config, data };
+    let layout = Layout::at(home.join(".svode"));
+    let archive = |marker: &str, valid_binary| {
+        let path = home.join(marker);
+        let plugins = path.join(PAYLOAD).join(".claude-plugin");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(plugins.join("plugin.json"), marker).unwrap();
+        fs::create_dir_all(path.join("bin")).unwrap();
+        for name in RUNTIME_BINARIES {
+            let target = path.join("bin").join(name);
+            if name == REMOTE_AGENT_BINARY && valid_binary {
+                fs::copy(runtime_binary(), &target).unwrap();
+            } else if name == REMOTE_AGENT_BINARY {
+                svode_testkit::write_executable(target, "This is not a runtime binary").unwrap();
+            } else {
+                svode_testkit::write_executable(target, format!("#!/bin/sh\necho {marker}\n"))
+                    .unwrap();
+            }
+        }
+        path
+    };
+    let command = || {
+        let mut cmd = AsyncCommand::new(layout.active_binary(REMOTE_AGENT_BINARY));
+        cmd.env("HOME", home)
+            .env("XDG_CONFIG_HOME", &config_base)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env(device::PRODUCT_IDENTIFIER_ENV, installation.id())
+            .current_dir(home)
+            .kill_on_drop(true);
+        cmd
+    };
+    let project = home.join("project");
+    make_project(&project, "Updates", None);
+    let release = home.join("finish-turn");
+    let agent = fixture_agent(&installation, home, &release);
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let registered = register(&installation, &project, "update-project", &host);
+    install_standalone(&layout, &archive("first", true), "1.0.0").unwrap();
+    let update = archive("second", true);
+    let mut process = command()
+        .arg("--project")
+        .arg(&project)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = process.id().unwrap();
+    let first = connect(&installation, &mut process).await;
+    let old_instance = first.hello().instance_id;
+    let turn = first.call_keyed(
+        space_scope(&registered, None),
+        "agent_runtime_start_session",
+        object(json!({
+            "agent": agent, "settings": [], "prompt": [{"type": "text", "text": "Accepted before activation"}]
+        })),
+        first.operation_key(),
+    ).await.unwrap();
+    assert_eq!(turn["outcome"], "started");
+    assert!(matches!(
+        install_standalone(&layout, &update, "1.1.0").unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    wait_for_file(&release.with_extension("entered")).await;
+    let status = command().arg("update").output().await.unwrap();
+    assert_eq!(status.status.code(), Some(2), "{status:?}");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["installation"]["active"]["version"], "1.0.0");
+    assert_eq!(
+        status["installation"]["pending"]["candidate"]["version"],
+        "1.1.0"
+    );
+    assert!(!status["work"].as_array().unwrap().is_empty());
+    assert!(status["updateConfirmation"].is_string());
+
+    drop(first);
+    fs::write(&release, []).unwrap();
+    wait_for_installation(&layout, "1.1.0", false).await;
+    let second = connect(&installation, &mut process).await;
+    assert_ne!(second.hello().instance_id, old_instance);
+    assert_eq!(process.id(), Some(pid));
+    assert_eq!(second.hello().machine.id, host.identity().machine.id);
+    let current = second.hello().instance_id;
+    drop(second);
+
+    let invalid = archive("invalid", false);
+    assert!(matches!(
+        install_standalone(&layout, &invalid, "1.2.0").unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    wait_for_installation(&layout, "1.1.0", true).await;
+    let recovered = connect(&installation, &mut process).await;
+    assert_ne!(recovered.hello().instance_id, current);
+    assert_eq!(process.id(), Some(pid));
+    call(&recovered, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+    assert!(process.wait().await.unwrap().success());
+}
+
+async fn wait_for_installation(layout: &Layout, version: &str, failed: bool) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let state = layout.install_status().unwrap();
+            let observed = state.active.is_some_and(|active| active.version == version);
+            let expected = if failed {
+                state.pending.is_some_and(|pending| pending.error.is_some())
+            } else {
+                state.pending.is_none()
+            };
+            if observed && expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("installation reaches the expected version and phase");
+}
+
 fn register(
     installation: &Installation,
     path: &Path,
@@ -810,16 +963,21 @@ async fn connect(installation: &Installation, process: &mut Child) -> ChannelCli
                 "standalone runtime exited"
             );
             if let Ok(io) = local::connect(installation.config()).await {
-                return ChannelClient::connect(
-                    io,
-                    ClientHello {
-                        generations: SUPPORTED_GENERATIONS,
-                        client_class: ClientClass::Desktop,
-                        build: "integration-test".into(),
-                    },
-                )
-                .await
-                .unwrap();
+                let hello = ClientHello {
+                    generations: SUPPORTED_GENERATIONS,
+                    client_class: ClientClass::Desktop,
+                    build: "integration-test".into(),
+                };
+                match timeout(Duration::from_secs(1), ChannelClient::connect(io, hello)).await {
+                    Ok(Ok(client)) => return client,
+                    Ok(Err(ChannelError::Closed)) | Err(_) => {}
+                    Ok(Err(ChannelError::Frame(svode_runtime::framing::FrameError::Io(error))))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ) => {}
+                    Ok(Err(error)) => panic!("runtime handshake failed: {error}"),
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
