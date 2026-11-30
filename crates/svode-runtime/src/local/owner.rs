@@ -46,8 +46,19 @@ struct Instance {
     dir: StateDir,
     identity: OwnerIdentity,
     projects: Mutex<HashMap<Folder, Weak<Claim>>>,
-    _liveness: File,
-    _election: Option<File>,
+    liveness: File,
+    election: Option<File>,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the same file
+        // description. Closing the parent descriptor alone would keep it locked.
+        let _ = self.liveness.unlock();
+        if let Some(election) = &self.election {
+            let _ = election.unlock();
+        }
+    }
 }
 
 /// A project remains owned throughout opening, service and live work.
@@ -67,9 +78,15 @@ impl ProjectLease {
 
 struct Claim {
     folder: Folder,
-    _file: File,
-    // Field order releases the project lock before its instance evidence.
+    file: File,
     _instance: Arc<Instance>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // Release the project's lock before dropping its instance evidence.
+        let _ = self.file.unlock();
+    }
 }
 
 /// The physical directory is the project, regardless of registry aliases,
@@ -123,8 +140,8 @@ impl LocalOwner {
                 instance_id,
             },
             projects: Mutex::default(),
-            _liveness: liveness,
-            _election: election,
+            liveness,
+            election,
         })))
     }
 
@@ -169,7 +186,7 @@ impl LocalOwner {
         file.write_all(&evidence)?;
         let claim = Arc::new(Claim {
             folder: key,
-            _file: file,
+            file,
             _instance: self.0.clone(),
         });
         projects.insert(key, Arc::downgrade(&claim));
@@ -225,4 +242,45 @@ impl LocalOwner {
 
 fn instance_file(instance: Uuid) -> String {
     format!("i-{}", instance.simple())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_the_last_owner_unlocks_descriptors_still_inherited_by_a_child() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let host = RuntimeHost::open(&config).unwrap();
+        let directory = StateDir::open(&config).unwrap();
+        let election = directory.lock_file("d", true).unwrap();
+        assert!(try_exclusive(&election).unwrap());
+        let observer_election = directory.lock_file("d", false).unwrap();
+        let owner =
+            LocalOwner::new(&host, directory, Placement::Standalone, Some(election)).unwrap();
+        let instance = owner.identity().instance_id;
+        let observer_host = RuntimeHost::open(&config).unwrap();
+        let observer = LocalOwner::embedded(&observer_host).unwrap();
+
+        // A cloned descriptor shares the same file description, as on fork.
+        let _inherited_liveness = owner.0.liveness.try_clone().unwrap();
+        let _inherited_election = owner.0.election.as_ref().unwrap().try_clone().unwrap();
+        let lease = owner.claim_project(&project).unwrap();
+        let _inherited_project = lease._claim.file.try_clone().unwrap();
+        assert!(matches!(
+            observer.claim_project(&project),
+            Err(LocalError::ProjectOwned(_))
+        ));
+        drop(lease);
+        assert!(observer.claim_project(&project).is_ok());
+
+        assert!(observer.instance_alive(instance).unwrap());
+        assert!(!try_exclusive(&observer_election).unwrap());
+        drop(owner);
+        assert!(!observer.instance_alive(instance).unwrap());
+        assert!(try_exclusive(&observer_election).unwrap());
+    }
 }
