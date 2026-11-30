@@ -42,6 +42,7 @@ export type WindowOpenIntent =
 
 /** How a window entered a project: it serves it now, another window took the action, or it failed. */
 export type RootEntry = "opened" | "otherWindow" | "failed";
+export type RootEntryResult = RootEntry | { failureMessage: string };
 
 /** What the window of a project does for an action started in another window. */
 export type ProjectWindowRequest = ProjectWindowRequestDto;

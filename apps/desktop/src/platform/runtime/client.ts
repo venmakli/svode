@@ -1,6 +1,8 @@
 import * as m from "@/paraglide/messages.js";
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
 
+export class RuntimeCapabilityUnavailableError extends Error {}
+
 export function invokeRuntime<T>(
   operation: string,
   params: Record<string, unknown> = {},
@@ -43,7 +45,7 @@ async function invokeRuntimeCall<T>(
         case "operation_outcome_unknown":
           throw new Error(m.runtime_error_outcome_unknown(), { cause: error });
         case "capability_unavailable":
-          throw new Error(m.runtime_error_capability_unavailable(), { cause: error });
+          throw new RuntimeCapabilityUnavailableError(m.runtime_error_capability_unavailable(), { cause: error });
       }
     }
     throw error;

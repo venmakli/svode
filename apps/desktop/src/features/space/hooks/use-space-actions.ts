@@ -33,9 +33,8 @@ export function useSpaceActions() {
   const openRoot = useCallback(
     async (id: string): Promise<boolean> => {
       const wasActive = useSpaceStore.getState().activeRootId === id;
-      const entry = await openRootAction(id);
+      const entry = spaceNotifications.reportRootEntry(await openRootAction(id));
       if (entry === "opened" && !wasActive) selectRootHome(id);
-      if (entry === "failed") spaceNotifications.notifySpaceError();
       return entry === "opened";
     },
     [openRootAction, selectRootHome],
@@ -43,9 +42,7 @@ export function useSpaceActions() {
 
   const activateHomeRoot = useCallback(
     async (id: string, request: ProjectWindowRequest): Promise<RootEntry> => {
-      const entry = await activateHomeRootAction(id, request);
-      if (entry === "failed") spaceNotifications.notifySpaceError();
-      return entry;
+      return spaceNotifications.reportRootEntry(await activateHomeRootAction(id, request));
     },
     [activateHomeRootAction],
   );

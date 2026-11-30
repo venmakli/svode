@@ -1,3 +1,5 @@
+import * as m from "@/paraglide/messages.js";
+import { RuntimeCapabilityUnavailableError } from "@/platform/runtime/client";
 import { createPage, type PageDto } from "@/platform/pages/pages-api";
 import {
   getNavigationExpandedPaths,
@@ -74,8 +76,19 @@ export function createRootSpace(input: {
   return createProject(input);
 }
 
-export function openRootFolderSpace(path: string) {
-  return openProjectFolder(path);
+export function projectOpenFailureMessage(error: unknown): string | undefined {
+  if (error instanceof RuntimeCapabilityUnavailableError)
+    return m.project_open_runtime_missing_capabilities();
+}
+
+export async function openRootFolderSpace(path: string) {
+  try {
+    return await openProjectFolder(path);
+  } catch (error) {
+    const message = projectOpenFailureMessage(error);
+    if (message) throw new Error(message, { cause: error });
+    throw error;
+  }
 }
 
 export function deleteRootSpace(id: string, deleteFiles?: boolean) {

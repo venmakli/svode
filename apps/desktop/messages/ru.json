@@ -640,6 +640,7 @@
   "runtime_error_connection_unavailable": "Не удалось подключиться к runtime проекта.",
   "runtime_error_restarted": "Runtime проекта перезапустился. Проверьте текущее состояние и повторите действие.",
   "runtime_error_outcome_unknown": "Результат неизвестен. Проверьте текущее состояние, прежде чем повторять действие.",
+  "project_open_runtime_missing_capabilities": "Не удалось открыть проект. Его runtime не поддерживает обязательные операции с проектом или страницами.",
   "runtime_error_capability_unavailable": "Это действие недоступно в runtime проекта.",
   "settings_providers_runtime_unavailable_title": "Svode runtime недоступен",
   "settings_providers_bridge_incompatible_title": "Несовместимая версия bridge",

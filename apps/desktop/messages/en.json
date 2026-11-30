@@ -640,6 +640,7 @@
   "runtime_error_connection_unavailable": "Cannot connect to this project’s runtime.",
   "runtime_error_restarted": "The project runtime restarted. Check the current state and try again.",
   "runtime_error_outcome_unknown": "The result is unknown. Check the current state before trying again.",
+  "project_open_runtime_missing_capabilities": "This project cannot open because its runtime lacks the required project or page capabilities.",
   "runtime_error_capability_unavailable": "This action is unavailable on the project’s runtime.",
   "settings_providers_runtime_unavailable_title": "Svode runtime is unavailable",
   "settings_providers_bridge_incompatible_title": "Incompatible bridge version",

@@ -1,5 +1,8 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { JSDOM } from "jsdom";
+import { toast } from "sonner";
+import * as m from "../src/paraglide/messages.js";
+import { reportRootEntry } from "../src/features/space/effects/space-notifications";
 import type { SpaceInfo, TreeNode } from "../src/features/space/model";
 import {
   clearNativeMocks,
@@ -175,6 +178,33 @@ function installTestWindow() {
     dom.window.close();
   };
 }
+
+test("project entry shows the reason for a runtime refusal and keeps the current project", async () => {
+  const { activateHomeRoot, openRoot, openRootFolder } = useSpaceStore.getState();
+  const message = m.project_open_runtime_missing_capabilities();
+  const notification = spyOn(toast, "error").mockReturnValue(0);
+  const log = spyOn(console, "error").mockImplementation(() => {});
+
+  try {
+    mockNativeIpc(() => Promise.reject({ class: "capability_unavailable" }));
+    expect(reportRootEntry(await openRoot("new"))).toBe("failed");
+    expect(reportRootEntry(await activateHomeRoot("new", { kind: "focus" }))).toBe("failed");
+    expect(notification.mock.calls).toEqual([[message], [message]]);
+    await expect(openRootFolder("/new")).rejects.toThrow(message);
+    expect(useSpaceStore.getState().activeRootId).toBe(rootSpace.id);
+
+    mockNativeIpc(() => Promise.reject("unrelated failure"));
+    expect(reportRootEntry(await openRoot("new"))).toBe("failed");
+    expect(notification).toHaveBeenLastCalledWith(m.toast_error());
+
+    mockNativeIpc(() => ({ kind: "otherWindow" }));
+    expect(reportRootEntry(await openRoot("new"))).toBe("otherWindow");
+    expect(notification).toHaveBeenCalledTimes(3);
+  } finally {
+    notification.mockRestore();
+    log.mockRestore();
+  }
+});
 
 test("cached openSpace return does not force a tree refresh", async () => {
   useSpaceStore.setState({

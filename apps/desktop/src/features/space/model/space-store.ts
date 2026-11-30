@@ -14,7 +14,7 @@ import {
 import type {
   LfsStatus,
   ProjectWindowRequest,
-  RootEntry,
+  RootEntryResult,
   SpaceGitType,
   SpaceInfo,
   WindowOpenIntent,
@@ -44,12 +44,12 @@ export interface SpaceState extends SpaceTreeState {
   /** Reads the project list again after it changed on disk. */
   refreshRootSpaces: () => Promise<void>;
   /** Opens the project's Space in this window; its active project only records the opening. */
-  openRoot: (id: string) => Promise<RootEntry>;
+  openRoot: (id: string) => Promise<RootEntryResult>;
   /** Makes the project the active project of Home; `request` goes to its other window. */
   activateHomeRoot: (
     id: string,
     request: ProjectWindowRequest,
-  ) => Promise<RootEntry>;
+  ) => Promise<RootEntryResult>;
   openRootWindow: (id: string) => Promise<void>;
   createRoot: (
     name: string,
@@ -455,7 +455,7 @@ async function enterRoot(
   id: string,
   enter: () => ReturnType<typeof spaceActions.openRootProject>,
   { records }: { records: boolean },
-): Promise<RootEntry> {
+): Promise<RootEntryResult> {
   const store = useSpaceStore;
   try {
     const result = await enter();
@@ -502,6 +502,7 @@ async function enterRoot(
     return "opened";
   } catch (err) {
     console.error("Failed to open project:", err);
-    return "failed";
+    const failureMessage = spaceActions.projectOpenFailureMessage(err);
+    return failureMessage ? { failureMessage } : "failed";
   }
 }

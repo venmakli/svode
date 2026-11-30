@@ -1,5 +1,15 @@
 import { toast } from "sonner";
 import * as m from "@/paraglide/messages.js";
+import type { RootEntry, RootEntryResult } from "../model/types";
+
+export function reportRootEntry(entry: RootEntryResult): RootEntry {
+  if (typeof entry === "object") {
+    toast.error(entry.failureMessage);
+    return "failed";
+  }
+  if (entry === "failed") notifySpaceError();
+  return entry;
+}
 
 export function notifySpaceError() {
   toast.error(m.toast_error());
