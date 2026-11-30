@@ -227,7 +227,7 @@ jobs:
       - name: Routine file events use the open Space paths
         env:
           SVODE_ROUTINE_EVENT_FIXTURE: ${{ runner.temp }}/svode-routine-event.json
-        run: cargo test -p svode-desktop --lib files::watcher::tests::routine_file_changes_emit_space_info_paths
+        run: cargo test -p svode-runtime --lib watcher::tests::routine_file_changes_emit_space_info_paths -- --exact
       - run: bun install --frozen-lockfile
       - run: bun run --cwd apps/desktop paraglide
       - name: Routine catalogs and session links consume the watcher event
