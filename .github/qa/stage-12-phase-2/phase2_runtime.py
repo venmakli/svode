@@ -180,7 +180,11 @@ def main():
     if not args.after_container_restart:
         expect(control("status")["outcome"], "not_running", "fresh status")
         expect(config.exists(), False, "status must not create runtime configuration")
-        config.mkdir(parents=True)
+        config.mkdir(mode=0o700, parents=True)
+        metadata = config.stat()
+        expect(metadata.st_uid, os.geteuid(), "configuration directory owner")
+        expect(metadata.st_mode & 0o777, 0o700, "private configuration directory mode")
+        print(f"Configuration directory owner={metadata.st_uid} mode={metadata.st_mode & 0o777:o}", flush=True)
         (config / "agents.json").write_text(json.dumps({
             "agents": {provider: {"enabled": False} for provider in providers},
             "customAgents": [{

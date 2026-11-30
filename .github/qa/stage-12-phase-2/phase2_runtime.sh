@@ -111,7 +111,7 @@ else
   mkdir "$staging/image"
   docker build --platform linux/amd64 --tag "$image" -f - "$staging/image" <<'DOCKER'
 FROM ubuntu:22.04
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git python3 && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --uid 10001 --shell /bin/bash fixture && \
     python3 -c 'import uuid; from pathlib import Path; Path("/etc/machine-id").write_text(uuid.uuid4().hex + "\n")'
 USER fixture
