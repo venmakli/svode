@@ -194,6 +194,7 @@ export function useEditorDocumentWriter({
   writesHeld,
 }: UseEditorDocumentWriterInput): UseEditorDocumentWriterResult {
   const sourceWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingAutoSaveRef = useRef<Promise<void> | null>(null);
   const resolutionChainRef = useRef<Promise<void>>(Promise.resolve());
   const autoSavePausedRef = useRef(false);
   const {
@@ -504,8 +505,19 @@ export function useEditorDocumentWriter({
     const path = currentPathRef.current;
     const cacheKey = currentCacheKeyRef.current;
     const write = async () => {
+      const value = editor?.children;
       const result = await performWrite(false);
-      applyAutoSaveResult(result, path, cacheKey);
+      if (result && path && path === currentPathRef.current) {
+        // An acknowledgement covers the submitted body. Edits made while it
+        // was in flight keep their dirty marker and their scheduled save.
+        if (
+          editor?.children === value ||
+          bodyOf(path) === getDocumentBaseline(baselineKey(path))?.body
+        ) {
+          applyAutoSaveResult(result, path, cacheKey);
+          if (debounceTimerRef.current) cancelDebounce();
+        }
+      }
       if (result) {
         void refreshGitSpaceStatus(spacePath);
         if (path) void resolveWrittenPage(path);
@@ -529,8 +541,13 @@ export function useEditorDocumentWriter({
     }
   }, [
     applyAutoSaveResult,
+    baselineKey,
+    bodyOf,
+    cancelDebounce,
     currentCacheKeyRef,
     currentPathRef,
+    debounceTimerRef,
+    editor,
     onWriteAccessError,
     performWrite,
     resolveWrittenPage,
@@ -539,8 +556,35 @@ export function useEditorDocumentWriter({
   ]);
 
   useEffect(() => {
-    if (!readOnly && !sourceSync.isOpen()) autoSavePausedRef.current = false;
-  }, [readOnly, sourceSync]);
+    if (!readOnly && !sourceSync.isOpen() && !saveFailureShown?.())
+      autoSavePausedRef.current = false;
+  }, [readOnly, saveFailureShown, sourceSync]);
+
+  // A reconnect flush can meet an autosave awaiting its recovered result.
+  // Decide whether work remains after that save applied its result or paused.
+  const savePendingSource = useCallback(
+    (debounced: boolean) => {
+      const previous = pendingAutoSaveRef.current;
+      const save = async () => {
+        await sourceWriteChainRef.current;
+        const path = currentPathRef.current;
+        if (!path || autoSavePausedRef.current) return;
+        if (
+          (!previous && debounced) ||
+          useEditorStore.getState().hasUnsaved(spacePath, path)
+        ) {
+          await persistLatestSource();
+        }
+      };
+      const pending = previous ? previous.then(save) : save();
+      pendingAutoSaveRef.current = pending;
+      return pending.finally(() => {
+        if (pendingAutoSaveRef.current === pending)
+          pendingAutoSaveRef.current = null;
+      });
+    },
+    [currentPathRef, persistLatestSource, spacePath],
+  );
 
   const scheduleAutoSave = useCallback(() => {
     if (
@@ -561,7 +605,7 @@ export function useEditorDocumentWriter({
     isDebouncePendingRef.current = true;
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null;
-      void persistLatestSource()
+      void savePendingSource(true)
         .catch((err) => {
           console.error("Auto-save failed:", err);
         })
@@ -577,7 +621,7 @@ export function useEditorDocumentWriter({
     currentPathRef,
     debounceTimerRef,
     isDebouncePendingRef,
-    persistLatestSource,
+    savePendingSource,
     readOnly,
     spacePath,
   ]);
@@ -585,21 +629,8 @@ export function useEditorDocumentWriter({
   const flushPendingSource = useCallback(async () => {
     const hasPendingDebounce = Boolean(debounceTimerRef.current);
     cancelDebounce();
-    await sourceWriteChainRef.current;
-    if (autoSavePausedRef.current) return;
-    const path = currentPathRef.current;
-    const hasUnsaved = Boolean(
-      path && useEditorStore.getState().hasUnsaved(spacePath, path),
-    );
-    if (hasPendingDebounce || hasUnsaved) await persistLatestSource();
-    await sourceWriteChainRef.current;
-  }, [
-    cancelDebounce,
-    currentPathRef,
-    debounceTimerRef,
-    persistLatestSource,
-    spacePath,
-  ]);
+    await savePendingSource(hasPendingDebounce);
+  }, [cancelDebounce, debounceTimerRef, savePendingSource]);
 
   const discardPendingSource = useCallback(async () => {
     cancelDebounce();

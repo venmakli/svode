@@ -91,6 +91,8 @@ async function harness(path: string, body: string, markerSize = 7) {
     commitError: null as unknown,
     /** What the next writes fail with. */
     writeError: null as unknown,
+    /** Delays the first result after the owner accepted the body. */
+    afterWrite: null as (() => Promise<void>) | null,
     /** Paths Git holds unresolved, in a merge or without an operation. */
     conflicted: [] as string[],
     /** A merge is in progress, so resolving its last path finishes it. */
@@ -108,6 +110,7 @@ async function harness(path: string, body: string, markerSize = 7) {
   /** Errors the Page was handed to block saving, as `recoverSourceWriteError`. */
   const writeBlocks: unknown[] = [];
   const writes: WriteCall[] = [];
+  const writeAttempts: WriteCall[] = [];
   const commits: { command: string; paths: string[] }[] = [];
   const versionChoices: string[] = [];
   const markerSizeReads: string[] = [];
@@ -136,6 +139,10 @@ async function harness(path: string, body: string, markerSize = 7) {
       return { files: [] };
     }
     if (command === "write_page_body") {
+      writeAttempts.push({
+        content: input.content,
+        sourceVersion: input.sourceVersion,
+      });
       if (disk.writeError) throw disk.writeError;
       if (input.sourceVersion !== disk.version) throw { kind: "source_stale" };
       writes.push({
@@ -145,6 +152,15 @@ async function harness(path: string, body: string, markerSize = 7) {
       // The core keeps the frontmatter bytes and writes the body as sent.
       disk.body = input.content;
       disk.version = `v${writes.length + 1}`;
+      if (disk.afterWrite) {
+        const recover = disk.afterWrite;
+        disk.afterWrite = null;
+        const version = disk.version;
+        return recover().then(() => ({
+          write_nonce: "",
+          source_version: version,
+        }));
+      }
       return { write_nonce: `n${writes.length}`, source_version: disk.version };
     }
     if (command === "git_resolve_continue") {
@@ -217,7 +233,7 @@ async function harness(path: string, body: string, markerSize = 7) {
         if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       },
-      clearUnsaved: noop,
+      clearUnsaved: useEditorStore.getState().clearUnsaved,
       currentDocument: path,
       debounceTimerRef,
       editor,
@@ -281,6 +297,7 @@ async function harness(path: string, body: string, markerSize = 7) {
     editor,
     writer: () => writerRef.current!,
     writes,
+    writeAttempts,
     commits,
     resolves,
     conflicts,
@@ -334,6 +351,51 @@ function appendToBlock(editor: PlateEditor, text: string, suffix: string) {
   );
   expect(index === -1).toBe(false);
   editor.tf.insertText(suffix, { at: editor.api.end([index]) });
+}
+
+for (const recovery of ["confirmed", "unknown", "new edit"] as const) {
+  test(`reconnect flush while an autosave is in flight: ${recovery}`, async () => {
+    const path = `pages/reconnect-${recovery}.md`;
+    const view = await harness(path, "Diary\n");
+    const accepted = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    view.disk.afterWrite = () => {
+      accepted.resolve();
+      return reply.promise;
+    };
+    try {
+      await act(async () => {
+        appendToBlock(view.editor, "Diary", " edited");
+        useEditorStore.getState().markUnsaved(SPACE, path);
+        view.writer().scheduleAutoSave();
+        await accepted.promise;
+        // A reconnect makes the Page read-only and flushes its registered writer.
+        const flush = view.writer().flushPendingSource();
+        if (recovery === "new edit") {
+          appendToBlock(view.editor, "Diary edited", " again");
+          useEditorStore.getState().markUnsaved(SPACE, path);
+          view.writer().scheduleAutoSave();
+        }
+        if (recovery === "unknown")
+          reply.reject({ kind: "operation_outcome_unknown" });
+        else reply.resolve();
+        await flush;
+        await view.writer().flushPendingSource();
+      });
+      const expected = [{ sourceVersion: "v1", content: "Diary edited\n" }];
+      if (recovery === "new edit") {
+        expected.push({ sourceVersion: "v2", content: "Diary edited again\n" });
+      }
+      expect(view.writeAttempts).toEqual(expected);
+      expect(useEditorStore.getState().hasUnsaved(SPACE, path)).toBe(
+        recovery === "unknown",
+      );
+      expect(view.writeBlocks.length).toBe(recovery === "unknown" ? 1 : 0);
+    } finally {
+      useEditorStore.getState().clearUnsaved(SPACE, path);
+      await view.cleanup();
+    }
+  });
 }
 
 function serialized(editor: PlateEditor) {
