@@ -2,7 +2,7 @@
 // Packaging smoke of shipped `svode` and `svode-mcp` binaries with the desktop
 // app closed: the binaries in <dir> report the product version, the CLI
 // creates and finds a Page in a fresh Project, and `svode-mcp --project`
-// serves the headless catalog (56 tools, no run_routine) over one stdio
+// serves the headless catalog over one stdio
 // session that ends on EOF, as does `svode-mcp` without arguments started
 // inside the Project.
 //
@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const HEADLESS_TOOLS = 58;
+const HEADLESS_TOOLS = 60;
 const dir = resolve(process.argv[2] ?? "");
 if (!process.argv[2]) {
   console.error("usage: node scripts/smoke-standalone.mjs <dir with svode and svode-mcp>");
@@ -141,8 +141,11 @@ try {
   check(responses.get(1)?.result?.serverInfo?.version === version, `svode-mcp serverInfo.version is ${version}`);
   const tools = responses.get(2)?.result?.tools?.map((tool) => tool.name) ?? [];
   check(
-    tools.length === HEADLESS_TOOLS && !tools.includes("run_routine"),
-    `svode-mcp --project lists ${HEADLESS_TOOLS} tools without run_routine`,
+    tools.length === HEADLESS_TOOLS &&
+      tools.includes("list_collection_templates") &&
+      tools.includes("create_collection_template") &&
+      !["run_routine", "get_app_status", "control_app"].some((name) => tools.includes(name)),
+    `svode-mcp --project lists ${HEADLESS_TOOLS} headless tools including Collection template tools`,
   );
   const search = responses.get(3)?.result;
   check(
