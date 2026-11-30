@@ -48,21 +48,26 @@ pub struct ChannelRegistry {
 
 impl ChannelRegistry {
     pub fn new(groups: impl IntoIterator<Item = ChannelCapability>) -> Self {
-        let mut registered: Vec<ChannelCapability> = Vec::new();
-        for group in groups {
-            assert!(
-                !registered
-                    .iter()
-                    .any(|bound| bound.capability == group.capability),
-                "a runtime capability can only have one owner: {:?}",
-                group.capability
-            );
-            registered.push(group);
-        }
-        Self {
-            groups: registered,
+        let mut registry = Self {
+            groups: Vec::new(),
             lifecycle: None,
+        };
+        for group in groups {
+            registry.push(group);
         }
+        registry
+    }
+
+    pub(crate) fn push(&mut self, group: ChannelCapability) {
+        assert!(
+            !self
+                .groups
+                .iter()
+                .any(|bound| bound.capability == group.capability),
+            "a runtime capability can only have one owner: {:?}",
+            group.capability
+        );
+        self.groups.push(group);
     }
 
     pub fn with_lifecycle(mut self, lifecycle: crate::lifecycle::Lifecycle) -> Self {
@@ -70,7 +75,7 @@ impl ChannelRegistry {
             self.lifecycle.is_none(),
             "only one runtime lifecycle may be bound"
         );
-        self.groups.push(lifecycle.bind_channel());
+        self.push(lifecycle.bind_channel());
         self.lifecycle = Some(lifecycle);
         self
     }

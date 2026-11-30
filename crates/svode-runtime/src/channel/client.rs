@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
+use svode_core::runtime::identity::{DeviceIdentity, ParticipantProfile};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -19,9 +20,10 @@ use super::flow::{ByteStream, MAX_JSON_BYTES};
 use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::server::MAX_REQUESTS;
 use super::{
-    ChannelError, ClientHello, CloseLink, GENERATION, Link, OperationKey, OperationOutcome,
-    PositionedStream, RequestAddress, ResumePosition, ServerHello, SignalNotification, StreamQuery,
-    control_frame, decode, fits_control, read_control, run_link, write_control,
+    CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink, GENERATION, Link, OperationKey,
+    OperationOutcome, PositionedStream, Rejection, RequestAddress, ResumePosition, ServerHello,
+    SignalNotification, StreamQuery, control_frame, decode, fits_control, read_control, run_link,
+    write_control,
 };
 
 enum Response {
@@ -41,6 +43,7 @@ struct Pending {
 /// Concurrent operations, interests and streams on one authenticated channel.
 pub struct ChannelClient {
     hello: ServerHello,
+    owner_profile: Option<ParticipantProfile>,
     link: Arc<Link>,
     pending: Arc<Mutex<Pending>>,
     events: Arc<SignalQueue>,
@@ -63,6 +66,64 @@ impl ChannelClient {
             ServerMessage::Rejected { error } => return Err(ChannelError::Rejected(error)),
             _ => return Err(ChannelError::InvalidMessage),
         };
+        Ok(Self::start(io, hello, None))
+    }
+
+    /// Authenticate an owner device over a channel already protected by the
+    /// host OS account. A saved machine must match before the channel is exposed.
+    pub async fn connect_owner(
+        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        hello: ClientHello,
+        device: DeviceIdentity,
+        expected_machine_id: Option<Uuid>,
+    ) -> Result<Self, ChannelError> {
+        let generations = hello.generations;
+        let device_id = device.id;
+        write_control(
+            &mut io,
+            &ClientMessage::OwnerHello {
+                hello,
+                device,
+                expected_machine_id,
+            },
+        )
+        .await?;
+        let (hello, profile) = match read_control(&mut io).await?.ok_or(ChannelError::Closed)? {
+            ServerMessage::OwnerWelcome { hello, profile }
+                if hello.generation == GENERATION
+                    && generations.includes(hello.generation)
+                    && hello.projection == crate::Projection::Interface
+                    && hello.caller.device_id == device_id
+                    && hello.capabilities.contains(&Capability::OwnerIdentity) =>
+            {
+                (hello, profile)
+            }
+            ServerMessage::Rejected {
+                error: Rejection::InvalidMessage,
+            } => {
+                // Generation 1 runtimes predating this capability reject the
+                // new message explicitly. Never fall back to their local device.
+                return Err(ChannelError::Rejected(Rejection::OwnerIdentityUnavailable));
+            }
+            ServerMessage::Rejected { error } => return Err(ChannelError::Rejected(error)),
+            _ => return Err(ChannelError::InvalidMessage),
+        };
+        if let Some(expected) = expected_machine_id
+            && expected != hello.machine.id
+        {
+            return Err(ChannelError::Rejected(Rejection::MachineChanged {
+                expected,
+                actual: hello.machine.id,
+            }));
+        }
+        Ok(Self::start(io, hello, profile))
+    }
+
+    fn start(
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        hello: ServerHello,
+        owner_profile: Option<ParticipantProfile>,
+    ) -> Self {
         let (link, writer) = Link::new();
         let pending = Arc::new(Mutex::new(Pending::default()));
         let events = Arc::new(SignalQueue::default());
@@ -89,13 +150,14 @@ impl ChannelClient {
                 }
             }
         });
-        Ok(Self {
+        Self {
             hello,
+            owner_profile,
             link,
             pending,
             events,
             driver,
-        })
+        }
     }
 
     /// Finish queued control frames and release the connection resources.
@@ -114,6 +176,24 @@ impl ChannelClient {
 
     pub fn hello(&self) -> &ServerHello {
         &self.hello
+    }
+
+    pub fn owner_profile_at_handshake(&self) -> Option<&ParticipantProfile> {
+        self.owner_profile.as_ref()
+    }
+
+    pub async fn confirm_owner_profile(
+        &self,
+        profile: &ParticipantProfile,
+    ) -> Result<ParticipantProfile, ChannelError> {
+        if !self.hello.capabilities.contains(&Capability::OwnerIdentity) {
+            return Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable));
+        }
+        let params = Map::from_iter([("profile".to_owned(), serde_json::json!(profile))]);
+        let saved = self
+            .call(RequestAddress::Host, CONFIRM_OWNER_PROFILE, params)
+            .await?;
+        serde_json::from_value(saved).map_err(|_| ChannelError::InvalidMessage)
     }
 
     pub async fn call(
@@ -464,7 +544,9 @@ async fn client_dispatch(
                         }
                         return Ok(());
                     }
-                    ServerMessage::Welcome(_) => return Err(ChannelError::UnexpectedReply),
+                    ServerMessage::Welcome(_) | ServerMessage::OwnerWelcome { .. } => {
+                        return Err(ChannelError::UnexpectedReply);
+                    }
                 }
             }
         }

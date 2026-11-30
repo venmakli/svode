@@ -14,12 +14,13 @@ use svode_agents::activity::{SessionDelta, SessionSnapshot, TurnPhase};
 use svode_agents::identity::SessionKey;
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
+use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
 use svode_install::{
     Layout, PAYLOAD, REMOTE_AGENT_BINARY, RUNTIME_BINARIES, StandaloneInstall, install_standalone,
 };
 use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, PositionedItem, RequestAddress,
-    SUPPORTED_GENERATIONS, SignalNotification,
+    ChannelClient, ChannelError, ClientClass, ClientHello, Generations, PositionedItem, Rejection,
+    RequestAddress, SUPPORTED_GENERATIONS, SignalNotification,
 };
 use svode_runtime::framing::{Frame, read_frame, write_frame};
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
@@ -153,32 +154,7 @@ async fn exercise_stdio_bridge() {
             .is_empty()
     );
 
-    // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
-    let launch = local::lock_startup(installation.config()).await.unwrap();
-    fs::write(
-        launch.directory().join("demand.json"),
-        serde_json::to_vec(&json!({
-            "paths": [],
-            "guarantees": Guarantees {
-                mode: RuntimeMode::OnDemand,
-                supervisor: Supervisor::Detached,
-                last_logout: LoginSurvival::Unknown,
-                boot_start: BootStart::NotStarted,
-                condition: HostCondition::NoUserManager,
-                action: OwnerAction::ConfigureSupervisor,
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    drop(launch);
-    let mut runtime = installation
-        .command(&[])
-        .arg("--serve-on-demand")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let direct = connect(&installation, &mut runtime).await;
+    let (mut runtime, direct) = start_empty_demand(&installation).await;
 
     let ((first, mut first_bridge), (second, mut second_bridge)) = tokio::join!(
         connect_bridge(&installation, &[]),
@@ -206,6 +182,36 @@ async fn exercise_stdio_bridge() {
     assert_eq!(stopped, json!({"outcome": "stopping"}));
     assert!(runtime.wait().await.unwrap().success());
     assert!(second_bridge.wait().await.unwrap().success());
+}
+
+async fn start_empty_demand(installation: &Installation) -> (Child, ChannelClient) {
+    // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
+    let launch = local::lock_startup(installation.config()).await.unwrap();
+    fs::write(
+        launch.directory().join("demand.json"),
+        serde_json::to_vec(&json!({
+            "paths": [],
+            "guarantees": Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(launch);
+    let mut runtime = installation
+        .command(&[])
+        .arg("--serve-on-demand")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let direct = connect(installation, &mut runtime).await;
+    (runtime, direct)
 }
 
 async fn connect_bridge(installation: &Installation, flags: &[&str]) -> (ChannelClient, Child) {
@@ -237,6 +243,175 @@ fn spawn_bridge(installation: &Installation, flags: &[&str]) -> Child {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_owner_devices_share_one_profile_across_runtime_instances() {
+    timeout(Duration::from_secs(35), exercise_owner_devices())
+        .await
+        .expect("owner handshakes finish within the test budget");
+}
+
+async fn exercise_owner_devices() {
+    let installation = Installation::isolated();
+    let (mut runtime, direct) = start_empty_demand(&installation).await;
+    let machine = direct.hello().machine.clone();
+    let instance = direct.hello().instance_id;
+    let local = direct.hello().caller;
+    let local_capabilities = [
+        Capability::Pages,
+        Capability::ProjectDetails,
+        Capability::RepositoryAccess,
+        Capability::AgentSessions,
+        Capability::Lifecycle,
+    ];
+    assert_eq!(direct.hello().capabilities, local_capabilities);
+    assert_eq!(direct.owner_profile_at_handshake(), None);
+
+    let devices = ["Notebook", "Workstation"].map(|name| {
+        let client_config = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::open(client_config.path()).unwrap();
+        DeviceIdentity {
+            id: host.identity().owner().device_id,
+            name: name.into(),
+        }
+    });
+    let ((first, _first_bridge), (second, _second_bridge)) = tokio::join!(
+        open_owner_bridge(&installation, &devices[0], None, SUPPORTED_GENERATIONS),
+        open_owner_bridge(
+            &installation,
+            &devices[1],
+            Some(&machine),
+            SUPPORTED_GENERATIONS
+        )
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    for (client, device) in [(&first, &devices[0]), (&second, &devices[1])] {
+        assert_eq!(client.hello().caller.participant_id, local.participant_id);
+        assert_eq!(client.hello().caller.device_id, device.id);
+        assert_ne!(client.hello().caller.device_id, local.device_id);
+        assert_eq!(client.hello().instance_id, instance);
+        assert_eq!(client.owner_profile_at_handshake(), None);
+    }
+
+    let profile = ParticipantProfile {
+        name: "Confirmed author".into(),
+        email: "author@example.test".into(),
+    };
+    assert!(matches!(
+        direct
+            .call(
+                RequestAddress::Host,
+                "confirm_owner_profile",
+                object(json!({"profile": profile})),
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+    ));
+    let claimed_identity = Map::from_iter([
+        ("profile".into(), json!(profile)),
+        ("deviceId".into(), json!(devices[0].id)),
+    ]);
+    assert!(matches!(
+        second
+            .call(
+                RequestAddress::Host,
+                "confirm_owner_profile",
+                claimed_identity
+            )
+            .await,
+        Err(ChannelError::Operation(
+            RuntimeError::InvalidParameters { .. }
+        ))
+    ));
+    assert_eq!(
+        first.confirm_owner_profile(&profile).await.unwrap(),
+        profile
+    );
+    assert_eq!(
+        second.confirm_owner_profile(&profile).await.unwrap(),
+        profile
+    );
+
+    let incompatible = Generations { min: 2, max: 3 };
+    let identity_file = installation.config().join("runtime-identity.json");
+    let saved = fs::read(&identity_file).unwrap();
+    let unused = DeviceIdentity {
+        id: local.device_id,
+        name: "Never registered".into(),
+    };
+    let (rejected, _bridge) = open_owner_bridge(&installation, &unused, None, incompatible).await;
+    assert!(matches!(
+        rejected,
+        Err(ChannelError::Rejected(Rejection::IncompatibleGenerations { client, runtime }))
+            if client == incompatible && runtime == SUPPORTED_GENERATIONS
+    ));
+    assert_eq!(fs::read(&identity_file).unwrap(), saved);
+
+    let stopped = call(&direct, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+    assert_eq!(stopped, json!({"outcome": "stopping"}));
+    assert!(runtime.wait().await.unwrap().success());
+    let (mut runtime, direct) = start_empty_demand(&installation).await;
+    let (returning, _bridge) = open_owner_bridge(
+        &installation,
+        &devices[1],
+        Some(&machine),
+        SUPPORTED_GENERATIONS,
+    )
+    .await;
+    let returning = returning.unwrap();
+    assert_eq!(direct.hello().caller, local);
+    assert_eq!(direct.hello().capabilities, local_capabilities);
+    assert_eq!(direct.owner_profile_at_handshake(), None);
+    assert_eq!(returning.hello().machine, machine);
+    assert_ne!(returning.hello().instance_id, instance);
+    assert_eq!(returning.hello().caller, second.hello().caller);
+    assert_eq!(returning.owner_profile_at_handshake(), Some(&profile));
+
+    let other = Installation::isolated();
+    let (mut other_runtime, other_local) = start_empty_demand(&other).await;
+    let other_machine = other_local.hello().machine.id;
+    let other_identity = other.config().join("runtime-identity.json");
+    let before = fs::read(&other_identity).unwrap();
+    let (rejected, _bridge) =
+        open_owner_bridge(&other, &devices[1], Some(&machine), SUPPORTED_GENERATIONS).await;
+    assert!(matches!(
+        rejected,
+        Err(ChannelError::Rejected(Rejection::MachineChanged { expected, actual }))
+            if expected == machine.id && actual == other_machine
+    ));
+    assert_eq!(fs::read(other_identity).unwrap(), before);
+    for (client, runtime) in [(&direct, &mut runtime), (&other_local, &mut other_runtime)] {
+        let stopped = call(client, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+        assert_eq!(stopped, json!({"outcome": "stopping"}));
+        assert!(runtime.wait().await.unwrap().success());
+    }
+}
+
+async fn open_owner_bridge(
+    installation: &Installation,
+    device: &DeviceIdentity,
+    expected_machine: Option<&MachineIdentity>,
+    generations: Generations,
+) -> (Result<ChannelClient, ChannelError>, Child) {
+    let mut process = spawn_bridge(installation, &["--join-only"]);
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    wait_for_ready(&mut output, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let result = ChannelClient::connect_owner(
+        join(output, process.stdin.take().unwrap()),
+        ClientHello {
+            generations,
+            client_class: ClientClass::Desktop,
+            build: "owner-device-bridge-test".into(),
+        },
+        device.clone(),
+        expected_machine.map(|machine| machine.id),
+    )
+    .await;
+    (result, process)
 }
 
 #[tokio::test(flavor = "multi_thread")]

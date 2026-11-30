@@ -553,12 +553,19 @@ async fn serve(
                         io,
                         &runtime,
                         &caller,
-                        |subscriber| ClientPlacement::registry(placement.clone(), subscriber, lifecycle, access),
+                        |subscriber, owner_device| {
+                            let registry = ClientPlacement::registry(placement.clone(), subscriber, lifecycle, access);
+                            match owner_device {
+                                Some(caller) => registry.with_owner_profile(runtime.clone(), caller),
+                                None => registry,
+                            }
+                        },
                         BUILD,
                         |_, _, registration| placement.serves(Path::new(&registration.path)),
                         ChannelResources {
                             signals: Some(placement.signals()),
                             streams: Some(&placement),
+                            allow_owner_devices: true,
                         },
                     )
                     .await;

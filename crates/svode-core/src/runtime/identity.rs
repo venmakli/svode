@@ -2,9 +2,10 @@
 
 mod platform;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ const IDENTITY_FILE: &str = "runtime-identity.json";
 const LOCK_FILE: &str = "runtime-identity.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 const LOCK_RETRY: Duration = Duration::from_millis(10);
+const MAX_LABEL_BYTES: usize = 512;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -28,6 +30,20 @@ pub struct MachineIdentity {
 pub struct CallerIdentity {
     pub participant_id: Uuid,
     pub device_id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceIdentity {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ParticipantProfile {
+    pub name: String,
+    pub email: String,
 }
 
 #[derive(Debug)]
@@ -47,6 +63,16 @@ pub enum IdentityError {
     Json(#[from] serde_json::Error),
     #[error("Another Svode process is initializing the local runtime identity")]
     Busy,
+    #[error("The active runtime identity has changed")]
+    Changed,
+    #[error("The device ID or name is invalid")]
+    InvalidDevice,
+    #[error("The connection does not identify a registered owner device")]
+    UnregisteredDevice,
+    #[error("The participant name or email is invalid")]
+    InvalidProfile,
+    #[error("The owner has already confirmed a different profile")]
+    ProfileAlreadyConfirmed,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,6 +82,10 @@ struct StoredIdentity {
     machine_id: Uuid,
     owner_id: Uuid,
     device_id: Uuid,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owner_desktop_devices: BTreeMap<Uuid, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_profile: Option<ParticipantProfile>,
 }
 
 struct PlatformIdentity {
@@ -75,6 +105,92 @@ impl RuntimeIdentity {
 
     pub fn owner(&self) -> CallerIdentity {
         self.owner
+    }
+
+    /// Register a device presented by a client already authenticated as the
+    /// installation owner. The client supplies neither a participant nor a role.
+    pub fn register_owner_device(
+        &self,
+        config_dir: &Path,
+        device: DeviceIdentity,
+    ) -> Result<(CallerIdentity, Option<ParticipantProfile>), IdentityError> {
+        let name = device.name.trim();
+        if device.id.is_nil() || !valid_label(name) {
+            return Err(IdentityError::InvalidDevice);
+        }
+        let _lock = lock(config_dir)?;
+        let (file, mut stored) = self.read_current(config_dir)?;
+        if stored
+            .owner_desktop_devices
+            .get(&device.id)
+            .map(String::as_str)
+            != Some(name)
+        {
+            stored
+                .owner_desktop_devices
+                .insert(device.id, name.to_owned());
+            persist(config_dir, &file, &stored)?;
+        }
+        Ok((
+            CallerIdentity {
+                participant_id: stored.owner_id,
+                device_id: device.id,
+            },
+            stored.owner_profile,
+        ))
+    }
+
+    /// Confirm the initial profile. An identical retry after a lost response
+    /// succeeds, while a racing confirmation cannot overwrite the first one.
+    pub fn confirm_owner_profile(
+        &self,
+        config_dir: &Path,
+        caller: CallerIdentity,
+        profile: ParticipantProfile,
+    ) -> Result<ParticipantProfile, IdentityError> {
+        let profile = ParticipantProfile {
+            name: profile.name.trim().to_owned(),
+            email: profile.email.trim().to_owned(),
+        };
+        let valid_email = valid_label(&profile.email)
+            && !profile.email.contains(char::is_whitespace)
+            && profile.email.split_once('@').is_some_and(|(user, domain)| {
+                !user.is_empty() && !domain.is_empty() && !domain.contains('@')
+            });
+        if !valid_label(&profile.name) || !valid_email {
+            return Err(IdentityError::InvalidProfile);
+        }
+        let _lock = lock(config_dir)?;
+        let (file, mut stored) = self.read_current(config_dir)?;
+        if stored.owner_id != caller.participant_id
+            || !stored.owner_desktop_devices.contains_key(&caller.device_id)
+        {
+            return Err(IdentityError::UnregisteredDevice);
+        }
+        match stored.owner_profile {
+            Some(saved) if saved == profile => Ok(saved),
+            Some(_) => Err(IdentityError::ProfileAlreadyConfirmed),
+            None => {
+                stored.owner_profile = Some(profile.clone());
+                persist(config_dir, &file, &stored)?;
+                Ok(profile)
+            }
+        }
+    }
+
+    fn read_current(&self, config_dir: &Path) -> Result<(PathBuf, StoredIdentity), IdentityError> {
+        let file = config_dir.join(IDENTITY_FILE);
+        let stored: StoredIdentity = serde_json::from_slice(&fs::read(&file)?)?;
+        if (stored.machine_id, stored.owner_id, stored.device_id)
+            != (
+                self.machine.id,
+                self.owner.participant_id,
+                self.owner.device_id,
+            )
+        {
+            return Err(IdentityError::Changed);
+        }
+        Ok((file, stored))
     }
 
     fn load_on(config_dir: &Path, platform: PlatformIdentity) -> Result<Self, IdentityError> {
@@ -99,6 +215,8 @@ impl RuntimeIdentity {
                     machine_id: Uuid::new_v4(),
                     owner_id: Uuid::new_v4(),
                     device_id: Uuid::new_v4(),
+                    owner_desktop_devices: BTreeMap::new(),
+                    owner_profile: None,
                 };
                 persist(config_dir, &file, &stored)?;
                 stored
@@ -117,6 +235,13 @@ impl RuntimeIdentity {
             },
         })
     }
+}
+
+fn valid_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_LABEL_BYTES
+        && !value.contains(char::is_control)
+        && !value.contains(['<', '>'])
 }
 
 fn lock(config_dir: &Path) -> Result<File, IdentityError> {
@@ -207,5 +332,75 @@ mod tests {
             Err(IdentityError::Json(_))
         ));
         assert_eq!(fs::read(file).unwrap(), b"{");
+    }
+
+    #[test]
+    fn only_one_device_can_confirm_the_owner_profile() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path();
+        let host = RuntimeIdentity::load_on(path, platform(1, 1, "host")).unwrap();
+        let devices = ["second", "first"].map(|name| {
+            let device = DeviceIdentity {
+                id: Uuid::new_v4(),
+                name: name.into(),
+            };
+            let (caller, profile) = host.register_owner_device(path, device.clone()).unwrap();
+            assert_eq!(caller.device_id, device.id);
+            assert_eq!(caller.participant_id, host.owner().participant_id);
+            assert_eq!(profile, None);
+            (device, caller)
+        });
+        let barrier = std::sync::Barrier::new(devices.len());
+        let confirmations = std::thread::scope(|scope| {
+            devices
+                .each_ref()
+                .map(|(device, caller)| {
+                    let host = &host;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        host.confirm_owner_profile(
+                            path,
+                            *caller,
+                            ParticipantProfile {
+                                name: device.name.clone(),
+                                email: format!("{}@example.test", device.name),
+                            },
+                        )
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        });
+        let saved = match confirmations {
+            [Ok(profile), Err(IdentityError::ProfileAlreadyConfirmed)]
+            | [Err(IdentityError::ProfileAlreadyConfirmed), Ok(profile)] => profile,
+            other => panic!("exactly one confirmation must succeed: {other:?}"),
+        };
+        let (device, caller) = &devices[0];
+        assert_eq!(
+            host.confirm_owner_profile(path, *caller, saved.clone())
+                .unwrap(),
+            saved
+        );
+        assert!(matches!(
+            host.confirm_owner_profile(path, host.owner(), saved.clone()),
+            Err(IdentityError::UnregisteredDevice)
+        ));
+        let restarted = RuntimeIdentity::load_on(path, platform(1, 1, "new-name")).unwrap();
+        assert_eq!(
+            restarted
+                .register_owner_device(path, device.clone())
+                .unwrap(),
+            (*caller, Some(saved))
+        );
+        let moved = RuntimeIdentity::load_on(path, platform(2, 1, "host")).unwrap();
+        assert!(matches!(
+            host.register_owner_device(path, device.clone()),
+            Err(IdentityError::Changed)
+        ));
+        assert_eq!(
+            moved.register_owner_device(path, device.clone()).unwrap().1,
+            None
+        );
     }
 }

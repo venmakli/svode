@@ -3,7 +3,9 @@ use super::flow::Transfer;
 use super::positioned::StreamQuery;
 use serde::{Deserialize, Deserializer, Serialize, de::value::StringDeserializer};
 use serde_json::{Map, Value};
-use svode_core::runtime::identity::{CallerIdentity, MachineIdentity};
+use svode_core::runtime::identity::{
+    CallerIdentity, DeviceIdentity, MachineIdentity, ParticipantProfile,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -85,6 +87,16 @@ pub enum RequestAddress {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ClientMessage {
     Hello(ClientHello),
+    OwnerHello {
+        hello: ClientHello,
+        device: DeviceIdentity,
+        #[serde(
+            rename = "expectedMachineId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_machine_id: Option<Uuid>,
+    },
     Request {
         id: u64,
         address: RequestAddress,
@@ -128,6 +140,10 @@ pub(crate) enum ClientMessage {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ServerMessage {
     Welcome(ServerHello),
+    OwnerWelcome {
+        hello: ServerHello,
+        profile: Option<ParticipantProfile>,
+    },
     Rejected {
         error: Rejection,
     },
@@ -150,6 +166,12 @@ pub enum Rejection {
     IncompatibleGenerations {
         client: Generations,
         runtime: Generations,
+    },
+    OwnerIdentityUnavailable,
+    InvalidOwnerDevice,
+    MachineChanged {
+        expected: Uuid,
+        actual: Uuid,
     },
 }
 

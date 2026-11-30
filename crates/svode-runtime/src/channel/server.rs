@@ -8,6 +8,7 @@ use futures_util::future::{AbortHandle, Abortable, BoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
 use svode_core::project::registry::RegistryEntry;
+use svode_core::runtime::identity::{CallerIdentity, IdentityError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -35,6 +36,8 @@ pub(super) const MAX_REQUESTS: usize = 32;
 pub struct ChannelResources<'a> {
     pub signals: Option<&'a SignalSubscriptions>,
     pub streams: Option<&'a dyn ChannelStreamProvider>,
+    /// Set only after authenticating the installation's own OS account.
+    pub allow_owner_devices: bool,
 }
 
 /// Run one accepted connection. The transport adapter authenticates the peer
@@ -52,7 +55,7 @@ pub async fn serve_channel(
         io,
         runtime,
         connection,
-        move |_| registry,
+        move |_, _| registry,
         build,
         may_serve,
         resources,
@@ -66,14 +69,19 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
     mut io: impl AsyncRead + AsyncWrite + Unpin,
     runtime: &Arc<RuntimeHost>,
     connection: &Connection,
-    build_registry: impl FnOnce(Option<Arc<SignalSubscriber>>) -> R,
+    build_registry: impl FnOnce(Option<Arc<SignalSubscriber>>, Option<CallerIdentity>) -> R,
     build: &str,
     may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool + Sync,
     resources: ChannelResources<'_>,
 ) -> Result<(), ChannelError> {
-    let hello = match read_control(&mut io).await {
+    let (hello, owner_device) = match read_control(&mut io).await {
         Ok(None) => return Ok(()),
-        Ok(Some(ClientMessage::Hello(hello))) => hello,
+        Ok(Some(ClientMessage::Hello(hello))) => (hello, None),
+        Ok(Some(ClientMessage::OwnerHello {
+            hello,
+            device,
+            expected_machine_id,
+        })) => (hello, Some((device, expected_machine_id))),
         Ok(Some(_)) => return reject(&mut io, Rejection::HandshakeRequired).await,
         Err(ChannelError::InvalidMessage) => {
             return reject(&mut io, Rejection::InvalidMessage).await;
@@ -95,6 +103,49 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
         .await;
     }
 
+    let identity = runtime.identity();
+    let registered = if let Some((device, expected_machine_id)) = owner_device {
+        if !resources.allow_owner_devices
+            || connection.identity() != identity.owner()
+            || connection.projection() != crate::Projection::Interface
+            || hello.client_class != super::ClientClass::Desktop
+        {
+            return reject(&mut io, Rejection::OwnerIdentityUnavailable).await;
+        }
+        if let Some(expected) = expected_machine_id
+            && expected != identity.machine.id
+        {
+            return reject(
+                &mut io,
+                Rejection::MachineChanged {
+                    expected,
+                    actual: identity.machine.id,
+                },
+            )
+            .await;
+        }
+        let runtime = runtime.clone();
+        match tokio::task::spawn_blocking(move || {
+            runtime
+                .identity()
+                .register_owner_device(runtime.config_dir(), device)
+        })
+        .await
+        {
+            Ok(Ok(registered)) => Some(registered),
+            Ok(Err(IdentityError::InvalidDevice)) => {
+                return reject(&mut io, Rejection::InvalidOwnerDevice).await;
+            }
+            _ => return reject(&mut io, Rejection::OwnerIdentityUnavailable).await,
+        }
+    } else {
+        None
+    };
+    let registered_connection = registered
+        .as_ref()
+        .map(|(caller, _)| Connection::authenticated(connection.projection(), *caller));
+    let connection = registered_connection.as_ref().unwrap_or(connection);
+
     tracing::debug!(
         client = ?hello.client_class,
         build = ?hello.build,
@@ -105,22 +156,25 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
     let interests = resources
         .signals
         .map(|sources| Interests::connect(sources, signals.clone()));
-    let registry = build_registry(interests.as_ref().map(Interests::subscriber));
+    let registry = build_registry(
+        interests.as_ref().map(Interests::subscriber),
+        registered_connection.as_ref().map(Connection::identity),
+    );
     let registry = registry.borrow();
-    let identity = runtime.identity();
-    write_control(
-        &mut io,
-        &ServerMessage::Welcome(ServerHello {
-            generation: GENERATION,
-            machine: identity.machine.clone(),
-            instance_id: identity.instance_id,
-            build: build.to_owned(),
-            capabilities: registry.capabilities(connection),
-            projection: connection.projection(),
-            caller: connection.identity(),
-        }),
-    )
-    .await?;
+    let hello = ServerHello {
+        generation: GENERATION,
+        machine: identity.machine.clone(),
+        instance_id: identity.instance_id,
+        build: build.to_owned(),
+        capabilities: registry.capabilities(connection),
+        projection: connection.projection(),
+        caller: connection.identity(),
+    };
+    let welcome = match registered {
+        Some((_, profile)) => ServerMessage::OwnerWelcome { hello, profile },
+        None => ServerMessage::Welcome(hello),
+    };
+    write_control(&mut io, &welcome).await?;
 
     let (link, writer) = Link::new();
     let _closed = CloseLink(link.clone());

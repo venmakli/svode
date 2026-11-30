@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use svode_core::attachments::format::AttachmentAvailability;
 use svode_core::page::identity::SourceShape;
 use svode_core::project::registry;
-use svode_core::runtime::identity::CallerIdentity;
+use svode_core::runtime::identity::{CallerIdentity, DeviceIdentity};
 use tokio::io::{BufStream, DuplexStream, ReadBuf, duplex};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -117,6 +117,7 @@ impl Fixture {
             ChannelResources {
                 signals: Some(&self.signals),
                 streams: Some(self.as_ref()),
+                allow_owner_devices: false,
             },
         )
         .await
@@ -215,6 +216,101 @@ fn object(value: Value) -> Map<String, Value> {
 }
 
 #[tokio::test]
+async fn owner_device_identity_is_used_for_operation_admission() {
+    let fixture = Fixture::new();
+    let local = fixture.runtime.embedded_connection();
+    for name in ["Notebook", "Workstation"] {
+        let device = DeviceIdentity {
+            id: Uuid::new_v4(),
+            name: name.into(),
+        };
+        let expected = CallerIdentity {
+            device_id: device.id,
+            ..local.identity()
+        };
+        let (server, client) = duplex(83);
+        let serving = serve_channel_with_registry(
+            BufStream::new(server),
+            &fixture.runtime,
+            &local,
+            |_, owner| {
+                fixture
+                    .registry()
+                    .with_owner_profile(fixture.runtime.clone(), owner.unwrap())
+            },
+            "runtime-build",
+            |caller, _, entry| caller.identity() == expected && entry.id == "served",
+            ChannelResources {
+                allow_owner_devices: true,
+                ..ChannelResources::default()
+            },
+        );
+        let (served, ()) = tokio::join!(serving, async {
+            let client = ChannelClient::connect_owner(
+                BufStream::new(client),
+                hello(SUPPORTED_GENERATIONS),
+                device,
+                Some(fixture.runtime.identity().machine.id),
+            )
+            .await
+            .unwrap();
+            let response = client
+                .call(fixture.target("served"), "attachments_list", Map::new())
+                .await
+                .unwrap();
+            assert_eq!(response["generation"], "from-host");
+            client.close().await.unwrap();
+        });
+        served.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn owner_device_handshake_cannot_rebind_another_authenticated_participant() {
+    let fixture = Fixture::new();
+    let other = Connection::authenticated(
+        Projection::Interface,
+        CallerIdentity {
+            participant_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+        },
+    );
+    let (server, client) = duplex(83);
+    let serving = serve_channel_with_registry(
+        BufStream::new(server),
+        &fixture.runtime,
+        &other,
+        |_, _| -> ChannelRegistry { panic!("a rejected hello must not get a registry") },
+        "runtime-build",
+        |_, _, _| false,
+        ChannelResources {
+            allow_owner_devices: true,
+            ..ChannelResources::default()
+        },
+    );
+    let identity_file = fixture.runtime.config_dir().join("runtime-identity.json");
+    let before = fs::read(&identity_file).unwrap();
+    let (served, result) = tokio::join!(
+        serving,
+        ChannelClient::connect_owner(
+            BufStream::new(client),
+            hello(SUPPORTED_GENERATIONS),
+            DeviceIdentity {
+                id: Uuid::new_v4(),
+                name: "Notebook".into()
+            },
+            None,
+        )
+    );
+    served.unwrap();
+    assert!(matches!(
+        result,
+        Err(ChannelError::Rejected(Rejection::OwnerIdentityUnavailable))
+    ));
+    assert_eq!(fs::read(identity_file).unwrap(), before);
+}
+
+#[tokio::test]
 async fn handshake_and_registry_replies_roundtrip_on_the_same_channel() {
     let fixture = Fixture::new();
     let identity = fixture.runtime.identity();
@@ -235,6 +331,7 @@ async fn handshake_and_registry_replies_roundtrip_on_the_same_channel() {
         assert_eq!(welcome.projection, Projection::Interface);
         assert_eq!(welcome.build, "runtime-build");
         assert_eq!(welcome.capabilities, [Capability::Attachments]);
+        assert_eq!(client.owner_profile_at_handshake(), None);
 
         let address = fixture.target("served");
         let response = client
