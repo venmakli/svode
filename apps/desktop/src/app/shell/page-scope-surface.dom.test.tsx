@@ -505,8 +505,16 @@ if (process.env.SVODE_PAGE_SCOPE_TEST !== "1") {
   test("Artifact Page conversion/rename retains editor transaction and common owner contributions", async () => {
     const f = await fixture("Note.md");
     try {
+      // The first Page lazy-loads its surface before the editor mounts.
+      const selector = 'textarea[data-editor="Note.md"]';
+      const deadline = performance.now() + 2_000;
+      while (
+        !f.dom.window.document.querySelector(selector) &&
+        performance.now() < deadline
+      )
+        await act(settle);
       const editor =
-        f.dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+        f.dom.window.document.querySelector<HTMLTextAreaElement>(selector)!;
       expect(editor !== null).toBe(true);
       expect(
         f.dom.window.document.querySelector('[role="tablist"]'),
