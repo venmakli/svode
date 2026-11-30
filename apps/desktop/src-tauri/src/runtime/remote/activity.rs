@@ -37,6 +37,10 @@ impl RemoteProject {
             };
             if let Some(wire) = held
                 && let Some(client) = state.client.as_ref().filter(|client| !client.is_closed())
+                && client
+                    .hello()
+                    .capabilities
+                    .contains(&Capability::AgentSessions)
             {
                 params.insert("hold".into(), json!(wire));
                 client
@@ -49,6 +53,13 @@ impl RemoteProject {
         let client = self.connect(None).await?;
         let mut state = self.state.lock().await;
         self.require_client(&state, &client)?;
+        if !client
+            .hello()
+            .capabilities
+            .contains(&Capability::AgentSessions)
+        {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
         match operation {
             "agent_runtime_hold_draft" => {
                 let mut result = client
@@ -136,6 +147,16 @@ impl RemoteProject {
         let mut resume = None;
         let mut instance = client.hello().instance_id;
         loop {
+            if !client
+                .hello()
+                .capabilities
+                .contains(&Capability::AgentSessions)
+            {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(RuntimeError::CapabilityUnavailable));
+                }
+                return;
+            }
             if client.hello().instance_id != instance {
                 resume = None;
                 instance = client.hello().instance_id;

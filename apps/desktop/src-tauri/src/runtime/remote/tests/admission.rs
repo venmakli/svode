@@ -1,0 +1,168 @@
+use super::*;
+use svode_runtime::framing::{Frame, read_frame, write_frame};
+use svode_runtime::local::{LocalChannel, LocalListener, LocalStart, start_or_connect};
+
+async fn send(channel: &mut LocalChannel, message: Value) {
+    let Value::Object(fields) = message else {
+        panic!()
+    };
+    write_frame(channel, &Frame::Json(fields)).await.unwrap();
+}
+
+/// Check every frame after welcome, including the absence of requests before
+/// disconnect when this connection cannot serve a project window.
+async fn serve(
+    listener: &LocalListener,
+    host: &RuntimeHost,
+    capabilities: &[Capability],
+    expected: &[&str],
+) {
+    let (mut channel, _) = listener.accept().await.unwrap();
+    let Some(Frame::Json(hello)) = read_frame(&mut channel).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(hello["type"], "hello");
+    let identity = host.identity();
+    send(
+        &mut channel,
+        json!({
+            "type": "welcome", "generation": 1, "build": "test",
+            "machine": identity.machine, "instanceId": identity.instance_id,
+            "capabilities": capabilities, "projection": "interface", "caller": identity.owner()
+        }),
+    )
+    .await;
+    for &name in expected {
+        let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+            panic!()
+        };
+        let operation = request.get("operation").unwrap_or(&request["type"]);
+        assert_eq!(operation, name);
+        let value = match name {
+            "list_spaces" => json!([]),
+            "agent_sessions_hold_catalog" => json!(3),
+            "read_page" => json!({"body": "Served page"}),
+            "interest" | "watch_space" => Value::Null,
+            _ => panic!("unexpected request {name}"),
+        };
+        send(
+            &mut channel,
+            json!({
+                "type": "reply", "id": request["id"], "instance_id": identity.instance_id,
+                "outcome": {"status": "ok", "value": value}
+            }),
+        )
+        .await;
+    }
+    assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn welcome_admits_the_window_before_any_project_request_on_open_and_reconnect() {
+    tokio::time::timeout(Duration::from_secs(10), exercise_admission())
+        .await
+        .unwrap();
+}
+
+async fn exercise_admission() {
+    use Capability::{AgentSessions, Pages, ProjectDetails};
+
+    let dir = tempfile::Builder::new()
+        .prefix("svode-adm-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let LocalStart::Serve(listener) = start_or_connect(server.clone()).await.unwrap() else {
+        panic!()
+    };
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let _claim = listener.owner().claim_project(&root).unwrap();
+    let desktop = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let owner = LocalOwner::embedded(&desktop).unwrap();
+    let entry = RegistryEntry::new("test", root.to_str().unwrap());
+    let routes = RemoteRoutes::default();
+    let open = || open_with_owner(desktop.clone(), owner.clone(), &entry, Some(&routes));
+
+    for missing_base in [[ProjectDetails], [Pages]] {
+        let (opening, ()) = tokio::join!(open(), serve(&listener, &server, &missing_base, &[]));
+        assert!(matches!(
+            opening.map_err(RuntimeError::from),
+            Err(RuntimeError::CapabilityUnavailable)
+        ));
+        assert!(routes.separate(&root));
+    }
+
+    let opened = async {
+        let Opening::Remote(remote) = open().await.unwrap() else {
+            panic!()
+        };
+        call(&remote, "watch_space", json!({"space": root})).await;
+        let hold = call(&remote, "agent_sessions_hold_catalog", json!({})).await;
+        remote.connect(None).await.unwrap().disconnect();
+        (remote, hold)
+    };
+    let ((remote, hold), ()) = tokio::join!(
+        opened,
+        serve(
+            &listener,
+            &server,
+            &[ProjectDetails, Pages, AgentSessions],
+            &[
+                "interest",
+                "list_spaces",
+                "interest",
+                "watch_space",
+                "agent_sessions_hold_catalog"
+            ]
+        )
+    );
+    for missing_base in [[Pages], [ProjectDetails]] {
+        let (connection, ()) = tokio::join!(
+            remote.connect(None),
+            serve(&listener, &server, &missing_base, &[])
+        );
+        assert!(matches!(
+            connection,
+            Err(RuntimeError::CapabilityUnavailable)
+        ));
+    }
+
+    let resumed = async {
+        let body = call(
+            &remote,
+            "read_page",
+            json!({"space": root, "path": "page.md"}),
+        )
+        .await;
+        assert_eq!(body["body"], "Served page");
+        assert!(matches!(
+            remote
+                .call("agent_sessions_hold_catalog", json!({}), None)
+                .await,
+            Err(RuntimeError::CapabilityUnavailable)
+        ));
+        call(
+            &remote,
+            "agent_sessions_release_catalog",
+            json!({"hold": hold}),
+        )
+        .await;
+        remote.close();
+    };
+    tokio::join!(
+        resumed,
+        serve(
+            &listener,
+            &server,
+            &[ProjectDetails, Pages],
+            &[
+                "interest",
+                "list_spaces",
+                "interest",
+                "watch_space",
+                "read_page"
+            ]
+        )
+    );
+}

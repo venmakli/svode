@@ -181,7 +181,10 @@ impl RuntimeError {
 
 impl From<error::AppError> for RuntimeError {
     fn from(error: error::AppError) -> Self {
-        Self::operation(error.kind(), error)
+        match error {
+            error::AppError::RuntimeCapabilityUnavailable => Self::CapabilityUnavailable,
+            other => Self::operation(other.kind(), other),
+        }
     }
 }
 

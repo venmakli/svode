@@ -90,7 +90,9 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         let project_target = self.project_target();
-        if !hello.capabilities.contains(&Capability::ProjectDetails) {
+        if !hello.capabilities.contains(&Capability::ProjectDetails)
+            || !hello.capabilities.contains(&Capability::Pages)
+        {
             return Err(RuntimeError::CapabilityUnavailable);
         }
         // Membership changes can race this first read.
@@ -128,16 +130,18 @@ impl RemoteProject {
                 .map(|_| ());
             tolerate_gone_space(result)?;
         }
-        for runtime_id in state.catalogs.values_mut() {
-            let replacement = client
-                .call(
-                    RequestAddress::Host,
-                    "agent_sessions_hold_catalog",
-                    Map::new(),
-                )
-                .await
-                .map_err(channel_error)?;
-            *runtime_id = decode(replacement)?;
+        if hello.capabilities.contains(&Capability::AgentSessions) {
+            for runtime_id in state.catalogs.values_mut() {
+                let replacement = client
+                    .call(
+                        RequestAddress::Host,
+                        "agent_sessions_hold_catalog",
+                        Map::new(),
+                    )
+                    .await
+                    .map_err(channel_error)?;
+                *runtime_id = decode(replacement)?;
+            }
         }
         self.live()?;
         state.drafts.clear();

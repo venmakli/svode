@@ -234,6 +234,7 @@ pub(crate) async fn existing_folder(
 
 fn remote_open_error(error: RuntimeError) -> AppError {
     match error {
+        RuntimeError::CapabilityUnavailable => AppError::RuntimeCapabilityUnavailable,
         RuntimeError::AddressDenied => {
             AppError::General("The separate runtime does not own this project".into())
         }

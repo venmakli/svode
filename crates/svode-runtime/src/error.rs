@@ -756,6 +756,9 @@ pub enum AppError {
     #[error(transparent)]
     LocalOwnership(#[from] crate::local::LocalError),
 
+    #[error("The project runtime lacks a required capability")]
+    RuntimeCapabilityUnavailable,
+
     #[error("{0}")]
     General(String),
 }
@@ -817,6 +820,7 @@ impl AppError {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             AppError::LocalOwnership(_) => "project_runtime_ownership_unavailable",
+            AppError::RuntimeCapabilityUnavailable => "capability_unavailable",
             AppError::General(_) => "general",
         }
     }
