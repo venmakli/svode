@@ -32,6 +32,7 @@ mod routines;
 mod runtime;
 mod space;
 mod speech;
+pub mod ssh;
 mod storage;
 mod terminal;
 mod webview_file_drop;

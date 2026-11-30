@@ -1,6 +1,8 @@
 //! The archive trust data travels in the client build. The selected archive
 //! can come from a download or a local file.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -9,7 +11,7 @@ use crate::InstallError;
 /// Resource filename in the Desktop installer.
 pub const DIGEST_RESOURCE: &str = "standalone-digests.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 pub enum StandaloneTarget {
     #[serde(rename = "aarch64-apple-darwin")]
     MacArm64,
@@ -64,10 +66,22 @@ pub fn verify_standalone_archive<'a>(
 ) -> Result<VerifiedArchive<'a>, InstallError> {
     let records: Vec<DigestRecord> =
         serde_json::from_slice(trusted_digests).map_err(invalid_digests)?;
-    let mut matching = records
-        .into_iter()
-        .filter(|entry| entry.version == client_version && entry.target == target);
-    let Some(record) = matching.next() else {
+    let mut keys = HashSet::with_capacity(records.len());
+    let mut matching = None;
+    for record in &records {
+        if record.sha256.len() != 64 || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid_digests("expected 64 hexadecimal digits"));
+        }
+        if !keys.insert((record.version.as_str(), record.target)) {
+            return Err(invalid_digests(
+                "duplicate digest for one version and target",
+            ));
+        }
+        if record.version == client_version && record.target == target {
+            matching = Some(record);
+        }
+    }
+    let Some(record) = matching else {
         return Err(InstallError::new(
             "ARCHIVE_DIGEST_MISSING",
             format!(
@@ -76,12 +90,6 @@ pub fn verify_standalone_archive<'a>(
             ),
         ));
     };
-    if matching.next().is_some() {
-        return Err(invalid_digests("duplicate digest for the selected archive"));
-    }
-    if record.sha256.len() != 64 || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid_digests("expected 64 hexadecimal digits"));
-    }
     let sha256 = format!("{:x}", Sha256::digest(archive));
     if !sha256.eq_ignore_ascii_case(&record.sha256) {
         return Err(InstallError::new(
@@ -174,8 +182,9 @@ mod tests {
         let record =
             json!({ "version": VERSION, "target": "aarch64-apple-darwin", "sha256": MAC_SHA });
         for manifest in [
-            json!([record.clone(), record]),
+            json!([record.clone(), record.clone()]),
             json!([{ "version": VERSION, "target": "aarch64-apple-darwin", "sha256": "incomplete" }]),
+            json!([record, { "version": VERSION, "target": "x86_64-unknown-linux-gnu", "sha256": "incomplete" }]),
             json!({ "sha256": MAC_SHA }),
         ] {
             assert_eq!(
