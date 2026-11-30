@@ -347,6 +347,8 @@
   "artifact_open_unsupported_description": "Svode recognizes its type, but cannot open it in this version.",
   "page_surface_save_intent": "Save Page",
   "page_surface_save_error": "Couldn't write the changes — the draft stays open.",
+  "page_save_check_outcome": "Check",
+  "page_save_outcome_unknown": "Save outcome unknown",
   "page_surface_save_retry": "Retry save",
   "page_surface_save_busy": "Another Svode operation is writing this file — retry saving.",
   "page_save_blocked": "Not saved",

@@ -17,6 +17,7 @@ export { applyPageTitleOutcome } from "./model/title-outcome";
 export { definePageSchemaProperties } from "./model/page-properties";
 export {
   pageSourceErrorKind,
+  UnconfirmedPageBody,
   type PageSourceConflict,
 } from "./model/source-conflict";
 export {

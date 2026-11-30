@@ -6,7 +6,11 @@ import { MarkdownPlugin } from "@platejs/markdown";
 import { NodeApi, type Descendant, type TElement } from "platejs";
 import { createPlateEditor, type PlateEditor } from "platejs/react";
 import { toast } from "sonner";
-import type { Page, PageSourceConflict } from "@/features/page";
+import {
+  UnconfirmedPageBody,
+  type Page,
+  type PageSourceConflict,
+} from "@/features/page";
 import {
   gitSaveErrorDescription,
   gitSaveErrorFromError,
@@ -377,7 +381,7 @@ for (const recovery of ["confirmed", "unknown", "new edit"] as const) {
           view.writer().scheduleAutoSave();
         }
         if (recovery === "unknown")
-          reply.reject({ kind: "operation_outcome_unknown" });
+          reply.reject({ class: "operation_outcome_unknown" });
         else reply.resolve();
         await flush;
         await view.writer().flushPendingSource();
@@ -391,6 +395,25 @@ for (const recovery of ["confirmed", "unknown", "new edit"] as const) {
         recovery === "unknown",
       );
       expect(view.writeBlocks.length).toBe(recovery === "unknown" ? 1 : 0);
+      if (recovery === "unknown") {
+        const unknown = view.writeBlocks[0];
+        if (!(unknown instanceof UnconfirmedPageBody))
+          throw new Error("Expected an unconfirmed body");
+        const readsBefore = view.reads();
+        view.disk.version = "v1";
+        expect(await unknown.check()).toBe(false);
+        view.disk.version = "v-other";
+        view.disk.body = "Changed elsewhere\n";
+        await view.reconcile();
+        expect(view.conflicts.filter(Boolean)).toEqual([]);
+        expect(await unknown.check()).toBe(false);
+        expect(useEditorStore.getState().hasUnsaved(SPACE, path)).toBe(true);
+        view.disk.body = "Diary edited\n";
+        expect(await unknown.check()).toBe(true);
+        expect(useEditorStore.getState().hasUnsaved(SPACE, path)).toBe(false);
+        expect(view.reads()).toBe(readsBefore + 3);
+        expect(view.writeAttempts).toEqual(expected);
+      }
     } finally {
       useEditorStore.getState().clearUnsaved(SPACE, path);
       await view.cleanup();

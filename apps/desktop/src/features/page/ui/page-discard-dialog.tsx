@@ -14,7 +14,10 @@ import type { RepositoryAccessPreflightController } from "@/features/git";
 import * as m from "@/paraglide/messages.js";
 
 import { pageSaveBlock, pageSaveBlockReason } from "../lib/save-block";
-import type { PageSourceConflict } from "../model/source-conflict";
+import type {
+  PageSourceConflict,
+  UnconfirmedPageBody,
+} from "../model/source-conflict";
 
 /** How the Page is left: a navigation away, or its Peek closed or expanded. */
 export type PageLeaveAction = "leave" | "close" | "expand";
@@ -39,7 +42,7 @@ export function PageDiscardDialog({
   confirmation: PageDiscardConfirmation | null;
   /** The Page file is gone outside this window. */
   gone: boolean;
-  persistenceError: string | null;
+  persistenceError: string | UnconfirmedPageBody | null;
   recovery: RepositoryAccessPreflightController;
   sourceConflict: PageSourceConflict | null;
   onResolve: (discard: boolean) => void;

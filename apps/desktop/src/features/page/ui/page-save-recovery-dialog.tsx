@@ -332,12 +332,16 @@ function PageSaveRecoveryContent({
     primary = (
       <Button
         type="button"
-        disabled={retryDisabled || pending === "retry"}
+        disabled={
+          (block.kind === "write" && retryDisabled) || pending === "retry"
+        }
         data-page-save-default
         onClick={onRetryWrite}
       >
         <PendingIcon pending={pending === "retry"} />
-        {m.page_surface_save_retry()}
+        {block.kind === "unknown"
+          ? m.page_save_check_outcome()
+          : m.page_surface_save_retry()}
       </Button>
     );
   }
@@ -345,7 +349,11 @@ function PageSaveRecoveryContent({
   return (
     <>
       <DialogHeader>
-        <DialogTitle>{m.page_save_dialog_title()}</DialogTitle>
+        <DialogTitle>
+          {block.kind === "unknown"
+            ? m.page_save_outcome_unknown()
+            : m.page_save_dialog_title()}
+        </DialogTitle>
         <DialogDescription>{description}</DialogDescription>
       </DialogHeader>
       {body}

@@ -22,7 +22,10 @@ import {
 } from "@/features/git";
 import * as m from "@/paraglide/messages.js";
 import type { PageGoneState } from "../model/source-gone";
-import type { PageSourceConflict } from "../model/source-conflict";
+import type {
+  PageSourceConflict,
+  UnconfirmedPageBody,
+} from "../model/source-conflict";
 import {
   PageDiscardDialog,
   type PageDiscardConfirmation,
@@ -50,7 +53,7 @@ interface PageSurfaceSessionContextValue {
   holdGoneSource: (owner: PageGoneSource) => void;
   /** Whether the session holds unsaved work of any participant. */
   holdsUnsavedWork: () => boolean;
-  persistenceError: string | null;
+  persistenceError: string | UnconfirmedPageBody | null;
   readOnly: boolean;
   recovery: ReturnType<typeof useRepositoryAccessPreflight>;
   /** Saves pending work before a non-leaving step; false while it is blocked. */

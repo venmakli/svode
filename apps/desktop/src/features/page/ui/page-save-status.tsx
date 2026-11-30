@@ -50,6 +50,10 @@ export function PageSaveStatus({
     [error, goneState, persistenceError, recovery, sourceConflict],
   );
   const reason = block ? pageSaveBlockReason(block) : null;
+  const statusLabel =
+    block?.kind === "unknown"
+      ? reason
+      : reason && m.page_save_blocked_label({ reason });
   const [open, setOpen] = useState(false);
   const [refusal, setRefusal] = useState({
     request: commitRefusalRequest,
@@ -100,7 +104,7 @@ export function PageSaveStatus({
           size="xs"
           className="-mr-1.5 h-5 px-1.5 text-warning hover:text-warning"
           aria-haspopup="dialog"
-          aria-label={m.page_save_blocked_label({ reason: reason ?? "" })}
+          aria-label={statusLabel ?? undefined}
           data-page-save-block={block.kind}
           onClick={() => {
             setRefusal((current) => ({ ...current, shown: false }));
@@ -108,13 +112,15 @@ export function PageSaveStatus({
           }}
         >
           <TriangleAlert data-icon="inline-start" />
-          {m.page_save_blocked()}
+          {block.kind === "unknown"
+            ? m.page_save_outcome_unknown()
+            : m.page_save_blocked()}
         </Button>
       ) : (
         children
       )}
       <span ref={statusRef} className="sr-only" role="status">
-        {reason ? m.page_save_blocked_label({ reason }) : ""}
+        {statusLabel}
       </span>
       <PageSaveRecoveryDialog
         block={block}

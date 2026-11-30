@@ -8,6 +8,7 @@ import * as m from "@/paraglide/messages.js";
 
 import {
   pageSourceErrorKind,
+  UnconfirmedPageBody,
   type PageSourceConflict,
 } from "../model/source-conflict";
 import type { PageGoneState } from "../model/source-gone";
@@ -95,7 +96,9 @@ export function usePagePersistence({
   const retryPersistenceRef = useRef<PendingPageRetry | null>(null);
   const restoreGoneSourceRef = useRef<() => Promise<void>>(async () => {});
   const persistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const [persistenceError, setPersistenceError] = useState<string | null>(null);
+  const [persistenceError, setPersistenceError] = useState<
+    string | UnconfirmedPageBody | null
+  >(null);
   const [sourceConflict, setSourceConflict] =
     useState<PageSourceConflict | null>(null);
   const goneSourceRef = useRef<PageGoneSource | null>(null);
@@ -187,6 +190,17 @@ export function usePagePersistence({
 
   const recoverWriteError = useCallback(
     async (error: unknown, retry: PagePersistenceFlush, body = false) => {
+      if (error instanceof UnconfirmedPageBody) {
+        writeBlockedRef.current = true;
+        retryPersistenceRef.current = {
+          run: async () => {
+            if (!(await error.check())) throw error;
+          },
+          kind: "body",
+        };
+        setPersistenceError(error);
+        return true;
+      }
       if (pageSourceErrorKind(error) === "source_busy") {
         if (body && sourceConflictRef.current) {
           if (retryPersistenceRef.current?.run === retry) clearWriteBlock();

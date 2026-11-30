@@ -5,6 +5,7 @@ import { act, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 
+import { UnconfirmedPageBody } from "../model/source-conflict";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 
 // Radix portals pick their layout effect when first imported, so the
@@ -208,6 +209,44 @@ domTest("a busy source is retried from the Dialog, which closes and returns to t
     await page.cleanup();
   }
 });
+
+domTest(
+  "the unconfirmed body indicator checks the source without replaying the write",
+  async () => {
+    const page = await renderPage("local", { renderRecovery: true });
+    try {
+      let reads = 0;
+      let writes = 0;
+      const unknown = new UnconfirmedPageBody(
+        "Diary.md",
+        async () => ++reads === 2,
+        {},
+      );
+      await act(async () => {
+        await page
+          .session()
+          .recoverSourceWriteError(unknown, async () => void writes++);
+        await settle();
+      });
+      expect(indicatorOf(page.dom)?.textContent).toBe("Save outcome unknown");
+      await openRecovery(page.dom);
+      expect(textOf(page.dom, "[role=dialog]")).toContain(
+        "The result is unknown.",
+      );
+      for (const confirmed of [false, true]) {
+        await act(async () => {
+          buttonWithText(page.dom, "Check").click();
+          await settle();
+        });
+        expect(indicatorOf(page.dom) === null).toBe(confirmed);
+      }
+      expect(reads).toBe(2);
+      expect(writes).toBe(0);
+    } finally {
+      await page.cleanup();
+    }
+  },
+);
 
 domTest("a failed autosave of the source is a save block retried from the Dialog", async () => {
   const page = await renderPage("local", { renderRecovery: true });

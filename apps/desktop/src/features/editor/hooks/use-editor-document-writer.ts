@@ -12,6 +12,7 @@ import {
   pageSourceErrorKind,
   setPageMerge,
   setPageMergeWrite,
+  UnconfirmedPageBody,
   type Page,
   type PageSourceConflict,
   type WritePageResult,
@@ -194,6 +195,7 @@ export function useEditorDocumentWriter({
   writesHeld,
 }: UseEditorDocumentWriterInput): UseEditorDocumentWriterResult {
   const sourceWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const unconfirmedBodyRef = useRef<UnconfirmedPageBody | null>(null);
   const pendingAutoSaveRef = useRef<Promise<void> | null>(null);
   const resolutionChainRef = useRef<Promise<void>>(Promise.resolve());
   const autoSavePausedRef = useRef(false);
@@ -248,6 +250,8 @@ export function useEditorDocumentWriter({
     ): Promise<WritePageResult | null> => {
       const write = async () => {
         if (!editor || !spacePath) return null;
+        if (unconfirmedBodyRef.current?.path === path)
+          throw unconfirmedBodyRef.current;
 
         // A Page with its frontmatter in conflict is written once every
         // disputed property and text block is decided, in one write of the
@@ -297,6 +301,7 @@ export function useEditorDocumentWriter({
             return null;
           }
         }
+        const cacheKey = currentCacheKeyRef.current;
         let result: WritePageResult;
         try {
           result = await retryWhileSourceBusy(() =>
@@ -310,6 +315,42 @@ export function useEditorDocumentWriter({
           );
         } catch (error) {
           if (merge) setPageMergeWrite(spacePath, path, { status: "idle" });
+          if (pageSourceErrorKind(error) === "operation_outcome_unknown") {
+            const unknown = new UnconfirmedPageBody(
+              path,
+              async () => {
+                const page = await readPage({ spacePath, path }).catch(
+                  () => null,
+                );
+                if (
+                  unconfirmedBodyRef.current !== unknown ||
+                  !page?.source_version ||
+                  page.source_version === sourceVersion ||
+                  page.body !== content
+                )
+                  return false;
+                setDocumentBaseline(baselineKey(path), {
+                  version: page.source_version,
+                  body,
+                });
+                unconfirmedBodyRef.current = null;
+                autoSavePausedRef.current = false;
+                if (merge) setPageMerge(spacePath, path, null);
+                if (
+                  currentCacheKeyRef.current === cacheKey &&
+                  bodyOf(path) === body
+                ) {
+                  clearUnsaved(spacePath, path);
+                  setCachedDocumentValue(spacePath, path, editor.children);
+                }
+                return true;
+              },
+              error,
+            );
+            unconfirmedBodyRef.current = unknown;
+            autoSavePausedRef.current = true;
+            throw unknown;
+          }
           throw error;
         }
 
@@ -334,7 +375,16 @@ export function useEditorDocumentWriter({
       );
       return result;
     },
-    [baselineKey, bodyOf, editor, ownNoncesRef, projectPath, spacePath],
+    [
+      baselineKey,
+      bodyOf,
+      clearUnsaved,
+      currentCacheKeyRef,
+      editor,
+      ownNoncesRef,
+      projectPath,
+      spacePath,
+    ],
   );
 
   /**
@@ -484,6 +534,8 @@ export function useEditorDocumentWriter({
       try {
         // While the file is gone only its return is news: a failed read of
         // the gone file is no conflict of the draft.
+        await sourceWriteChainRef.current;
+        if (unconfirmedBodyRef.current?.path === path) return;
         if (writesHeld?.()) await readPage({ spacePath, path });
         await sourceSync.reconcile(path, "external");
       } catch (error) {
@@ -650,6 +702,7 @@ export function useEditorDocumentWriter({
     }
     // Closes an open source conflict: its draft is what is discarded.
     sourceSync.dispose();
+    unconfirmedBodyRef.current = null;
     autoSavePausedRef.current = false;
   }, [
     cancelDebounce,
@@ -666,6 +719,7 @@ export function useEditorDocumentWriter({
     await sourceWriteChainRef.current;
     const path = currentPathRef.current;
     if (path && spacePath) clearUnsaved(spacePath, path);
+    unconfirmedBodyRef.current = null;
     sourceSync.dispose();
     autoSavePausedRef.current = false;
   }, [cancelDebounce, clearUnsaved, currentPathRef, sourceSync, spacePath]);

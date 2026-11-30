@@ -13,7 +13,21 @@ export interface PageSourceConflict {
   retryRead(): void;
 }
 
-export type PageSourceErrorKind = "source_busy" | "source_stale";
+/** A body write whose result can only be checked by reading its source. */
+export class UnconfirmedPageBody extends Error {
+  constructor(
+    readonly path: string,
+    readonly check: () => Promise<boolean>,
+    cause: unknown,
+  ) {
+    super("Page body write outcome unknown", { cause });
+  }
+}
+
+export type PageSourceErrorKind =
+  | "source_busy"
+  | "source_stale"
+  | "operation_outcome_unknown";
 
 export function pageSourceErrorKind(
   error: unknown,
@@ -23,6 +37,8 @@ export function pageSourceErrorKind(
       ? ((error as Error & { cause?: unknown }).cause ?? error)
       : error;
   if (!value || typeof value !== "object") return null;
+  if ("class" in value && value.class === "operation_outcome_unknown")
+    return "operation_outcome_unknown";
   const kind = (value as { kind?: unknown }).kind;
   return kind === "source_busy" || kind === "source_stale" ? kind : null;
 }

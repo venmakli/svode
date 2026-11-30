@@ -347,6 +347,8 @@
   "artifact_open_unsupported_description": "Svode распознал его тип, но пока не может открыть в этой версии.",
   "page_surface_save_intent": "Сохранить страницу",
   "page_surface_save_error": "Не удалось записать изменения — черновик остаётся открытым.",
+  "page_save_check_outcome": "Проверить",
+  "page_save_outcome_unknown": "Итог сохранения неизвестен",
   "page_surface_save_retry": "Повторить сохранение",
   "page_surface_save_busy": "Файл сейчас записывает другая операция Svode — повторите сохранение.",
   "page_save_blocked": "Не сохранено",
