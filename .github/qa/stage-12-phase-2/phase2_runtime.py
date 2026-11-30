@@ -11,6 +11,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import time
 import uuid
 
@@ -224,7 +225,19 @@ def main():
         expect(control("status")["outcome"], "not_running", "idle process is gone")
 
     def start():
-        return control("start", "--project", str(project))
+        try:
+            return control("start", "--project", str(project))
+        except Exception:
+            for path in (config, config / ".rt", socket_path):
+                if path.exists():
+                    info = path.stat()
+                    print(f"At failed start: {path} uid={info.st_uid} mode={info.st_mode & 0o777:o}",
+                          file=sys.stderr, flush=True)
+            detached_log = config / ".rt/demand.stderr"
+            if detached_log.is_file():
+                print("Detached runtime stderr:", detached_log.read_text(errors="replace"),
+                      file=sys.stderr, flush=True)
+            raise
 
     def assert_project(channel):
         page = channel.call(space(channel), "read_page", {"path": "README.md"})
