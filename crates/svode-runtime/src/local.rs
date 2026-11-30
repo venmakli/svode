@@ -199,11 +199,21 @@ impl LocalStartup {
 }
 
 pub async fn lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
+    startup_lock(config_dir, Duration::from_secs(20)).await
+}
+
+/// A running operation must not wait for a startup command that may be
+/// waiting for this runtime to retire.
+pub async fn try_lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
+    startup_lock(config_dir, Duration::ZERO).await
+}
+
+async fn startup_lock(config_dir: &Path, timeout: Duration) -> Result<LocalStartup, LocalError> {
     let config = config_dir.to_owned();
     tokio::task::spawn_blocking(move || {
         let dir = StateDir::open(&config)?;
         let lock = dir.lock_file("start", true)?;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + timeout;
         while !try_exclusive(&lock)? {
             if Instant::now() >= deadline {
                 return Err(LocalError::OwnershipBusy);

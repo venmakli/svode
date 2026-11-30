@@ -460,15 +460,34 @@ pub(super) fn record_opening(
     save_approvals(lock, config, Config::read(config)?, projects)
 }
 
+pub(super) fn record_selection(lock: &LocalStartup, runtime: &RuntimeHost, id: &str) -> Result<()> {
+    if installation_kind(&Layout::user()?) == Some(RuntimeKind::Standalone) {
+        let record = Config::read(runtime.config_dir())?;
+        save_approval_ids(lock, record, [id.to_owned()])?;
+    }
+    Ok(())
+}
+
 fn save_approvals(
     lock: &LocalStartup,
     config: &Path,
-    mut record: Config,
+    record: Config,
     projects: &[PathBuf],
 ) -> Result<()> {
+    let ids = projects
+        .iter()
+        .map(|path| registry::find_by_path(config, path).map(|entry| entry.id))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    save_approval_ids(lock, record, ids)
+}
+
+fn save_approval_ids(
+    lock: &LocalStartup,
+    mut record: Config,
+    ids: impl IntoIterator<Item = String>,
+) -> Result<()> {
     let before = record.projects.len();
-    for path in projects {
-        let id = registry::find_by_path(config, path)?.id;
+    for id in ids {
         if !record.projects.contains(&id) {
             record.projects.push(id);
         }

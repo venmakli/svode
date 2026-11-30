@@ -94,6 +94,7 @@ pub enum Capability {
     Projects,
     ProjectDetails,
     LocalProjectOpen,
+    ProjectSelection,
     OwnerIdentity,
     Lifecycle,
     Git,

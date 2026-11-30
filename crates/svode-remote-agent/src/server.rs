@@ -547,16 +547,26 @@ async fn serve(
                 let placement = placement.clone();
                 let runtime = runtime.clone();
                 let lifecycle = lifecycle.clone();
-                let access = permanent.then(|| access.clone());
+                let access = access.clone();
                 clients.spawn(async move {
                     let result = serve_channel_with_registry(
                         io,
                         &runtime,
                         &caller,
                         |subscriber, owner_device| {
-                            let registry = ClientPlacement::registry(placement.clone(), subscriber, lifecycle, access);
+                            let registry = ClientPlacement::registry(
+                                placement.clone(),
+                                subscriber,
+                                lifecycle,
+                                (permanent && owner_device.is_none()).then(|| access.clone()),
+                            );
                             match owner_device {
-                                Some(caller) => registry.with_owner_profile(runtime.clone(), caller),
+                                Some(caller) => registry
+                                    .with_owner_profile(runtime.clone(), caller)
+                                    .with_project_selection(runtime.clone(), move |selection| {
+                                        let access = access.clone();
+                                        async move { access.select(selection).await }
+                                    }),
                                 None => registry,
                             }
                         },

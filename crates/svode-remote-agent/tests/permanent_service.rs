@@ -13,16 +13,23 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
+use svode_core::runtime::identity::DeviceIdentity;
 use svode_install::{Layout, REMOTE_AGENT_BINARY, RuntimeKind, RuntimeRecord};
-use svode_runtime::RuntimeError;
 use svode_runtime::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, RequestAddress, SUPPORTED_GENERATIONS,
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
 use svode_runtime::lifecycle::{
-    BootStart, LifecycleStatus, RuntimeMode, STATUS_OPERATION, Supervisor,
+    BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
+    STATUS_OPERATION, Supervisor,
 };
 use svode_runtime::local::{self, LocalOwner, Placement};
+use svode_runtime::project_open::{
+    KnownProject, LIST_OPERATION, ProjectSelection, SELECT_OPERATION,
+};
+use svode_runtime::ssh_bridge::wait_for_ready;
+use svode_runtime::{Capability, RuntimeError};
+use tokio::io::{BufReader, join};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
@@ -81,7 +88,7 @@ impl Installation {
         }
     }
 
-    fn project(&self, name: &str) -> (PathBuf, ProjectAddress) {
+    fn project_folder(&self, name: &str) -> PathBuf {
         let project = self.home.path().join(name);
         scaffold::scaffold(&project, name, "", "", scaffold::Storage::Own).unwrap();
         assert!(
@@ -93,6 +100,11 @@ impl Installation {
                 .unwrap()
                 .success()
         );
+        project
+    }
+
+    fn project(&self, name: &str) -> (PathBuf, ProjectAddress) {
+        let project = self.project_folder(name);
         registry::add(&self.config, name, project.to_str().unwrap()).unwrap();
         (project, self.runtime.local_project_address(name.to_owned()))
     }
@@ -137,6 +149,71 @@ impl Installation {
             .stdout(Stdio::null())
             .spawn()
             .unwrap()
+    }
+
+    async fn serve_on_demand(&self) -> Child {
+        // Start the same runtime used by supervised demand launches.
+        let launch = local::lock_startup(&self.config).await.unwrap();
+        fs::write(
+            launch.directory().join("demand.json"),
+            serde_json::to_vec(&json!({
+                "paths": [],
+                "guarantees": Guarantees {
+                    mode: RuntimeMode::OnDemand,
+                    supervisor: Supervisor::Detached,
+                    last_logout: LoginSurvival::Unknown,
+                    boot_start: BootStart::NotStarted,
+                    condition: HostCondition::NoUserManager,
+                    action: OwnerAction::ConfigureSupervisor,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        drop(launch);
+        self.command()
+            .arg("--serve-on-demand")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    async fn connect_owner(&self) -> (ChannelClient, Child) {
+        let mut bridge = self
+            .command()
+            .args(["stdio-bridge", "--join-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(bridge.stdout.take().unwrap());
+        wait_for_ready(&mut output, Duration::from_secs(4))
+            .await
+            .unwrap();
+        let client_config = tempfile::tempdir().unwrap();
+        let client = RuntimeHost::open(client_config.path()).unwrap();
+        let owner = ChannelClient::connect_owner(
+            join(output, bridge.stdin.take().unwrap()),
+            ClientHello {
+                generations: SUPPORTED_GENERATIONS,
+                client_class: ClientClass::Desktop,
+                build: "project-selection-test".into(),
+            },
+            DeviceIdentity {
+                id: client.identity().owner().device_id,
+                name: "Owner device".into(),
+            },
+            Some(self.runtime.identity().machine.id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            owner
+                .hello()
+                .capabilities
+                .contains(&Capability::ProjectSelection)
+        );
+        (owner, bridge)
     }
 
     async fn connect(&self) -> ChannelClient {
@@ -191,6 +268,272 @@ async fn lifecycle(client: &ChannelClient) -> LifecycleStatus {
         .await
         .unwrap();
     serde_json::from_value(status).unwrap()
+}
+
+async fn known_projects(owner: &ChannelClient) -> Vec<KnownProject> {
+    let records = owner
+        .call(RequestAddress::Host, LIST_OPERATION, Map::new())
+        .await
+        .unwrap();
+    serde_json::from_value(records).unwrap()
+}
+
+async fn select(
+    owner: &ChannelClient,
+    selection: ProjectSelection,
+) -> Result<ProjectAddress, ChannelError> {
+    let params = serde_json::to_value(selection).unwrap();
+    owner
+        .call_keyed(
+            RequestAddress::Host,
+            SELECT_OPERATION,
+            params.as_object().unwrap().clone(),
+            owner.operation_key(),
+        )
+        .await
+        .map(|address| serde_json::from_value(address).unwrap())
+}
+
+#[tokio::test]
+async fn owner_selects_existing_projects_in_an_empty_on_demand_runtime() {
+    timeout(Duration::from_secs(35), async {
+        let installation = Installation::isolated(RuntimeKind::Standalone);
+        let mut process = installation.serve_on_demand().await;
+        let local = installation.connect().await;
+        let (owner, _bridge) = installation.connect_owner().await;
+        assert_eq!(lifecycle(&owner).await.guarantees.mode, RuntimeMode::OnDemand);
+        assert!(!local.hello().capabilities.contains(&Capability::ProjectSelection));
+        assert!(!owner.hello().capabilities.contains(&Capability::LocalProjectOpen));
+        assert!(matches!(
+            local.call(RequestAddress::Host, LIST_OPERATION, Map::new()).await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
+        assert!(known_projects(&owner).await.is_empty());
+        assert!(!registry::file(&installation.config).exists());
+
+        let (closed_path, closed) = installation.project("closed");
+        let records = known_projects(&owner).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].address, closed);
+        assert_eq!(
+            Path::new(&records[0].path).canonicalize().unwrap(),
+            closed_path.canonicalize().unwrap()
+        );
+        assert!(matches!(
+            project_name(&owner, &closed).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        let mut wrong_machine = closed.clone();
+        wrong_machine.machine_id = owner.hello().instance_id;
+        assert!(matches!(
+            select(&owner, ProjectSelection::Registered { address: wrong_machine }).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        assert!(matches!(
+            select(&owner, ProjectSelection::Path { path: PathBuf::from("relative") }).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        assert!(matches!(
+            owner.call(RequestAddress::Host, SELECT_OPERATION, Map::from_iter([
+                ("kind".into(), json!("registered")),
+                ("address".into(), json!(closed)),
+            ])).await,
+            Err(ChannelError::Operation(RuntimeError::OperationKeyRequired))
+        ));
+
+        let startup = local::lock_startup(&installation.config).await.unwrap();
+        let busy = timeout(Duration::from_secs(2), select(&owner, ProjectSelection::Registered { address: closed.clone() }))
+            .await
+            .expect("a remote open must release accepted work while startup is held");
+        assert!(matches!(
+            busy,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
+                if code == "project_runtime_ownership_unavailable"
+        ));
+        drop(startup);
+        assert_eq!(
+            select(&owner, ProjectSelection::Registered { address: closed.clone() }).await.unwrap(),
+            closed
+        );
+        assert_eq!(project_name(&local, &closed).await.unwrap(), "closed");
+
+        let (removed_path, removed) = installation.project("removed");
+        assert!(known_projects(&owner).await.iter().any(|record| record.address == removed));
+        registry::remove(&installation.config, &removed.project_id).unwrap();
+        assert!(matches!(
+            select(&owner, ProjectSelection::Registered { address: removed }).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "space_not_found"
+        ));
+        assert!(matches!(
+            registry::find_by_path(&installation.config, &removed_path),
+            Err(registry::RegistryError::NotRegistered)
+        ));
+        assert_eq!(installation.project_placement(&removed_path), None);
+
+        let (busy_path, busy_project) = installation.project("desktop-owned");
+        let embedded = LocalOwner::embedded(&installation.runtime).unwrap();
+        let _lease = embedded.claim_project(&busy_path).unwrap();
+        assert!(matches!(
+            select(&owner, ProjectSelection::Registered { address: busy_project }).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, evidence }))
+                if code == "project_runtime_owned" && evidence.as_str().is_some_and(|message| message.contains("Svode Desktop"))
+        ));
+
+        let (_, provisional) = installation.project("provisional");
+        let service_file = installation.config.join(".rt/service.json");
+        let before = fs::read(&service_file).unwrap();
+        fs::write(&service_file, "corrupt service configuration").unwrap();
+        assert!(matches!(
+            select(&owner, ProjectSelection::Registered { address: provisional.clone() }).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "storage"
+        ));
+        assert!(matches!(
+            project_name(&owner, &provisional).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        fs::write(service_file, before).unwrap();
+
+        let folder = installation.project_folder("new-to-registry");
+        let opened = select(&owner, ProjectSelection::Path { path: folder.clone() }).await.unwrap();
+        assert_eq!(opened.machine_id, closed.machine_id);
+        assert_eq!(registry::find_by_path(&installation.config, &folder).unwrap().id, opened.project_id);
+        assert_eq!(project_name(&owner, &opened).await.unwrap(), "new-to-registry");
+        let service = installation.control(&["service", "status"]).await;
+        assert_eq!(service["enabled"], false);
+        assert_eq!(service["projects"], json!([closed.project_id, opened.project_id]));
+
+        installation.control(&["stop"]).await;
+        assert!(process.wait().await.unwrap().success());
+    })
+    .await
+    .expect("owner selection completed within the test budget");
+}
+
+#[tokio::test]
+async fn owner_selection_persists_standalone_approvals_across_service_restart() {
+    timeout(Duration::from_secs(35), async {
+        let installation = Installation::isolated(RuntimeKind::Standalone);
+        let (_, registered) = installation.project("registered");
+        let path = installation.project_folder("from-path");
+        installation.seed(&[]).await;
+        let mut first = installation.serve();
+        let local = installation.connect().await;
+        let (owner, _bridge) = installation.connect_owner().await;
+        assert_eq!(
+            lifecycle(&owner).await.guarantees.mode,
+            RuntimeMode::Permanent
+        );
+        assert!(
+            local
+                .hello()
+                .capabilities
+                .contains(&Capability::LocalProjectOpen)
+        );
+        assert!(
+            !owner
+                .hello()
+                .capabilities
+                .contains(&Capability::LocalProjectOpen)
+        );
+        assert_eq!(known_projects(&owner).await[0].address, registered);
+        assert_eq!(
+            select(
+                &owner,
+                ProjectSelection::Registered {
+                    address: registered.clone()
+                }
+            )
+            .await
+            .unwrap(),
+            registered
+        );
+        let opened = select(&owner, ProjectSelection::Path { path: path.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            select(&owner, ProjectSelection::Path { path })
+                .await
+                .unwrap(),
+            opened
+        );
+        let service = installation.control(&["service", "status"]).await;
+        assert_eq!(service["enabled"], true);
+        assert_eq!(
+            service["projects"],
+            json!([registered.project_id, opened.project_id])
+        );
+        installation.control(&["stop"]).await;
+        assert!(first.wait().await.unwrap().success());
+
+        let mut restarted = installation.serve();
+        let client = installation.connect().await;
+        assert_ne!(client.hello().instance_id, local.hello().instance_id);
+        assert_eq!(
+            project_name(&client, &registered).await.unwrap(),
+            "registered"
+        );
+        assert_eq!(project_name(&client, &opened).await.unwrap(), "from-path");
+        installation.control(&["stop"]).await;
+        assert!(restarted.wait().await.unwrap().success());
+    })
+    .await
+    .expect("persistent owner selection completed within the test budget");
+}
+
+#[tokio::test]
+async fn owner_selection_on_desktop_installation_releases_only_transient_projects() {
+    timeout(Duration::from_secs(35), async {
+        let installation = Installation::isolated(RuntimeKind::Desktop);
+        let (approved_path, approved) = installation.project("approved");
+        let temporary_path = installation.project_folder("temporary");
+        installation.seed(&[&approved]).await;
+        let mut process = installation.serve();
+        let local = installation.connect().await;
+        let (owner, bridge) = installation.connect_owner().await;
+        assert_eq!(
+            select(
+                &owner,
+                ProjectSelection::Registered {
+                    address: approved.clone()
+                }
+            )
+            .await
+            .unwrap(),
+            approved
+        );
+        let temporary = select(
+            &owner,
+            ProjectSelection::Path {
+                path: temporary_path.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(project_name(&local, &temporary).await.unwrap(), "temporary");
+        assert_eq!(
+            installation.control(&["service", "status"]).await["projects"],
+            json!([approved.project_id])
+        );
+        drop(local);
+        drop(owner);
+        drop(bridge);
+        timeout(Duration::from_secs(9), async {
+            while installation.project_placement(&temporary_path).is_some() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the last client released its unapproved project");
+        assert_eq!(
+            installation.project_placement(&approved_path),
+            Some(Placement::Standalone)
+        );
+        assert!(registry::resolve_id(&installation.config, &temporary.project_id).is_ok());
+        installation.control(&["stop"]).await;
+        assert!(process.wait().await.unwrap().success());
+    })
+    .await
+    .expect("transient owner selection completed within the test budget");
 }
 
 #[tokio::test]
