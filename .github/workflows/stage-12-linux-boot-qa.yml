@@ -1,0 +1,95 @@
+name: Stage 12 phase 2 boot and archive QA
+
+on:
+  push:
+    branches:
+      - qa/stage-12-phase-2-linux-boot
+
+permissions:
+  contents: read
+
+jobs:
+  linux-boot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 38
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stage-12-linux-runtime-qa
+      - name: Prepare the x86_64 Linux guest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cloud-image-utils qemu-system-x86 qemu-utils libdbus-1-dev pkg-config
+          mkdir -p "$RUNNER_TEMP/stage12"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/stage12/jammy.img" \
+            https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img
+          qemu-img info "$RUNNER_TEMP/stage12/jammy.img"
+      - name: Build the standalone Linux archive
+        id: archive
+        run: |
+          cargo build --locked -p svode-cli -p svode-mcp -p svode-lfs -p svode-install -p svode-remote-agent
+          archive="$(node scripts/standalone-archive.mjs target/debug "$RUNNER_TEMP/standalone")"
+          printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+          cat "$archive.sha256.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-ci-linux-x86_64
+          path: ${{ runner.temp }}/standalone/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Observe login session and boot boundaries in the guest
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.archive }}
+        run: |
+          python3 -u .github/qa/stage-12-phase-2/boot_lifecycle.py \
+            "$RUNNER_TEMP/stage12" "$ARCHIVE" | tee "$RUNNER_TEMP/stage12/evidence.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: standalone-linux-boot-evidence
+          path: |
+            ${{ runner.temp }}/stage12/evidence.log
+            ${{ runner.temp }}/stage12/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  macos-standalone-archives:
+    name: Standalone archive (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Build and smoke-install the native archive
+        shell: bash
+        env:
+          STANDALONE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$STANDALONE_TARGET"
+          cargo build --locked --release -p svode-cli -p svode-mcp -p svode-lfs -p svode-install -p svode-remote-agent
+          archive="$(node scripts/standalone-archive.mjs target/release "$RUNNER_TEMP/standalone")"
+          node scripts/smoke-install.mjs "$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa-standalone-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/standalone/*.tar.gz
+            ${{ runner.temp }}/standalone/*.sha256.json
+          if-no-files-found: error
+          compression-level: 0
