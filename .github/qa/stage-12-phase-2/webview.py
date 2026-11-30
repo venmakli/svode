@@ -295,6 +295,27 @@ def main():
                 assert source.read_text() == changed
                 web.screenshot(evidence / "embedded.png")
                 print("PASS embedded control and no change in external repository", flush=True)
+
+                # Keep the original failing sequence above. Exercise the dirty
+                # document separately, after the restart and placement checks.
+                embedded_saved = embedded_page.read_text()
+                replacement = embedded_saved + "\nEmbedded external version\n"
+                change_file(embedded_page, replacement)
+                web.expected_editor_text("Embedded external version")
+                web.append(" Draft to keep")
+                if embedded_page.read_text() != replacement:
+                    raise AssertionError("Draft was already saved before the conflict fixture")
+                external_edit = replacement + "\nChanged while typing\n"
+                change_file(embedded_page, external_edit)
+                conflict = "//*[@data-page-save-block='conflict']"
+                web.find(conflict)
+                assert "Draft to keep" in web.editor_text()
+                assert embedded_page.read_text() == external_edit
+                web.click(conflict)
+                web.click("//*[@data-page-source-conflict-write]")
+                eventually("chosen draft on disk", lambda: "Draft to keep" in embedded_page.read_text())
+                assert "Changed while typing" not in embedded_page.read_text()
+                print("PASS embedded external reload and explicit save of the retained draft", flush=True)
             except BaseException:
                 if web:
                     try:
