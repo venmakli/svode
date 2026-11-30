@@ -90,6 +90,7 @@ async function harness(path: string, body: string, markerSize = 7) {
     body,
     version: "v1",
     readFails: false,
+    beforeRead: null as (() => Promise<void>) | null,
     dirty: false,
     /** What the next commits fail with; the written file stays uncommitted. */
     commitError: null as unknown,
@@ -127,6 +128,10 @@ async function harness(path: string, body: string, markerSize = 7) {
       reads += 1;
       if (disk.missing) throw `File not found: ${path}`;
       if (disk.readFails) throw new Error("Synthetic read failure");
+      if (disk.beforeRead)
+        return disk
+          .beforeRead()
+          .then(() => page(path, disk.body, disk.version));
       return page(path, disk.body, disk.version);
     }
     if (command.startsWith("git_commit_")) {
@@ -420,6 +425,78 @@ for (const recovery of ["confirmed", "unknown", "new edit"] as const) {
     }
   });
 }
+
+test("a confirmed read resumes autosave for a newer draft from the recovered version", async () => {
+  const path = "pages/newer-draft.md";
+  const view = await harness(path, "Diary\n");
+  try {
+    view.disk.afterWrite = async () => {
+      throw { class: "operation_outcome_unknown" };
+    };
+    appendToBlock(view.editor, "Diary", " first");
+    useEditorStore.getState().markUnsaved(SPACE, path);
+    await view.save();
+    const outcome = view.writeBlocks[0];
+    if (!(outcome instanceof UnconfirmedPageBody))
+      throw new Error("Expected an unknown body");
+    appendToBlock(view.editor, "Diary first", " second");
+    useEditorStore.getState().markUnsaved(SPACE, path);
+    view.writer().scheduleAutoSave();
+    await act(async () => {
+      await view.writer().flushPendingSource();
+    });
+    expect(view.writeAttempts).toHaveLength(1);
+    expect(await outcome.check()).toBe(true);
+    expect(view.writeAttempts).toHaveLength(1);
+    expect(useEditorStore.getState().hasUnsaved(SPACE, path)).toBe(true);
+    const edited = Promise.withResolvers<void>();
+    view.disk.afterWrite = async () => edited.resolve();
+    await act(async () => {
+      await edited.promise;
+      await view.writer().flushPendingSource();
+    });
+    expect(view.writeAttempts).toEqual([
+      { sourceVersion: "v1", content: "Diary first\n" },
+      { sourceVersion: "v2", content: "Diary first second\n" },
+    ]);
+    expect(useEditorStore.getState().hasUnsaved(SPACE, path)).toBe(false);
+    const reads = view.reads();
+    expect(await outcome.check()).toBe(false);
+    expect(view.reads()).toBe(reads);
+  } finally {
+    useEditorStore.getState().clearUnsaved(SPACE, path);
+    await view.cleanup();
+  }
+});
+
+test("a late outcome check cannot revive a dropped draft", async () => {
+  const path = "pages/dropped.md";
+  const view = await harness(path, "Diary\n");
+  try {
+    view.disk.afterWrite = async () => {
+      throw { class: "operation_outcome_unknown" };
+    };
+    appendToBlock(view.editor, "Diary", " edited");
+    useEditorStore.getState().markUnsaved(SPACE, path);
+    await view.save();
+    const outcome = view.writeBlocks[0];
+    if (!(outcome instanceof UnconfirmedPageBody))
+      throw new Error("Expected an unknown body");
+    const release = Promise.withResolvers<void>();
+    view.disk.beforeRead = () => release.promise;
+    const check = outcome.check();
+    await act(() => view.writer().dropPendingSource());
+    release.resolve();
+    expect(await check).toBe(false);
+    const reads = view.reads();
+    expect(await outcome.check()).toBe(false);
+    expect(view.reads()).toBe(reads);
+    expect(view.writer().hasPendingSource()).toBe(false);
+    expect(view.writeAttempts).toHaveLength(1);
+  } finally {
+    await view.cleanup();
+  }
+});
 
 function serialized(editor: PlateEditor) {
   return editor.getApi(MarkdownPlugin).markdown.serialize();

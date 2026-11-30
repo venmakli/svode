@@ -195,6 +195,7 @@ export function useEditorDocumentWriter({
   writesHeld,
 }: UseEditorDocumentWriterInput): UseEditorDocumentWriterResult {
   const sourceWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const scheduleActiveAutoSaveRef = useRef<(() => void) | null>(null);
   const unconfirmedBodyRef = useRef<UnconfirmedPageBody | null>(null);
   const pendingAutoSaveRef = useRef<Promise<void> | null>(null);
   const resolutionChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -319,11 +320,17 @@ export function useEditorDocumentWriter({
             const unknown = new UnconfirmedPageBody(
               path,
               async () => {
+                if (
+                  !scheduleActiveAutoSaveRef.current ||
+                  unconfirmedBodyRef.current !== unknown
+                )
+                  return false;
                 const page = await readPage({ spacePath, path }).catch(
                   () => null,
                 );
                 if (
                   unconfirmedBodyRef.current !== unknown ||
+                  currentCacheKeyRef.current !== cacheKey ||
                   !page?.source_version ||
                   page.source_version === sourceVersion ||
                   page.body !== content
@@ -336,12 +343,12 @@ export function useEditorDocumentWriter({
                 unconfirmedBodyRef.current = null;
                 autoSavePausedRef.current = false;
                 if (merge) setPageMerge(spacePath, path, null);
-                if (
-                  currentCacheKeyRef.current === cacheKey &&
-                  bodyOf(path) === body
-                ) {
+                if (bodyOf(path) === body) {
                   clearUnsaved(spacePath, path);
                   setCachedDocumentValue(spacePath, path, editor.children);
+                } else {
+                  // The check only read the source. A later edit still owns a save.
+                  scheduleActiveAutoSaveRef.current?.();
                 }
                 return true;
               },
@@ -617,10 +624,17 @@ export function useEditorDocumentWriter({
   const savePendingSource = useCallback(
     (debounced: boolean) => {
       const previous = pendingAutoSaveRef.current;
+      const cacheKey = currentCacheKeyRef.current;
       const save = async () => {
         await sourceWriteChainRef.current;
         const path = currentPathRef.current;
-        if (!path || autoSavePausedRef.current) return;
+        if (
+          !path ||
+          !scheduleActiveAutoSaveRef.current ||
+          currentCacheKeyRef.current !== cacheKey ||
+          autoSavePausedRef.current
+        )
+          return;
         if (
           (!previous && debounced) ||
           useEditorStore.getState().hasUnsaved(spacePath, path)
@@ -635,7 +649,7 @@ export function useEditorDocumentWriter({
           pendingAutoSaveRef.current = null;
       });
     },
-    [currentPathRef, persistLatestSource, spacePath],
+    [currentCacheKeyRef, currentPathRef, persistLatestSource, spacePath],
   );
 
   const scheduleAutoSave = useCallback(() => {
@@ -654,14 +668,25 @@ export function useEditorDocumentWriter({
       clearTimeout(bufferTimerRef.current);
       bufferTimerRef.current = null;
     }
+    const cacheKey = currentCacheKeyRef.current;
     isDebouncePendingRef.current = true;
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null;
+      if (
+        !scheduleActiveAutoSaveRef.current ||
+        currentCacheKeyRef.current !== cacheKey
+      )
+        return;
       void savePendingSource(true)
         .catch((err) => {
           console.error("Auto-save failed:", err);
         })
         .finally(() => {
+          if (
+            !scheduleActiveAutoSaveRef.current ||
+            currentCacheKeyRef.current !== cacheKey
+          )
+            return;
           bufferTimerRef.current = setTimeout(() => {
             bufferTimerRef.current = null;
             isDebouncePendingRef.current = false;
@@ -670,6 +695,7 @@ export function useEditorDocumentWriter({
     }, AUTOSAVE_DEBOUNCE_MS);
   }, [
     bufferTimerRef,
+    currentCacheKeyRef,
     currentPathRef,
     debounceTimerRef,
     isDebouncePendingRef,
@@ -677,6 +703,20 @@ export function useEditorDocumentWriter({
     readOnly,
     spacePath,
   ]);
+
+  useEffect(() => {
+    scheduleActiveAutoSaveRef.current = scheduleAutoSave;
+    return () => {
+      scheduleActiveAutoSaveRef.current = null;
+    };
+  }, [scheduleAutoSave]);
+
+  useEffect(
+    () => () => {
+      unconfirmedBodyRef.current = null;
+    },
+    [spacePath, currentDocument],
+  );
 
   const flushPendingSource = useCallback(async () => {
     const hasPendingDebounce = Boolean(debounceTimerRef.current);
