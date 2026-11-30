@@ -8,6 +8,11 @@ import type {
   SyncResultDto,
 } from "@/platform/git/git-types";
 import { invokeRuntime } from "./client";
+import {
+  getActiveCopySession,
+  isCurrentCopySession,
+  isRemoteCopyKey,
+} from "./copy-address";
 
 export type FileSignalName = "file:created" | "file:changed" | "file:deleted";
 
@@ -185,15 +190,18 @@ class RuntimeSignals {
 
   connect(): Promise<number> {
     if (this.connection) return this.connection;
-    const channel = new NativeChannel<RuntimeSignal>((signal) => {
-      for (const listener of this.listeners) {
-        try {
-          listener(signal);
-        } catch (error) {
-          console.error("Runtime signal handler failed:", error);
+    const channel = new NativeChannel<RuntimeSignal & { copySession?: number }>(
+      (signal) => {
+        if (!isCurrentCopySession(signal.copySession)) return;
+        for (const listener of this.listeners) {
+          try {
+            listener(signal);
+          } catch (error) {
+            console.error("Runtime signal handler failed:", error);
+          }
         }
-      }
-    });
+      },
+    );
     this.connection = invokeCommand<number>("runtime_request", {
       request: { type: "connect_signals" },
       channel,
@@ -219,16 +227,20 @@ class RuntimeSignals {
 
   async listenScoped(scope: SignalScope, listener: SignalListener) {
     const stop = await this.listen(listener);
+    const copySession =
+      scope.kind !== "host" && isRemoteCopyKey(scope.project)
+        ? getActiveCopySession()
+        : undefined;
     const key = JSON.stringify(
       scope.kind === "host"
         ? [scope.kind]
         : scope.kind === "project"
-          ? [scope.kind, scope.project]
-          : [scope.kind, scope.project, scope.space],
+          ? [scope.kind, scope.project, copySession]
+          : [scope.kind, scope.project, scope.space, copySession],
     );
     const interest = this.scopedInterests.get(key) ?? {
       count: 0,
-      ready: this.setSignalInterest(key, scope, true),
+      ready: this.setSignalInterest(key, scope, true, copySession),
     };
     interest.count += 1;
     this.scopedInterests.set(key, interest);
@@ -241,9 +253,11 @@ class RuntimeSignals {
       interest.count -= 1;
       if (interest.count > 0) return;
       this.scopedInterests.delete(key);
-      void this.setSignalInterest(key, scope, false).catch((error) => {
-        console.warn("Failed to release runtime signal interest:", error);
-      });
+      void this.setSignalInterest(key, scope, false, copySession).catch(
+        (error) => {
+          console.warn("Failed to release runtime signal interest:", error);
+        },
+      );
     };
     try {
       await interest.ready;
@@ -254,12 +268,19 @@ class RuntimeSignals {
     }
   }
 
-  private setSignalInterest(key: string, scope: SignalScope, enabled: boolean) {
+  private setSignalInterest(
+    key: string,
+    scope: SignalScope,
+    enabled: boolean,
+    copySession?: number,
+  ) {
     return this.queueInterestUpdate(this.scopeUpdates, key, async () => {
       const connectionId = await this.connect();
+      if (!isCurrentCopySession(copySession)) return;
       await invokeCommand<void>("runtime_request", {
         request: { type: "set_signal_interest", scope, enabled },
         connectionId,
+        ...(copySession === undefined ? {} : { copySession }),
       });
     });
   }
@@ -297,8 +318,12 @@ class RuntimeSignals {
   ): Promise<void> {
     const interest = this.interest(space);
     if (interest === before) return this.watchReady(space) ?? Promise.resolve();
+    const copySession = isRemoteCopyKey(space)
+      ? getActiveCopySession()
+      : undefined;
     return this.queueInterestUpdate(this.watchUpdates, space, async () => {
       const connectionId = await this.connect();
+      if (!isCurrentCopySession(copySession)) return;
       await invokeRuntime<void>(
         interest === undefined ? "unwatch_space" : "watch_space",
         interest === undefined ? { space } : { space, watchFiles: interest },
@@ -407,7 +432,6 @@ export function listenScopedSignal(
   return runtimeSignals().listenScoped(scope, listener);
 }
 
-
 export function listenRuntimeRefresh(
   handler: (refresh: RuntimeRefreshSignal["payload"]) => void,
 ): Promise<() => void> {
@@ -415,7 +439,6 @@ export function listenRuntimeRefresh(
     if (signal.name === "runtime:refresh") handler(signal.payload);
   });
 }
-
 
 export function listenRuntimeSpaceRefresh(
   spacePath: string,

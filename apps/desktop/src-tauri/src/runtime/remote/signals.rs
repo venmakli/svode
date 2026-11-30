@@ -95,8 +95,13 @@ impl RemoteProject {
     }
 
     pub(super) async fn unwatch_space(&self, path: &Path) -> Result<Value, RuntimeError> {
-        let path = self.root.join(self.relative(path)?);
-        let space = path.to_str().ok_or(RuntimeError::AddressDenied)?;
+        let local;
+        let space = if self.is_external() {
+            path.to_str().ok_or(RuntimeError::AddressDenied)?
+        } else {
+            local = self.root.join(self.relative(path)?);
+            local.to_str().ok_or(RuntimeError::AddressDenied)?
+        };
         let mut state = self.state.lock().await;
         if let Some((target, _)) = state.watches.remove(space)
             && let Some(client) = state.client.as_ref().filter(|client| !client.is_closed())
@@ -148,7 +153,10 @@ impl RemoteProject {
         tokio::spawn(async move {
             tokio::select! {
                 _ = stop.wait_for(|stopped| *stopped) => {},
-                _ = remote.relay_signals(move |signal| {
+                _ = remote.relay_signals(move |mut signal| {
+                    if let Some(session) = current.copy_session() {
+                        signal["copySession"] = json!(session);
+                    }
                     let routes = app.state::<RemoteRoutes>();
                     // A response from a window's retired route is never delivered.
                     routes.with_current(&label, &current, || {
@@ -213,6 +221,7 @@ impl RemoteProject {
         };
         if address == RequestAddress::Host && name == "git:repository-access-changed" {
             evidence["repositoryId"].as_str()?;
+            self.scope_repository(&mut evidence);
         } else if let Some(space) = self.space_path(&address) {
             evidence["space"] = json!(space);
         } else if address == self.project_target() {
@@ -223,6 +232,10 @@ impl RemoteProject {
                     if name == "space:added" {
                         let id = evidence["spaceId"].as_str()?;
                         evidence["spacePath"] = json!(self.spaces.lock().unwrap().get(id)?);
+                    }
+                    if self.is_external() {
+                        let id = evidence["spaceId"].as_str()?;
+                        evidence["spaceId"] = json!(super::space_key(&self.address, id));
                     }
                 }
                 _ => return None,

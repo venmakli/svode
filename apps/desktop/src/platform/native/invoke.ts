@@ -6,6 +6,8 @@ import {
   type InvokeOptions,
 } from "@tauri-apps/api/core";
 
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+
 export type { InvokeArgs, InvokeOptions };
 
 /** Ordered stream of messages from one command to its caller. */
@@ -22,5 +24,10 @@ export function invokeCommand<T>(
 export { invokeCommand as invoke };
 
 export function convertFileSrc(filePath: string, protocol?: string): string {
+  if (isRemoteCopyKey(filePath)) {
+    throw new Error(
+      "A project on another machine cannot use the local asset protocol",
+    );
+  }
   return tauriConvertFileSrc(filePath, protocol);
 }

@@ -10,7 +10,7 @@
 
 use std::future::Future;
 
-use tauri::ipc::{CommandArg, CommandItem, Invoke, InvokeError, IpcResponse};
+use tauri::ipc::{CommandArg, CommandItem, Invoke, InvokeBody, InvokeError, IpcResponse};
 use tauri::{Runtime, Webview};
 
 use crate::commands::space;
@@ -32,6 +32,14 @@ pub(crate) fn with_ordered_calls<R: Runtime>(
     commands: impl Fn(Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke| {
+        if let InvokeBody::Json(args) = invoke.message.payload()
+            && crate::runtime::copy_address::reject_native_call(invoke.message.command(), args)
+        {
+            invoke
+                .resolver
+                .reject(AppError::RuntimeCapabilityUnavailable);
+            return true;
+        }
         let ordered: fn(Invoke<R>) = match invoke.message.command() {
             terminal::commands::TERMINAL_WRITE => terminal::commands::terminal_write,
             space::SET_APP_LOCALE => space::set_app_locale,

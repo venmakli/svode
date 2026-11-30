@@ -1,4 +1,12 @@
 import { create } from "zustand";
+import {
+  changeActiveContentProject,
+  prepareActiveContentDeactivation,
+} from "@/features/artifact";
+import {
+  isRemoteCopyKey,
+  setActiveCopySession,
+} from "@/platform/runtime/copy-address";
 import { logTiming, nowMs } from "@/shared/lib/performance";
 import * as spaceActions from "../api/space-store-actions";
 import {
@@ -134,12 +142,29 @@ function syncMcpContext(
     return;
   }
 
+  if (isRemoteCopyKey(state.activeRootPath)) return;
+
   spaceActions
     .setActiveMcpContext({
       projectPath: state.activeRootPath,
       activeSpaceId,
     })
     .catch((err) => console.warn("mcp_set_active_context failed:", err));
+}
+
+let loadingSpaces = 0;
+let copySwitchPending = false;
+let localOpenings = 0;
+
+function retainActiveCopy(
+  projects: SpaceInfo[],
+  current: SpaceState,
+): SpaceInfo[] {
+  if (!isRemoteCopyKey(current.activeRootPath)) return projects;
+  const copy = current.rootSpaces.find(
+    (project) => project.id === current.activeRootId,
+  );
+  return copy ? upsertSpaceSnapshot(projects, copy) : projects;
 }
 
 const NO_LFS: LfsStatus = { state: "n/a", missing: null, unsent: null };
@@ -163,11 +188,11 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     set({ isLoadingRoots: true });
     try {
       const projects = await spaceActions.listRootSpaces();
-      set({ rootSpaces: projects, rootsLoaded: true });
+      set({ rootSpaces: retainActiveCopy(projects, get()), rootsLoaded: true });
       return projects;
     } catch (err) {
       console.error("Failed to load projects:", err);
-      set({ rootSpaces: [], rootsLoaded: true });
+      set({ rootSpaces: retainActiveCopy([], get()), rootsLoaded: true });
       return [];
     } finally {
       set({ isLoadingRoots: false });
@@ -179,21 +204,25 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   refreshRootSpaces: async () => {
     try {
       const projects = await spaceActions.listRootSpaces();
-      set({ rootSpaces: projects, rootsLoaded: true });
+      set({ rootSpaces: retainActiveCopy(projects, get()), rootsLoaded: true });
     } catch (err) {
       console.warn("Failed to read the project list again:", err);
     }
   },
 
   openRoot: (id) =>
-    enterRoot(id, () => spaceActions.openRootProject(id), { records: true }),
+    switchRoot(id, () => spaceActions.openRootProject(id), { records: true }),
 
   activateHomeRoot: (id, request) =>
     get().activeRootId === id
       ? Promise.resolve("opened")
-      : enterRoot(id, () => spaceActions.activateHomeRootProject(id, request), {
-          records: false,
-        }),
+      : switchRoot(
+          id,
+          () => spaceActions.activateHomeRootProject(id, request),
+          {
+            records: false,
+          },
+        ),
 
   openRootWindow: async (id: string) => {
     await spaceActions.openRootProjectWindow(id);
@@ -262,17 +291,21 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
 
   loadSpaces: async (rootPath: string) => {
     if (get().activeRootPath !== rootPath) return;
+    const request = ++loadingSpaces;
+    const isCurrent = () =>
+      get().activeRootPath === rootPath && request === loadingSpaces;
     set({ isLoadingSpaces: true });
     try {
       const spaces = await spaceActions.listChildSpaces(rootPath);
-      if (get().activeRootPath !== rootPath) return;
+      if (!isCurrent()) return;
       set({ spaces });
       syncMcpContext(get(), get().activeSpaceId);
     } catch (err) {
+      if (!isCurrent()) return;
       console.error("Failed to load spaces:", err);
-      if (get().activeRootPath === rootPath) set({ spaces: [] });
+      set({ spaces: [] });
     } finally {
-      if (get().activeRootPath === rootPath) set({ isLoadingSpaces: false });
+      if (isCurrent()) set({ isLoadingSpaces: false });
     }
   },
 
@@ -309,7 +342,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
       }
     };
 
-    if (space?.path && activeRootPath) {
+    if (space.path && activeRootPath && !isRemoteCopyKey(activeRootPath)) {
       spaceActions
         .ensureChildSpaceScaffold(activeRootPath, space.path)
         .catch((err) => console.warn("ensure_space_scaffold failed:", err))
@@ -318,7 +351,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
       validateTree();
     }
 
-    if (space?.path) {
+    if (space.path && !isRemoteCopyKey(space.path)) {
       spaceActions
         .ensureSpaceAssetsScope(space.path)
         .catch((err) => console.warn("ensure_assets_scope failed:", err));
@@ -446,6 +479,35 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   },
 }));
 
+async function switchRoot(
+  id: string,
+  enter: () => ReturnType<typeof spaceActions.openRootProject>,
+  options: { records: boolean },
+): Promise<RootEntryResult> {
+  const previous = useSpaceStore.getState().activeRootPath;
+  if (copySwitchPending) return "failed";
+  const changingCopy =
+    previous !== id && (isRemoteCopyKey(previous) || isRemoteCopyKey(id));
+  if (!changingCopy) {
+    localOpenings++;
+    try {
+      return await enterRoot(id, enter, options);
+    } finally {
+      localOpenings--;
+    }
+  }
+  if (localOpenings) return "failed";
+
+  copySwitchPending = true;
+  try {
+    if ((await prepareActiveContentDeactivation()) === "blocked")
+      return "failed";
+    return await enterRoot(id, enter, options);
+  } finally {
+    copySwitchPending = false;
+  }
+}
+
 /**
  * The window enters the project: a project of another window stays there,
  * the active project keeps its tree and content, another one replaces it.
@@ -461,21 +523,33 @@ async function enterRoot(
     const result = await enter();
     if (result.kind === "otherWindow") return "otherWindow";
     const { config, project } = result;
-    const projects = store.getState().rootsLoaded
-      ? store.getState().rootSpaces
-      : await store.getState().loadRootSpaces();
+    const remote = isRemoteCopyKey(project.path);
+    const previous = store.getState().activeRootPath;
+    const projects =
+      remote || store.getState().rootsLoaded
+        ? store.getState().rootSpaces
+        : await store.getState().loadRootSpaces();
+    const snapshots = upsertSpaceSnapshot(
+      projects.filter((entry) => !isRemoteCopyKey(entry.path)),
+      project,
+    );
+    setActiveCopySession(result.copySession);
     const leaveHome = records ? { explicitHome: false } : {};
     if (store.getState().activeRootId === id) {
       store.setState({
-        rootSpaces: upsertSpaceSnapshot(projects, project),
-        rootsLoaded: true,
+        rootSpaces: snapshots,
+        rootsLoaded: store.getState().rootsLoaded,
         ...leaveHome,
       });
       return "opened";
     }
+    if (remote || isRemoteCopyKey(previous)) {
+      changeActiveContentProject(previous, project.path);
+    }
+    loadingSpaces++;
     store.setState({
-      rootSpaces: upsertSpaceSnapshot(projects, project),
-      rootsLoaded: true,
+      rootSpaces: snapshots,
+      rootsLoaded: store.getState().rootsLoaded,
       activeRootId: id,
       activeRootName: config.name,
       activeRootIcon: config.icon,
@@ -483,6 +557,7 @@ async function enterRoot(
       activeRootLfs: NO_LFS,
       activeSpaceId: null,
       spaces: [],
+      isLoadingSpaces: false,
       ...createEmptyLoadedSpaceTreeState(),
       ...leaveHome,
     });
@@ -491,9 +566,11 @@ async function enterRoot(
     // Grant the webview access to this project's `.assets/` via the
     // Tauri asset protocol. Scope is per-app-session and the call is
     // idempotent — safe to repeat on every project open.
-    spaceActions
-      .ensureSpaceAssetsScope(project.path)
-      .catch((err) => console.warn("ensure_assets_scope failed:", err));
+    if (!remote) {
+      spaceActions
+        .ensureSpaceAssetsScope(project.path)
+        .catch((err) => console.warn("ensure_assets_scope failed:", err));
+    }
     await store.getState().loadTreeChildren(id);
     await store.getState().loadExpandedPaths(id);
     // A config that cannot be read lists no spaces until it reads again.

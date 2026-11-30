@@ -23,6 +23,7 @@ export {
   useRetargetActiveContent,
 } from "./hooks/use-artifact-selection";
 export {
+  changeActiveContentProject,
   inferArtifactSourceShape,
   normalizeArtifactTargetPath,
   selectedContentPath,

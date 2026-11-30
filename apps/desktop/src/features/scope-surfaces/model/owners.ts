@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { ScopeOwnerRef } from "./types";
 
 interface RegisteredSpaceOwnerInput {
@@ -33,8 +34,8 @@ export function createRegisteredSpaceOwner(
 ): ScopeOwnerRef {
   assertReadySpace(input.status);
   assertIdentifier(input.spaceId, "spaceId");
-  assertAbsolutePath(input.projectPath, "projectPath");
-  assertAbsolutePath(input.spacePath, "spacePath");
+  assertScopeAddress(input.projectPath, "projectPath");
+  assertScopeAddress(input.spacePath, "spacePath");
 
   return {
     ownerKey: `space:${input.spaceId}`,
@@ -60,8 +61,8 @@ export function createCollectionDirectoryOwner(
     throw new Error("Collection directory owners require a direct schema.yaml");
   }
   assertIdentifier(input.spaceId, "spaceId");
-  assertAbsolutePath(input.projectPath, "projectPath");
-  assertAbsolutePath(input.spacePath, "spacePath");
+  assertScopeAddress(input.projectPath, "projectPath");
+  assertScopeAddress(input.spacePath, "spacePath");
   const ownerPath = assertNormalizedOwnerPath(input.ownerPath);
   if (ownerPath === ".") {
     throw new Error(
@@ -89,8 +90,8 @@ export function createAppDirectoryOwner(
     throw new Error("App directory owners require a direct app.yaml");
   }
   assertIdentifier(input.spaceId, "spaceId");
-  assertAbsolutePath(input.projectPath, "projectPath");
-  assertAbsolutePath(input.spacePath, "spacePath");
+  assertScopeAddress(input.projectPath, "projectPath");
+  assertScopeAddress(input.spacePath, "spacePath");
   const ownerPath = assertNormalizedOwnerPath(input.ownerPath);
   if (ownerPath === ".") {
     throw new Error(
@@ -121,8 +122,8 @@ type PageOwnerInput = {
 export function createPageOwner(input: PageOwnerInput): ScopeOwnerRef {
   assertReadySpace(input.status);
   assertIdentifier(input.spaceId, "spaceId");
-  assertAbsolutePath(input.projectPath, "projectPath");
-  assertAbsolutePath(input.spacePath, "spacePath");
+  assertScopeAddress(input.projectPath, "projectPath");
+  assertScopeAddress(input.spacePath, "spacePath");
   const contentPath = assertNormalizedOwnerPath(input.contentPath);
   const ownerPath =
     input.form === "folder"
@@ -186,13 +187,16 @@ function assertIdentifier(value: string, name: string) {
   if (!value.trim()) throw new Error(`${name} must not be empty`);
 }
 
-function assertAbsolutePath(value: string, name: string) {
+function assertScopeAddress(value: string, name: string) {
+  if (isRemoteCopyKey(value)) return;
   const isAbsolute =
     value.startsWith("/") ||
     value.startsWith("\\\\") ||
     value.startsWith("//") ||
     /^[A-Za-z]:[\\/]/.test(value);
   if (!value || !isAbsolute) {
-    throw new Error(`${name} must be an absolute filesystem path`);
+    throw new Error(
+      `${name} must be an absolute filesystem path or an issued remote address`,
+    );
   }
 }

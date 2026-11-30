@@ -302,6 +302,30 @@ export const useArtifactSelectionStore = create<ArtifactSelectionState>(
   }),
 );
 
+// The active content of each opened copy can be restored after switching
+// away. Reveal requests and file movements belong to the old subscription.
+const projectContents = new Map<
+  string,
+  Pick<ArtifactSelectionState, "selection" | "openedFromSidebar">
+>();
+
+export function changeActiveContentProject(
+  previous: string | null,
+  next: string,
+) {
+  const { selection, openedFromSidebar } = useArtifactSelectionStore.getState();
+  if (previous) projectContents.set(previous, { selection, openedFromSidebar });
+  latestTransitionRequestKey = nextTransitionRequestKey++;
+  useArtifactSelectionStore.setState({
+    selection: null,
+    openedFromSidebar: false,
+    ...projectContents.get(next),
+    activeRevealRequest: null,
+    activePathRetarget: null,
+    transitionPending: false,
+  });
+}
+
 subscribeActiveContentDecision(() =>
   useArtifactSelectionStore.setState({ transitionPending: false }),
 );

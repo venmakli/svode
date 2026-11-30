@@ -204,7 +204,12 @@ export interface SpaceConfigDto {
 }
 
 export type EnterProjectResultDto =
-  | { kind: "opened"; config: SpaceConfigDto; project: SpaceInfoDto }
+  | {
+      kind: "opened";
+      config: SpaceConfigDto;
+      project: SpaceInfoDto;
+      copySession?: number;
+    }
   | { kind: "otherWindow" };
 
 /** What the window of a project does for an action started in another window. */

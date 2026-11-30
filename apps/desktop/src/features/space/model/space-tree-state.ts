@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   createTreeExpansionCoordinator,
   projectExpansionPaths,
@@ -428,8 +429,14 @@ export function createSpaceTreeState<T extends SpaceTreeStoreState>(
     )?.id;
   }
   const expansion = createTreeExpansionCoordinator({
-    read: spaceActions.getSpaceExpandedPaths,
-    write: spaceActions.saveSpaceExpandedPaths,
+    read: (scope) =>
+      isRemoteCopyKey(scope)
+        ? Promise.resolve([])
+        : spaceActions.getSpaceExpandedPaths(scope),
+    write: (scope, paths) =>
+      isRemoteCopyKey(scope)
+        ? Promise.resolve()
+        : spaceActions.saveSpaceExpandedPaths(scope, paths),
     project: (scope, paths) =>
       projectExpansionPaths(
         paths,

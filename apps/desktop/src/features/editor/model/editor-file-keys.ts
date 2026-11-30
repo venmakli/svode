@@ -1,3 +1,5 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+
 export function editorFileKey(
   scopePath: string | null | undefined,
   path: string,
@@ -14,11 +16,13 @@ export function editorFileKeysForClear(
   path: string,
 ): string[] {
   const key = editorFileKey(scopePath, path);
+  if (isRemoteCopyKey(scopePath)) return [key];
   const legacyKey = normalizeEditorDocumentPath(path);
   return key === legacyKey ? [key] : [key, legacyKey];
 }
 
 function normalizeEditorScopePath(path: string | null | undefined): string {
+  if (path && isRemoteCopyKey(path)) return path;
   return (path ?? "").replaceAll("\\", "/").replace(/\/+$/g, "");
 }
 

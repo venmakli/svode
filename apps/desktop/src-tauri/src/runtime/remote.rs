@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -21,15 +22,22 @@ use tokio::task::JoinHandle;
 use crate::AppError;
 use crate::project_runtime::ProjectClaim;
 
+use super::copy_address::{
+    has_remote_path_argument, is_remote_address, is_remote_key, project_key, space_key,
+};
 use super::identity::EmbeddedHost;
+use copy::CopySource;
 
 mod activity;
 mod client;
+pub(super) mod copy;
 mod signals;
 
 #[derive(Default)]
 pub(crate) struct RemoteRoutes {
     windows: Mutex<HashMap<String, Arc<RemoteProject>>>,
+    copies: Mutex<HashMap<String, CopySource>>,
+    copy_attempts: Mutex<HashMap<String, u64>>,
     // Window closure drops the connection, not the admission fence against
     // background work. Only an explicit open can select the embedded owner.
     separate: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -38,6 +46,9 @@ pub(crate) struct RemoteRoutes {
 impl RemoteRoutes {
     pub(super) fn may_route(&self, window: &str, params: &Value) -> bool {
         if self.windows.lock().unwrap().contains_key(window) {
+            return true;
+        }
+        if has_remote_path_argument(params) {
             return true;
         }
         let paths = self.separate.lock().unwrap();
@@ -90,6 +101,17 @@ impl RemoteRoutes {
             .retain(|root, canonical| root != path && canonical != path);
     }
 
+    pub(super) fn route_call(
+        &self,
+        window: &str,
+        operation: &str,
+        params: &Value,
+    ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
+        svode_runtime::inspect_operation(operation, params, |address, operation| {
+            self.for_call(window, &address, operation)
+        })?
+    }
+
     pub(super) fn for_call(
         &self,
         window: &str,
@@ -101,13 +123,19 @@ impl RemoteRoutes {
         if let Some(remote) = bound.filter(|remote| remote.matches(address, operation)) {
             return Ok(Some(remote.clone()));
         }
-        if self.separate_address(address) {
+        if is_remote_address(address)
+            || bound.is_some_and(|remote| remote.is_external() && !matches!(address, Address::Host))
+            || self.separate_address(address)
+        {
             return Err(RuntimeError::CapabilityUnavailable);
         }
         Ok(None)
     }
 
     pub(super) fn separate_address(&self, address: &Address<'_>) -> bool {
+        if is_remote_address(address) {
+            return true;
+        }
         let separate = |path: &str| self.separate(Path::new(path));
         match address {
             Address::Host => false,
@@ -150,7 +178,12 @@ impl RemoteRoutes {
         let mut windows = self.windows.lock().unwrap();
         let before = windows.len();
         windows.retain(|_, remote| {
-            if remote.address.project_id == project_id {
+            let bound_key = if remote.is_external() {
+                remote.root.to_str()
+            } else {
+                Some(remote.address.project_id.as_str())
+            };
+            if bound_key == Some(project_id) {
                 remote.close();
                 false
             } else {
@@ -253,13 +286,25 @@ struct Connected {
     sessions: HashMap<SessionKey, String>,
 }
 
+static NEXT_COPY_SESSION: AtomicU64 = AtomicU64::new(1);
+
+enum ProjectPlacement {
+    Local {
+        canonical: PathBuf,
+        identity: Arc<RuntimeHost>,
+        owner: LocalOwner,
+    },
+    External {
+        session: u64,
+        connector: copy::CopyConnector,
+    },
+}
+
 pub(crate) struct RemoteProject {
     /// The same paths that Desktop already issues in project and Space DTOs.
     root: PathBuf,
-    canonical: PathBuf,
     address: ProjectAddress,
-    identity: Arc<RuntimeHost>,
-    owner: LocalOwner,
+    placement: ProjectPlacement,
     stopped: watch::Sender<bool>,
     spaces: Mutex<HashMap<String, String>>,
     state: AsyncMutex<Connected>,
@@ -276,13 +321,44 @@ impl RemoteProject {
         Self {
             address: identity.local_project_address(entry.id.clone()),
             root,
-            canonical,
-            identity,
-            owner,
+            placement: ProjectPlacement::Local {
+                canonical,
+                identity,
+                owner,
+            },
             stopped: watch::channel(false).0,
             spaces: Mutex::default(),
             state: AsyncMutex::default(),
         }
+    }
+
+    fn external(source: CopySource) -> Self {
+        Self {
+            root: PathBuf::from(project_key(&source.address)),
+            address: source.address,
+            placement: ProjectPlacement::External {
+                session: NEXT_COPY_SESSION.fetch_add(1, Ordering::Relaxed),
+                connector: source.connect,
+            },
+            stopped: watch::channel(false).0,
+            spaces: Mutex::default(),
+            state: AsyncMutex::default(),
+        }
+    }
+
+    pub(crate) fn is_external(&self) -> bool {
+        self.copy_session().is_some()
+    }
+
+    pub(super) fn copy_session(&self) -> Option<u64> {
+        match &self.placement {
+            ProjectPlacement::External { session, .. } => Some(*session),
+            ProjectPlacement::Local { .. } => None,
+        }
+    }
+
+    pub(crate) fn root_key(&self) -> String {
+        self.root.to_string_lossy().into_owned()
     }
 
     fn close(&self) {
@@ -303,9 +379,12 @@ impl RemoteProject {
     }
 
     fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path, RuntimeError> {
+        let ProjectPlacement::Local { canonical, .. } = &self.placement else {
+            return Err(RuntimeError::AddressDenied);
+        };
         let path = path
             .strip_prefix(&self.root)
-            .or_else(|_| path.strip_prefix(&self.canonical))
+            .or_else(|_| path.strip_prefix(canonical))
             .map_err(|_| RuntimeError::AddressDenied)?;
         if path.components().any(|part| part == Component::ParentDir) {
             return Err(RuntimeError::AddressDenied);
@@ -314,10 +393,23 @@ impl RemoteProject {
     }
 
     fn contains(&self, path: &Path) -> bool {
+        if self.is_external() {
+            return self.is_root(path)
+                || path.to_str().is_some_and(|path| {
+                    self.spaces
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .any(|value| value == path)
+                });
+        }
         self.relative(path).is_ok()
     }
 
     fn is_root(&self, path: &Path) -> bool {
+        if self.is_external() {
+            return path.to_str() == self.root.to_str();
+        }
         self.relative(path)
             .is_ok_and(|relative| relative.as_os_str().is_empty())
     }
@@ -336,15 +428,26 @@ impl RemoteProject {
     }
 
     fn space_target(&self, path: &Path) -> Result<RequestAddress, RuntimeError> {
-        let relative = self.relative(path)?;
-        if relative.as_os_str().is_empty() {
+        if self.is_root(path) {
             return Ok(self.root_target());
         }
-        let path = self.root.join(relative);
+        let local;
+        let key = if self.is_external() {
+            path.to_str().ok_or(RuntimeError::AddressDenied)?
+        } else {
+            local = self.root.join(self.relative(path)?);
+            local.to_str().ok_or(RuntimeError::AddressDenied)?
+        };
         let spaces = self.spaces.lock().unwrap();
         let (id, _) = spaces
             .iter()
-            .find(|(_, local)| Path::new(local) == path)
+            .find(|(_, issued)| {
+                if self.is_external() {
+                    issued == &key
+                } else {
+                    Path::new(issued) == Path::new(key)
+                }
+            })
             .ok_or(RuntimeError::AddressDenied)?;
         Ok(RequestAddress::Space {
             project: self.address.clone(),
@@ -359,10 +462,17 @@ impl RemoteProject {
         let mut spaces = HashMap::new();
         for row in rows {
             let info = decode::<SpaceInfo>(row.clone())?;
-            let relative = self.relative(Path::new(&info.path))?;
-            let local = self.root.join(relative).to_string_lossy().into_owned();
-            row["path"] = json!(local);
-            spaces.insert(info.id, local);
+            let key = if self.is_external() {
+                space_key(&self.address, &info.id)
+            } else {
+                let relative = self.relative(Path::new(&info.path))?;
+                self.root.join(relative).to_string_lossy().into_owned()
+            };
+            row["path"] = json!(&key);
+            if self.is_external() {
+                row["id"] = json!(&key);
+            }
+            spaces.insert(info.id, key);
         }
         *self.spaces.lock().unwrap() = spaces;
         Ok(())
@@ -381,9 +491,13 @@ impl RemoteProject {
                 self.contains(Path::new(source)) || self.contains(Path::new(target))
             }
             Address::SpaceSet(spaces) => spaces.iter().any(|path| self.contains(Path::new(path))),
-            Address::ReleaseSpace(space) => {
-                space.is_some_and(|path| self.contains(Path::new(path)))
-            }
+            Address::ReleaseSpace(space) => space.is_some_and(|path| {
+                if self.is_external() {
+                    is_remote_key(path)
+                } else {
+                    self.contains(Path::new(path))
+                }
+            }),
         }
     }
 

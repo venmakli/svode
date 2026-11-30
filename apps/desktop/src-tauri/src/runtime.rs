@@ -42,6 +42,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Mcp,
 ];
 
+pub(crate) mod copy_address;
 mod git_transfer;
 pub(crate) mod identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -307,22 +308,48 @@ pub(crate) async fn runtime_request(
     request: Request,
     channel: Option<JavaScriptChannelId>,
     connection_id: Option<u64>,
+    copy_session: Option<u64>,
 ) -> Result<Response, RuntimeError> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = copy_session;
     let app = webview.app_handle();
     let label = webview.label();
     let window = webview.window();
     let window_label = window.label();
     let signals = app.state::<RuntimeSignals>();
-    let embedded = app.state::<identity::EmbeddedHost>();
-    let host = embedded.get().await?;
     let body = match request {
         Request::Call { operation, params } => {
+            if operation == "open_project"
+                && let Some(key) = params.get("id").and_then(serde_json::Value::as_str)
+                && copy_address::is_remote_key(key)
+            {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    let opened = remote::copy::open_copy(app, window_label, key).await?;
+                    let json = serde_json::to_string(&opened).map_err(|error| {
+                        RuntimeError::ResponseEncoding {
+                            message: error.to_string(),
+                        }
+                    })?;
+                    return Ok(Response::new(InvokeResponseBody::Json(json)));
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if matches!(operation.as_str(), "open_project" | "activate_home_project") {
+                app.state::<remote::RemoteRoutes>()
+                    .cancel_copy_opening(window_label);
+            }
             let stream = channel.map(|id| {
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(remote) = remote_call_route(app, window_label, &operation, &params)? {
+                if copy_session.is_some() && copy_session != remote.copy_session() {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
                 if matches!(operation.as_str(), "watch_space" | "unwatch_space")
                     && connection_id
                         .and_then(|id| signals.subscriber(label, id))
@@ -339,6 +366,11 @@ pub(crate) async fn runtime_request(
                 }
                 return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
             }
+            if copy_address::has_remote_path_argument(&params) {
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
+            let embedded = app.state::<identity::EmbeddedHost>();
+            let host = embedded.get().await?;
             svode_runtime::dispatch(
                 &host.embedded_connection(),
                 &LocalRuntime {
@@ -365,6 +397,9 @@ pub(crate) async fn runtime_request(
                 .window(window_label)
                 .filter(|remote| remote.matches_scope(&scope))
             {
+                if copy_session.is_some() && copy_session != remote.copy_session() {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
                 remote.set_interest(scope, enabled).await?;
                 return Ok(Response::new(InvokeResponseBody::Json("null".into())));
             }
@@ -375,7 +410,12 @@ pub(crate) async fn runtime_request(
             {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
+            if copy_address::is_remote_address(&scope.address()) {
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
             if enabled {
+                let embedded = app.state::<identity::EmbeddedHost>();
+                let host = embedded.get().await?;
                 LocalRuntime {
                     app,
                     host,
@@ -413,9 +453,7 @@ fn remote_call_route(
     if !routes.may_route(window, params) {
         return Ok(None);
     }
-    svode_runtime::inspect_operation(operation, params, |address, operation| {
-        routes.for_call(window, &address, operation)
-    })?
+    routes.route_call(window, operation, params)
 }
 
 #[cfg_attr(test, derive(Default))]

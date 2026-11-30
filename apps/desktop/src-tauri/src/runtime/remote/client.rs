@@ -17,7 +17,8 @@ use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, Run
 
 use crate::AppError;
 
-use super::{RemoteProject, channel_error, decode, remote_open_error};
+use super::{ProjectPlacement, RemoteProject, channel_error, decode, remote_open_error};
+use crate::runtime::copy_address::{related_key, space_key};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
@@ -34,8 +35,14 @@ impl RemoteProject {
     }
 
     async fn owner(&self) -> Result<OwnerIdentity, RuntimeError> {
-        let owner = self.owner.clone();
-        let path = self.canonical.clone();
+        let ProjectPlacement::Local {
+            canonical, owner, ..
+        } = &self.placement
+        else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        let owner = owner.clone();
+        let path = canonical.clone();
         let evidence = tokio::task::spawn_blocking(move || owner.project_owner(&path))
             .await
             .map_err(|_| RuntimeError::RuntimeUnavailable)?
@@ -57,38 +64,8 @@ impl RemoteProject {
         if let Some(client) = state.client.as_ref().filter(|client| !client.is_closed()) {
             return Ok(client.clone());
         }
-        let owner = self.owner().await?;
-        if expected.is_some_and(|expected| expected != owner) {
-            return Err(RuntimeError::RuntimeRestarted);
-        }
-        let client = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let socket = svode_runtime::local::connect(self.identity.config_dir())
-                .await
-                .map_err(|error| {
-                    tracing::debug!(%error, "separate runtime socket unavailable");
-                    RuntimeError::RuntimeUnavailable
-                })?;
-            ChannelClient::connect(
-                socket,
-                ClientHello {
-                    client_class: ClientClass::Desktop,
-                    build: env!("CARGO_PKG_VERSION").into(),
-                    generations: SUPPORTED_GENERATIONS,
-                },
-            )
-            .await
-            .map_err(channel_error)
-        })
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+        let (client, owner) = self.connect_channel(expected).await?;
         let hello = client.hello();
-        if hello.machine.id != self.address.machine_id
-            || hello.caller != self.identity.identity().owner()
-            || hello.projection != Projection::Interface
-            || hello.instance_id != owner.instance_id
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
         let project_target = self.project_target();
         if !hello.capabilities.contains(&Capability::ProjectDetails)
             || !hello.capabilities.contains(&Capability::Pages)
@@ -111,7 +88,9 @@ impl RemoteProject {
             .await
             .map_err(channel_error)?;
         self.install_spaces(&mut spaces)?;
-        if self.owner().await? != owner {
+        if let Some(owner) = owner
+            && self.owner().await? != owner
+        {
             return Err(RuntimeError::RuntimeRestarted);
         }
 
@@ -154,6 +133,79 @@ impl RemoteProject {
         let client = Arc::new(client);
         state.client = Some(client.clone());
         Ok(client)
+    }
+
+    async fn connect_channel(
+        &self,
+        expected: Option<OwnerIdentity>,
+    ) -> Result<(ChannelClient, Option<OwnerIdentity>), RuntimeError> {
+        let (client, owner) = match &self.placement {
+            ProjectPlacement::External { connector, .. } => ((connector)().await?, None),
+            ProjectPlacement::Local { identity, .. } => {
+                let owner = self.owner().await?;
+                if expected.is_some_and(|expected| expected != owner) {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
+                let client = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                    let socket = svode_runtime::local::connect(identity.config_dir())
+                        .await
+                        .map_err(|error| {
+                            tracing::debug!(%error, "separate runtime socket unavailable");
+                            RuntimeError::RuntimeUnavailable
+                        })?;
+                    ChannelClient::connect(
+                        socket,
+                        ClientHello {
+                            client_class: ClientClass::Desktop,
+                            build: env!("CARGO_PKG_VERSION").into(),
+                            generations: SUPPORTED_GENERATIONS,
+                        },
+                    )
+                    .await
+                    .map_err(channel_error)
+                })
+                .await
+                .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+                let hello = client.hello();
+                if hello.caller != identity.identity().owner()
+                    || hello.instance_id != owner.instance_id
+                {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                (client, Some(owner))
+            }
+        };
+        let hello = client.hello();
+        if hello.machine.id != self.address.machine_id || hello.projection != Projection::Interface
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok((client, owner))
+    }
+
+    pub(super) fn scope_repository(&self, value: &mut Value) {
+        if self.is_external()
+            && let Some(id) = value["repositoryId"].as_str()
+        {
+            value["repositoryId"] = json!(related_key(&self.address, "repository", id));
+        }
+    }
+
+    fn scope_page_result(&self, operation: &str, value: &mut Value) {
+        let (sources, key) = match operation {
+            "write_page_body" | "restore_page_file" => {
+                (value.get_mut("modified_sources"), "spaceId")
+            }
+            "get_backlinks" => (Some(value), "sourceSpaceId"),
+            _ => return,
+        };
+        if let Some(sources) = sources.and_then(Value::as_array_mut) {
+            for source in sources {
+                if let Some(id) = source[key].as_str() {
+                    source[key] = json!(space_key(&self.address, id));
+                }
+            }
+        }
     }
 
     fn target(&self, address: Address<'_>, scope: Scope) -> Result<RequestAddress, RuntimeError> {
@@ -292,6 +344,12 @@ impl RemoteProject {
                 self.require_client(&state, &client)?;
                 if operation == "list_spaces" {
                     self.install_spaces(&mut value)?;
+                }
+                if declaration.capability == Capability::RepositoryAccess {
+                    self.scope_repository(&mut value);
+                }
+                if self.is_external() && declaration.capability == Capability::Pages {
+                    self.scope_page_result(operation, &mut value);
                 }
                 value
             }

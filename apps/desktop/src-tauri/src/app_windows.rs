@@ -329,6 +329,10 @@ fn remember_last_view(app: &AppHandle) {
     let Some(view) = app.state::<AppWindowState>().view_to_remember() else {
         return;
     };
+    if matches!(&view, LastView::Project { project_id } if crate::runtime::copy_address::is_remote_key(project_id))
+    {
+        return;
+    }
     if let Err(error) = app_config_dir(app).and_then(|dir| Ok(registry::set_last_view(&dir, view)?))
     {
         tracing::warn!("failed to remember the last view: {error}");
@@ -638,6 +642,9 @@ fn stop_project_runtime(app: &AppHandle, project_id: &str) {
     if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>()
         && routes.release_project(project_id)
     {
+        return;
+    }
+    if crate::runtime::copy_address::is_remote_key(project_id) {
         return;
     }
     let Ok(config_dir) = app_config_dir(app) else {
