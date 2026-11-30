@@ -101,6 +101,21 @@ if [[ "$mode" == systemd ]]; then
     exit 77
   fi
 
+  # On a hosted runner a new user manager may inherit another account's
+  # D-Bus address. Check from a real user unit before testing svode's unit.
+  service_can_reach_manager() {
+    as_fixture systemd-run --user --quiet --wait --pipe \
+      /usr/bin/systemctl --user show-environment >/dev/null
+  }
+  if ! service_can_reach_manager; then
+    echo "User manager environment before fixture correction:"
+    as_fixture systemctl --user show-environment | grep -E '^(XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)=' || true
+    as_fixture systemctl --user set-environment \
+      "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
+    service_can_reach_manager
+    echo "Disposable user unit can reach its own systemd manager"
+  fi
+
   as_fixture /usr/bin/python3 "$staging/phase2_runtime.py" "$mode" \
     "$staging/install.sh" "$staging/standalone.tar.gz" "$digest" "$staging/agent.py"
 else
