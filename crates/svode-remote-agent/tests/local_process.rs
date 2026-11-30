@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "fixtures/acp.rs"]
+mod acp;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,10 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use svode_agents::activity::{SessionDelta, SessionSnapshot, TurnPhase};
-use svode_agents::custom::CustomAgentDefinition;
-use svode_agents::host::AgentSetupHost;
 use svode_agents::identity::SessionKey;
-use svode_core::agent_adapters::AgentAdapterKind;
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
 use svode_install::{
@@ -113,7 +113,12 @@ async fn exercise_process() {
     let other_address = register(&installation, &alias, "other", &embedded);
     let denied = register(&installation, &unserved, "unserved", &embedded);
     let release_turn = fixture.path().join("finish-turn");
-    let agent = fixture_agent(&installation, fixture.path(), &release_turn);
+    let agent = acp::install(
+        &installation.data,
+        installation.config(),
+        fixture.path(),
+        &release_turn,
+    );
 
     let projects = [project.as_path(), other.as_path()];
     let mut process = installation
@@ -324,7 +329,7 @@ async fn exercise_process() {
             space.clone(),
             "agent_runtime_start_session",
             request.clone(),
-            key,
+            key.clone(),
         )
         .await
         .unwrap();
@@ -559,31 +564,6 @@ async fn assert_project_signals(
     );
 }
 
-fn fixture_agent(installation: &Installation, directory: &Path, release_turn: &Path) -> String {
-    let fake = directory.join("test-acp");
-    svode_testkit::write_executable(&fake, include_str!("fixtures/agent.py")).unwrap();
-    let setup = AgentSetupHost::new(&installation.data, installation.config().to_owned());
-    for adapter in AgentAdapterKind::ALL {
-        setup.set_choice(adapter.as_str(), false).unwrap();
-    }
-    setup
-        .add_custom_agent(
-            CustomAgentDefinition {
-                name: "Process fixture".into(),
-                command: fake.to_str().unwrap().into(),
-                args: vec![release_turn.to_str().unwrap().into()],
-                env: Default::default(),
-            },
-            false,
-        )
-        .unwrap()
-        .0
-        .id
-        .agent_id()
-        .as_str()
-        .to_owned()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_process_keeps_work_after_the_last_client_and_stops_on_exact_confirmation() {
     timeout(Duration::from_secs(40), exercise_managed_process())
@@ -612,7 +592,12 @@ async fn exercise_managed_process() {
     assert!(!installation.config().join("runtime-identity.json").exists());
 
     let release = fixture.path().join("finish-turn");
-    let agent = fixture_agent(&installation, fixture.path(), &release);
+    let agent = acp::install(
+        &installation.data,
+        installation.config(),
+        fixture.path(),
+        &release,
+    );
     let root = RuntimeHost::open(installation.config()).unwrap();
     let registered = register(&installation, &project, "primary", &root);
     let launch = local::lock_startup(installation.config()).await.unwrap();
@@ -834,7 +819,7 @@ async fn exercise_installation_update() {
     let project = home.join("project");
     make_project(&project, "Updates", None);
     let release = home.join("finish-turn");
-    let agent = fixture_agent(&installation, home, &release);
+    let agent = acp::install(&installation.data, installation.config(), home, &release);
     let host = RuntimeHost::open(installation.config()).unwrap();
     let registered = register(&installation, &project, "update-project", &host);
     install_standalone(&layout, &archive("first", true), "1.0.0").unwrap();
@@ -968,14 +953,16 @@ async fn connect(installation: &Installation, process: &mut Child) -> ChannelCli
                     client_class: ClientClass::Desktop,
                     build: "integration-test".into(),
                 };
-                match timeout(Duration::from_secs(1), ChannelClient::connect(io, hello)).await {
+                // The installation journal can record a rollback before the
+                // restored process has taken over the listener.
+                match timeout(
+                    Duration::from_millis(650),
+                    ChannelClient::connect(io, hello),
+                )
+                .await
+                {
                     Ok(Ok(client)) => return client,
                     Ok(Err(ChannelError::Closed)) | Err(_) => {}
-                    Ok(Err(ChannelError::Frame(svode_runtime::framing::FrameError::Io(error))))
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-                        ) => {}
                     Ok(Err(error)) => panic!("runtime handshake failed: {error}"),
                 }
             }

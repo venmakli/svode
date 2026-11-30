@@ -59,6 +59,7 @@ pub enum HostCondition {
     GraphicalSession,
     BackgroundSession,
     NoUserManager,
+    UserManagerUnavailable,
     ForegroundProcess,
 }
 

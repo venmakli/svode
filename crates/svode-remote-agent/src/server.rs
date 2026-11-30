@@ -1,6 +1,8 @@
+mod access;
 mod connection;
 mod launch;
 mod project_host;
+mod service;
 mod update;
 
 use std::ffi::OsString;
@@ -21,7 +23,7 @@ use svode_runtime::channel::{
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
 use svode_runtime::lifecycle::{
-    Lifecycle, LifecycleStatus, STATUS_OPERATION, STOP_OPERATION, StopOutcome,
+    Lifecycle, LifecycleStatus, RuntimeMode, STATUS_OPERATION, STOP_OPERATION, StopOutcome,
 };
 use svode_runtime::local::{
     self, LocalError, LocalListener, LocalStart, ProjectLease, lock_startup, start_or_connect,
@@ -29,6 +31,7 @@ use svode_runtime::local::{
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
+use access::ProjectAccess;
 use connection::ClientPlacement;
 use project_host::ProjectPlacement;
 
@@ -50,6 +53,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
   svode-remote-agent status
   svode-remote-agent stop [--confirm <token>]
   svode-remote-agent update [--confirm <token>]
+  svode-remote-agent service enable [--project <folder> ...] [--confirm <token>]
+  svode-remote-agent service status
+  svode-remote-agent service disable [--confirm <token>]
   svode-remote-agent --project <folder> [--project <folder> ...]
   svode-remote-agent --version"
         ),
@@ -75,6 +81,7 @@ async fn run_installation(
     let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
     let command = args.peek().and_then(|value| value.to_str());
     match command {
+        Some("service") => return service::control(&config, args.skip(1)).await,
         Some("status") => {
             if args.count() != 1 {
                 return Err("status takes no arguments".into());
@@ -83,7 +90,14 @@ async fn run_installation(
                 Some(client) => Some(status(&client).await?),
                 None => None,
             };
-            print_json(&update::inspect(lifecycle.as_ref())?)?;
+            let mut report = update::inspect(lifecycle.as_ref())?;
+            if lifecycle.is_none() {
+                let record = service::Config::read(&config)?;
+                if record.enabled() {
+                    report["guarantees"] = json!(record.configured_guarantees().await?);
+                }
+            }
+            print_json(&report)?;
         }
         Some("update") => {
             let args = args.skip(1).collect::<Vec<_>>();
@@ -111,16 +125,7 @@ async fn run_installation(
                 print_json(&json!({ "outcome": "not_running" }))?;
                 return Ok(ExitCode::SUCCESS);
             };
-            let reply = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                client.call(
-                    RequestAddress::Host,
-                    STOP_OPERATION,
-                    Map::from_iter([("confirmation".into(), json!(confirmation))]),
-                ),
-            )
-            .await??;
-            let outcome: StopOutcome = serde_json::from_value(reply)?;
+            let outcome = request_stop(&client, confirmation).await?;
             print_json(&outcome)?;
             return Ok(match outcome {
                 StopOutcome::Stopping => ExitCode::SUCCESS,
@@ -144,8 +149,19 @@ async fn run_installation(
         }
         _ => {
             let data = device::data_dir().ok_or("No Svode data directory is available")?;
+            let permanent = command == Some(launch::PERMANENT_ARGUMENT);
             let managed = command == Some(launch::MANAGED_ARGUMENT);
-            let spec = if managed {
+            let spec = if permanent {
+                if args.count() != 1 {
+                    return Err("Invalid permanent server arguments".into());
+                }
+                let record = service::Config::read(&config)?;
+                if !record.enabled() {
+                    service::refuse_disabled_handoff(restart.is_some())?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                service::spec(&config, record).await?
+            } else if managed {
                 if args.count() != 1 {
                     return Err("Invalid managed server arguments".into());
                 }
@@ -168,6 +184,9 @@ async fn run_installation(
                 LocalStart::Connected(io) => {
                     if restart.is_some() {
                         return Err("Another Svode runtime claimed the replacement endpoint".into());
+                    }
+                    if permanent {
+                        return Err("A different runtime is already running".into());
                     }
                     let client =
                         tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello()))
@@ -227,35 +246,44 @@ async fn join(config: &Path) -> Result<Option<ChannelClient>> {
 
 async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, bool)> {
     let runtime = RuntimeHost::open(config)?;
-    let _launch_lock = lock_startup(config).await?;
+    let launch_lock = lock_startup(config).await?;
     if let Some(client) = join(config).await? {
-        verify_projects(&client, &runtime, &paths).await?;
+        open_requested_projects(&client, &runtime, &paths).await?;
+        service::record_opening(&launch_lock, &runtime, &paths)?;
         return Ok((client, false));
     }
-    Layout::user()?.apply_idle_update()?;
-    if Layout::user()?
+    let layout = Layout::user()?;
+    layout.apply_idle_update()?;
+    if layout
         .install_status()?
         .pending
         .is_some_and(|pending| pending.restarting)
     {
         let client = tokio::time::timeout(START_TIMEOUT, async {
             loop {
-                if let Some(client) = join(config).await? {
-                    let report = status(&client).await?;
-                    if !report.stopping {
-                        verify_projects(&client, &runtime, &paths).await?;
-                        return Ok::<_, Box<dyn std::error::Error>>(client);
-                    }
+                if let Some(client) = join(config).await?
+                    && !status(&client).await?.stopping
+                {
+                    open_requested_projects(&client, &runtime, &paths).await?;
+                    return Ok::<_, Box<dyn std::error::Error>>(client);
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
         .map_err(|_| "The installed runtime is still restarting. Read status before retrying.")??;
+        service::record_opening(&launch_lock, &runtime, &paths)?;
         return Ok((client, false));
     }
+    let registered_service = service::Config::read(config)?;
+    if registered_service.enabled() {
+        let client = service::start_registered(&launch_lock, &runtime, &registered_service).await?;
+        service::open_projects(&client, &runtime, &paths).await?;
+        service::record_opening(&launch_lock, &runtime, &paths)?;
+        return Ok((client, true));
+    }
     launch::start(
-        &_launch_lock,
+        &launch_lock,
         &runtime.identity().machine.id.to_string(),
         paths.clone(),
     )
@@ -271,7 +299,23 @@ async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, boo
     })
     .await
     .map_err(|_| "The user runtime did not become ready. Check the service logs.")??;
+    service::record_opening(&launch_lock, &runtime, &paths)?;
     Ok((client, true))
+}
+
+async fn open_requested_projects(
+    client: &ChannelClient,
+    runtime: &RuntimeHost,
+    paths: &[PathBuf],
+) -> Result<()> {
+    let running = status(client).await?;
+    if running.stopping {
+        return Err("The runtime is stopping. Retry the explicit start after it exits.".into());
+    }
+    if running.guarantees.mode == RuntimeMode::Permanent {
+        return service::open_projects(client, runtime, paths).await;
+    }
+    verify_projects(client, runtime, paths).await
 }
 
 async fn verify_projects(
@@ -313,6 +357,19 @@ async fn status(client: &ChannelClient) -> Result<LifecycleStatus> {
     )
     .await??;
     Ok(serde_json::from_value(value)?)
+}
+
+async fn request_stop(client: &ChannelClient, confirmation: Option<String>) -> Result<StopOutcome> {
+    let reply = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        client.call(
+            RequestAddress::Host,
+            STOP_OPERATION,
+            Map::from_iter([("confirmation".into(), json!(confirmation))]),
+        ),
+    )
+    .await??;
+    Ok(serde_json::from_value(reply)?)
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
@@ -365,28 +422,59 @@ async fn serve(
     let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
     let mut terminated = signal(SignalKind::terminate())?;
     let mut interrupted = signal(SignalKind::interrupt())?;
-    let claims = claim(&listener, spec.paths)?;
-    // Validate all existing registrations before preparing stores or registering
-    // a missing project. Ambiguous aliases must not create a second address.
-    let missing = claims
-        .iter()
-        .filter_map(
-            |(path, _)| match registry::find_by_path(runtime.config_dir(), path) {
-                Ok(_) => None,
-                Err(registry::RegistryError::NotRegistered) => Some(Ok(path)),
-                Err(error) => Some(Err(error)),
-            },
-        )
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for path in missing {
-        registry::register(runtime.config_dir(), path)?;
-    }
+    let permanent = spec.guarantees.mode == RuntimeMode::Permanent;
     let placement = ProjectPlacement::new(runtime.clone(), &data);
-    for (path, claim) in claims {
-        placement
-            .projects()
-            .open_claimed_project(&placement, &path, claim)
-            .await?;
+    let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
+    if permanent {
+        let current = service::Config::read(runtime.config_dir())?;
+        if !current.enabled() {
+            return service::refuse_disabled_handoff(restart.is_some());
+        }
+        for path in spec.paths {
+            let opened = async {
+                let claim = listener.owner().claim_project(&path)?;
+                // Recheck the registry. Approval came from an existing
+                // entry and must never be used to recreate a missing one.
+                let entry = registry::find_by_path(runtime.config_dir(), &path)?;
+                if !current.projects.contains(&entry.id) {
+                    return Err("Project is not approved for service".into());
+                }
+                access.open_claimed(&path, claim).await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }
+            .await;
+            if let Err(error) = opened {
+                if restart.is_some() {
+                    placement.shutdown().await;
+                    return Err(error);
+                }
+                tracing::warn!(path = %path.display(), %error, "Service project could not be opened");
+            }
+        }
+    } else {
+        let claims = claim(&listener, spec.paths)?;
+        // Validate all existing registrations before preparing stores or registering
+        // a missing project. Ambiguous aliases must not create a second address.
+        let missing = claims
+            .iter()
+            .filter_map(
+                |(path, _)| match registry::find_by_path(runtime.config_dir(), path) {
+                    Ok(_) => None,
+                    Err(registry::RegistryError::NotRegistered) => Some(Ok(path)),
+                    Err(error) => Some(Err(error)),
+                },
+            )
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for path in missing {
+            registry::register(runtime.config_dir(), path)?;
+        }
+        for (path, claim) in claims {
+            access.open_claimed(&path, claim).await?;
+        }
+    }
+    if permanent && !service::Config::read(runtime.config_dir())?.enabled() {
+        placement.shutdown().await;
+        return service::refuse_disabled_handoff(restart.is_some());
     }
     placement.follow_agents();
     if let Some(handoff) = restart.as_ref() {
@@ -398,6 +486,7 @@ async fn serve(
     let mut update_check = tokio::time::interval(Duration::from_millis(250));
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut replacement = None;
+
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
     let result = loop {
@@ -407,6 +496,20 @@ async fn serve(
             _ = interrupted.recv() => break Ok(()),
             _ = lifecycle.until_shutdown() => break Ok(()),
             _ = update_check.tick(), if installed.is_some() => {
+                if permanent {
+                    match service::Config::read(runtime.config_dir()) {
+                        Ok(record) if !record.enabled() => {
+                            // A concurrent disable may arrive between the handoff check
+                            // and listener startup. Close only once the inventory is idle.
+                            if lifecycle.stop_if_idle() {
+                                break Ok(());
+                            }
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, "Could not check the service registration"),
+                    }
+                }
                 if let Some(installed) = &installed {
                     match installed.reserve(&lifecycle) {
                         Ok(Some(id)) => {
@@ -432,12 +535,13 @@ async fn serve(
                 let placement = placement.clone();
                 let runtime = runtime.clone();
                 let lifecycle = lifecycle.clone();
+                let access = permanent.then(|| access.clone());
                 clients.spawn(async move {
                     let result = serve_channel_with_registry(
                         io,
                         &runtime,
                         &caller,
-                        |subscriber| ClientPlacement::registry(placement.clone(), subscriber, lifecycle),
+                        |subscriber| ClientPlacement::registry(placement.clone(), subscriber, lifecycle, access),
                         BUILD,
                         |_, _, registration| placement.serves(Path::new(&registration.path)),
                         ChannelResources {
@@ -451,15 +555,22 @@ async fn serve(
                     }
                 });
             }
-            _ = &mut idle, if managed && clients.is_empty() => {
-                let retired = match &mut installed {
-                    Some(installed) => installed.idle_exit(&lifecycle),
-                    None => Ok(lifecycle.stop_if_idle()),
-                };
-                match retired {
-                    Ok(true) => break Ok(()),
-                    Err(error) => break Err(error),
-                    Ok(false) => idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE),
+            _ = &mut idle, if (managed || permanent) && clients.is_empty() => {
+                if permanent {
+                    if lifecycle.status().work.is_empty() && let Err(error) = access.reap().await {
+                        tracing::warn!(%error, "Could not release idle local projects");
+                    }
+                    idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
+                } else {
+                    let retired = match &mut installed {
+                        Some(installed) => installed.idle_exit(&lifecycle),
+                        None => Ok(lifecycle.stop_if_idle()),
+                    };
+                    match retired {
+                        Ok(true) => break Ok(()),
+                        Err(error) => break Err(error),
+                        Ok(false) => idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE),
+                    }
                 }
             },
         }

@@ -1,7 +1,12 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::Manager;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(super) use macos::Manager;
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -22,6 +27,7 @@ use tokio::process::Command;
 use super::Result;
 
 pub(super) const MANAGED_ARGUMENT: &str = "--serve-on-demand";
+pub(super) const PERMANENT_ARGUMENT: &str = "--serve-permanent";
 pub(super) const SPEC_FILE: &str = "demand.json";
 
 #[derive(Deserialize, Serialize)]
@@ -64,10 +70,7 @@ pub(super) async fn start(
     let environment = launch_environment();
     let binary = super::update::supervisor_executable(std::env::current_exe()?);
     let directory = lock.directory();
-    #[cfg(target_os = "linux")]
-    let manager = linux::Manager::detect().await?;
-    #[cfg(target_os = "macos")]
-    let manager = macos::Manager::detect().await?;
+    let manager = Manager::detect().await?;
     let spec = LaunchSpec {
         paths,
         guarantees: manager.guarantees(),
@@ -91,7 +94,7 @@ pub(super) fn read_spec(config: &Path) -> Result<LaunchSpec> {
     Ok(spec)
 }
 
-fn launch_environment() -> Vec<(&'static str, OsString)> {
+pub(super) fn launch_environment() -> Vec<(&'static str, OsString)> {
     [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -112,7 +115,10 @@ fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn replace_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let temporary = path.with_extension("next");
     let _ = fs::remove_file(&temporary);
     let result = (|| {

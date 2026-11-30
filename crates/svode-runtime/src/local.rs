@@ -172,6 +172,20 @@ pub async fn connect(config_dir: &Path) -> Result<UnixStream, LocalError> {
     dir.connect().await
 }
 
+/// Checks the server election lease, including startup and shutdown when a
+/// listener may be bound but cannot answer a handshake.
+pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
+    let config = config_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        match StateDir::existing(&config).and_then(|dir| dir.lock_file("d", false)) {
+            Ok(lease) => Ok(!try_exclusive(&lease)?),
+            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
+    .await?
+}
+
 /// Serializes explicit launch requests and their manager configuration.
 pub struct LocalStartup {
     _lock: File,

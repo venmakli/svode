@@ -33,7 +33,7 @@ use svode_runtime::{
 };
 use tokio::runtime::Handle;
 
-use super::project_host::ProjectPlacement;
+use super::{access::ProjectAccess, project_host::ProjectPlacement};
 
 pub(super) struct ClientPlacement {
     placement: ProjectPlacement,
@@ -47,6 +47,7 @@ impl ClientPlacement {
         placement: ProjectPlacement,
         subscriber: Option<Arc<SignalSubscriber>>,
         lifecycle: Lifecycle,
+        local_access: Option<ProjectAccess>,
     ) -> ChannelRegistry {
         let client = placement.agents().open_client();
         let host = Arc::new(Self {
@@ -55,15 +56,21 @@ impl ClientPlacement {
             subscriber,
             lifecycle: lifecycle.clone(),
         });
-        ChannelRegistry::new([
+        let mut capabilities = vec![
             pages::Operation::bind_channel(host.clone())
                 .expect("Pages have a complete channel binding"),
             project_details::Operation::bind_channel(host.clone())
                 .expect("ProjectDetails has a complete channel binding"),
             agent_sessions::Operation::bind_channel(host)
                 .expect("AgentSessions has a complete channel binding"),
-        ])
-        .with_lifecycle(lifecycle)
+        ];
+        if let Some(access) = local_access {
+            capabilities.push(svode_runtime::project_open::bind(move |path| {
+                let access = access.clone();
+                async move { access.open(path).await.map_err(RuntimeError::from) }
+            }));
+        }
+        ChannelRegistry::new(capabilities).with_lifecycle(lifecycle)
     }
 }
 

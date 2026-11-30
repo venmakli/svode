@@ -24,6 +24,7 @@ pub mod navigation;
 mod outcomes;
 pub mod pages;
 pub mod project_details;
+pub mod project_open;
 pub mod project_runtime;
 pub mod project_sessions;
 pub mod projects;
@@ -90,6 +91,7 @@ pub enum Capability {
     Routines,
     Projects,
     ProjectDetails,
+    LocalProjectOpen,
     Lifecycle,
     Git,
     Storage,
