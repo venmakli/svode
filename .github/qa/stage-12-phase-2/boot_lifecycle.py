@@ -97,15 +97,23 @@ runcmd:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     accel = "kvm:tcg" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
-    vm = subprocess.Popen([
-        "qemu-system-x86_64", "-machine", f"q35,accel={accel}", "-smp", "2", "-m", "2048",
-        "-display", "none", "-monitor", "none", "-serial", f"file:{folder / 'serial.log'}",
-        "-drive", f"file={disk},if=virtio,format=qcow2",
-        "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
-        "-netdev", f"user,id=net,hostfwd=tcp:127.0.0.1:{port}-:22",
-        "-device", "virtio-net-pci,netdev=net",
-    ])
-    atexit.register(vm.terminate)
+    def launch_vm(serial):
+        # The initial Q35 guest reached the kernel's "Restarting system" message
+        # but never booted again after the emulated reset. Let the clean reboot
+        # exit QEMU and start a fresh emulator on the same persistent guest disk.
+        process = subprocess.Popen([
+            "qemu-system-x86_64", "-machine", f"q35,accel={accel}", "-smp", "2", "-m", "2048",
+            "-no-reboot", "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
+            "-drive", f"file={disk},if=virtio,format=qcow2",
+            "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-netdev", f"user,id=net,hostfwd=tcp:127.0.0.1:{port}-:22",
+            "-device", "virtio-net-pci,netdev=net",
+        ])
+        atexit.register(process.terminate)
+        return process
+
+    serial_before = folder / "serial-before.log"
+    vm = launch_vm(serial_before)
     opts = ["-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={folder / 'kh'}",
             "-o", "ConnectTimeout=3", "-o", "LogLevel=ERROR"]
@@ -199,9 +207,14 @@ runcmd:
             expect(observe(user)["sessions"], [], "observer never logged in as the runtime owner")
         print(f"PASS {user} last SSH logout", flush=True)
 
-    ssh(ADMIN, "sudo", "systemctl", "reboot", "--no-block", check=False)
+    reboot = ssh(ADMIN, "sudo", "systemctl", "reboot", "--no-block", check=False)
+    record("requested guest reboot", {"exit": reboot.returncode, "stderr": reboot.stderr.strip()})
+    assert reboot.returncode in (0, 255), reboot
+    expect(vm.wait(timeout=150), 0, "guest reboot shut down the emulator cleanly")
+    assert "reboot: Restarting system" in serial_before.read_text(errors="replace")
+    vm = launch_vm(folder / "serial-after.log")
     new_boot = eventually(lambda: (current if (current := boot_id()) and current != boot else None),
-                          "a distinct boot ID after guest reboot", timeout=240)
+                          "a distinct boot ID after guest reboot", timeout=330)
     record("real guest reboot", {"before": boot, "after": new_boot})
     eventually(lambda: observe(SERVICE_YES)["runtimePids"], "linger unit before owner login", timeout=35)
     pre_login = {user: observe(user) for user in OWNERS}
