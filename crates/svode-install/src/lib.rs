@@ -27,6 +27,7 @@ pub mod archive;
 #[cfg(unix)]
 pub mod diagnostic;
 mod error;
+pub mod host_inspection;
 #[cfg(unix)]
 mod layout;
 #[cfg(unix)]
@@ -37,8 +38,9 @@ pub mod shell_path;
 mod update;
 
 pub use error::InstallError;
+pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
 #[cfg(unix)]
-pub use layout::{Layout, Runtime, RuntimeKind, RuntimeRecord};
+pub use layout::{Layout, Runtime};
 #[cfg(unix)]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
@@ -46,7 +48,7 @@ pub use ownership::{
     uninstall_standalone,
 };
 #[cfg(unix)]
-pub use update::{InstallStatus, PendingUpdate, RuntimeLease, ServingBundle};
+pub use update::{InstallStatus, RuntimeLease, ServingBundle};
 
 /// Launchers of the stable location, by the file name they run as.
 pub const LAUNCHERS: [&str; 2] = ["svode", "svode-mcp"];
@@ -62,6 +64,9 @@ pub const RUNTIME_BINARIES: [&str; 5] = [
 pub const LAUNCHER_BINARY: &str = "svode-launcher";
 /// The separately served runtime, executable through the active runtime.
 pub const REMOTE_AGENT_BINARY: &str = "svode-remote-agent";
+/// Whether the runtime distributed with this installer has the stdio bridge.
+#[cfg(unix)]
+const BUNDLE_HAS_SSH_BRIDGE: bool = false;
 /// Plugin payload inside a runtime and inside an unpacked archive.
 pub const PAYLOAD: &str = "plugins/svode";
 /// Version of this installation code, the product version.

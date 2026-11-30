@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{self, Launchers, Layout, Runtime, RuntimeKind, RuntimeRecord};
-use crate::{InstallError, LAUNCHER_BINARY, PAYLOAD, REMOTE_AGENT_BINARY};
+use crate::host_inspection::HostInstallation;
+use crate::layout::{self, CURRENT, Launchers, Layout, Runtime, STANDALONE};
+use crate::{
+    InstallError, LAUNCHER_BINARY, PAYLOAD, PendingUpdate, REMOTE_AGENT_BINARY, RuntimeKind,
+    RuntimeRecord,
+};
 
 const PENDING: &str = "pending-install.json";
 
@@ -20,16 +24,6 @@ pub struct InstallStatus {
     pub active: Option<RuntimeRecord>,
     pub active_id: Option<String>,
     pub pending: Option<PendingUpdate>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingUpdate {
-    pub id: String,
-    pub candidate: RuntimeRecord,
-    pub restarting: bool,
-    pub confirmation_queued: bool,
-    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,14 +138,9 @@ impl Layout {
             .map(str::to_owned);
         let pending = self
             .read_pending()?
-            .map(|pending| -> Result<_, InstallError> {
-                Ok(PendingUpdate {
-                    candidate: self.pending_runtime(&pending.candidate)?.record,
-                    id: pending.candidate,
-                    restarting: matches!(pending.phase, Phase::Retiring | Phase::Booting),
-                    confirmation_queued: pending.confirmation.is_some(),
-                    error: pending.error,
-                })
+            .map(|pending| {
+                self.pending_runtime(&pending.candidate)
+                    .map(|candidate| pending_status(pending, candidate))
             })
             .transpose()?;
         Ok(InstallStatus {
@@ -159,6 +148,88 @@ impl Layout {
             active_id,
             pending,
         })
+    }
+
+    /// Take a coherent snapshot without running either bundle or recovering an update.
+    pub fn inspect_installation(&self) -> Result<HostInstallation, InstallError> {
+        let directory = self.root().parent().unwrap_or(self.root());
+        let transaction = open(directory)?;
+        transaction.try_lock_shared().map_err(|error| match error {
+            TryLockError::WouldBlock => update_in_progress(),
+            TryLockError::Error(error) => InstallError::io(directory, error),
+        })?;
+
+        // Read the directory itself: a dangling link, unreadable directory or
+        // partial installation is not evidence of absence.
+        let mut entries = match fs::read_dir(self.root()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return match fs::symlink_metadata(self.root()) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        Ok(HostInstallation::Absent)
+                    }
+                    _ => Err(InstallError::io(self.root(), error)),
+                };
+            }
+            Err(error) => return Err(InstallError::io(self.root(), error)),
+        };
+        if entries
+            .next()
+            .transpose()
+            .map_err(|error| InstallError::io(self.root(), error))?
+            .is_none()
+        {
+            return Ok(HostInstallation::Absent);
+        }
+
+        self.check_not_project()?;
+        let pending = self.read_pending()?;
+        if pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.phase, Phase::Retiring | Phase::Booting))
+        {
+            return Err(update_in_progress());
+        }
+        let active = self.inspect_runtime_link(CURRENT)?;
+        if active.record.kind == RuntimeKind::Standalone {
+            let standalone = self.inspect_runtime_link(STANDALONE)?;
+            if active.dir != standalone.dir {
+                return Err(update_in_progress());
+            }
+        }
+        let pending = pending
+            .map(|pending| {
+                if pending.previous.as_deref() != Some(runtime_id(&active)?) {
+                    return Err(update_in_progress());
+                }
+                let candidate = self.pending_runtime(&pending.candidate)?;
+                validate_inspected_runtime(&candidate)?;
+                Ok(pending_status(pending, candidate))
+            })
+            .transpose()?;
+        Ok(HostInstallation::Installed {
+            active: active.record,
+            pending,
+        })
+    }
+
+    fn inspect_runtime_link(&self, name: &str) -> Result<Runtime, InstallError> {
+        let path = self.root().join(name);
+        let target = fs::read_link(&path).map_err(|error| InstallError::io(&path, error))?;
+        let dir = self.root().join(target);
+        if dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|id| self.runtime_dir(id) != dir)
+        {
+            return Err(InstallError::new(
+                "INVALID_RUNTIME",
+                "Unrecognized installation link",
+            ));
+        }
+        let runtime = self.read_runtime_record(dir)?;
+        validate_inspected_runtime(&runtime)?;
+        Ok(runtime)
     }
 
     /// An explicit start or update can recover a pending operation after the
@@ -614,6 +685,32 @@ fn update_in_progress() -> InstallError {
         "INSTALL_UPDATE_IN_PROGRESS",
         "The installed runtime is restarting. Check the installation state and retry.",
     )
+}
+
+fn pending_status(pending: Pending, candidate: Runtime) -> PendingUpdate {
+    PendingUpdate {
+        candidate: candidate.record,
+        id: pending.candidate,
+        restarting: matches!(pending.phase, Phase::Retiring | Phase::Booting),
+        confirmation_queued: pending.confirmation.is_some(),
+        error: pending.error,
+    }
+}
+
+fn validate_inspected_runtime(runtime: &Runtime) -> Result<(), InstallError> {
+    parse_version(&runtime.record.version)?;
+    if (runtime.record.kind == RuntimeKind::Desktop) != runtime.record.binaries.is_some()
+        || !runtime.runs("svode")
+        || !runtime.runs("svode-mcp")
+        || !runtime.has_payload()
+        || (runtime.record.ssh_bridge && !runtime.runs(REMOTE_AGENT_BINARY))
+    {
+        return Err(InstallError::new(
+            "INVALID_RUNTIME",
+            "The installed bundle is incomplete",
+        ));
+    }
+    Ok(())
 }
 
 fn interrupted_restart() -> InstallError {

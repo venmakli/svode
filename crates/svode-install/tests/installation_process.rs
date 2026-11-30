@@ -6,10 +6,12 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use serde_json::Value;
+use svode_install::host_inspection::{HostInspection, HostInstallation};
 use svode_install::{
     DesktopRuntime, Layout, Ownership, REMOTE_AGENT_BINARY, RuntimeKind, ServingBundle,
     StandaloneInstall, install_delivered, install_standalone, take_desktop_ownership,
@@ -109,6 +111,16 @@ impl Machine {
             .unwrap()
     }
 
+    fn inspect_host(&self) -> HostInspection {
+        let output = self
+            .command(Path::new(LAUNCHER))
+            .env("USER", "not-the-account")
+            .arg("inspect-host")
+            .run();
+        assert!(output.status.success(), "{}", stderr(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     /// Runs the `svode` launcher and returns its stdout.
     fn svode(&self) -> String {
         let output = self
@@ -172,6 +184,148 @@ fn runtime_dirs(layout: &Layout) -> usize {
     fs::read_dir(layout.root().join("runtimes"))
         .unwrap()
         .count()
+}
+
+#[test]
+fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_installations() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o500)).unwrap();
+    let report = machine.inspect_host();
+    assert_eq!(report.installation, HostInstallation::Absent);
+    let id = Command::new("/usr/bin/id").arg("-un").run();
+    assert_eq!(report.account, stdout(&id).trim_end());
+    assert_eq!(report.operating_system, std::env::consts::OS);
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    assert_eq!(report.architecture, std::env::consts::ARCH);
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    assert!(matches!(report.architecture.as_str(), "aarch64" | "x86_64"));
+    assert!(fs::read_dir(&machine.home).unwrap().next().is_none());
+    fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    symlink("missing-installation", layout.root()).unwrap();
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Unknown { .. }
+    ));
+    fs::remove_file(layout.root()).unwrap();
+
+    let archive = machine.archive("legacy");
+    install_standalone(&layout, &archive, "0.0.7").unwrap();
+    let runtime = layout.active().unwrap();
+    let manifest = runtime.dir.join("runtime.json");
+    let mut record = runtime.record;
+    record.ssh_bridge = false;
+    fs::write(&manifest, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Installed { active, pending: None }
+            if active.kind == RuntimeKind::Standalone
+                && active.version == "0.0.7"
+                && !active.ssh_bridge
+    ));
+
+    // A bridge declared by the bundle is metadata. Inspection must never
+    // run a program from the installed bundle, even to query its version.
+    record.ssh_bridge = true;
+    let bridged = serde_json::to_vec(&record).unwrap();
+    fs::write(&manifest, &bridged).unwrap();
+    svode_testkit::write_executable(
+        runtime.dir.join("bin").join(REMOTE_AGENT_BINARY),
+        "#!/bin/sh\nprintf touched > \"$HOME/probe-ran-installed-code\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Installed { active, pending: None }
+            if active.kind == RuntimeKind::Standalone && active.ssh_bridge
+    ));
+    assert!(!machine.home.join("probe-ran-installed-code").exists());
+    assert_eq!(fs::read(&manifest).unwrap(), bridged);
+
+    fs::write(&manifest, br#"{"kind":"unrecognized","version":"0.0.7"}"#).unwrap();
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Unknown { code, .. } if code == "INVALID_RUNTIME"
+    ));
+    fs::write(&manifest, &bridged).unwrap();
+
+    let (binaries, payload) = machine.desktop("desktop");
+    take_desktop(&machine, &binaries, &payload);
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Installed { active, pending: None }
+            if active.kind == RuntimeKind::Desktop && active.version == "0.0.8"
+    ));
+    assert_eq!(fs::read(&manifest).unwrap(), bridged);
+}
+
+#[test]
+fn host_inspection_does_not_take_ownership_or_recover_interrupted_activation() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let a = machine.archive("A");
+    let b = machine.archive("B");
+    install_standalone(&layout, &a, "1.1.0").unwrap();
+    let executable = layout
+        .active_binary(REMOTE_AGENT_BINARY)
+        .canonicalize()
+        .unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("installed process must retain its bundle");
+    };
+    install_delivered(&layout, &b, "1.2.0").unwrap();
+    let pending_path = layout.root().join("pending-install.json");
+    let waiting = fs::read(&pending_path).unwrap();
+    fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Installed { active, pending: Some(pending) }
+            if active.version == "1.1.0" && pending.candidate.version == "1.2.0"
+    ));
+    assert_eq!(fs::read(&pending_path).unwrap(), waiting);
+    assert_eq!(
+        layout
+            .active_binary(REMOTE_AGENT_BINARY)
+            .canonicalize()
+            .unwrap(),
+        executable
+    );
+    fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Unknown { code, .. } if code == "INSTALL_UPDATE_IN_PROGRESS"
+    ));
+    drop(transaction);
+    drop(handoff);
+    let interrupted = fs::read(&pending_path).unwrap();
+    let published = fs::read_link(layout.root().join("current")).unwrap();
+    fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Unknown { code, .. } if code == "INSTALL_UPDATE_IN_PROGRESS"
+    ));
+    assert_eq!(fs::read(&pending_path).unwrap(), interrupted);
+    assert_eq!(
+        fs::read_link(layout.root().join("current")).unwrap(),
+        published
+    );
+    assert_eq!(
+        layout
+            .active_binary(REMOTE_AGENT_BINARY)
+            .canonicalize()
+            .unwrap(),
+        candidate.canonicalize().unwrap()
+    );
+    fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Existing status still owns recovery after an explicit request.
+    let recovered = layout.install_status().unwrap();
+    assert_eq!(recovered.active.unwrap().version, "1.1.0");
+    assert!(recovered.pending.unwrap().error.is_some());
 }
 
 #[test]

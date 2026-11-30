@@ -7,34 +7,14 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
 use crate::error::InstallError;
-use crate::{LAUNCHERS, PAYLOAD};
+use crate::{LAUNCHERS, PAYLOAD, RuntimeKind, RuntimeRecord};
 
-const CURRENT: &str = "current";
-const STANDALONE: &str = "standalone";
+pub(crate) const CURRENT: &str = "current";
+pub(crate) const STANDALONE: &str = "standalone";
 const RUNTIMES: &str = "runtimes";
 const RECORD: &str = "runtime.json";
 const STAGING: &str = ".staging-";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RuntimeKind {
-    Desktop,
-    Standalone,
-}
-
-/// `runtime.json` of a runtime directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeRecord {
-    pub kind: RuntimeKind,
-    pub version: String,
-    /// Directory of the desktop app binaries that a desktop runtime links to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binaries: Option<PathBuf>,
-}
 
 /// One runtime directory under `runtimes/`.
 #[derive(Debug, Clone)]
@@ -127,8 +107,16 @@ impl Layout {
     }
 
     pub(crate) fn read_runtime(&self, dir: PathBuf) -> Option<Runtime> {
-        let record = serde_json::from_slice(&fs::read(dir.join(RECORD)).ok()?).ok()?;
-        Some(Runtime { dir, record })
+        self.read_runtime_record(dir).ok()
+    }
+
+    pub(crate) fn read_runtime_record(&self, dir: PathBuf) -> Result<Runtime, InstallError> {
+        let path = dir.join(RECORD);
+        let bytes = fs::read(&path).map_err(|error| InstallError::io(&path, error))?;
+        let record = serde_json::from_slice(&bytes).map_err(|error| {
+            InstallError::new("INVALID_RUNTIME", format!("{}: {error}", path.display()))
+        })?;
+        Ok(Runtime { dir, record })
     }
 
     pub(crate) fn runtime_dir(&self, id: &str) -> PathBuf {

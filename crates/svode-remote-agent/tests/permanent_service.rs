@@ -60,6 +60,7 @@ impl Installation {
                 kind,
                 version: "0.0.11".into(),
                 binaries: None,
+                ssh_bridge: false,
             })
             .unwrap(),
         )

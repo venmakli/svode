@@ -32,6 +32,7 @@ mod unix {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
+    use svode_install::host_inspection::inspect_host;
     use svode_install::shell_path::{self, PathEntry, Shell};
     use svode_install::{
         InstallError, Layout, RuntimeKind, RuntimeRecord, StandaloneInstall, StandaloneRemoval,
@@ -69,6 +70,8 @@ mod unix {
                              binary belongs to (the unpacked archive around it)
   svode-launcher uninstall   Remove the standalone Svode runtime
   svode-launcher status      Read the active and pending installation as JSON
+  svode-launcher inspect-host
+                             Read the host account, platform and installation as JSON
   svode-launcher --version";
 
     pub fn installer(args: &[String]) -> i32 {
@@ -76,6 +79,7 @@ mod unix {
             ["install"] => install(false),
             ["install", "--delivered"] => install(true),
             ["status"] | ["status", "--json"] => status(),
+            ["inspect-host"] => inspect(),
             ["uninstall"] => uninstall(),
             ["--version" | "-V"] => {
                 println!("svode-launcher {VERSION}");
@@ -104,6 +108,11 @@ mod unix {
 
     fn status() -> Result<String, InstallError> {
         serde_json::to_string(&Layout::user()?.install_status()?)
+            .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))
+    }
+
+    fn inspect() -> Result<String, InstallError> {
+        serde_json::to_string(&inspect_host()?)
             .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))
     }
 

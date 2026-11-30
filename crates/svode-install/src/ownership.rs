@@ -5,8 +5,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::InstallError;
-use crate::layout::{self, Launchers, Layout, Runtime, RuntimeKind, RuntimeRecord};
-use crate::{LAUNCHER_BINARY, PAYLOAD, REMOTE_AGENT_BINARY};
+use crate::layout::{self, Launchers, Layout, Runtime};
+use crate::{
+    BUNDLE_HAS_SSH_BRIDGE, LAUNCHER_BINARY, PAYLOAD, REMOTE_AGENT_BINARY, RuntimeKind,
+    RuntimeRecord,
+};
 
 /// The runtime of a running desktop app.
 #[derive(Debug, Clone)]
@@ -43,6 +46,7 @@ pub fn take_desktop_ownership(
         kind: RuntimeKind::Desktop,
         version: desktop.version.to_string(),
         binaries: Some(desktop.binaries.to_path_buf()),
+        ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
     };
     let previous = layout.active();
     if let Some(active) = &previous
@@ -125,6 +129,7 @@ fn install_archive(
         kind: RuntimeKind::Standalone,
         version: version.to_string(),
         binaries: None,
+        ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
     };
     let create = || {
         layout.create_runtime(&record, |dir| {
