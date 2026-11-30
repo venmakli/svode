@@ -39,6 +39,7 @@ pub mod watcher;
 
 use std::future::Future;
 
+use git::access as repository_access;
 use registry::register_operations;
 pub use registry::{ChannelCapability, ChannelRegistry};
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,7 @@ pub enum Capability {
     LocalProjectOpen,
     Lifecycle,
     Git,
+    RepositoryAccess,
     Storage,
     Variables,
     Navigation,
@@ -211,7 +213,8 @@ register_operations! {
     routines: [RoutineOperations],
     project_details: [ProjectDetailsOperations],
     projects: [ProjectOperations, CloneSpaceOperation],
-    git: [GitTransferOperations, GitOperations, RepositoryAccessOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
+    git: [GitTransferOperations, GitOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
+    repository_access: [RepositoryAccessOperations],
     apps: [AppOperations],
     attachments: [AttachmentOperations],
     device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],

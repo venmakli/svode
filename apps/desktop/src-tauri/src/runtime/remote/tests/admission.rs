@@ -138,6 +138,12 @@ async fn exercise_admission() {
         assert_eq!(body["body"], "Served page");
         assert!(matches!(
             remote
+                .call("repository_access_get", json!({"spacePath": root}), None)
+                .await,
+            Err(RuntimeError::CapabilityUnavailable)
+        ));
+        assert!(matches!(
+            remote
                 .call("agent_sessions_hold_catalog", json!({}), None)
                 .await,
             Err(RuntimeError::CapabilityUnavailable)

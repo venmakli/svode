@@ -32,10 +32,12 @@ export async function checkRepositoryAccess(
 
 export function listenToRepositoryAccessChanges(
   handler: (repositoryId: string) => void,
+  onRefresh: (paths: string[]) => void,
 ) {
-  return listenRepositoryAccessChanged((event) => {
-    handler(event.payload.repositoryId);
-  });
+  return listenRepositoryAccessChanged(
+    (event) => handler(event.payload.repositoryId),
+    onRefresh,
+  );
 }
 
 export function repositoryAccessDenialFromError(

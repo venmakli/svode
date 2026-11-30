@@ -61,6 +61,8 @@ impl ClientPlacement {
                 .expect("Pages have a complete channel binding"),
             project_details::Operation::bind_channel(host.clone())
                 .expect("ProjectDetails has a complete channel binding"),
+            svode_runtime::git::access::Operation::bind_channel(host.clone())
+                .expect("RepositoryAccess has a complete channel binding"),
             agent_sessions::Operation::bind_channel(host)
                 .expect("AgentSessions has a complete channel binding"),
         ];
@@ -117,6 +119,33 @@ impl AddressResolver for ClientPlacement {
     }
 }
 
+impl svode_runtime::git::access::RepositoryAccessOperations for ClientPlacement {
+    async fn repository_access_get(
+        &self,
+        space_path: String,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        self.placement
+            .repository_access(Path::new(&space_path))
+            .await
+    }
+    async fn repository_access_activate(
+        &self,
+        space_path: String,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        self.placement
+            .verify_access(Path::new(&space_path), true)
+            .await
+    }
+    async fn repository_access_verify(
+        &self,
+        space_path: String,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        self.placement
+            .verify_access(Path::new(&space_path), false)
+            .await
+    }
+}
+
 impl PageHost for ClientPlacement {
     type Watch = ProjectPlacement;
     type PathChange = PathChange;
@@ -142,7 +171,10 @@ impl PageHost for ClientPlacement {
     }
 
     async fn authorize_mutation(&self, path: &Path) -> Result<RepositoryAccessSnapshot, AppError> {
-        Ok(self.placement.authorize_repository(path).await?)
+        self.placement
+            .authorize_repository(path)
+            .await
+            .map_err(|error| svode_runtime::git::access::mutation_error(error, path))
     }
 
     fn start_path_change(&self, space: &str) -> Self::PathChange {

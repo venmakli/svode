@@ -227,6 +227,31 @@ async fn exercise_routes(binary: PathBuf) {
     call(&second, "watch_space", json!({ "space": child })).await;
     let second_relay = second.connect(None).await.unwrap();
     assert_eq!(instance, second_relay.hello().instance_id);
+    let access = call(
+        &remote,
+        "repository_access_get",
+        json!({ "spacePath": child }),
+    )
+    .await;
+    assert_eq!(access["status"], "local");
+    call(
+        &second,
+        "repository_access_activate",
+        json!({"spacePath": alias}),
+    )
+    .await;
+    for (project, channel) in [(&remote, &relay), (&second, &second_relay)] {
+        loop {
+            if let Some(signal) = project
+                .translate(channel, channel.next_signal().await.unwrap())
+                .await
+                && signal["name"] == "git:repository-access-changed"
+            {
+                assert_eq!(signal["payload"]["repositoryId"], access["repositoryId"]);
+                break;
+            }
+        }
+    }
     fs::write(notes.join("note.md"), "Outside both clients\n").unwrap();
     for (project, channel) in [(&remote, &relay), (&second, &second_relay)] {
         loop {

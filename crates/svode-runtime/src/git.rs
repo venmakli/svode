@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 pub mod service;
 
 use serde::{Deserialize, Serialize};
-use svode_core::git::access::RepositoryAccessSnapshot;
 use svode_core::git::cli::GitAvailability;
 use svode_core::git::operations::SharedError;
 use svode_core::git::ops::{GitStatus, UnpushedCommit};
@@ -369,14 +368,7 @@ operations! {
         GitRetryParent => git_retry_parent(space_path: String, expected_head: String, expected_parent: String, expected_target: String)
           -> flow::PublicationStatus, SharedError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
     }
-    trait RepositoryAccessOperations {
-        RepositoryAccessGet => repository_access_get(space_path: String)
-          -> RepositoryAccessSnapshot, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-        RepositoryAccessVerify => repository_access_verify(space_path: String)
-          -> RepositoryAccessSnapshot, AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-        RepositoryAccessActivate => repository_access_activate(space_path: String)
-          -> RepositoryAccessSnapshot, AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: None };
-    }
+
     trait GitWorkingTreeOperations {
         GitWorkingTreeItem => git_working_tree_item(space_path: String, path: String, generation: String, scope: Option<InspectionScope>)
           -> WorkingTreeItem, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };

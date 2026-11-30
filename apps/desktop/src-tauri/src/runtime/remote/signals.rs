@@ -211,7 +211,9 @@ impl RemoteProject {
             self.reload_spaces(client).await?;
             return Some(self.refresh_signal().await);
         };
-        if let Some(space) = self.space_path(&address) {
+        if address == RequestAddress::Host && name == "git:repository-access-changed" {
+            evidence["repositoryId"].as_str()?;
+        } else if let Some(space) = self.space_path(&address) {
             evidence["space"] = json!(space);
         } else if address == self.project_target() {
             match name.as_str() {

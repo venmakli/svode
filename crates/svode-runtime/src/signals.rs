@@ -323,6 +323,7 @@ impl Signal {
             Self::Actors(_) => Capability::Actors,
             Self::AgentContext { .. } => Capability::AgentContext,
 
+            Self::Git(GitSignal::RepositoryAccessChanged { .. }) => Capability::RepositoryAccess,
             Self::Git(_) => Capability::Git,
             Self::Storage(_) => Capability::Storage,
             Self::Variables { .. } => Capability::Variables,

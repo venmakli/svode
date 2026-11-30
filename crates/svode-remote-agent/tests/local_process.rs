@@ -137,6 +137,7 @@ async fn exercise_process() {
         [
             Capability::Pages,
             Capability::ProjectDetails,
+            Capability::RepositoryAccess,
             Capability::AgentSessions,
             Capability::Lifecycle
         ]
@@ -562,6 +563,141 @@ async fn assert_project_signals(
             .iter()
             .any(|space| space["id"] == added.id)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repository_access_follows_the_served_space_for_reads_signals_and_writes() {
+    let installation = Installation::isolated();
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let inline_id = make_project(&project, "Project", Some("inline"));
+    let independent = project.join("independent");
+    make_project(&independent, "Independent", None);
+    let independent_id = scaffold::connect_child(&project, "independent", "Independent", "", None)
+        .unwrap()
+        .id;
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let owner = register(&installation, &project, "project", &host);
+    let root = space_scope(&owner, None);
+    let inline = space_scope(&owner, inline_id);
+    let separate = space_scope(&owner, Some(independent_id));
+    let file = project.join("inline/Diary.md");
+    fs::write(&file, "Before\n").unwrap();
+    let mut process = installation.command(&[&project]).spawn().unwrap();
+    let first = connect(&installation, &mut process).await;
+    let second = connect(&installation, &mut process).await;
+    for client in [&first, &second] {
+        client
+            .set_signal_interest(RequestAddress::Host, Capability::RepositoryAccess, true)
+            .await
+            .unwrap();
+    }
+    let local = call(&first, root.clone(), "repository_access_get", json!({})).await;
+    assert_eq!(local["status"], "local");
+    assert_eq!(
+        call(&second, inline.clone(), "repository_access_get", json!({})).await,
+        local
+    );
+    let distinct = call(&first, separate.clone(), "repository_access_get", json!({})).await;
+    assert_eq!(distinct["status"], "local");
+    assert_ne!(distinct["repositoryId"], local["repositoryId"]);
+    let absent = space_scope(&owner, Some("absent".into()));
+    assert!(matches!(
+        first
+            .call(absent, "repository_access_get", Map::new())
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    assert!(matches!(
+        first
+            .call(
+                root.clone(),
+                "repository_access_verify",
+                object(json!({"spacePath": independent}))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+
+    let bare = fixture.path().join("origin.git");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--bare", "-q", bare.to_str().unwrap()]);
+    git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+    let unknown = call(&first, inline.clone(), "repository_access_get", json!({})).await;
+    assert_eq!(unknown["status"], "unknown");
+    for client in [&first, &second] {
+        let event = timeout(Duration::from_secs(4), client.next_signal())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, SignalNotification::Changed { address: RequestAddress::Host, name, evidence }
+          if name == "git:repository-access-changed" && evidence["repositoryId"] == local["repositoryId"])
+        );
+    }
+
+    let verified = call(
+        &first,
+        root.clone(),
+        "repository_access_activate",
+        json!({}),
+    )
+    .await;
+    assert_eq!(verified["status"], "writable");
+    assert_eq!(
+        call(
+            &second,
+            inline.clone(),
+            "repository_access_verify",
+            json!({})
+        )
+        .await["status"],
+        "writable"
+    );
+    assert_eq!(
+        call(&first, separate, "repository_access_get", json!({})).await,
+        distinct
+    );
+
+    let page = call(
+        &first,
+        inline.clone(),
+        "read_page",
+        json!({"path": "Diary.md"}),
+    )
+    .await;
+    git(&[
+        "remote",
+        "set-url",
+        "origin",
+        fixture.path().join("replacement.git").to_str().unwrap(),
+    ]);
+    let refused = first
+        .call(
+            inline,
+            "write_page_body",
+            object(json!({
+                "path":"Diary.md", "content":"Pending edit", "sourceVersion":page["source_version"]
+            })),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(ChannelError::Operation(RuntimeError::Operation { code, evidence }))
+        if code == "repository_access_denied" && evidence["blockers"][0]["repositoryId"] == local["repositoryId"])
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), "Before\n");
+    process.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

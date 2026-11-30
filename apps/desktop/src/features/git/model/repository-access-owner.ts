@@ -18,7 +18,10 @@ interface RepositoryAccessOwnerApi {
   activate(spacePath: string): Promise<RepositoryAccessSnapshot>;
   load(spacePath: string): Promise<RepositoryAccessSnapshot>;
   verify(spacePath: string): Promise<RepositoryAccessSnapshot>;
-  listen(handler: (repositoryId: string) => void): Promise<() => void>;
+  listen(
+    handler: (repositoryId: string) => void,
+    onRefresh: (paths: string[]) => void,
+  ): Promise<() => void>;
 }
 
 const MAX_TIMER_DELAY_MS = 2_147_000_000;
@@ -118,30 +121,34 @@ export class RepositoryAccessOwner {
     const isCurrentRead = () => {
       const latest = this.ensurePathState(spacePath);
       return (
+        this.readFlights.get(key) === promise &&
         latest.snapshot === readState.snapshot &&
         latest.verifying === readState.verifying &&
         latest.error === readState.error
       );
     };
-    const promise = this.api.load(spacePath).then(
-      (snapshot) => {
-        if (isCurrentRead())
-          this.publish(spacePath, snapshot, { clearError: true });
-        return this.ensurePathState(spacePath).snapshot;
-      },
-      (error: unknown) => {
-        if (isCurrentRead())
-          this.updateRepositoryState(spacePath, (state) => ({
-            ...state,
-            error: errorMessage(error),
-            loading: false,
-          }));
-        return null;
-      },
-    );
+    const promise: Promise<RepositoryAccessSnapshot | null> = this.api
+      .load(spacePath)
+      .then(
+        (snapshot) => {
+          if (isCurrentRead())
+            this.publish(spacePath, snapshot, { clearError: true });
+          return this.ensurePathState(spacePath).snapshot;
+        },
+        (error: unknown) => {
+          if (isCurrentRead())
+            this.updateRepositoryState(spacePath, (state) => ({
+              ...state,
+              error: errorMessage(error),
+              loading: false,
+            }));
+          return null;
+        },
+      );
     this.readFlights.set(key, promise);
     void promise.finally(() => {
-      if (this.readFlights.get(key) === promise) this.readFlights.delete(key);
+      if (this.readFlights.get(key) !== promise) return;
+      this.readFlights.delete(key);
       if (this.invalidatedReads.delete(key)) void this.refresh(spacePath);
     });
     return promise;
@@ -176,8 +183,9 @@ export class RepositoryAccessOwner {
     const request = automatic
       ? this.api.activate(spacePath)
       : this.api.verify(spacePath);
-    const promise = request.then(
+    const promise: Promise<RepositoryAccessSnapshot | null> = request.then(
       (snapshot) => {
+        if (flights.get(key) !== promise) return null;
         this.publish(spacePath, snapshot, {
           clearError: true,
           verifying: automatic ? undefined : false,
@@ -185,6 +193,7 @@ export class RepositoryAccessOwner {
         return this.repositorySnapshots.get(snapshot.repositoryId) ?? snapshot;
       },
       (error: unknown) => {
+        if (flights.get(key) !== promise) return null;
         this.updateRepositoryState(spacePath, (state) => ({
           ...state,
           error:
@@ -216,6 +225,37 @@ export class RepositoryAccessOwner {
     else void this.refresh(path);
   }
 
+  private refreshRuntime(paths: string[]): void {
+    // Generation numbers and outstanding reads belong to the previous connection.
+    const knownPaths = new Set(
+      paths.filter((path) => this.pathStates.has(path)),
+    );
+    const keys = new Set<string>();
+    for (const path of knownPaths) {
+      keys.add(`path:${path}`);
+      const id = this.pathRepositoryIds.get(path);
+      if (!id) continue;
+      keys.add(`repository:${id}`);
+      for (const alias of this.repositoryPaths.get(id) ?? [])
+        knownPaths.add(alias);
+      this.repositorySnapshots.delete(id);
+      this.repositoryPaths.delete(id);
+      clearTimeout(this.expiryTimers.get(id));
+      this.expiryTimers.delete(id);
+      this.pathRepositoryIds.delete(path);
+    }
+    for (const key of keys) {
+      this.readFlights.delete(key);
+      this.verifyFlights.delete(key);
+      this.activationFlights.delete(key);
+      this.invalidatedReads.delete(key);
+    }
+    for (const path of knownPaths) {
+      this.pathStates.delete(path);
+      void this.refresh(path);
+    }
+  }
+
   dispose(): void {
     if (this.unlisten) this.unlisten();
     this.unlisten = null;
@@ -229,7 +269,10 @@ export class RepositoryAccessOwner {
     if (this.listening) return this.listenReady;
     this.listening = true;
     this.listenReady = this.api
-      .listen((repositoryId) => this.handleInvalidation(repositoryId))
+      .listen(
+        (repositoryId) => this.handleInvalidation(repositoryId),
+        (paths) => this.refreshRuntime(paths),
+      )
       .then((unlisten) => {
         if (!this.listening) {
           unlisten();

@@ -6,10 +6,12 @@ use tauri::{AppHandle, Manager, State};
 
 use super::{GitState, require_cli};
 use crate::AppError;
-use svode_core::git::access::RepositoryAccessBlocker;
 use svode_core::git::access::RepositoryAccessObserver;
 use svode_core::git::cli::GitCli;
-use svode_runtime::git::{GitSignal, RepositoryAccessOperations};
+use svode_runtime::git::{
+    GitSignal,
+    access::{self, RepositoryAccessOperations},
+};
 use svode_runtime::signals::Signal;
 
 pub use svode_core::git::access::{
@@ -52,44 +54,16 @@ impl RepositoryAccessState {
         Ok(self.0.snapshot(cli, space, store).await?)
     }
 
-    pub async fn verify_requested(
-        &self,
-        cli: &GitCli,
-        space: &Path,
-        store: &Path,
-        automatic: bool,
-        on_checking: impl Fn(&str),
-    ) -> Result<RepositoryAccessSnapshot, AppError> {
-        Ok(self
-            .0
-            .verify_requested(cli, space, store, automatic, on_checking)
-            .await?)
-    }
-
     pub async fn require_mutation(
         &self,
         cli: &GitCli,
         space: &Path,
         store: &Path,
     ) -> Result<RepositoryAccessSnapshot, AppError> {
-        match self.0.require_mutation(cli, space, store).await {
-            Err(svode_core::git::GitError::RepositoryAccessDenied {
-                repository_id,
-                status,
-                reason,
-            }) => Err(AppError::RepositoryAccessDenied {
-                blockers: vec![RepositoryAccessBlocker {
-                    repository_id: repository_id.clone(),
-                    repository_path: repository_location(space),
-                    status: status.clone(),
-                    reason: reason.clone(),
-                }],
-                repository_id,
-                status,
-                reason,
-            }),
-            result => Ok(result?),
-        }
+        self.0
+            .require_mutation(cli, space, store)
+            .await
+            .map_err(|error| access::mutation_error(error, space))
     }
 
     pub async fn claim_routine(
@@ -149,24 +123,15 @@ async fn run_verification_command(
 ) -> Result<RepositoryAccessSnapshot, AppError> {
     let cli = require_cli(&git_state)?;
     let store_path = access_store_path(&app)?;
-    let snapshot = match access_state
-        .verify_requested(&cli, Path::new(&space_path), &store_path, automatic, |id| {
-            emit_repository_access_changed(&app, id);
-        })
-        .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            if let Ok(snapshot) = access_state
-                .snapshot(&cli, Path::new(&space_path), &store_path)
-                .await
-            {
-                emit_repository_access_changed(&app, &snapshot.repository_id);
-            }
-            return Err(error);
-        }
-    };
-    emit_repository_access_changed(&app, &snapshot.repository_id);
+    let snapshot = access::verify_requested(
+        access_state.core(),
+        &cli,
+        Path::new(&space_path),
+        &store_path,
+        automatic,
+        |id| emit_repository_access_changed(&app, id),
+    )
+    .await?;
     if !automatic
         && matches!(
             snapshot.status,
@@ -224,12 +189,6 @@ pub async fn require_repository_mutation_paths(
     .await
 }
 
-fn repository_location(path: &Path) -> String {
-    let repository =
-        svode_core::git::access::local_repository_root(path).unwrap_or_else(|_| path.to_path_buf());
-    svode_core::system_path::user_facing_path(&repository)
-}
-
 pub(crate) fn access_store_path(app: &AppHandle) -> Result<PathBuf, AppError> {
     let config_dir = app.path().app_config_dir().map_err(|error| {
         AppError::General(format!("failed to resolve app config path: {error}"))
@@ -282,18 +241,14 @@ mod tests {
     }
 
     fn denied(repository: &Path, status: &str, reason: &str) -> AppError {
-        let repository_id = format!("id:{}", repository.display());
-        AppError::RepositoryAccessDenied {
-            repository_id: repository_id.clone(),
-            status: status.to_string(),
-            reason: reason.to_string(),
-            blockers: vec![RepositoryAccessBlocker {
-                repository_id,
-                repository_path: repository_location(repository),
-                status: status.to_string(),
-                reason: reason.to_string(),
-            }],
-        }
+        access::mutation_error(
+            svode_core::git::GitError::RepositoryAccessDenied {
+                repository_id: format!("id:{}", repository.display()),
+                status: status.to_owned(),
+                reason: reason.to_owned(),
+            },
+            repository,
+        )
     }
 
     #[tokio::test]

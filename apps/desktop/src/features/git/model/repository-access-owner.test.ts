@@ -84,6 +84,45 @@ test("repository invalidation rereads canonical state across mounted paths", asy
   owner.dispose();
 });
 
+test("a runtime refresh replaces old access generations and rejects late verification", async () => {
+  let onRefresh!: (paths: string[]) => void;
+  const late = deferred<RepositoryAccessSnapshot>();
+  let available = true;
+  let state = snapshot(40, "writable");
+  const owner = new RepositoryAccessOwner({
+    activate: async () => state,
+    listen: async (_, refresh) => {
+      onRefresh = refresh;
+      return () => undefined;
+    },
+    load: async () => {
+      if (!available) throw new Error("Runtime capability unavailable");
+      return state;
+    },
+    verify: async () => late.promise,
+  });
+  owner.retain("/project");
+  owner.retain("/project/inline");
+  await settle();
+  const verifying = owner.verify("/project/inline");
+  available = false;
+  onRefresh(["/project"]);
+  await settle();
+  expect(owner.getSnapshot("/project").snapshot).toBeNull();
+  expect(owner.getSnapshot("/project/inline").error).toBe(
+    "Runtime capability unavailable",
+  );
+  available = true;
+  state = snapshot(1, "read_only");
+  onRefresh(["/project", "/project/inline"]);
+  await settle();
+  late.resolve(snapshot(42, "writable"));
+  await verifying;
+  expect(owner.getSnapshot("/project").snapshot).toEqual(state);
+  expect(owner.getSnapshot("/project/inline").snapshot).toEqual(state);
+  owner.dispose();
+});
+
 test("future expiry triggers one local canonical reread", async () => {
   let loads = 0;
   const owner = new RepositoryAccessOwner(

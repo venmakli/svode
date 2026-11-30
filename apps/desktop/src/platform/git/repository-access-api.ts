@@ -81,10 +81,13 @@ export function verifyRepositoryAccess(
 
 export function listenRepositoryAccessChanged(
   handler: (event: { payload: RepositoryAccessChangedEventDto }) => void,
+  onRefresh: (paths: string[]) => void,
 ): Promise<() => void> {
   return listenScopedSignal({ kind: "host" }, (signal) => {
     if (signal.name === "git:repository-access-changed")
       handler({ payload: signal.payload });
+    else if (signal.name === "runtime:refresh")
+      onRefresh([signal.payload.projectPath, ...signal.payload.spaces]);
   });
 }
 

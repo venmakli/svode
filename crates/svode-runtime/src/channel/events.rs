@@ -248,6 +248,10 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
             Some("space:status_changed".into()),
             json!({ "spaceId": space_id, "oldStatus": old_status, "newStatus": new_status }),
         ),
+        Signal::Git(crate::git::GitSignal::RepositoryAccessChanged { repository_id }) => (
+            Some("git:repository-access-changed".into()),
+            json!({ "repositoryId": repository_id }),
+        ),
         // The remaining payloads are local evidence. The typed address and
         // event name are sufficient to reload the appropriate source.
         _ => {

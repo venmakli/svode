@@ -6,7 +6,8 @@ use svode_agents::host::sessions::AgentSessionHost;
 use svode_core::actors::resolver::ActorCatalogState;
 use svode_core::git::GitError;
 use svode_core::git::access::{
-    ACCESS_STORE_FILE, RepositoryAccessSnapshot, RepositoryAccessState, local_repository_root,
+    ACCESS_STORE_FILE, RepositoryAccessObserver, RepositoryAccessSnapshot, RepositoryAccessState,
+    RepositoryAccessStatus, local_repository_root,
 };
 use svode_core::git::autocommit::AutocommitService;
 use svode_core::git::cli::GitCli;
@@ -62,7 +63,7 @@ impl ProjectPlacement {
         let signals = Arc::new(SignalSubscriptions::default());
         let repositories = Arc::new(Repositories {
             cli: Arc::new(GitRuntime::new()),
-            access: RepositoryAccessState::new(),
+            access: RepositoryAccessState::with_observer(signals.clone()),
             actors: ActorCatalogState::new(),
         });
         Self(Arc::new_cyclic(|installation| {
@@ -152,6 +153,48 @@ impl ProjectPlacement {
             .access
             .require_mutation(&cli, path, &store)
             .await
+    }
+
+    pub(super) async fn repository_access(
+        &self,
+        path: &Path,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        let cli = self.watch_git_cli()?;
+        let store = self.identity().config_dir().join(ACCESS_STORE_FILE);
+        Ok(self
+            .0
+            .repositories
+            .access
+            .snapshot(&cli, path, &store)
+            .await?)
+    }
+
+    pub(super) async fn verify_access(
+        &self,
+        path: &Path,
+        automatic: bool,
+    ) -> Result<RepositoryAccessSnapshot, AppError> {
+        let cli = self.watch_git_cli()?;
+        let store = self.identity().config_dir().join(ACCESS_STORE_FILE);
+        let snapshot = svode_runtime::git::access::verify_requested(
+            &self.0.repositories.access,
+            &cli,
+            path,
+            &store,
+            automatic,
+            |id| self.signals().publication_changed(id),
+        )
+        .await?;
+        if !automatic
+            && matches!(
+                snapshot.status,
+                RepositoryAccessStatus::Local | RepositoryAccessStatus::Writable
+            )
+            && let Ok(root) = local_repository_root(path)
+        {
+            self.invalidate_actors(&root);
+        }
+        Ok(snapshot)
     }
 
     fn invalidate_actors(&self, repository: &Path) {
@@ -297,15 +340,17 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
         repository: &'a Path,
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
-            if let Some(placement) = self.placement()
-                && let Err(error) = placement
+            if let Some(placement) = self.placement() {
+                match placement
                     .0
                     .repositories
                     .access
                     .invalidate(cli, repository)
                     .await
-            {
-                tracing::warn!(%error, "repository access invalidation failed");
+                {
+                    Ok(id) => placement.signals().publication_changed(&id),
+                    Err(error) => tracing::warn!(%error, "repository access invalidation failed"),
+                }
             }
         })
     }
@@ -318,14 +363,19 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
         Box::pin(async move {
             if let Some(placement) = self.placement() {
                 let store = placement.identity().config_dir().join(ACCESS_STORE_FILE);
-                if let Err(error) = placement
+                match placement
                     .0
                     .repositories
                     .access
                     .record_writable_evidence(cli, repository, &store)
                     .await
                 {
-                    tracing::warn!(%error, "repository write evidence was not recorded");
+                    Ok(snapshot) => placement
+                        .signals()
+                        .publication_changed(&snapshot.repository_id),
+                    Err(error) => {
+                        tracing::warn!(%error, "repository write evidence was not recorded")
+                    }
                 }
             }
         })

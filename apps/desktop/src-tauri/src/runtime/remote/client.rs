@@ -100,6 +100,12 @@ impl RemoteProject {
             .set_signal_interest(project_target.clone(), Capability::ProjectDetails, true)
             .await
             .map_err(channel_error)?;
+        if hello.capabilities.contains(&Capability::RepositoryAccess) {
+            client
+                .set_signal_interest(RequestAddress::Host, Capability::RepositoryAccess, true)
+                .await
+                .map_err(channel_error)?;
+        }
         let mut spaces = client
             .call(project_target, "list_spaces", Map::new())
             .await
