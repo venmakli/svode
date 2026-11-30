@@ -992,11 +992,20 @@ mod tests {
             vec![("private-session", &copied, LISTED_AT)],
         );
         assert_eq!(list(&state, &project).sessions.len(), 1);
-        fs::copy(
-            super::super::cache::cache_db_path(&project),
-            super::super::cache::cache_db_path(&copied),
-        )
-        .unwrap();
+        let source = super::super::cache::cache_db_path(&project);
+        let destination = super::super::cache::cache_db_path(&copied);
+        block_on_io(async move {
+            let pool = super::super::cache::open_writable_cache_pool(&source)
+                .await
+                .unwrap();
+            // Include committed snapshot rows that are still in the WAL.
+            sqlx::query("VACUUM INTO ?1")
+                .bind(destination.to_str().unwrap())
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        });
 
         let other_config = temp.path().join("other-config");
         let other_host = RuntimeHost::open(&other_config).unwrap();
