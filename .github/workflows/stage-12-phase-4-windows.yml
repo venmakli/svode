@@ -1,0 +1,74 @@
+name: Stage 12 ACP lifecycle on Windows
+
+on:
+  push:
+    branches: [qa/stage-12-phase-4-windows]
+    paths:
+      - '.github/qa/stage-12-acp-lifecycle.py'
+      - '.github/workflows/stage-12-phase-4-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  acp-lifecycle:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: oven-sh/setup-bun@v2
+      - name: Install public pinned agents into the runner temporary directory
+        shell: pwsh
+        run: |
+          $tools = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'svode-acp-tools')
+          Set-Location $tools.FullName
+          Set-Content -Path package.json -Value '{"private":true}' -Encoding utf8
+          bun add --exact --ignore-scripts '@agentclientprotocol/claude-agent-acp@0.85.0' '@agentclientprotocol/codex-acp@2.1.1' 'pi-acp@0.0.34' '@earendil-works/pi-coding-agent@1.0.0' '@anthropic-ai/claude-code-win32-x64@2.1.330' 'opencode-windows-x64@1.19.6'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun add --exact --ignore-scripts 'https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-win32-x64.tgz'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "SVODE_ACP_TOOLS=$($tools.FullName)" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Build the existing Rust ACP runtime example
+        shell: pwsh
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: cargo build --locked -p svode-agents --example live_turn
+      - name: Terminate the ACP runtime while each agent has an active prompt
+        shell: pwsh
+        run: |
+          $modules = Join-Path $env:SVODE_ACP_TOOLS 'node_modules'
+          $node = (Get-Command node.exe).Source
+          $claude = (Get-ChildItem (Join-Path $modules '@anthropic-ai/claude-code-win32-x64') -Recurse -Filter 'claude.exe' -File | Select-Object -First 1).FullName
+          $codex = (Get-ChildItem (Join-Path $modules '@openai/codex') -Recurse -Filter 'codex.exe' -File | Select-Object -First 1).FullName
+          $opencode = (Get-ChildItem (Join-Path $modules 'opencode-windows-x64') -Recurse -Filter 'opencode.exe' -File | Select-Object -First 1).FullName
+          $pi = Join-Path $env:SVODE_ACP_TOOLS 'pi-probe.cmd'
+          $piCli = Join-Path $modules '@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+          Set-Content -Path $pi -Encoding ascii -Value ('@"' + $node + '" "' + $piCli + '" %*')
+          foreach ($binary in @($claude, $codex, $opencode)) {
+            if (-not (Test-Path $binary -PathType Leaf)) { throw "Agent executable missing: $binary" }
+          }
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          & $claude --version
+          & $codex --version
+          & $opencode --version
+          # Model endpoints are loopback and the probe gives agents a fresh environment with dummy keys.
+          $cases = @(
+            '--runtime', (Join-Path $PWD 'target/debug/examples/live_turn.exe'),
+            '--node', $node, '--claude', $claude, '--codex', $codex, '--pi', $pi, '--opencode', $opencode,
+            '--claude-acp', (Join-Path $modules '@agentclientprotocol/claude-agent-acp/dist/index.js'),
+            '--codex-acp', (Join-Path $modules '@agentclientprotocol/codex-acp/dist/index.js'),
+            '--pi-acp', (Join-Path $modules 'pi-acp/dist/index.js'), '--opencode-v1', '--timeout', '35'
+          )
+          python -u .github/qa/stage-12-acp-lifecycle.py @cases --scenario crash
+          exit $LASTEXITCODE
