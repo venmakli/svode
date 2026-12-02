@@ -9,6 +9,7 @@ import {
 
 export class RuntimeCapabilityUnavailableError extends Error {}
 export class RemoteRuntimeActionError extends Error {}
+export class RuntimeOutcomeUnknownError extends Error {}
 export class RuntimeCopySupersededError extends Error {}
 
 export class RuntimeCreationNeedsCheck extends Error {
@@ -97,14 +98,23 @@ async function invokeRuntimeRequest<T>(
         case "runtime_restarted":
           throw new Error(m.runtime_error_restarted(), { cause: error });
         case "operation_outcome_unknown":
-          throw new Error(m.runtime_error_outcome_unknown(), { cause: error });
+          throw new RuntimeOutcomeUnknownError(
+            m.runtime_error_outcome_unknown(),
+            { cause: error },
+          );
         case "creation_outcome_unknown":
-          if ("key" in error && request.operation === "create_page") {
+          if ("key" in error && typeof request.operation === "string") {
             throw new RuntimeCreationNeedsCheck(
               () =>
                 invokeRuntimeRequest(
                   {
-                    type: "check_page_creation",
+                    type:
+                      request.operation === "create_page"
+                        ? "check_page_creation"
+                        : "check_collection_creation",
+                    ...(request.operation === "create_page"
+                      ? {}
+                      : { operation: request.operation }),
                     params: request.params,
                     key: error.key,
                   },

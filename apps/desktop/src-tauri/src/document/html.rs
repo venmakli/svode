@@ -15,9 +15,9 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 
 use super::source::{DocumentSourceError, map_io_error, reject_registered_space_boundary};
-use crate::attachments::source::resolve_registered_owner;
 use crate::repo_path::{RootMode, normalize_repo_relative, repo_relative_from_base};
 use svode_core::system_path;
+use svode_runtime::attachments::source::resolve_registered_owner;
 
 /// The largest HTML file shown.
 pub(crate) const HTML_DOCUMENT_LIMIT: u64 = 16 * 1024 * 1024;

@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { usePeekNavigation } from "@/features/scope-surfaces";
 import { type ReactNode, lazy, Suspense, useEffect, useRef } from "react";
 import { Paperclip } from "lucide-react";
@@ -83,7 +84,9 @@ export function AttachmentsPeek({
     target?.item.kind === "app";
   const isDocument = target?.item.kind === "document";
   const isMedia = target?.item.kind === "media";
-  const isBinaryViewer = isDocument || isMedia;
+  const remoteBinary =
+    (isDocument || isMedia) && isRemoteCopyKey(resolvedProjectPath);
+  const isBinaryViewer = !remoteBinary && (isDocument || isMedia);
   const fileChanges =
     target && isBinaryViewer ? (
       <ChangesControl
@@ -145,6 +148,12 @@ export function AttachmentsPeek({
             }
             onClose={() => void close()}
           />
+        ) : remoteBinary ? (
+          <Empty className="min-h-full">
+            <EmptyDescription>
+              {m.runtime_error_remote_surface_unavailable()}
+            </EmptyDescription>
+          </Empty>
         ) : target?.item.kind === "document" ? (
           <Suspense fallback={<DocumentPeekLoadingState />}>
             <DocumentSurface

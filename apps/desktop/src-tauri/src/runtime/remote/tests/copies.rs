@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use svode_runtime::channel::{ClientClass, ClientHello, SUPPORTED_GENERATIONS};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use svode_runtime::channel::{ClientClass, ClientHello, SUPPORTED_GENERATIONS, SignalNotification};
 use svode_runtime::framing::{Frame, read_frame, write_frame};
 use tokio::io::DuplexStream;
 use tokio::sync::Notify;
@@ -18,6 +18,7 @@ struct ServedCopy {
     address: ProjectAddress,
     root: PathBuf,
     instance: Mutex<String>,
+    collection_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
     file: Mutex<(String, usize)>,
     tree: &'static str,
@@ -35,6 +36,7 @@ impl ServedCopy {
             .unwrap(),
             root: root.to_owned(),
             instance: Mutex::new(test_id()),
+            collection_caps: AtomicBool::new(false),
             created: Mutex::new(None),
             file: Mutex::new((body.into(), 1)),
             tree,
@@ -70,11 +72,19 @@ impl ServedCopy {
             panic!("expected hello");
         };
         assert_eq!(hello["type"], "hello");
+        let mut capabilities = vec![Capability::ProjectDetails, Capability::Pages];
+        if self.collection_caps.load(Ordering::Relaxed) {
+            capabilities.extend([
+                Capability::Collections,
+                Capability::Attachments,
+                Capability::AppManifest,
+            ]);
+        }
         let welcome = json!({
             "type": "welcome", "generation": 1, "build": "test",
             "machine": { "id": self.address.machine_id, "name": "Copy" },
             "instanceId": instance_id,
-            "capabilities": [Capability::ProjectDetails, Capability::Pages],
+            "capabilities": capabilities,
             "projection": "interface",
             "caller": {"participantId": test_id(), "deviceId": test_id()}
         });
@@ -87,15 +97,24 @@ impl ServedCopy {
             assert_eq!(address["project"], json!(self.address));
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
-            if operation == "create_page" && request["type"] == "request" {
+            if (operation == "create_page" || operation == "create_template")
+                && request["type"] == "request"
+            {
                 let mut created = self.created.lock().unwrap();
                 assert!(created.is_none(), "creation was sent again");
-                *created = Some((request["key"].clone(), json!({ "path": "Created.md" })));
+                *created = Some((
+                    request["key"].clone(),
+                    if operation == "create_page" {
+                        json!({ "path": "Created.md" })
+                    } else {
+                        json!("Tasks/.templates/Preset.md")
+                    },
+                ));
                 // Accept the create and lose the response before the client reads it.
                 return;
             }
             let value = match operation.as_str().unwrap() {
-                "create_page" if request["type"] == "operation_outcome" => {
+                "create_page" | "create_template" if request["type"] == "operation_outcome" => {
                     let created = self.created.lock().unwrap();
                     let (key, value) = created.as_ref().expect("an accepted create");
                     assert_eq!(&request["key"], key);
@@ -112,6 +131,40 @@ impl ServedCopy {
                     "hasSpaces": false
                 }]),
                 "get_space_config" => json!({ "name": "Remote copy" }),
+                "get_collection_schema" | "add_schema_column" => {
+                    if operation == "add_schema_column" {
+                        assert_eq!(params["column"]["relation_scope"]["id"], "same/child:space");
+                    }
+                    json!({"columns":[{"name":"Relation","type":"relation","relation_scope":{"type":"space","id":"same/child:space"},"relation":"Tasks"}]})
+                }
+                "change_schema_type" => {
+                    assert_eq!(
+                        params["conversionStrategy"]["relation_scope"]["id"],
+                        "same/child:space"
+                    );
+                    json!({"schema":{"columns":[{"name":"Relation","type":"relation","relation_scope":{"type":"space","id":"same/child:space"},"relation":"Tasks"}]},"warnings":[]})
+                }
+                "query_collection_items" => {
+                    assert_eq!(address["spaceId"], "same/child:space");
+                    assert_eq!(params, &json!({"collectionPath": "Tasks"}));
+                    json!([{"path": "Tasks/Entry.md", "meta": {"title": self.tree}}])
+                }
+                "attachments_list" => {
+                    assert_eq!(address["scope"], "project");
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    json!({
+                        "generation": "fixture",
+                        "owner": {"projectPath": self.root,
+                            "spacePath": self.root.join("host-child"),
+                            "repositoryPath": self.root.join("host-child"),
+                            "spaceId": "same/child:space", "ownerPath":"."},
+                        "items": [{"path":"Brief.pdf", "key":"document:Brief.pdf"}], "diagnostics":[]
+                    })
+                }
+                "app_manifest_metadata" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    json!({"status":"metadata","runtimeType":"process","ownerDirectory":"."})
+                }
                 "list_tree_children" => json!([{ "path": "Plan.md", "title": self.tree }]),
                 "read_page" => {
                     assert_eq!(address["spaceId"], "same/child:space");
@@ -527,4 +580,131 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
     })
     .await
     .expect("blocked login and explicit recovery finish");
+}
+
+#[tokio::test]
+async fn collection_metadata_routes_to_the_copy_and_creation_outcome_is_read_only() {
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(fixture.path(), "A", "Body A");
+    let b = ServedCopy::new(fixture.path(), "B", "Body B");
+    a.collection_caps.store(true, Ordering::Relaxed);
+    b.collection_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key_a = routes.prepare_copy(a.address.clone(), a.connector());
+    let key_b = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key_a).await;
+    let space_a = child_key(&routes, &key_a).await;
+    let space_b = space_key(&b.address, "same/child:space");
+    let rows = route
+        .call(
+            "query_collection_items",
+            json!({"space":space_a,"projectPath":key_a,"collectionPath":"Tasks"}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["meta"]["title"], "A");
+    let schema = route
+        .call(
+            "get_collection_schema",
+            json!({"space":space_a,"collectionPath":"Tasks"}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(schema["columns"][0]["relation_scope"]["id"], space_a);
+    let column = schema["columns"][0].clone();
+    let written = route
+        .call(
+            "add_schema_column",
+            json!({"space":space_a,"projectPath":key_a,"collectionPath":"Tasks","column":column}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(written["columns"][0]["relation_scope"]["id"], space_a);
+    let converted = route
+        .call("change_schema_type", json!({
+            "space":space_a,"projectPath":key_a,"collectionPath":"Tasks",
+            "columnName":"Relation","newType":"relation",
+            "conversionStrategy":{"relation":"Tasks","relation_scope":{"type":"space","id":space_a}}
+        }), None).await.unwrap();
+    assert_eq!(
+        converted["schema"]["columns"][0]["relation_scope"]["id"],
+        space_a
+    );
+    assert!(matches!(
+        route
+            .call(
+                "add_schema_column",
+                json!({
+                    "space":space_a,"projectPath":key_a,"collectionPath":"Tasks",
+                    "column":{"name":"Foreign","type":"relation","relation":"Tasks",
+                        "relation_scope":{"type":"space","id":space_b}}
+                }),
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let args = json!({"projectPath":key_a, "spaceId":space_a, "ownerPath":"."});
+    let snapshot = route
+        .call("attachments_list", args.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot["owner"]["projectPath"], key_a);
+    assert_eq!(snapshot["owner"]["spacePath"], space_a);
+    assert_eq!(snapshot["owner"]["repositoryPath"], space_a);
+    assert_eq!(snapshot["owner"]["spaceId"], space_a);
+    assert_eq!(snapshot["items"][0]["path"], "Brief.pdf");
+    let metadata = route
+        .call("app_manifest_metadata", args.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(metadata["status"], "metadata");
+    assert!(matches!(
+        route
+            .call(
+                "attachments_list",
+                json!({"projectPath":key_a,"spaceId":space_b}),
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let client = route.connect(None).await.unwrap();
+    let signal = SignalNotification::Changed {
+        address: RequestAddress::Space {
+            project: a.address.clone(),
+            space_id: Some("same/child:space".into()),
+        },
+        name: "attachments:invalidated".into(),
+        evidence: json!({"ownerPath": ".", "generation": 1, "changes": [{"path":"Brief.pdf","kind":"binary"}]}),
+    };
+    let translated = route.translate(&client, signal).await.unwrap();
+    assert_eq!(translated["payload"]["projectPath"], key_a);
+    assert_eq!(translated["payload"]["spacePath"], space_a);
+    let create = json!({"space":space_a,"projectPath":key_a,"collectionPath":"Tasks","title":"Preset","kind":"leaf"});
+    let Err(RuntimeError::CreationOutcomeUnknown { key }) =
+        route.call("create_template", create.clone(), None).await
+    else {
+        panic!("lost accepted template reply")
+    };
+    assert_eq!(
+        route
+            .check_collection_creation("create_template", create, key)
+            .await
+            .unwrap(),
+        "Tasks/.templates/Preset.md"
+    );
+    let route = choose(&routes, &key_b).await;
+    let rows = route
+        .call(
+            "query_collection_items",
+            json!({"space":space_b,"projectPath":key_b,"collectionPath":"Tasks"}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["meta"]["title"], "B");
 }

@@ -262,6 +262,9 @@ async fn exercise_owner_devices() {
         Capability::Pages,
         Capability::ProjectDetails,
         Capability::RepositoryAccess,
+        Capability::Collections,
+        Capability::Attachments,
+        Capability::AppManifest,
         Capability::AgentSessions,
         Capability::Lifecycle,
     ];
@@ -466,6 +469,9 @@ async fn exercise_process() {
             Capability::Pages,
             Capability::ProjectDetails,
             Capability::RepositoryAccess,
+            Capability::Collections,
+            Capability::Attachments,
+            Capability::AppManifest,
             Capability::AgentSessions,
             Capability::Lifecycle
         ]
@@ -891,6 +897,389 @@ async fn assert_project_signals(
             .iter()
             .any(|space| space["id"] == added.id)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collections_attachments_and_app_metadata_are_project_host_projections() {
+    async fn call(
+        client: &ChannelClient,
+        address: RequestAddress,
+        operation: &str,
+        args: Value,
+    ) -> Value {
+        timeout(
+            Duration::from_secs(15),
+            client.call(address, operation, object(args)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{operation}: request did not finish"))
+        .unwrap_or_else(|error| panic!("{operation}: {error:?}"))
+    }
+    let installation = Installation::isolated();
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("primary");
+    let other = fixture.path().join("other");
+    let child_id = make_project(&project, "Primary", Some("notes")).unwrap();
+    make_project(&other, "Other", None);
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let address = register(&installation, &project, "primary", &host);
+    let denied = register(&installation, &other, "other", &host);
+    let notes = project.join("notes");
+    fs::write(notes.join("Brief.pdf"), b"remote fixture").unwrap();
+    fs::write(notes.join("app.yaml"), "runtime:\n  type: process\n  start:\n    argv: [svode-no-such-app-executable]\n  url: http://127.0.0.1:3210\n").unwrap();
+    let mut process = installation
+        .command(&[project.as_path()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = connect(&installation, &mut process).await;
+    let second = connect(&installation, &mut process).await;
+    let target = space_scope(&address, Some(child_id.clone()));
+    let project_target = project_scope(&address);
+    for capability in [
+        Capability::Collections,
+        Capability::Attachments,
+        Capability::AppManifest,
+    ] {
+        assert!(client.hello().capabilities.contains(&capability));
+    }
+    assert!(!client.hello().capabilities.contains(&Capability::Apps));
+    call(&client, target.clone(), "watch_space", json!({})).await;
+    for capability in [Capability::Pages, Capability::Attachments] {
+        client
+            .set_signal_interest(target.clone(), capability, true)
+            .await
+            .unwrap();
+    }
+    let metadata = call(
+        &client,
+        project_target.clone(),
+        "app_manifest_metadata",
+        json!({
+            "spaceId": child_id, "ownerPath": "."
+        }),
+    )
+    .await;
+    assert_eq!(metadata["status"], "metadata");
+    assert_eq!(metadata["runtimeType"], "process");
+    assert!(metadata.get("process").is_none());
+    assert!(metadata.get("viewportUrl").is_none());
+    let list = call(
+        &client,
+        project_target.clone(),
+        "attachments_list",
+        json!({
+            "spaceId": child_id, "ownerPath": "."
+        }),
+    )
+    .await;
+    assert!(
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["path"] == "Brief.pdf" && row["sizeBytes"] == 14)
+    );
+    assert_eq!(list["owner"]["spaceId"], child_id);
+    assert!(matches!(
+        client
+            .call(
+                project_scope(&denied),
+                "attachments_list",
+                object(json!({}))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    assert!(matches!(
+        client
+            .call(
+                target.clone(),
+                "get_collection_schema",
+                object(json!({"space": other, "collectionPath": "."}))
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    client
+        .call_keyed(
+            target.clone(),
+            "create_collection",
+            object(json!({"title": "Tasks"})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    call(
+        &client,
+        target.clone(),
+        "add_schema_column",
+        json!({
+            "collectionPath": "Tasks", "column": {"name":"Notes", "type":"text"}
+        }),
+    )
+    .await;
+    let key = client.operation_key();
+    let template_params = object(json!({"collectionPath":"Tasks","title":"Preset","kind":"leaf"}));
+    let template = client
+        .call_keyed(
+            target.clone(),
+            "create_template",
+            template_params.clone(),
+            key,
+        )
+        .await
+        .unwrap();
+    let same = client
+        .call_keyed(target.clone(), "create_template", template_params, key)
+        .await
+        .unwrap();
+    assert_eq!(template, same);
+    let templates = call(
+        &second,
+        target.clone(),
+        "list_templates",
+        json!({"collectionPath":"Tasks"}),
+    )
+    .await;
+    assert_eq!(templates.as_array().unwrap().len(), 1);
+    let slug = templates[0]["slug"].as_str().unwrap();
+    let item = client
+        .call_keyed(
+            target.clone(),
+            "instantiate_template",
+            object(json!({
+                "collectionPath":"Tasks", "templateSlug":slug, "parentDir":"Tasks",
+                "initialTitle":"Entry", "forceFolder":false,
+            })),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    let item_path = item["path"].as_str().unwrap();
+    assert!(notes.join(item_path).is_file());
+    call(
+        &client,
+        target.clone(),
+        "update_page_field",
+        json!({
+            "filePath": item_path, "field":"Notes", "value":"Saved on host"
+        }),
+    )
+    .await;
+    let items = call(
+        &second,
+        target.clone(),
+        "query_collection_items",
+        json!({"collectionPath":"Tasks"}),
+    )
+    .await;
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["path"], item_path);
+    assert!(items.to_string().contains("Saved on host"));
+    assert!(
+        fs::read_to_string(notes.join(item_path))
+            .unwrap()
+            .contains("Saved on host")
+    );
+    let view = client
+        .call_keyed(
+            target.clone(),
+            "add_view",
+            object(json!({
+                "collectionPath":"Tasks","view":{
+                    "type":"table","name":"Host view","visible_fields":["title","Notes"],
+                    "filter":[{"field":"Notes","op":"eq","value":"Saved on host"}],
+                    "sort":[{"field":"title"}]
+                }
+            })),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        view["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|view| view["name"] == "Host view")
+    );
+    let view_items = call(
+        &second,
+        target.clone(),
+        "list_collection_view_items",
+        json!({
+            "collectionPath":"Tasks","viewName":"Host view"
+        }),
+    )
+    .await;
+    assert_eq!(view_items[0]["path"], item_path);
+    call(
+        &client,
+        target.clone(),
+        "update_view",
+        json!({
+            "collectionPath":"Tasks","viewName":"Host view",
+            "patch":{"filter":[{"field":"Notes","op":"eq","value":"Different"}]}
+        }),
+    )
+    .await;
+    let filtered = call(
+        &second,
+        target.clone(),
+        "list_collection_view_items",
+        json!({
+            "collectionPath":"Tasks","viewName":"Host view"
+        }),
+    )
+    .await;
+    assert!(filtered.as_array().unwrap().is_empty());
+    let relation = call(
+        &second,
+        target.clone(),
+        "resolve_relations_batch",
+        json!({"relation":"Tasks","values":["Entry.md"]}),
+    )
+    .await;
+    assert_eq!(relation[0]["filePath"], item_path);
+    let schema = call(
+        &second,
+        target.clone(),
+        "get_collection_schema",
+        json!({"collectionPath":"Tasks"}),
+    )
+    .await;
+    assert!(
+        schema["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|column| column["name"] == "Notes")
+    );
+    // Two-way relation repair also writes through the common collection owner.
+    fs::create_dir_all(notes.join("Related")).unwrap();
+    fs::write(notes.join("Related/schema.yaml"), "columns:\n  - name: Entry\n    type: relation\n    relation: Tasks\n    two_way: Related\nviews: []\n").unwrap();
+    fs::write(notes.join("Related/Target.md"), "---\ntitle: Target\n---\n").unwrap();
+    call(&client, target.clone(), "add_schema_column", json!({
+        "collectionPath":"Tasks","column":{"name":"Related","type":"relation","relation":"Related","limit":"one","two_way":"Entry"}
+    })).await;
+    call(
+        &client,
+        target.clone(),
+        "update_page_field",
+        json!({
+            "filePath":item_path,"field":"Related","value":"Target.md"
+        }),
+    )
+    .await;
+    // External removal of the reverse field creates drift.
+    fs::write(notes.join("Related/Target.md"), "---\ntitle: Target\n---\n").unwrap();
+    let diagnostics = call(
+        &second,
+        target.clone(),
+        "diagnose_two_way_relation",
+        json!({
+            "collectionPath":"Tasks","column":"Related"
+        }),
+    )
+    .await;
+    assert_eq!(diagnostics["drift"]["missingReverseCount"], 1);
+    call(
+        &client,
+        target.clone(),
+        "repair_two_way_relation",
+        json!({
+            "collectionPath":"Tasks","column":"Related","strategy":"from_this_side"
+        }),
+    )
+    .await;
+    let repaired = call(
+        &second,
+        target.clone(),
+        "diagnose_two_way_relation",
+        json!({
+            "collectionPath":"Tasks","column":"Related"
+        }),
+    )
+    .await;
+    assert_eq!(repaired["drift"]["missingReverseCount"], 0);
+    assert!(
+        fs::read_to_string(notes.join("Related/Target.md"))
+            .unwrap()
+            .contains("Entry.md")
+    );
+
+    // Drain the invalidations generated by creating the collection before
+    // testing a separate external write; overflow is a refresh notification.
+    while matches!(
+        timeout(Duration::from_millis(300), client.next_signal()).await,
+        Ok(Ok(_))
+    ) {}
+    fs::write(notes.join("app.yaml"), "runtime: []\n").unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let signal = client.next_signal().await.unwrap();
+            match signal {
+                SignalNotification::Changed {
+                    address: found,
+                    name,
+                    evidence,
+                } if found == target
+                    && name.starts_with("file:")
+                    && evidence["path"] == "app.yaml"
+                    && evidence["kind"] == "app" =>
+                {
+                    break;
+                }
+                SignalNotification::Refresh => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("manifest invalidation on the host");
+    let invalid = call(
+        &client,
+        project_target.clone(),
+        "app_manifest_metadata",
+        json!({"spaceId":child_id,"ownerPath":"."}),
+    )
+    .await;
+    assert_eq!(invalid["status"], "invalid");
+    fs::write(notes.join("Fresh.pdf"), b"fixture").unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let SignalNotification::Changed {
+                address: found,
+                name,
+                evidence,
+            } = client.next_signal().await.unwrap()
+                && found == target
+                && name == "attachments:invalidated"
+                && evidence.to_string().contains("Fresh.pdf")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("host attachment invalidation reaches interested Space");
+    let list = call(
+        &client,
+        project_target,
+        "attachments_list",
+        json!({"spaceId":child_id}),
+    )
+    .await;
+    assert!(
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["path"] == "Fresh.pdf")
+    );
+    assert!(!other.join("Tasks").exists());
+    process.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

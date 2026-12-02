@@ -1,3 +1,5 @@
+pub mod source;
+
 use serde::Serialize;
 use svode_core::attachments::format::AttachmentAvailability;
 use svode_core::page::identity::SourceShape;
@@ -71,4 +73,24 @@ pub struct AttachmentsSnapshot {
     pub generation: String,
     pub items: Vec<AttachmentItem>,
     pub diagnostics: Vec<AttachmentSourceDiagnostic>,
+}
+
+impl<T: crate::pages::operations_host::PageHost> AttachmentOperations for T {
+    async fn attachments_list(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        owner_path: Option<String>,
+        branch_path: Option<String>,
+    ) -> Result<AttachmentsSnapshot, AppError> {
+        let owner = source::resolve_attachment_owner(
+            std::path::Path::new(&project_path),
+            space_id.as_deref(),
+            owner_path.as_deref(),
+        )?;
+        match branch_path {
+            Some(path) => source::list_attachment_branch(owner, &path).await,
+            None => source::list_registered_owner(owner).await,
+        }
+    }
 }

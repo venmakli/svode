@@ -203,14 +203,14 @@ impl RemoteProject {
         let _ = owner;
 
         for (target, capability) in state.scopes.values() {
-            let result = client
-                .set_signal_interest(target.clone(), *capability, true)
+            let result = self
+                .set_channel_interest(&client, target.clone(), *capability, true)
                 .await;
             tolerate_gone_space(result)?;
         }
         for (target, watch_files) in state.watches.values() {
-            let result = client
-                .set_signal_interest(target.clone(), Capability::Pages, true)
+            let result = self
+                .set_channel_interest(&client, target.clone(), Capability::Pages, true)
                 .await;
             tolerate_gone_space(result)?;
             let result = client
@@ -311,6 +311,150 @@ impl RemoteProject {
         }
     }
 
+    /// Some project-scoped operations identify a registered child with a
+    /// client-issued key. Only keys belonging to this open copy may cross
+    /// the transport, and the host resolves the resulting registered id.
+    fn un_scope_child_id(&self, params: &mut Map<String, Value>) -> Result<(), RuntimeError> {
+        if !self.is_external() {
+            return Ok(());
+        }
+        let Some(value) = params.get_mut("spaceId") else {
+            return Ok(());
+        };
+        if value.is_null() {
+            return Ok(());
+        }
+        let key = value.as_str().ok_or(RuntimeError::AddressDenied)?;
+        let spaces = self.spaces.lock().unwrap();
+        let id = spaces
+            .iter()
+            .find(|(_, issued)| issued.as_str() == key)
+            .map(|(id, _)| id)
+            .ok_or(RuntimeError::AddressDenied)?;
+        *value = json!(id);
+        Ok(())
+    }
+
+    fn scope_attachments_result(
+        &self,
+        value: &mut Value,
+        requested_space: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        if !self.is_external() {
+            return Ok(());
+        }
+        let owner = value.get_mut("owner").ok_or(RuntimeError::AddressDenied)?;
+        let project = owner["projectPath"]
+            .as_str()
+            .ok_or(RuntimeError::AddressDenied)?;
+        let space = owner["spacePath"]
+            .as_str()
+            .ok_or(RuntimeError::AddressDenied)?;
+        let repo = owner["repositoryPath"]
+            .as_str()
+            .ok_or(RuntimeError::AddressDenied)?;
+        if owner["spaceId"].as_str() != requested_space
+            || (!owner["spaceId"].is_null() && !owner["spaceId"].is_string())
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let (space_key, id) = match owner["spaceId"].as_str() {
+            None => (self.root.to_string_lossy().into_owned(), Value::Null),
+            Some(id) => {
+                let key = self
+                    .spaces
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .ok_or(RuntimeError::AddressDenied)?;
+                (key.clone(), json!(key))
+            }
+        };
+        let repo_key = if repo == project {
+            self.root.to_string_lossy().into_owned()
+        } else if repo == space {
+            space_key.clone()
+        } else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        owner["repositoryPath"] = json!(repo_key);
+        owner["projectPath"] = json!(self.root);
+        owner["spacePath"] = json!(space_key);
+        owner["spaceId"] = id;
+        Ok(())
+    }
+
+    // Schemas store a portable registered Space id. The Desktop surface
+    // uses a copy-scoped Space id so equal ids in two clones cannot collide.
+    fn scope_collection_schema(&self, schema: &mut Value) {
+        if !self.is_external() {
+            return;
+        }
+        let Some(columns) = schema.get_mut("columns").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for column in columns {
+            if let Some(scope) = column.get_mut("relation_scope")
+                && scope["type"] == "space"
+                && let Some(id) = scope["id"].as_str()
+            {
+                scope["id"] = json!(space_key(&self.address, id));
+            }
+        }
+    }
+
+    fn scope_collection_result(&self, operation: &str, value: &mut Value) {
+        match operation {
+            "get_page_schema" | "change_schema_type" => {
+                if let Some(schema) = value.get_mut("schema") {
+                    self.scope_collection_schema(schema);
+                }
+            }
+            // Only schema-valued operations; never rewrite user Page fields.
+            "get_collection_schema"
+            | "set_default_template"
+            | "reorder_templates"
+            | "add_view"
+            | "rename_view"
+            | "update_view"
+            | "delete_view"
+            | "duplicate_view"
+            | "reorder_views"
+            | "add_schema_column"
+            | "normalize_unique_id_counter"
+            | "rename_schema_column"
+            | "update_schema_column"
+            | "delete_schema_column"
+            | "add_option"
+            | "rename_option"
+            | "delete_option"
+            | "update_option"
+            | "promote_orphan"
+            | "update_system_field_label" => self.scope_collection_schema(value),
+            _ => {}
+        }
+    }
+
+    fn un_scope_relation_column(&self, column: &mut Value) -> Result<(), RuntimeError> {
+        if !self.is_external() {
+            return Ok(());
+        }
+        if let Some(scope) = column.get_mut("relation_scope")
+            && scope["type"] == "space"
+        {
+            let key = scope["id"].as_str().ok_or(RuntimeError::AddressDenied)?;
+            let spaces = self.spaces.lock().unwrap();
+            let id = spaces
+                .iter()
+                .find(|(_, issued)| issued.as_str() == key)
+                .map(|(id, _)| id)
+                .ok_or(RuntimeError::AddressDenied)?;
+            scope["id"] = json!(id);
+        }
+        Ok(())
+    }
+
     fn scope_page_result(&self, operation: &str, value: &mut Value) {
         let (sources, key) = match operation {
             "write_page_body" | "restore_page_file" => {
@@ -398,6 +542,27 @@ impl RemoteProject {
         if declaration.channel_stream {
             return self.activity(operation, params, stream).await;
         }
+        match operation {
+            "add_schema_column" => {
+                if let Some(column) = params.get_mut("column") {
+                    self.un_scope_relation_column(column)?;
+                }
+            }
+            "update_schema_column" => {
+                if let Some(patch) = params.get_mut("patch") {
+                    self.un_scope_relation_column(patch)?;
+                }
+            }
+            "change_schema_type" => {
+                if let Some(strategy) = params.get_mut("conversionStrategy") {
+                    self.un_scope_relation_column(strategy)?;
+                }
+            }
+            _ => {}
+        }
+        if matches!(operation, "attachments_list" | "app_manifest_metadata") {
+            self.un_scope_child_id(params)?;
+        }
         for field in declaration.channel_fields.unwrap_or_default() {
             params.remove(*field);
         }
@@ -444,6 +609,14 @@ impl RemoteProject {
 
         let key = (declaration.kind == Kind::Create).then(|| client.operation_key());
         let request = std::mem::take(params);
+        let attachment_space = (operation == "attachments_list")
+            .then(|| {
+                request
+                    .get("spaceId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten();
         // Only a CAS write needs its input after an interrupted delivery.
         let recovery = (operation == "write_page_body").then(|| request.clone());
         let opened_id = request
@@ -465,6 +638,10 @@ impl RemoteProject {
                 if operation == "list_spaces" {
                     self.install_spaces(&mut value)?;
                 }
+                self.scope_collection_result(operation, &mut value);
+                if operation == "attachments_list" {
+                    self.scope_attachments_result(&mut value, attachment_space.as_deref())?;
+                }
                 if declaration.capability == Capability::RepositoryAccess {
                     self.scope_repository(&mut value);
                 }
@@ -480,7 +657,11 @@ impl RemoteProject {
             }
             Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
                 match (key, recovery, declaration.kind) {
-                    (Some(key), _, _) if operation == "create_page" && self.is_external() => {
+                    (Some(key), _, _)
+                        if self.is_external()
+                            && (operation == "create_page"
+                                || declaration.capability == Capability::Collections) =>
+                    {
                         return Err(RuntimeError::CreationOutcomeUnknown { key });
                     }
                     (Some(key), _, _) => self.recover_key(target, operation, key).await?,
@@ -522,6 +703,24 @@ impl RemoteProject {
                 self.target(address, routing.scope)
             })??;
         self.recover_key(target, "create_page", key).await
+    }
+
+    pub(in crate::runtime) async fn check_collection_creation(
+        &self,
+        operation: &str,
+        params: Value,
+        key: OperationKey,
+    ) -> Result<Value, RuntimeError> {
+        let (target, routing) =
+            svode_runtime::inspect_operation(operation, &params, |address, routing| {
+                (self.target(address, routing.scope), routing)
+            })?;
+        if routing.capability != Capability::Collections || routing.kind != Kind::Create {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let mut result = self.recover_key(target?, operation, key).await?;
+        self.scope_collection_result(operation, &mut result);
+        Ok(result)
     }
 
     fn relative_value(&self, path: &Value) -> Result<Value, RuntimeError> {

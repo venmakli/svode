@@ -34,7 +34,7 @@ export function ReadyAppViewport({
   onRestart(): void;
   onStop(): void;
   onRerunSetup(): void;
-  onShowFiles(): void;
+  onShowFiles?: () => void;
   onOpenBrowser(url: string): void;
   onVariables?(): void;
 }) {
@@ -106,19 +106,23 @@ export function ReadyAppViewport({
               <TooltipContent side="bottom">{m.app_variables()}</TooltipContent>
             </Tooltip>
           ) : null}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                size="icon-sm"
-                variant="secondary"
-                aria-label={m.app_show_files()}
-                onClick={onShowFiles}
-              >
-                <FolderOpen />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">{m.app_show_files()}</TooltipContent>
-          </Tooltip>
+          {onShowFiles ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="secondary"
+                  aria-label={m.app_show_files()}
+                  onClick={onShowFiles}
+                >
+                  <FolderOpen />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {m.app_show_files()}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
           {session.runtimeType !== "static" ? (
             <Tooltip>
               <TooltipTrigger asChild>

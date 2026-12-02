@@ -63,6 +63,12 @@ impl ClientPlacement {
                 .expect("ProjectDetails has a complete channel binding"),
             svode_runtime::git::access::Operation::bind_channel(host.clone())
                 .expect("RepositoryAccess has a complete channel binding"),
+            svode_runtime::collections::Operation::bind_channel(host.clone())
+                .expect("Collections have a complete channel binding"),
+            svode_runtime::attachments::Operation::bind_channel(host.clone())
+                .expect("Attachments have a complete channel binding"),
+            svode_runtime::app_manifest::Operation::bind_channel(host.clone())
+                .expect("AppManifest has a complete channel binding"),
             agent_sessions::Operation::bind_channel(host)
                 .expect("AgentSessions has a complete channel binding"),
         ];

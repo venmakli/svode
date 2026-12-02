@@ -1,3 +1,4 @@
+import { confirmCollectionCreation } from "./creation";
 import {
   createTemplate as createTemplateDto,
   deleteTemplate as deleteTemplateDto,
@@ -40,13 +41,15 @@ export async function createTemplate({
   kind: TemplateKind;
   projectPath?: string | null;
 }) {
-  return createTemplateDto({
-    spacePath,
-    collectionPath,
-    title,
-    kind: templateKindToCommand(kind),
-    projectPath: projectPath ?? null,
-  });
+  return confirmCollectionCreation(
+    createTemplateDto({
+      spacePath,
+      collectionPath,
+      title,
+      kind: templateKindToCommand(kind),
+      projectPath: projectPath ?? null,
+    }),
+  );
 }
 
 export async function deleteTemplate({
@@ -79,12 +82,14 @@ export async function duplicateTemplate({
   templateSlug: string;
   projectPath?: string | null;
 }) {
-  return duplicateTemplateDto({
-    spacePath,
-    collectionPath,
-    templateSlug,
-    projectPath: projectPath ?? null,
-  });
+  return confirmCollectionCreation(
+    duplicateTemplateDto({
+      spacePath,
+      collectionPath,
+      templateSlug,
+      projectPath: projectPath ?? null,
+    }),
+  );
 }
 
 export async function instantiateTemplate({
@@ -108,17 +113,19 @@ export async function instantiateTemplate({
   contextualDefaults?: Record<string, unknown> | null;
   projectPath?: string | null;
 }) {
-  return instantiateTemplateDto({
-    spacePath,
-    collectionPath,
-    templateSlug,
-    parentDir,
-    initialTitle: initialTitle ?? null,
-    allocateUniqueTitle: Boolean(allocateUniqueTitle),
-    forceFolder: Boolean(forceFolder),
-    contextualDefaults: contextualDefaults ?? {},
-    projectPath: projectPath ?? null,
-  }).then(normalizePage);
+  return confirmCollectionCreation(
+    instantiateTemplateDto({
+      spacePath,
+      collectionPath,
+      templateSlug,
+      parentDir,
+      initialTitle: initialTitle ?? null,
+      allocateUniqueTitle: Boolean(allocateUniqueTitle),
+      forceFolder: Boolean(forceFolder),
+      contextualDefaults: contextualDefaults ?? {},
+      projectPath: projectPath ?? null,
+    }),
+  ).then(normalizePage);
 }
 
 export async function setDefaultTemplate({

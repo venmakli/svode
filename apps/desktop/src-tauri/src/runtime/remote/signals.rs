@@ -24,6 +24,29 @@ impl RemoteProject {
         }
     }
 
+    pub(super) async fn set_channel_interest(
+        &self,
+        client: &ChannelClient,
+        target: RequestAddress,
+        capability: Capability,
+        enabled: bool,
+    ) -> Result<(), svode_runtime::channel::ChannelError> {
+        client
+            .set_signal_interest(target.clone(), capability, enabled)
+            .await?;
+        if capability == Capability::Pages
+            && client
+                .hello()
+                .capabilities
+                .contains(&Capability::Attachments)
+        {
+            client
+                .set_signal_interest(target, Capability::Attachments, enabled)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(in crate::runtime) async fn set_interest(
         &self,
         scope: SignalScope,
@@ -36,8 +59,7 @@ impl RemoteProject {
                 && !state.watches.values().any(|(watch, _)| *watch == target)
                 && let Some(client) = state.client.as_ref().filter(|client| !client.is_closed())
             {
-                client
-                    .set_signal_interest(target, capability, false)
+                self.set_channel_interest(client, target, capability, false)
                     .await
                     .map_err(channel_error)?;
             }
@@ -60,8 +82,7 @@ impl RemoteProject {
         let client = self.connect(None).await?;
         let mut state = self.state.lock().await;
         self.require_client(&state, &client)?;
-        client
-            .set_signal_interest(target.0.clone(), target.1, true)
+        self.set_channel_interest(&client, target.0.clone(), target.1, true)
             .await
             .map_err(channel_error)?;
         state.scopes.insert(scope, target);
@@ -79,8 +100,7 @@ impl RemoteProject {
         let space = self
             .space_path(&target)
             .ok_or(RuntimeError::AddressDenied)?;
-        client
-            .set_signal_interest(target.clone(), Capability::Pages, true)
+        self.set_channel_interest(&client, target.clone(), Capability::Pages, true)
             .await
             .map_err(channel_error)?;
         let watch_files = params
@@ -112,8 +132,7 @@ impl RemoteProject {
                 .await
                 .map_err(channel_error)?;
             if !state.scopes.values().any(|(scope, _)| *scope == target) {
-                client
-                    .set_signal_interest(target, Capability::Pages, false)
+                self.set_channel_interest(client, target, Capability::Pages, false)
                     .await
                     .map_err(channel_error)?;
             } else {
@@ -278,7 +297,12 @@ impl RemoteProject {
             evidence["repositoryId"].as_str()?;
             self.scope_repository(&mut evidence);
         } else if let Some(space) = self.space_path(&address) {
-            evidence["space"] = json!(space);
+            if name == "attachments:invalidated" {
+                evidence["spacePath"] = json!(space);
+                evidence["projectPath"] = json!(self.root);
+            } else {
+                evidence["space"] = json!(space);
+            }
         } else if address == self.project_target() {
             match name.as_str() {
                 "space:added" | "space:removed" | "space:status_changed" => {

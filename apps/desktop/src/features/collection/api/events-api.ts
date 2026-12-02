@@ -1,3 +1,4 @@
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import {
   listenFileChanged,
   listenFileCreated,
@@ -43,6 +44,10 @@ export async function listenCollectionDataChanges({
   onDataChanged: (kind: CollectionFileChangeKind) => void;
 }): Promise<UnlistenFn> {
   const unlisteners = await Promise.all([
+    listenRuntimeSpaceRefresh(spacePath, () => {
+      onDataChanged("schema");
+      onDataChanged("items");
+    }),
     ...[listenFileCreated, listenFileChanged, listenFileDeleted].map(
       (listenFile) =>
         listenFile((payload) => {

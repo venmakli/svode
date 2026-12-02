@@ -11,7 +11,7 @@ const TTL: Duration = Duration::from_secs(3);
 /// Pending Page writes whose exact published version can identify a watcher echo.
 pub struct WriteNonceRegistry {
     entries: Mutex<HashMap<PathBuf, PendingWrite>>,
-    source_publication: Mutex<()>,
+    source_publication: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,17 +33,28 @@ impl WriteNonceRegistry {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            source_publication: Mutex::new(()),
+            source_publication: tokio::sync::Mutex::new(()),
         }
     }
 
+    /// On the dedicated watcher thread. It may synchronously wait for
+    /// projection work driven by the async runtime while holding this guard.
     pub fn with_source_publication<T>(
         &self,
         operation: impl FnOnce() -> Result<T, crate::page::PageError>,
     ) -> Result<T, crate::page::PageError> {
-        let _guard = self.source_publication.lock().map_err(|_| {
-            crate::page::PageError::General("source publication lock is poisoned".into())
-        })?;
+        let _guard = self.source_publication.blocking_lock();
+        operation()
+    }
+
+    /// Managed async Page mutations must yield while the watcher holds the
+    /// guard: blocking an executor worker can also park the projection work
+    /// that will release the watcher. Both paths lock the same publication.
+    pub async fn with_source_publication_async<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, crate::page::PageError>,
+    ) -> Result<T, crate::page::PageError> {
+        let _guard = self.source_publication.lock().await;
         operation()
     }
 
@@ -112,6 +123,38 @@ impl Default for WriteNonceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn waiting_async_writer_does_not_park_the_runtime_the_observer_needs() {
+        let registry = std::sync::Arc::new(WriteNonceRegistry::new());
+        let (holding, held) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn({
+            let registry = registry.clone();
+            move || {
+                registry
+                    .with_source_publication(|| {
+                        holding.send(()).unwrap();
+                        released
+                            .recv_timeout(Duration::from_secs(2))
+                            .expect("the watcher needs executor work to finish");
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        });
+        held.await.unwrap();
+        let write = registry.with_source_publication_async(|| Ok("saved"));
+        let work = async {
+            // Poll the waiting writer before this executor work releases the
+            // watcher, modeling an async projection task woken by a file event.
+            tokio::task::yield_now().await;
+            release.send(()).unwrap();
+        };
+        let (saved, ()) = tokio::join!(write, work);
+        assert_eq!(saved.unwrap(), "saved");
+        watcher.join().unwrap();
+    }
 
     #[test]
     fn source_publication_hides_intermediate_bytes_from_watcher() {

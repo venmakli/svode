@@ -10,10 +10,7 @@ use crate::AppError;
 use svode_core::content_tree::TreeChildKind;
 #[cfg(test)]
 use svode_core::content_tree::{TreeChildNode, TreeNode};
-pub(crate) use svode_core::content_tree::{
-    child_folder_names, has_direct_schema, read_frontmatter_meta_head,
-    read_frontmatter_meta_head_with_fallback,
-};
+pub(crate) use svode_core::content_tree::{child_folder_names, has_direct_schema};
 #[cfg(test)]
 use svode_core::page::identity::SourceShape;
 

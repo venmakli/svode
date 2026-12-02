@@ -6,6 +6,8 @@ import {
 } from "@/platform/filesystem/file-events-api";
 import { invokeCommand } from "@/platform/native/invoke";
 import { listen } from "@/platform/native/events";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import { invokeRuntime } from "@/platform/runtime/client";
 export { listenAppVariablesChanged } from "@/platform/settings/app-variables-api";
 import type {
@@ -60,6 +62,11 @@ export interface AppVariablesProblemDto extends Omit<
 
 export type AppManifestInspectionDto =
   | { status: "missing"; ownerDirectory: string }
+  | {
+      status: "metadata";
+      ownerDirectory: string;
+      runtimeType: AppRuntimeTypeDto;
+    }
   | {
       status: "invalid";
       ownerDirectory: string;
@@ -124,7 +131,9 @@ export function inspectAppManifest(
   owner: AppOwnerDto,
 ): Promise<AppManifestInspectionDto> {
   return invokeRuntime<AppManifestInspectionDto>(
-    "app_manifest_inspect",
+    isRemoteCopyKey(owner.projectPath)
+      ? "app_manifest_metadata"
+      : "app_manifest_inspect",
     backendOwner(owner),
   );
 }
@@ -167,6 +176,7 @@ export function listenAppManifestChanges(
     listenFileCreated(handleEvent, owner.spacePath),
     listenFileChanged(handleEvent, owner.spacePath),
     listenFileDeleted(handleEvent, owner.spacePath),
+    listenRuntimeSpaceRefresh(owner.spacePath, onChange),
   ]).then((unlisteners) => () => {
     for (const unlisten of unlisteners) unlisten();
   });

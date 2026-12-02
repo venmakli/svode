@@ -1,4 +1,8 @@
 import {
+  RemoteRuntimeActionError,
+  RuntimeCapabilityUnavailableError,
+} from "@/platform/runtime/client";
+import {
   useCallback,
   useEffect,
   useRef,
@@ -29,7 +33,14 @@ export function useCollectionSchemaState({
     schema: CollectionSchema | null;
     loading: boolean;
     schemaError: string | null;
-  }>({ targetKey, schema: null, loading: true, schemaError: null });
+    runtimeUnavailable: boolean;
+  }>({
+    targetKey,
+    schema: null,
+    loading: true,
+    schemaError: null,
+    runtimeUnavailable: false,
+  });
   if (activeTargetRef.current !== targetKey) {
     activeTargetRef.current = targetKey;
     loadGenerationRef.current += 1;
@@ -41,12 +52,19 @@ export function useCollectionSchemaState({
     state.targetKey === targetKey
       ? state
       : adoptsPreviousTarget
-        ? { ...state, targetKey, loading: false, schemaError: null }
+        ? {
+            ...state,
+            targetKey,
+            loading: false,
+            schemaError: null,
+            runtimeUnavailable: false,
+          }
         : {
             targetKey,
             schema: null,
             loading: true,
             schemaError: null,
+            runtimeUnavailable: false,
           };
 
   const setSchema = useCallback<
@@ -71,6 +89,7 @@ export function useCollectionSchemaState({
           schema,
           loading: false,
           schemaError: null,
+          runtimeUnavailable: false,
         };
       });
     },
@@ -95,7 +114,14 @@ export function useCollectionSchemaState({
             (background && current.targetKey === requestTarget) || retargeting
               ? current.loading
               : true,
-          schemaError: null,
+          schemaError:
+            background && current.targetKey === requestTarget
+              ? current.schemaError
+              : null,
+          runtimeUnavailable:
+            background &&
+            current.targetKey === requestTarget &&
+            current.runtimeUnavailable,
         };
       });
       try {
@@ -112,6 +138,7 @@ export function useCollectionSchemaState({
             schema: normalizeSchema(nextSchema),
             loading: false,
             schemaError: null,
+            runtimeUnavailable: false,
           });
         }
       } catch (error) {
@@ -124,7 +151,14 @@ export function useCollectionSchemaState({
             targetKey: requestTarget,
             schema: current.targetKey === requestTarget ? current.schema : null,
             loading: false,
-            schemaError: String(error),
+            schemaError:
+              error instanceof RemoteRuntimeActionError ||
+              error instanceof RuntimeCapabilityUnavailableError
+                ? error.message
+                : String(error),
+            runtimeUnavailable:
+              error instanceof RemoteRuntimeActionError ||
+              error instanceof RuntimeCapabilityUnavailableError,
           }));
         }
       }
@@ -141,6 +175,7 @@ export function useCollectionSchemaState({
     setSchema,
     loading: visibleState.loading,
     schemaError: visibleState.schemaError,
+    runtimeUnavailable: visibleState.runtimeUnavailable,
     refreshSchema: useCallback(() => reload({ background: true }), [reload]),
   };
 }

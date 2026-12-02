@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { openAppOwnerDirectory, openAppUrlInBrowser } from "../api/app-api";
 import { useAppSession } from "../hooks/use-app-session";
 import { useAppSourceReload } from "../hooks/use-app-source-reload";
@@ -36,7 +37,11 @@ export function AppSurface({
       onRestart={restart}
       onStop={stop}
       onRerunSetup={rerunSetup}
-      onShowFiles={() => void openAppOwnerDirectory(owner)}
+      onShowFiles={
+        isRemoteCopyKey(owner.projectPath)
+          ? undefined
+          : () => void openAppOwnerDirectory(owner)
+      }
       onOpenBrowser={(url) => void openAppUrlInBrowser(url)}
       onVariables={onOpenVariables}
     />
@@ -60,7 +65,7 @@ export function AppViewport({
   onRestart(): void;
   onStop(): void;
   onRerunSetup(): void;
-  onShowFiles(): void;
+  onShowFiles?: () => void;
   onOpenBrowser(url: string): void;
   onVariables?(): void;
 }) {
@@ -69,9 +74,25 @@ export function AppViewport({
     return (
       <AppRecovery
         title={m.app_load_error_title()}
-        description={m.app_load_error_description()}
+        description={session.reason ?? m.app_load_error_description()}
         onRetry={onRetry}
         onShowFiles={onShowFiles}
+      />
+    );
+  }
+  if (session.status === "metadata") {
+    return (
+      <AppRecovery
+        title={m.app_unavailable_title()}
+        description={[
+          m.app_remote_manifest_only({
+            runtime: session.runtimeType,
+          }),
+          session.refreshError,
+        ]
+          .filter(Boolean)
+          .join(" ")}
+        onRetry={onRetry}
       />
     );
   }

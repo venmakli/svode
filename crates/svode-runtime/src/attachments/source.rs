@@ -4,29 +4,30 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
 
-use crate::AppError;
-use crate::files::tree::{
+use crate::error::AppError;
+use svode_core::content_tree::children::{DirectoryFacts, DirectoryKind, is_regular_source};
+use svode_core::content_tree::{
     child_folder_names, has_direct_schema, read_frontmatter_meta_head,
     read_frontmatter_meta_head_with_fallback,
 };
-use crate::git::dates::derive_date_overrides;
-use crate::repo_path::{RootMode, normalize_repo_relative};
-use crate::space::read::resolve_space_target;
-use svode_core::content_tree::children::{DirectoryFacts, DirectoryKind, is_regular_source};
+use svode_core::git::path::{RootMode, normalize_repo_relative};
+use svode_core::git::state::detected_cli;
+use svode_core::page::dates::PageDateOverrides;
 use svode_core::page::identity::{
     ArtifactKind, MarkdownIdentityFacts, SourceShape, is_agent_context_source,
     resolve_markdown_identity,
 };
+use svode_core::page::resolve_space_target;
 use svode_core::system_path;
 
-use svode_core::attachments::format::AttachmentAvailability;
-use svode_runtime::attachments::{
+use super::{
     AttachmentItem, AttachmentKind, AttachmentOwnerIdentity, AttachmentSourceDiagnostic,
     AttachmentsSnapshot,
 };
+use svode_core::attachments::format::AttachmentAvailability;
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedRegisteredOwner {
+pub struct ResolvedRegisteredOwner {
     pub project_path: PathBuf,
     pub space_id: Option<String>,
     pub space_path: PathBuf,
@@ -35,7 +36,7 @@ pub(crate) struct ResolvedRegisteredOwner {
     pub owner_relative_path: String,
 }
 
-pub(crate) fn resolve_registered_owner(
+pub fn resolve_registered_owner(
     project_path: &Path,
     space_id: Option<&str>,
 ) -> Result<ResolvedRegisteredOwner, AppError> {
@@ -60,7 +61,7 @@ pub(crate) fn resolve_registered_owner(
     })
 }
 
-pub(crate) fn resolve_attachment_owner(
+pub fn resolve_attachment_owner(
     project_path: &Path,
     space_id: Option<&str>,
     owner_path: Option<&str>,
@@ -137,13 +138,13 @@ fn ensure_owner_path_components(space_path: &Path, relative: &Path) -> Result<()
     Ok(())
 }
 
-pub(crate) async fn list_registered_owner(
+pub async fn list_registered_owner(
     owner: ResolvedRegisteredOwner,
 ) -> Result<AttachmentsSnapshot, AppError> {
     list_owner_snapshot(owner, true).await
 }
 
-pub(crate) async fn list_attachment_branch(
+pub async fn list_attachment_branch(
     owner: ResolvedRegisteredOwner,
     branch_path: &str,
 ) -> Result<AttachmentsSnapshot, AppError> {
@@ -214,7 +215,13 @@ async fn list_owner_snapshot(
         .filter(|item| item.kind != AttachmentKind::Directory)
         .map(|item| item.source_path.clone())
         .collect::<Vec<_>>();
-    let overrides = derive_date_overrides(&owner.space_path, &source_paths).await;
+    let overrides = match detected_cli() {
+        Some(cli) => {
+            svode_core::page::dates::derive_date_overrides(&cli, &owner.space_path, &source_paths)
+                .await
+        }
+        None => PageDateOverrides::new(),
+    };
     for item in &mut items {
         if let Some(updated) = overrides
             .get(&item.source_path)
@@ -560,7 +567,7 @@ fn normalized_direct_path(
     } else {
         format!("{owner_relative_path}/{direct}")
     };
-    normalize_repo_relative(&path, RootMode::Reject)
+    Ok(normalize_repo_relative(&path, RootMode::Reject)?)
 }
 
 fn modified_time(metadata: &fs::Metadata) -> String {
@@ -605,9 +612,9 @@ fn snapshot_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::config::write_space_config;
-    use crate::space::types::{SpaceConfig, SpaceRef};
     use svode_core::attachments::format::classify_binary_extension;
+    use svode_core::space_config::write as write_space_config;
+    use svode_core::space_config::{SpaceConfig, SpaceRef};
 
     #[tokio::test]
     async fn app_semantic_children_share_hints_routing_and_branch_guards() {

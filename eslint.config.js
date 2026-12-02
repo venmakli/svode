@@ -51,6 +51,8 @@ const allowedFeatureSubpathExceptions = new Set([
   "@/features/properties/display",
   "@/features/properties/panel",
   "@/features/routines/catalog",
+  "@/features/runtime-connection/recovery",
+  "@/features/runtime-connection/connection",
   "@/features/search/app-shell",
   "@/features/settings/agent-sign-in",
   "@/features/space/app-shell",

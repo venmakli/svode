@@ -1,3 +1,8 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  projectRuntimeAvailable,
+  useProjectConnection,
+} from "@/features/runtime-connection/connection";
 import {
   useCallback,
   useEffect,
@@ -78,7 +83,7 @@ export interface CollectionViewsSurfaceProps extends CollectionScreenProps {
 }
 
 export function CollectionViewsSurface({
-  readOnly = false,
+  readOnly: repositoryReadOnly = false,
   spacePath,
   projectPath,
   pagePath,
@@ -112,12 +117,21 @@ export function CollectionViewsSurface({
     setSchema: applySchema,
     loading,
     schemaError,
+    runtimeUnavailable,
     refreshSchema,
   } = useCollectionSchemaState({
     spacePath,
     collectionPath,
     previousCollectionPath,
   });
+  const remote = isRemoteCopyKey(projectPath);
+  const { status } = useProjectConnection(
+    remote ? (projectPath ?? null) : null,
+  );
+  const readOnly =
+    repositoryReadOnly ||
+    runtimeUnavailable ||
+    (remote && !projectRuntimeAvailable(status));
   // Schema and saved views change only by user mutations.
   const signalUserEdit = useSignalUserEdit();
   const setSchema = useCallback<
@@ -330,12 +344,16 @@ export function CollectionViewsSurface({
     return <SchemaConflict spacePath={spacePath} schemaPath={schemaPath} />;
   }
 
-  if (schemaError || !schema) {
+  if (!schema || (schemaError && !runtimeUnavailable)) {
     return (
       <div className="flex min-h-full flex-col">
         <div className="flex h-full flex-col gap-4 p-6">
           <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm">
-            <div className="font-medium">{m.collection_invalid_schema()}</div>
+            <div className="font-medium">
+              {runtimeUnavailable
+                ? m.runtime_error_remote_surface_unavailable()
+                : m.collection_invalid_schema()}
+            </div>
             <div className="mt-1 text-muted-foreground">{schemaError}</div>
           </div>
         </div>
@@ -345,6 +363,11 @@ export function CollectionViewsSurface({
 
   return (
     <div className="flex min-h-full flex-col">
+      {runtimeUnavailable && schemaError && (
+        <div className="px-6 py-2 text-sm text-muted-foreground" role="status">
+          {schemaError}
+        </div>
+      )}
       <CollectionItemMenuProvider value={itemMenu}>
         <CollectionHost
           activePresentationId={activeTab}

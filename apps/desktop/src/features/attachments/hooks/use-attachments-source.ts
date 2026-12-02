@@ -4,6 +4,7 @@ import {
   getAttachmentsSnapshot,
   subscribeAttachmentOwnerLifecycle,
   subscribeAttachmentsInvalidated,
+  subscribeAttachmentRefresh,
   type AttachmentOwnerLifecycleEventDto,
 } from "../api/attachments-api";
 import {
@@ -107,6 +108,10 @@ export function useAttachmentsSource(
         });
       }, INVALIDATION_COALESCE_MS);
     };
+    void subscribeAttachmentRefresh(spacePath, scheduleRefresh).then(
+      retainSubscription,
+      () => undefined,
+    );
     void subscribeAttachmentOwnerLifecycle(projectPath, (event) => {
       if (lifecycleAffectsOwner(event, { projectPath, spaceId, spacePath })) {
         scheduleRefresh();

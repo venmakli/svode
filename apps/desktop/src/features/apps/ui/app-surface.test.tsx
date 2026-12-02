@@ -235,3 +235,25 @@ test("unreadable Variables describe each category within its area", () => {
   expect(unknown.includes("Space variables couldn")).toBe(true);
   expect(unknown.includes("format")).toBe(false);
 });
+
+test("remote manifest metadata reports the validated type without content or native actions", () => {
+  const html = renderToStaticMarkup(
+    <AppViewport
+      session={{
+        status: "metadata",
+        ownerDirectory: ".",
+        runtimeType: "process",
+      }}
+      onRetry={() => undefined}
+      onRestart={() => undefined}
+      onStop={() => undefined}
+      onRerunSetup={() => undefined}
+      onOpenBrowser={() => undefined}
+    />,
+  );
+  expect(html).toContain("Manifest validated (process)");
+  expect(html).toContain("not yet available in a remote project");
+  expect(html).not.toContain("<iframe");
+  expect(html).not.toContain("Stop process");
+  expect(html).not.toContain("Show files");
+});

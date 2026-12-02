@@ -27,6 +27,12 @@ pub enum AppManifestInspection {
         owner_directory: String,
         diagnostics: Vec<AppManifestDiagnostic>,
     },
+    Metadata {
+        #[serde(rename = "ownerDirectory")]
+        owner_directory: String,
+        #[serde(rename = "runtimeType")]
+        runtime_type: AppRuntimeType,
+    },
     Ready {
         #[serde(rename = "ownerDirectory")]
         owner_directory: String,

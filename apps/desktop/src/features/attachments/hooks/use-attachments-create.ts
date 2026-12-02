@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useCallback, useMemo } from "react";
 
 import type { CollectionCreateCapability } from "@/features/collection";
@@ -25,6 +26,7 @@ export function useAttachmentsCreate({
   readOnly: boolean;
   refresh(): Promise<void>;
 }): CollectionCreateCapability {
+  const remote = isRemoteCopyKey(owner.projectPath);
   const openPage = useOpenPage();
   const pageSurface = usePageSurfaceSession();
   const reloadTreePathParent = useSpaceTreeSync(
@@ -49,6 +51,7 @@ export function useAttachmentsCreate({
   );
 
   const importOwnerFile = useCallback(async () => {
+    if (remote) return;
     const sourcePath = await pickAttachmentImportSource();
     if (!sourcePath) return;
     let imported = false;
@@ -68,7 +71,7 @@ export function useAttachmentsCreate({
       // The create control shows the refusal with this text.
       throw new Error(attachmentImportRefusalMessage(error), { cause: error });
     }
-  }, [owner, pageSurface, refresh]);
+  }, [owner, pageSurface, refresh, remote]);
 
   return useMemo(
     () =>
@@ -76,10 +79,24 @@ export function useAttachmentsCreate({
         hasDirectCollection: owner.hasDirectCollection,
         onCreatePage: createOwnerPage,
         onImportFile: importOwnerFile,
+        ...(remote
+          ? {
+              importState: {
+                status: "disabled",
+                reason: m.runtime_error_remote_surface_unavailable(),
+              },
+            }
+          : {}),
         state: readOnly
           ? { reason: m.attachments_read_only(), status: "disabled" }
           : { status: "idle" },
       }),
-    [createOwnerPage, importOwnerFile, owner.hasDirectCollection, readOnly],
+    [
+      createOwnerPage,
+      importOwnerFile,
+      owner.hasDirectCollection,
+      readOnly,
+      remote,
+    ],
   );
 }

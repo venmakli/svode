@@ -55,7 +55,7 @@ if (isolated) {
   }));
 }
 
-async function importIntent() {
+async function importIntent(projectPath = "/project") {
   const { useAttachmentsCreate } = await import("./use-attachments-create");
   let capability: CollectionCreateCapability | null = null;
   function Harness({
@@ -70,9 +70,9 @@ async function importIntent() {
         identityKind: "page-directory",
         ownerKey: "plan",
         ownerPath: "Plan",
-        projectPath: "/project",
+        projectPath,
         spaceId: "root",
-        spacePath: "/project",
+        spacePath: projectPath,
       },
       readOnly: false,
       refresh: async () => {
@@ -129,5 +129,22 @@ isolatedTest(
     await expect(Promise.resolve(intent.run())).rejects.toThrow("list failed");
     expect(refreshed).toBe(1);
     refreshResult = async () => undefined;
+  },
+);
+
+isolatedTest(
+  "remote import is disabled and never reads the local picker or file",
+  async () => {
+    importResult = async () => {
+      throw new Error("should not import");
+    };
+    refreshed = 0;
+    const intent = await importIntent('svode-remote:["machine","project"]');
+    expect(intent.getState()).toEqual({
+      status: "disabled",
+      reason: "Unavailable in a remote project.",
+    });
+    await intent.run();
+    expect(refreshed).toBe(0);
   },
 );

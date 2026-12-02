@@ -9,11 +9,13 @@ export function createAttachmentsCreateCapability({
   onCreatePage,
   onImportFile,
   state,
+  importState = state,
 }: {
   hasDirectCollection: boolean;
   onCreatePage(): void | Promise<void>;
   onImportFile(): void | Promise<void>;
   state: CollectionActionState;
+  importState?: CollectionActionState;
 }): CollectionCreateCapability {
   return {
     intents: [
@@ -28,7 +30,7 @@ export function createAttachmentsCreateCapability({
             },
           ]),
       {
-        getState: () => state,
+        getState: () => importState,
         id: "import-file",
         label: m.attachments_import_file(),
         run: onImportFile,

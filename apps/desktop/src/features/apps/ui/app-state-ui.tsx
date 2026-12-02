@@ -106,7 +106,7 @@ export function AppRecovery({
   onRetry?: () => void;
   onRestart?: () => void;
   onRerunSetup?: () => void;
-  onShowFiles(): void;
+  onShowFiles?: () => void;
   onOpenBrowser?: () => void;
   onVariables?: () => void;
   onCheckAgain?: () => void;
@@ -155,10 +155,12 @@ export function AppRecovery({
               {m.app_rerun_setup()}
             </Button>
           ) : null}
-          <Button variant="outline" onClick={onShowFiles}>
-            <FolderOpen data-icon="inline-start" />
-            {m.app_show_files()}
-          </Button>
+          {onShowFiles ? (
+            <Button variant="outline" onClick={onShowFiles}>
+              <FolderOpen data-icon="inline-start" />
+              {m.app_show_files()}
+            </Button>
+          ) : null}
           {onOpenBrowser ? (
             <Button variant="outline" onClick={onOpenBrowser}>
               <AppWindow data-icon="inline-start" />

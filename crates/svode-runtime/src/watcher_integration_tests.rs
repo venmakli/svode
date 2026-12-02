@@ -215,7 +215,7 @@ async fn two_clients_share_a_watch_and_peek_receives_changes_without_holding_it(
 
     host.0
         .nonces
-        .with_source_publication(|| {
+        .with_source_publication_async(|| {
             let saved = svode_core::page::store::write_under_name_lock(
                 &space,
                 "note.md",
@@ -238,6 +238,7 @@ async fn two_clients_share_a_watch_and_peek_receives_changes_without_holding_it(
             );
             Ok(())
         })
+        .await
         .unwrap();
     for receiver in [&mut first_rx, &mut second_rx, &mut peek_rx] {
         let watched = wait_for(receiver, "file:changed", |signal| {

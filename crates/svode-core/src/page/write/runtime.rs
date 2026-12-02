@@ -92,7 +92,7 @@ where
         authorized,
         async {
             nonces
-                .with_source_publication(|| {
+                .with_source_publication_async(|| {
                     let outcome = apply_sources(request, plan)?;
                     let current = outcome
                         .result
@@ -109,6 +109,7 @@ where
                     }
                     Ok(outcome)
                 })
+                .await
                 .map_err(Err::from)
         },
         |error| {

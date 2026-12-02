@@ -51,7 +51,7 @@ where
         authorized,
         async {
             nonces
-                .with_source_publication(|| {
+                .with_source_publication_async(|| {
                     let outcome = apply(request.space, &path, request.content)?;
                     if let Some(version) = outcome.result.source_version.as_deref() {
                         nonces.register(
@@ -63,6 +63,7 @@ where
                     }
                     Ok(outcome)
                 })
+                .await
                 .map_err(Err::from)
         },
         |error| Err::from(PageError::from(error)),

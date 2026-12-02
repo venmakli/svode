@@ -23,9 +23,21 @@ pub(crate) enum DesktopRequest {
     deny_unknown_fields
 )]
 pub(crate) enum WindowConnectionRequest {
-    ProjectConnectionStatus { project_path: String },
-    RetryProjectConnection { project_path: String },
-    CheckPageCreation { params: Value, key: OperationKey },
+    ProjectConnectionStatus {
+        project_path: String,
+    },
+    RetryProjectConnection {
+        project_path: String,
+    },
+    CheckPageCreation {
+        params: Value,
+        key: OperationKey,
+    },
+    CheckCollectionCreation {
+        operation: String,
+        params: Value,
+        key: OperationKey,
+    },
 }
 
 impl WindowConnectionRequest {
@@ -50,6 +62,22 @@ impl WindowConnectionRequest {
                         .ok_or(RuntimeError::AddressDenied)?;
                     route.retry_connection().await?;
                     Ok(Value::Null)
+                }
+                Self::CheckCollectionCreation {
+                    operation,
+                    params,
+                    key,
+                } => {
+                    let route = super::remote_call_route(app, window, &operation, &params)?
+                        .filter(|route| route.is_external() && copy_session == route.copy_session())
+                        .ok_or(RuntimeError::AddressDenied)?;
+                    let outcome = route
+                        .check_collection_creation(&operation, params, key)
+                        .await;
+                    if !routes.current(window, &route) {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    outcome
                 }
                 Self::CheckPageCreation { params, key } => {
                     let route = super::remote_call_route(app, window, "create_page", &params)?

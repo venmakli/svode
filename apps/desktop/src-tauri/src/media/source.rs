@@ -7,10 +7,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::AppError;
-use crate::attachments::source::resolve_registered_owner;
 use crate::files::tree::child_folder_names;
 use crate::repo_path::{RootMode, normalize_repo_relative};
 use svode_core::system_path;
+use svode_runtime::attachments::source::resolve_registered_owner;
 
 pub(crate) const FULL_RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
 pub(crate) const RANGE_RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;

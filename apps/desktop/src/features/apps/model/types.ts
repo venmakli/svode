@@ -56,8 +56,14 @@ export type AppManifestInspection = Exclude<
 
 export type AppSession =
   | { status: "loading" }
-  | { status: "error" }
+  | { status: "error"; reason?: string }
   | { status: "missing"; ownerDirectory: string }
+  | {
+      status: "metadata";
+      ownerDirectory: string;
+      runtimeType: AppRuntimeType;
+      refreshError?: string;
+    }
   | {
       status: "invalid";
       ownerDirectory: string;

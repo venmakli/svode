@@ -32,6 +32,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Git,
     Capability::RepositoryAccess,
     Capability::Apps,
+    Capability::AppManifest,
     Capability::Attachments,
     Capability::DeviceAgents,
     Capability::AgentContext,

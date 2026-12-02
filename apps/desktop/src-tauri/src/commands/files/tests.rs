@@ -1,17 +1,27 @@
-use super::*;
+use crate::error::AppError;
 use crate::index;
 use crate::index::IndexKey;
+use crate::index::{IndexState, update::IndexUpdateState};
 use crate::space::config::write_space_config;
 use crate::space::types::SpaceConfig;
 use pages::{restore_page_file_shared, validate_project_links, write_page_body_shared};
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use svode_core::collections::engine::ItemFieldBatchIntent;
+use svode_core::collections::engine::{
+    self as engine, CollectionSchema, Column, PropertyOption, PropertyType, View,
+};
 use svode_core::content_tree::policy::TreeIgnorePolicy;
 use svode_core::content_tree::reorder_content;
+use svode_core::git::autocommit::{AutocommitService, StructuralOp};
+use svode_core::page::store::{self, Page};
+use svode_core::page::templates;
 use svode_core::page::{fields::PageFieldUpdate, nonce::WriteNonceRegistry};
 use svode_core::space_config::TreeSpaceConfig;
+use svode_runtime::collections::read;
 use svode_runtime::pages::PageRead;
 use svode_runtime::pages::{operations_host as pages, structural, writes};
 use tempfile::TempDir;
@@ -539,9 +549,10 @@ async fn targeted_convert_to_folder_replaces_stale_leaf_index_row() {
     let pool = indexed_pool(&state, space).await;
 
     let page = store::convert_page_to_folder(space, "Topic.md", None).unwrap();
-    crate::index::update::publish_paths_or_repair(
-        &state,
-        updates(),
+    svode_core::index::update::publish_paths_or_repair(
+        &state.core,
+        updates().core(),
+        svode_core::git::state::detected_cli().as_ref(),
         Some(space.to_str().unwrap()),
         space.to_str().unwrap(),
         ["Topic.md".to_string()]
@@ -580,9 +591,10 @@ async fn targeted_convert_to_leaf_replaces_stale_readme_index_row() {
     let pool = indexed_pool(&state, space).await;
 
     let (page, _) = store::convert_page_to_leaf(space, "Topic/README.md", None).unwrap();
-    crate::index::update::publish_paths_or_repair(
-        &state,
-        updates(),
+    svode_core::index::update::publish_paths_or_repair(
+        &state.core,
+        updates().core(),
+        svode_core::git::state::detected_cli().as_ref(),
         Some(space.to_str().unwrap()),
         space.to_str().unwrap(),
         ["Topic/README.md".to_string()]
@@ -935,9 +947,10 @@ async fn targeted_nested_collection_convert_recomputes_descendant_flags() {
 
     let collection_path =
         store::convert_page_to_nested_collection(space, "Tasks/README.md").unwrap();
-    crate::index::update::publish_tree_or_repair(
-        &state,
-        updates(),
+    svode_core::index::update::publish_tree_or_repair(
+        &state.core,
+        updates().core(),
+        svode_core::git::state::detected_cli().as_ref(),
         Some(space.to_str().unwrap()),
         space.to_str().unwrap(),
         &collection_path,
@@ -1805,11 +1818,11 @@ async fn collection_item_reads_carry_the_item_with_the_same_unique_id_number() {
             .is_none()
     );
 
-    let target = read::target_for_space(&state, space.to_string(), None)
+    let target = read::target_for_space(&state.core, space.to_string(), None)
         .await
         .unwrap();
     let actors = crate::actors::ActorCatalogState::new();
-    let items = read::items_for_view(&state, &actors, None, &target, "tasks", "Table", None)
+    let items = read::items_for_view(&state.core, &actors, None, &target, "tasks", "Table", None)
         .await
         .unwrap();
     let items = serde_json::to_value(items).unwrap();

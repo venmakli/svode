@@ -15,7 +15,7 @@ use super::messages::ServerMessage;
 use super::{ChannelError, RequestAddress, ResolvedAddress, control_frame, fits_control};
 
 const SIGNAL_QUEUE: usize = 32;
-const MAX_INTERESTS: usize = 32;
+const MAX_INTEREST_SCOPES: usize = 32;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -138,8 +138,23 @@ impl<'a> Interests<'a> {
             if existing.is_some() {
                 return Ok(());
             }
-            if targets.len() >= MAX_INTERESTS {
-                return Err(crate::RuntimeError::TransportBusy);
+            // A Space can now hold both Pages and attachment interests.
+            // Keep the address bound; adding a capability to an already
+            // held address must not halve the number of Spaces a window can
+            // observe. The capability enum bounds entries for each address.
+            if !targets.iter().any(|interest| interest.issued == issued) {
+                let count = targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, interest)| {
+                        !targets[..*index]
+                            .iter()
+                            .any(|earlier| earlier.issued == interest.issued)
+                    })
+                    .count();
+                if count >= MAX_INTEREST_SCOPES {
+                    return Err(crate::RuntimeError::TransportBusy);
+                }
             }
             self.subscriber
                 .set_signal_interest(resolved.clone(), true)?;
@@ -251,6 +266,14 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
         Signal::Git(crate::git::GitSignal::RepositoryAccessChanged { repository_id }) => (
             Some("git:repository-access-changed".into()),
             json!({ "repositoryId": repository_id }),
+        ),
+        Signal::Attachments { payload, .. } => (
+            Some("attachments:invalidated".into()),
+            json!({
+                "ownerPath": payload.evidence.owner_path,
+                "generation": payload.evidence.generation,
+                "changes": payload.evidence.changes,
+            }),
         ),
         // The remaining payloads are local evidence. The typed address and
         // event name are sufficient to reload the appropriate source.

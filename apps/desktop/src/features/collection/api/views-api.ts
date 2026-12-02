@@ -1,3 +1,4 @@
+import { confirmCollectionCreation } from "./creation";
 import {
   addCollectionView as addCollectionViewDto,
   deleteCollectionView as deleteCollectionViewDto,
@@ -22,13 +23,15 @@ export function addCollectionView({
   position?: number | null;
   projectPath?: string | null;
 }): Promise<CollectionSchema> {
-  return addCollectionViewDto({
-    spacePath,
-    collectionPath,
-    view,
-    position: position ?? null,
-    projectPath: projectPath ?? null,
-  }).then(normalizeSchema);
+  return confirmCollectionCreation(
+    addCollectionViewDto({
+      spacePath,
+      collectionPath,
+      view,
+      position: position ?? null,
+      projectPath: projectPath ?? null,
+    }),
+  ).then(normalizeSchema);
 }
 
 export function updateCollectionView({
@@ -88,13 +91,15 @@ export function duplicateCollectionView({
   newName: string;
   projectPath?: string | null;
 }): Promise<CollectionSchema> {
-  return duplicateCollectionViewDto({
-    spacePath,
-    collectionPath,
-    viewName,
-    newName,
-    projectPath: projectPath ?? null,
-  }).then(normalizeSchema);
+  return confirmCollectionCreation(
+    duplicateCollectionViewDto({
+      spacePath,
+      collectionPath,
+      viewName,
+      newName,
+      projectPath: projectPath ?? null,
+    }),
+  ).then(normalizeSchema);
 }
 
 export function deleteCollectionView({

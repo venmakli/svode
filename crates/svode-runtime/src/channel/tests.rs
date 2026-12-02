@@ -389,7 +389,7 @@ fn newly_advertised_capabilities_keep_the_known_groups_available() {
         "machine": { "id": Uuid::new_v4(), "name": "fixture" },
         "instanceId": Uuid::new_v4(),
         "build": "runtime-build",
-        "capabilities": ["new_in_generation_1", "attachments"],
+        "capabilities": ["new_in_generation_1", "attachments", "app_manifest"],
         "projection": "interface",
         "caller": { "participantId": Uuid::new_v4(), "deviceId": Uuid::new_v4() },
     }))
@@ -397,7 +397,10 @@ fn newly_advertised_capabilities_keep_the_known_groups_available() {
     let ServerMessage::Welcome(hello) = welcome else {
         panic!("expected a runtime welcome");
     };
-    assert_eq!(hello.capabilities, [Capability::Attachments]);
+    assert_eq!(
+        hello.capabilities,
+        [Capability::Attachments, Capability::AppManifest]
+    );
 }
 
 #[tokio::test]
@@ -994,8 +997,9 @@ async fn workload(
                 SignalNotification::Changed {
                     address: actual,
                     name,
-                    evidence: Value::Null,
-                } if actual == address && name == "attachments:invalidated"
+                    evidence,
+                } if actual == address && name == "attachments:invalidated" &&
+                    evidence == json!({"ownerPath":"","generation":1,"changes":[]})
             ));
             assert_eq!(
                 client

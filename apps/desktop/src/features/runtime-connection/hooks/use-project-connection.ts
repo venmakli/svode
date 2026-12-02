@@ -7,7 +7,7 @@ import {
 import { getActiveCopySession } from "@/platform/runtime/copy-address";
 import { listenProjectConnection } from "@/platform/runtime/signals";
 
-export function useProjectConnection(projectPath: string) {
+export function useProjectConnection(projectPath: string | null) {
   const [retrying, setRetrying] = useState(false);
   const [recovery, setRecovery] = useState<{
     savedCopy: string;
@@ -19,6 +19,7 @@ export function useProjectConnection(projectPath: string) {
   }>();
 
   useEffect(() => {
+    if (!projectPath) return;
     let disposed = false;
     let received = false;
     let release: (() => void) | undefined;
@@ -47,6 +48,7 @@ export function useProjectConnection(projectPath: string) {
   }, [projectPath]);
 
   async function retry() {
+    if (!projectPath) return;
     setRetrying(true);
     try {
       await retryProjectConnection(projectPath);
@@ -59,7 +61,7 @@ export function useProjectConnection(projectPath: string) {
 
   function recover() {
     const session = getActiveCopySession();
-    if (session !== undefined)
+    if (session !== undefined && projectPath)
       setRecovery({ savedCopy: projectPath, recoveryCopySession: session });
   }
 

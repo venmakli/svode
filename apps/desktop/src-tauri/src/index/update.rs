@@ -133,54 +133,6 @@ async fn publish_path_with_origin(
 
 /// Publish managed paths in the Project runtime, repairing the owning Space
 /// pool when there is no Project or a targeted update fails.
-pub(crate) async fn publish_paths_or_repair(
-    state: &IndexState,
-    updates: &IndexUpdateState,
-    project_path: Option<&str>,
-    space: &str,
-    paths: Vec<std::path::PathBuf>,
-    context: &str,
-) -> Vec<String> {
-    let cli = crate::git::dates::detected_cli();
-    svode_core::index::update::publish_paths_or_repair(
-        &state.core,
-        &updates.core,
-        cli.as_ref(),
-        project_path,
-        space,
-        paths,
-        context,
-    )
-    .await
-}
-
-pub(crate) async fn publish_tree_or_repair(
-    state: &IndexState,
-    updates: &IndexUpdateState,
-    project_path: Option<&str>,
-    space: &str,
-    rel_root: &str,
-    context: &str,
-) {
-    let cli = crate::git::dates::detected_cli();
-    svode_core::index::update::publish_tree_or_repair(
-        &state.core,
-        &updates.core,
-        cli.as_ref(),
-        project_path,
-        space,
-        rel_root,
-        context,
-    )
-    .await
-}
-
-pub(crate) async fn repair_space_dir(state: &IndexState, updates: &IndexUpdateState, space: &str) {
-    let cli = crate::git::dates::detected_cli();
-    svode_core::index::update::repair_space_dir(&state.core, &updates.core, cli.as_ref(), space)
-        .await
-}
-
 /// Incrementally delete the row for a single absolute path. Resolves to
 /// the owning pool and deletes by relative path.
 #[cfg(test)]

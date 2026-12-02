@@ -1,3 +1,8 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  RemoteRuntimeActionError,
+  RuntimeCapabilityUnavailableError,
+} from "@/platform/runtime/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   controlAppProcess,
@@ -54,9 +59,22 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
         }
         setResult({ key: sessionKey, session: inspection });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!cancelled && operation === operationRef.current) {
-          setResult({ key: sessionKey, session: { status: "error" } });
+          const reason =
+            error instanceof RemoteRuntimeActionError ||
+            error instanceof RuntimeCapabilityUnavailableError
+              ? error.message
+              : undefined;
+          setResult((current) => ({
+            key: sessionKey,
+            session:
+              reason &&
+              current.key === sessionKey &&
+              current.session.status === "metadata"
+                ? { ...current.session, refreshError: reason }
+                : { status: "error", reason },
+          }));
         }
       });
 
@@ -70,12 +88,12 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
     const currentOwner = { ownerPath, projectPath, spaceId, spacePath };
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listenAppManifestChanges(currentOwner, () => refresh(true)).then(
-      (nextUnlisten) => {
-        if (disposed) nextUnlisten();
-        else unlisten = nextUnlisten;
-      },
-    );
+    void listenAppManifestChanges(currentOwner, () =>
+      refresh(!isRemoteCopyKey(projectPath)),
+    ).then((nextUnlisten) => {
+      if (disposed) nextUnlisten();
+      else unlisten = nextUnlisten;
+    });
     return () => {
       disposed = true;
       unlisten?.();
@@ -94,6 +112,7 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
   const ownerDirectory =
     "ownerDirectory" in session ? session.ownerDirectory : null;
   useEffect(() => {
+    if (isRemoteCopyKey(projectPath)) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listenAppProcessChanges((changed) => {
@@ -108,7 +127,7 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
       disposed = true;
       unlisten?.();
     };
-  }, [ownerDirectory, refresh]);
+  }, [ownerDirectory, projectPath, refresh]);
 
   const blockedByVariables = isBlockedByVariables(session);
   // A fix may come without an event: on return to the window or after the
@@ -187,8 +206,8 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
       runProcessControl("retry");
       return;
     }
-    refresh(true);
-  }, [refresh, runProcessControl, session]);
+    refresh(!isRemoteCopyKey(projectPath));
+  }, [projectPath, refresh, runProcessControl, session]);
 
   return {
     rerunSetup: () => runProcessControl("rerun_setup"),

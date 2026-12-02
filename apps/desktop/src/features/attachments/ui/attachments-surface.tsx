@@ -1,3 +1,8 @@
+import {
+  projectRuntimeAvailable,
+  useProjectConnection,
+} from "@/features/runtime-connection/connection";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { DirectoryPeekTable } from "./directory-peek-table";
 import { attachmentHierarchy } from "./attachment-hierarchy";
 import { useMemo } from "react";
@@ -47,12 +52,16 @@ interface AttachmentsSurfaceProps {
 
 function AttachmentsOwnerSurface({
   owner,
-  readOnly,
+  readOnly: repositoryReadOnly,
   renderOwnerPeek,
   openItem,
 }: AttachmentsSurfaceProps) {
   const { source, onActivate, peekTarget, closePeek, retargetPeek } =
     useAttachmentsActivation(owner, openItem);
+  const remote = isRemoteCopyKey(owner.projectPath);
+  const { status } = useProjectConnection(remote ? owner.projectPath : null);
+  const readOnly =
+    repositoryReadOnly || (remote && !projectRuntimeAvailable(status));
   const create = useAttachmentsCreate({
     owner,
     readOnly,

@@ -1,3 +1,4 @@
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import {
   importManagedAttachment,
   listAttachments as listAttachmentsDto,
@@ -52,4 +53,11 @@ function snapshotFromDto(dto: AttachmentsSnapshotDto): AttachmentsSnapshot {
     owner: dto.owner,
     items: dto.items.map((item) => ({ ...item })),
   };
+}
+
+export function subscribeAttachmentRefresh(
+  spacePath: string,
+  handler: () => void,
+): Promise<UnlistenFn> {
+  return listenRuntimeSpaceRefresh(spacePath, handler);
 }

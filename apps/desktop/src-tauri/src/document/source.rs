@@ -8,10 +8,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::AppError;
-use crate::attachments::source::resolve_registered_owner;
 use crate::files::tree::child_folder_names;
 use crate::repo_path::{RootMode, normalize_repo_relative};
 use svode_core::system_path;
+use svode_runtime::attachments::source::resolve_registered_owner;
 
 const PDF_SOURCE_LIMIT: u64 = 64 * 1024 * 1024;
 const DOCX_SOURCE_LIMIT: u64 = 32 * 1024 * 1024;
