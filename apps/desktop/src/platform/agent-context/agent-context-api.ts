@@ -165,6 +165,9 @@ export interface AgentContextItemDto {
 }
 
 export interface AgentContextSnapshotDto {
+  machineId?: string;
+  participantId?: string;
+  runtimeInstanceId?: string;
   generation: number;
   projectRoot: string;
   targetRoot: string;
@@ -269,6 +272,13 @@ export function listenAgentContextChanged(
   return listenScopedSignal(
     { kind: "space", project: projectPath, space: spacePath },
     (signal) => {
+      if (
+        signal.name === "runtime:refresh" &&
+        signal.payload.projectPath === projectPath
+      ) {
+        handler({ projectPath, spacePath, paths: [] });
+        return;
+      }
       if (
         signal.name === "agent-context:changed" &&
         signal.payload.projectPath === projectPath &&

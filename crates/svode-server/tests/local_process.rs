@@ -299,6 +299,11 @@ async fn exercise_owner_devices() {
         Capability::Collections,
         Capability::Attachments,
         Capability::AppManifest,
+        Capability::DeviceAgents,
+        Capability::AgentContext,
+        Capability::Actors,
+        Capability::RoutineDefinitions,
+        Capability::Mcp,
         Capability::AgentSessions,
         Capability::Lifecycle,
     ];
@@ -508,6 +513,11 @@ async fn exercise_process() {
             Capability::Collections,
             Capability::Attachments,
             Capability::AppManifest,
+            Capability::DeviceAgents,
+            Capability::AgentContext,
+            Capability::Actors,
+            Capability::RoutineDefinitions,
+            Capability::Mcp,
             Capability::AgentSessions,
             Capability::Lifecycle
         ]
@@ -1732,6 +1742,409 @@ async fn collections_attachments_and_app_metadata_are_project_host_projections()
     );
     assert!(!other.join("Tasks").exists());
     process.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_context_actors_and_routine_definitions_share_host_owners() {
+    timeout(Duration::from_secs(60), exercise_definition_owners())
+        .await
+        .expect("host projections complete");
+}
+
+async fn exercise_definition_owners() {
+    let fixture = tempfile::Builder::new()
+        .prefix("svode-definitions-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = fixture.path().join("home");
+    let config_parent = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        home.join("config")
+    };
+    fs::create_dir_all(&config_parent).unwrap();
+    let config = tempfile::Builder::new()
+        .prefix("qa-")
+        .tempdir_in(&config_parent)
+        .unwrap();
+    let data = if cfg!(target_os = "macos") {
+        config.path().to_path_buf()
+    } else {
+        home.join("data").join(config.path().file_name().unwrap())
+    };
+    fs::create_dir_all(&data).unwrap();
+    let installation = Installation { config, data };
+    let project = fixture.path().join("project");
+    let child_id = make_project(&project, "Project", Some("notes")).unwrap();
+    let notes = project.join("notes");
+    let denied_project = fixture.path().join("denied");
+    make_project(&denied_project, "Not served", None);
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let address = register(&installation, &project, "primary", &host);
+    let denied = register(&installation, &denied_project, "denied", &host);
+    let release = fixture.path().join("release-turn");
+    let agent = acp::install(
+        &installation.data,
+        installation.config(),
+        fixture.path(),
+        &release,
+    );
+    for args in [
+        vec!["config", "user.name", "Host contributor"],
+        vec!["config", "user.email", "host@example.test"],
+        vec!["add", "."],
+        vec!["commit", "-m", "Host fixture"],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    svode_runtime::navigation::state::pin(
+        &project,
+        svode_runtime::navigation::NavigationItem {
+            key: svode_runtime::navigation::NavigationKey::Person {
+                space_id: None,
+                email: "host@example.test".into(),
+            },
+            title: "Host contributor".into(),
+            icon: None,
+            routine: None,
+        },
+    )
+    .unwrap();
+    let skill = project.join(".agents/skills/demo");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: Host skill fixture\n---\nHost skill\n",
+    )
+    .unwrap();
+    fs::write(skill.join("notes.md"), "Host skill notes\n").unwrap();
+    fs::write(project.join("AGENTS.md"), "Project layer on the host\n").unwrap();
+    fs::write(notes.join("AGENTS.md"), "Child target on the host\n").unwrap();
+    let mut runtime = installation
+        .command(&[project.as_path()])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let first = connect(&installation, &mut runtime).await;
+    let second = connect(&installation, &mut runtime).await;
+    let root = space_scope(&address, None);
+    let child = space_scope(&address, Some(child_id.clone()));
+    let target = project_scope(&address);
+    for capability in [
+        Capability::DeviceAgents,
+        Capability::AgentContext,
+        Capability::Actors,
+        Capability::RoutineDefinitions,
+        Capability::Mcp,
+    ] {
+        assert!(
+            first.hello().capabilities.contains(&capability),
+            "{capability:?}"
+        );
+    }
+    assert!(!first.hello().capabilities.contains(&Capability::Routines));
+    second
+        .set_signal_interest(RequestAddress::Host, Capability::DeviceAgents, true)
+        .await
+        .unwrap();
+    let identities = call(
+        &first,
+        RequestAddress::Host,
+        "agent_adapters_list_identities",
+        json!({}),
+    )
+    .await;
+    assert!(
+        identities
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == agent)
+    );
+    let chat = call(
+        &first,
+        RequestAddress::Host,
+        "agent_setup_chat_agents",
+        json!({}),
+    )
+    .await;
+    assert!(
+        chat["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["agent"] == agent)
+    );
+    assert_eq!(
+        call(&first, RequestAddress::Host, "agent_default_get", json!({})).await,
+        Value::Null
+    );
+    call(
+        &first,
+        RequestAddress::Host,
+        "agent_default_set",
+        json!({"defaultAgent":{"agent":agent,"settings":[]}}),
+    )
+    .await;
+    assert_eq!(
+        call(
+            &second,
+            RequestAddress::Host,
+            "agent_default_get",
+            json!({})
+        )
+        .await["agent"],
+        agent
+    );
+    assert!(
+        timeout(Duration::from_secs(5), second.next_signal())
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let status = call(&first, target.clone(), "mcp_get_status", json!({})).await;
+    let command = status["manualConfig"]["command"].as_str().unwrap();
+    assert!(command.starts_with(home.to_str().unwrap()), "{command}");
+    let doctor = call(&second, target.clone(), "mcp_run_doctor", json!({})).await;
+    assert!(!doctor["desktopReachable"].as_bool().unwrap());
+    assert!(matches!(
+        first
+            .call(project_scope(&denied), "mcp_get_status", Map::new())
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+
+    let context = call(&first, root.clone(), "agent_context_get_items", json!({})).await;
+    assert_eq!(context["machineId"], json!(first.hello().machine.id));
+    assert_eq!(
+        context["participantId"],
+        json!(first.hello().caller.participant_id)
+    );
+    assert_eq!(
+        context["targetRoot"],
+        json!(project.canonicalize().unwrap())
+    );
+    let skill = context["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "skill" && item["name"] == "demo")
+        .expect("project skill discovered");
+    let handle = skill["id"].clone();
+    assert!(
+        second
+            .call(
+                RequestAddress::Host,
+                "agent_context_list_skill_files",
+                object(json!({"itemId":handle,"path":""}))
+            )
+            .await
+            .is_err(),
+        "a connection cannot read a skill handle before its snapshot"
+    );
+    let files = call(
+        &first,
+        RequestAddress::Host,
+        "agent_context_list_skill_files",
+        json!({"itemId":handle,"path":""}),
+    )
+    .await;
+    assert!(
+        files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "notes.md")
+    );
+    let file = call(
+        &first,
+        RequestAddress::Host,
+        "agent_context_read_skill_file",
+        json!({"itemId":handle,"path":"notes.md"}),
+    )
+    .await;
+    assert_eq!(file["markdown"], "Host skill notes\n");
+
+    let subcontext = call(
+        &first,
+        child.clone(),
+        "agent_context_refresh_items",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        subcontext["targetRoot"],
+        json!(notes.canonicalize().unwrap())
+    );
+    assert!(subcontext["items"].as_array().unwrap().iter().any(|item| {
+        item["preview"]["markdown"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Child target on the host")
+    }));
+    assert!(matches!(
+        first
+            .call(
+                space_scope(&denied, None),
+                "agent_context_get_items",
+                Map::new()
+            )
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+
+    second
+        .set_signal_interest(target.clone(), Capability::Actors, true)
+        .await
+        .unwrap();
+    let catalog = call(&first, root.clone(), "actors_get_catalog", json!({})).await;
+    assert!(
+        catalog["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["canonicalEmail"] == "host@example.test")
+    );
+    let candidates = call(&first, root.clone(), "list_actors", json!({"allTime":true})).await;
+    assert!(!candidates.as_array().unwrap().is_empty());
+    let preview = call(&first, root.clone(), "actors_preview_mutation", json!({"action":{
+        "kind":"edit", "sourceCanonicalEmail":"host@example.test", "displayName":"Host renamed", "canonicalEmail":"renamed@example.test"
+    }})).await;
+    assert_eq!(preview["status"], "ready", "{preview:?}");
+    let edited = call(
+        &first,
+        root.clone(),
+        "actors_apply_mutation",
+        json!({"review":preview["review"]}),
+    )
+    .await;
+    assert_eq!(edited["status"], "applied", "{edited:?}");
+    assert_eq!(edited["canonicalEmail"], "renamed@example.test");
+    let navigation = svode_runtime::navigation::state::read_state(&project);
+    assert!(matches!(&navigation.pinned[0].item.key,
+        svode_runtime::navigation::NavigationKey::Person { email, .. } if email == "renamed@example.test"));
+
+    let id = call(
+        &first,
+        RequestAddress::Host,
+        "agent_actors_generate_id",
+        json!({}),
+    )
+    .await;
+    let actor = json!({"id":id,"name":"Host executor","binding":{"participant":true}});
+    let mutation = call(
+        &first,
+        root.clone(),
+        "agent_actors_mutate",
+        json!({"expectedVersion":null,"mutation":{"kind":"create","actor":actor}}),
+    )
+    .await;
+    assert_eq!(mutation["status"], "applied", "{mutation:?}");
+    let actors = call(
+        &second,
+        child.clone(),
+        "agent_actors_get",
+        json!({"standalone":false}),
+    )
+    .await;
+    assert!(
+        actors["resolution"]["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["actor"]["id"] == id)
+    );
+    assert!(timeout(Duration::from_secs(5), async {
+        loop {
+            let notice = second.next_signal().await.unwrap();
+            if matches!(notice, SignalNotification::Changed { ref name, .. } if name == "agent-actors:invalidated") { break; }
+        }
+    }).await.is_ok());
+
+    let params = json!({"spaceId":"root","ownerPath":".","ownerKind":"registered_space",
+        "definition":{"name":"Daily","enabled":true,"trigger":{"type":"schedule","cron":"0 9 * * *","timeBasis":{"mode":"local"},"missedRuns":"skip"},"action":{"type":"run_agent","executor":format!("agent:{}", id.as_str().unwrap())},"body":"Fixture definition"}});
+    second
+        .set_signal_interest(root.clone(), Capability::RoutineDefinitions, true)
+        .await
+        .unwrap();
+    let created = first
+        .call_keyed(
+            root.clone(),
+            "routines_create",
+            object(params),
+            first.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["status"], "applied", "{created:?}");
+    let listed = call(
+        &second,
+        root.clone(),
+        "routines_list",
+        json!({"spaceId":"root","ownerPath":".","ownerKind":"registered_space"}),
+    )
+    .await;
+    assert_eq!(listed["routines"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["routines"][0]["name"], "Daily");
+    assert!(listed["routines"][0]["nextRunAt"].is_null());
+    let routine_id = listed["routines"][0]["routineId"].as_str().unwrap();
+    let fingerprint = listed["routines"][0]["fingerprint"].clone();
+    let store = project.join(".svode/routines.db");
+    if store.exists() {
+        let pool = svode_core::routines::storage::reopen_current_pool(&store)
+            .await
+            .unwrap();
+        assert!(
+            svode_core::routines::operational::schedule_state(&pool, ".", routine_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            svode_core::routines::operational::latest_run(&pool, ".", routine_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        pool.close().await;
+    }
+    let updated = call(&first, root.clone(), "routines_update", json!({
+        "spaceId":"root","ownerPath":".","ownerKind":"registered_space",
+        "routineId":routine_id,"expectedFingerprint":fingerprint,"materializeFilename":false,
+        "definition":{"name":"Edited daily", "trigger":{"type":"manual"},"action":{"type":"run_agent","executor":format!("agent:{}", id.as_str().unwrap())},"body":"Changed definition"}
+    })).await;
+    assert_eq!(updated["status"], "applied", "{updated:?}");
+    assert_eq!(updated["snapshot"]["routines"][0]["name"], "Edited daily");
+    let removed = call(&first, root.clone(), "routines_delete", json!({
+        "spaceId":"root","ownerPath":".","ownerKind":"registered_space",
+        "routineId":routine_id,"expectedFingerprint":updated["snapshot"]["routines"][0]["fingerprint"]
+    })).await;
+    assert_eq!(removed["status"], "applied", "{removed:?}");
+    assert!(
+        removed["snapshot"]["routines"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        first
+            .call(root, "routines_dispatch_manual", object(json!({})))
+            .await,
+        Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+    ));
+    runtime.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

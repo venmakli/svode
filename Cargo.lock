@@ -5369,6 +5369,7 @@ dependencies = [
  "svode-agents",
  "svode-connect",
  "svode-core",
+ "svode-mcp",
  "svode-testkit",
  "svode-tools",
  "sysinfo",
@@ -5376,6 +5377,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ulid",
  "url",
  "uuid",
 ]

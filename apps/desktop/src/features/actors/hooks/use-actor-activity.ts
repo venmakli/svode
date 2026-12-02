@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
+
 import { loadActorActivity } from "../api/actors-api";
 import {
   defaultActorActivityYear,
@@ -116,6 +118,25 @@ export function useActorActivity({
     },
     [canonicalEmail, spacePath],
   );
+
+  useEffect(() => {
+    let disposed = false;
+    let release: (() => void) | undefined;
+    void listenRuntimeSpaceRefresh(spacePath, () => {
+      if (disposed) return;
+      generation.current = null;
+      setResources({});
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else release = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      release?.();
+    };
+  }, [spacePath]);
 
   const yearKey = activityResourceKey(selectedYear, null);
   const dayKey = selectedDay

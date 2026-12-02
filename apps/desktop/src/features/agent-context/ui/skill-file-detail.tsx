@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { lazy, Suspense } from "react";
 import { AlertTriangle, FileText } from "lucide-react";
 
@@ -52,13 +53,27 @@ export function createSkillFileScreen({
     canonicalArtifactPath: file.canonicalPath,
     ownerRoot: item.ownerPath,
   };
+  const remote = isRemoteCopyKey(item.id);
   if (file.kind === "markdown") {
     return {
       content: <SkillMarkdownFile itemId={item.id} path={file.path} />,
       identity: { icon: <FileText />, name: file.name },
-      openWith: <AgentContextArtifactOpenWith {...openTarget} />,
+      openWith: remote ? undefined : (
+        <AgentContextArtifactOpenWith {...openTarget} />
+      ),
     };
   }
+  if (remote)
+    return {
+      content: (
+        <Alert>
+          <AlertDescription>
+            {m.runtime_error_remote_surface_unavailable()}
+          </AlertDescription>
+        </Alert>
+      ),
+      identity: { icon: <FileText />, name: file.name },
+    };
   const externalOpen = agentContextArtifactExternalOpenTarget(openTarget);
   const source = agentContextSkillFileSource(item.id, file.path);
   return {

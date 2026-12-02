@@ -116,6 +116,12 @@ pub trait RoutineRepositoryTarget {
 /// repository of an owner and the repository authorization of the current
 /// runtime. Validation, lock order, CAS and projection stay with this owner.
 pub trait RoutineMutationHost: RoutineRepositoryTarget {
+    /// A placement that owns definitions but not execution must not create or
+    /// repair schedule/run projections or claim automatic authority.
+    fn defines_only(&self) -> bool {
+        false
+    }
+
     fn authorize_mutation(
         &self,
         repository: &Path,
@@ -830,6 +836,7 @@ pub async fn create_managed<H: RoutineMutationHost>(
         context.live_evidence,
         &owner,
         &changed_path,
+        host.defines_only(),
     )
     .await?;
     if filename_projection.is_lossy() {
@@ -975,6 +982,7 @@ pub async fn update_managed<H: RoutineMutationHost>(
         context.live_evidence,
         &owner,
         &current_path,
+        host.defines_only(),
     )
     .await?;
     if let Some(projection) = filename_projection
@@ -1122,6 +1130,7 @@ pub async fn delete_managed<H: RoutineMutationHost>(
         context.live_evidence,
         &owner,
         &changed_path,
+        host.defines_only(),
     )
     .await?;
     Ok(ManagedRoutineMutationResult::Applied {
@@ -1269,7 +1278,11 @@ async fn projection_after_write(
     live_evidence: &RoutineLiveEvidence,
     owner: &ResolvedRoutineOwner,
     changed_path: &str,
+    defines_only: bool,
 ) -> Result<(RoutineCatalogSnapshot, Vec<RoutineDiagnostic>), RoutineServiceError> {
+    if defines_only {
+        return Ok((discover_owner(owner).await?, Vec::new()));
+    }
     match read_catalog(routine_stores, index_state, live_evidence, owner).await {
         Ok(snapshot) => {
             let warnings = snapshot
@@ -2483,6 +2496,7 @@ mod tests {
             &RoutineLiveEvidence::default(),
             &owner,
             ".routines/kept.md",
+            false,
         )
         .await
         .unwrap();
@@ -2495,6 +2509,35 @@ mod tests {
             )
         }));
         assert!(owner.routines_dir().join("kept.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn definition_only_projection_does_not_open_or_change_execution_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = project_owner(temp.path());
+        fs::create_dir_all(owner.routines_dir()).unwrap();
+        fs::write(
+            owner.routines_dir().join("kept.md"),
+            "---\ntrigger:\n  type: manual\naction:\n  type: run_agent\n  executor: agent:01arz3ndektsv4rrffq69g5fav\n---\nKept\n",
+        ).unwrap();
+        let store = temp.path().join(".svode/routines.db");
+        let routine_stores = RoutineStoreState::new();
+        let index_state = IndexRuntimeState::default();
+        let (snapshot, warnings) = projection_after_write(
+            &routine_stores,
+            &index_state,
+            &RoutineLiveEvidence::default(),
+            &owner,
+            ".routines/kept.md",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.routines.len(), 1);
+        assert!(snapshot.routines[0].next_run_at.is_none());
+        assert!(snapshot.routines[0].last_run.is_none());
+        assert!(warnings.is_empty());
+        assert!(!store.exists());
     }
 
     #[tokio::test]

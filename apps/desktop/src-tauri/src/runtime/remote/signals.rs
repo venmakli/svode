@@ -21,6 +21,7 @@ impl RemoteProject {
                 self.contains(Path::new(project))
             }
             SignalScope::Host => false,
+            SignalScope::ExecutionHost => true,
         }
     }
 
@@ -31,18 +32,32 @@ impl RemoteProject {
         capability: Capability,
         enabled: bool,
     ) -> Result<(), svode_runtime::channel::ChannelError> {
-        client
-            .set_signal_interest(target.clone(), capability, enabled)
-            .await?;
-        if capability == Capability::Pages
-            && client
-                .hello()
-                .capabilities
-                .contains(&Capability::Attachments)
-        {
+        if client.hello().capabilities.contains(&capability) {
             client
-                .set_signal_interest(target, Capability::Attachments, enabled)
+                .set_signal_interest(target.clone(), capability, enabled)
                 .await?;
+        }
+        let companions: &[Capability] = match capability {
+            Capability::Pages => &[
+                Capability::Attachments,
+                Capability::Actors,
+                Capability::AgentContext,
+                Capability::RoutineDefinitions,
+            ],
+            Capability::ProjectDetails => &[
+                Capability::Actors,
+                Capability::AgentContext,
+                Capability::RoutineDefinitions,
+            ],
+            Capability::DeviceAgents => &[Capability::Mcp],
+            _ => &[],
+        };
+        for &companion in companions {
+            if client.hello().capabilities.contains(&companion) {
+                client
+                    .set_signal_interest(target.clone(), companion, enabled)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -65,19 +80,15 @@ impl RemoteProject {
             }
             return Ok(());
         }
-        let project = match &scope {
-            SignalScope::Project { project } | SignalScope::Space { project, .. } => project,
-            SignalScope::Host => return Err(RuntimeError::AddressDenied),
-        };
-        if !self.is_root(Path::new(project)) {
-            return Err(RuntimeError::AddressDenied);
-        }
         let target = match &scope {
-            SignalScope::Project { .. } => (self.project_target(), Capability::ProjectDetails),
-            SignalScope::Space { space, .. } => {
+            SignalScope::Project { project } if self.is_root(Path::new(project)) => {
+                (self.project_target(), Capability::ProjectDetails)
+            }
+            SignalScope::Space { project, space } if self.is_root(Path::new(project)) => {
                 (self.space_target(Path::new(space))?, Capability::Pages)
             }
-            SignalScope::Host => return Err(RuntimeError::AddressDenied),
+            SignalScope::ExecutionHost => (RequestAddress::Host, Capability::DeviceAgents),
+            _ => return Err(RuntimeError::AddressDenied),
         };
         let client = self.connect(None).await?;
         let mut state = self.state.lock().await;
@@ -150,7 +161,7 @@ impl RemoteProject {
         Ok(Value::Null)
     }
 
-    fn space_path(&self, target: &RequestAddress) -> Option<String> {
+    pub(super) fn space_path(&self, target: &RequestAddress) -> Option<String> {
         match target {
             RequestAddress::Space {
                 project,
@@ -304,6 +315,38 @@ impl RemoteProject {
             self.reload_spaces(client).await?;
             return Some(self.refresh_signal().await);
         };
+        if address == RequestAddress::Host
+            && matches!(
+                name.as_str(),
+                "agents:enabled-changed" | "agents:custom-changed" | "mcp:status-changed"
+            )
+        {
+            return Some(json!({ "name": name, "payload": null }));
+        }
+        if matches!(
+            name.as_str(),
+            "actors:invalidated"
+                | "agent-actors:invalidated"
+                | "agent-context:changed"
+                | "routines:invalidated"
+        ) {
+            let host_project = evidence["projectPath"].as_str()?.to_owned();
+            if name == "actors:invalidated" {
+                self.scope_repository(&mut evidence);
+            } else if name == "agent-actors:invalidated" {
+                let key = self
+                    .scope_host_artifact(&host_project, evidence["ownerPath"].as_str()?)
+                    .ok()?;
+                evidence["ownerPath"] = json!(key);
+            } else {
+                let key = self
+                    .scope_host_artifact(&host_project, evidence["spacePath"].as_str()?)
+                    .ok()?;
+                evidence["spacePath"] = json!(key);
+            }
+            evidence["projectPath"] = json!(self.root);
+            return Some(json!({ "name": name, "payload": evidence }));
+        }
         if address == RequestAddress::Host && name == "git:repository-access-changed" {
             evidence["repositoryId"].as_str()?;
             self.scope_repository(&mut evidence);

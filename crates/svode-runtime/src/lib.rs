@@ -31,6 +31,7 @@ pub mod project_runtime;
 pub mod project_sessions;
 pub mod projects;
 mod registry;
+pub mod routine_execution;
 pub mod routines;
 pub mod signals;
 pub mod spaces;
@@ -95,6 +96,7 @@ pub enum Capability {
     AgentContext,
     Actors,
     Routines,
+    RoutineDefinitions,
     Projects,
     Spaces,
     ProjectDetails,
@@ -224,6 +226,7 @@ register_operations! {
     index: [IndexOperations],
     agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
     routines: [RoutineOperations],
+    routine_execution: [RoutineExecutionOperations],
     project_details: [ProjectDetailsOperations],
     projects: [ProjectOperations],
     project_removal: [ProjectRemovalOperations],

@@ -1,3 +1,4 @@
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { listenAgentActorCatalogInvalidated } from "@/features/actors";
@@ -133,7 +134,14 @@ export function useRoutineCatalog(owner: RoutineOwnerInput) {
       }),
     );
 
-    const ready = Promise.all([routineInterest, actorInterest]);
+    const runtimeInterest = register(
+      listenRuntimeSpaceRefresh(spacePath, () => void coordinator.invalidate()),
+    );
+    const ready = Promise.all([
+      routineInterest,
+      actorInterest,
+      runtimeInterest,
+    ]);
     void coordinator.loadInitial();
     return () => {
       disposed = true;

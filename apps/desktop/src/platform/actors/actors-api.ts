@@ -44,6 +44,7 @@ export interface ActorDiagnosticDto {
 }
 
 export interface ActorCatalogDto {
+  runtimeInstanceId?: string;
   repositoryId: string;
   generation: number;
   rows: ActorCatalogItemDto[];
@@ -77,6 +78,7 @@ export interface ActorActivityTimelineDto {
 }
 
 export interface ActorActivityDto {
+  runtimeInstanceId?: string;
   repositoryId: string;
   generation: number;
   canonicalEmail: string;
@@ -235,6 +237,13 @@ export function listenActorCatalogInvalidated(
   return listenScopedSignal(
     { kind: "project", project: projectPath },
     (signal) => {
+      if (
+        signal.name === "runtime:refresh" &&
+        signal.payload.projectPath === projectPath
+      ) {
+        handler({ projectPath, repositoryId: "" });
+        return;
+      }
       if (
         signal.name === "actors:invalidated" &&
         signal.payload.projectPath === projectPath

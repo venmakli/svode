@@ -38,6 +38,7 @@ export interface ActorDiagnostic {
 }
 
 export interface ActorCatalogSnapshot {
+  runtimeInstanceId?: string;
   repositoryId: string;
   generation: number;
   items: readonly ActorCatalogItem[];
@@ -71,6 +72,7 @@ export interface ActorActivityTimeline {
 }
 
 export interface ActorActivitySnapshot {
+  runtimeInstanceId?: string;
   repositoryId: string;
   generation: number;
   canonicalEmail: string;

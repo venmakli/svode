@@ -90,6 +90,17 @@ impl RemoteRoutes {
         self.windows.lock().unwrap().get(label).cloned()
     }
 
+    pub(super) fn admit_copy_session(
+        &self,
+        window: &str,
+        session: u64,
+    ) -> Result<(), RuntimeError> {
+        if self.window(window).and_then(|route| route.copy_session()) != Some(session) {
+            return Err(RuntimeError::RuntimeRestarted);
+        }
+        Ok(())
+    }
+
     pub(crate) fn separate(&self, path: &Path) -> bool {
         self.separate
             .lock()
@@ -599,9 +610,35 @@ impl RemoteProject {
         })
     }
 
+    /// Scope a host-emitted project-contained path without consulting client
+    /// files. The host's absolute path is evidence, not a client path.
+    pub(super) fn scope_host_artifact(
+        &self,
+        host_project: &str,
+        path: &str,
+    ) -> Result<String, RuntimeError> {
+        let root = host_project.replace('\\', "/");
+        let path = path.replace('\\', "/");
+        let relative = if path == root {
+            "."
+        } else {
+            path.strip_prefix(root.trim_end_matches('/'))
+                .and_then(|tail| tail.strip_prefix('/'))
+                .ok_or(RuntimeError::AddressDenied)?
+        };
+        self.artifact_key(relative)
+    }
+
     pub(super) fn matches(&self, target: &Address<'_>, operation: OperationRouting) -> bool {
         match target {
-            Address::Host => operation.capability == Capability::AgentSessions,
+            Address::Host => matches!(
+                operation.capability,
+                Capability::AgentSessions
+                    | Capability::DeviceAgents
+                    | Capability::AgentContext
+                    | Capability::Actors
+                    | Capability::Mcp
+            ),
             Address::Project(project) => self.contains(Path::new(project)),
             Address::Space { space, project } | Address::SpaceConfig { space, project } => {
                 self.contains(Path::new(space))

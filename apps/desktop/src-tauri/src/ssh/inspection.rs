@@ -923,7 +923,7 @@ async fn project_flow(
     if channel.owner_profile_at_handshake().is_none() {
         let git = crate::git::require_cli(&app.state::<crate::git::GitState>());
         let mut proposed = match git {
-            Ok(cli) => crate::identity::get_global_identity_result(&cli)
+            Ok(cli) => svode_runtime::git::identity::get_global_identity_result(&cli)
                 .await
                 .ok()
                 .and_then(|identity| identity.global)

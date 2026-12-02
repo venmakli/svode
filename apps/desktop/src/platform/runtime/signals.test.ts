@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import { listContentTreeChildren } from "@/platform/space/content-tree-api";
-import { listenFileSignal, listenRuntimeSpaceRefresh, listenScopedSignal, updateSpaceWatch } from "./signals";
+import {
+  listenFileSignal,
+  listenRuntimeSpaceRefresh,
+  listenScopedSignal,
+  updateSpaceWatch,
+} from "./signals";
 
 test("the runtime establishes Space interest before taking the tree snapshot", async () => {
   const dom = new JSDOM("", { url: "http://localhost/" });
@@ -77,7 +82,6 @@ test("the runtime establishes Space interest before taking the tree snapshot", a
   }
 });
 
-
 test("a scoped signal interest survives until its last consumer leaves", async () => {
   const dom = new JSDOM("", { url: "http://localhost/" });
   const previousWindow = globalThis.window;
@@ -85,7 +89,11 @@ test("a scoped signal interest survives until its last consumer leaves", async (
     configurable: true,
     value: dom.window,
   });
-  const scope = { kind: "space", project: "/project", space: "/project/space" } as const;
+  const scope = {
+    kind: "space",
+    project: "/project",
+    space: "/project/space",
+  } as const;
   const updates: boolean[] = [];
   const received: string[] = [];
   const released = Promise.withResolvers<void>();
@@ -146,7 +154,6 @@ test("a scoped signal interest survives until its last consumer leaves", async (
   }
 });
 
-
 test("reconnect invalidation only reloads matching Spaces without fabricating a file event", async () => {
   const dom = new JSDOM("", { url: "http://localhost/" });
   const previousWindow = globalThis.window;
@@ -155,11 +162,16 @@ test("reconnect invalidation only reloads matching Spaces without fabricating a 
     value: dom.window,
   });
   let publish: ((signal: unknown) => void) | undefined;
-  mockNativeIpc((_command, args) => {
-    const { channel } = args as { channel: { onmessage: (signal: unknown) => void } };
-    publish = channel.onmessage;
-    return 42;
-  }, { rawRuntimeRequests: true });
+  mockNativeIpc(
+    (_command, args) => {
+      const { channel } = args as {
+        channel: { onmessage: (signal: unknown) => void };
+      };
+      publish = channel.onmessage;
+      return 42;
+    },
+    { rawRuntimeRequests: true },
+  );
 
   try {
     const reloads: string[] = [];
@@ -176,6 +188,74 @@ test("reconnect invalidation only reloads matching Spaces without fabricating a 
     expect(reloads).toEqual(["root", "child"]);
     for (const stop of dispose) stop();
   } finally {
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: previousWindow,
+    });
+    dom.window.close();
+  }
+});
+
+test("execution-host interests and device-agent reads carry the copy session, never replay into a replacement window", async () => {
+  const { setActiveCopySession } = await import("./copy-address");
+  const { listChatAgents, listenAgentsEnabledChanged } =
+    await import("@/platform/agent-setup/agent-setup-api");
+  const dom = new JSDOM("", { url: "http://localhost/" });
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: dom.window,
+  });
+  let publish: ((signal: unknown) => void) | undefined;
+  let resolveRead!: (value: unknown) => void;
+  const pending = new Promise((resolve) => {
+    resolveRead = resolve;
+  });
+  const requests: Array<{
+    request: Record<string, unknown>;
+    copySession?: number;
+  }> = [];
+  mockNativeIpc(
+    (command, args) => {
+      expect(command).toBe("runtime_request");
+      const request = args as (typeof requests)[number] & {
+        channel?: { onmessage: (signal: unknown) => void };
+      };
+      requests.push(request);
+      if (request.request.type === "connect_signals") {
+        publish = request.channel?.onmessage;
+        return 42;
+      }
+      if (request.request.operation === "agent_setup_chat_agents")
+        return pending;
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
+  try {
+    setActiveCopySession(1);
+    let invalidated = 0;
+    const dispose = await listenAgentsEnabledChanged(() => invalidated++);
+    expect(requests.at(-1)?.request.scope).toEqual({ kind: "execution_host" });
+    expect(requests.at(-1)?.copySession).toBe(1);
+    publish?.({ name: "agents:enabled-changed", payload: null });
+    expect(invalidated).toBe(0);
+    const read = listChatAgents();
+    expect(requests.at(-1)?.request.operation).toBe("agent_setup_chat_agents");
+    expect(requests.at(-1)?.copySession).toBe(1);
+    setActiveCopySession(2);
+    publish?.({
+      name: "agents:enabled-changed",
+      payload: null,
+      copySession: 1,
+    });
+    expect(invalidated).toBe(0);
+    resolveRead({ agents: [], unoffered: [] });
+    await expect(read).rejects.toThrow();
+    dispose();
+  } finally {
+    setActiveCopySession(undefined);
     clearNativeMocks();
     Object.defineProperty(globalThis, "window", {
       configurable: true,

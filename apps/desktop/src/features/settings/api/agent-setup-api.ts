@@ -4,6 +4,7 @@ export {
   disableAgent,
   enableAgent,
   listAgentSetups,
+  listenAgentsEnabledChanged,
   listCustomAgents,
   listenCustomAgentsChanged,
   removeAgentAdapter,

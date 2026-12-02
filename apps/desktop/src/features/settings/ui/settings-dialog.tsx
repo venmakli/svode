@@ -120,6 +120,7 @@ export function SettingsDialog({
                 shortcutGroups={shortcutGroups}
                 registerLeaveGuard={registerLeaveGuard}
                 section={appSection}
+                projectPath={activeRootPath ?? undefined}
               />
             </SettingsPage>
           ) : validProjectTarget ? (

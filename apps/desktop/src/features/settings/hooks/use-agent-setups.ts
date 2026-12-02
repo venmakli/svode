@@ -1,9 +1,11 @@
+import { getNativeErrorMessage } from "@/platform/native/errors";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   checkAgent,
   disableAgent,
   enableAgent,
   listAgentSetups,
+  listenAgentsEnabledChanged,
   removeAgentAdapter,
   signInAgent,
   updateAgentAdapter,
@@ -23,9 +25,10 @@ type Activities = Readonly<Record<string, AgentRowActivity>>;
  * Reading the facts starts no agent process and installs nothing; each
  * operation changes only its own agent's row.
  */
-export function useAgentSetups() {
+export function useAgentSetups(remote = false) {
   const [setups, setSetups] = useState<AgentSetupDto[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [activities, setActivities] = useState<Activities>({});
   const mountedRef = useRef(true);
@@ -57,20 +60,44 @@ export function useAgentSetups() {
       const next = await listAgentSetups();
       if (!mountedRef.current || generation !== loadGenerationRef.current)
         return;
-      setSetups(next);
+      setSetups(
+        remote ? next.map((setup) => ({ ...setup, canSignIn: false })) : next,
+      );
       setLoadFailed(false);
+      setLoadError(null);
     } catch (error) {
       console.error("Failed to read agent setup:", error);
       if (!mountedRef.current || generation !== loadGenerationRef.current)
         return;
       setSetups((current) => current ?? []);
       setLoadFailed(true);
+      setLoadError(getNativeErrorMessage(error));
     }
-  }, []);
+  }, [remote]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (!remote) {
+      void load();
+      return;
+    }
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void listenAgentsEnabledChanged(() => {
+      if (!disposed) void load();
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {})
+      .then(() => {
+        if (!disposed) void load();
+      });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [load, remote]);
 
   // A refresh reads the facts again; results of earlier checks and failed
   // operations no longer describe them, while running operations keep going.
@@ -102,8 +129,13 @@ export function useAgentSetups() {
         if (!mountedRef.current) return;
         setSetups(
           (current) =>
-            current?.map((setup) => (setup.agent === agent ? next : setup)) ??
-            current,
+            current?.map((setup) =>
+              setup.agent === agent
+                ? remote
+                  ? { ...next, canSignIn: false }
+                  : next
+                : setup,
+            ) ?? current,
         );
         setActivity(agent, null);
       } catch (error) {
@@ -114,7 +146,7 @@ export function useAgentSetups() {
         });
       }
     },
-    [setActivity],
+    [remote, setActivity],
   );
 
   const setEnabled = useCallback(
@@ -165,6 +197,7 @@ export function useAgentSetups() {
   /** Opens the agent's sign-in terminal; resolves to its pty id. */
   const signIn = useCallback(
     async (agent: string) => {
+      if (remote) return null;
       setActivity(agent, null);
       try {
         return (await signInAgent(agent)).ptyId;
@@ -177,12 +210,13 @@ export function useAgentSetups() {
         return null;
       }
     },
-    [setActivity],
+    [remote, setActivity],
   );
 
   return {
     setups,
     loadFailed,
+    loadError,
     refreshing,
     activity: (agent: string): AgentRowActivity | null =>
       activities[agent] ?? null,

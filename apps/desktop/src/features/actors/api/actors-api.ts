@@ -118,6 +118,7 @@ function toActorCatalog(dto: ActorCatalogDto): ActorCatalogSnapshot {
   return Object.freeze({
     repositoryId: dto.repositoryId,
     generation: dto.generation,
+    runtimeInstanceId: dto.runtimeInstanceId,
     items: Object.freeze(
       dto.rows.map((item) =>
         Object.freeze({

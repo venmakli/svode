@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { AlertTriangle } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -71,31 +72,39 @@ export function RoutinesSurface({
     controller.collectionState.phase === "ready" ? (
       <CollectionHost
         contextualActions={
-          <>
-            <RoutineAutomaticConsentNotice
-              automaticError={controller.automaticConsent.error}
-              loading={controller.automaticConsent.loading}
-              recoveryError={controller.storageRecovery.error}
-              recoveryPending={controller.storageRecovery.pending}
-              readOnly={readOnly}
-              storageResetPending={
-                controller.automaticConsent.storageResetPending
-              }
-              onDismissReset={() => void controller.storageRecovery.dismiss()}
-              onRetry={controller.automaticConsent.retry}
-            />
-            <RoutineAutomaticConsent
-              enabled={controller.automaticConsent.enabled}
-              error={controller.automaticConsent.error}
-              loading={controller.automaticConsent.loading}
-              ownerKind={controller.automaticConsent.ownerKind}
-              pending={controller.automaticConsent.pending}
-              readOnly={readOnly}
-              onChange={(enabled) =>
-                void controller.automaticConsent.setEnabled(enabled)
-              }
-            />
-          </>
+          isRemoteCopyKey(owner.projectPath) ? (
+            <Alert>
+              <AlertDescription>
+                {m.routines_remote_definitions_only()}
+              </AlertDescription>
+            </Alert>
+          ) : (
+            <>
+              <RoutineAutomaticConsentNotice
+                automaticError={controller.automaticConsent.error}
+                loading={controller.automaticConsent.loading}
+                recoveryError={controller.storageRecovery.error}
+                recoveryPending={controller.storageRecovery.pending}
+                readOnly={readOnly}
+                storageResetPending={
+                  controller.automaticConsent.storageResetPending
+                }
+                onDismissReset={() => void controller.storageRecovery.dismiss()}
+                onRetry={controller.automaticConsent.retry}
+              />
+              <RoutineAutomaticConsent
+                enabled={controller.automaticConsent.enabled}
+                error={controller.automaticConsent.error}
+                loading={controller.automaticConsent.loading}
+                ownerKind={controller.automaticConsent.ownerKind}
+                pending={controller.automaticConsent.pending}
+                readOnly={readOnly}
+                onChange={(enabled) =>
+                  void controller.automaticConsent.setEnabled(enabled)
+                }
+              />
+            </>
+          )
         }
         instance={controller.instance}
         state={controller.collectionState}

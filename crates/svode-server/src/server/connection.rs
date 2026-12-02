@@ -42,6 +42,8 @@ pub(super) struct ClientPlacement {
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
     removal_access: Option<ProjectAccess>,
+    context_handles:
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 }
 
 impl ClientPlacement {
@@ -60,6 +62,7 @@ impl ClientPlacement {
             lifecycle: lifecycle.clone(),
             clone_progress: Default::default(),
             removal_access: removal_access.clone(),
+            context_handles: Default::default(),
         });
         let mut capabilities = vec![
             pages::Operation::bind_channel(host.clone())
@@ -78,6 +81,16 @@ impl ClientPlacement {
                 .expect("Attachments have a complete channel binding"),
             svode_runtime::app_manifest::Operation::bind_channel(host.clone())
                 .expect("AppManifest has a complete channel binding"),
+            svode_runtime::device_agents::Operation::bind_channel(host.clone())
+                .expect("DeviceAgents has a complete channel binding"),
+            svode_runtime::agent_context::Operation::bind_channel(host.clone())
+                .expect("AgentContext has a complete channel binding"),
+            svode_runtime::actors::Operation::bind_channel(host.clone())
+                .expect("Actors has a complete channel binding"),
+            svode_runtime::routines::Operation::bind_channel(host.clone())
+                .expect("Routines definitions have a complete channel binding"),
+            svode_runtime::mcp::Operation::bind_channel(host.clone())
+                .expect("Mcp has a complete channel binding"),
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
@@ -247,6 +260,160 @@ impl Drop for PathChange {
     fn drop(&mut self) {
         self.signals
             .publish(&Signal::relocation(self.space.clone(), Some(&self.moves)));
+    }
+}
+
+impl svode_runtime::device_agents::host::DeviceAgentHost for ClientPlacement {
+    fn publish_device_agent_signal(&self, signal: svode_runtime::signals::DeviceAgentSignal) {
+        self.placement
+            .signals()
+            .publish(&Signal::DeviceAgents(signal));
+    }
+}
+
+impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
+    fn context(&self) -> &svode_runtime::agent_context::state::AgentContextState {
+        self.placement.context()
+    }
+
+    fn publish_context_handles(
+        &self,
+        snapshot: &svode_core::agent_context::model::AgentContextSnapshot,
+    ) {
+        use svode_core::agent_context::model::ContextItemKind;
+        let project = snapshot.content.project_root.clone();
+        let ids = snapshot
+            .content
+            .items
+            .iter()
+            .flat_map(|item| std::iter::once(item).chain(&item.components))
+            .filter(|item| item.kind == ContextItemKind::Skill)
+            .map(|item| item.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        self.context_handles
+            .lock()
+            .unwrap()
+            .entry(project)
+            .or_default()
+            .extend(ids);
+    }
+
+    fn admits_context_handle(&self, item_id: &str) -> bool {
+        self.context_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(project, ids)| {
+                self.placement.serves(Path::new(project)) && ids.contains(item_id)
+            })
+    }
+}
+
+impl svode_runtime::actors::host::ActorHost for ClientPlacement {
+    fn actor_git(&self) -> &svode_core::git::state::GitRuntime {
+        self.placement.git_runtime()
+    }
+    fn actor_catalog(&self) -> &svode_core::actors::resolver::ActorCatalogState {
+        self.placement.actor_catalog()
+    }
+    fn actor_access(&self) -> &svode_core::git::access::RepositoryAccessState {
+        self.placement.actor_access()
+    }
+    fn actor_autocommit(&self) -> &AutocommitService {
+        self.placement.autocommit()
+    }
+    fn access_store_path(&self) -> Result<PathBuf, AppError> {
+        Ok(self
+            .placement
+            .identity()
+            .config_dir()
+            .join(svode_core::git::access::ACCESS_STORE_FILE))
+    }
+    fn emit_actor_published(&self, repository: &Path, generation: u64) {
+        match self
+            .placement
+            .actor_catalog()
+            .published_invalidation(repository, generation)
+        {
+            Ok(evidence) => {
+                for signal in self
+                    .placement
+                    .projects()
+                    .actor_invalidation_signals(evidence)
+                {
+                    self.placement.signals().publish(&signal);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "actor publication invalidation failed"),
+        }
+    }
+    fn emit_agent_actor_invalidation(&self, project: &Path, owner: &Path) {
+        for signal in self
+            .placement
+            .projects()
+            .agent_actor_invalidation_signals(project, owner)
+        {
+            self.placement.signals().publish(&signal);
+        }
+    }
+    fn person_renamed(&self, space: &Path, from: &str, to: &str) {
+        match svode_runtime::navigation::state::rekey_person(space, from, to) {
+            Ok(Some(project)) => self
+                .placement
+                .signals()
+                .publish(&Signal::navigation_changed(
+                    svode_core::system_path::user_facing_path(&project),
+                )),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "navigation state not updated"),
+        }
+    }
+}
+
+impl svode_runtime::routines::host::RoutineDefinitionHost for ClientPlacement {
+    fn routine_git(&self) -> &svode_core::git::state::GitRuntime {
+        self.placement.git_runtime()
+    }
+    fn routine_access(&self) -> &svode_core::git::access::RepositoryAccessState {
+        self.placement.actor_access()
+    }
+    fn routine_access_store(&self) -> Result<PathBuf, AppError> {
+        Ok(self
+            .placement
+            .identity()
+            .config_dir()
+            .join(svode_core::git::access::ACCESS_STORE_FILE))
+    }
+    fn routine_index(&self) -> &IndexRuntimeState {
+        self.placement.projects().index()
+    }
+    fn routine_stores(&self) -> &svode_core::routines::store_state::RoutineStoreState {
+        self.placement.projects().routines().as_ref()
+    }
+    fn routine_live_evidence(&self) -> svode_core::routines::model::RoutineLiveEvidence {
+        svode_core::routines::model::RoutineLiveEvidence::default()
+    }
+    fn defines_only(&self) -> bool {
+        true
+    }
+    fn emit_routine_invalidation(&self, owner: &svode_core::routines::model::ResolvedRoutineOwner) {
+        self.placement.signals().publish(&Signal::routine(
+            svode_core::routines::model::RoutineInvalidationPayload::from_owner(owner),
+        ));
+    }
+}
+
+impl svode_runtime::mcp::host::McpHost for ClientPlacement {
+    fn mcp_config(&self) -> &svode_runtime::mcp::host::McpConfigState {
+        self.placement.mcp()
+    }
+    fn mcp_project(&self, selected: Option<&str>) -> Option<PathBuf> {
+        selected.map(PathBuf::from)
+    }
+    fn emit_mcp_changed(&self) {
+        self.placement
+            .signals()
+            .publish(&Signal::mcp_status_changed());
     }
 }
 

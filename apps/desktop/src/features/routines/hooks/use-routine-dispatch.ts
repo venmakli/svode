@@ -19,9 +19,11 @@ import type {
 export function useRoutineDispatch({
   onOpenSession,
   owner,
+  executionAvailable = true,
 }: {
   onOpenSession(target: RoutineSessionTarget): void;
   owner: RoutineOwnerInput;
+  executionAvailable?: boolean;
 }) {
   const [pendingRoutineId, setPendingRoutineId] = useState<string | null>(null);
   const agents = useAgentAdapterDictionary();
@@ -33,7 +35,9 @@ export function useRoutineDispatch({
 
   const getRunState = useCallback(
     (item: RoutineItem): CollectionActionState => {
-      const disabledReason = routineRunDisabledReason(item);
+      const disabledReason = executionAvailable
+        ? routineRunDisabledReason(item)
+        : m.routines_remote_definitions_only();
       if (disabledReason) return { reason: disabledReason, status: "disabled" };
       if (pendingRoutineId === item.id) return { status: "pending" };
       if (lastError?.routineId === item.id) {
@@ -41,7 +45,7 @@ export function useRoutineDispatch({
       }
       return { status: "idle" };
     },
-    [lastError, pendingRoutineId],
+    [executionAvailable, lastError, pendingRoutineId],
   );
 
   /** Why the last manual run of the Routine was refused before its prompt. */
@@ -53,7 +57,9 @@ export function useRoutineDispatch({
 
   const run = useCallback(
     async (item: RoutineItem) => {
-      const disabledReason = routineRunDisabledReason(item);
+      const disabledReason = executionAvailable
+        ? routineRunDisabledReason(item)
+        : m.routines_remote_definitions_only();
       if (disabledReason) throw new Error(disabledReason);
       setPendingRoutineId(item.id);
       setLastError((current) =>
@@ -95,7 +101,7 @@ export function useRoutineDispatch({
         );
       }
     },
-    [agents, onOpenSession, owner],
+    [agents, executionAvailable, onOpenSession, owner],
   );
 
   const openLastSession = useCallback(

@@ -147,3 +147,22 @@ test("an equivalent generation keeps the published snapshot identity", () => {
   expect(completed.snapshot).toBe(snapshot);
   expect(completed.retrying).toBe(false);
 });
+
+test("the same Context generation from a restarted execution host is a new snapshot", () => {
+  const ownerKey = "space:one";
+  const old = { ...snapshot, runtimeInstanceId: "old-instance" };
+  const ready = completeAgentContextRefresh(
+    { ownerKey, phase: "initial", targetPath: snapshot.targetPath },
+    ownerKey,
+    snapshot.targetPath,
+    old,
+  );
+  const next = { ...snapshot, runtimeInstanceId: "new-instance" };
+  const replaced = completeAgentContextRefresh(
+    ready,
+    ownerKey,
+    snapshot.targetPath,
+    next,
+  );
+  expect(replaced.phase === "ready" && replaced.snapshot).toBe(next);
+});

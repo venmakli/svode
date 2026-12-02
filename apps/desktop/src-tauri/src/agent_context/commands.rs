@@ -1,14 +1,8 @@
-use std::ffi::OsStr;
 use std::path::PathBuf;
 
+use tauri::State;
 use tauri::ipc::Response;
-use tauri::{Manager, State};
 
-use crate::AppError;
-use crate::runtime::LocalRuntime;
-use svode_runtime::agent_context::AgentContextOperations;
-
-use super::state::AgentContextState;
 use crate::document::source::{
     DocumentSourceDescriptor, DocumentSourceError, inspect_local_document_source,
     read_local_document_source,
@@ -16,62 +10,8 @@ use crate::document::source::{
 use crate::media::MediaSourceState;
 use crate::media::commands::{MediaSourceSessionDescriptor, issue_local_media_source};
 use crate::media::source::MediaSourceError;
-use svode_agents::environment::LoginEnvironment;
-use svode_agents::host::AgentSetupHost;
-use svode_core::agent_context::model::{AgentContextSnapshot, MarkdownPreview};
-use svode_core::agent_context::scanner;
-use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind, SkillFilesBranch};
-
-impl AgentContextOperations for LocalRuntime<'_> {
-    async fn agent_context_get_items(
-        &self,
-        project_path: String,
-        space_path: String,
-    ) -> Result<AgentContextSnapshot, AppError> {
-        let state = self.app.state::<AgentContextState>();
-        let agents = self.app.state::<AgentSetupHost>();
-        discover_and_publish(&state, &agents, project_path, space_path).await
-    }
-
-    async fn agent_context_refresh_items(
-        &self,
-        project_path: String,
-        space_path: String,
-    ) -> Result<AgentContextSnapshot, AppError> {
-        let state = self.app.state::<AgentContextState>();
-        let agents = self.app.state::<AgentSetupHost>();
-        discover_and_publish(&state, &agents, project_path, space_path).await
-    }
-
-    /// The supported files directly inside `path` of a skill folder; `path` is
-    /// empty for the folder itself. Only a skill of a published snapshot is read.
-    async fn agent_context_list_skill_files(
-        &self,
-        item_id: String,
-        path: String,
-    ) -> Result<SkillFilesBranch, AppError> {
-        let state = self.app.state::<AgentContextState>();
-        let directory = skill_directory(&state, &item_id)?;
-        tokio::task::spawn_blocking(move || skill_files::list_skill_files(&directory, &path))
-            .await
-            .map_err(|error| AppError::General(format!("skill files task failed: {error}")))?
-            .map_err(AppError::from)
-    }
-
-    /// The text of a Markdown file of a skill, read within its folder.
-    async fn agent_context_read_skill_file(
-        &self,
-        item_id: String,
-        path: String,
-    ) -> Result<MarkdownPreview, AppError> {
-        let state = self.app.state::<AgentContextState>();
-        let directory = skill_directory(&state, &item_id)?;
-        tokio::task::spawn_blocking(move || skill_files::read_skill_markdown(&directory, &path))
-            .await
-            .map_err(|error| AppError::General(format!("skill file task failed: {error}")))?
-            .map_err(AppError::from)
-    }
-}
+use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind};
+use svode_runtime::agent_context::state::AgentContextState;
 
 /// A document of a skill folder: only inside a skill of a published snapshot.
 #[tauri::command]
@@ -126,40 +66,6 @@ fn skill_file(
 ) -> Option<PathBuf> {
     let directory = state.skill_directory(item_id)?;
     skill_files::resolve_skill_file(&directory, path, kind).ok()
-}
-
-fn skill_directory(state: &AgentContextState, item_id: &str) -> Result<PathBuf, AppError> {
-    state.skill_directory(item_id).ok_or_else(|| {
-        AppError::PathNotAccessible(format!("{item_id} is not a skill of the Context"))
-    })
-}
-
-/// The agents enabled in Providers are the scan's input: sources outside the
-/// target's repository boundary are read only for them. The client homes
-/// come from the login shell environment the agents run in (Stage 10 `03`
-/// A1), else from the app's.
-async fn discover_and_publish(
-    state: &AgentContextState,
-    agents: &AgentSetupHost,
-    project_path: String,
-    space_path: String,
-) -> Result<AgentContextSnapshot, AppError> {
-    let login = LoginEnvironment::session().get().await;
-    let environment =
-        svode_core::agent_adapters::source_registry_environment(|name| match &login {
-            Some(login) => login.get(name).map(OsStr::to_os_string),
-            None => std::env::var_os(name),
-        })?;
-    let enabled_agents = agents.enabled_agents().await;
-    let project_path = PathBuf::from(project_path);
-    let space_path = PathBuf::from(space_path);
-    let content = tokio::task::spawn_blocking(move || {
-        scanner::scan(&project_path, &space_path, &environment, &enabled_agents)
-    })
-    .await
-    .map_err(|error| AppError::General(format!("agent context scan task failed: {error}")))??;
-    let key = format!("{}\0{}", content.project_root, content.target_root);
-    state.publish(key, content)
 }
 
 #[cfg(test)]

@@ -224,7 +224,7 @@ impl SignalSubscriber {
             return false;
         };
         match target {
-            SignalTarget::Host => scopes.contains(&SignalScope::Host),
+            SignalTarget::Host => scopes.contains(&SignalScope::Host) || scopes.contains(&SignalScope::ExecutionHost),
             SignalTarget::Project(project) => scopes.iter().any(|scope| {
                 matches!(scope, SignalScope::Project { project: observed } if observed == project)
             }),
@@ -236,7 +236,7 @@ impl SignalSubscriber {
                 .is_some_and(|lease| lease.as_ref().is_none_or(WatchLease::is_active)),
             SignalTarget::ProjectSpace { project, space } => {
                 scopes.iter().any(|scope| match scope {
-                    SignalScope::Host => false,
+                    SignalScope::Host | SignalScope::ExecutionHost => false,
                     SignalScope::Project { project: observed } => project == observed,
                     SignalScope::Space {
                         project: observed_project,

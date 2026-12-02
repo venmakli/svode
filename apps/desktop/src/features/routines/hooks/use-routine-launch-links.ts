@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
@@ -44,7 +45,14 @@ export function useRoutineLaunchLinks(
       string[],
       string[],
     ];
-    if (!projectPath || (!launchIds.length && !sessionIds.length)) return;
+    // The definition capability does not include run history/launch links.
+    // The execution owner attaches them in phase 4, not by client inference.
+    if (
+      !projectPath ||
+      isRemoteCopyKey(projectPath) ||
+      (!launchIds.length && !sessionIds.length)
+    )
+      return;
     let disposed = false;
     let generation = 0;
     const load = () => {

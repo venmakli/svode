@@ -31,6 +31,32 @@ pub(super) fn related_key(address: &ProjectAddress, kind: &str, id: &str) -> Str
     )
 }
 
+pub(super) fn un_related_key(
+    address: &ProjectAddress,
+    kind: &str,
+    key: &str,
+) -> Result<String, svode_runtime::RuntimeError> {
+    let value: Value = serde_json::from_str(
+        key.strip_prefix(PREFIX)
+            .ok_or(svode_runtime::RuntimeError::AddressDenied)?,
+    )
+    .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
+    let parts = value
+        .as_array()
+        .filter(|parts| parts.len() == 4)
+        .ok_or(svode_runtime::RuntimeError::AddressDenied)?;
+    if parts[0] != serde_json::json!(address.machine_id)
+        || parts[1] != address.project_id
+        || parts[2] != kind
+    {
+        return Err(svode_runtime::RuntimeError::AddressDenied);
+    }
+    parts[3]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(svode_runtime::RuntimeError::AddressDenied)
+}
+
 pub(super) fn is_remote_address(address: &Address<'_>) -> bool {
     match address {
         Address::Project(path) => is_remote_key(path),
@@ -58,7 +84,10 @@ pub(crate) fn has_remote_path_argument(value: &Value) -> bool {
         Value::Object(args) => args.iter().any(|(name, value)| {
             let name = name.to_ascii_lowercase();
             ((name.contains("path")
-                || matches!(name.as_str(), "cwd" | "space" | "id" | "projectid"))
+                || matches!(
+                    name.as_str(),
+                    "cwd" | "space" | "id" | "projectid" | "itemid"
+                ))
                 && contains_key(value))
                 || has_remote_path_argument(value)
         }),
@@ -95,5 +124,33 @@ fn remote_paths_are_denied_for_native_disk_commands_but_not_window_forwarding() 
     assert!(!reject_native_call(
         "send_project_window_request",
         &serde_json::json!({"projectId": key})
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn context_skill_and_actor_review_keys_cannot_cross_copies_or_native_disk_boundary() {
+    let one = ProjectAddress {
+        machine_id: uuid::Uuid::new_v4(),
+        project_id: "same".into(),
+    };
+    let two = ProjectAddress {
+        machine_id: uuid::Uuid::new_v4(),
+        project_id: "same".into(),
+    };
+    let skill = related_key(&one, "context-item", "same-skill");
+    assert_eq!(
+        un_related_key(&one, "context-item", &skill).unwrap(),
+        "same-skill"
+    );
+    assert!(un_related_key(&two, "context-item", &skill).is_err());
+    assert!(un_related_key(&one, "repository", &skill).is_err());
+    assert!(reject_native_call(
+        "agent_context_read_skill_document",
+        &serde_json::json!({"itemId":skill,"path":"Guide.pdf"})
+    ));
+    assert!(!reject_native_call(
+        "runtime_request",
+        &serde_json::json!({"itemId":skill,"path":"Guide.md"})
     ));
 }

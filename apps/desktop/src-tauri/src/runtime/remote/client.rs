@@ -25,7 +25,7 @@ use super::{
     Connected, ProjectPlacement, RemoteProject, channel_error, decode, remote_open_error,
     status::{ConnectionFailure, ReconnectGate},
 };
-use crate::runtime::copy_address::{related_key, space_key};
+use crate::runtime::copy_address::{related_key, space_key, un_related_key};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -382,6 +382,186 @@ impl RemoteProject {
         {
             value["repositoryId"] = json!(related_key(&self.address, "repository", id));
         }
+    }
+
+    fn un_scope_related(&self, value: &mut Value, kind: &str) -> Result<(), RuntimeError> {
+        if self.is_external() {
+            let raw = un_related_key(
+                &self.address,
+                kind,
+                value.as_str().ok_or(RuntimeError::AddressDenied)?,
+            )?;
+            *value = json!(raw);
+        }
+        Ok(())
+    }
+
+    fn scope_review(&self, review: &mut Value) {
+        self.scope_repository(review);
+        if let Some(path) = review["ownerPath"].as_str() {
+            review["ownerPath"] = json!(related_key(&self.address, "actor-owner-review", path));
+        }
+    }
+
+    fn scope_context_item(&self, item: &mut Value) -> Result<(), RuntimeError> {
+        let id = item["id"].as_str().ok_or(RuntimeError::AddressDenied)?;
+        item["id"] = json!(related_key(&self.address, "context-item", id));
+        // A host path is evidence for display; any action that would use it as
+        // a local filesystem path is fenced and uses the opaque item handle instead.
+        if let Some(components) = item["components"].as_array_mut() {
+            for component in components {
+                self.scope_context_item(component)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scope_routine_snapshot(&self, snapshot: &mut Value) {
+        if let Some(id) = snapshot["owner"]["spaceId"].as_str()
+            && id != "root"
+        {
+            snapshot["owner"]["spaceId"] = json!(space_key(&self.address, id));
+        }
+    }
+
+    fn scope_agent_actor_result(
+        &self,
+        value: &mut Value,
+        standalone_space: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        let host_project = value["projectPath"]
+            .as_str()
+            .ok_or(RuntimeError::AddressDenied)?
+            .to_owned();
+        let scope = |path: &str| {
+            if let Some(space) = standalone_space {
+                // The owner is read as an independent catalogue (not inherited).
+                return (path == host_project)
+                    .then_some(space.to_owned())
+                    .ok_or(RuntimeError::AddressDenied);
+            }
+            self.scope_host_artifact(&host_project, path)
+        };
+        for pointer in [
+            "/resolution/actors",
+            "/resolution/diagnostics",
+            "/references",
+            "/diagnostics",
+        ] {
+            if let Some(rows) = value.pointer_mut(pointer).and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(path) = row["ownerPath"].as_str() {
+                        row["ownerPath"] = if pointer.ends_with("diagnostics") {
+                            json!(scope(path).unwrap_or_else(|_| related_key(
+                                &self.address,
+                                "diagnostic-owner",
+                                path
+                            )))
+                        } else {
+                            json!(scope(path)?)
+                        };
+                    }
+                    if let Some(path) = row["path"].as_str() {
+                        // Reference paths may already be relative. Keep those
+                        // portable paths and scope actual host absolute paths.
+                        if path.starts_with('/') {
+                            row["path"] = if pointer.ends_with("diagnostics") {
+                                json!(
+                                    self.scope_host_artifact(&host_project, path)
+                                        .unwrap_or_else(|_| related_key(
+                                            &self.address,
+                                            "diagnostic-path",
+                                            path
+                                        ))
+                                )
+                            } else {
+                                json!(self.scope_host_artifact(&host_project, path)?)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fingerprints) = value["ownerFingerprints"].as_object_mut() {
+            let raw = std::mem::take(fingerprints);
+            for (path, version) in raw {
+                fingerprints.insert(scope(&path)?, version);
+            }
+        }
+        value["projectPath"] = json!(
+            standalone_space
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.root_key())
+        );
+        Ok(())
+    }
+
+    fn scope_phase_36e_result(
+        &self,
+        operation: &str,
+        value: &mut Value,
+        standalone_space: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        if !self.is_external() {
+            return Ok(());
+        }
+        match operation {
+            "actors_get_catalog" | "actors_refresh_catalog" | "actors_get_activity" => {
+                self.scope_repository(value)
+            }
+            "actors_apply_mutation" => {
+                if let Some(catalog) = value.get_mut("catalog") {
+                    self.scope_repository(catalog);
+                }
+            }
+            "actors_preview_mutation"
+            | "actors_get_mailmap_save_review"
+            | "agent_actors_get_catalog_save_review" => {
+                if let Some(review) = value.get_mut("review") {
+                    self.scope_review(review);
+                }
+            }
+            "agent_actors_get" | "agent_actors_preview_delete_references" => {
+                self.scope_agent_actor_result(value, standalone_space)?
+            }
+            "agent_context_get_items" | "agent_context_refresh_items" => {
+                let project = value["projectRoot"]
+                    .as_str()
+                    .ok_or(RuntimeError::AddressDenied)?
+                    .to_owned();
+                for field in ["targetRoot", "repositoryRoot"] {
+                    let path = value[field].as_str().ok_or(RuntimeError::AddressDenied)?;
+                    value[field] = json!(self.scope_host_artifact(&project, path)?);
+                }
+                value["projectRoot"] = json!(self.root_key());
+                if let Some(items) = value["items"].as_array_mut() {
+                    for item in items {
+                        self.scope_context_item(item)?;
+                    }
+                }
+            }
+            "agent_context_list_skill_files" => {
+                if let Some(files) = value["files"].as_array_mut() {
+                    for file in files {
+                        if let Some(path) = file["canonicalPath"].as_str() {
+                            file["canonicalPath"] =
+                                json!(related_key(&self.address, "context-file", path));
+                        }
+                    }
+                }
+            }
+            "routines_list" | "routines_refresh" => self.scope_routine_snapshot(value),
+            "routines_create" | "routines_update" | "routines_delete" => {
+                if let Some(snapshot) = value.get_mut("snapshot") {
+                    self.scope_routine_snapshot(snapshot);
+                }
+                if let Some(conflict) = value.get_mut("conflict") {
+                    self.scope_routine_snapshot(conflict);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Some project-scoped operations identify a registered child with a
@@ -859,6 +1039,42 @@ impl RemoteProject {
                 }
             }
         }
+        if self.is_external() {
+            if matches!(
+                operation,
+                "agent_context_list_skill_files" | "agent_context_read_skill_file"
+            ) {
+                let item = params
+                    .get_mut("itemId")
+                    .ok_or(RuntimeError::AddressDenied)?;
+                self.un_scope_related(item, "context-item")?;
+            }
+            if matches!(
+                operation,
+                "actors_apply_mutation" | "actors_save_mailmap" | "agent_actors_save_catalog"
+            ) {
+                let review = params
+                    .get_mut("review")
+                    .ok_or(RuntimeError::AddressDenied)?;
+                self.un_scope_related(&mut review["repositoryId"], "repository")?;
+                if operation == "agent_actors_save_catalog" {
+                    self.un_scope_related(&mut review["ownerPath"], "actor-owner-review")?;
+                }
+            }
+            if operation.starts_with("routines_")
+                && let Some(id) = params.get_mut("spaceId")
+                && id != "root"
+            {
+                self.un_scope_space_id(id)?;
+            }
+        }
+        let standalone_space = (operation == "agent_actors_get"
+            && params
+                .get("standalone")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+        .then(|| self.space_path(&target))
+        .flatten();
         for field in declaration.channel_fields.unwrap_or_default() {
             params.remove(*field);
         }
@@ -956,6 +1172,22 @@ impl RemoteProject {
                 self.require_client(&state, &client)?;
                 self.scope_structure_index_result(operation, &mut value)?;
                 self.scope_collection_result(operation, &mut value);
+                self.scope_phase_36e_result(operation, &mut value, standalone_space.as_deref())?;
+                let instance = json!(client.hello().instance_id);
+                if matches!(
+                    operation,
+                    "actors_get_catalog"
+                        | "actors_refresh_catalog"
+                        | "actors_get_activity"
+                        | "agent_context_get_items"
+                        | "agent_context_refresh_items"
+                ) {
+                    value["runtimeInstanceId"] = instance;
+                } else if operation == "actors_apply_mutation"
+                    && let Some(catalog) = value.get_mut("catalog")
+                {
+                    catalog["runtimeInstanceId"] = instance;
+                }
                 if operation == "attachments_list" {
                     self.scope_attachments_result(&mut value, attachment_space.as_deref())?;
                 }
@@ -967,9 +1199,20 @@ impl RemoteProject {
                 }
                 value
             }
-            Err(ChannelError::Operation(error)) => {
+            Err(ChannelError::Operation(mut error)) => {
                 let state = self.state.lock().await;
                 self.require_client(&state, &client)?;
+                if self.is_external()
+                    && let RuntimeError::Operation { code, evidence } = &mut error
+                    && code == "repository_access_denied"
+                {
+                    self.scope_repository(evidence);
+                    if let Some(blockers) = evidence["blockers"].as_array_mut() {
+                        for blocker in blockers {
+                            self.scope_repository(blocker);
+                        }
+                    }
+                }
                 return Err(error);
             }
             Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
@@ -987,6 +1230,11 @@ impl RemoteProject {
                     (Some(key), _, _) => {
                         let mut result = self.recover_key(target.clone(), operation, key).await?;
                         self.scope_structure_index_result(operation, &mut result)?;
+                        self.scope_phase_36e_result(
+                            operation,
+                            &mut result,
+                            standalone_space.as_deref(),
+                        )?;
                         result
                     }
                     (None, Some(request), _) => self.recover_body(target.clone(), request).await?,

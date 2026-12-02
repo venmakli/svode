@@ -2,16 +2,16 @@ use std::path::{Path, PathBuf};
 
 use tauri::Manager;
 
-use super::{
-    GlobalIdentityMutationPlan, IdentityState, apply_identity_to_project, get_effective_identity,
-    get_global_identity_result, plan_global_identity_mutation, set_global_identity,
-    set_local_identity, validate_email, validate_name,
-};
 use crate::AppError;
 use crate::git::{GitState, require_cli};
 use crate::space::config;
 use crate::space::types::SpaceGitType;
 use svode_core::git::ops;
+use svode_runtime::git::identity::{
+    GlobalIdentityMutationPlan, IdentityState, apply_identity_to_project, get_effective_identity,
+    get_global_identity_result, plan_global_identity_mutation, set_global_identity,
+    set_local_identity, validate_email, validate_name,
+};
 use svode_runtime::git::{
     FanoutPreviewEntry, GitIdentity, GitIdentityOperations, GitSignal,
     GlobalIdentityMutationResult, GlobalIdentityResult, RepoIdentityResult,

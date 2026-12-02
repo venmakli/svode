@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
@@ -84,7 +85,11 @@ export function useRoutinesController(
     }),
     [host.ownerName, owner, spaceName],
   );
-  const automaticConsent = useRoutineAutomaticConsent(routineOwner);
+  const executionAvailable = !isRemoteCopyKey(owner.projectPath);
+  const automaticConsent = useRoutineAutomaticConsent(
+    routineOwner,
+    executionAvailable,
+  );
   const storageRecovery = useRoutineStorageRecovery({
     owner: routineOwner,
     retryAutomaticConsent: automaticConsent.retry,
@@ -102,7 +107,11 @@ export function useRoutinesController(
     refresh,
     replaceSnapshot,
   });
-  const dispatch = useRoutineDispatch({ onOpenSession, owner: routineOwner });
+  const dispatch = useRoutineDispatch({
+    onOpenSession,
+    owner: routineOwner,
+    executionAvailable,
+  });
   const { mainItem, onExpandItem, onOpenAgentActor, onOpenAgentSettings } =
     host;
   const recovery = useMemo<RoutineLaunchRecoveryActions>(

@@ -1,10 +1,7 @@
 pub mod commands;
-mod mutations;
 
+pub use svode_core::actors::resolver::ActorCatalogState;
 pub(crate) use svode_core::actors::resolver::ActorInvalidationPayload;
-pub use svode_core::actors::resolver::{
-    ActorActivity, ActorCandidate, ActorCatalog, ActorCatalogState,
-};
 
 fn emit_invalidation(app: &tauri::AppHandle, payload: ActorInvalidationPayload) {
     use tauri::Manager;

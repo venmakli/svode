@@ -20,11 +20,14 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 svode-agents = { path = "../svode-agents" }
 svode-connect = { path = "../svode-connect" }
 svode-core = { path = "../svode-core" }
+svode-mcp = { path = "../svode-mcp" }
 svode-tools = { path = "../svode-tools" }
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = "0.1"
+ulid = "1"
 url = "2.5.8"
 uuid = { version = "1", features = ["serde", "v4"] }
 
@@ -36,5 +39,4 @@ test-support = ["tokio/rt-multi-thread"]
 
 [dev-dependencies]
 svode-testkit = { path = "../svode-testkit" }
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }

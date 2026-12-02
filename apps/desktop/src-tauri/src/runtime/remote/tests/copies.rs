@@ -298,6 +298,17 @@ async fn exercise_two_copies() {
     let key_b = routes.prepare_copy(b.address.clone(), b.connector());
     assert_ne!(key_a, key_b);
     let route_a = choose(&routes, &key_a).await;
+    assert!(
+        routes
+            .admit_copy_session("workspace", route_a.copy_session().unwrap())
+            .is_err()
+    );
+    // A bound copy is admissible only to the window that owns this exact opening.
+    assert!(
+        routes
+            .admit_copy_session("window", route_a.copy_session().unwrap())
+            .is_ok()
+    );
     let space_a = child_key(&routes, &key_a).await;
     let tree = |space: &str| json!({ "space": space, "parentPath": null });
     let read = |space: &str| json!({ "space": space, "path": "Plan.md" });
@@ -340,6 +351,16 @@ async fn exercise_two_copies() {
     });
     a.reading.notified().await;
     let route_b = choose(&routes, &key_b).await;
+    assert!(
+        routes
+            .admit_copy_session("window", route_a.copy_session().unwrap())
+            .is_err()
+    );
+    assert!(
+        routes
+            .admit_copy_session("window", route_b.copy_session().unwrap())
+            .is_ok()
+    );
     a.respond.notify_one();
     assert!(matches!(
         late.await.unwrap(),

@@ -155,31 +155,56 @@ export function getMcpActiveContext(): Promise<McpActiveContext | null> {
   return invoke<McpActiveContext | null>("mcp_get_active_context");
 }
 
-export function getMcpStatus(): Promise<McpStatus> {
-  return invokeRuntime<McpStatus>("mcp_get_status");
+export function getMcpStatus(projectPath?: string): Promise<McpStatus> {
+  return invokeRuntime<McpStatus>(
+    "mcp_get_status",
+    projectPath ? { projectPath } : undefined,
+  );
 }
 
 export function listenMcpStatusChanged(
   handler: () => void,
 ): Promise<() => void> {
-  return listenScopedSignal({ kind: "host" }, (signal) => {
-    if (signal.name === "mcp:status-changed") handler();
+  return listenScopedSignal({ kind: "execution_host" }, (signal) => {
+    if (
+      signal.name === "mcp:status-changed" ||
+      signal.name === "runtime:refresh"
+    )
+      handler();
   });
 }
 
-export function installMcpClient(client: McpClientId): Promise<McpStatus> {
-  return invokeRuntime<McpStatus>("mcp_install_client", { client });
+export function installMcpClient(
+  client: McpClientId,
+  projectPath?: string,
+): Promise<McpStatus> {
+  return invokeRuntime<McpStatus>("mcp_install_client", {
+    client,
+    ...(projectPath && { projectPath }),
+  });
 }
 
-export function removeMcpClient(client: McpClientId): Promise<McpStatus> {
-  return invokeRuntime<McpStatus>("mcp_remove_client", { client });
+export function removeMcpClient(
+  client: McpClientId,
+  projectPath?: string,
+): Promise<McpStatus> {
+  return invokeRuntime<McpStatus>("mcp_remove_client", {
+    client,
+    ...(projectPath && { projectPath }),
+  });
 }
 
 /** Removes the shared skill; refused while a connected agent needs it. */
-export function removeMcpSharedSkill(): Promise<McpStatus> {
-  return invokeRuntime<McpStatus>("mcp_remove_shared_skill");
+export function removeMcpSharedSkill(projectPath?: string): Promise<McpStatus> {
+  return invokeRuntime<McpStatus>(
+    "mcp_remove_shared_skill",
+    projectPath ? { projectPath } : undefined,
+  );
 }
 
-export function runMcpDoctor(): Promise<McpDoctorReport> {
-  return invokeRuntime<McpDoctorReport>("mcp_run_doctor");
+export function runMcpDoctor(projectPath?: string): Promise<McpDoctorReport> {
+  return invokeRuntime<McpDoctorReport>(
+    "mcp_run_doctor",
+    projectPath ? { projectPath } : undefined,
+  );
 }

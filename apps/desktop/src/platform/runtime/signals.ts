@@ -79,6 +79,7 @@ export interface AttachmentsInvalidationSignal {
 
 export type SignalScope =
   | { kind: "host" }
+  | { kind: "execution_host" }
   | { kind: "project"; project: string }
   | { kind: "space"; project: string; space: string };
 
@@ -183,7 +184,9 @@ type RuntimeSignal =
     }
   | { name: "agent-context:changed"; payload: AgentContextInvalidationSignal };
 
-type SignalListener = (signal: RuntimeSignal) => void;
+type SignalListener = (
+  signal: RuntimeSignal & { copySession?: number },
+) => void;
 
 class RuntimeSignals {
   private connection: Promise<number> | undefined;
@@ -235,14 +238,23 @@ class RuntimeSignals {
   }
 
   async listenScoped(scope: SignalScope, listener: SignalListener) {
-    const stop = await this.listen(listener);
     const copySession =
-      scope.kind !== "host" && isRemoteCopyKey(scope.project)
+      scope.kind === "execution_host" ||
+      (scope.kind !== "host" && isRemoteCopyKey(scope.project))
         ? getActiveCopySession()
         : undefined;
+    const stop = await this.listen((signal) => {
+      if (!isCurrentCopySession(copySession)) return;
+      // A window may observe the client-local project registry as well as
+      // its selected execution host. Host invalidations must not cross those
+      // independent sources, even when both are delivered to one WebView.
+      if (scope.kind === "execution_host" && signal.copySession !== copySession)
+        return;
+      listener(signal);
+    });
     const key = JSON.stringify(
-      scope.kind === "host"
-        ? [scope.kind]
+      scope.kind === "host" || scope.kind === "execution_host"
+        ? [scope.kind, copySession]
         : scope.kind === "project"
           ? [scope.kind, scope.project, copySession]
           : [scope.kind, scope.project, scope.space, copySession],

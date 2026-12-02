@@ -20,8 +20,9 @@ import {
 
 export type { McpDoctorReport, McpStatus } from "../api";
 
-export function useMcpIntegrations() {
+export function useMcpIntegrations(projectPath?: string) {
   const [status, setStatus] = useState<McpStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [doctor, setDoctor] = useState<McpDoctorReport | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [doctorPending, setDoctorPending] = useState(false);
@@ -36,6 +37,7 @@ export function useMcpIntegrations() {
   const requestGenerationRef = useRef(0);
   const doctorRequestGenerationRef = useRef(0);
   const statusFingerprintRef = useRef<string | null>(null);
+  const statusErrorRef = useRef<string | null>(null);
   const doctorFingerprintRef = useRef<string | null>(null);
 
   const applyStatus = useCallback(
@@ -54,6 +56,10 @@ export function useMcpIntegrations() {
       }
 
       if (generation !== requestGenerationRef.current) return;
+      if (statusErrorRef.current !== null) {
+        statusErrorRef.current = null;
+        setStatusError(null);
+      }
 
       const nextFingerprint = mcpOwnerStatusFingerprint(next);
       if (statusFingerprintRef.current !== nextFingerprint) {
@@ -72,16 +78,25 @@ export function useMcpIntegrations() {
         : null;
       if (showRefreshing) setRefreshing(true);
       try {
-        const next = await getMcpStatus();
+        const next = await getMcpStatus(projectPath);
         applyStatus(next, generation, doctorGeneration);
         return next;
+      } catch (error) {
+        if (mountedRef.current && generation === requestGenerationRef.current) {
+          const message = errorMessage(error);
+          if (statusErrorRef.current !== message) {
+            statusErrorRef.current = message;
+            setStatusError(message);
+          }
+        }
+        throw error;
       } finally {
         if (showRefreshing && mountedRef.current) {
           setRefreshing(false);
         }
       }
     },
-    [applyStatus],
+    [applyStatus, projectPath],
   );
 
   const loadStatus = useCallback(async () => {
@@ -151,10 +166,10 @@ export function useMcpIntegrations() {
       try {
         const next =
           operation.kind === "install"
-            ? await installMcpClient(operation.client)
+            ? await installMcpClient(operation.client, projectPath)
             : operation.kind === "remove"
-              ? await removeMcpClient(operation.client)
-              : await removeMcpSharedSkill();
+              ? await removeMcpClient(operation.client, projectPath)
+              : await removeMcpSharedSkill(projectPath);
         applyStatus(next, generation, null);
         if (mountedRef.current) setChanged(true);
         return null;
@@ -184,7 +199,7 @@ export function useMcpIntegrations() {
           });
       }
     },
-    [applyStatus, reconcileStatus],
+    [applyStatus, reconcileStatus, projectPath],
   );
 
   const handleCopyConfig = useCallback(async () => {
@@ -204,7 +219,7 @@ export function useMcpIntegrations() {
     const generation = ++doctorRequestGenerationRef.current;
     setDoctorPending(true);
     try {
-      const nextDoctor = await runMcpDoctor();
+      const nextDoctor = await runMcpDoctor(projectPath);
       if (
         mountedRef.current &&
         generation === doctorRequestGenerationRef.current
@@ -223,10 +238,11 @@ export function useMcpIntegrations() {
         setDoctorPending(false);
       }
     }
-  }, []);
+  }, [projectPath]);
 
   return {
     status,
+    statusError,
     doctor,
     refreshing,
     doctorPending,

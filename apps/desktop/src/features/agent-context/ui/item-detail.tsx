@@ -13,6 +13,7 @@ import {
   type CollectionPropertyFactValue,
 } from "@/features/properties/panel";
 import type { CollectionPropertyDefinition } from "@/features/properties";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import * as m from "@/paraglide/messages.js";
 import {
   MarkdownReader,
@@ -98,7 +99,7 @@ export function createAgentContextItemScreen(
           },
     identity: { icon, name: item.name },
     info: <AgentContextItemInfo item={item} />,
-    openWith: (
+    openWith: isRemoteCopyKey(item.id) ? undefined : (
       <AgentContextArtifactOpenWith
         canonicalArtifactPath={item.path}
         ownerRoot={item.ownerPath}

@@ -781,6 +781,8 @@
   "settings_unsaved_save": "Save",
   "settings_unsaved_discard": "Discard",
   "settings_project_label": "Project",
+  "settings_providers_remote_host": "Agents and Svode integration on {machine}. Signing in to agents from Desktop is not available on a remote machine yet.",
+  "routines_remote_definitions_only": "Routine definitions can be edited here. Execution and automatic-run settings are not available on this runtime yet.",
   "settings_owner_unavailable": "These settings are no longer available. Select a section for the current project.",
   "settings_space_title": "Settings: {name}",
   "settings_general": "General",

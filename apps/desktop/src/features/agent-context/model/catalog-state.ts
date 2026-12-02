@@ -46,7 +46,8 @@ export function completeAgentContextRefresh(
     state.phase === "ready" &&
     state.ownerKey === ownerKey &&
     state.targetPath === targetPath &&
-    state.snapshot.generation === snapshot.generation
+    state.snapshot.generation === snapshot.generation &&
+    state.snapshot.runtimeInstanceId === snapshot.runtimeInstanceId
   ) {
     if (!state.retrying && state.refreshError === null) return state;
     return { ...state, refreshError: null, retrying: false };

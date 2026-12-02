@@ -882,10 +882,12 @@ fn new_runtime_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_actors::{CatalogMutation, mutate_catalog};
     use svode_core::agent_actors::{ActorBinding, AgentActor};
     use svode_core::default_agent::DefaultAgent;
     use svode_core::routines::model::{RoutineLaunchRecovery, RoutineOwnerInputKind};
+    use svode_runtime::actors::agent_catalog::{
+        CatalogMutation, CompoundCatalogMutation, mutate_catalog_compound,
+    };
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -901,15 +903,18 @@ mod tests {
         let root = temp.path().join("project");
         write(&root.join(".svode/config.json"), r#"{"name":"Project"}"#);
         let root = root.canonicalize().unwrap();
-        mutate_catalog(
+        mutate_catalog_compound(
             &root,
             None,
-            CatalogMutation::Create(AgentActor {
-                id: ACTOR.into(),
-                name: "My tasks".into(),
-                description: None,
-                binding: ActorBinding::Participant,
-            }),
+            CompoundCatalogMutation {
+                mutation: CatalogMutation::Create(AgentActor {
+                    id: ACTOR.into(),
+                    name: "My tasks".into(),
+                    description: None,
+                    binding: ActorBinding::Participant,
+                }),
+                mode: None,
+            },
         )
         .unwrap();
         let owner = service::resolve_owner(
@@ -1076,7 +1081,7 @@ mod tests {
         );
         assert_eq!(item.title, "Daily");
         assert_eq!(routine.space_id, None);
-        navigation::keep_launched(&root, item, routine, |_| false).unwrap();
+        svode_runtime::navigation::state::keep_launched(&root, item, routine, |_| false).unwrap();
 
         // A named session, such as an ACP launch, by its catalog id.
         let (item, routine) = launched_session(
@@ -1095,10 +1100,10 @@ mod tests {
         );
         assert_eq!(routine.space_id.as_deref(), Some("child-id"));
         assert_eq!(routine.owner_kind, RoutineOwnerKind::Space);
-        navigation::keep_launched(&root, item, routine, |_| false).unwrap();
+        svode_runtime::navigation::state::keep_launched(&root, item, routine, |_| false).unwrap();
 
         // The same Routine id of another owner has a row of its own.
-        let kept = navigation::read_state(&root).kept;
+        let kept = svode_runtime::navigation::state::read_state(&root).kept;
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().all(|kept| kept.item.routine.is_some()));
     }

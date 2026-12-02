@@ -84,9 +84,17 @@ async function invokeRuntimeCall<T>(
 ): Promise<T> {
   const copySession =
     operation !== "open_project" &&
-    Object.values(params).some(
-      (value) => typeof value === "string" && isRemoteCopyKey(value),
-    )
+    (operation.startsWith("agent_setup_") ||
+      operation.startsWith("agent_default_") ||
+      operation.startsWith("agent_custom_") ||
+      operation === "agent_adapters_list_identities" ||
+      operation === "agent_runtime_check" ||
+      operation.startsWith("agent_context_") ||
+      operation.startsWith("agent_actors_") ||
+      operation.startsWith("mcp_") ||
+      Object.values(params).some(
+        (value) => typeof value === "string" && isRemoteCopyKey(value),
+      ))
       ? getActiveCopySession()
       : undefined;
   return invokeRuntimeRequest<T>(

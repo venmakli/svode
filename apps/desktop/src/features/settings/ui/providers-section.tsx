@@ -1,4 +1,11 @@
 import { useState } from "react";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  projectRuntimeAvailable,
+  useProjectConnection,
+} from "@/features/runtime-connection/connection";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import * as m from "@/paraglide/messages.js";
 import { useAgentAdapterDictionary } from "@/features/agent-adapters";
 import { useAgentSetups } from "../hooks/use-agent-setups";
 import { useCustomAgents } from "../hooks/use-custom-agents";
@@ -13,10 +20,43 @@ import { SvodeToolsDialog } from "./svode-tools-dialog";
  * The agents, then what of Svode is installed for them, then the runtime of
  * the machine. The page keeps one list of agents.
  */
-export function ProvidersSection() {
-  const agents = useAgentSetups();
+export function ProvidersSection({
+  projectPath,
+}: { projectPath?: string } = {}) {
+  const remote = isRemoteCopyKey(projectPath);
+  const { status } = useProjectConnection(
+    remote ? (projectPath ?? null) : null,
+  );
+  if (remote && !projectRuntimeAvailable(status))
+    return (
+      <Alert>
+        <AlertDescription>
+          {m.runtime_error_connection_unavailable()}
+        </AlertDescription>
+      </Alert>
+    );
+  return (
+    <ProvidersHost
+      key={projectPath}
+      projectPath={projectPath}
+      remote={remote}
+      machine={status?.machineName ?? undefined}
+    />
+  );
+}
+
+function ProvidersHost({
+  projectPath,
+  remote,
+  machine,
+}: {
+  projectPath?: string;
+  remote: boolean;
+  machine?: string;
+}) {
+  const agents = useAgentSetups(remote);
   const custom = useCustomAgents();
-  const integration = useMcpIntegrations();
+  const integration = useMcpIntegrations(projectPath);
   const names = useAgentAdapterDictionary();
   const [manageOpen, setManageOpen] = useState(false);
   const { status, doctor } = integration;
@@ -26,6 +66,22 @@ export function ProvidersSection() {
 
   return (
     <>
+      {remote && (
+        <Alert>
+          <AlertDescription>
+            {m.settings_providers_remote_host({
+              machine: machine ?? m.runtime_connection_remote_machine(),
+            })}
+          </AlertDescription>
+        </Alert>
+      )}
+      {remote && (agents.loadError || integration.statusError) && (
+        <Alert variant="destructive">
+          <AlertDescription>
+            {agents.loadError ?? integration.statusError}
+          </AlertDescription>
+        </Alert>
+      )}
       <AgentsGroup
         agents={agents}
         custom={custom}

@@ -16,6 +16,7 @@ use crate::{Address, Capability};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SignalScope {
     Host,
+    ExecutionHost,
     Project { project: String },
     Space { project: String, space: String },
 }
@@ -23,7 +24,7 @@ pub enum SignalScope {
 impl SignalScope {
     pub fn address(&self) -> Address<'_> {
         match self {
-            Self::Host => Address::Host,
+            Self::Host | Self::ExecutionHost => Address::Host,
             Self::Project { project } => Address::Project(project),
             Self::Space { project, space } => Address::Space {
                 space,
@@ -322,7 +323,7 @@ impl Signal {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
             Self::Attachments { .. } => Capability::Attachments,
-            Self::Routine { .. } => Capability::Routines,
+            Self::Routine { .. } => Capability::RoutineDefinitions,
             Self::Project(
                 ProjectSignal::RegistryChanged(_) | ProjectSignal::SavedCopyRemoved { .. },
             ) => Capability::Projects,

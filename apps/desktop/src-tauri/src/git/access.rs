@@ -214,10 +214,6 @@ where
     .await
 }
 
-pub fn ensure_mutation_paths_were_authorized(paths: &[PathBuf]) -> Result<(), AppError> {
-    Ok(svode_core::git::access::ensure_mutation_paths_were_authorized(paths)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

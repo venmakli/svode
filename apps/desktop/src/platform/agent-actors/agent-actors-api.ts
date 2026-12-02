@@ -162,6 +162,13 @@ export function listenAgentActorCatalogInvalidated(
   return listenScopedSignal(
     { kind: "project", project: projectPath },
     (signal) => {
+      if (
+        signal.name === "runtime:refresh" &&
+        signal.payload.projectPath === projectPath
+      ) {
+        handler({ projectPath, ownerPath: projectPath });
+        return;
+      }
       if (signal.name !== "agent-actors:invalidated") return;
       const { payload } = signal;
       if (

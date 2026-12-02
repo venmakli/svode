@@ -69,6 +69,10 @@ export function useActorCatalog(projectPath: string, spacePath: string) {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     const subscription = listenActorCatalogInvalidated(projectPath, (event) => {
+      if (!event.repositoryId) {
+        void coordinator.invalidate();
+        return;
+      }
       const snapshot = snapshotRef.current;
       if (!snapshot) {
         const pendingGeneration = pendingRepositoryEvents.get(

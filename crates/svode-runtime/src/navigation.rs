@@ -1,3 +1,4 @@
+pub mod state;
 use serde::{Deserialize, Serialize};
 use svode_core::routines::model::RoutineOwnerKind;
 

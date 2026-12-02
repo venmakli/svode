@@ -1,11 +1,13 @@
 use std::path::Path;
 use std::sync::Arc;
-use svode_runtime::routines::RoutineOperations;
-use tauri::{AppHandle, Manager};
+#[cfg(test)]
+use svode_core::routines::model::RoutineDefinition;
+use svode_runtime::routine_execution::RoutineExecutionOperations;
+use svode_runtime::routines::host::{RoutineDefinitionHost, RoutineOwnerInput};
+use tauri::Manager;
 
 #[cfg(test)]
 use super::dispatch::{EventDispatchPreflight, event_dispatch_preflight};
-use super::host::RoutineMutationRuntime;
 use super::{RoutineAcpLaunches, RoutineStoreState, dispatch};
 use crate::AppError;
 use crate::git::GitState;
@@ -15,82 +17,16 @@ use crate::runtime::LocalRuntime;
 use crate::terminal::TerminalManager;
 use svode_core::routines::authority;
 use svode_core::routines::model::{
-    ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineCatalogSnapshot, RoutineDefinition,
-    RoutineLaunchLink, RoutineManualDispatchResult, RoutineMutationResult, RoutineOwnerInputKind,
+    ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineLaunchLink, RoutineManualDispatchResult,
+    RoutineOwnerInputKind,
 };
 #[cfg(test)]
 use svode_core::routines::operational::QueuedRoutineEvent;
 #[cfg(test)]
 use svode_core::routines::parser;
-use svode_core::routines::service::{
-    self, ManagedRoutineMutationResult, RoutineMutationContext, RoutineMutationIntent,
-    RoutineMutationOrigin, RoutineMutationPolicyContext, RoutineNamingIntent,
-    RoutineValidationIntent,
-};
+use svode_core::routines::service;
 
-#[derive(Debug)]
-struct RoutineOwnerInput {
-    project_path: String,
-    space_path: String,
-    space_id: String,
-    owner_path: String,
-    owner_kind: RoutineOwnerInputKind,
-}
-
-impl RoutineOwnerInput {
-    fn resolve(self) -> Result<ResolvedRoutineOwner, AppError> {
-        Ok(service::resolve_owner(
-            Path::new(&self.project_path),
-            Path::new(&self.space_path),
-            &self.space_id,
-            &self.owner_path,
-            self.owner_kind,
-        )?)
-    }
-}
-
-impl RoutineOperations for LocalRuntime<'_> {
-    async fn routines_list(
-        &self,
-        project_path: String,
-        space_path: String,
-        space_id: String,
-        owner_path: String,
-        owner_kind: RoutineOwnerInputKind,
-    ) -> Result<RoutineCatalogSnapshot, AppError> {
-        let routine_stores = self.app.state::<Arc<RoutineStoreState>>();
-        let index_state = self.app.state::<IndexState>();
-        let acp_launches = self.app.state::<RoutineAcpLaunches>();
-        let owner = RoutineOwnerInput {
-            project_path,
-            space_path,
-            space_id,
-            owner_path,
-            owner_kind,
-        }
-        .resolve()?;
-        let live_evidence = acp_launches.live_evidence();
-        Ok(service::read_catalog(
-            routine_stores.core(),
-            &index_state.core,
-            &live_evidence,
-            &owner,
-        )
-        .await?)
-    }
-
-    async fn routines_refresh(
-        &self,
-        project_path: String,
-        space_path: String,
-        space_id: String,
-        owner_path: String,
-        owner_kind: RoutineOwnerInputKind,
-    ) -> Result<RoutineCatalogSnapshot, AppError> {
-        self.routines_list(project_path, space_path, space_id, owner_path, owner_kind)
-            .await
-    }
-
+impl RoutineExecutionOperations for LocalRuntime<'_> {
     async fn routines_resolve_launches(
         &self,
         project_path: String,
@@ -173,160 +109,6 @@ impl RoutineOperations for LocalRuntime<'_> {
         Ok(authority::acknowledge_recovery(Path::new(&space_path))?)
     }
 
-    async fn routines_create(
-        &self,
-        project_path: String,
-        space_path: String,
-        space_id: String,
-        owner_path: String,
-        owner_kind: RoutineOwnerInputKind,
-        definition: RoutineDefinition,
-    ) -> Result<RoutineMutationResult, AppError> {
-        let app = self.app;
-        let git_state = self.app.state::<GitState>();
-        let access_state = self.app.state::<RepositoryAccessState>();
-        let routine_stores = self.app.state::<Arc<RoutineStoreState>>();
-        let index_state = self.app.state::<IndexState>();
-        let acp_launches = self.app.state::<RoutineAcpLaunches>();
-        let owner = RoutineOwnerInput {
-            project_path,
-            space_path,
-            space_id,
-            owner_path,
-            owner_kind,
-        }
-        .resolve()?;
-        let definition = match service::normalize_create_candidate(definition) {
-            Ok(definition) => definition,
-            Err(message) => return Ok(RoutineMutationResult::Blocked { message }),
-        };
-        let access_store_path = access_store_path(app)?;
-        let live_evidence = acp_launches.live_evidence();
-        let host = RoutineMutationRuntime::new(&git_state, &access_state, &access_store_path);
-        let context = RoutineMutationContext {
-            repositories: git_state.repository(),
-            routine_stores: routine_stores.core(),
-            index_state: &index_state.core,
-            live_evidence: &live_evidence,
-        };
-        let result = service::create_managed(
-            owner.clone(),
-            definition,
-            RoutineMutationIntent {
-                validation: RoutineValidationIntent::CompleteDefinition,
-                naming: RoutineNamingIntent::MaterializeCanonicalFilename,
-            },
-            desktop_policy_context(),
-            &context,
-            &host,
-        )
-        .await?;
-        emit_applied_invalidation(app, &owner, &result);
-        Ok(desktop_mutation_result(result))
-    }
-
-    async fn routines_update(
-        &self,
-        project_path: String,
-        space_path: String,
-        space_id: String,
-        owner_path: String,
-        owner_kind: RoutineOwnerInputKind,
-        routine_id: String,
-        expected_fingerprint: String,
-        materialize_filename: bool,
-        definition: RoutineDefinition,
-    ) -> Result<RoutineMutationResult, AppError> {
-        let app = self.app;
-        let git_state = self.app.state::<GitState>();
-        let access_state = self.app.state::<RepositoryAccessState>();
-        let routine_stores = self.app.state::<Arc<RoutineStoreState>>();
-        let index_state = self.app.state::<IndexState>();
-        let acp_launches = self.app.state::<RoutineAcpLaunches>();
-        let owner = RoutineOwnerInput {
-            project_path,
-            space_path,
-            space_id,
-            owner_path,
-            owner_kind,
-        }
-        .resolve()?;
-        let access_store_path = access_store_path(app)?;
-        let live_evidence = acp_launches.live_evidence();
-        let host = RoutineMutationRuntime::new(&git_state, &access_state, &access_store_path);
-        let context = RoutineMutationContext {
-            repositories: git_state.repository(),
-            routine_stores: routine_stores.core(),
-            index_state: &index_state.core,
-            live_evidence: &live_evidence,
-        };
-        let result = service::update_managed(
-            owner.clone(),
-            routine_id,
-            expected_fingerprint,
-            definition,
-            RoutineMutationIntent {
-                validation: RoutineValidationIntent::IntermediateEdit,
-                naming: if materialize_filename {
-                    RoutineNamingIntent::MaterializeCanonicalFilename
-                } else {
-                    RoutineNamingIntent::PreserveCurrentFilename
-                },
-            },
-            desktop_policy_context(),
-            &context,
-            &host,
-        )
-        .await?;
-        emit_applied_invalidation(app, &owner, &result);
-        Ok(desktop_mutation_result(result))
-    }
-
-    async fn routines_delete(
-        &self,
-        project_path: String,
-        space_path: String,
-        space_id: String,
-        owner_path: String,
-        owner_kind: RoutineOwnerInputKind,
-        routine_id: String,
-        expected_fingerprint: String,
-    ) -> Result<RoutineMutationResult, AppError> {
-        let app = self.app;
-        let git_state = self.app.state::<GitState>();
-        let access_state = self.app.state::<RepositoryAccessState>();
-        let routine_stores = self.app.state::<Arc<RoutineStoreState>>();
-        let index_state = self.app.state::<IndexState>();
-        let acp_launches = self.app.state::<RoutineAcpLaunches>();
-        let owner = RoutineOwnerInput {
-            project_path,
-            space_path,
-            space_id,
-            owner_path,
-            owner_kind,
-        }
-        .resolve()?;
-        let access_store_path = access_store_path(app)?;
-        let live_evidence = acp_launches.live_evidence();
-        let host = RoutineMutationRuntime::new(&git_state, &access_state, &access_store_path);
-        let context = RoutineMutationContext {
-            repositories: git_state.repository(),
-            routine_stores: routine_stores.core(),
-            index_state: &index_state.core,
-            live_evidence: &live_evidence,
-        };
-        let result = service::delete_managed(
-            owner.clone(),
-            routine_id,
-            expected_fingerprint,
-            &context,
-            &host,
-        )
-        .await?;
-        emit_applied_invalidation(app, &owner, &result);
-        Ok(desktop_mutation_result(result))
-    }
-
     async fn routines_dispatch_manual(
         &self,
         project_path: String,
@@ -366,47 +148,30 @@ impl RoutineOperations for LocalRuntime<'_> {
     }
 }
 
-fn desktop_policy_context() -> RoutineMutationPolicyContext {
-    RoutineMutationPolicyContext {
-        origin: RoutineMutationOrigin::User,
-        automatic_execution_acknowledged: true,
+impl RoutineDefinitionHost for LocalRuntime<'_> {
+    fn routine_git(&self) -> &svode_core::git::state::GitRuntime {
+        self.app.state::<GitState>().inner().runtime().as_ref()
     }
-}
-
-fn emit_applied_invalidation(
-    app: &AppHandle,
-    owner: &ResolvedRoutineOwner,
-    result: &ManagedRoutineMutationResult,
-) {
-    if matches!(result, ManagedRoutineMutationResult::Applied { .. }) {
-        super::emit_owner_invalidation(app, owner);
+    fn routine_access(&self) -> &svode_core::git::access::RepositoryAccessState {
+        self.app.state::<RepositoryAccessState>().inner().core()
     }
-}
-
-fn desktop_mutation_result(result: ManagedRoutineMutationResult) -> RoutineMutationResult {
-    match result {
-        ManagedRoutineMutationResult::Applied {
-            routine_id,
-            snapshot,
-            changed_paths,
-            warnings,
-        } => RoutineMutationResult::Applied {
-            routine_id,
-            snapshot,
-            changed_paths,
-            warnings,
-        },
-        ManagedRoutineMutationResult::Conflict {
-            current_fingerprint,
-        } => RoutineMutationResult::Stale {
-            current_fingerprint,
-        },
-        ManagedRoutineMutationResult::NameConflict { conflict } => {
-            RoutineMutationResult::NameConflict { conflict }
-        }
-        ManagedRoutineMutationResult::Blocked { message, .. } => {
-            RoutineMutationResult::Blocked { message }
-        }
+    fn routine_access_store(&self) -> Result<std::path::PathBuf, AppError> {
+        access_store_path(self.app)
+    }
+    fn routine_index(&self) -> &svode_core::index::state::IndexRuntimeState {
+        &self.app.state::<IndexState>().inner().core
+    }
+    fn routine_stores(&self) -> &svode_core::routines::store_state::RoutineStoreState {
+        self.app.state::<Arc<RoutineStoreState>>().inner().core()
+    }
+    fn routine_live_evidence(&self) -> svode_core::routines::model::RoutineLiveEvidence {
+        self.app.state::<RoutineAcpLaunches>().live_evidence()
+    }
+    fn defines_only(&self) -> bool {
+        false
+    }
+    fn emit_routine_invalidation(&self, owner: &ResolvedRoutineOwner) {
+        super::emit_owner_invalidation(self.app, owner);
     }
 }
 

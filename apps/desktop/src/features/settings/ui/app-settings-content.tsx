@@ -17,10 +17,12 @@ import { VoiceInputGroup } from "./voice-input-group";
 
 export function AppSettingsContent({
   section,
+  projectPath,
   shortcutGroups,
   registerLeaveGuard,
 }: {
   section: AppSettingsSection;
+  projectPath?: string;
   shortcutGroups: readonly ShortcutGroup[];
   registerLeaveGuard: (guard: SettingsLeaveGuard) => () => void;
 }) {
@@ -35,7 +37,9 @@ export function AppSettingsContent({
       {section === "variables" && (
         <GlobalVariablesSection registerLeaveGuard={registerLeaveGuard} />
       )}
-      {section === "providers" && <ProvidersSection />}
+      {section === "providers" && (
+        <ProvidersSection projectPath={projectPath} />
+      )}
       {section === "machines" && <MachinesSection />}
       {section === "sessions" && <VoiceInputGroup />}
       {section === "shortcuts" && (

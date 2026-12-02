@@ -180,6 +180,9 @@ export interface AgentContextItem {
 }
 
 export interface AgentContextSnapshot {
+  machineId?: string;
+  participantId?: string;
+  runtimeInstanceId?: string;
   targetPath: string;
   generation: number;
   diagnostics: readonly AgentContextDiagnostic[];

@@ -17,7 +17,10 @@ interface RoutineAutomaticConsentState {
   storageResetPending: boolean;
 }
 
-export function useRoutineAutomaticConsent(owner: RoutineOwnerInput) {
+export function useRoutineAutomaticConsent(
+  owner: RoutineOwnerInput,
+  executionAvailable = true,
+) {
   const commandOwner = useMemo<RoutineOwnerInput>(
     () => ({
       ownerKind: owner.ownerKind,
@@ -48,6 +51,7 @@ export function useRoutineAutomaticConsent(owner: RoutineOwnerInput) {
 
   useEffect(() => {
     const requestId = ++requestIdRef.current;
+    if (!executionAvailable) return;
     let cancelled = false;
     void loadRoutineAutomaticConsent(commandOwner).then(
       (consent) => {
@@ -76,10 +80,11 @@ export function useRoutineAutomaticConsent(owner: RoutineOwnerInput) {
     return () => {
       cancelled = true;
     };
-  }, [commandOwner, commitState, ownerKey, reloadToken]);
+  }, [commandOwner, commitState, executionAvailable, ownerKey, reloadToken]);
 
   const setEnabled = useCallback(
     async (enabled: boolean) => {
+      if (!executionAvailable) return;
       const confirmed = stateRef.current;
       if (
         confirmed.ownerKey !== ownerKey ||
@@ -133,7 +138,7 @@ export function useRoutineAutomaticConsent(owner: RoutineOwnerInput) {
         });
       }
     },
-    [commandOwner, commitState, ownerKey],
+    [commandOwner, commitState, executionAvailable, ownerKey],
   );
 
   const retry = useCallback(() => {

@@ -200,7 +200,7 @@ impl Drop for Interests<'_> {
 
 fn matches_scope(scope: &SignalScope, target: &SignalTarget<'_>) -> bool {
     match (scope, target) {
-        (SignalScope::Host, SignalTarget::Host) => true,
+        (SignalScope::Host | SignalScope::ExecutionHost, SignalTarget::Host) => true,
         (SignalScope::Project { project }, SignalTarget::Project(target))
         | (
             SignalScope::Project { project },
@@ -281,6 +281,31 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
                 "changes": payload.evidence.changes,
             }),
         ),
+        Signal::Actors(crate::signals::ActorSignal::CatalogInvalidated {
+            project_path,
+            evidence,
+        }) => (
+            Some("actors:invalidated".into()),
+            json!({ "projectPath": project_path, "repositoryId": evidence.repository_id, "generation": evidence.generation }),
+        ),
+        Signal::Actors(crate::signals::ActorSignal::AgentActorsInvalidated {
+            project_path,
+            owner_path,
+        }) => (
+            Some("agent-actors:invalidated".into()),
+            json!({ "projectPath": project_path, "ownerPath": owner_path }),
+        ),
+        Signal::AgentContext { payload, .. } => {
+            (Some("agent-context:changed".into()), json!(payload))
+        }
+        Signal::Routine { payload, .. } => (Some("routines:invalidated".into()), json!(payload)),
+        Signal::DeviceAgents(signal) => (
+            serde_json::to_value(signal)
+                .ok()
+                .and_then(|value| value["name"].as_str().map(str::to_owned)),
+            Value::Null,
+        ),
+        Signal::Mcp { name, .. } => (Some((*name).into()), Value::Null),
         // The remaining payloads are local evidence. The typed address and
         // event name are sufficient to reload the appropriate source.
         _ => {

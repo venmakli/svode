@@ -52,7 +52,8 @@ export function publishActorCatalogSnapshot(
     state.phase === "ready" &&
     state.spacePath === spacePath &&
     state.snapshot.repositoryId === snapshot.repositoryId &&
-    state.snapshot.generation === snapshot.generation
+    state.snapshot.generation === snapshot.generation &&
+    state.snapshot.runtimeInstanceId === snapshot.runtimeInstanceId
   ) {
     return state.refreshError === null && !state.refreshing
       ? state

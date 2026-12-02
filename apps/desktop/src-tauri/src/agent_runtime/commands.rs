@@ -18,6 +18,14 @@ use super::WebviewClients;
 use crate::error::AppError;
 use crate::runtime::LocalRuntime;
 
+impl svode_runtime::device_agents::host::DeviceAgentHost for LocalRuntime<'_> {
+    fn publish_device_agent_signal(&self, signal: svode_runtime::signals::DeviceAgentSignal) {
+        self.app
+            .state::<crate::runtime::RuntimeSignals>()
+            .publish(&svode_runtime::signals::Signal::DeviceAgents(signal));
+    }
+}
+
 impl AgentHost for LocalRuntime<'_> {
     fn identity_host(&self) -> &RuntimeHost {
         self.host

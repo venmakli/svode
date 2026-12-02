@@ -274,7 +274,7 @@ impl WatchHost for DesktopProjectHost {
 
     fn context_targets(&self, path: &Path) -> Vec<(String, String)> {
         self.0
-            .state::<crate::agent_context::AgentContextState>()
+            .state::<svode_runtime::agent_context::state::AgentContextState>()
             .targets_observing_project_path(path)
     }
 

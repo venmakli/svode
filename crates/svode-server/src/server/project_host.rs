@@ -38,6 +38,8 @@ struct Installation {
     autocommit: AutocommitService,
     nonces: WriteNonceRegistry,
     setup: AgentSetupHost,
+    context: svode_runtime::agent_context::state::AgentContextState,
+    mcp: svode_runtime::mcp::host::McpConfigState,
     agents: Arc<AgentSessionHost>,
     catalog: AgentSessionCatalog,
     executor: Handle,
@@ -58,6 +60,9 @@ impl ProjectPlacement {
     ) -> Self {
         let executor = Handle::current();
         let setup = AgentSetupHost::new(data, identity.config_dir().to_path_buf());
+        if let Err(error) = setup.seed_default_agent() {
+            tracing::warn!(%error, "could not seed the default agent on the host");
+        }
         let agents = Arc::new(AgentSessionHost::for_installation(
             data,
             setup.clone(),
@@ -66,6 +71,12 @@ impl ProjectPlacement {
         let catalog = AgentSessionCatalog::new().for_host(&identity);
         let projects = Arc::new(ProjectRuntime::default());
         let signals = Arc::new(SignalSubscriptions::default());
+        let enabled_signals = signals.clone();
+        setup.on_enabled_changed(move || {
+            enabled_signals.publish(&Signal::DeviceAgents(
+                svode_runtime::signals::DeviceAgentSignal::EnabledChanged(()),
+            ));
+        });
         let repositories = Arc::new(Repositories {
             cli: Arc::new(GitRuntime::new()),
             access: RepositoryAccessState::with_observer(signals.clone()),
@@ -91,6 +102,8 @@ impl ProjectPlacement {
                 git,
                 nonces: WriteNonceRegistry::default(),
                 setup,
+                context: svode_runtime::agent_context::state::AgentContextState::new(),
+                mcp: svode_runtime::mcp::host::McpConfigState::new(),
                 agents,
                 catalog,
                 executor,
@@ -115,12 +128,28 @@ impl ProjectPlacement {
         &self.0.agents
     }
 
+    pub(super) fn context(&self) -> &svode_runtime::agent_context::state::AgentContextState {
+        &self.0.context
+    }
+
+    pub(super) fn mcp(&self) -> &svode_runtime::mcp::host::McpConfigState {
+        &self.0.mcp
+    }
+
     pub(super) fn setup(&self) -> &AgentSetupHost {
         &self.0.setup
     }
 
     pub(super) fn catalog(&self) -> AgentSessionCatalog {
         self.0.catalog.clone()
+    }
+
+    pub(super) fn actor_catalog(&self) -> &ActorCatalogState {
+        &self.0.repositories.actors
+    }
+
+    pub(super) fn actor_access(&self) -> &RepositoryAccessState {
+        &self.0.repositories.access
     }
 
     pub(super) fn git_runtime(&self) -> &GitRuntime {
@@ -300,8 +329,8 @@ impl WatchHost for ProjectPlacement {
         self.signals().publish(signal);
     }
 
-    fn context_targets(&self, _path: &Path) -> Vec<(String, String)> {
-        Vec::new()
+    fn context_targets(&self, path: &Path) -> Vec<(String, String)> {
+        self.context().targets_observing_project_path(path)
     }
 
     fn has_byte_sources(&self) -> bool {

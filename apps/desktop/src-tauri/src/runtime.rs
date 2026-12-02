@@ -27,6 +27,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Index,
     Capability::AgentSessions,
     Capability::Routines,
+    Capability::RoutineDefinitions,
     Capability::Projects,
     Capability::ProjectRemoval,
     Capability::Spaces,
@@ -235,7 +236,7 @@ impl AddressResolver for LocalRuntime<'_> {
 pub(crate) struct EmbeddedPathChange {
     app: AppHandle,
     space: String,
-    _guard: crate::navigation::PathChange,
+    _guard: svode_runtime::navigation::state::PathChange,
 }
 
 impl PagePathChange for EmbeddedPathChange {
@@ -286,7 +287,7 @@ impl PageHost for LocalRuntime<'_> {
         EmbeddedPathChange {
             app: self.app.clone(),
             space: space.to_owned(),
-            _guard: crate::navigation::path_change(space),
+            _guard: svode_runtime::navigation::state::path_change(space),
         }
     }
 
@@ -348,6 +349,13 @@ pub(crate) async fn runtime_request(
             return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
         }
     };
+    // A queued call can arrive after its external project was retired.
+    // Checking only a matched remote route would let a host-scoped operation
+    // fall through to this device when that route is no longer present.
+    if let Some(session) = copy_session {
+        app.state::<remote::RemoteRoutes>()
+            .admit_copy_session(window_label, session)?;
+    }
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
@@ -394,6 +402,9 @@ pub(crate) async fn runtime_request(
                 }
                 return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
             }
+            if copy_session.is_some() {
+                return Err(RuntimeError::RuntimeRestarted);
+            }
             if copy_address::has_remote_path_argument(&params) {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
@@ -429,6 +440,9 @@ pub(crate) async fn runtime_request(
                 }
                 remote.set_interest(scope, enabled).await?;
                 return Ok(Response::new(InvokeResponseBody::Json("null".into())));
+            }
+            if copy_session.is_some() {
+                return Err(RuntimeError::RuntimeRestarted);
             }
             if app
                 .state::<remote::RemoteRoutes>()

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::AppError;
+use crate::error::AppError;
 
 use svode_core::agent_context::model::{
     AgentContextSnapshot, AgentContextSnapshotContent, ContextItemKind,

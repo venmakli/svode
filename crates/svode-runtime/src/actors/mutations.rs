@@ -3,32 +3,33 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use svode_runtime::actors::{
+use crate::actors::{
     ActorCommitExpectation, ActorMailmapSaveResult, ActorMailmapSaveReview,
     ActorMailmapSaveReviewResult, ActorMutationAction, ActorMutationApplyResult,
     ActorMutationBlockReason, ActorMutationPreviewResult, ActorMutationReview,
     ActorPersistenceOutcome,
 };
 
-use crate::AppError;
-use crate::git::GitState;
-use crate::git::access::{RepositoryAccessState, RepositoryAccessStatus, access_store_path};
-use crate::identity::{
+use super::host::ActorHost;
+use crate::error::AppError;
+use crate::git::identity::{
     get_effective_identity, replace_local_identity_pair, restore_local_identity_fields,
     validate_email, validate_name,
 };
-use crate::space::types::SpaceGitType;
 use svode_core::actors::mailmap::{
     MailmapDocument, MailmapRule, mailmap_size_is_safe, normalize_email,
 };
 use svode_core::actors::resolver::{
     ActorCatalogState, ActorSnapshot, load_snapshot, resolve_repository,
 };
+use svode_core::git::access::{RepositoryAccessState, RepositoryAccessStatus};
 use svode_core::git::autocommit::{
     AutocommitService, ExactPathPersistenceOutcome, GuardedExactPathPlan,
 };
 use svode_core::git::cli::GitCli;
 use svode_core::git::ops;
+use svode_core::git::state::GitRuntime;
+use svode_core::storage::config::SpaceGitType;
 
 const MAILMAP_PATH: &str = ".mailmap";
 const MAILMAP_COMMIT_MESSAGE: &str = "Update contributor identities";
@@ -77,13 +78,13 @@ pub async fn preview(
     project_path: &Path,
     space_path: &Path,
     action: ActorMutationAction,
-    app: &tauri::AppHandle,
+    access_store: &Path,
     access_state: &RepositoryAccessState,
     actor_catalog: &ActorCatalogState,
 ) -> Result<ActorMutationPreviewResult, AppError> {
     if let Some(blocked) = access_block(
         access_state
-            .snapshot(&cli, space_path, &access_store_path(app)?)
+            .snapshot(&cli, space_path, access_store)
             .await?
             .status,
     ) {
@@ -146,8 +147,8 @@ pub async fn apply(
     project_path: &Path,
     space_path: &Path,
     review: ActorMutationReview,
-    app: &tauri::AppHandle,
-    git_state: &GitState,
+    host: &impl ActorHost,
+    git_state: &GitRuntime,
     autocommit: &AutocommitService,
     access_state: &RepositoryAccessState,
     actor_catalog: &ActorCatalogState,
@@ -192,8 +193,9 @@ pub async fn apply(
     validate_patched_document(&patched, &plan).map_err(AppError::General)?;
 
     access_state
-        .require_mutation(&cli, &repository, &access_store_path(app)?)
-        .await?;
+        .require_mutation(&cli, &repository, &host.access_store_path()?)
+        .await
+        .map_err(|error| crate::git::access::mutation_error(error, &repository))?;
 
     let commit_plan = autocommit
         .plan_guarded_system_exact_path(&cli, &repository, MAILMAP_PATH)
@@ -294,7 +296,7 @@ pub async fn apply(
             };
             actor_catalog.mark_repository_dirty(&repository)?;
             let snapshot = actor_catalog.load_and_publish(&cli, &repository).await?;
-            crate::actors::emit_published(app, &repository, snapshot.generation());
+            host.emit_actor_published(&repository, snapshot.generation());
             if let ActorMutationAction::Merge {
                 source_canonical_email: source,
                 ..
@@ -305,7 +307,7 @@ pub async fn apply(
             } = &review.action
                 && *source != plan.canonical_email
             {
-                crate::navigation::person_renamed(app, space_path, source, &plan.canonical_email);
+                host.person_renamed(space_path, source, &plan.canonical_email);
             }
             Ok(ActorMutationApplyResult::Applied {
                 canonical_email: plan.canonical_email,
@@ -401,7 +403,7 @@ pub async fn get_mailmap_save_review(
     cli: &GitCli,
     project_path: &Path,
     space_path: &Path,
-    git_state: &GitState,
+    git_state: &GitRuntime,
     actor_catalog: &ActorCatalogState,
 ) -> Result<ActorMailmapSaveReviewResult, AppError> {
     let (repository, git_type, git_lock_path) =
@@ -475,7 +477,7 @@ pub async fn save_mailmap(
     project_path: &Path,
     space_path: &Path,
     review: ActorMailmapSaveReview,
-    git_state: &GitState,
+    git_state: &GitRuntime,
     autocommit: &AutocommitService,
     actor_catalog: &ActorCatalogState,
 ) -> Result<ActorMailmapSaveResult, AppError> {
@@ -1251,7 +1253,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::identity::get_local_identity_fields;
+    use crate::git::identity::get_local_identity_fields;
     use svode_core::actors::resolver::ActorContribution;
 
     fn plan(

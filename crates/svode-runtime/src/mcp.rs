@@ -1,3 +1,4 @@
+pub mod host;
 use serde::Serialize;
 use svode_connect::{DoctorReport, Status};
 
@@ -6,14 +7,19 @@ use crate::{Address, error::AppError, registry::operations};
 operations! {
     capability Mcp;
     trait McpOperations {
-        GetStatus => mcp_get_status() -> ConnectionsStatus, AppError; Host, Read; |_p| Address::Host;
-        InstallClient => mcp_install_client(client: String)
-            -> ConnectionsStatus, AppError; Host, Change; |_p| Address::Host;
-        RemoveClient => mcp_remove_client(client: String)
-            -> ConnectionsStatus, AppError; Host, Change; |_p| Address::Host;
-        RemoveSharedSkill => mcp_remove_shared_skill()
-            -> ConnectionsStatus, AppError; Host, Change; |_p| Address::Host;
-        RunDoctor => mcp_run_doctor() -> DoctorReport, AppError; Host, Read; |_p| Address::Host;
+        GetStatus => mcp_get_status(project_path: Option<String>) -> ConnectionsStatus, AppError; Project, Read; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
+            @channel ["projectPath" => project_path];
+        InstallClient => mcp_install_client(client: String, project_path: Option<String>)
+            -> ConnectionsStatus, AppError; Project, Change; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
+            @channel ["projectPath" => project_path];
+        RemoveClient => mcp_remove_client(client: String, project_path: Option<String>)
+            -> ConnectionsStatus, AppError; Project, Change; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
+            @channel ["projectPath" => project_path];
+        RemoveSharedSkill => mcp_remove_shared_skill(project_path: Option<String>)
+            -> ConnectionsStatus, AppError; Project, Change; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
+            @channel ["projectPath" => project_path];
+        RunDoctor => mcp_run_doctor(project_path: Option<String>) -> DoctorReport, AppError; Project, Read; |p| p.project_path.as_deref().map(Address::Project).unwrap_or(Address::Host);
+            @channel ["projectPath" => project_path];
     }
 }
 

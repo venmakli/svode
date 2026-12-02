@@ -219,8 +219,12 @@ export function checkCustomAgentDraft(
 export function listenCustomAgentsChanged(
   handler: () => void,
 ): Promise<() => void> {
-  return listenScopedSignal({ kind: "host" }, (signal) => {
-    if (signal.name === "agents:custom-changed") handler();
+  return listenScopedSignal({ kind: "execution_host" }, (signal) => {
+    if (
+      signal.name === "agents:custom-changed" ||
+      signal.name === "runtime:refresh"
+    )
+      handler();
   });
 }
 
@@ -228,8 +232,12 @@ export function listenCustomAgentsChanged(
 export function listenAgentsEnabledChanged(
   handler: () => void,
 ): Promise<() => void> {
-  return listenScopedSignal({ kind: "host" }, (signal) => {
-    if (signal.name === "agents:enabled-changed") handler();
+  return listenScopedSignal({ kind: "execution_host" }, (signal) => {
+    if (
+      signal.name === "agents:enabled-changed" ||
+      signal.name === "runtime:refresh"
+    )
+      handler();
   });
 }
 

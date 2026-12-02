@@ -1,152 +1,42 @@
-use std::path::Path;
-use std::sync::Arc;
-
+//! Desktop placement of the shared Actor owner.
+use crate::{AppError, git::GitState, runtime::LocalRuntime};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use svode_core::actors::resolver::ActorCatalogState;
+use svode_core::git::{
+    access::RepositoryAccessState, autocommit::AutocommitService, state::GitRuntime,
+};
+use svode_runtime::actors::host::ActorHost;
 use tauri::Manager;
 
-use super::{ActorActivity, ActorCatalog, ActorCatalogState};
-use crate::AppError;
-use crate::git::GitState;
-use crate::git::access::RepositoryAccessState;
-use crate::git::require_cli;
-use crate::runtime::LocalRuntime;
-use svode_core::git::autocommit::AutocommitService;
-use svode_runtime::actors::{
-    ActorMailmapSaveResult, ActorMailmapSaveReview, ActorMailmapSaveReviewResult,
-    ActorMutationAction, ActorMutationApplyResult, ActorMutationPreviewResult, ActorMutationReview,
-    ActorOperations,
-};
-
-impl ActorOperations for LocalRuntime<'_> {
-    async fn actors_get_catalog(&self, space_path: String) -> Result<ActorCatalog, AppError> {
-        let git_state = self.app.state::<GitState>();
-        let actor_catalog = self.app.state::<ActorCatalogState>();
-        let cli = require_cli(&git_state)?;
-        Ok(actor_catalog
-            .snapshot(&cli, Path::new(&space_path))
-            .await?
-            .catalog())
+impl ActorHost for LocalRuntime<'_> {
+    fn actor_git(&self) -> &GitRuntime {
+        self.app.state::<GitState>().inner().runtime().as_ref()
     }
-
-    async fn actors_refresh_catalog(&self, space_path: String) -> Result<ActorCatalog, AppError> {
-        let git_state = self.app.state::<GitState>();
-        let actor_catalog = self.app.state::<ActorCatalogState>();
-        let cli = require_cli(&git_state)?;
-        Ok(actor_catalog
-            .refresh(&cli, Path::new(&space_path))
-            .await?
-            .catalog())
+    fn actor_catalog(&self) -> &ActorCatalogState {
+        self.app.state::<ActorCatalogState>().inner()
     }
-
-    async fn actors_get_activity(
-        &self,
-        space_path: String,
-        canonical_email: String,
-        selected_year: Option<i32>,
-        selected_day: Option<String>,
-        cursor: Option<String>,
-    ) -> Result<ActorActivity, AppError> {
-        let git_state = self.app.state::<GitState>();
-        let actor_catalog = self.app.state::<ActorCatalogState>();
-        let cli = require_cli(&git_state)?;
-        actor_catalog
-            .activity(
-                &cli,
-                Path::new(&space_path),
-                &canonical_email,
-                selected_year,
-                selected_day.as_deref(),
-                cursor.as_deref(),
-            )
-            .await
-            .map_err(Into::into)
+    fn actor_access(&self) -> &RepositoryAccessState {
+        self.app
+            .state::<crate::git::access::RepositoryAccessState>()
+            .inner()
+            .core()
     }
-
-    async fn actors_preview_mutation(
-        &self,
-        project_path: String,
-        space_path: String,
-        action: ActorMutationAction,
-    ) -> Result<ActorMutationPreviewResult, AppError> {
-        let app = self.app;
-        let git_state = self.app.state::<GitState>();
-        let access_state = self.app.state::<RepositoryAccessState>();
-        let actor_catalog = self.app.state::<ActorCatalogState>();
-        let cli = require_cli(&git_state)?;
-        super::mutations::preview(
-            &cli,
-            Path::new(&project_path),
-            Path::new(&space_path),
-            action,
-            app,
-            &access_state,
-            &actor_catalog,
-        )
-        .await
+    fn actor_autocommit(&self) -> &AutocommitService {
+        self.app.state::<Arc<AutocommitService>>().inner().as_ref()
     }
-
-    async fn actors_apply_mutation(
-        &self,
-        project_path: String,
-        space_path: String,
-        review: ActorMutationReview,
-    ) -> Result<ActorMutationApplyResult, AppError> {
-        let app = self.app;
-        let git_state = self.app.state::<GitState>();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let access_state = self.app.state::<RepositoryAccessState>();
-        let actor_catalog = self.app.state::<ActorCatalogState>();
-        let cli = require_cli(&git_state)?;
-        super::mutations::apply(
-            &cli,
-            Path::new(&project_path),
-            Path::new(&space_path),
-            review,
-            app,
-            &git_state,
-            &autocommit,
-            &access_state,
-            &actor_catalog,
-        )
-        .await
+    fn access_store_path(&self) -> Result<PathBuf, AppError> {
+        crate::git::access::access_store_path(self.app)
     }
-
-    async fn actors_get_mailmap_save_review(
-        &self,
-        project_path: String,
-        space_path: String,
-    ) -> Result<ActorMailmapSaveReviewResult, AppError> {
-        let git_state = self.app.state::<GitState>();
-        let actor_catalog = self.app.state::<ActorCatalogState>();
-        let cli = require_cli(&git_state)?;
-        super::mutations::get_mailmap_save_review(
-            &cli,
-            Path::new(&project_path),
-            Path::new(&space_path),
-            &git_state,
-            &actor_catalog,
-        )
-        .await
+    fn emit_actor_published(&self, repository: &Path, generation: u64) {
+        super::emit_published(self.app, repository, generation);
     }
-
-    async fn actors_save_mailmap(
-        &self,
-        project_path: String,
-        space_path: String,
-        review: ActorMailmapSaveReview,
-    ) -> Result<ActorMailmapSaveResult, AppError> {
-        let git_state = self.app.state::<GitState>();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let actor_catalog = self.app.state::<ActorCatalogState>();
-        let cli = require_cli(&git_state)?;
-        super::mutations::save_mailmap(
-            &cli,
-            Path::new(&project_path),
-            Path::new(&space_path),
-            review,
-            &git_state,
-            &autocommit,
-            &actor_catalog,
-        )
-        .await
+    fn emit_agent_actor_invalidation(&self, project: &Path, owner: &Path) {
+        crate::agent_actors::commands::emit_catalog_invalidation(self.app, project, owner);
+    }
+    fn person_renamed(&self, space: &Path, from: &str, to: &str) {
+        crate::navigation::person_renamed(self.app, space, from, to);
     }
 }
