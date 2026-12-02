@@ -71,7 +71,7 @@ jobs:
           STANDALONE_TARGET: ${{ matrix.target }}
         run: |
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$STANDALONE_TARGET"
-          cargo build --locked --release -p svode-cli -p svode-mcp -p svode-lfs -p svode-install -p svode-remote-agent
+          cargo build --locked --release -p svode-cli -p svode-mcp -p svode-lfs -p svode-install -p svode-server
           archive="$(node scripts/standalone-archive.mjs target/release "$RUNNER_TEMP/standalone")"
           test "$archive" = "$RUNNER_TEMP/standalone/svode-${GITHUB_REF_NAME#v}-$STANDALONE_TARGET.tar.gz"
           node scripts/smoke-install.mjs "$archive"

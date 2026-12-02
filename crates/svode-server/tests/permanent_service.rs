@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
 use svode_core::runtime::identity::DeviceIdentity;
-use svode_install::{Layout, REMOTE_AGENT_BINARY, RuntimeKind, RuntimeRecord};
+use svode_install::{Layout, RuntimeKind, RuntimeRecord, SERVER_BINARY};
 use svode_runtime::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, RequestAddress, SUPPORTED_GENERATIONS,
 };
@@ -34,7 +34,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
 const IDENTIFIER: &str = "svode-service-test";
-const BINARY: &str = env!("CARGO_BIN_EXE_svode-remote-agent");
+const BINARY: &str = env!("CARGO_BIN_EXE_svode-server");
 
 struct Installation {
     home: tempfile::TempDir,
@@ -72,12 +72,12 @@ impl Installation {
             .unwrap(),
         )
         .unwrap();
-        let fixture = std::env::var_os("SVODE_TEST_REMOTE_AGENT").unwrap_or_else(|| BINARY.into());
+        let fixture = std::env::var_os("SVODE_TEST_SERVER").unwrap_or_else(|| BINARY.into());
         // Keep subprocesses isolated from sidecar copies made by the Desktop build.
-        let binary = binaries.join(REMOTE_AGENT_BINARY);
+        let binary = binaries.join(SERVER_BINARY);
         fs::copy(fixture, &binary).unwrap();
         if kind == RuntimeKind::Desktop {
-            symlink(REMOTE_AGENT_BINARY, binaries.join("svode")).unwrap();
+            symlink(SERVER_BINARY, binaries.join("svode")).unwrap();
         }
         symlink("runtimes/fixture", layout.root().join("current")).unwrap();
         Self {

@@ -7,6 +7,21 @@ mod client;
 pub(crate) mod inspection;
 mod installation;
 
+/// Quote the build-owned POSIX script as a single remote shell argument.
+fn quote_script(script: &str) -> String {
+    format!("'{}'", script.replace('\'', "'\"'\"'"))
+}
+
+/// The installed path may still use the previous server name. Do not try
+/// another executable after a failed exec of the selected name.
+fn server_command(prefix: &'static str, arguments: &'static str) -> String {
+    let script = format!(
+        "{}\nselect_server \"$HOME/.svode/current/bin\"\n{prefix}exec \"$server\" {arguments}",
+        svode_install::SELECT_SERVER_SH,
+    );
+    format!("/bin/sh -c {}", quote_script(&script))
+}
+
 pub fn askpass_main() -> Option<i32> {
     askpass::run_if_requested()
 }
@@ -75,6 +90,74 @@ mod tests {
 
     fn digests(version: &str, target: StandaloneTarget) -> Vec<serde_json::Value> {
         vec![serde_json::json!({ "version": version, "target": target.triple(), "sha256": DIGEST })]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_ssh_commands_use_the_canonical_or_legacy_only_installed_server() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::Command;
+        use svode_install::{LEGACY_SERVER_BINARY, SERVER_BINARY};
+
+        let home = tempfile::tempdir().unwrap();
+        let binaries = home.path().join(".svode/current/bin");
+        fs::create_dir_all(&binaries).unwrap();
+        let canonical = binaries.join(SERVER_BINARY);
+        let legacy = binaries.join(LEGACY_SERVER_BINARY);
+        let fixture = |path: &Path| {
+            fs::write(path, "#!/bin/sh\nprintf '%s\\n' \"${0##*/}\" \"$@\"\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = |command: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", command])
+                .env("HOME", home.path())
+                .output()
+                .unwrap()
+        };
+        let confirm = "standalone-0.0.11:abc/42";
+        let check_commands = |name: &str| {
+            for (command, expected) in [
+                (bridge::command(false), format!("{name}\nstdio-bridge\n")),
+                (
+                    bridge::command(true),
+                    format!("{name}\nstdio-bridge\n--join-only\n"),
+                ),
+                (
+                    installation::status_command(),
+                    format!("SVODE-UPDATE-STATUS-1\n{name}\nstatus\n"),
+                ),
+                (
+                    installation::update_command(confirm).unwrap(),
+                    format!("{name}\nupdate\n--confirm\n{confirm}\n"),
+                ),
+            ] {
+                let output = run(&command);
+                assert!(output.status.success(), "{command}: {output:?}");
+                assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+            }
+        };
+        fixture(&legacy);
+        check_commands(LEGACY_SERVER_BINARY);
+        fixture(&canonical);
+        check_commands(SERVER_BINARY);
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!run(&bridge::command(true)).status.success());
+        fs::remove_file(&canonical).unwrap();
+        symlink("missing", &canonical).unwrap();
+        assert!(!run(&bridge::command(true)).status.success());
+        fs::remove_file(&canonical).unwrap();
+        fixture(&canonical);
+        fs::remove_file(&legacy).unwrap();
+        symlink(SERVER_BINARY, legacy).unwrap();
+        check_commands(SERVER_BINARY);
+        let output =
+            run(r#"exec "$HOME/.svode/current/bin/svode-remote-agent" stdio-bridge --join-only"#);
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{LEGACY_SERVER_BINARY}\nstdio-bridge\n--join-only\n")
+        );
     }
 
     #[test]

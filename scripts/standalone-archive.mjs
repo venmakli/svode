@@ -2,7 +2,7 @@
 // Build an archive of the native standalone runtime and its plugin payload.
 //
 //   svode-<version>-<target triple>/
-//     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher, bin/svode-remote-agent
+//     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher, bin/svode-server
 //     plugins/svode/
 //
 // usage: node scripts/standalone-archive.mjs <bin dir> <out dir>
@@ -27,7 +27,7 @@ import {
   productVersion,
 } from "./plugin-payload.mjs";
 
-const VERSIONED = ["svode", "svode-mcp", "svode-launcher", "svode-remote-agent"];
+const VERSIONED = ["svode", "svode-mcp", "svode-launcher", "svode-server"];
 const RUNTIME = [...VERSIONED, "svode-lfs"];
 const [binDir, outDir] = process.argv.slice(2).map((arg) => resolve(arg));
 if (!binDir || !outDir) {

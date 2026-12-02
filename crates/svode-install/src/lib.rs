@@ -13,7 +13,8 @@
 //!   standalone -> runtimes/<id>   the installed standalone runtime, if any
 //!   runtimes/<id>/
 //!     runtime.json                kind and version
-//!     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher, bin/svode-remote-agent
+//!     bin/svode, bin/svode-mcp, bin/svode-lfs, bin/svode-launcher, bin/svode-server
+//!     bin/svode-remote-agent -> svode-server (compatibility for existing clients and services)
 //!     plugins/svode/              the plugin payload of that version
 //! ```
 //!
@@ -59,12 +60,16 @@ pub const RUNTIME_BINARIES: [&str; 5] = [
     "svode-mcp",
     "svode-lfs",
     LAUNCHER_BINARY,
-    REMOTE_AGENT_BINARY,
+    SERVER_BINARY,
 ];
 /// The binary that the launchers are copies of.
 pub const LAUNCHER_BINARY: &str = "svode-launcher";
 /// The separately served runtime, executable through the active runtime.
-pub const REMOTE_AGENT_BINARY: &str = "svode-remote-agent";
+pub const SERVER_BINARY: &str = "svode-server";
+/// Previous name, retained only for installed paths and their consumers.
+pub const LEGACY_SERVER_BINARY: &str = "svode-remote-agent";
+/// Fixed POSIX shell selection used by read-only inspection and SSH commands.
+pub const SELECT_SERVER_SH: &str = include_str!("select-server.sh");
 /// Whether the runtime distributed with this installer has the stdio bridge.
 #[cfg(unix)]
 const BUNDLE_HAS_SSH_BRIDGE: bool = true;

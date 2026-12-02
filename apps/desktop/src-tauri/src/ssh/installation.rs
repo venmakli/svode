@@ -113,12 +113,6 @@ pub(super) async fn verified(
     })
 }
 
-fn quote_script(script: &str) -> String {
-    // Only the build-owned script is quoted. All variable arguments below
-    // have closed ASCII alphabets and are never interpreted as shell code.
-    format!("'{}'", script.replace('\'', "'\"'\"'"))
-}
-
 pub(super) fn install_command(archive_digest: &str, consent: &str) -> String {
     debug_assert!(
         archive_digest.len() == 64 && archive_digest.bytes().all(|b| b.is_ascii_hexdigit())
@@ -126,11 +120,13 @@ pub(super) fn install_command(archive_digest: &str, consent: &str) -> String {
     debug_assert!(consent.len() == 64 && consent.bytes().all(|b| b.is_ascii_hexdigit()));
     format!(
         "/bin/sh -c {} -- --delivered-stdin {archive_digest} {consent}",
-        quote_script(INSTALLER)
+        super::quote_script(INSTALLER)
     )
 }
 
-pub(super) const STATUS_COMMAND: &str = r#"/bin/sh -c 'printf "SVODE-UPDATE-STATUS-1\n"; exec "$HOME/.svode/current/bin/svode-remote-agent" status'"#;
+pub(super) fn status_command() -> String {
+    super::server_command(r#"printf "SVODE-UPDATE-STATUS-1\n"; "#, "status")
+}
 
 pub(super) fn update_command(confirmation: &str) -> Option<String> {
     // The runtime's confirmation identifies a candidate, instance and work
@@ -144,7 +140,8 @@ pub(super) fn update_command(confirmation: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        r#"/bin/sh -c 'exec "$HOME/.svode/current/bin/svode-remote-agent" update --confirm "$1"' -- {confirmation}"#
+        r#"{} -- {confirmation}"#,
+        super::server_command("", r#"update --confirm "$1""#)
     ))
 }
 

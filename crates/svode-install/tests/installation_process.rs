@@ -13,7 +13,7 @@ use std::process::{Child, Command, Output, Stdio};
 use serde_json::Value;
 use svode_install::host_inspection::{HostInspection, HostInstallation};
 use svode_install::{
-    DesktopRuntime, Layout, Ownership, REMOTE_AGENT_BINARY, RuntimeKind, ServingBundle,
+    DesktopRuntime, Layout, Ownership, RuntimeKind, SERVER_BINARY, ServingBundle,
     StandaloneInstall, install_delivered, install_standalone, take_desktop_ownership,
 };
 use tempfile::TempDir;
@@ -159,7 +159,7 @@ fn runtime_files(binaries: &Path, payload: &Path, marker: &str) {
         "svode",
         "svode-mcp",
         "svode-lfs",
-        svode_install::REMOTE_AGENT_BINARY,
+        svode_install::SERVER_BINARY,
     ] {
         let path = binaries.join(name);
         svode_testkit::write_executable(&path, format!("#!/bin/sh\necho \"{name} {marker} $*\"\n"))
@@ -260,7 +260,7 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
     let bridged = serde_json::to_vec(&record).unwrap();
     fs::write(&manifest, &bridged).unwrap();
     svode_testkit::write_executable(
-        runtime.dir.join("bin").join(REMOTE_AGENT_BINARY),
+        runtime.dir.join("bin").join(SERVER_BINARY),
         "#!/bin/sh\nprintf touched > \"$HOME/probe-ran-installed-code\"\n",
     )
     .unwrap();
@@ -304,10 +304,7 @@ fn host_inspection_does_not_take_ownership_or_recover_interrupted_activation() {
     let a = machine.archive("A");
     let b = machine.archive("B");
     install_standalone(&layout, &a, "1.1.0").unwrap();
-    let executable = layout
-        .active_binary(REMOTE_AGENT_BINARY)
-        .canonicalize()
-        .unwrap();
+    let executable = layout.active_binary(SERVER_BINARY).canonicalize().unwrap();
     let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
         panic!("installed process must retain its bundle");
     };
@@ -323,10 +320,7 @@ fn host_inspection_does_not_take_ownership_or_recover_interrupted_activation() {
     assert_eq!(machine.inspect_portable(), machine.inspect_host());
     assert_eq!(fs::read(&pending_path).unwrap(), waiting);
     assert_eq!(
-        layout
-            .active_binary(REMOTE_AGENT_BINARY)
-            .canonicalize()
-            .unwrap(),
+        layout.active_binary(SERVER_BINARY).canonicalize().unwrap(),
         executable
     );
     fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -355,10 +349,7 @@ fn host_inspection_does_not_take_ownership_or_recover_interrupted_activation() {
         published
     );
     assert_eq!(
-        layout
-            .active_binary(REMOTE_AGENT_BINARY)
-            .canonicalize()
-            .unwrap(),
+        layout.active_binary(SERVER_BINARY).canonicalize().unwrap(),
         candidate.canonicalize().unwrap()
     );
     fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -380,10 +371,7 @@ fn a_pending_update_is_inspectable_and_failed_startup_restores_the_active_bundle
         StandaloneInstall::Active { previous: None }
     );
     let former = layout.active().unwrap().dir;
-    let executable = layout
-        .active_binary(REMOTE_AGENT_BINARY)
-        .canonicalize()
-        .unwrap();
+    let executable = layout.active_binary(SERVER_BINARY).canonicalize().unwrap();
     let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
         panic!("installed process must retain its bundle");
     };
@@ -502,10 +490,7 @@ fn the_delivered_standalone_cannot_override_pending_or_active_desktop_ownership(
     let layout = machine.layout();
     let archive = machine.archive("A");
     install_standalone(&layout, &archive, "1.1.0").unwrap();
-    let executable = layout
-        .active_binary(REMOTE_AGENT_BINARY)
-        .canonicalize()
-        .unwrap();
+    let executable = layout.active_binary(SERVER_BINARY).canonicalize().unwrap();
     let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
         panic!("installed process must retain its bundle");
     };
@@ -554,12 +539,12 @@ fn a_clean_standalone_install_needs_no_desktop_and_gives_stable_launchers_and_pa
 
     let layout = machine.layout();
     assert_eq!(machine.svode(), "svode A --version\n");
-    let remote_agent = machine
-        .command(&layout.active_binary(svode_install::REMOTE_AGENT_BINARY))
+    let server = machine
+        .command(&layout.active_binary(svode_install::SERVER_BINARY))
         .arg("--version")
         .run();
-    assert!(remote_agent.status.success(), "{}", stderr(&remote_agent));
-    assert_eq!(stdout(&remote_agent), "svode-remote-agent A --version\n");
+    assert!(server.status.success(), "{}", stderr(&server));
+    assert_eq!(stdout(&server), "svode-server A --version\n");
     assert_eq!(
         layout.active().unwrap().record.kind,
         RuntimeKind::Standalone
@@ -683,8 +668,8 @@ fn standalone_then_desktop_makes_the_desktop_active_and_keeps_the_standalone_run
     let layout = machine.layout();
     assert_eq!(machine.svode(), "svode D --version\n");
     assert_eq!(
-        fs::read_link(layout.active_binary(svode_install::REMOTE_AGENT_BINARY)).unwrap(),
-        binaries.join(svode_install::REMOTE_AGENT_BINARY),
+        fs::read_link(layout.active_binary(svode_install::SERVER_BINARY)).unwrap(),
+        binaries.join(svode_install::SERVER_BINARY),
     );
     assert_eq!(payload_marker(&layout), "D");
     assert_eq!(
@@ -725,7 +710,7 @@ fn the_previous_layout_still_runs_its_launchers_and_desktop_can_refresh_it() {
     take_desktop(&machine, &binaries, &payload);
     let layout = machine.layout();
     let old = layout.active().unwrap();
-    fs::remove_file(old.binary(svode_install::REMOTE_AGENT_BINARY)).unwrap();
+    fs::remove_file(old.binary(svode_install::SERVER_BINARY)).unwrap();
 
     assert_eq!(machine.svode(), "svode D --version\n");
     let mcp = machine
@@ -739,24 +724,19 @@ fn the_previous_layout_still_runs_its_launchers_and_desktop_can_refresh_it() {
         take_desktop(&machine, &binaries, &payload),
         Ownership::Taken { previous: Some(_) }
     ));
-    assert!(
-        layout
-            .active()
-            .unwrap()
-            .runs(svode_install::REMOTE_AGENT_BINARY)
-    );
+    assert!(layout.active().unwrap().runs(svode_install::SERVER_BINARY));
 }
 
 #[test]
-fn a_new_archive_without_the_remote_agent_leaves_the_active_runtime_alone() {
+fn a_new_archive_without_the_server_leaves_the_active_runtime_alone() {
     let machine = Machine::new();
     assert!(machine.install(&machine.archive("A")).status.success());
     let before = machine.layout().active().unwrap();
     let archive = machine.archive("B");
-    fs::remove_file(archive.join("bin").join(svode_install::REMOTE_AGENT_BINARY)).unwrap();
+    fs::remove_file(archive.join("bin").join(svode_install::SERVER_BINARY)).unwrap();
     let output = machine.install(&archive);
     assert!(!output.status.success());
-    assert!(stderr(&output).contains(svode_install::REMOTE_AGENT_BINARY));
+    assert!(stderr(&output).contains(svode_install::SERVER_BINARY));
     assert_eq!(machine.layout().active().unwrap().dir, before.dir);
     assert_eq!(machine.svode(), "svode A --version\n");
 }
@@ -1099,10 +1079,7 @@ fn a_consented_stream_prepares_the_candidate_without_retiring_live_installation(
     let layout = machine.layout();
     let old = machine.archive("old");
     install_standalone(&layout, &old, "0.0.7").unwrap();
-    let executable = layout
-        .active_binary(REMOTE_AGENT_BINARY)
-        .canonicalize()
-        .unwrap();
+    let executable = layout.active_binary(SERVER_BINARY).canonicalize().unwrap();
     let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
         panic!("fixture must hold the live installation");
     };
@@ -1121,4 +1098,225 @@ fn a_consented_stream_prepares_the_candidate_without_retiring_live_installation(
     assert!(layout.apply_idle_update().unwrap());
     assert!(matches!(machine.inspect_portable().installation,
       HostInstallation::Installed { active, pending: None } if active.version == svode_install::VERSION));
+}
+
+/// Model the directory shape published by the previous installer. A bridge
+/// already existed under its previous name; the runtime record is unchanged.
+fn legacy_only(runtime: &svode_install::Runtime) {
+    use svode_install::LEGACY_SERVER_BINARY;
+    fs::remove_file(runtime.binary(LEGACY_SERVER_BINARY)).unwrap();
+    fs::rename(
+        runtime.binary(SERVER_BINARY),
+        runtime.binary(LEGACY_SERVER_BINARY),
+    )
+    .unwrap();
+}
+
+fn assert_server_alias(runtime: &svode_install::Runtime) {
+    use svode_install::LEGACY_SERVER_BINARY;
+    let legacy = runtime.binary(LEGACY_SERVER_BINARY);
+    assert_eq!(fs::read_link(&legacy).unwrap(), Path::new(SERVER_BINARY));
+    assert_eq!(
+        fs::canonicalize(&legacy).unwrap(),
+        fs::canonicalize(runtime.binary(SERVER_BINARY)).unwrap()
+    );
+}
+
+#[test]
+fn migration_keeps_live_legacy_bundle_untouched_and_rolls_back_to_its_name() {
+    use svode_install::LEGACY_SERVER_BINARY;
+    use svode_install::host_inspection::consent_digest;
+    let machine = Machine::new();
+    let layout = machine.layout();
+    install_standalone(&layout, &machine.archive("legacy"), svode_install::VERSION).unwrap();
+    let old = layout.active().unwrap();
+    assert_server_alias(&old);
+    legacy_only(&old);
+    let old_manifest = fs::read(old.dir.join("runtime.json")).unwrap();
+    let executable = old.binary(LEGACY_SERVER_BINARY);
+    assert_eq!(
+        layout.active_server_binary(),
+        layout.active_binary(LEGACY_SERVER_BINARY)
+    );
+    let report = machine.inspect_portable();
+    assert_eq!(report, machine.inspect_host());
+    assert!(
+        matches!(&report.installation, HostInstallation::Installed { active, pending: None } if active.ssh_bridge)
+    );
+
+    let ServingBundle::Installed(lease) = layout
+        .serving_bundle(&executable.canonicalize().unwrap(), None)
+        .unwrap()
+    else {
+        panic!("legacy-only runtime must hold the existing installation lease");
+    };
+    let candidate = machine.archive("canonical");
+    let sent = stream_install(
+        &machine,
+        &archive_bytes(&machine, &candidate),
+        &consent_digest(&report).unwrap(),
+    );
+    assert!(sent.status.success(), "{}", stderr(&sent));
+    assert_eq!(layout.active().unwrap().dir, old.dir);
+    assert_eq!(
+        fs::read(old.dir.join("runtime.json")).unwrap(),
+        old_manifest
+    );
+    assert!(!old.binary(SERVER_BINARY).exists());
+    assert!(executable.is_file());
+    assert!(!layout.apply_idle_update().unwrap());
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
+
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let (transaction, handoff, launched) = layout.publish_restart(&id, lease).unwrap();
+    let active = layout.active().unwrap();
+    assert_eq!(launched, active.binary(SERVER_BINARY));
+    assert_server_alias(&active);
+    // An old-serving updater and an old permanent service still resolve
+    // their previous executable name through the atomically switched link.
+    let alias = machine
+        .command(&layout.active_binary(LEGACY_SERVER_BINARY))
+        .arg("--version")
+        .run();
+    assert_eq!(stdout(&alias), "svode-server canonical --version\n");
+    drop((transaction, handoff));
+    assert_eq!(
+        layout
+            .cancel_restart(&id, "fixture activation failure")
+            .unwrap(),
+        Some(executable.clone())
+    );
+    assert_eq!(layout.active().unwrap().dir, old.dir);
+    assert_eq!(
+        layout.active_server_binary(),
+        layout.active_binary(LEGACY_SERVER_BINARY)
+    );
+    assert_eq!(
+        fs::read(old.dir.join("runtime.json")).unwrap(),
+        old_manifest
+    );
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
+
+    install_standalone(&layout, &candidate, svode_install::VERSION).unwrap();
+    let active = layout.active().unwrap();
+    assert_ne!(active.dir, old.dir);
+    assert_server_alias(&active);
+    assert_eq!(runtime_dirs(&layout), 1);
+    assert_eq!(machine.svode(), "svode canonical --version\n");
+}
+
+#[test]
+fn same_version_desktop_takeover_migrates_legacy_links_to_a_new_directory() {
+    use svode_install::LEGACY_SERVER_BINARY;
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (binaries, payload) = machine.desktop("desktop");
+    take_desktop(&machine, &binaries, &payload);
+    let old = layout.active().unwrap();
+    legacy_only(&old);
+    // A previous Desktop linked the legacy filename in its app bundle.
+    let legacy_source = binaries.join(LEGACY_SERVER_BINARY);
+    fs::rename(binaries.join(SERVER_BINARY), &legacy_source).unwrap();
+    fs::remove_file(old.binary(LEGACY_SERVER_BINARY)).unwrap();
+    symlink(&legacy_source, old.binary(LEGACY_SERVER_BINARY)).unwrap();
+    let before = machine.inspect_portable();
+    assert_eq!(machine.inspect_host(), before);
+    assert!(
+        matches!(before.installation, HostInstallation::Installed { active, .. } if active.kind == RuntimeKind::Desktop)
+    );
+    // Simulate replacement of the Desktop bundle, including removal of
+    // the previous filename, before take_over runs.
+    fs::remove_file(legacy_source).unwrap();
+    assert!(!old.runs_server());
+    svode_testkit::write_executable(binaries.join(SERVER_BINARY), "#!/bin/sh\necho new-server\n")
+        .unwrap();
+    assert!(matches!(
+        take_desktop(&machine, &binaries, &payload),
+        Ownership::Taken { .. }
+    ));
+    let active = layout.active().unwrap();
+    assert_ne!(active.dir, old.dir);
+    assert_eq!(active.record, old.record);
+    assert_server_alias(&active);
+    assert_eq!(
+        fs::read_link(active.binary(SERVER_BINARY)).unwrap(),
+        binaries.join(SERVER_BINARY)
+    );
+    assert_eq!(
+        take_desktop(&machine, &binaries, &payload),
+        Ownership::Unchanged
+    );
+}
+
+#[test]
+fn a_legacy_pending_candidate_can_be_published_by_the_new_installer() {
+    use svode_install::LEGACY_SERVER_BINARY;
+    let machine = Machine::new();
+    let layout = machine.layout();
+    install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
+    legacy_only(&layout.active().unwrap());
+    let ServingBundle::Installed(lease) = layout
+        .serving_bundle(&layout.active_server_binary().canonicalize().unwrap(), None)
+        .unwrap()
+    else {
+        panic!("legacy lease required");
+    };
+    install_standalone(&layout, &machine.archive("B"), "1.1.0").unwrap();
+    let pending = layout.install_status().unwrap().pending.unwrap();
+    let candidate = layout.root().join("runtimes").join(&pending.id).join("bin");
+    fs::remove_file(candidate.join(LEGACY_SERVER_BINARY)).unwrap();
+    fs::rename(
+        candidate.join(SERVER_BINARY),
+        candidate.join(LEGACY_SERVER_BINARY),
+    )
+    .unwrap();
+    assert_eq!(machine.inspect_host(), machine.inspect_portable());
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let (transaction, handoff, executable) = layout.publish_restart(&id, lease).unwrap();
+    assert_eq!(executable, candidate.join(LEGACY_SERVER_BINARY));
+    drop((transaction, handoff));
+    layout.finish_restart(&id).unwrap();
+    assert_eq!(
+        layout.active_server_binary(),
+        layout.active_binary(LEGACY_SERVER_BINARY)
+    );
+    assert_eq!(machine.svode(), "svode B --version\n");
+}
+
+#[test]
+fn broken_canonical_server_is_not_hidden_by_a_working_legacy_file() {
+    use svode_install::LEGACY_SERVER_BINARY;
+    let machine = Machine::new();
+    let layout = machine.layout();
+    install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
+    let active = layout.active().unwrap();
+    legacy_only(&active);
+    let canonical = active.binary(SERVER_BINARY);
+    symlink("missing-server", &canonical).unwrap();
+    assert_eq!(active.server_binary(), canonical);
+    assert!(!active.runs_server());
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Unknown { .. }
+    ));
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
+
+    fs::remove_file(&canonical).unwrap();
+    fs::write(&canonical, "not executable").unwrap();
+    assert_eq!(active.server_binary(), canonical);
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Unknown { .. }
+    ));
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
+
+    // A legacy-only source is not a new canonical archive.
+    let archive = machine.archive("B");
+    fs::rename(
+        archive.join("bin").join(SERVER_BINARY),
+        archive.join("bin").join(LEGACY_SERVER_BINARY),
+    )
+    .unwrap();
+    assert!(install_standalone(&layout, &archive, "1.1.0").is_err());
+    assert_eq!(layout.active().unwrap().dir, active.dir);
 }

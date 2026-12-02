@@ -16,7 +16,8 @@ use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
 use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
 use svode_install::{
-    Layout, PAYLOAD, REMOTE_AGENT_BINARY, RUNTIME_BINARIES, StandaloneInstall, install_standalone,
+    LEGACY_SERVER_BINARY, Layout, PAYLOAD, RUNTIME_BINARIES, SERVER_BINARY, StandaloneInstall,
+    install_standalone,
 };
 use svode_runtime::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, Generations, PositionedItem, Rejection,
@@ -35,10 +36,10 @@ use tokio::io::{BufReader, join};
 use tokio::process::{Child, Command as AsyncCommand};
 use tokio::time::timeout;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_svode-remote-agent");
+const BINARY: &str = env!("CARGO_BIN_EXE_svode-server");
 
 fn runtime_binary() -> PathBuf {
-    std::env::var_os("SVODE_TEST_REMOTE_AGENT").map_or_else(|| BINARY.into(), PathBuf::from)
+    std::env::var_os("SVODE_TEST_SERVER").map_or_else(|| BINARY.into(), PathBuf::from)
 }
 
 struct Installation {
@@ -88,6 +89,37 @@ impl Drop for Installation {
         if self.data != self.config.path() {
             let _ = fs::remove_dir_all(&self.data);
         }
+    }
+}
+
+#[test]
+fn stopped_join_only_diagnostic_remains_compatible_through_the_legacy_alias() {
+    let home = tempfile::Builder::new()
+        .prefix("svode-join-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let binaries = home.path().join("bin");
+    fs::create_dir(&binaries).unwrap();
+    std::os::unix::fs::symlink(
+        runtime_binary().canonicalize().unwrap(),
+        binaries.join(SERVER_BINARY),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(SERVER_BINARY, binaries.join(LEGACY_SERVER_BINARY)).unwrap();
+    for name in [SERVER_BINARY, LEGACY_SERVER_BINARY] {
+        let output = Command::new(binaries.join(name))
+            .args(["stdio-bridge", "--join-only"])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env(device::PRODUCT_IDENTIFIER_ENV, "join-only-test")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("{name}: Svode runtime is not running. Connect explicitly to start it.\n")
+        );
     }
 }
 
@@ -2035,6 +2067,202 @@ async fn installed_process_keeps_accepted_work_and_restarts_with_the_staged_bund
         .expect("installation update finishes within its process budget");
 }
 
+/// Run with two real product archives on the same native target. CI's usual
+/// installation tests use fixtures (see exercise_installation_update).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a pre-rename and a renamed standalone release archive"]
+async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() {
+    let legacy_archive = PathBuf::from(std::env::var_os("SVODE_TEST_LEGACY_ARCHIVE").unwrap());
+    let renamed_archive = PathBuf::from(std::env::var_os("SVODE_TEST_RENAMED_ARCHIVE").unwrap());
+    let fixture = tempfile::Builder::new()
+        .prefix("svode-migrate-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = fixture.path();
+    let config_base = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        home.join("config")
+    };
+    fs::create_dir_all(&config_base).unwrap();
+    let config = tempfile::Builder::new()
+        .prefix("qa-")
+        .tempdir_in(&config_base)
+        .unwrap();
+    let data = if cfg!(target_os = "macos") {
+        config.path().to_owned()
+    } else {
+        home.join("data").join(config.path().file_name().unwrap())
+    };
+    fs::create_dir_all(&data).unwrap();
+    let installation = Installation { config, data };
+    let layout = Layout::at(home.join(".svode"));
+    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh");
+    let configure = |command: &mut Command| {
+        command
+            .env("HOME", home)
+            .env("SHELL", "/bin/bash")
+            .env("XDG_CONFIG_HOME", &config_base)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env(device::PRODUCT_IDENTIFIER_ENV, installation.id())
+            .current_dir(home);
+    };
+    let install = |archive: &Path| {
+        let mut command = Command::new("/bin/sh");
+        configure(&mut command);
+        let output = command.arg(&installer).arg(archive).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let project = home.join("project");
+    make_project(&project, "Migration", None);
+    let release = home.join("finish-turn");
+    let agent = acp::install(&installation.data, installation.config(), home, &release);
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let registered = register(&installation, &project, "migration-project", &host);
+    install(&legacy_archive);
+    let previous = layout.active().unwrap();
+    let legacy = previous.binary(LEGACY_SERVER_BINARY);
+    assert_eq!(previous.server_binary(), legacy);
+    assert!(!previous.binary(SERVER_BINARY).exists());
+    let mut command = Command::new(&legacy);
+    configure(&mut command);
+    command.arg("--project").arg(&project).stdout(Stdio::null());
+    let mut process = AsyncCommand::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = process.id();
+    let first = connect(&installation, &mut process).await;
+
+    // A failed replacement must restart the real legacy binary, not retain
+    // a new address or lose the machine's owner. Use an executable fixture
+    // that fails at exec, through the same publication and rollback journal.
+    let invalid = home.join("invalid-rename");
+    let plugins = invalid.join(PAYLOAD).join(".claude-plugin");
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(plugins.join("plugin.json"), "{}").unwrap();
+    fs::create_dir_all(invalid.join("bin")).unwrap();
+    for name in RUNTIME_BINARIES {
+        let contents = if name == SERVER_BINARY {
+            "This is not a runtime binary"
+        } else {
+            "#!/bin/sh\nexit 0\n"
+        };
+        svode_testkit::write_executable(invalid.join("bin").join(name), contents).unwrap();
+    }
+    assert!(matches!(
+        install_standalone(&layout, &invalid, &previous.record.version).unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    let first_instance = first.hello().instance_id;
+    drop(first);
+    wait_for_installation(&layout, &previous.record.version, true).await;
+    let first = connect(&installation, &mut process).await;
+    assert_ne!(first.hello().instance_id, first_instance);
+    assert_eq!(first.hello().machine.id, host.identity().machine.id);
+    assert_eq!(process.id(), pid);
+    assert_eq!(layout.active().unwrap().dir, previous.dir);
+    assert_eq!(layout.active().unwrap().server_binary(), legacy);
+
+    let old_instance = first.hello().instance_id;
+    let mut old_caller = Command::new(layout.active_server_binary());
+    configure(&mut old_caller);
+    check_installed_bridge(old_caller, &first).await;
+    let turn = first.call_keyed(
+        space_scope(&registered, None),
+        "agent_runtime_start_session",
+        object(json!({
+            "agent": agent, "settings": [], "prompt": [{"type": "text", "text": "Accepted before migration"}]
+        })),
+        first.operation_key(),
+    ).await.unwrap();
+    assert_eq!(turn["outcome"], "started");
+    wait_for_file(&release.with_extension("entered")).await;
+    install(&renamed_archive);
+    let status = layout.install_status().unwrap();
+    let pending = status.pending.unwrap();
+    assert!(pending.error.is_none() && !pending.restarting);
+    assert_eq!(layout.active().unwrap().dir, previous.dir);
+    assert!(legacy.is_file() && !previous.binary(SERVER_BINARY).exists());
+
+    // The old serving process, not the new installer, performs the switch
+    // and execs the candidate by its old name after accepted work finishes.
+    drop(first);
+    fs::write(&release, []).unwrap();
+    wait_for_installation(&layout, &pending.candidate.version, false).await;
+    let second = connect(&installation, &mut process).await;
+    assert_ne!(second.hello().instance_id, old_instance);
+    assert_eq!(second.hello().machine.id, host.identity().machine.id);
+    assert_eq!(process.id(), pid);
+    let active = layout.active().unwrap();
+    assert_ne!(active.dir, previous.dir);
+    assert_eq!(active.server_binary(), active.binary(SERVER_BINARY));
+    assert_eq!(
+        fs::read_link(active.binary(LEGACY_SERVER_BINARY)).unwrap(),
+        Path::new(SERVER_BINARY)
+    );
+    for name in [SERVER_BINARY, LEGACY_SERVER_BINARY] {
+        let mut bridge = Command::new(layout.active_binary(name));
+        configure(&mut bridge);
+        check_installed_bridge(bridge, &second).await;
+        let mut command = Command::new(layout.active_binary(name));
+        configure(&mut command);
+        let output = command.arg("--version").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            format!("svode-server {}", pending.candidate.version)
+        );
+    }
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let stopped = call(&second, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+            if stopped["outcome"] == "stopping" {
+                break;
+            }
+            assert_eq!(stopped["outcome"], "needs_confirmation");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(process.wait().await.unwrap().success());
+}
+
+async fn check_installed_bridge(command: Command, direct: &ChannelClient) {
+    let mut bridge = AsyncCommand::from(command)
+        .args(["stdio-bridge", "--join-only"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(bridge.stdout.take().unwrap());
+    wait_for_ready(&mut output, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let client = ChannelClient::connect(
+        join(output, bridge.stdin.take().unwrap()),
+        ClientHello {
+            generations: SUPPORTED_GENERATIONS,
+            client_class: ClientClass::Desktop,
+            build: "archive-migration-test".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.hello().instance_id, direct.hello().instance_id);
+    assert_eq!(client.hello().machine, direct.hello().machine);
+    drop(client);
+    assert!(
+        timeout(Duration::from_secs(4), bridge.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
 async fn exercise_installation_update() {
     // Use a short private HOME because of the Unix socket address limit.
     let fixture = tempfile::Builder::new()
@@ -2068,9 +2296,9 @@ async fn exercise_installation_update() {
         fs::create_dir_all(path.join("bin")).unwrap();
         for name in RUNTIME_BINARIES {
             let target = path.join("bin").join(name);
-            if name == REMOTE_AGENT_BINARY && valid_binary {
+            if name == SERVER_BINARY && valid_binary {
                 fs::copy(runtime_binary(), &target).unwrap();
-            } else if name == REMOTE_AGENT_BINARY {
+            } else if name == SERVER_BINARY {
                 svode_testkit::write_executable(target, "This is not a runtime binary").unwrap();
             } else {
                 svode_testkit::write_executable(target, format!("#!/bin/sh\necho {marker}\n"))
@@ -2080,7 +2308,7 @@ async fn exercise_installation_update() {
         path
     };
     let command = || {
-        let mut cmd = AsyncCommand::new(layout.active_binary(REMOTE_AGENT_BINARY));
+        let mut cmd = AsyncCommand::new(layout.active_binary(SERVER_BINARY));
         cmd.env("HOME", home)
             .env("XDG_CONFIG_HOME", &config_base)
             .env("XDG_DATA_HOME", home.join("data"))

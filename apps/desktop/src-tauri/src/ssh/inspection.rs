@@ -609,7 +609,7 @@ impl Session<'_> {
         expected: Option<Uuid>,
     ) -> Result<ChannelClient, ConnectError> {
         let mut command = self.client.command(self.address);
-        command.arg(bridge::COMMAND);
+        command.arg(bridge::command(false));
         self.authenticate(&mut command).map_err(ConnectError::Ssh)?;
         let attempts = self.app.state::<Attempts>();
         let tree = ProcessTree::spawn_without_terminal(&mut command)
@@ -1192,7 +1192,7 @@ async fn read_work(
     report: &mut HostInspection,
 ) -> Result<Option<UpdateWork>, SshError> {
     let output = session
-        .run(installation::STATUS_COMMAND, &[], MAX_OUTPUT)
+        .run(&installation::status_command(), &[], MAX_OUTPUT)
         .await?;
     let work = installation::parse_work(&output.success()?)
         .map_err(|error| SshError::new(error.code, error.message))?;

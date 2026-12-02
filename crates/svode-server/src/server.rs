@@ -37,6 +37,8 @@ use access::ProjectAccess;
 use connection::ClientPlacement;
 use project_host::ProjectPlacement;
 
+pub(crate) const JOIN_ONLY_STOPPED: &str =
+    "Svode runtime is not running. Connect explicitly to start it.";
 const BUILD: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLIENTS: usize = 64;
 const IDLE_GRACE: Duration = Duration::from_secs(3);
@@ -51,18 +53,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     match command {
         Some("--help" | "-h") => println!(
             "Usage:
-  svode-remote-agent start [--project <folder> ...]
-  svode-remote-agent status
-  svode-remote-agent stop [--confirm <token>]
-  svode-remote-agent update [--confirm <token>]
-  svode-remote-agent stdio-bridge [--join-only]
-  svode-remote-agent service enable [--project <folder> ...] [--confirm <token>]
-  svode-remote-agent service status
-  svode-remote-agent service disable [--confirm <token>]
-  svode-remote-agent --project <folder> [--project <folder> ...]
-  svode-remote-agent --version"
+  svode-server start [--project <folder> ...]
+  svode-server status
+  svode-server stop [--confirm <token>]
+  svode-server update [--confirm <token>]
+  svode-server stdio-bridge [--join-only]
+  svode-server service enable [--project <folder> ...] [--confirm <token>]
+  svode-server service status
+  svode-server service disable [--confirm <token>]
+  svode-server --project <folder> [--project <folder> ...]
+  svode-server --version"
         ),
-        Some("--version" | "-V") => println!("svode-remote-agent {BUILD}"),
+        Some("--version" | "-V") => println!("svode-server {BUILD}"),
         Some("stdio-bridge") => {
             bridge::run(args.skip(1))?;
         }

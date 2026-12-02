@@ -5350,25 +5350,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "svode-remote-agent"
-version = "0.0.11"
-dependencies = [
- "futures-util",
- "libc",
- "plist",
- "serde",
- "serde_json",
- "svode-agents",
- "svode-core",
- "svode-install",
- "svode-runtime",
- "svode-testkit",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "svode-runtime"
 version = "0.0.1"
 dependencies = [
@@ -5397,6 +5378,25 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "svode-server"
+version = "0.0.11"
+dependencies = [
+ "futures-util",
+ "libc",
+ "plist",
+ "serde",
+ "serde_json",
+ "svode-agents",
+ "svode-core",
+ "svode-install",
+ "svode-runtime",
+ "svode-testkit",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -236,7 +236,7 @@ pub(crate) struct RuntimeEvidence {
     pub has_cli: bool,
     pub has_mcp: bool,
     pub has_payload: bool,
-    pub has_remote_agent: bool,
+    pub has_server: bool,
 }
 
 impl RuntimeEvidence {
@@ -251,7 +251,7 @@ impl RuntimeEvidence {
             || !self.has_cli
             || !self.has_mcp
             || !self.has_payload
-            || (self.record.ssh_bridge && !self.has_remote_agent)
+            || (self.record.ssh_bridge && !self.has_server)
         {
             return Err(InstallError::new(
                 "INVALID_RUNTIME",

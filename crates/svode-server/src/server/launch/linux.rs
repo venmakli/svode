@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn user_service_invocation_keeps_literal_paths_out_of_expanded_arguments() {
-        let binary = Path::new("/home/agent $site%name/svode-remote-agent");
+        let binary = Path::new("/home/agent $site%name/svode-server");
         let environment = [("HOME", OsString::from("/home/agent $site%name"))];
         let command = transient_service("fixture", binary, &environment);
         let args = command.as_std().get_args().collect::<Vec<_>>();
@@ -298,7 +298,7 @@ mod tests {
                 "--unit=svode-demand-fixture.service",
                 "--setenv=HOME=/home/agent $site%name",
                 "--",
-                "/home/agent $site%name/svode-remote-agent",
+                "/home/agent $site%name/svode-server",
                 MANAGED_ARGUMENT,
             ]
         );
@@ -306,11 +306,11 @@ mod tests {
 
     #[test]
     fn persistent_unit_follows_the_active_pointer_and_restarts_only_after_failure() {
-        let binary = Path::new("/home/Agent % Site/.svode/current/bin/svode-remote-agent");
+        let binary = Path::new("/home/Agent % Site/.svode/current/bin/svode-server");
         let environment = [("HOME", OsString::from("/home/Agent % Site"))];
         let definition = unit_definition(binary, &environment).unwrap();
         assert!(definition.contains(concat!(
-            "ExecStart=\"/home/Agent %% Site/.svode/current/bin/svode-remote-agent\" --serve-permanent\n",
+            "ExecStart=\"/home/Agent %% Site/.svode/current/bin/svode-server\" --serve-permanent\n",
             "Restart=on-failure\n"
         )));
         assert!(definition.contains("Environment=\"HOME=/home/Agent %% Site\"\n"));

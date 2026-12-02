@@ -1,5 +1,5 @@
 [package]
-name = "svode-remote-agent"
+name = "svode-server"
 version = "0.0.11"
 edition = "2024"
 authors = ["Kamnev Ilya"]

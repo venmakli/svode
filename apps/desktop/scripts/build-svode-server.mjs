@@ -6,8 +6,8 @@ const windows = target
   : process.platform === "win32";
 if (!windows) {
   buildSidecar({
-    pkg: "svode-remote-agent",
-    bin: "svode-remote-agent",
+    pkg: "svode-server",
+    bin: "svode-server",
     profile: "release",
   });
 }

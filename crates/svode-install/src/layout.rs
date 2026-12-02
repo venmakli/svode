@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::InstallError;
-use crate::{LAUNCHERS, PAYLOAD, RuntimeKind, RuntimeRecord};
+use crate::{LAUNCHERS, LEGACY_SERVER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord, SERVER_BINARY};
 
 pub(crate) const CURRENT: &str = "current";
 pub(crate) const STANDALONE: &str = "standalone";
@@ -32,6 +32,21 @@ impl Runtime {
     /// runtime whose app was removed or moved.
     pub fn runs(&self, name: &str) -> bool {
         is_executable(&self.binary(name))
+    }
+
+    /// Select the installed server, including a legacy-only bundle.
+    pub fn server_binary(&self) -> PathBuf {
+        select_server(&self.dir.join("bin"))
+    }
+
+    pub fn runs_server(&self) -> bool {
+        is_executable(&self.server_binary())
+    }
+
+    pub(crate) fn has_canonical_server(&self) -> bool {
+        self.runs(SERVER_BINARY)
+            && fs::read_link(self.binary(LEGACY_SERVER_BINARY))
+                .is_ok_and(|target| target == Path::new(SERVER_BINARY))
     }
 
     pub(crate) fn has_payload(&self) -> bool {
@@ -85,6 +100,11 @@ impl Layout {
     /// Binary `name` of the active runtime, addressed through `current`.
     pub fn active_binary(&self, name: &str) -> PathBuf {
         self.root.join(CURRENT).join("bin").join(name)
+    }
+
+    /// The active installed server through the stable current link.
+    pub fn active_server_binary(&self) -> PathBuf {
+        select_server(&self.root.join(CURRENT).join("bin"))
     }
 
     /// Stable address of the plugin payload of the active runtime.
@@ -307,19 +327,38 @@ pub(crate) fn fill_runtime(
             fs::copy(&source, &target).map_err(|error| InstallError::io(&source, error))?;
         }
     }
+    // Existing supervisors, SSH clients and the old serving updater still
+    // execute this path. Publish it with the new directory, not by changing
+    // an older serving directory. Both names reach the same executable.
+    let alias = dir.join("bin").join(LEGACY_SERVER_BINARY);
+    symlink(SERVER_BINARY, &alias).map_err(|error| InstallError::io(&alias, error))?;
     copy_tree(payload, &dir.join(PAYLOAD))
 }
 
 /// A complete runtime source: every binary and the payload of the version.
 pub(crate) fn check_source(binaries: &Path, payload: &Path) -> Result<(), InstallError> {
+    check_bundle(binaries, payload, binaries.join(SERVER_BINARY))
+}
+
+pub(crate) fn check_installed(runtime: &Runtime) -> Result<(), InstallError> {
+    check_bundle(
+        &runtime.dir.join("bin"),
+        &runtime.dir.join(PAYLOAD),
+        runtime.server_binary(),
+    )
+}
+
+fn check_bundle(binaries: &Path, payload: &Path, server: PathBuf) -> Result<(), InstallError> {
     for name in crate::RUNTIME_BINARIES {
-        if !is_executable(&binaries.join(name)) {
+        let path = if name == SERVER_BINARY {
+            server.clone()
+        } else {
+            binaries.join(name)
+        };
+        if !is_executable(&path) {
             return Err(InstallError::new(
                 "INVALID_RUNTIME",
-                format!(
-                    "{} is missing or not executable",
-                    binaries.join(name).display()
-                ),
+                format!("{} is missing or not executable", path.display()),
             ));
         }
     }
@@ -334,6 +373,21 @@ pub(crate) fn check_source(binaries: &Path, payload: &Path) -> Result<(), Instal
         ));
     }
     Ok(())
+}
+
+fn select_server(binaries: &Path) -> PathBuf {
+    let canonical = binaries.join(SERVER_BINARY);
+    let legacy = binaries.join(LEGACY_SERVER_BINARY);
+    // symlink_metadata sees even a broken canonical symlink; do not hide
+    // such damage by executing a different name.
+    if fs::symlink_metadata(&canonical)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && fs::symlink_metadata(&legacy).is_ok()
+    {
+        legacy
+    } else {
+        canonical
+    }
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {

@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use svode_core::project::registry;
-use svode_install::{Layout, REMOTE_AGENT_BINARY, RuntimeKind};
+use svode_install::{Layout, RuntimeKind};
 use svode_runtime::channel::{ChannelClient, RequestAddress};
 use svode_runtime::identity::RuntimeHost;
 use svode_runtime::lifecycle::{
@@ -351,12 +351,12 @@ async fn wait_stopped(config: &Path) -> Result<()> {
 
 fn active_binary(layout: &Layout) -> Result<PathBuf> {
     let active = layout.active().ok_or("No active Svode installation")?;
-    if !active.runs(REMOTE_AGENT_BINARY) {
+    if !active.runs_server() {
         return Err(
             "Install a Svode release that contains the runtime before enabling the service".into(),
         );
     }
-    Ok(layout.active_binary(REMOTE_AGENT_BINARY))
+    Ok(layout.active_server_binary())
 }
 
 fn installation_kind(layout: &Layout) -> Option<RuntimeKind> {

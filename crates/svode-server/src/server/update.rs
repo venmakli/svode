@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use serde_json::{Value, json};
-use svode_install::{Layout, REMOTE_AGENT_BINARY, RuntimeLease, ServingBundle};
+use svode_install::{Layout, RuntimeLease, ServingBundle};
 use svode_runtime::lifecycle::{Lifecycle, LifecycleStatus};
 
 use super::{Result, join, print_json, status};
@@ -196,7 +196,7 @@ pub(super) fn supervisor_executable(executable: PathBuf) -> PathBuf {
     let Ok(layout) = Layout::user() else {
         return executable;
     };
-    let active = layout.active_binary(REMOTE_AGENT_BINARY);
+    let active = layout.active_server_binary();
     if active.is_file()
         && (executable.starts_with(layout.root().join("runtimes"))
             || fs::canonicalize(&active).ok() == executable.canonicalize().ok())

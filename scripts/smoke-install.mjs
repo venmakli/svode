@@ -134,6 +134,12 @@ exec /usr/bin/tar "$@"
 }
 
 try {
+  const members = run("tar", ["-tzf", archive]).split("\n");
+  check(
+    members.filter((member) => member.endsWith("/bin/svode-server")).length === 1 &&
+      !members.some((member) => member.endsWith("/bin/svode-remote-agent")),
+    "the archive ships only the canonical svode-server executable",
+  );
   verifyDelivery();
 
   const installed = run("sh", [installer, archive]);
@@ -147,9 +153,15 @@ try {
     `the svode-mcp launcher runs svode-mcp ${version}`,
   );
   check(
-    run(join(stable, "current/bin/svode-remote-agent"), ["--version"]).trim() ===
-      `svode-remote-agent ${version}`,
-    `the active installation runs svode-remote-agent ${version}`,
+    run(join(stable, "current/bin/svode-server"), ["--version"]).trim() ===
+      `svode-server ${version}`,
+    `the active installation runs svode-server ${version}`,
+  );
+  const legacyServer = join(stable, "current/bin/svode-remote-agent");
+  check(
+    readlinkSync(legacyServer) === "svode-server" &&
+      run(legacyServer, ["--version"]).trim() === `svode-server ${version}`,
+    "the previous installed executable name is only an alias of svode-server",
   );
   const lfs = spawnSync(join(stable, "current/bin/svode-lfs"), [], {
     cwd: home,

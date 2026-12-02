@@ -44,7 +44,8 @@ snapshot() {
         executable "$runtime/bin/svode"
         executable "$runtime/bin/svode-mcp"
         if [ -f "$runtime/plugins/svode/.claude-plugin/plugin.json" ]; then field yes; else field no; fi
-        executable "$runtime/bin/svode-remote-agent"
+        select_server "$runtime/bin"
+        executable "$server"
     done
     field ''
 }

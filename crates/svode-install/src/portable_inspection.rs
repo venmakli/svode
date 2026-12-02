@@ -9,7 +9,10 @@ use crate::host_inspection::{
     inspect_installation, update_in_progress,
 };
 
-pub const SCRIPT: &str = include_str!("inspect-host.sh");
+pub const SCRIPT: &str = concat!(
+    include_str!("select-server.sh"),
+    include_str!("inspect-host.sh")
+);
 pub const MARKER: &[u8] = b"SVODE-HOST-INSPECTION-1\n";
 pub const MAX_OUTPUT: usize = 256 * 1024;
 
@@ -28,7 +31,7 @@ struct Evidence<'a> {
     has_cli: bool,
     has_mcp: bool,
     has_payload: bool,
-    has_remote_agent: bool,
+    has_server: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,7 +102,7 @@ fn snapshot<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<Snapshot<'
                     has_cli: yes(fields)?,
                     has_mcp: yes(fields)?,
                     has_payload: yes(fields)?,
-                    has_remote_agent: yes(fields)?,
+                    has_server: yes(fields)?,
                 };
                 if runtimes.insert(id, evidence).is_some() {
                     return Err(malformed());
@@ -188,7 +191,7 @@ impl InspectionSource for Snapshot<'_> {
             has_cli: evidence.has_cli,
             has_mcp: evidence.has_mcp,
             has_payload: evidence.has_payload,
-            has_remote_agent: evidence.has_remote_agent,
+            has_server: evidence.has_server,
         })
     }
 }

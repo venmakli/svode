@@ -14,10 +14,7 @@ use crate::host_inspection::{
     update_in_progress,
 };
 use crate::layout::{self, Launchers, Layout, Runtime};
-use crate::{
-    InstallError, LAUNCHER_BINARY, PAYLOAD, PendingUpdate, REMOTE_AGENT_BINARY, RuntimeKind,
-    RuntimeRecord,
-};
+use crate::{InstallError, LAUNCHER_BINARY, PendingUpdate, RuntimeKind, RuntimeRecord};
 
 const PENDING: &str = "pending-install.json";
 
@@ -94,11 +91,11 @@ impl Layout {
         let Some(active) = self.active() else {
             return Ok(ServingBundle::External);
         };
-        let active_binary = active.binary(REMOTE_AGENT_BINARY);
+        let active_binary = active.server_binary();
         let packaged = fs::canonicalize(self.root())
             .is_ok_and(|root| executable.starts_with(root.join("runtimes")));
         if fs::canonicalize(&active_binary).ok().as_deref() != Some(executable) {
-            if packaged && active.runs(REMOTE_AGENT_BINARY) {
+            if packaged && active.runs_server() {
                 return Ok(ServingBundle::Replaced(active_binary));
             }
             return Ok(ServingBundle::External);
@@ -334,7 +331,7 @@ impl Layout {
                 "Another runtime is serving the installation",
             )
         })?;
-        let executable = self.pending_runtime(id)?.binary(REMOTE_AGENT_BINARY);
+        let executable = self.pending_runtime(id)?.server_binary();
         pending.phase = Phase::Booting;
         self.write_pending(&pending)?;
         if let Err(error) = self.publish(&pending) {
@@ -402,14 +399,14 @@ impl Layout {
         pending.confirmation = None;
         pending.error = Some(reason.to_owned());
         self.write_pending(&pending)?;
-        Ok(previous.map(|runtime| runtime.binary(REMOTE_AGENT_BINARY)))
+        Ok(previous.map(|runtime| runtime.server_binary()))
     }
 
     fn publish(&self, pending: &Pending) -> Result<(), InstallError> {
         self.require_previous(pending)?;
         let candidate = self.pending_runtime(&pending.candidate)?;
         validate_runtime(&candidate)?;
-        check_executable(&candidate.binary(REMOTE_AGENT_BINARY))?;
+        check_executable(&candidate.server_binary())?;
         self.install_launchers(&candidate.binary(LAUNCHER_BINARY), Launchers::Owner)?;
         if candidate.record.kind == RuntimeKind::Standalone {
             self.set_standalone(&candidate)?;
@@ -632,7 +629,7 @@ impl InspectionSource for Layout {
             has_cli: runtime.runs("svode"),
             has_mcp: runtime.runs("svode-mcp"),
             has_payload: runtime.has_payload(),
-            has_remote_agent: runtime.runs(REMOTE_AGENT_BINARY),
+            has_server: runtime.runs_server(),
             record: runtime.record,
         })
     }
@@ -657,7 +654,7 @@ fn interrupted_restart() -> InstallError {
 }
 
 fn validate_runtime(runtime: &Runtime) -> Result<(), InstallError> {
-    layout::check_source(&runtime.dir.join("bin"), &runtime.dir.join(PAYLOAD))
+    layout::check_installed(runtime)
 }
 
 fn check_executable(binary: &Path) -> Result<(), InstallError> {

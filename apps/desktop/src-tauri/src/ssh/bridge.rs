@@ -25,10 +25,16 @@ use crate::runtime::remote::{
     status::{ConnectionFailure, ConnectionPhase},
 };
 
-pub(super) const COMMAND: &str =
-    r#"/bin/sh -c 'exec "$HOME/.svode/current/bin/svode-remote-agent" stdio-bridge'"#;
-const JOIN_COMMAND: &str =
-    r#"/bin/sh -c 'exec "$HOME/.svode/current/bin/svode-remote-agent" stdio-bridge --join-only'"#;
+pub(super) fn command(join_only: bool) -> String {
+    super::server_command(
+        "",
+        if join_only {
+            "stdio-bridge --join-only"
+        } else {
+            "stdio-bridge"
+        },
+    )
+}
 const JOIN_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -200,7 +206,7 @@ async fn join(
             ConnectionFailure::ssh(ConnectionPhase::Rejected, error.to_string())
         })?);
     let mut command = client.command(&address);
-    command.arg(JOIN_COMMAND);
+    command.arg(self::command(true));
     let tree = ProcessTree::spawn_without_terminal(&mut command).map_err(|error| {
         ConnectionFailure::ssh(ConnectionPhase::HostUnavailable, error.to_string())
     })?;
@@ -221,9 +227,16 @@ fn classify_join_failure(diagnostic: String) -> ConnectionFailure {
         || diagnostic.contains("POSSIBLE DNS SPOOFING DETECTED")
     {
         ConnectionPhase::Rejected
-    } else if diagnostic.contains(
-        "svode-remote-agent: Svode runtime is not running. Connect explicitly to start it.",
-    ) {
+    } else if [
+        svode_install::SERVER_BINARY,
+        svode_install::LEGACY_SERVER_BINARY,
+    ]
+    .iter()
+    .any(|name| {
+        diagnostic.contains(&format!(
+            "{name}: Svode runtime is not running. Connect explicitly to start it."
+        ))
+    }) {
         ConnectionPhase::RuntimeStopped
     } else if diagnostic.contains("Host key verification failed")
         || diagnostic.contains("Permission denied (")
@@ -251,6 +264,10 @@ mod tests {
                 ConnectionPhase::HostUnavailable,
             ),
             (
+                "The runtime bridge ended before the ready marker: svode-server: Svode runtime is not running. Connect explicitly to start it.",
+                ConnectionPhase::RuntimeStopped,
+            ),
+            (
                 "The runtime bridge ended before the ready marker: svode-remote-agent: Svode runtime is not running. Connect explicitly to start it.",
                 ConnectionPhase::RuntimeStopped,
             ),
@@ -267,20 +284,20 @@ mod tests {
                 ConnectionPhase::Rejected,
             ),
             (
-                "/bin/sh: svode-remote-agent: Permission denied",
+                "/bin/sh: svode-server: Permission denied",
                 ConnectionPhase::HostUnavailable,
             ),
         ] {
             assert_eq!(classify_join_failure(diagnostic.into()).phase, expected);
         }
-        assert!(JOIN_COMMAND.ends_with("stdio-bridge --join-only'"));
+        assert!(command(true).ends_with("stdio-bridge --join-only'"));
     }
 
     #[tokio::test]
     async fn preamble_failure_preserves_join_only_stopped_evidence() {
         let mut command = tokio::process::Command::new("/bin/sh");
         command
-            .args(["-c", "printf '%s\n' 'svode-remote-agent: Svode runtime is not running. Connect explicitly to start it.' >&2; exit 1"])
+            .args(["-c", "printf '%s\n' 'svode-server: Svode runtime is not running. Connect explicitly to start it.' >&2; exit 1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

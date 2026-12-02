@@ -27,7 +27,7 @@ async fn relay(join_only: bool) -> Result<()> {
     let mut socket = match connect_existing(&config).await? {
         Some(socket) => socket,
         None if join_only => {
-            return Err("Svode runtime is not running. Connect explicitly to start it.".into());
+            return Err(super::JOIN_ONLY_STOPPED.into());
         }
         None => {
             let (startup_client, _) = start(&config, Vec::new()).await?;

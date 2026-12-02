@@ -37,7 +37,7 @@ impl InstalledProcess {
 }
 
 fn binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("SVODE_TEST_REMOTE_AGENT") {
+    if let Some(path) = std::env::var_os("SVODE_TEST_SERVER") {
         let binary = PathBuf::from(path);
         assert!(binary.is_file(), "missing process fixture at {binary:?}");
         return Some(binary);
@@ -46,7 +46,7 @@ fn binary() -> Option<PathBuf> {
         .unwrap()
         .parent()?
         .parent()?
-        .join("svode-remote-agent");
+        .join("svode-server");
     // Cargo check may put Tauri's sidecar placeholder beside these tests.
     // A real fixture is passed explicitly when this check is required in CI.
     if std::process::Command::new(&binary)
@@ -56,7 +56,7 @@ fn binary() -> Option<PathBuf> {
     {
         Some(binary)
     } else {
-        eprintln!("build svode-remote-agent or set SVODE_TEST_REMOTE_AGENT for the process check");
+        eprintln!("build svode-server or set SVODE_TEST_SERVER for the process check");
         None
     }
 }
@@ -392,7 +392,7 @@ fn configure_agent(services: &Path, directory: &Path, release: &Path) -> String 
     let fake = directory.join("test-acp");
     svode_testkit::write_executable(
         &fake,
-        include_str!("../../../../../../crates/svode-remote-agent/tests/fixtures/agent.py"),
+        include_str!("../../../../../../crates/svode-server/tests/fixtures/agent.py"),
     )
     .unwrap();
     let setup = svode_agents::host::AgentSetupHost::new(services, services.to_owned());

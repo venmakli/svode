@@ -6,10 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::InstallError;
 use crate::layout::{self, Launchers, Layout, Runtime};
-use crate::{
-    BUNDLE_HAS_SSH_BRIDGE, LAUNCHER_BINARY, PAYLOAD, REMOTE_AGENT_BINARY, RuntimeKind,
-    RuntimeRecord,
-};
+use crate::{BUNDLE_HAS_SSH_BRIDGE, LAUNCHER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord};
 
 /// The runtime of a running desktop app.
 #[derive(Debug, Clone)]
@@ -52,7 +49,7 @@ pub fn take_desktop_ownership(
     if let Some(active) = &previous
         && active.record == record
         && active.has_payload()
-        && active.runs(REMOTE_AGENT_BINARY)
+        && active.has_canonical_server()
     {
         layout.install_launchers(&launcher, Launchers::Missing)?;
         return Ok(Ownership::Unchanged);

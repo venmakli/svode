@@ -261,7 +261,7 @@ mod tests {
     fn persistent_agent_reports_aqua_and_ssh_only_guarantees() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("fixture.plist");
-        let binary = "/Users/fixt & Co/.svode/current/bin/svode-remote-agent";
+        let binary = "/Users/fixt & Co/.svode/current/bin/svode-server";
         write_definition(
             &path,
             "app.svode.runtime.fixture",
