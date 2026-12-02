@@ -29,8 +29,8 @@ function failure(
 
 /** A login attempt belongs to this dialog's lifetime. Its replies never land
  * in React state or a reusable credentials store. */
-export function useSshInspection() {
-  const [address, setAddress] = useState("");
+export function useSshInspection(initialAddress = "") {
+  const [address, setAddress] = useState(initialAddress);
   const [step, setStep] = useState<SshInspectionStep>({ kind: "address" });
   const attempt = useRef<string | null>(null);
   const pendingAction = useRef<SshInspectionAction["kind"] | undefined>(
@@ -49,8 +49,8 @@ export function useSshInspection() {
   const reset = useCallback(() => {
     cancel();
     setStep({ kind: "address" });
-    setAddress("");
-  }, [cancel]);
+    setAddress(initialAddress);
+  }, [cancel, initialAddress]);
 
   const edit = useCallback(() => {
     cancel();
@@ -60,7 +60,11 @@ export function useSshInspection() {
   const start = useCallback(
     async (target?: SshSavedTarget) => {
       const destination = address.trim();
-      if (!destination && !target) return;
+      if (
+        !destination &&
+        (!target || ("changeAddress" in target && target.changeAddress))
+      )
+        return;
       cancel();
       setAddress(destination);
       const id = crypto.randomUUID();

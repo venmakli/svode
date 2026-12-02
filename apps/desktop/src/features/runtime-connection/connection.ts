@@ -8,3 +8,5 @@ export function projectRuntimeAvailable(
 ) {
   return status?.phase === "connected" || status?.phase === "restarted";
 }
+
+export { connectionLabel, connectionReason } from "./model/status-label";

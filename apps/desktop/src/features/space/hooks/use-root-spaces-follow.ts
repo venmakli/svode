@@ -10,8 +10,11 @@ export function useRootSpacesFollow() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    listenRootSpacesChanged((removedId) => {
-      if (removedId) useSpaceStore.getState().forgetRoot(removedId);
+    listenRootSpacesChanged((change) => {
+      if (change.kind === "removed")
+        useSpaceStore.getState().forgetRoot(change.id);
+      if (change.kind === "unbound")
+        useSpaceStore.getState().dropSavedBindings(change.ids);
       void useSpaceStore.getState().refreshRootSpaces();
     })
       .then((cleanup) => {

@@ -1,5 +1,11 @@
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
 import { openDialog } from "@/platform/native/dialog";
+import type {
+  MachineControlResult,
+  MachineIntent,
+  MachineReportDto,
+  RuntimeMode,
+} from "./machines-api";
 
 export type SshRuntimeRecordDto = {
   kind: "desktop" | "standalone";
@@ -80,7 +86,13 @@ export type SshInspectionAction =
   | { kind: "list_projects" }
   | { kind: "install"; archive: string }
   | { kind: "update_status" }
-  | { kind: "confirm_update"; confirmation: string };
+  | { kind: "confirm_update"; confirmation: string }
+  | { kind: "stop_machine"; confirmation: string }
+  | {
+      kind: "set_machine_mode";
+      mode: RuntimeMode;
+      confirmation: string | null;
+    };
 
 export type SshInspectionEventDto =
   | { kind: "connecting"; address: string }
@@ -114,12 +126,24 @@ export type SshInspectionEventDto =
       notice: string | null;
     }
   | { kind: "project_ready"; key: string }
+  | {
+      kind: "manage_machine";
+      viewId: string;
+      report: MachineReportDto;
+      intent: MachineIntent;
+      inventoryChanged: boolean;
+    }
+  | { kind: "machine_control_finished"; result: MachineControlResult }
   | { kind: "recovered" }
   | { kind: "failed"; code: string; message: string };
 
 export type SshSavedTarget =
   | { savedCopy: string; recoveryCopySession?: number; registryOnly?: boolean }
-  | { savedMachine: string };
+  | {
+      savedMachine: string;
+      changeAddress?: boolean;
+      machineIntent?: MachineIntent;
+    };
 
 export function listSavedMachines() {
   return invokeCommand<SshSavedMachine[]>("ssh_saved_machines");

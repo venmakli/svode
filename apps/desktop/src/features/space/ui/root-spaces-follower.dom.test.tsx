@@ -92,6 +92,29 @@ test("Home follows the project list of the device on disk", async () => {
     await change();
     expect(shown()).toEqual(["Created by CLI"]);
     expect(reads).toBe(4);
+
+    // Machine unbind removes its saved Home entry but must not clear the
+    // active copy's renderer state (or reset its copy-session fence).
+    const copy = 'svode-remote:["machine","record"]';
+    const remote = { ...project(copy, "Remote project"), path: copy };
+    listed = [remote, project("b", "Created by CLI")];
+    await act(async () => {
+      useSpaceStore.setState({
+        activeRootId: copy,
+        activeRootPath: copy,
+        activeRootName: "Remote project",
+        rootSpaces: [...listed!],
+      });
+    });
+    expect(shown()).toContain("Remote project");
+    listed = [project("b", "Created by CLI")];
+    await act(async () => {
+      await emit("projects:machine-unbound", { projectIds: [copy] });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(shown()).toEqual(["Created by CLI"]);
+    expect(useSpaceStore.getState().activeRootPath).toBe(copy);
+    expect(useSpaceStore.getState().activeRootId).toBe(copy);
   } finally {
     await dom.render(null);
     clearNativeMocks();

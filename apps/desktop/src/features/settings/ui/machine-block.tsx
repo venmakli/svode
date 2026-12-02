@@ -1,0 +1,339 @@
+import { useEffect, useRef, useState } from "react";
+import { Monitor, Server } from "lucide-react";
+import * as m from "@/paraglide/messages.js";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { connectionLabel } from "@/features/runtime-connection/connection";
+import { useMachineStatus } from "../hooks/use-machine-status";
+import { useSavedMachineActions } from "../hooks/use-machine-actions";
+import { machineModeSummary } from "../model/machine-facts";
+import type {
+  LifecycleStatusDto,
+  MachineIntent,
+  SshSavedMachine,
+} from "../api/machine-api";
+import {
+  SettingsGroup,
+  SettingsOwnerBlock,
+  SettingsRow,
+  SettingsRowSkeleton,
+} from "./settings-layout";
+import { MachineWorkFacts } from "./machine-work-facts";
+import { LocalMachineStopDialog } from "./local-machine-stop-dialog";
+
+export function MachineBlock({
+  machine,
+  focused,
+  catalogRevision,
+  onConnect,
+  onEditAddress,
+  onManage,
+  onInspectUpdate,
+  onRefreshCatalog,
+}: {
+  machine: SshSavedMachine | null;
+  focused?: boolean;
+  catalogRevision: number;
+  onConnect: (machine: SshSavedMachine) => void;
+  onEditAddress: (machine: SshSavedMachine) => void;
+  onManage: (machine: SshSavedMachine, intent: MachineIntent) => void;
+  onInspectUpdate: (machine: SshSavedMachine) => void;
+  onRefreshCatalog: () => void;
+}) {
+  const [open, setOpen] = useState(!machine || !!focused);
+  const heading = useRef<HTMLElement | null>(null);
+  const status = useMachineStatus(machine?.machine.id, catalogRevision);
+  const { report, pending, error, refresh } = status;
+  const [localStop, setLocalStop] = useState<LifecycleStatusDto | null>(null);
+  useEffect(() => {
+    if (focused) {
+      heading.current?.scrollIntoView?.({ block: "nearest" });
+      heading.current?.focus();
+    }
+  }, [focused]);
+  const title = machine?.machine.name ?? m.settings_machines_this_computer();
+  const phase = pending
+    ? m.settings_machines_checking_status()
+    : report
+      ? report.phase === "connected" && machine && !report.connected
+        ? m.settings_machines_available()
+        : connectionLabel(report.phase)
+      : m.settings_machines_unknown();
+  const desktop =
+    report?.installation?.state === "installed" &&
+    report.installation.active.kind === "desktop";
+  return (
+    <SettingsOwnerBlock
+      title={title}
+      icon={
+        machine ? <Server className="size-4" /> : <Monitor className="size-4" />
+      }
+      badges={
+        <Badge variant="secondary">
+          <span role="status">{phase}</span>
+        </Badge>
+      }
+      summary={report ? machineModeSummary(report) : undefined}
+      collapsible={{ open, onOpenChange: setOpen }}
+      headingRef={(node) => {
+        heading.current = node;
+      }}
+    >
+      <SettingsGroup title={m.settings_machines_work()}>
+        {pending ? (
+          <SettingsRowSkeleton />
+        ) : report ? (
+          <div className="px-4 py-3">
+            <MachineWorkFacts report={report} />
+          </div>
+        ) : (
+          <SettingsRow
+            label={m.settings_machines_status_unavailable()}
+            error={error}
+          >
+            <Button variant="outline" onClick={refresh}>
+              {m.app_retry()}
+            </Button>
+          </SettingsRow>
+        )}
+        <SettingsRow label={m.settings_machines_status()}>
+          {machine ? (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={pending}
+              onClick={() => onManage(machine, "status")}
+            >
+              {m.settings_machines_check_status()}
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={pending}
+              onClick={refresh}
+            >
+              {m.settings_machines_check_status()}
+            </Button>
+          )}
+        </SettingsRow>
+        {machine &&
+          (!desktop ||
+            report?.phase === "updateHost" ||
+            (report?.installation?.state === "installed" &&
+              report.installation.pending)) && (
+            <SettingsRow
+              label={m.settings_machines_update_action()}
+              description={
+                desktop
+                  ? m.settings_machines_update_desktop()
+                  : m.settings_machines_update_inspection_note()
+              }
+            >
+              {!desktop && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={pending || report?.phase === "machineChanged"}
+                  onClick={() => onInspectUpdate(machine)}
+                >
+                  {m.settings_machines_update_inspection()}
+                </Button>
+              )}
+            </SettingsRow>
+          )}
+        {machine && (
+          <>
+            <SettingsRow
+              label={m.settings_machines_change_mode()}
+              description={
+                desktop ? m.settings_machines_mode_desktop_owned() : undefined
+              }
+            >
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={
+                  pending || desktop || report?.installation?.state === "absent"
+                }
+                onClick={() => onManage(machine, "mode")}
+              >
+                {m.settings_machines_change_mode()}
+              </Button>
+            </SettingsRow>
+            <SettingsRow
+              label={m.settings_machines_stop()}
+              description={m.settings_machines_stop_description()}
+            >
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={
+                  pending ||
+                  report?.phase === "runtimeStopped" ||
+                  report?.phase === "stopping" ||
+                  report?.compatibility === false ||
+                  (report?.phase === "connected" && !report.lifecycle)
+                }
+                onClick={() => onManage(machine, "stop")}
+              >
+                {m.settings_machines_stop()}
+              </Button>
+            </SettingsRow>
+          </>
+        )}
+        {!machine && report?.lifecycle && (
+          <SettingsRow
+            label={m.settings_machines_stop()}
+            description={m.settings_machines_stop_description()}
+          >
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={pending || report.lifecycle.stopping}
+              onClick={() => setLocalStop(report.lifecycle)}
+            >
+              {m.settings_machines_stop()}
+            </Button>
+          </SettingsRow>
+        )}
+      </SettingsGroup>
+      {machine && (
+        <SavedMachineConnection
+          machine={machine}
+          connected={report?.connected === true}
+          onConnect={() => onConnect(machine)}
+          onEditAddress={() => onEditAddress(machine)}
+          onRefresh={onRefreshCatalog}
+        />
+      )}
+      {localStop && (
+        <LocalMachineStopDialog
+          status={localStop}
+          onClose={() => setLocalStop(null)}
+          onRefresh={refresh}
+        />
+      )}
+    </SettingsOwnerBlock>
+  );
+}
+
+function SavedMachineConnection({
+  machine,
+  connected,
+  onConnect,
+  onEditAddress,
+  onRefresh,
+}: {
+  machine: SshSavedMachine;
+  connected: boolean;
+  onConnect: () => void;
+  onEditAddress: () => void;
+  onRefresh: () => void;
+}) {
+  const actions = useSavedMachineActions(machine.machine.id, onRefresh);
+  const [confirming, setConfirming] = useState(false);
+  return (
+    <>
+      <SettingsGroup>
+        <SettingsRow
+          label={m.settings_machines_ssh_address()}
+          description={machine.address}
+        >
+          <Button variant="outline" size="sm" onClick={onEditAddress}>
+            {m.settings_machines_change_address()}
+          </Button>
+        </SettingsRow>
+        <SettingsRow
+          label={m.settings_machines_connection()}
+          description={m.settings_machines_disconnect_note()}
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onConnect}
+            disabled={actions.pending}
+          >
+            {m.settings_machines_connect()}
+          </Button>
+          {connected && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={actions.pending}
+              onClick={() => void actions.perform("disconnect")}
+            >
+              {m.settings_machines_disconnect()}
+            </Button>
+          )}
+        </SettingsRow>
+      </SettingsGroup>
+      <AlertDialog
+        open={confirming}
+        onOpenChange={(open) => {
+          if (!actions.pending) setConfirming(open);
+        }}
+      >
+        <AlertDialogTrigger asChild>
+          <Button
+            className="self-start"
+            variant="ghost"
+            disabled={actions.pending}
+          >
+            {m.settings_machines_remove_connection()}
+          </Button>
+        </AlertDialogTrigger>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {m.settings_machines_remove_title({
+                machine: machine.machine.name,
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {m.settings_machines_remove_note()}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {actions.error && (
+            <p role="alert" className="text-destructive text-sm">
+              {actions.error}
+            </p>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={actions.pending}>
+              {m.settings_cancel()}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={actions.pending}
+              onClick={(event) => {
+                event.preventDefault();
+                void actions.perform("forget").then((removed) => {
+                  if (removed) setConfirming(false);
+                });
+              }}
+            >
+              {m.settings_machines_remove_connection()}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {!confirming && actions.error && (
+        <p role="alert" className="text-destructive text-sm">
+          {actions.error}
+        </p>
+      )}
+    </>
+  );
+}

@@ -55,7 +55,7 @@ interface ShellState {
   sidebarWidth: number;
 
   commitSidebarWidth: (width: number) => void;
-  openAppSettings: (section?: AppSettingsSection) => void;
+  openAppSettings: (section?: AppSettingsSection, machineId?: string) => void;
   openSpaceSettings: (
     spacePath: string,
     destination?: "general" | "git",
@@ -151,8 +151,14 @@ export const useShellStore = create<ShellState>((set) => ({
     set({ sidebarWidth });
   },
 
-  openAppSettings: (section = "git-identity") =>
-    set({ settingsDestination: { scope: "app", section } }),
+  openAppSettings: (section = "git-identity", machineId) =>
+    set({
+      settingsDestination: {
+        scope: "app",
+        section,
+        ...(section === "machines" && machineId ? { machineId } : {}),
+      },
+    }),
 
   openSpaceSettings: (spacePath, section = "general") =>
     set({ settingsDestination: { scope: "project", section, spacePath } }),
@@ -230,7 +236,8 @@ export const useShellStore = create<ShellState>((set) => ({
       sessionPeekDraft: draft,
       sessionPeekFocusTerminal: false,
     }),
-  closeSessionPeek: () => set({ sessionPeekTarget: null, sessionPeekDraft: null }),
+  closeSessionPeek: () =>
+    set({ sessionPeekTarget: null, sessionPeekDraft: null }),
   followSessionTerminal: (follow) =>
     set((state) => {
       const main = state.mainSessionTarget && follow(state.mainSessionTarget);

@@ -29,6 +29,9 @@ pub(crate) enum WindowConnectionRequest {
     RetryProjectConnection {
         project_path: String,
     },
+    DisconnectProjectConnection {
+        project_path: String,
+    },
     RemoveRemoteProject {
         project_key: String,
         delete_files: bool,
@@ -67,6 +70,16 @@ impl WindowConnectionRequest {
                         .filter(|route| route.connection_status(&project_path).is_some())
                         .ok_or(RuntimeError::AddressDenied)?;
                     route.retry_connection().await?;
+                    Ok(Value::Null)
+                }
+                Self::DisconnectProjectConnection { project_path } => {
+                    let route = route
+                        .filter(|route| route.connection_status(&project_path).is_some())
+                        .ok_or(RuntimeError::AddressDenied)?;
+                    routes.suspend_machine(
+                        route.machine_id(),
+                        super::remote::status::ConnectionPhase::Disconnected,
+                    );
                     Ok(Value::Null)
                 }
                 Self::RemoveRemoteProject {

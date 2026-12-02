@@ -140,9 +140,15 @@ impl RemoteProject {
         &self,
         expected: Option<OwnerIdentity>,
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
-        self.live()?;
+        self.can_connect()?;
         let mut state = self.state.lock().await;
-        self.live()?;
+        self.can_connect()?;
+        if self
+            .resume_pending
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            state.reconnect = ReconnectGate::default();
+        }
         if let Some(client) = state.client.as_ref().filter(|client| !client.is_closed()) {
             return Ok(client.clone());
         }
@@ -152,6 +158,7 @@ impl RemoteProject {
             return Err(error);
         }
         let mut stop = self.stopped.subscribe();
+        let mut pause = self.manually_paused.subscribe();
         let attempt = async {
             let (client, owner) = self.connect_channel(expected).await?;
             self.install_channel(&mut state, client, owner)
@@ -161,6 +168,7 @@ impl RemoteProject {
         let result = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable.into()),
+            _ = pause.wait_for(|paused| paused.is_some()) => Err(ConnectionFailure::ssh(super::ConnectionPhase::Disconnected, "Disconnected on this Desktop".into())),
             result = attempt => result,
         };
         match result {
@@ -176,7 +184,7 @@ impl RemoteProject {
     /// An explicitly authenticated saved-machine channel repairs this same
     /// window route; it never opens a new copy or resets its interests.
     pub(crate) async fn restore_channel(&self, channel: ChannelClient) -> Result<(), RuntimeError> {
-        self.live()?;
+        self.can_connect()?;
         if !self.is_external()
             || channel.hello().machine.id != self.address.machine_id
             || channel.hello().projection != Projection::Interface
@@ -184,7 +192,7 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         let mut state = self.state.lock().await;
-        self.live()?;
+        self.can_connect()?;
         if state
             .client
             .as_ref()
@@ -318,7 +326,7 @@ impl RemoteProject {
                 *runtime_id = decode(replacement)?;
             }
         }
-        self.live()?;
+        self.can_connect()?;
         state.drafts.clear();
         state.participant = Some(hello.caller.participant_id);
         self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();

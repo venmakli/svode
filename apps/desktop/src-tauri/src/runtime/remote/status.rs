@@ -20,6 +20,9 @@ pub(crate) enum ConnectionPhase {
     NeedsLogin,
     HostUnavailable,
     RuntimeStopped,
+    Stopping,
+    Disconnected,
+    MachineRemoved,
     MachineChanged,
     ProjectUnavailable,
     MissingCapability,
@@ -42,9 +45,9 @@ impl From<RuntimeError> for ConnectionPhase {
 /// Client-side SSH evidence is not a new RuntimeError on the R2 wire.
 #[derive(Clone, Debug)]
 pub(crate) struct ConnectionFailure {
-    pub(super) error: RuntimeError,
+    pub(crate) error: RuntimeError,
     pub(crate) phase: ConnectionPhase,
-    pub(super) diagnostic: Option<String>,
+    pub(crate) diagnostic: Option<String>,
 }
 
 impl ConnectionFailure {
@@ -180,8 +183,15 @@ pub(super) struct ConnectionState {
 
 impl RemoteProject {
     pub(in crate::runtime) fn connection_status(&self, project_path: &str) -> Option<Value> {
-        (self.is_external() && self.root_key() == project_path)
-            .then(|| json!(*self.connection_state.lock().unwrap()))
+        (self.is_external() && self.root_key() == project_path).then(|| {
+            let mut value = json!(*self.connection_state.lock().unwrap());
+            value["machineId"] = json!(self.address.machine_id);
+            if let Some(phase) = *self.manually_paused.borrow() {
+                value["phase"] = json!(phase);
+                value["diagnostic"] = Value::Null;
+            }
+            value
+        })
     }
 
     pub(in crate::runtime) async fn describe_action_error(
@@ -227,7 +237,9 @@ impl RemoteProject {
             state.machine_name = Some(machine_name.into());
         }
         if self.is_external() {
-            let payload = json!({ "projectPath": self.root_key(), "status": *state });
+            let mut status = json!(*state);
+            status["machineId"] = json!(self.address.machine_id);
+            let payload = json!({ "projectPath": self.root_key(), "status": status });
             drop(state);
             deliver(json!({ "name": "runtime:connection", "payload": payload }));
         }

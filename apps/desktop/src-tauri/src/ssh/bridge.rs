@@ -179,18 +179,65 @@ pub(super) enum ConnectError {
 /// join-only bridge. It never runs the installer or uses an existing arbitrary
 /// OpenSSH multiplex socket. Client/BridgeIo own all temporary files/processes.
 pub(super) fn reconnect_connector(
-    address: String,
+    app: tauri::AppHandle,
     device: DeviceIdentity,
     expected: Uuid,
 ) -> CopyConnector {
+    use tauri::Manager;
     Arc::new(move || {
-        let address = address.clone();
+        let app = app.clone();
         let device = device.clone();
-        Box::pin(async move { join(address, device, expected).await })
+        Box::pin(async move {
+            let handle = app.clone();
+            let target = tokio::task::spawn_blocking(move || {
+                handle
+                    .state::<super::catalog::MachineCatalog>()
+                    .saved_machine(expected)
+            })
+            .await
+            .map_err(|error| ConnectionFailure::ssh(ConnectionPhase::Rejected, error.to_string()))?
+            .map_err(|error| {
+                ConnectionFailure::ssh(ConnectionPhase::MachineRemoved, error.message)
+            })?;
+            if let Some(phase) = app
+                .state::<crate::runtime::remote::RemoteRoutes>()
+                .machine_phase(expected)
+            {
+                return Err(ConnectionFailure::ssh(
+                    phase,
+                    "Disconnected on this Desktop".into(),
+                ));
+            }
+            let channel = join(target.address.clone(), device, expected).await?;
+            if let Some(phase) = app
+                .state::<crate::runtime::remote::RemoteRoutes>()
+                .machine_phase(expected)
+            {
+                channel.disconnect();
+                return Err(ConnectionFailure::ssh(
+                    phase,
+                    "Disconnected on this Desktop".into(),
+                ));
+            }
+            let current = app
+                .state::<super::catalog::MachineCatalog>()
+                .saved_machine(expected)
+                .map_err(|error| {
+                    ConnectionFailure::ssh(ConnectionPhase::MachineRemoved, error.message)
+                })?;
+            if current.address != target.address {
+                channel.disconnect();
+                return Err(ConnectionFailure::ssh(
+                    ConnectionPhase::Reconnecting,
+                    "The saved machine address changed.".into(),
+                ));
+            }
+            Ok(channel)
+        })
     })
 }
 
-async fn join(
+pub(super) async fn join(
     address: String,
     device: DeviceIdentity,
     expected: Uuid,
@@ -219,7 +266,7 @@ async fn join(
         })
 }
 
-fn classify_join_failure(diagnostic: String) -> ConnectionFailure {
+pub(super) fn classify_join_failure(diagnostic: String) -> ConnectionFailure {
     // OpenSSH's English diagnostic is forced on the local process and its
     // ProxyJump children. A network timeout is never evidence that runtime
     // stopped. Only the fixed join-only bridge's explicit report says so.

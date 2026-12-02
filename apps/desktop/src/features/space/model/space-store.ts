@@ -73,6 +73,7 @@ export interface SpaceState extends SpaceTreeState {
     checkOnly?: boolean,
   ) => Promise<void>;
   forgetRoot: (id: string) => void;
+  dropSavedBindings: (ids: string[]) => void;
   getWindowOpenIntent: () => Promise<WindowOpenIntent | null>;
   goHome: () => void;
 
@@ -167,6 +168,7 @@ function syncMcpContext(
 }
 
 let loadingSpaces = 0;
+let rootBindingEpoch = 0;
 let copySwitchPending = false;
 let localOpenings = 0;
 
@@ -199,14 +201,17 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   ...createSpaceTreeState<SpaceState>(set, get),
 
   loadRootSpaces: async () => {
+    const epoch = rootBindingEpoch;
     set({ isLoadingRoots: true });
     try {
       const projects = await spaceActions.listRootSpaces();
+      if (epoch !== rootBindingEpoch) return get().rootSpaces;
       set({ rootSpaces: retainActiveCopy(projects, get()), rootsLoaded: true });
       return projects;
     } catch (err) {
       console.error("Failed to load projects:", err);
-      set({ rootSpaces: retainActiveCopy([], get()), rootsLoaded: true });
+      if (epoch === rootBindingEpoch)
+        set({ rootSpaces: retainActiveCopy([], get()), rootsLoaded: true });
       return [];
     } finally {
       set({ isLoadingRoots: false });
@@ -216,9 +221,14 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   // Another process or window changed the list: the shown list stays when
   // it cannot be read.
   refreshRootSpaces: async () => {
+    const epoch = rootBindingEpoch;
     try {
       const projects = await spaceActions.listRootSpaces();
-      set({ rootSpaces: retainActiveCopy(projects, get()), rootsLoaded: true });
+      if (epoch === rootBindingEpoch)
+        set({
+          rootSpaces: retainActiveCopy(projects, get()),
+          rootsLoaded: true,
+        });
     } catch (err) {
       console.warn("Failed to read the project list again:", err);
     }
@@ -265,6 +275,18 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   deleteRoot: async (id, deleteFiles, checkOnly) => {
     await spaceActions.deleteRootSpace(id, deleteFiles, checkOnly);
     get().forgetRoot(id);
+  },
+
+  dropSavedBindings: (ids) => {
+    // Unbinding a machine is not deleting its project. Preserve the active
+    // snapshot, copy-session fence and unsaved work even though Home forgets
+    // the saved record. An older in-flight discovery read cannot resurrect it.
+    rootBindingEpoch += 1;
+    set((state) => ({
+      rootSpaces: state.rootSpaces.filter(
+        (project) => !ids.includes(project.id),
+      ),
+    }));
   },
 
   forgetRoot: (id) => {

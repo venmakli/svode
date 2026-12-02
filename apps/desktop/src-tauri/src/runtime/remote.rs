@@ -4,7 +4,7 @@ use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -44,19 +44,111 @@ mod navigation_projection;
 mod signals;
 pub(crate) mod status;
 
-use status::{ConnectionState, ReconnectGate};
+use status::{ConnectionPhase, ConnectionState, ReconnectGate};
 
 #[derive(Default)]
 pub(crate) struct RemoteRoutes {
     windows: Mutex<HashMap<String, Arc<RemoteProject>>>,
     copies: Mutex<HashMap<String, CopySource>>,
     copy_attempts: Mutex<HashMap<String, u64>>,
+    // Explicit local disconnect/removal blocks all saved-copy join attempts,
+    // including passive Home reads, until authenticated user reconnection.
+    suspended_machines: Mutex<HashMap<uuid::Uuid, ConnectionPhase>>,
     // Window closure drops the connection, not the admission fence against
     // background work. Only an explicit open can select the embedded owner.
     separate: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
 impl RemoteRoutes {
+    pub(crate) fn machine_phase(&self, machine: uuid::Uuid) -> Option<ConnectionPhase> {
+        self.suspended_machines
+            .lock()
+            .unwrap()
+            .get(&machine)
+            .copied()
+    }
+
+    pub(crate) fn machine_channel(&self, machine: uuid::Uuid) -> Option<Arc<ChannelClient>> {
+        self.windows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|route| {
+                route.is_external()
+                    && route.address.machine_id == machine
+                    && route.manually_paused.borrow().is_none()
+            })
+            .find_map(|route| {
+                route
+                    .state
+                    .try_lock()
+                    .ok()?
+                    .client
+                    .as_ref()
+                    .filter(|client| !client.is_closed())
+                    .cloned()
+            })
+    }
+
+    pub(crate) fn machine_has_routes(&self, machine: uuid::Uuid) -> bool {
+        self.windows.lock().unwrap().values().any(|route| {
+            route.address.machine_id == machine
+                && route.is_external()
+                && route.manually_paused.borrow().is_none()
+        })
+    }
+
+    pub(crate) fn resume_machine(&self, machine: uuid::Uuid) {
+        let mut suspended = self.suspended_machines.lock().unwrap();
+        suspended.remove(&machine);
+        for route in self
+            .windows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|route| route.is_external() && route.address.machine_id == machine)
+        {
+            let phase = *route.manually_paused.borrow();
+            if phase == Some(ConnectionPhase::Disconnected) {
+                route.resume_pending.store(true, Ordering::SeqCst);
+                route.manually_paused.send_replace(None);
+                route.reconnect_wake.notify_one();
+            }
+        }
+    }
+
+    pub(crate) fn suspend_machine(&self, machine: uuid::Uuid, phase: ConnectionPhase) {
+        let mut suspended = self.suspended_machines.lock().unwrap();
+        suspended.insert(machine, phase);
+        if phase == ConnectionPhase::MachineRemoved {
+            self.copies
+                .lock()
+                .unwrap()
+                .retain(|_, copy| copy.address.machine_id != machine);
+        }
+        for route in self
+            .windows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|route| route.is_external() && route.address.machine_id == machine)
+        {
+            route.pause(phase);
+        }
+    }
+
+    fn with_machine_active<T>(
+        &self,
+        machine: uuid::Uuid,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let suspended = self.suspended_machines.lock().unwrap();
+        if suspended.contains_key(&machine) {
+            return Err(RuntimeError::RemoteConnectionUnavailable);
+        }
+        action()
+    }
+
     pub(super) fn may_route(&self, window: &str, params: &Value) -> bool {
         if self.windows.lock().unwrap().contains_key(window) {
             return true;
@@ -350,6 +442,8 @@ pub(crate) struct RemoteProject {
     address: ProjectAddress,
     placement: ProjectPlacement,
     stopped: watch::Sender<bool>,
+    manually_paused: watch::Sender<Option<ConnectionPhase>>,
+    resume_pending: AtomicBool,
     spaces: Mutex<HashMap<String, String>>,
     space_folders: Mutex<HashMap<String, String>>,
     state: AsyncMutex<Connected>,
@@ -375,6 +469,8 @@ impl RemoteProject {
                 owner,
             },
             stopped: watch::channel(false).0,
+            manually_paused: watch::channel(None).0,
+            resume_pending: AtomicBool::new(false),
             spaces: Mutex::default(),
             space_folders: Mutex::default(),
             state: AsyncMutex::default(),
@@ -392,6 +488,8 @@ impl RemoteProject {
                 connector: source.connect,
             },
             stopped: watch::channel(false).0,
+            manually_paused: watch::channel(None).0,
+            resume_pending: AtomicBool::new(false),
             spaces: Mutex::default(),
             space_folders: Mutex::default(),
             state: AsyncMutex::default(),
@@ -432,6 +530,38 @@ impl RemoteProject {
                 }
             });
         }
+    }
+
+    pub(crate) fn machine_id(&self) -> uuid::Uuid {
+        self.address.machine_id
+    }
+
+    fn pause(self: &Arc<Self>, phase: ConnectionPhase) {
+        self.manually_paused.send_replace(Some(phase));
+        self.reconnect_wake.notify_one();
+        if let Ok(mut state) = self.state.try_lock() {
+            if let Some(client) = state.client.take() {
+                client.disconnect();
+            }
+        } else {
+            let route = self.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut state = route.state.lock().await;
+                if route.manually_paused.borrow().is_some() {
+                    if let Some(client) = state.client.take() {
+                        client.disconnect();
+                    }
+                }
+            });
+        }
+    }
+
+    fn can_connect(&self) -> Result<(), RuntimeError> {
+        self.live()?;
+        if self.manually_paused.borrow().is_some() {
+            return Err(RuntimeError::RemoteConnectionUnavailable);
+        }
+        Ok(())
     }
 
     fn live(&self) -> Result<(), RuntimeError> {
@@ -679,7 +809,7 @@ impl RemoteProject {
         state: &Connected,
         client: &Arc<ChannelClient>,
     ) -> Result<(), RuntimeError> {
-        self.live()?;
+        self.can_connect()?;
         if state
             .client
             .as_ref()

@@ -3,7 +3,10 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { JSDOM } from "jsdom";
-import type { SshInspectionEventDto } from "../api/machine-api";
+import type {
+  SshInspectionEventDto,
+  MachineReportDto,
+} from "../api/machine-api";
 
 if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
   test("machine inspection dialog DOM", () => {
@@ -67,6 +70,53 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
     const saved: { machine: { id: string; name: string }; address: string }[] =
       [];
     const savedAttempts: unknown[] = [];
+    const managementAttempts: Record<string, unknown>[] = [];
+    const clientOnlyActions: string[] = [];
+    let disconnected = false;
+    const guarantees = {
+      mode: "permanent",
+      supervisor: "systemd",
+      lastLogout: "no",
+      bootStart: "after_login",
+      condition: "linger_disabled",
+      action: "enable_linger",
+    } as const;
+    const running: MachineReportDto = {
+      phase: "connected",
+      diagnostic: null,
+      version: "0.0.11",
+      compatibility: true,
+      guarantees,
+      installation: {
+        state: "installed",
+        active: { kind: "standalone", version: "0.0.11", sshBridge: true },
+        pending: null,
+      },
+      serviceEnabled: true,
+      cleanupPending: false,
+      connected: true,
+      embedded: false,
+      lifecycle: {
+        instanceId: "instance",
+        guarantees,
+        stopping: false,
+        confirmation: "inventory/1",
+        work: [
+          {
+            id: 1,
+            kind: "agent_turn",
+            agent: "fixture-agent",
+            cwd: "/host/project",
+            session: {
+              agent: "fixture-agent",
+              namespace: "native",
+              sessionId: "turn-a",
+            },
+          },
+        ],
+      },
+    };
+
     mockNativeIpc((command, payload) => {
       if (command === "ssh_inspect_start") {
         const { attemptId, address, events } = payload as {
@@ -77,8 +127,39 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         attempts.push({ id: attemptId, address, send: events.onmessage });
         if ((payload as Record<string, unknown>).savedMachine)
           savedAttempts.push((payload as Record<string, unknown>).savedMachine);
+        if (
+          (payload as Record<string, unknown>).machineIntent ||
+          (payload as Record<string, unknown>).changeAddress
+        )
+          managementAttempts.push(payload as Record<string, unknown>);
       } else if (command === "ssh_saved_machines") {
-        return saved;
+        return saved.map((entry) => ({ ...entry }));
+      } else if (command === "ssh_machine_status") {
+        if (!(payload as Record<string, unknown>).machineId)
+          return {
+            ...running,
+            embedded: true,
+            guarantees: null,
+            lifecycle: null,
+            installation: null,
+            serviceEnabled: null,
+            connected: false,
+          };
+        return disconnected
+          ? {
+              ...running,
+              phase: "disconnected",
+              lifecycle: null,
+              connected: false,
+              guarantees: null,
+            }
+          : running;
+      } else if (command === "ssh_machine_disconnect") {
+        clientOnlyActions.push(command);
+        disconnected = true;
+      } else if (command === "ssh_machine_forget") {
+        clientOnlyActions.push(command);
+        saved.splice(0);
       } else if (command === "ssh_inspect_answer") {
         answers.push(payload);
       } else if (command === "ssh_inspect_action") {
@@ -94,7 +175,11 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
     });
 
     const button = (label: string) => {
-      const found = [...document.querySelectorAll("button")].find(
+      const scope =
+        document.querySelector('[role="alertdialog"]') ??
+        document.querySelector('[role="dialog"]') ??
+        document;
+      const found = [...scope.querySelectorAll("button")].find(
         (item) => item.textContent === label,
       );
       if (!found) throw new Error(`Missing button: ${label}`);
@@ -159,9 +244,9 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       await fill("ssh-address", "fixture");
       await submit();
       expect(attempts.map((attempt) => attempt.address)).toEqual(["fixture"]);
-      expect(document.querySelector('[role="status"]')?.textContent).toContain(
-        "fixture",
-      );
+      expect(
+        document.querySelector('[role="dialog"] [role="status"]')?.textContent,
+      ).toContain("fixture");
 
       await send(0, {
         kind: "prompt",
@@ -327,9 +412,9 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         viewId: "clean",
         action: { kind: "install", archive: pick },
       });
-      expect(document.querySelector('[role="status"]')?.textContent).toContain(
-        "Delivering and installing",
-      );
+      expect(
+        document.querySelector('[role="dialog"] [role="status"]')?.textContent,
+      ).toContain("Delivering and installing");
       await send(5, {
         ...clean,
         viewId: "bad-digest",
@@ -540,6 +625,16 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       expect(document.body.textContent).toContain("No known projects");
       await click("Choose later");
       expect(document.body.textContent).toContain("Host A");
+      const machineHeading = [
+        ...document.querySelectorAll<HTMLButtonElement>(
+          'button[data-slot="collapsible-trigger"]',
+        ),
+      ].find((heading) => heading.textContent?.includes("Host A"));
+      expect(machineHeading).toBeTruthy();
+      await act(async () => {
+        machineHeading!.click();
+        await tick();
+      });
 
       await click("Connect");
       expect(savedAttempts).toEqual([machine.id]);
@@ -589,6 +684,165 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       expect(opened).toEqual([key]);
       expect(routes).toEqual(["/space"]);
       expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+      // Machine status is factual and the two OS guarantees are separate.
+      expect(document.body.textContent).toContain("Permanent service");
+      expect(document.body.textContent).toContain(
+        "Continues after last logout",
+      );
+      expect(document.body.textContent).toContain("After user login");
+      expect(document.body.textContent).toContain("systemd linger is disabled");
+      await click("Stop runtime");
+      expect(managementAttempts.at(-1)).toMatchObject({
+        savedMachine: machine.id,
+        machineIntent: "stop",
+      });
+      const stopIndex = attempts.length - 1;
+      await send(stopIndex, {
+        kind: "manage_machine",
+        viewId: "stop-1",
+        intent: "stop",
+        report: running,
+        inventoryChanged: false,
+      });
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        "turn-a",
+      );
+      await click("Stop runtime");
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "stop-1",
+        action: { kind: "stop_machine", confirmation: "inventory/1" },
+      });
+      const changed = {
+        ...running,
+        lifecycle: {
+          ...running.lifecycle!,
+          confirmation: "inventory/2",
+          work: [
+            ...running.lifecycle!.work,
+            {
+              id: 2,
+              kind: "operation" as const,
+              operation: "save",
+              address: { scope: "host" as const },
+            },
+          ],
+        },
+      };
+      const actionCount = actions.length;
+      await send(stopIndex, {
+        kind: "manage_machine",
+        viewId: "stop-2",
+        intent: "stop",
+        report: changed,
+        inventoryChanged: true,
+      });
+      expect(actions).toHaveLength(actionCount);
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        "live work list changed",
+      );
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        "save",
+      );
+      await click("Stop runtime");
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "stop-2",
+        action: { kind: "stop_machine", confirmation: "inventory/2" },
+      });
+      await send(stopIndex, {
+        kind: "machine_control_finished",
+        result: "stop_requested",
+      });
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        "Stop requested",
+      );
+      await click("Close");
+
+      await click("Change mode");
+      expect(managementAttempts.at(-1)).toMatchObject({
+        savedMachine: machine.id,
+        machineIntent: "mode",
+      });
+      const modeIndex = attempts.length - 1;
+      await send(modeIndex, {
+        kind: "manage_machine",
+        viewId: "mode-1",
+        intent: "mode",
+        report: running,
+        inventoryChanged: false,
+      });
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        "removes its automatic startup",
+      );
+      await click("Switch to On demand");
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "mode-1",
+        action: {
+          kind: "set_machine_mode",
+          mode: "on_demand",
+          confirmation: "inventory/1",
+        },
+      });
+      await send(modeIndex, {
+        kind: "machine_control_finished",
+        result: "mode_changed",
+      });
+      await click("Close");
+
+      const beforeUpdateInspection = attempts.length;
+      await click("Inspect update");
+      expect(
+        (document.getElementById("ssh-address") as HTMLInputElement).value,
+      ).toBe("fixture");
+      expect(attempts).toHaveLength(beforeUpdateInspection);
+      await click("Cancel");
+
+      await click("Change address");
+      const addressInput = document.getElementById(
+        "ssh-address",
+      ) as HTMLInputElement;
+      expect(addressInput.value).toBe("fixture");
+      expect(addressInput.readOnly).toBe(false);
+      await fill("ssh-address", "other-alias");
+      await submit();
+      expect(managementAttempts.at(-1)).toMatchObject({
+        savedMachine: machine.id,
+        changeAddress: true,
+        address: "other-alias",
+      });
+      const editIndex = attempts.length - 1;
+      await send(editIndex, {
+        kind: "failed",
+        code: "SSH_MACHINE_CHANGED",
+        message: "Different machine",
+      });
+      expect(
+        document.querySelector('[role="dialog"] [role="alert"]')?.textContent,
+      ).toContain("different machine");
+      expect(saved[0]!.address).toBe("fixture");
+      await click("Retry");
+      saved[0]!.address = "other-alias";
+      await send(attempts.length - 1, { kind: "recovered" });
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.body.textContent).toContain("other-alias");
+
+      const hostActionsBeforeDisconnect = actions.length;
+      await click("Disconnect");
+      expect(clientOnlyActions).toEqual(["ssh_machine_disconnect"]);
+      expect(actions.length).toBe(hostActionsBeforeDisconnect);
+      expect(document.body.textContent).toContain("Disconnected");
+      await click("Remove connection");
+      expect(
+        document.querySelector('[role="alertdialog"]')?.textContent,
+      ).toContain("only from this Desktop");
+      expect(saved).toHaveLength(1);
+      await click("Remove connection");
+      expect(clientOnlyActions).toEqual([
+        "ssh_machine_disconnect",
+        "ssh_machine_forget",
+      ]);
+      expect(actions.length).toBe(hostActionsBeforeDisconnect);
+      expect(document.body.textContent).not.toContain("Host A");
     } finally {
       await act(async () => {
         root.unmount();

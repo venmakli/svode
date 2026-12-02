@@ -121,6 +121,7 @@ export function SettingsDialog({
                 registerLeaveGuard={registerLeaveGuard}
                 section={appSection}
                 projectPath={activeRootPath ?? undefined}
+                machineId={destination.machineId}
               />
             </SettingsPage>
           ) : validProjectTarget ? (

@@ -1,6 +1,5 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[cfg(target_os = "macos")]
 #[path = "fixtures/acp.rs"]
 mod acp;
 
@@ -86,6 +85,48 @@ impl Installation {
             runtime,
             binary,
         }
+    }
+
+    // Only this test's private installation is made inspectable. Stub links
+    // are never executed by the fixture; the server binary is real.
+    fn inspectable(kind: RuntimeKind) -> Self {
+        let mut fixture = Self::isolated(kind);
+        let root = fixture.home.path().join(".svode");
+        let name = if kind == RuntimeKind::Desktop {
+            "desktop-0.0.11"
+        } else {
+            "standalone-0.0.11"
+        };
+        let version = root.join("runtimes").join(name);
+        fs::rename(root.join("runtimes/fixture"), &version).unwrap();
+        fs::remove_file(root.join("current")).unwrap();
+        symlink(format!("runtimes/{name}"), root.join("current")).unwrap();
+        if kind == RuntimeKind::Standalone {
+            symlink(format!("runtimes/{name}"), root.join("standalone")).unwrap();
+        }
+        let binaries = version.join("bin");
+        for binary in ["svode", "svode-mcp"] {
+            let path = binaries.join(binary);
+            if !path.exists() {
+                symlink(SERVER_BINARY, path).unwrap();
+            }
+        }
+        let payload = version.join(svode_install::PAYLOAD).join(".claude-plugin");
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("plugin.json"), "{}").unwrap();
+        fs::write(
+            version.join("runtime.json"),
+            serde_json::to_vec(&RuntimeRecord {
+                kind,
+                version: "0.0.11".into(),
+                binaries: (kind == RuntimeKind::Desktop).then_some(binaries.clone()),
+                ssh_bridge: true,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        fixture.binary = binaries.join(SERVER_BINARY);
+        fixture
     }
 
     fn project_folder(&self, name: &str) -> PathBuf {
@@ -292,6 +333,158 @@ async fn select(
         )
         .await
         .map(|address| serde_json::from_value(address).unwrap())
+}
+
+#[tokio::test]
+async fn guarded_machine_service_controls_are_read_only_until_explicit_authorized_change() {
+    timeout(Duration::from_secs(45), async {
+        let installation = Installation::inspectable(RuntimeKind::Standalone);
+        let machine = installation.runtime.identity().machine.id.to_string();
+        let identity_file = installation.config.join("runtime-identity.json");
+        let identity_bytes = fs::read(&identity_file).unwrap();
+        let mut stopped = installation
+            .control(&["service", "--expected-machine", &machine, "status"])
+            .await;
+        assert_eq!(stopped["machine"]["id"], machine);
+        assert_eq!(stopped["runtime"], Value::Null);
+        assert_eq!(stopped["enabled"], false);
+        assert_eq!(stopped["installation"]["active"]["version"], "0.0.11");
+        assert!(!installation.config.join(".rt").exists());
+        assert_eq!(fs::read(&identity_file).unwrap(), identity_bytes);
+        for action in ["status", "enable", "disable"] {
+            let refused = installation
+                .command()
+                .args([
+                    "service",
+                    "--expected-machine",
+                    "00000000-0000-0000-0000-000000000000",
+                    action,
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(!refused.status.success(), "{refused:?}");
+            assert!(!installation.config.join(".rt").exists());
+        }
+        let desktop = Installation::inspectable(RuntimeKind::Desktop);
+        let desktop_id = desktop.runtime.identity().machine.id.to_string();
+        let rejected = desktop
+            .command()
+            .args(["service", "--expected-machine", &desktop_id, "enable"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("standalone installation"));
+        assert!(!desktop.config.join(".rt").exists());
+
+        let (path, project) = installation.project("active");
+        let release = installation.home.path().join("finish-turn");
+        #[cfg(target_os = "macos")]
+        let data = installation.config.clone();
+        #[cfg(target_os = "linux")]
+        let data = installation.home.path().join("data").join(IDENTIFIER);
+        fs::create_dir_all(&data).unwrap();
+        let agent = acp::install(
+            &data,
+            &installation.config,
+            installation.home.path(),
+            &release,
+        );
+        let mut process = installation.serve_on_demand().await;
+        let ready = installation.connect().await;
+        drop(ready);
+        let (client, _bridge) = installation.connect_owner().await;
+        select(
+            &client,
+            ProjectSelection::Registered {
+                address: project.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let running = installation
+            .control(&["service", "--expected-machine", &machine, "status"])
+            .await;
+        assert_eq!(
+            running["runtime"]["instanceId"],
+            client.hello().instance_id.to_string()
+        );
+        assert_eq!(running["runtimeBuild"], client.hello().build);
+        assert_eq!(running["guarantees"]["bootStart"], "not_started");
+        let accepted = client
+            .call_keyed(
+                RequestAddress::Space {
+                    project,
+                    space_id: None,
+                },
+                "agent_runtime_start_session",
+                Map::from_iter([
+                    ("agent".into(), json!(agent)),
+                    ("settings".into(), json!([])),
+                    (
+                        "prompt".into(),
+                        json!([{ "type": "text", "text": "hold for mode switch" }]),
+                    ),
+                ]),
+                client.operation_key(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted["outcome"], "started");
+        timeout(Duration::from_secs(10), async {
+            while !release.with_extension("entered").exists() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let service_file = installation.config.join(".rt/service.json");
+        let service_bytes = fs::read(&service_file).ok();
+        let exact = lifecycle(&client).await;
+        assert!(!exact.work.is_empty());
+        // No service-manager registration or actual mode change: unconfirmed
+        // and stale confirmations must stop at the existing live-work fence.
+        for token in [None, Some("stale")] {
+            let mut command = installation.command();
+            command.args(["service", "--expected-machine", &machine, "enable"]);
+            if let Some(token) = token {
+                command.args(["--confirm", token]);
+            }
+            let refusal = command.output().await.unwrap();
+            assert_eq!(refusal.status.code(), Some(2), "{refusal:?}");
+            let reply: Value = serde_json::from_slice(&refusal.stdout).unwrap();
+            assert_eq!(reply["outcome"], "needs_confirmation");
+            assert_eq!(
+                reply["status"]["instanceId"],
+                client.hello().instance_id.to_string()
+            );
+            assert_eq!(reply["status"]["work"], json!(exact.work));
+            assert_eq!(reply["status"]["confirmation"], exact.confirmation);
+            assert_eq!(fs::read(&service_file).ok(), service_bytes);
+            assert!(process.try_wait().unwrap().is_none());
+        }
+        // Existing Lifecycle Stop is exercised against this isolated process;
+        // the exact, current inventory is the sole confirmation.
+        let stop_reply = client
+            .call(
+                RequestAddress::Host,
+                svode_runtime::lifecycle::STOP_OPERATION,
+                Map::from_iter([("confirmation".into(), json!(exact.confirmation))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_reply["outcome"], "stopping");
+        assert!(process.wait().await.unwrap().success());
+        stopped = installation
+            .control(&["service", "--expected-machine", &machine, "status"])
+            .await;
+        assert_eq!(stopped["runtime"], Value::Null);
+        assert!(path.exists());
+        assert!(local::connect(&installation.config).await.is_err());
+    })
+    .await
+    .expect("guarded lifecycle control completed within process budget");
 }
 
 #[tokio::test]

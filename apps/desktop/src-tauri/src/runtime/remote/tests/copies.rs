@@ -446,6 +446,56 @@ async fn child_key(routes: &RemoteRoutes, project: &str) -> String {
 }
 
 #[tokio::test]
+async fn machine_disconnect_keeps_copy_identity_and_fences_passive_join_until_resume() {
+    let local = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(local.path(), "A", "Source A");
+    let b = ServedCopy::new(local.path(), "B", "Source B");
+    let routes = RemoteRoutes::default();
+    let key_a = routes.prepare_copy(a.address.clone(), a.connector());
+    let key_b = routes.prepare_copy(b.address.clone(), b.connector());
+    let route_a = routes.project_copy(&key_a).unwrap();
+    let route_b = routes.project_copy(&key_b).unwrap();
+    route_a.config().await.unwrap();
+    route_b.config().await.unwrap();
+    routes.bind("a", route_a.clone());
+    routes.bind("b", route_b.clone());
+    let old_channel = routes.machine_channel(a.address.machine_id).unwrap();
+    // A terminal connection failure before local disconnect must not survive
+    // an explicitly authenticated resume.
+    route_a
+        .state
+        .lock()
+        .await
+        .reconnect
+        .failed(status::ConnectionFailure::ssh(
+            ConnectionPhase::NeedsLogin,
+            "fixture".into(),
+        ));
+    routes.suspend_machine(a.address.machine_id, ConnectionPhase::Disconnected);
+    assert!(old_channel.is_closed());
+    assert_eq!(
+        routes.machine_phase(a.address.machine_id),
+        Some(ConnectionPhase::Disconnected)
+    );
+    assert!(Arc::ptr_eq(&route_a, &routes.window("a").unwrap()));
+    assert!(routes.project_copy(&key_a).is_err());
+    assert!(route_a.config().await.is_err());
+    assert!(route_b.config().await.is_ok());
+    routes.resume_machine(a.address.machine_id);
+    route_a.config().await.unwrap();
+    assert_eq!(routes.machine_phase(a.address.machine_id), None);
+    routes.suspend_machine(a.address.machine_id, ConnectionPhase::MachineRemoved);
+    assert!(Arc::ptr_eq(&route_a, &routes.window("a").unwrap()));
+    assert!(routes.project_copy(&key_a).is_err());
+    routes.resume_machine(a.address.machine_id);
+    // Explicitly adding the same machine later does not resurrect the forgotten
+    // binding or a retired window's draft route.
+    assert!(routes.project_copy(&key_a).is_err());
+    assert!(route_a.config().await.is_err());
+    assert!(route_b.config().await.is_ok());
+}
+
+#[tokio::test]
 async fn two_machines_with_identical_projects_never_share_addresses_or_the_client_disk() {
     tokio::time::timeout(Duration::from_secs(5), exercise_two_copies())
         .await

@@ -6,6 +6,7 @@ pub(crate) mod catalog;
 mod client;
 pub(crate) mod inspection;
 mod installation;
+pub(crate) mod machines;
 
 /// Quote the build-owned POSIX script as a single remote shell argument.
 fn quote_script(script: &str) -> String {

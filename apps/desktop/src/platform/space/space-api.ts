@@ -145,13 +145,19 @@ export function listProjectsInOtherWindows(): Promise<string[]> {
 }
 
 /** The list of projects of the device changed on disk. */
+export type ProjectListChange =
+  | { kind: "changed" }
+  | { kind: "removed"; id: string }
+  | { kind: "unbound"; ids: string[] };
 export function listenProjectListChanged(
-  handler: (removedId?: string) => void,
+  handler: (change: ProjectListChange) => void,
 ): Promise<UnlistenFn> {
   return listenScopedSignal({ kind: "host" }, (signal) => {
-    if (signal.name === "projects:changed") handler();
+    if (signal.name === "projects:changed") handler({ kind: "changed" });
     if (signal.name === "projects:saved-copy-removed")
-      handler(signal.payload.projectId);
+      handler({ kind: "removed", id: signal.payload.projectId });
+    if (signal.name === "projects:machine-unbound")
+      handler({ kind: "unbound", ids: signal.payload.projectIds });
   });
 }
 

@@ -23,6 +23,7 @@ import { MachineOwnerProfile } from "./machine-owner-profile";
 import { MachineProjectSelection } from "./machine-project-selection";
 import type { SshSavedTarget } from "../api/machine-api";
 import { MachineUpdateWork } from "./machine-update-work";
+import { MachineControlStep } from "./machine-control-step";
 
 function SshPrompt({
   prompt,
@@ -114,13 +115,16 @@ export function AddMachineDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const flow = useSshInspection();
+  const editing = !!target && "changeAddress" in target && target.changeAddress;
+  const intent =
+    target && "machineIntent" in target ? target.machineIntent : undefined;
+  const flow = useSshInspection(!target || editing ? targetAddress : undefined);
 
   const started = useRef(false);
   const opened = useRef<string | null>(null);
   const { start, reset, step } = flow;
   useEffect(() => {
-    if (open && target && !started.current) {
+    if (open && target && !editing && !started.current) {
       started.current = true;
       void start(target);
     }
@@ -128,7 +132,7 @@ export function AddMachineDialog({
       started.current = false;
       opened.current = null;
     }
-  }, [open, target, start]);
+  }, [open, target, editing, start]);
 
   useEffect(() => {
     if (step.kind === "recovered") {
@@ -160,7 +164,9 @@ export function AddMachineDialog({
   const result = inspected && (
     <>
       <MachineInspectionResult
-        address={targetAddress ?? flow.address}
+        address={
+          !target || editing ? flow.address : (targetAddress ?? flow.address)
+        }
         report={inspected.report}
         supported={inspected.supported}
         changeAttempted={inspected.changeAttempted}
@@ -191,10 +197,24 @@ export function AddMachineDialog({
       >
         <DialogHeader>
           <DialogTitle>
-            {target ? m.settings_machines_connect() : m.settings_machines_add()}
+            {editing
+              ? m.settings_machines_change_address()
+              : intent === "mode"
+                ? m.settings_machines_change_mode()
+                : intent === "stop"
+                  ? m.settings_machines_stop()
+                  : intent === "status"
+                    ? m.settings_machines_check_status()
+                    : target
+                      ? m.settings_machines_connect()
+                      : m.settings_machines_add()}
           </DialogTitle>
           <DialogDescription>
-            {m.settings_machines_inspection_description()}
+            {editing
+              ? m.settings_machines_address_edit_description()
+              : intent
+                ? m.settings_machines_manage_description()
+                : m.settings_machines_inspection_description()}
           </DialogDescription>
         </DialogHeader>
         {flow.step.kind === "address" || flow.step.kind === "failed" ? (
@@ -211,8 +231,12 @@ export function AddMachineDialog({
               </Label>
               <Input
                 id="ssh-address"
-                value={targetAddress ?? flow.address}
-                readOnly={!!target}
+                value={
+                  !target || editing
+                    ? flow.address
+                    : (targetAddress ?? flow.address)
+                }
+                readOnly={!!target && !editing}
                 onChange={(event) => flow.setAddress(event.target.value)}
                 placeholder="user@host"
                 autoFocus
@@ -236,10 +260,15 @@ export function AddMachineDialog({
             </div>
             <DialogFooter>
               {cancelItem}
-              <Button type="submit" disabled={!target && !flow.address.trim()}>
+              <Button
+                type="submit"
+                disabled={(!target || editing) && !flow.address.trim()}
+              >
                 {flow.step.kind === "failed"
                   ? m.app_retry()
-                  : m.settings_machines_connect()}
+                  : editing
+                    ? m.settings_machines_confirm_address()
+                    : m.settings_machines_connect()}
               </Button>
             </DialogFooter>
           </form>
@@ -253,22 +282,34 @@ export function AddMachineDialog({
               <span className="wrap-break-word">
                 {flow.step.action === "install"
                   ? m.settings_machines_installing({
-                      address: targetAddress ?? flow.address,
+                      address:
+                        !target || editing
+                          ? flow.address
+                          : (targetAddress ?? flow.address),
                     })
                   : flow.step.action === "connect"
                     ? m.settings_machines_starting({
-                        address: targetAddress ?? flow.address,
+                        address:
+                          !target || editing
+                            ? flow.address
+                            : (targetAddress ?? flow.address),
                       })
                     : flow.step.action === "confirm_update"
                       ? m.settings_machines_updating({
-                          address: targetAddress ?? flow.address,
+                          address:
+                            !target || editing
+                              ? flow.address
+                              : (targetAddress ?? flow.address),
                         })
                       : flow.step.action === "confirm_profile"
                         ? m.settings_machines_confirming_profile()
                         : flow.step.action === "select_project"
                           ? m.settings_machines_selecting_project()
                           : m.settings_machines_checking({
-                              address: targetAddress ?? flow.address,
+                              address:
+                                !target || editing
+                                  ? flow.address
+                                  : (targetAddress ?? flow.address),
                             })}
               </span>
             </div>
@@ -292,7 +333,11 @@ export function AddMachineDialog({
           <SshPrompt
             key={flow.step.id}
             prompt={flow.step}
-            address={targetAddress ?? flow.address}
+            address={
+              !target || editing
+                ? flow.address
+                : (targetAddress ?? flow.address)
+            }
             onAnswer={(id, reply) => void flow.answer(id, reply)}
             onCancel={close}
           />
@@ -316,6 +361,23 @@ export function AddMachineDialog({
             }
             onClose={close}
           />
+        ) : flow.step.kind === "manage_machine" ? (
+          <MachineControlStep
+            step={flow.step}
+            onAction={(action) => void flow.action(action)}
+            onClose={close}
+          />
+        ) : flow.step.kind === "machine_control_finished" ? (
+          <>
+            <p role="status" className="text-sm">
+              {flow.step.result === "stop_requested"
+                ? m.settings_machines_stop_requested()
+                : m.settings_machines_mode_changed()}
+            </p>
+            <DialogFooter>
+              <Button onClick={close}>{m.settings_tools_close()}</Button>
+            </DialogFooter>
+          </>
         ) : flow.step.kind === "project_ready" ? (
           <p role="status">{m.settings_machines_open_project()}</p>
         ) : flow.step.kind === "recovered" ? (

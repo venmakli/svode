@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use svode_core::project::registry;
+use svode_core::runtime::identity::RuntimeIdentity;
+use svode_install::host_inspection::HostInstallation;
 use svode_install::{Layout, RuntimeKind};
 use svode_runtime::channel::{ChannelClient, RequestAddress};
 use svode_runtime::identity::RuntimeHost;
@@ -90,15 +92,37 @@ pub(super) fn refuse_disabled_handoff(replacing: bool) -> Result<()> {
 
 pub(super) async fn control(
     config: &Path,
-    mut args: impl Iterator<Item = OsString>,
+    args: impl Iterator<Item = OsString>,
 ) -> Result<ExitCode> {
+    let mut args = args.peekable();
+    // Desktop owner actions are bound to the saved identity even when the
+    // runtime is stopped. This check is read-only and precedes any service
+    // registration, initialization, update, launch or stop.
+    let expected = if args
+        .peek()
+        .is_some_and(|argument| argument == "--expected-machine")
+    {
+        args.next();
+        let value = args.next().ok_or("Missing expected machine identity")?;
+        let expected = value
+            .into_string()
+            .map_err(|_| "Invalid expected machine identity")?;
+        verify_machine(config, &expected)?;
+        Some(expected)
+    } else {
+        None
+    };
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("status") if args.next().is_none() => {
-            report(config).await?;
+            if let Some(expected) = expected {
+                report_machine(config, &expected).await?;
+            } else {
+                report(config).await?;
+            }
         }
         Some("enable") => {
             let (paths, confirmation) = enable_arguments(args.collect())?;
-            return enable(config, paths, confirmation).await;
+            return enable(config, paths, confirmation, expected.as_deref()).await;
         }
         Some("disable") => {
             let token = match args.collect::<Vec<_>>().as_slice() {
@@ -106,11 +130,65 @@ pub(super) async fn control(
                 [flag, token] if flag == "--confirm" => Some(confirmation(token)?),
                 _ => return Err("Use service disable [--confirm <token>]".into()),
             };
-            return disable(config, token).await;
+            return disable(config, token, expected.as_deref()).await;
         }
         _ => return Err("Use service enable, service status, or service disable".into()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn verify_machine(config: &Path, expected: &str) -> Result<()> {
+    if RuntimeIdentity::read_machine(config)
+        .map_err(|_| "The saved Svode machine identity could not be verified.")?
+        .id
+        .to_string()
+        != expected
+    {
+        return Err("A different Svode machine answers this address.".into());
+    }
+    Ok(())
+}
+
+// The per-project service controls of a Desktop installation have a different
+// owner. A remote machine-level mode switch only applies to standalone.
+fn verify_mode_target(config: &Path, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        verify_machine(config, expected)?;
+        if !matches!(Layout::user()?.inspect_installation()?,
+            HostInstallation::Installed { active, .. } if active.kind == RuntimeKind::Standalone)
+        {
+            return Err("Machine-level mode changes require a standalone installation.".into());
+        }
+    }
+    Ok(())
+}
+
+async fn report_machine(config: &Path, expected: &str) -> Result<()> {
+    verify_machine(config, expected)?;
+    let installation = Layout::user()?.inspect_installation()?;
+    let record = Config::read(config)?;
+    let client = join(config).await?;
+    let running = match &client {
+        Some(client) => Some(status(client).await?),
+        None => None,
+    };
+    let guarantees = match &running {
+        Some(running) => Some(running.guarantees),
+        None if record.enabled => Some(record.configured_guarantees().await?),
+        None => None,
+    };
+    // No install_status(): that command can recover an abandoned update.
+    // Read-only observation must not start or mutate a host installation.
+    verify_machine(config, expected)?;
+    print_json(&json!({
+        "machine": RuntimeIdentity::read_machine(config)?,
+        "installation": installation,
+        "enabled": record.enabled,
+        "cleanupPending": !record.enabled && record.supervisor.is_some(),
+        "runtime": running,
+        "runtimeBuild": client.as_ref().map(|client| &client.hello().build),
+        "guarantees": guarantees,
+    }))
 }
 
 fn enable_arguments(mut options: Vec<OsString>) -> Result<(Vec<PathBuf>, Option<String>)> {
@@ -162,9 +240,12 @@ async fn enable(
     config: &Path,
     projects: Vec<PathBuf>,
     confirmation: Option<String>,
+    expected: Option<&str>,
 ) -> Result<ExitCode> {
+    verify_mode_target(config, expected)?;
     let runtime = RuntimeHost::open(config)?;
     let lock = lock_startup(config).await?;
+    verify_mode_target(config, expected)?;
     let before = Config::read(config)?;
     let layout = Layout::user()?;
     let binary = active_binary(&layout)?;
@@ -257,12 +338,18 @@ async fn rollback(
     before.write(lock)
 }
 
-async fn disable(config: &Path, confirmation: Option<String>) -> Result<ExitCode> {
+async fn disable(
+    config: &Path,
+    confirmation: Option<String>,
+    expected: Option<&str>,
+) -> Result<ExitCode> {
+    verify_mode_target(config, expected)?;
     if Config::read(config)?.supervisor.is_none() {
         print_json(&json!({ "outcome": "disabled" }))?;
         return Ok(ExitCode::SUCCESS);
     }
     let lock = lock_startup(config).await?;
+    verify_mode_target(config, expected)?;
     let mut record = Config::read(config)?;
     if record.supervisor.is_none() {
         print_json(&json!({ "outcome": "disabled" }))?;

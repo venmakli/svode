@@ -26,6 +26,7 @@ import {
   ensureSpaceScaffold,
   getWindowOpenIntent,
   listenProjectListChanged,
+  type ProjectListChange,
   listProjects,
   listSpaces,
   openProjectWindow,
@@ -44,7 +45,9 @@ export function listRootSpaces() {
   return listProjects();
 }
 
-export function listenRootSpacesChanged(handler: (removedId?: string) => void) {
+export function listenRootSpacesChanged(
+  handler: (change: ProjectListChange) => void,
+) {
   return listenProjectListChanged(handler);
 }
 

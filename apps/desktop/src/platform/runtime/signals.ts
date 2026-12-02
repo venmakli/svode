@@ -172,6 +172,7 @@ type RuntimeSignal =
   | ProjectSpacesSignal
   | { name: "projects:changed"; payload: null }
   | { name: "projects:saved-copy-removed"; payload: { projectId: string } }
+  | { name: "projects:machine-unbound"; payload: { projectIds: string[] } }
   | { name: FileSignalName; payload: FileSignal }
   | { name: "content:relocation"; payload: ContentRelocationSignal }
   | {

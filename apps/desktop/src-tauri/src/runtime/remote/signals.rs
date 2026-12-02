@@ -205,10 +205,20 @@ impl RemoteProject {
 
     pub(super) async fn relay_signals(&self, deliver: impl Fn(Value)) {
         let mut previous: Option<Arc<ChannelClient>> = None;
+        let mut manual = self.manually_paused.subscribe();
         loop {
+            let phase = *manual.borrow_and_update();
+            if let Some(phase) = phase {
+                self.publish_connection_state(phase, None, None, &deliver);
+                let _ = manual.changed().await;
+                continue;
+            }
             let client = match self.connect(None).await {
                 Ok(client) => client,
                 Err(error) => {
+                    if manual.has_changed().unwrap_or(false) {
+                        continue;
+                    }
                     if self.is_external() {
                         let state = self.state.lock().await;
                         if let Some(failure) = state.reconnect.failure() {

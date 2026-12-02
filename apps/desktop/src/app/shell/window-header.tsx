@@ -212,6 +212,9 @@ export function WindowHeader() {
           <ProjectConnectionControl
             key={activeRootPath}
             projectPath={activeRootPath}
+            onOpenMachineSettings={(machineId) =>
+              useShellStore.getState().openAppSettings("machines", machineId)
+            }
           />
         )}
         {projectShown && repositoryPath ? (

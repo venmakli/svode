@@ -136,6 +136,17 @@ impl RemoteRoutes {
         &self,
         key: &str,
     ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        let suspended = self.suspended_machines.lock().unwrap();
+        if self
+            .copies
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|source| suspended.contains_key(&source.address.machine_id))
+        {
+            return Err(RuntimeError::RemoteConnectionUnavailable);
+        }
+
         self.copies
             .lock()
             .unwrap()
@@ -181,6 +192,9 @@ pub(in crate::runtime) async fn open_copy(
 ) -> Result<CopyOpenResult, RuntimeError> {
     let routes = app.state::<RemoteRoutes>();
     let mut route = routes.project_copy(key)?;
+    app.state::<crate::ssh::catalog::MachineCatalog>()
+        .saved_project(key)
+        .map_err(|_| RuntimeError::AddressDenied)?;
     let attempt = routes.begin_copy_opening(label);
     match app_windows::window_binding(app, label, key) {
         WindowBinding::OtherWindow(owner) => {
@@ -203,31 +217,40 @@ pub(in crate::runtime) async fn open_copy(
     // The handshake and all initial reads go to the selected host first.
     let config = route.config().await;
     routes.finish_copy_opening(label, attempt, || {
-        let config = config?;
-        let project = project_snapshot(key, &config);
-        if app.get_webview_window(label).is_none() {
-            return Err(RuntimeError::RuntimeUnavailable);
-        }
-        match app_windows::bind_window_project(app, label, key, WindowView::Project) {
-            WindowBinding::OtherWindow(owner) => {
-                app_windows::hand_off_to_project_window(app, &owner, &ProjectWindowRequest::Focus)?;
-                return Ok(CopyOpenResult::other_window());
+        routes.with_machine_active(route.address.machine_id, || {
+            app.state::<crate::ssh::catalog::MachineCatalog>()
+                .saved_project(key)
+                .map_err(|_| RuntimeError::AddressDenied)?;
+            let config = config?;
+            let project = project_snapshot(key, &config);
+            if app.get_webview_window(label).is_none() {
+                return Err(RuntimeError::RuntimeUnavailable);
             }
-            WindowBinding::Bound { .. } | WindowBinding::Unchanged => {}
-        }
-        if !routes.current(label, &route) {
-            app.state::<crate::mcp::active::ActiveProjectState>()
-                .clear_window(label);
-            routes.bind(label, route.clone());
-            route.relay(app, label);
-        }
+            match app_windows::bind_window_project(app, label, key, WindowView::Project) {
+                WindowBinding::OtherWindow(owner) => {
+                    app_windows::hand_off_to_project_window(
+                        app,
+                        &owner,
+                        &ProjectWindowRequest::Focus,
+                    )?;
+                    return Ok(CopyOpenResult::other_window());
+                }
+                WindowBinding::Bound { .. } | WindowBinding::Unchanged => {}
+            }
+            if !routes.current(label, &route) {
+                app.state::<crate::mcp::active::ActiveProjectState>()
+                    .clear_window(label);
+                routes.bind(label, route.clone());
+                route.relay(app, label);
+            }
 
-        Ok(CopyOpenResult {
-            result: EnterProjectResult::Opened {
-                config: Box::new(config),
-                project: Box::new(project),
-            },
-            copy_session: route.copy_session(),
+            Ok(CopyOpenResult {
+                result: EnterProjectResult::Opened {
+                    config: Box::new(config),
+                    project: Box::new(project),
+                },
+                copy_session: route.copy_session(),
+            })
         })
     })
 }

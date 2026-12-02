@@ -1,3 +1,4 @@
+import { MachineWorkInventory } from "./machine-work-inventory";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
@@ -39,40 +40,7 @@ export function MachineUpdateWork({
             <p className="text-sm">
               {m.settings_machines_interrupt_description()}
             </p>
-            <ul className="grid gap-2 text-sm min-w-0 list-disc ps-5">
-              {update!.work.map((work) => (
-                <li key={work.id} className="wrap-break-word">
-                  {work.kind === "agent_turn" ? (
-                    <>
-                      {m.settings_machines_agent_work({ agent: work.agent })}
-                      <span className="block text-muted-foreground">
-                        {work.cwd}
-                        {work.session && (
-                          <span className="block">
-                            {work.session.sessionId}
-                          </span>
-                        )}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      {work.operation}
-                      <span className="block text-muted-foreground">
-                        {work.address.scope === "host"
-                          ? m.settings_machines_host()
-                          : work.address.project.projectId}
-                        {work.address.scope === "space" &&
-                          work.address.spaceId && (
-                            <span className="block">
-                              {work.address.spaceId}
-                            </span>
-                          )}
-                      </span>
-                    </>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <MachineWorkInventory work={update!.work} />
           </div>
         )}
       </div>

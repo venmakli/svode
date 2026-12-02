@@ -52,12 +52,17 @@ impl MachineCatalog {
         }
     }
 
-    fn change(&self, update: impl FnOnce(&mut Catalog)) -> Result<(), SshError> {
+    fn change<T>(
+        &self,
+        update: impl FnOnce(&mut Catalog) -> Result<T, SshError>,
+    ) -> Result<T, SshError> {
         let _guard = self.lock.lock().unwrap();
         let mut catalog = self.read()?;
-        update(&mut catalog);
+        let value = update(&mut catalog)?;
         let bytes = serde_json::to_value(catalog).map_err(SshError::catalog)?;
-        svode_core::variables::files::atomic_write(&self.file, &bytes).map_err(SshError::catalog)
+        svode_core::variables::files::atomic_write(&self.file, &bytes)
+            .map_err(SshError::catalog)?;
+        Ok(value)
     }
 
     pub(crate) fn save_machine(
@@ -70,6 +75,54 @@ impl MachineCatalog {
                 .machines
                 .retain(|item| item.machine.id != machine.id);
             catalog.machines.push(SavedMachine { machine, address });
+            Ok(())
+        })
+    }
+
+    /// A recovery or address edit cannot recreate a concurrently removed
+    /// binding or overwrite a different address saved by another window.
+    pub(crate) fn refresh_machine(
+        &self,
+        machine: MachineIdentity,
+        previous_address: &str,
+        address: String,
+    ) -> Result<(), SshError> {
+        self.change(|catalog| {
+            let saved = catalog
+                .machines
+                .iter_mut()
+                .find(|saved| saved.machine.id == machine.id && saved.address == previous_address)
+                .ok_or_else(|| {
+                    SshError::new(
+                        "SSH_MACHINE_CHANGED",
+                        "The machine binding changed on this Desktop. Refresh Machines.",
+                    )
+                })?;
+            *saved = SavedMachine { machine, address };
+            Ok(())
+        })
+    }
+
+    /// Delete only this Desktop's machine binding and saved copy snapshots.
+    pub(crate) fn remove_machine(&self, id: Uuid) -> Result<Vec<ProjectAddress>, SshError> {
+        self.change(|catalog| {
+            if !catalog.machines.iter().any(|saved| saved.machine.id == id) {
+                return Err(SshError::new(
+                    "SSH_MACHINE_UNKNOWN",
+                    "The machine is not registered on this Desktop.",
+                ));
+            }
+            catalog.machines.retain(|saved| saved.machine.id != id);
+            let removed = catalog
+                .projects
+                .iter()
+                .filter(|project| project.address.machine_id == id)
+                .map(|project| project.address.clone())
+                .collect();
+            catalog
+                .projects
+                .retain(|project| project.address.machine_id != id);
+            Ok(removed)
         })
     }
 
@@ -82,13 +135,27 @@ impl MachineCatalog {
         snapshot.id = key.clone();
         snapshot.path = key;
         self.change(|catalog| {
+            if !catalog
+                .machines
+                .iter()
+                .any(|machine| machine.machine.id == address.machine_id)
+            {
+                return Err(SshError::new(
+                    "SSH_MACHINE_UNKNOWN",
+                    "The machine binding was removed from this Desktop.",
+                ));
+            }
             catalog.projects.retain(|item| item.address != address);
             catalog.projects.push(SavedProject { address, snapshot });
+            Ok(())
         })
     }
 
     pub(crate) fn remove_project(&self, address: &ProjectAddress) -> Result<(), SshError> {
-        self.change(|catalog| catalog.projects.retain(|item| &item.address != address))
+        self.change(|catalog| {
+            catalog.projects.retain(|item| &item.address != address);
+            Ok(())
+        })
     }
 
     pub(crate) fn machines(&self) -> Result<Vec<SavedMachine>, SshError> {
@@ -241,5 +308,27 @@ mod tests {
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].id, project_key(&new));
         assert_eq!(catalog.machines().unwrap().len(), 2);
+        let machine = catalog.saved_machine(new_id).unwrap().machine;
+        catalog
+            .refresh_machine(machine.clone(), "alias", "new-alias".into())
+            .unwrap();
+        assert_eq!(
+            catalog.snapshots().unwrap()[0].machine_address.as_deref(),
+            Some("new-alias")
+        );
+        assert!(
+            catalog
+                .refresh_machine(machine.clone(), "alias", "stale".into())
+                .is_err()
+        );
+        assert_eq!(catalog.remove_machine(new_id).unwrap(), vec![new.clone()]);
+        assert!(catalog.snapshots().unwrap().is_empty());
+        assert_eq!(catalog.machines().unwrap().len(), 1);
+        assert!(catalog.saved_project(&project_key(&new)).is_err());
+        assert!(
+            catalog
+                .refresh_machine(machine, "new-alias", "stale".into())
+                .is_err()
+        );
     }
 }

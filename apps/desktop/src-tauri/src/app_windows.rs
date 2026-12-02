@@ -575,6 +575,16 @@ pub fn hand_off_to_project_window(
     Ok(())
 }
 
+/// Unbinding a saved machine removes its persistent window intent, but does
+/// not discard the detached renderer's in-memory draft or its fence against
+/// local fallback. The route remains suspended until the user leaves it.
+pub(crate) fn release_saved_binding(app: &AppHandle, project_id: &str) {
+    if app.state::<AppWindowState>().release_project(project_id) {
+        emit_project_windows_changed(app);
+        remember_last_view(app);
+    }
+}
+
 /// Frees the window of a project removed from the list.
 pub fn release_project_window(app: &AppHandle, project_id: &str) {
     if app.state::<AppWindowState>().release_project(project_id) {

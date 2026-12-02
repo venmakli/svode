@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   readProjectConnection,
+  disconnectProjectConnection,
   retryProjectConnection,
   type ProjectConnectionStatus,
 } from "@/platform/runtime/connection";
@@ -59,6 +60,16 @@ export function useProjectConnection(projectPath: string | null) {
     }
   }
 
+  async function disconnect() {
+    if (!projectPath) return;
+    setRetrying(true);
+    try {
+      await disconnectProjectConnection(projectPath);
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   function recover() {
     const session = getActiveCopySession();
     if (session !== undefined && projectPath)
@@ -72,5 +83,6 @@ export function useProjectConnection(projectPath: string | null) {
     status: snapshot?.path === projectPath ? snapshot.status : null,
     retrying,
     retry,
+    disconnect,
   };
 }

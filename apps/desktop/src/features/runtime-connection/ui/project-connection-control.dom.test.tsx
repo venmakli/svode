@@ -39,6 +39,8 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
     const snapshot = Promise.withResolvers<unknown>();
     let publish: ((message: unknown) => void) | undefined;
     let retried: string | undefined;
+    let disconnected: string | undefined;
+    let settingsMachine: string | undefined;
     const loginAttempts: Record<string, unknown>[] = [];
     const canceled: unknown[] = [];
     let sshEvent: ((message: unknown) => void) | undefined;
@@ -68,6 +70,9 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
             return 1;
           case "project_connection_status":
             return request.projectPath === copy ? snapshot.promise : null;
+          case "disconnect_project_connection":
+            disconnected = request.projectPath;
+            return null;
           case "retry_project_connection":
             retried = request.projectPath;
             return null;
@@ -90,7 +95,12 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
           copySession,
           payload: {
             projectPath,
-            status: { machineName: "Workstation", phase, diagnostic },
+            status: {
+              machineName: "Workstation",
+              machineId: "machine-a",
+              phase,
+              diagnostic,
+            },
           },
         });
       });
@@ -100,7 +110,14 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
       );
 
     try {
-      await dom.render(<ProjectConnectionControl projectPath={copy} />);
+      await dom.render(
+        <ProjectConnectionControl
+          projectPath={copy}
+          onOpenMachineSettings={(id) => {
+            settingsMachine = id;
+          }}
+        />,
+      );
       await update(copy, "reconnecting");
       expect(trigger()?.getAttribute("aria-label")).toBe(
         "Workstation, Reconnecting",
@@ -181,6 +198,24 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
       expect(
         dom.document.querySelector('[data-slot="dialog-content"]'),
       ).toBeNull();
+
+      await act(async () => trigger()?.click());
+      const machineSettings = [...dom.document.querySelectorAll("button")].find(
+        (button) => button.textContent === "Machine settings",
+      );
+      expect(machineSettings).toBeDefined();
+      await act(async () => machineSettings?.click());
+      expect(settingsMachine).toBe("machine-a");
+      await act(async () => trigger()?.click());
+      await act(async () =>
+        [...dom.document.querySelectorAll("button")]
+          .find((button) => button.textContent === "Disconnect")
+          ?.click(),
+      );
+      expect(disconnected).toBe(copy);
+      await update(copy, "disconnected");
+      expect(trigger()?.textContent).toContain("Disconnected");
+      await act(async () => trigger()?.click());
 
       await update(copy, "machineChanged");
       expect(trigger()?.textContent).toContain("Different machine");

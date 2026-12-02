@@ -36,7 +36,7 @@ use crate::runtime::remote::{RemoteProject, RemoteRoutes};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SshError {
-    code: &'static str,
+    pub(super) code: &'static str,
     pub(crate) message: String,
 }
 
@@ -51,7 +51,7 @@ impl SshError {
     pub(super) fn catalog(error: impl std::fmt::Display) -> Self {
         Self::new("SSH_CATALOG_FAILED", error.to_string())
     }
-    fn channel(error: ChannelError) -> Self {
+    pub(super) fn channel(error: ChannelError) -> Self {
         match error {
             ChannelError::Rejected(Rejection::MachineChanged { .. }) => Self::new(
                 "SSH_MACHINE_CHANGED",
@@ -68,7 +68,7 @@ impl SshError {
             error => Self::new("SSH_RUNTIME_FAILED", error.to_string()),
         }
     }
-    fn io(error: std::io::Error) -> Self {
+    pub(super) fn io(error: std::io::Error) -> Self {
         Self::new("SSH_FAILED", error.to_string())
     }
 }
@@ -120,6 +120,17 @@ pub(crate) enum InspectionEvent {
     },
     ProjectReady {
         key: String,
+    },
+    ManageMachine {
+        #[serde(rename = "viewId")]
+        view_id: String,
+        report: Box<super::machines::MachineReport>,
+        intent: super::machines::MachineIntent,
+        #[serde(rename = "inventoryChanged")]
+        inventory_changed: bool,
+    },
+    MachineControlFinished {
+        result: super::machines::MachineControlResult,
     },
     Recovered,
     Failed {
@@ -329,10 +340,25 @@ pub(crate) fn ssh_inspect_start(
     saved_machine: Option<Uuid>,
     recovery_copy_session: Option<u64>,
     registry_only: Option<bool>,
+    change_address: Option<bool>,
+    machine_intent: Option<super::machines::MachineIntent>,
     events: Channel<InspectionEvent>,
 ) -> Result<(), SshError> {
     let registry_only = registry_only.unwrap_or(false);
-    if (registry_only && (saved_copy.is_none() || recovery_copy_session.is_some()))
+    let change_address = change_address.unwrap_or(false);
+    if (machine_intent.is_some()
+        && (saved_machine.is_none()
+            || saved_copy.is_some()
+            || change_address
+            || registry_only
+            || recovery_copy_session.is_some()))
+        || (change_address
+            && (saved_machine.is_none()
+                || saved_copy.is_some()
+                || registry_only
+                || recovery_copy_session.is_some()
+                || !client::valid_address(&address)))
+        || (registry_only && (saved_copy.is_none() || recovery_copy_session.is_some()))
         || (saved_copy.is_none() && saved_machine.is_none() && !client::valid_address(&address))
         || attempt_id.len() > 128
         || attempt_id.is_empty()
@@ -358,24 +384,34 @@ pub(crate) fn ssh_inspect_start(
     let (cancel, actions) = app.state::<Attempts>().begin(&owner, &attempt_id);
     tauri::async_runtime::spawn(async move {
         let result = async {
-            let (address, expected, selection) = if saved_copy.is_some() || saved_machine.is_some()
-            {
-                let app = app.clone();
-                tokio::task::spawn_blocking(move || {
-                    let catalog = app.state::<MachineCatalog>();
-                    if let Some(key) = saved_copy {
-                        let (saved, project) = catalog.saved_project(&key)?;
-                        Ok::<_, SshError>((saved.address, Some(saved.machine.id), Some(project)))
-                    } else {
-                        let saved = catalog.saved_machine(saved_machine.ok_or_else(stale)?)?;
-                        Ok((saved.address, Some(saved.machine.id), None))
-                    }
-                })
-                .await
-                .map_err(SshError::catalog)??
-            } else {
-                (address, None, None)
-            };
+            let (address, expected, selection, previous_address) =
+                if saved_copy.is_some() || saved_machine.is_some() {
+                    let app = app.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let catalog = app.state::<MachineCatalog>();
+                        if let Some(key) = saved_copy {
+                            let (saved, project) = catalog.saved_project(&key)?;
+                            Ok::<_, SshError>((
+                                saved.address.clone(),
+                                Some(saved.machine.id),
+                                Some(project),
+                                Some(saved.address),
+                            ))
+                        } else {
+                            let saved = catalog.saved_machine(saved_machine.ok_or_else(stale)?)?;
+                            let target = if change_address {
+                                address
+                            } else {
+                                saved.address.clone()
+                            };
+                            Ok((target, Some(saved.machine.id), None, Some(saved.address)))
+                        }
+                    })
+                    .await
+                    .map_err(SshError::catalog)??
+                } else {
+                    (address, None, None, None)
+                };
             if !client::valid_address(&address) {
                 return Err(SshError::new(
                     "SSH_INVALID_ADDRESS",
@@ -399,6 +435,9 @@ pub(crate) fn ssh_inspect_start(
                 selection,
                 recovery,
                 registry_only,
+                previous_address,
+                change_address,
+                machine_intent,
             )
             .await
         }
@@ -607,9 +646,10 @@ impl Session<'_> {
         &mut self,
         device: DeviceIdentity,
         expected: Option<Uuid>,
+        join_only: bool,
     ) -> Result<ChannelClient, ConnectError> {
         let mut command = self.client.command(self.address);
-        command.arg(bridge::command(false));
+        command.arg(bridge::command(join_only));
         self.authenticate(&mut command).map_err(ConnectError::Ssh)?;
         let attempts = self.app.state::<Attempts>();
         let tree = ProcessTree::spawn_without_terminal(&mut command)
@@ -635,6 +675,199 @@ impl Session<'_> {
     }
 }
 
+async fn machine_flow(
+    session: &mut Session<'_>,
+    machine: Uuid,
+    intent: super::machines::MachineIntent,
+    actions: &mut mpsc::Receiver<Action>,
+) -> Result<(), SshError> {
+    use super::machines::{self, MachineControlResult, MachineIntent, MachineReport, ModeOutcome};
+    use crate::runtime::remote::status::{ConnectionFailure, ConnectionPhase};
+    use svode_runtime::lifecycle::{RuntimeMode, StopOutcome};
+    let identity = session
+        .app
+        .state::<crate::runtime::identity::EmbeddedHost>()
+        .get()
+        .await
+        .map_err(SshError::catalog)?
+        .clone();
+    let device = DeviceIdentity {
+        id: identity.identity().owner().device_id,
+        name: identity.identity().machine.name.clone(),
+    };
+    loop {
+        // No installation, startup, or repair in the management preflight.
+        let status = session
+            .run(
+                &machines::service_command(machine, None, None)?,
+                &[],
+                MAX_OUTPUT,
+            )
+            .await?;
+        let service = machines::read_service_report(status, machine);
+        if service
+            .as_ref()
+            .is_err_and(|error| error.code == "SSH_MACHINE_CHANGED")
+        {
+            return Err(service.unwrap_err());
+        }
+        let mut report = service
+            .map(MachineReport::from_service)
+            .unwrap_or_else(|error| {
+                let mut report = MachineReport::blank(ConnectionPhase::Connecting);
+                report.diagnostic = Some(error.message);
+                report
+            });
+        let mut channel = None;
+        // The guarded report can prove a stopped runtime and its configured
+        // OS guarantees without ever starting it. Otherwise negotiate with
+        // the exact running instance through the existing join-only bridge.
+        if report.phase != ConnectionPhase::RuntimeStopped {
+            match session
+                .connect_bridge(device.clone(), Some(machine), true)
+                .await
+            {
+                Ok(client) => {
+                    if let Err(error) = report.observe(&client).await {
+                        report.diagnostic = Some(error.message);
+                        report.lifecycle = None;
+                    }
+                    channel = Some(client);
+                }
+                Err(error) => {
+                    let failure: ConnectionFailure = match error {
+                        ConnectError::Channel(error) => error.into(),
+                        ConnectError::Ssh(error) => bridge::classify_join_failure(error.message),
+                    };
+                    report.connection_failure(failure);
+                }
+            }
+        }
+        let mut inventory_changed = false;
+        loop {
+            if *session.cancel.borrow() {
+                return Ok(());
+            }
+            let view_id = Ulid::new().to_string();
+            session
+                .app
+                .state::<Attempts>()
+                .publish_view(session.owner, session.id, &view_id)?;
+            session
+                .events
+                .send(InspectionEvent::ManageMachine {
+                    view_id,
+                    report: Box::new(report.clone()),
+                    intent,
+                    inventory_changed,
+                })
+                .map_err(|_| stale())?;
+            let Some(action) = (tokio::select! {
+                action = actions.recv() => action,
+                _ = session.cancel.changed() => None,
+            }) else {
+                return Ok(());
+            };
+            if matches!(action, Action::Refresh) {
+                break;
+            }
+            // The local binding must still be the one this prompt authenticated.
+            if session
+                .app
+                .state::<MachineCatalog>()
+                .saved_machine(machine)?
+                .address
+                != session.address
+            {
+                return Err(stale());
+            }
+            match action {
+                Action::StopMachine { confirmation } if intent == MachineIntent::Stop => {
+                    let current = report
+                        .lifecycle
+                        .as_ref()
+                        .filter(|status| !status.stopping && status.confirmation == confirmation)
+                        .ok_or_else(stale)?;
+                    let client = channel
+                        .as_ref()
+                        .filter(|client| client.hello().instance_id == current.instance_id)
+                        .ok_or_else(stale)?;
+                    match machines::stop_runtime(client, Some(confirmation)).await? {
+                        StopOutcome::NeedsConfirmation { status } => {
+                            report.set_lifecycle(status);
+                            inventory_changed = true;
+                        }
+                        StopOutcome::Stopping => {
+                            session
+                                .events
+                                .send(InspectionEvent::MachineControlFinished {
+                                    result: MachineControlResult::StopRequested,
+                                })
+                                .map_err(|_| stale())?;
+                            return Ok(());
+                        }
+                    }
+                }
+                Action::SetMachineMode { mode, confirmation } if intent == MachineIntent::Mode => {
+                    let can_change = matches!(report.installation.as_ref(), Some(svode_install::host_inspection::HostInstallation::Installed { active, .. }) if active.kind == svode_install::host_inspection::RuntimeKind::Standalone)
+                        && (report.phase == ConnectionPhase::RuntimeStopped
+                            || (report.phase == ConnectionPhase::Connected
+                                && report.lifecycle.is_some()));
+                    if !can_change
+                        || report
+                            .service_enabled
+                            .is_none_or(|enabled| enabled == (mode == RuntimeMode::Permanent))
+                            && !report.cleanup_pending
+                    {
+                        return Err(stale());
+                    }
+                    if confirmation.as_deref()
+                        != report
+                            .lifecycle
+                            .as_ref()
+                            .map(|status| status.confirmation.as_str())
+                    {
+                        return Err(stale());
+                    }
+                    let output = session
+                        .run(
+                            &machines::service_command(
+                                machine,
+                                Some(mode),
+                                confirmation.as_deref(),
+                            )?,
+                            &[],
+                            MAX_OUTPUT,
+                        )
+                        .await
+                        .map_err(|error| SshError::new(
+                            "SSH_OUTCOME_UNKNOWN",
+                            format!("The mode change was not confirmed. Check machine status before trying again. {}", error.message)
+                        ))?;
+                    match machines::parse_mode_outcome(output, mode)? {
+                        ModeOutcome::NeedsConfirmation(status) => {
+                            // The service owner rejected this exact intent; the
+                            // updated inventory must be explicitly confirmed.
+                            report.set_lifecycle(status);
+                            inventory_changed = true;
+                        }
+                        ModeOutcome::Changed => {
+                            session
+                                .events
+                                .send(InspectionEvent::MachineControlFinished {
+                                    result: MachineControlResult::ModeChanged,
+                                })
+                                .map_err(|_| stale())?;
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => return Err(stale()),
+            }
+        }
+    }
+}
+
 async fn run_attempt(
     app: &AppHandle,
     owner: &str,
@@ -647,6 +880,9 @@ async fn run_attempt(
     selection: Option<ProjectAddress>,
     recovery: Option<Arc<RemoteProject>>,
     registry_only: bool,
+    previous_address: Option<String>,
+    change_address: bool,
+    machine_intent: Option<super::machines::MachineIntent>,
 ) -> Result<(), SshError> {
     let client = client::Client::new().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -673,6 +909,71 @@ async fn run_attempt(
     #[cfg(unix)]
     session.open_master().await?;
     let mut report = session.inspect().await?;
+    if let Some(intent) = machine_intent {
+        return machine_flow(
+            &mut session,
+            expected.ok_or_else(stale)?,
+            intent,
+            &mut actions,
+        )
+        .await;
+    }
+    if change_address {
+        let expected = expected.ok_or_else(stale)?;
+        let previous = previous_address.ok_or_else(stale)?;
+        // Unlike a normal explicit project opening this operation must not
+        // start an unverified runtime or offer installation on a new address.
+        // The guarded read-only service status also works for a stopped host.
+        let command = super::machines::service_command(expected, None, None)?;
+        let status = session.run(&command, &[], MAX_OUTPUT).await?;
+        let machine = match super::machines::read_service_report(status, expected) {
+            Ok(report) => report.machine,
+            Err(error) if error.code == "SSH_MACHINE_CHANGED" => return Err(error),
+            Err(_) => {
+                // Compatible legacy installations may not have the guarded
+                // status command. The join-only handshake still pins identity.
+                let identity = app
+                    .state::<crate::runtime::identity::EmbeddedHost>()
+                    .get()
+                    .await
+                    .map_err(SshError::catalog)?
+                    .clone();
+                let device = DeviceIdentity {
+                    id: identity.identity().owner().device_id,
+                    name: identity.identity().machine.name.clone(),
+                };
+                let channel = session
+                    .connect_bridge(device, Some(expected), true)
+                    .await
+                    .map_err(|error| match error {
+                        ConnectError::Ssh(error) => error,
+                        ConnectError::Channel(error) => SshError::channel(error),
+                    })?;
+                channel.hello().machine.clone()
+            }
+        };
+        if *session.cancel.borrow() {
+            return Ok(());
+        }
+        let handle = app.clone();
+        let replacement = address.to_owned();
+        tokio::task::spawn_blocking(move || {
+            handle
+                .state::<MachineCatalog>()
+                .refresh_machine(machine, &previous, replacement)
+        })
+        .await
+        .map_err(SshError::catalog)??;
+        app.state::<crate::runtime::RuntimeSignals>().publish(
+            &svode_runtime::signals::Signal::Project(
+                svode_runtime::signals::ProjectSignal::RegistryChanged(()),
+            ),
+        );
+        events
+            .send(InspectionEvent::Recovered)
+            .map_err(|_| stale())?;
+        return Ok(());
+    }
     let client_version = app.package_info().version.to_string();
     let mut notice = None;
     let mut change_attempted = false;
@@ -742,17 +1043,32 @@ async fn run_attempt(
                     name: identity.identity().machine.name.clone(),
                 };
                 let before = report.clone();
-                match session.connect_bridge(device.clone(), expected).await {
+                match session
+                    .connect_bridge(device.clone(), expected, false)
+                    .await
+                {
                     Ok(channel) => {
                         let machine = channel.hello().machine.clone();
                         let app = app.clone();
                         let addr = address.to_owned();
                         let persisted = machine.clone();
+                        let previous = previous_address.clone();
                         tokio::task::spawn_blocking(move || {
-                            app.state::<MachineCatalog>().save_machine(persisted, addr)
+                            let catalog = app.state::<MachineCatalog>();
+                            if let Some(previous) = previous {
+                                catalog.refresh_machine(persisted, &previous, addr)
+                            } else {
+                                catalog.save_machine(persisted, addr)
+                            }
                         })
                         .await
                         .map_err(SshError::catalog)??;
+                        // An authenticated, deliberate connect is the only
+                        // action that clears the local disconnect gate.
+                        session
+                            .app
+                            .state::<RemoteRoutes>()
+                            .resume_machine(machine.id);
                         return project_flow(
                             &mut session,
                             channel,
@@ -986,7 +1302,7 @@ async fn project_flow(
         let (key, prepared) = app.state::<RemoteRoutes>().prepare_authenticated_copy(
             address,
             channel,
-            bridge::reconnect_connector(session.address.to_owned(), device, machine.id),
+            bridge::reconnect_connector(session.app.clone(), device, machine.id),
         );
         session
             .events
@@ -1068,11 +1384,7 @@ async fn project_flow(
                         .prepare_authenticated_copy(
                             address,
                             channel,
-                            bridge::reconnect_connector(
-                                session.address.to_owned(),
-                                device,
-                                machine.id,
-                            ),
+                            bridge::reconnect_connector(session.app.clone(), device, machine.id),
                         );
                     session
                         .events
@@ -1220,15 +1532,15 @@ async fn read_work(
     Ok(Some(work))
 }
 
-struct CommandOutput {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(super) struct CommandOutput {
+    pub(super) status: std::process::ExitStatus,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
     write_result: std::io::Result<()>,
 }
 
 impl CommandOutput {
-    fn success(self) -> Result<Vec<u8>, SshError> {
+    pub(super) fn success(self) -> Result<Vec<u8>, SshError> {
         if !self.status.success() {
             let detail = String::from_utf8_lossy(&self.stderr).trim().to_owned();
             return Err(SshError::new(
@@ -1245,7 +1557,7 @@ impl CommandOutput {
     }
 }
 
-async fn collect_command(
+pub(super) async fn collect_command(
     tree: &mut ProcessTree,
     input: &[u8],
     limit: usize,

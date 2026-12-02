@@ -26,6 +26,7 @@ export function useSavedMachines() {
   return {
     machines,
     error,
+    revision,
     refresh: () => setRevision((current) => current + 1),
   };
 }

@@ -69,6 +69,8 @@ export async function emitNativeTestEvent<T>(
     name === "space:dirty" ||
     name === "space:synced" ||
     name === "projects:changed" ||
+    name === "projects:machine-unbound" ||
+    name === "projects:saved-copy-removed" ||
     name === "space:added" ||
     name === "space:removed" ||
     name === "space:status_changed" ||

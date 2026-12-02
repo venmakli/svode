@@ -87,6 +87,9 @@ pub enum ProjectSignal {
     RegistryChanged(()),
     #[serde(rename = "projects:saved-copy-removed")]
     SavedCopyRemoved { project_id: String },
+    /// Client-local removal of machine bindings, not deletion of host projects.
+    #[serde(rename = "projects:machine-unbound")]
+    MachineUnbound { project_ids: Vec<String> },
     #[serde(rename = "project:retired")]
     ProjectRetired { project_path: String },
     #[serde(rename = "spaces:list_changed")]
@@ -336,7 +339,9 @@ impl Signal {
             Self::Attachments { .. } => Capability::Attachments,
             Self::Routine { .. } => Capability::RoutineDefinitions,
             Self::Project(
-                ProjectSignal::RegistryChanged(_) | ProjectSignal::SavedCopyRemoved { .. },
+                ProjectSignal::RegistryChanged(_)
+                | ProjectSignal::SavedCopyRemoved { .. }
+                | ProjectSignal::MachineUnbound { .. },
             ) => Capability::Projects,
             Self::Project(_) => Capability::ProjectDetails,
             Self::DeviceAgents(_) => Capability::DeviceAgents,
@@ -388,9 +393,9 @@ impl Signal {
                 },
             },
             Self::Project(signal) => match signal {
-                ProjectSignal::RegistryChanged(()) | ProjectSignal::SavedCopyRemoved { .. } => {
-                    SignalTarget::Host
-                }
+                ProjectSignal::RegistryChanged(())
+                | ProjectSignal::SavedCopyRemoved { .. }
+                | ProjectSignal::MachineUnbound { .. } => SignalTarget::Host,
                 ProjectSignal::ProjectRetired { project_path }
                 | ProjectSignal::SpaceListChanged { project_path }
                 | ProjectSignal::SpaceAdded { project_path, .. }

@@ -1,22 +1,29 @@
 import { useState } from "react";
-import { Monitor, Server } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
 import { useSpaceActions, useSpace } from "@/features/space";
 import { AddMachineDialog } from "./add-machine-dialog";
-import { SettingsOwnerBlock } from "./settings-layout";
-import type { SshSavedMachine } from "../api/machine-api";
+import { MachineBlock } from "./machine-block";
+import type {
+  SshSavedMachine,
+  SshSavedTarget,
+  MachineIntent,
+} from "../api/machine-api";
 import { useSavedMachines } from "../hooks/use-saved-machines";
 
-export function MachinesSection() {
+export function MachinesSection({
+  focusMachineId,
+}: { focusMachineId?: string } = {}) {
   const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState<SshSavedMachine | null>(null);
+  const [selected, setSelected] = useState<{
+    machine: SshSavedMachine;
+    target?: SshSavedTarget;
+  } | null>(null);
   const { openRoot } = useSpaceActions();
   const loadRootSpaces = useSpace((state) => state.loadRootSpaces);
   const navigate = useNavigate();
-
-  const { machines, error, refresh } = useSavedMachines();
+  const { machines, error, refresh, revision } = useSavedMachines();
 
   async function openProject(key: string) {
     await loadRootSpaces();
@@ -29,49 +36,68 @@ export function MachinesSection() {
     setOpen(next);
     if (!next) {
       setSelected(null);
-      void refresh();
+      refresh();
     }
   }
+  function openSaved(machine: SshSavedMachine, target: SshSavedTarget) {
+    setSelected({ machine, target });
+    setOpen(true);
+  }
+  function connect(machine: SshSavedMachine) {
+    openSaved(machine, { savedMachine: machine.machine.id });
+  }
+  function editAddress(machine: SshSavedMachine) {
+    openSaved(machine, {
+      savedMachine: machine.machine.id,
+      changeAddress: true,
+    });
+  }
+  function manage(machine: SshSavedMachine, intent: MachineIntent) {
+    openSaved(machine, {
+      savedMachine: machine.machine.id,
+      machineIntent: intent,
+    });
+  }
 
+  function inspectUpdate(machine: SshSavedMachine) {
+    setSelected({ machine });
+    setOpen(true);
+  }
+
+  const handlers = {
+    onInspectUpdate: inspectUpdate,
+    onConnect: connect,
+    onEditAddress: editAddress,
+    onManage: manage,
+    onRefreshCatalog: refresh,
+  };
   return (
     <>
-      <SettingsOwnerBlock
-        title={m.settings_machines_this_computer()}
-        icon={<Monitor className="size-4" />}
-      />
+      <MachineBlock machine={null} catalogRevision={revision} {...handlers} />
       {machines.map((saved) => (
-        <SettingsOwnerBlock
-          key={saved.machine.id}
-          title={saved.machine.name}
-          icon={<Server className="size-4" />}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-sm text-muted-foreground wrap-break-word">
-              {saved.address}
-            </span>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setSelected(saved);
-                setOpen(true);
-              }}
-            >
-              {m.settings_machines_connect()}
-            </Button>
-          </div>
-        </SettingsOwnerBlock>
+        <MachineBlock
+          key={`${saved.machine.id}:${focusMachineId === saved.machine.id}`}
+          machine={saved}
+          focused={focusMachineId === saved.machine.id}
+          catalogRevision={revision}
+          {...handlers}
+        />
       ))}
       {error && (
         <div role="alert" className="text-destructive text-sm">
           {error}
-          <Button variant="ghost" onClick={() => void refresh()}>
+          <Button variant="ghost" onClick={refresh}>
             {m.app_retry()}
           </Button>
         </div>
       )}
       <div>
         <AddMachineDialog
-          key={selected?.machine.id ?? "new"}
+          key={
+            selected
+              ? `${selected.machine.machine.id}:${JSON.stringify(selected.target)}`
+              : "new"
+          }
           trigger={
             <Button onClick={() => setSelected(null)}>
               {m.settings_machines_add()}
@@ -79,8 +105,8 @@ export function MachinesSection() {
           }
           open={open}
           onOpenChange={changeOpen}
-          target={selected ? { savedMachine: selected.machine.id } : undefined}
-          targetAddress={selected?.address}
+          target={selected?.target}
+          targetAddress={selected?.machine.address}
           onProjectReady={openProject}
         />
       </div>

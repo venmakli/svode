@@ -10,6 +10,9 @@ export type ProjectConnectionPhase =
   | "needsLogin"
   | "hostUnavailable"
   | "runtimeStopped"
+  | "stopping"
+  | "disconnected"
+  | "machineRemoved"
   | "machineChanged"
   | "projectUnavailable"
   | "missingCapability"
@@ -19,6 +22,7 @@ export type ProjectConnectionPhase =
 export interface ProjectConnectionStatus {
   phase: ProjectConnectionPhase;
   machineName: string | null;
+  machineId?: string;
   diagnostic?: string | null;
   capabilities?: string[];
 }
@@ -34,5 +38,12 @@ export function retryProjectConnection(projectPath: string) {
   return invokeCommand<void>("runtime_request", {
     copySession: getActiveCopySession(),
     request: { type: "retry_project_connection", projectPath },
+  });
+}
+
+export function disconnectProjectConnection(projectPath: string) {
+  return invokeCommand<void>("runtime_request", {
+    copySession: getActiveCopySession(),
+    request: { type: "disconnect_project_connection", projectPath },
   });
 }

@@ -35,6 +35,13 @@ pub(crate) enum Action {
     ConfirmUpdate {
         confirmation: String,
     },
+    StopMachine {
+        confirmation: String,
+    },
+    SetMachineMode {
+        mode: svode_runtime::lifecycle::RuntimeMode,
+        confirmation: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

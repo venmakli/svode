@@ -103,6 +103,30 @@ impl RuntimeIdentity {
         )
     }
 
+    /// Observe the existing machine identity without initializing or changing
+    /// an installation. A copied identity file is not evidence of this machine.
+    pub fn read_machine(config_dir: &Path) -> Result<MachineIdentity, IdentityError> {
+        Self::read_machine_on(
+            config_dir,
+            platform::identity().map_err(IdentityError::Platform)?,
+        )
+    }
+
+    fn read_machine_on(
+        config_dir: &Path,
+        platform: PlatformIdentity,
+    ) -> Result<MachineIdentity, IdentityError> {
+        let stored: StoredIdentity =
+            serde_json::from_slice(&fs::read(config_dir.join(IDENTITY_FILE))?)?;
+        if stored.binding != binding(&platform) {
+            return Err(IdentityError::Changed);
+        }
+        Ok(MachineIdentity {
+            id: stored.machine_id,
+            name: platform.hostname,
+        })
+    }
+
     pub fn owner(&self) -> CallerIdentity {
         self.owner
     }
@@ -194,11 +218,7 @@ impl RuntimeIdentity {
     }
 
     fn load_on(config_dir: &Path, platform: PlatformIdentity) -> Result<Self, IdentityError> {
-        let mut fingerprint = Sha256::new();
-        fingerprint.update(b"app.svode.runtime.machine-account.v1");
-        fingerprint.update(platform.machine.as_bytes());
-        fingerprint.update(&platform.account);
-        let binding = format!("{:x}", fingerprint.finalize());
+        let binding = binding(&platform);
         let file = config_dir.join(IDENTITY_FILE);
 
         let _lock = lock(config_dir)?;
@@ -235,6 +255,14 @@ impl RuntimeIdentity {
             },
         })
     }
+}
+
+fn binding(platform: &PlatformIdentity) -> String {
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(b"app.svode.runtime.machine-account.v1");
+    fingerprint.update(platform.machine.as_bytes());
+    fingerprint.update(&platform.account);
+    format!("{:x}", fingerprint.finalize())
 }
 
 fn valid_label(value: &str) -> bool {
@@ -332,6 +360,27 @@ mod tests {
             Err(IdentityError::Json(_))
         ));
         assert_eq!(fs::read(file).unwrap(), b"{");
+    }
+
+    #[test]
+    fn observing_machine_identity_never_creates_or_rebinds_it() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path();
+        assert!(RuntimeIdentity::read_machine_on(path, platform(1, 1, "host")).is_err());
+        assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+        let host = RuntimeIdentity::load_on(path, platform(1, 1, "host")).unwrap();
+        let bytes = fs::read(path.join(IDENTITY_FILE)).unwrap();
+        assert_eq!(
+            RuntimeIdentity::read_machine_on(path, platform(1, 1, "renamed"))
+                .unwrap()
+                .id,
+            host.machine.id
+        );
+        assert!(matches!(
+            RuntimeIdentity::read_machine_on(path, platform(2, 1, "other")),
+            Err(IdentityError::Changed)
+        ));
+        assert_eq!(fs::read(path.join(IDENTITY_FILE)).unwrap(), bytes);
     }
 
     #[test]
