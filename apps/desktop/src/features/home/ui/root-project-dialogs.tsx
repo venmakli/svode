@@ -1,3 +1,4 @@
+import { AddMachineDialog } from "@/features/settings";
 import { CloneProjectDialog } from "./clone-project-dialog";
 import { CreateProjectDialog } from "./create-project-dialog";
 import {
@@ -11,6 +12,9 @@ import type {
 } from "../model/root-project";
 
 interface RootProjectDialogsProps {
+  remoteCopy?: string | null;
+  closeRemoteCopy?: () => void;
+  openPreparedRemoteCopy?: (key: string) => Promise<boolean>;
   cloneAuthChallenge: GitAuthChallenge | null;
   cloneAuthError: string | null;
   cloneAuthOpen: boolean;
@@ -28,6 +32,9 @@ interface RootProjectDialogsProps {
 }
 
 export function RootProjectDialogs({
+  remoteCopy,
+  closeRemoteCopy,
+  openPreparedRemoteCopy,
   cloneAuthChallenge,
   cloneAuthError,
   cloneAuthOpen,
@@ -43,6 +50,17 @@ export function RootProjectDialogs({
 }: RootProjectDialogsProps) {
   return (
     <>
+      {remoteCopy && (
+        <AddMachineDialog
+          key={remoteCopy}
+          open
+          target={{ savedCopy: remoteCopy }}
+          onOpenChange={(open) => {
+            if (!open) closeRemoteCopy?.();
+          }}
+          onProjectReady={openPreparedRemoteCopy}
+        />
+      )}
       <CreateProjectDialog
         open={createOpen}
         onOpenChange={onCreateOpenChange}

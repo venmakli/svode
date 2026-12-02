@@ -18,7 +18,13 @@ export function useRootProjectWorkflow({
   const { loadRootSpaces, explicitHome } = useSpace();
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [cloneDialogOpen, setCloneDialogOpen] = useState(false);
-  const { openLastProject, openProject } = useRootProjectNavigation({
+  const {
+    openLastProject,
+    openProject,
+    remoteCopy,
+    closeRemoteCopy,
+    openPreparedRemoteCopy,
+  } = useRootProjectNavigation({
     beforeRootOpen,
     onRootOpened,
   });
@@ -58,6 +64,9 @@ export function useRootProjectWorkflow({
     handleOpenProjectFolder,
     initializeHome,
     openProject,
+    remoteCopy,
+    closeRemoteCopy,
+    openPreparedRemoteCopy,
     saveCloneAuthAndRetry: cloneProject.saveAuthAndRetry,
     setCloneAuthOpen: cloneProject.setAuthDialogOpen,
     setCloneDialogOpen,

@@ -19,6 +19,9 @@ import {
 } from "../hooks/use-ssh-inspection";
 import { MachineInspectionResult } from "./machine-inspection-result";
 import { MachineInstallConsent } from "./machine-install-consent";
+import { MachineOwnerProfile } from "./machine-owner-profile";
+import { MachineProjectSelection } from "./machine-project-selection";
+import type { SshSavedTarget } from "../api/machine-api";
 import { MachineUpdateWork } from "./machine-update-work";
 
 function SshPrompt({
@@ -98,12 +101,41 @@ export function AddMachineDialog({
   trigger,
   open,
   onOpenChange,
+  target,
+  targetAddress,
+  onProjectReady,
 }: {
-  trigger: ReactNode;
+  trigger?: ReactNode;
+  target?: SshSavedTarget;
+  targetAddress?: string;
+  onProjectReady?: (key: string) => Promise<boolean>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
   const flow = useSshInspection();
+
+  const started = useRef(false);
+  const opened = useRef<string | null>(null);
+  const { start, reset, step } = flow;
+  useEffect(() => {
+    if (open && target && !started.current) {
+      started.current = true;
+      void start(target);
+    }
+    if (!open) {
+      started.current = false;
+      opened.current = null;
+    }
+  }, [open, target, start]);
+
+  useEffect(() => {
+    if (step.kind !== "project_ready" || opened.current === step.key) return;
+    opened.current = step.key;
+    void onProjectReady?.(step.key).then(() => {
+      reset();
+      onOpenChange(false);
+    });
+  }, [step, onProjectReady, onOpenChange, reset]);
 
   function changeOpen(next: boolean) {
     if (!next) flow.reset();
@@ -121,7 +153,7 @@ export function AddMachineDialog({
   const result = inspected && (
     <>
       <MachineInspectionResult
-        address={flow.address}
+        address={targetAddress ?? flow.address}
         report={inspected.report}
         supported={inspected.supported}
         changeAttempted={inspected.changeAttempted}
@@ -140,10 +172,12 @@ export function AddMachineDialog({
 
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
-      <DialogTrigger asChild>{trigger}</DialogTrigger>
+      {trigger && <DialogTrigger asChild>{trigger}</DialogTrigger>}
       <DialogContent className="sm:max-w-[440px] max-h-[calc(100%-2rem)] flex flex-col">
         <DialogHeader>
-          <DialogTitle>{m.settings_machines_add()}</DialogTitle>
+          <DialogTitle>
+            {target ? m.settings_machines_connect() : m.settings_machines_add()}
+          </DialogTitle>
           <DialogDescription>
             {m.settings_machines_inspection_description()}
           </DialogDescription>
@@ -152,7 +186,7 @@ export function AddMachineDialog({
           <form
             onSubmit={(event) => {
               event.preventDefault();
-              void flow.start();
+              void flow.start(target);
             }}
             className="flex min-h-0 flex-col gap-4"
           >
@@ -162,7 +196,8 @@ export function AddMachineDialog({
               </Label>
               <Input
                 id="ssh-address"
-                value={flow.address}
+                value={targetAddress ?? flow.address}
+                readOnly={!!target}
                 onChange={(event) => flow.setAddress(event.target.value)}
                 placeholder="user@host"
                 autoFocus
@@ -176,13 +211,17 @@ export function AddMachineDialog({
                     ? m.settings_machines_no_ssh()
                     : flow.step.code === "SSH_INVALID_ADDRESS"
                       ? m.settings_machines_invalid_address()
-                      : flow.step.message}
+                      : flow.step.code === "SSH_CLIENT_TOO_OLD"
+                        ? m.runtime_connection_update_client()
+                        : flow.step.code === "SSH_MACHINE_CHANGED"
+                          ? m.settings_machines_changed()
+                          : flow.step.message}
                 </p>
               )}
             </div>
             <DialogFooter>
               {cancelItem}
-              <Button type="submit" disabled={!flow.address.trim()}>
+              <Button type="submit" disabled={!target && !flow.address.trim()}>
                 {flow.step.kind === "failed"
                   ? m.app_retry()
                   : m.settings_machines_connect()}
@@ -198,10 +237,24 @@ export function AddMachineDialog({
               <LoaderCircle className="size-4 shrink-0 animate-spin" />
               <span className="wrap-break-word">
                 {flow.step.action === "install"
-                  ? m.settings_machines_installing({ address: flow.address })
-                  : flow.step.action === "confirm_update"
-                    ? m.settings_machines_updating({ address: flow.address })
-                    : m.settings_machines_checking({ address: flow.address })}
+                  ? m.settings_machines_installing({
+                      address: targetAddress ?? flow.address,
+                    })
+                  : flow.step.action === "connect"
+                    ? m.settings_machines_starting({
+                        address: targetAddress ?? flow.address,
+                      })
+                    : flow.step.action === "confirm_update"
+                      ? m.settings_machines_updating({
+                          address: targetAddress ?? flow.address,
+                        })
+                      : flow.step.action === "confirm_profile"
+                        ? m.settings_machines_confirming_profile()
+                        : flow.step.action === "select_project"
+                          ? m.settings_machines_selecting_project()
+                          : m.settings_machines_checking({
+                              address: targetAddress ?? flow.address,
+                            })}
               </span>
             </div>
             {flow.step.action === "install" ||
@@ -224,10 +277,32 @@ export function AddMachineDialog({
           <SshPrompt
             key={flow.step.id}
             prompt={flow.step}
-            address={flow.address}
+            address={targetAddress ?? flow.address}
             onAnswer={(id, reply) => void flow.answer(id, reply)}
             onCancel={close}
           />
+        ) : flow.step.kind === "profile" ? (
+          <MachineOwnerProfile
+            key={flow.step.viewId}
+            machine={flow.step.machine.name}
+            proposed={flow.step.proposed}
+            notice={flow.step.notice}
+            onConfirm={(profile) =>
+              void flow.action({ kind: "confirm_profile", profile })
+            }
+            onCancel={close}
+          />
+        ) : flow.step.kind === "projects" ? (
+          <MachineProjectSelection
+            key={flow.step.viewId}
+            step={flow.step}
+            onOpenProject={(selection) =>
+              void flow.action({ kind: "select_project", selection })
+            }
+            onClose={close}
+          />
+        ) : flow.step.kind === "project_ready" ? (
+          <p role="status">{m.settings_machines_open_project()}</p>
         ) : flow.step.offer ? (
           <MachineInstallConsent
             key={flow.step.viewId}
@@ -250,6 +325,11 @@ export function AddMachineDialog({
               void flow.action({ kind: "confirm_update", confirmation })
             }
             onClose={close}
+            onConnect={
+              flow.step.canConnect
+                ? () => void flow.action({ kind: "connect" })
+                : undefined
+            }
           >
             {result}
           </MachineUpdateWork>
@@ -257,11 +337,19 @@ export function AddMachineDialog({
           <>
             <div className="min-h-0 overflow-y-auto grid gap-4">{result}</div>
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={flow.edit}>
-                {m.settings_machines_change_address()}
-              </Button>
-              {flow.step.report.installation.state === "unknown" &&
-              flow.step.supported ? (
+              {target ? (
+                cancelItem
+              ) : (
+                <Button type="button" variant="outline" onClick={flow.edit}>
+                  {m.settings_machines_change_address()}
+                </Button>
+              )}
+              {flow.step.canConnect ? (
+                <Button onClick={() => void flow.action({ kind: "connect" })}>
+                  {m.settings_machines_connect()}
+                </Button>
+              ) : flow.step.report.installation.state === "unknown" &&
+                flow.step.supported ? (
                 <Button
                   type="button"
                   onClick={() => void flow.action({ kind: "refresh" })}

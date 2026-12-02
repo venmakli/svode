@@ -5296,6 +5296,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "url",
+ "uuid",
  "webview2-com",
  "which",
  "windows",

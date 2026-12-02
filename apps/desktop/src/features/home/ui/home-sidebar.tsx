@@ -139,6 +139,9 @@ export function HomeSidebar({
       <SidebarFooter>{userMenu}</SidebarFooter>
 
       <RootProjectDialogs
+        remoteCopy={workflow.remoteCopy}
+        closeRemoteCopy={workflow.closeRemoteCopy}
+        openPreparedRemoteCopy={workflow.openPreparedRemoteCopy}
         cloneAuthChallenge={workflow.cloneAuthChallenge}
         cloneAuthError={workflow.cloneAuthError}
         cloneAuthOpen={workflow.cloneAuthOpen}

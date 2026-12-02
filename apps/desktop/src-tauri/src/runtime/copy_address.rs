@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use svode_runtime::Address;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_runtime::identity::ProjectAddress;
 
 const PREFIX: &str = "svode-remote:";
@@ -11,15 +10,13 @@ pub(crate) fn is_remote_key(value: &str) -> bool {
     value.starts_with(PREFIX)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn project_key(address: &ProjectAddress) -> String {
+pub(crate) fn project_key(address: &ProjectAddress) -> String {
     format!(
         "{PREFIX}{}",
         serde_json::json!([address.machine_id, address.project_id])
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn space_key(address: &ProjectAddress, space_id: &str) -> String {
     format!(
         "{PREFIX}{}",
@@ -27,7 +24,6 @@ pub(super) fn space_key(address: &ProjectAddress, space_id: &str) -> String {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn related_key(address: &ProjectAddress, kind: &str, id: &str) -> String {
     format!(
         "{PREFIX}{}",
@@ -74,8 +70,10 @@ pub(crate) fn has_remote_path_argument(value: &Value) -> bool {
 pub(crate) fn reject_native_call(command: &str, args: &Value) -> bool {
     // The first resolves addresses in the runtime registry. The second merely
     // forwards an action to an already bound window.
-    !matches!(command, "runtime_request" | "send_project_window_request")
-        && has_remote_path_argument(args)
+    !matches!(
+        command,
+        "runtime_request" | "send_project_window_request" | "open_project_window"
+    ) && has_remote_path_argument(args)
 }
 
 #[cfg(test)]
@@ -86,7 +84,7 @@ fn remote_paths_are_denied_for_native_disk_commands_but_not_window_forwarding() 
         "path_exists",
         &serde_json::json!({"path": key})
     ));
-    assert!(reject_native_call(
+    assert!(!reject_native_call(
         "open_project_window",
         &serde_json::json!({"projectId": key})
     ));

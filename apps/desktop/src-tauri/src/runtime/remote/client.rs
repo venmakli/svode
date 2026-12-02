@@ -8,10 +8,14 @@ use serde_json::{Map, Value, json};
 use svode_agents::identity::SessionKey;
 use svode_core::space_config::SpaceConfig;
 use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, OperationKey, OperationOutcome,
-    RequestAddress, SUPPORTED_GENERATIONS,
+    ChannelClient, ChannelError, OperationKey, OperationOutcome, RequestAddress,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_runtime::local::{OwnerIdentity, Placement};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+type OwnerIdentity = ();
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use svode_runtime::channel::{ClientClass, ClientHello, SUPPORTED_GENERATIONS};
 use svode_runtime::stream::Stream;
 use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, RuntimeError, Scope};
 
@@ -23,6 +27,7 @@ use super::{
 };
 use crate::runtime::copy_address::{related_key, space_key};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(3);
@@ -37,6 +42,7 @@ impl RemoteProject {
         decode(config).map_err(remote_open_error)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn owner(&self) -> Result<OwnerIdentity, RuntimeError> {
         let ProjectPlacement::Local {
             canonical, owner, ..
@@ -91,11 +97,15 @@ impl RemoteProject {
             .await
             .map_err(channel_error)?;
         self.install_spaces(&mut spaces)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(owner) = owner
             && self.owner().await? != owner
         {
             return Err(RuntimeError::RuntimeRestarted);
         }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = owner;
 
         for (target, capability) in state.scopes.values() {
             let result = client
@@ -142,11 +152,14 @@ impl RemoteProject {
         &self,
         expected: Option<OwnerIdentity>,
     ) -> Result<(ChannelClient, Option<OwnerIdentity>), RuntimeError> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = expected;
         let (client, owner) = match &self.placement {
             ProjectPlacement::External { connector, .. } => (
                 (connector)().await.map_err(external_channel_open_error)?,
                 None,
             ),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             ProjectPlacement::Local { identity, .. } => {
                 let owner = self.owner().await?;
                 if expected.is_some_and(|expected| expected != owner) {

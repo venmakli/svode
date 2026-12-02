@@ -529,10 +529,7 @@ async function enterRoot(
       remote || store.getState().rootsLoaded
         ? store.getState().rootSpaces
         : await store.getState().loadRootSpaces();
-    const snapshots = upsertSpaceSnapshot(
-      projects.filter((entry) => !isRemoteCopyKey(entry.path)),
-      project,
-    );
+    const snapshots = upsertSpaceSnapshot(projects, project);
     setActiveCopySession(result.copySession);
     const leaveHome = records ? { explicitHome: false } : {};
     if (store.getState().activeRootId === id) {

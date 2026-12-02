@@ -118,8 +118,10 @@ pub fn run() {
                 app.path().app_config_dir()?,
             ));
             runtime::identity::EmbeddedHost::prepare(app.handle());
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             app.manage(runtime::remote::RemoteRoutes::default());
+            app.manage(ssh::catalog::MachineCatalog::new(
+                &app.path().app_config_dir()?,
+            ));
             let projects = project_runtime::ProjectRuntimeState::default();
             let runtime = projects.runtime();
             app.manage(Arc::new(routines::RoutineStoreState::from_runtime(
@@ -192,6 +194,7 @@ pub fn run() {
         .invoke_handler(commands::ordered::ordered_handler![
             runtime::runtime_request,
             ssh::inspection::ssh_inspect_start,
+            ssh::catalog::ssh_saved_machines,
             ssh::inspection::ssh_inspect_action,
             ssh::inspection::ssh_inspect_answer,
             ssh::inspection::ssh_inspect_cancel,

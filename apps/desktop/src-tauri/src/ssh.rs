@@ -1,6 +1,8 @@
 //! Desktop-side SSH connection and standalone runtime archive delivery.
 
 mod askpass;
+mod bridge;
+pub(crate) mod catalog;
 mod client;
 pub(crate) mod inspection;
 mod installation;

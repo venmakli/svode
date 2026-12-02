@@ -48,7 +48,6 @@ mod window_connection;
 
 use window_connection::DesktopRequest;
 pub(crate) mod identity;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod remote;
 
 pub(crate) struct LocalRuntime<'a> {
@@ -313,8 +312,6 @@ pub(crate) async fn runtime_request(
     connection_id: Option<u64>,
     copy_session: Option<u64>,
 ) -> Result<Response, RuntimeError> {
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = copy_session;
     let app = webview.app_handle();
     let label = webview.label();
     let window = webview.window();
@@ -333,20 +330,14 @@ pub(crate) async fn runtime_request(
                 && let Some(key) = params.get("id").and_then(serde_json::Value::as_str)
                 && copy_address::is_remote_key(key)
             {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                {
-                    let opened = remote::copy::open_copy(app, window_label, key).await?;
-                    let json = serde_json::to_string(&opened).map_err(|error| {
-                        RuntimeError::ResponseEncoding {
-                            message: error.to_string(),
-                        }
-                    })?;
-                    return Ok(Response::new(InvokeResponseBody::Json(json)));
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                return Err(RuntimeError::CapabilityUnavailable);
+                let opened = remote::copy::open_copy(app, window_label, key).await?;
+                let json = serde_json::to_string(&opened).map_err(|error| {
+                    RuntimeError::ResponseEncoding {
+                        message: error.to_string(),
+                    }
+                })?;
+                return Ok(Response::new(InvokeResponseBody::Json(json)));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if matches!(operation.as_str(), "open_project" | "activate_home_project") {
                 app.state::<remote::RemoteRoutes>()
                     .cancel_copy_opening(window_label);
@@ -355,7 +346,6 @@ pub(crate) async fn runtime_request(
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(remote) = remote_call_route(app, window_label, &operation, &params)? {
                 if copy_session.is_some() && copy_session != remote.copy_session() {
                     return Err(RuntimeError::RuntimeRestarted);
@@ -404,7 +394,6 @@ pub(crate) async fn runtime_request(
             let subscriber = connection_id
                 .and_then(|id| signals.subscriber(label, id))
                 .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(remote) = app
                 .state::<remote::RemoteRoutes>()
                 .window(window_label)
@@ -416,7 +405,6 @@ pub(crate) async fn runtime_request(
                 remote.set_interest(scope, enabled).await?;
                 return Ok(Response::new(InvokeResponseBody::Json("null".into())));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if app
                 .state::<remote::RemoteRoutes>()
                 .separate_address(&scope.address())
@@ -455,7 +443,6 @@ pub(crate) async fn runtime_request(
     Ok(Response::new(InvokeResponseBody::Json(body)))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remote_call_route(
     app: &AppHandle,
     window: &str,
@@ -473,7 +460,6 @@ fn remote_call_route(
 pub(crate) struct RuntimeSignals {
     subscriptions: SignalSubscriptions,
     git_transfers: svode_runtime::git::service::GitTransfers,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     channels: std::sync::Mutex<
         std::collections::HashMap<String, Channel<tauri::ipc::InvokeResponseBody>>,
     >,
@@ -484,13 +470,11 @@ impl RuntimeSignals {
         Self {
             subscriptions: Default::default(),
             git_transfers,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             channels: Default::default(),
         }
     }
 
     fn connect(&self, label: &str, channel: Channel<InvokeResponseBody>) -> u64 {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.channels
             .lock()
             .unwrap()
@@ -513,7 +497,6 @@ impl RuntimeSignals {
         self.subscriptions.subscriber(label, id)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn deliver_remote(&self, label: &str, signal: serde_json::Value) {
         let channel = self.channels.lock().unwrap().get(label).cloned();
         if let Some(channel) = channel {
@@ -522,7 +505,6 @@ impl RuntimeSignals {
     }
 
     pub(crate) fn release(&self, label: &str) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.channels.lock().unwrap().remove(label);
         let executor = tauri::async_runtime::handle();
         self.release_transfers(self.subscriptions.disconnect(executor.inner(), label));

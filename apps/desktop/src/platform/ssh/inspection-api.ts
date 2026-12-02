@@ -63,13 +63,27 @@ export type SshUpdateWorkDto = {
   updateConfirmation: string | null;
 };
 
+export type SshMachineIdentity = { id: string; name: string };
+export type SshSavedMachine = { machine: SshMachineIdentity; address: string };
+export type SshProjectAddress = { machineId: string; projectId: string };
+export type SshKnownProject = { address: SshProjectAddress; path: string };
+export type SshParticipantProfile = { name: string; email: string };
+export type SshProjectSelection =
+  | { kind: "registered"; address: SshProjectAddress }
+  | { kind: "path"; path: string };
+
 export type SshInspectionAction =
   | { kind: "refresh" }
+  | { kind: "connect" }
+  | { kind: "confirm_profile"; profile: SshParticipantProfile }
+  | { kind: "select_project"; selection: SshProjectSelection }
+  | { kind: "list_projects" }
   | { kind: "install"; archive: string }
   | { kind: "update_status" }
   | { kind: "confirm_update"; confirmation: string };
 
 export type SshInspectionEventDto =
+  | { kind: "connecting"; address: string }
   | { kind: "prompt"; id: string; promptKind: SshPromptKind; text: string }
   | {
       kind: "inspected";
@@ -79,23 +93,47 @@ export type SshInspectionEventDto =
       clientVersion: string;
       clientTooOld: boolean;
       pendingUpdate: boolean;
+      canConnect: boolean;
       offer: SshInstallOffer | null;
       notice: string | null;
       changeAttempted: boolean;
       update: SshUpdateWorkDto | null;
     }
+  | {
+      kind: "profile";
+      machine: SshMachineIdentity;
+      proposed: SshParticipantProfile;
+      viewId: string;
+      notice: string | null;
+    }
+  | {
+      kind: "projects";
+      machine: SshMachineIdentity;
+      projects: SshKnownProject[];
+      viewId: string;
+      notice: string | null;
+    }
+  | { kind: "project_ready"; key: string }
   | { kind: "failed"; code: string; message: string };
+
+export type SshSavedTarget = { savedCopy: string } | { savedMachine: string };
+
+export function listSavedMachines() {
+  return invokeCommand<SshSavedMachine[]>("ssh_saved_machines");
+}
 
 export function startSshInspection(
   attemptId: string,
   address: string,
   onEvent: (event: SshInspectionEventDto) => void,
+  target?: SshSavedTarget,
 ) {
   const events = new NativeChannel<SshInspectionEventDto>(onEvent);
   return invokeCommand<void>("ssh_inspect_start", {
     attemptId,
     address,
     events,
+    ...target,
   });
 }
 

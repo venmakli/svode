@@ -6,12 +6,13 @@ import {
   startSshInspection,
   type SshInspectionEventDto,
   type SshInspectionAction,
+  type SshSavedTarget,
 } from "../api/machine-api";
 
 export type SshInspectionStep =
   | { kind: "address" }
   | { kind: "checking"; action?: SshInspectionAction["kind"] }
-  | SshInspectionEventDto;
+  | Exclude<SshInspectionEventDto, { kind: "connecting" }>;
 
 function failure(
   error: unknown,
@@ -56,28 +57,41 @@ export function useSshInspection() {
     setStep({ kind: "address" });
   }, [cancel]);
 
-  async function start() {
-    const destination = address.trim();
-    if (!destination) return;
-    cancel();
-    setAddress(destination);
-    const id = crypto.randomUUID();
-    attempt.current = id;
-    setStep({ kind: "checking" });
-    try {
-      await startSshInspection(id, destination, (event) => {
-        if (attempt.current !== id) return;
-        if (event.kind === "failed") attempt.current = null;
-        if (event.kind === "inspected") pendingAction.current = undefined;
-        setStep(event);
-      });
-    } catch (error) {
-      if (attempt.current === id) {
-        cancel();
-        setStep(failure(error));
+  const start = useCallback(
+    async (target?: SshSavedTarget) => {
+      const destination = address.trim();
+      if (!destination && !target) return;
+      cancel();
+      setAddress(destination);
+      const id = crypto.randomUUID();
+      attempt.current = id;
+      setStep({ kind: "checking" });
+      try {
+        await startSshInspection(
+          id,
+          destination,
+          (event) => {
+            if (attempt.current !== id) return;
+            if (event.kind === "connecting") {
+              setAddress(event.address);
+              setStep({ kind: "checking" });
+              return;
+            }
+            if (event.kind === "failed") attempt.current = null;
+            if ("viewId" in event) pendingAction.current = undefined;
+            setStep(event);
+          },
+          target,
+        );
+      } catch (error) {
+        if (attempt.current === id) {
+          cancel();
+          setStep(failure(error));
+        }
       }
-    }
-  }
+    },
+    [address, cancel],
+  );
 
   async function answer(promptId: string, response: string) {
     const id = attempt.current;
@@ -95,7 +109,7 @@ export function useSshInspection() {
 
   async function action(request: SshInspectionAction) {
     const id = attempt.current;
-    if (!id || step.kind !== "inspected" || pendingAction.current !== undefined)
+    if (!id || !("viewId" in step) || pendingAction.current !== undefined)
       return;
     pendingAction.current = request.kind;
     setStep({ kind: "checking", action: request.kind });

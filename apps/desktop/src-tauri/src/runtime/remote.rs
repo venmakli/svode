@@ -1,16 +1,22 @@
 //! A project window that uses this installation's separately served runtime.
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use svode_agents::identity::SessionKey;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_core::project::registry::RegistryEntry;
 use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
-use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::identity::ProjectAddress;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use svode_runtime::identity::RuntimeHost;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_runtime::local::{LocalError, LocalOwner, Placement};
 use svode_runtime::projects::SpaceInfo;
 use svode_runtime::signals::SignalScope;
@@ -20,17 +26,19 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::AppError;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::project_runtime::ProjectClaim;
 
 use super::copy_address::{
     has_remote_path_argument, is_remote_address, is_remote_key, project_key, space_key,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::identity::EmbeddedHost;
 use copy::CopySource;
 
 mod activity;
 mod client;
-pub(super) mod copy;
+pub(crate) mod copy;
 mod signals;
 mod status;
 
@@ -90,6 +98,7 @@ impl RemoteRoutes {
             .any(|(root, canonical)| path.starts_with(root) || path.starts_with(canonical))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn remember(&self, path: &Path, canonical: &Path) {
         self.separate
             .lock()
@@ -97,6 +106,7 @@ impl RemoteRoutes {
             .insert(path.to_owned(), canonical.to_owned());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn explicit_embedded(&self, path: &Path) {
         self.separate
             .lock()
@@ -197,12 +207,14 @@ impl RemoteRoutes {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) enum Opening {
     Embedded(ProjectClaim),
     Remote(Arc<RemoteProject>),
 }
 
 /// Acquire the embedded claim or authenticate the owner that refused it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn open(app: &AppHandle, entry: &RegistryEntry) -> Result<Opening, AppError> {
     let embedded = app.state::<EmbeddedHost>();
     let identity = embedded.get().await?.clone();
@@ -210,6 +222,7 @@ pub(crate) async fn open(app: &AppHandle, entry: &RegistryEntry) -> Result<Openi
     open_with_owner(identity, owner, entry, Some(&app.state::<RemoteRoutes>())).await
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn open_with_owner(
     identity: Arc<RuntimeHost>,
     owner: LocalOwner,
@@ -243,6 +256,7 @@ async fn open_with_owner(
 }
 
 /// Opening a known folder must follow the same placement before scaffold or Git repair.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn existing_folder(
     app: &AppHandle,
     path: &Path,
@@ -292,6 +306,7 @@ struct Connected {
 static NEXT_COPY_SESSION: AtomicU64 = AtomicU64::new(1);
 
 enum ProjectPlacement {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Local {
         canonical: PathBuf,
         identity: Arc<RuntimeHost>,
@@ -315,6 +330,7 @@ pub(crate) struct RemoteProject {
 }
 
 impl RemoteProject {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn new(
         identity: Arc<RuntimeHost>,
         owner: LocalOwner,
@@ -359,6 +375,7 @@ impl RemoteProject {
     pub(in crate::runtime) fn copy_session(&self) -> Option<u64> {
         match &self.placement {
             ProjectPlacement::External { session, .. } => Some(*session),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             ProjectPlacement::Local { .. } => None,
         }
     }
@@ -384,6 +401,7 @@ impl RemoteProject {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path, RuntimeError> {
         let ProjectPlacement::Local { canonical, .. } = &self.placement else {
             return Err(RuntimeError::AddressDenied);
@@ -396,6 +414,11 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         Ok(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn relative<'a>(&self, _path: &'a Path) -> Result<&'a Path, RuntimeError> {
+        Err(RuntimeError::AddressDenied)
     }
 
     fn contains(&self, path: &Path) -> bool {
@@ -555,5 +578,5 @@ fn external_channel_open_error(error: ChannelError) -> RuntimeError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;

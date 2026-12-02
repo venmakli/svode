@@ -20,9 +20,21 @@ const STATUS_MARKER: &[u8] = b"SVODE-UPDATE-STATUS-1\n";
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Action {
     Refresh,
-    Install { archive: PathBuf },
+    Connect,
+    ConfirmProfile {
+        profile: svode_core::runtime::identity::ParticipantProfile,
+    },
+    SelectProject {
+        selection: svode_runtime::project_open::ProjectSelection,
+    },
+    ListProjects,
+    Install {
+        archive: PathBuf,
+    },
     UpdateStatus,
-    ConfirmUpdate { confirmation: String },
+    ConfirmUpdate {
+        confirmation: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +48,28 @@ pub(crate) struct UpdateWork {
 pub(super) fn offer(report: &HostInspection, version: &str) -> Option<InstallOffer> {
     supported_target(report)?;
     install_offer(report, version)
+}
+
+pub(super) fn has_bridge(report: &HostInspection) -> bool {
+    matches!(&report.installation, HostInstallation::Installed { active, .. } if active.ssh_bridge)
+}
+
+pub(super) fn desktop_owned(report: &HostInspection) -> bool {
+    matches!(&report.installation, HostInstallation::Installed { active, .. } if active.kind == RuntimeKind::Desktop)
+}
+
+pub(super) fn can_upgrade(report: &HostInspection, version: &str) -> bool {
+    supported_target(report).is_some()
+        && svode_install::host_inspection::negotiated_upgrade_offer(report, version).is_some()
+}
+
+pub(super) fn host_too_old(error: &svode_runtime::channel::ChannelError) -> bool {
+    use svode_runtime::channel::{ChannelError, Rejection};
+    matches!(error, ChannelError::Rejected(Rejection::IncompatibleGenerations { client, runtime }) if runtime.max < client.min)
+        || matches!(
+            error,
+            ChannelError::Rejected(Rejection::OwnerIdentityUnavailable)
+        )
 }
 
 pub(super) fn pending_standalone(report: &HostInspection) -> bool {

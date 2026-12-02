@@ -81,10 +81,6 @@ impl RemoteRoutes {
     }
 
     /// Registers a transport obtained by opening a copy on an authenticated host.
-    #[allow(
-        dead_code,
-        reason = "SSH project selection supplies this connector in 3.4d"
-    )]
     pub(crate) fn prepare_copy(&self, address: ProjectAddress, connect: CopyConnector) -> String {
         let key = project_key(&address);
         self.copies
@@ -92,6 +88,35 @@ impl RemoteRoutes {
             .unwrap()
             .insert(key.clone(), CopySource { address, connect });
         key
+    }
+
+    /// A live authenticated channel is handed over once. The dialog keeps a
+    /// lease on an unconsumed channel and releases it on cancel or timeout.
+    /// 3.4e supplies the persistent reconnect strategy.
+    pub(crate) fn prepare_authenticated_copy(
+        &self,
+        address: ProjectAddress,
+        channel: ChannelClient,
+    ) -> (String, PreparedCopy) {
+        let ready = Arc::new(PreparedState {
+            channel: std::sync::Mutex::new(Some(channel)),
+            taken: tokio::sync::Notify::new(),
+        });
+        let source = ready.clone();
+        let key = self.prepare_copy(
+            address,
+            Arc::new(move || {
+                let result = source
+                    .channel
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or(ChannelError::Closed);
+                source.taken.notify_one();
+                Box::pin(std::future::ready(result))
+            }),
+        );
+        (key, PreparedCopy(ready))
     }
 
     pub(super) fn project_copy(&self, key: &str) -> Result<Arc<RemoteProject>, RuntimeError> {
@@ -102,6 +127,25 @@ impl RemoteRoutes {
             .cloned()
             .map(|source| Arc::new(RemoteProject::external(source)))
             .ok_or(RuntimeError::AddressDenied)
+    }
+}
+
+struct PreparedState {
+    channel: std::sync::Mutex<Option<ChannelClient>>,
+    taken: tokio::sync::Notify,
+}
+
+pub(crate) struct PreparedCopy(Arc<PreparedState>);
+
+impl PreparedCopy {
+    pub(crate) async fn taken(&self) {
+        self.0.taken.notified().await;
+    }
+}
+
+impl Drop for PreparedCopy {
+    fn drop(&mut self) {
+        self.0.channel.lock().unwrap().take();
     }
 }
 
@@ -135,23 +179,7 @@ pub(in crate::runtime) async fn open_copy(
     let config = route.config().await;
     routes.finish_copy_opening(label, attempt, || {
         let config = config?;
-        let project = SpaceInfo {
-            id: key.to_owned(),
-            name: config.name.clone(),
-            icon: config.icon.clone(),
-            description: config.description.clone(),
-            path: key.to_owned(),
-            has_spaces: config
-                .spaces
-                .as_ref()
-                .is_some_and(|spaces| !spaces.is_empty()),
-            has_schema: false,
-            has_app: false,
-            last_opened: None,
-            status: SpaceStatus::Ready,
-            lfs_state: LfsState::NotApplicable,
-            config_unreadable: None,
-        };
+        let project = project_snapshot(key, &config);
         if app.get_webview_window(label).is_none() {
             return Err(RuntimeError::RuntimeUnavailable);
         }
@@ -177,6 +205,29 @@ pub(in crate::runtime) async fn open_copy(
             copy_session: route.copy_session(),
         })
     })
+}
+
+pub(crate) fn project_snapshot(
+    key: &str,
+    config: &svode_core::space_config::SpaceConfig,
+) -> SpaceInfo {
+    SpaceInfo {
+        id: key.to_owned(),
+        name: config.name.clone(),
+        icon: config.icon.clone(),
+        description: config.description.clone(),
+        path: key.to_owned(),
+        has_spaces: config
+            .spaces
+            .as_ref()
+            .is_some_and(|spaces| !spaces.is_empty()),
+        has_schema: false,
+        has_app: false,
+        last_opened: Some(chrono::Utc::now().to_rfc3339()),
+        status: SpaceStatus::Ready,
+        lfs_state: LfsState::NotApplicable,
+        config_unreadable: None,
+    }
 }
 
 #[cfg(test)]

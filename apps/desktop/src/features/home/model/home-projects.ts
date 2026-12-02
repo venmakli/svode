@@ -1,4 +1,7 @@
 import type { SpaceInfo } from "@/features/space";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+
+export const isRemoteProjectKey = isRemoteCopyKey;
 
 /** Why Home cannot work with a project now, or that it can. */
 export type HomeProjectAvailability =
@@ -35,6 +38,7 @@ export function firstAvailableHomeProject(
   return (
     sortHomeProjects(projects).find(
       (project) =>
+        !isRemoteProjectKey(project.id) &&
         homeProjectAvailability(project, otherWindowProjectIds) === "available",
     ) ?? null
   );

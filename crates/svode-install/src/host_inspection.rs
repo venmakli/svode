@@ -151,12 +151,28 @@ pub fn install_offer(report: &HostInspection, client_version: &str) -> Option<In
     }
     match &report.installation {
         HostInstallation::Absent => Some(InstallOffer::Install),
+        HostInstallation::Installed { active, .. } if !active.ssh_bridge => {
+            negotiated_upgrade_offer(report, client_version)
+        }
+        _ => None,
+    }
+}
+
+/// Only after negotiation proves that the protocol is too old may a
+/// bridge-capable host enter the same explicit standalone update gate.
+pub fn negotiated_upgrade_offer(
+    report: &HostInspection,
+    client_version: &str,
+) -> Option<InstallOffer> {
+    let selected = semver::Version::parse(client_version).ok()?;
+    if !can_deliver(report) {
+        return None;
+    }
+    match &report.installation {
         HostInstallation::Installed { active, pending }
-            if !active.ssh_bridge
-                && pending
-                    .as_ref()
-                    .is_none_or(|pending| pending.error.is_some())
-                && !legacy_upgrade_would_downgrade(report, client_version) =>
+            if pending.as_ref().is_none_or(|p| p.error.is_some())
+                && semver::Version::parse(&active.version)
+                    .is_ok_and(|active| selected.cmp_precedence(&active).is_ge()) =>
         {
             Some(InstallOffer::Update)
         }
@@ -344,11 +360,28 @@ mod consent_tests {
         };
         assert_eq!(install_offer(&report, "3.0.0"), None);
         assert!(can_deliver(&report)); // after a compatible-status negotiation says update
+        assert_eq!(
+            negotiated_upgrade_offer(&report, "3.0.0"),
+            Some(InstallOffer::Update)
+        );
+        assert_eq!(negotiated_upgrade_offer(&report, "1.0.0"), None);
+        report.installation = HostInstallation::Installed {
+            active: record(RuntimeKind::Standalone, true),
+            pending: Some(PendingUpdate {
+                id: "new".into(),
+                candidate: record(RuntimeKind::Standalone, true),
+                restarting: false,
+                confirmation_queued: false,
+                error: None,
+            }),
+        };
+        assert_eq!(negotiated_upgrade_offer(&report, "3.0.0"), None);
         report.installation = HostInstallation::Installed {
             active: record(RuntimeKind::Desktop, false),
             pending: None,
         };
         assert!(!can_deliver(&report));
         assert_eq!(install_offer(&report, "3.0.0"), None);
+        assert_eq!(negotiated_upgrade_offer(&report, "3.0.0"), None);
     }
 }

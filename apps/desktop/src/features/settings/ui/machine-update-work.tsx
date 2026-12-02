@@ -10,12 +10,14 @@ export function MachineUpdateWork({
   onRefresh,
   onConfirm,
   onClose,
+  onConnect,
 }: {
   update: SshUpdateWorkDto | null;
   children: ReactNode;
   onRefresh: () => void;
   onConfirm: (confirmation: string) => void;
   onClose: () => void;
+  onConnect?: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -74,7 +76,7 @@ export function MachineUpdateWork({
           </div>
         )}
       </div>
-      <DialogFooter>
+      <DialogFooter className="flex-wrap">
         {confirming && canInterrupt ? (
           <>
             <Button variant="outline" onClick={() => setConfirming(false)}>
@@ -95,8 +97,16 @@ export function MachineUpdateWork({
             <Button variant="outline" onClick={onRefresh}>
               {m.settings_machines_check_work()}
             </Button>
+            {onConnect && (
+              <Button onClick={onConnect}>
+                {m.settings_machines_connect()}
+              </Button>
+            )}
             {canInterrupt && (
-              <Button onClick={() => setConfirming(true)}>
+              <Button
+                variant={onConnect ? "outline" : "default"}
+                onClick={() => setConfirming(true)}
+              >
                 {m.settings_machines_update_now()}
               </Button>
             )}

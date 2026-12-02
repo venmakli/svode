@@ -390,3 +390,25 @@ async fn exercise_lost_creation() {
     ));
     relay.abort();
 }
+
+#[tokio::test]
+async fn the_prepared_dialog_channel_transfers_once_and_cancellation_discards_unopened_channels() {
+    let fixture = tempfile::tempdir().unwrap();
+    let copy = ServedCopy::new(fixture.path(), "remote", "body");
+    let routes = RemoteRoutes::default();
+    let first = (copy.connector())().await.unwrap();
+    let (key, lease) = routes.prepare_authenticated_copy(copy.address.clone(), first);
+    let selected = routes.project_copy(&key).unwrap();
+    assert_eq!(selected.config().await.unwrap().name, "Remote copy");
+    tokio::time::timeout(Duration::from_secs(1), lease.taken())
+        .await
+        .unwrap();
+    drop(lease);
+    assert_eq!(selected.config().await.unwrap().name, "Remote copy");
+    selected.close();
+
+    let second = (copy.connector())().await.unwrap();
+    let (key, lease) = routes.prepare_authenticated_copy(copy.address.clone(), second);
+    drop(lease);
+    assert!(routes.project_copy(&key).unwrap().config().await.is_err());
+}

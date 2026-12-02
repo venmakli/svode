@@ -3091,5 +3091,17 @@
   "settings_machines_interrupt_description": "The following work will be interrupted. The update is confirmed only for this list.",
   "settings_machines_interrupt_action": "Interrupt work and update",
   "settings_machines_agent_work": "Agent {agent}",
-  "settings_machines_install_close_note": "Closing ends this connection, not necessarily the installation on the host. Check its actual state before retrying."
+  "settings_machines_install_close_note": "Closing ends this connection, not necessarily the installation on the host. Check its actual state before retrying.",
+  "settings_machines_starting": "Starting the runtime on {address}…",
+  "settings_machines_owner_profile": "Confirm the name and email for authorship on {machine}.",
+  "settings_machines_owner_name": "Name",
+  "settings_machines_owner_email": "Email",
+  "settings_machines_select_project": "Open a project on {machine}.",
+  "settings_machines_no_projects": "No known projects on this machine yet.",
+  "settings_machines_project_path": "Project path on the host",
+  "settings_machines_later": "Choose later",
+  "settings_machines_open_project": "Open project",
+  "settings_machines_confirming_profile": "Confirming the owner profile…",
+  "settings_machines_selecting_project": "Opening the project on the host…",
+  "settings_machines_changed": "A different machine answers this saved address. Add it explicitly; old project bindings remain unchanged."
 }

@@ -3097,5 +3097,17 @@
   "settings_machines_interrupt_description": "Следующая работа будет прервана. Обновление подтверждается только для этого перечня.",
   "settings_machines_interrupt_action": "Прервать работу и обновить",
   "settings_machines_agent_work": "Агент {agent}",
-  "settings_machines_install_close_note": "Закрытие завершит подключение, но не обязательно остановит установку на машине. Перед повтором проверьте её фактическое состояние."
+  "settings_machines_install_close_note": "Закрытие завершит подключение, но не обязательно остановит установку на машине. Перед повтором проверьте её фактическое состояние.",
+  "settings_machines_starting": "Запуск runtime на {address}…",
+  "settings_machines_owner_profile": "Подтвердите имя и email для авторства версий на {machine}.",
+  "settings_machines_owner_name": "Имя",
+  "settings_machines_owner_email": "Email",
+  "settings_machines_select_project": "Откройте проект на {machine}.",
+  "settings_machines_no_projects": "На этой машине пока нет известных проектов.",
+  "settings_machines_project_path": "Путь проекта на удалённой машине",
+  "settings_machines_later": "Выбрать позже",
+  "settings_machines_open_project": "Открыть проект",
+  "settings_machines_confirming_profile": "Подтверждение профиля владельца…",
+  "settings_machines_selecting_project": "Открытие проекта на удалённой машине…",
+  "settings_machines_changed": "По сохранённому адресу отвечает другая машина. Добавьте её явно; привязки прежних проектов сохранятся."
 }

@@ -52,6 +52,9 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
     handleCreateProject,
     handleOpenProjectFolder,
     openProject,
+    remoteCopy,
+    closeRemoteCopy,
+    openPreparedRemoteCopy,
     saveCloneAuthAndRetry,
     setCloneAuthOpen,
     setCloneDialogOpen,
@@ -125,6 +128,9 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
       </div>
 
       <RootProjectDialogs
+        remoteCopy={remoteCopy}
+        closeRemoteCopy={closeRemoteCopy}
+        openPreparedRemoteCopy={openPreparedRemoteCopy}
         cloneAuthChallenge={cloneAuthChallenge}
         cloneAuthError={cloneAuthError}
         cloneAuthOpen={cloneAuthOpen}

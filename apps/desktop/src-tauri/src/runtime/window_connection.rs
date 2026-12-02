@@ -6,7 +6,6 @@ use svode_runtime::channel::OperationKey;
 use svode_runtime::{Request, RuntimeError};
 use tauri::AppHandle;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tauri::Manager;
 
 #[derive(Debug, Deserialize)]
@@ -36,7 +35,6 @@ impl WindowConnectionRequest {
         window: &str,
         copy_session: Option<u64>,
     ) -> Result<Value, RuntimeError> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let routes = app.state::<super::remote::RemoteRoutes>();
             let route = routes
@@ -62,24 +60,6 @@ impl WindowConnectionRequest {
                         return Err(RuntimeError::AddressDenied);
                     }
                     outcome
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = (app, window, copy_session);
-            match self {
-                Self::ProjectConnectionStatus { project_path } => {
-                    let _ = project_path;
-                    Ok(Value::Null)
-                }
-                Self::RetryProjectConnection { project_path } => {
-                    let _ = project_path;
-                    Err(RuntimeError::AddressDenied)
-                }
-                Self::CheckPageCreation { params, key } => {
-                    let _ = (params, key);
-                    Err(RuntimeError::AddressDenied)
                 }
             }
         }

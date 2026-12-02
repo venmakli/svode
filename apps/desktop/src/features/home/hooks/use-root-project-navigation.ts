@@ -1,6 +1,7 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useSpace, useSpaceActions } from "@/features/space";
+import { isRemoteProjectKey } from "../model/home-projects";
 
 interface UseRootProjectNavigationInput {
   beforeRootOpen?: () => Promise<boolean>;
@@ -12,6 +13,7 @@ export function useRootProjectNavigation({
   onRootOpened,
 }: UseRootProjectNavigationInput = {}) {
   const navigate = useNavigate();
+  const [remoteCopy, setRemoteCopy] = useState<string | null>(null);
   const activeRootId = useSpace((state) => state.activeRootId);
   const { getWindowOpenIntent, openRoot, openRootWindow } = useSpaceActions();
 
@@ -35,6 +37,15 @@ export function useRootProjectNavigation({
   const openProject = useCallback(
     async (id: string, { otherWindow = false } = {}) => {
       const intent = await getWindowOpenIntent();
+      if (isRemoteProjectKey(id) && id !== activeRootId) {
+        if (otherWindow) {
+          await openRootWindow(id);
+          return true;
+        }
+        if (beforeRootOpen && !(await beforeRootOpen())) return false;
+        setRemoteCopy(id);
+        return true;
+      }
       if (!activeRootId || intent?.kind === "home") {
         // The active project of Home enters its Space as it is: no guard,
         // the main area object stays.
@@ -70,7 +81,20 @@ export function useRootProjectNavigation({
     return openProjectInCurrentWindow(intent.projectId);
   }, [getWindowOpenIntent, openProjectInCurrentWindow]);
 
+  const closeRemoteCopy = useCallback(() => setRemoteCopy(null), []);
+  const openPreparedRemoteCopy = useCallback(
+    async (key: string) => {
+      const opened = await openProjectInCurrentWindow(key);
+      setRemoteCopy(null);
+      return opened;
+    },
+    [openProjectInCurrentWindow],
+  );
+
   return {
+    remoteCopy,
+    closeRemoteCopy,
+    openPreparedRemoteCopy,
     openLastProject,
     openProject,
   };

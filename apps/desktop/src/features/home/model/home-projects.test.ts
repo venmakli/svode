@@ -74,3 +74,13 @@ test("finds projects whose name another project shares", () => {
   ]);
   expect([...shared].sort()).toEqual(["a", "b"]);
 });
+
+test("saved remote copies never become an automatic Home activation", () => {
+  const key = 'svode-remote:["host","project"]';
+  const saved = project(key, "2026-11-01T00:00:00Z", { path: key });
+  expect(homeProjectAvailability(saved, new Set())).toBe("available");
+  expect(firstAvailableHomeProject([saved], new Set())).toBeNull();
+  expect(firstAvailableHomeProject([saved, projects[1]], new Set())?.id).toBe(
+    "old",
+  );
+});

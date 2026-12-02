@@ -62,6 +62,12 @@ pub(crate) async fn claim_project(
 /// Reject embedded project work while a window is using the separate owner,
 /// including the interval after that process releases its lock.
 pub(crate) fn require_embedded_project(_app: &AppHandle, _path: &Path) -> Result<(), AppError> {
+    if _path
+        .to_str()
+        .is_some_and(crate::runtime::copy_address::is_remote_key)
+    {
+        return Err(AppError::RuntimeCapabilityUnavailable);
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(routes) = _app.try_state::<crate::runtime::remote::RemoteRoutes>()
         && routes.separate(_path)

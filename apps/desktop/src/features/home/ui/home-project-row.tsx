@@ -7,6 +7,7 @@ import {
   Ellipsis,
   FolderOpen,
   Search,
+  Server,
   SquarePen,
   Trash2,
 } from "lucide-react";
@@ -48,7 +49,10 @@ import {
 } from "../api/home-project-actions";
 import { useHomeProjectExpanded } from "../hooks/use-home-project-expanded";
 import { homeProjectUnavailableReason } from "../lib/home-project-reasons";
-import type { HomeProjectAvailability } from "../model/home-projects";
+import {
+  isRemoteProjectKey,
+  type HomeProjectAvailability,
+} from "../model/home-projects";
 import { RemoveProjectDialog } from "./remove-project-dialog";
 
 interface HomeProjectRowProps {
@@ -90,6 +94,35 @@ export function HomeProjectRow({
   const unavailable = availability === "missing" || availability === "broken";
   const reason = homeProjectUnavailableReason(availability);
 
+  if (isRemoteProjectKey(project.id)) {
+    // The saved remote address opens through the SSH workflow rather than
+    // mounting local inactive-project surfaces. Those migrate in 3.6.
+    return (
+      <li>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton type="button" onClick={onOpen}>
+              <span aria-hidden>{project.icon || <Box />}</span>
+              <span className="flex-1 truncate">{project.name}</span>
+            </SidebarMenuButton>
+            <SidebarMenuBadge
+              aria-label={
+                otherWindow
+                  ? m.home_project_other_window()
+                  : m.settings_machines_connect()
+              }
+            >
+              {otherWindow ? (
+                <AppWindow className="size-3" />
+              ) : (
+                <Server className="size-3" />
+              )}
+            </SidebarMenuBadge>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </li>
+    );
+  }
   return (
     <Collapsible asChild open={expanded} onOpenChange={setExpanded}>
       <li>

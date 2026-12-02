@@ -272,6 +272,18 @@ pub fn new_project_window(app: AppHandle) -> Result<(), AppError> {
 
 #[tauri::command]
 pub fn open_project_window(app: AppHandle, project_id: String) -> Result<(), AppError> {
+    if crate::runtime::copy_address::is_remote_key(&project_id) {
+        // A saved remote project must authenticate in its caller's dialog.
+        // This entrypoint only focuses an already bound remote window.
+        let label = app
+            .state::<AppWindowState>()
+            .project_window_label(&project_id)
+            .ok_or_else(|| AppError::General("Connect to the saved machine first.".into()))?;
+        return app
+            .get_webview_window(&label)
+            .ok_or_else(|| AppError::General("The project window closed.".into()))
+            .and_then(|window| focus_window(&window));
+    }
     open_or_focus_project_window(&app, &project_id).map(|_| ())
 }
 
@@ -566,7 +578,6 @@ pub fn hand_off_to_project_window(
 /// Frees the window of a project removed from the list.
 pub fn release_project_window(app: &AppHandle, project_id: &str) {
     if app.state::<AppWindowState>().release_project(project_id) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
             routes.release_project(project_id);
         }
@@ -641,7 +652,6 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
 }
 
 fn stop_project_runtime(app: &AppHandle, project_id: &str) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>()
         && routes.release_project(project_id)
     {

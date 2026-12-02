@@ -1,5 +1,10 @@
 export {
   actOnSshInspection,
+  listSavedMachines,
+  type SshSavedTarget,
+  type SshSavedMachine,
+  type SshProjectSelection,
+  type SshParticipantProfile,
   chooseStandaloneArchive,
   answerSshInspection,
   cancelSshInspection,

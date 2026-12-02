@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act } from "react";
@@ -33,6 +33,26 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       await import("@/platform/native/testing");
     const { setLocale } = await import("@/paraglide/runtime.js");
     await setLocale("en", { reload: false });
+    const opened: string[] = [];
+    const routes: string[] = [];
+    const loadRootSpaces = async () => [];
+    mock.module("@/features/space", () => ({
+      useSpace: (
+        select: (state: { loadRootSpaces: typeof loadRootSpaces }) => unknown,
+      ) => select({ loadRootSpaces }),
+      useSpaceActions: () => ({
+        openRoot: async (key: string) => {
+          opened.push(key);
+          return true;
+        },
+      }),
+    }));
+    mock.module("@tanstack/react-router", () => ({
+      useNavigate:
+        () =>
+        ({ to }: { to: string }) =>
+          routes.push(to),
+    }));
     const { MachinesSection } = await import("./machines-section");
     const root = createRoot(document.getElementById("app")!);
     const attempts: {
@@ -44,6 +64,9 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
     const cancellations: string[] = [];
     const actions: unknown[] = [];
     let pick: string | null = null;
+    const saved: { machine: { id: string; name: string }; address: string }[] =
+      [];
+    const savedAttempts: unknown[] = [];
     mockNativeIpc((command, payload) => {
       if (command === "ssh_inspect_start") {
         const { attemptId, address, events } = payload as {
@@ -52,6 +75,10 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
           events: { onmessage: (event: SshInspectionEventDto) => void };
         };
         attempts.push({ id: attemptId, address, send: events.onmessage });
+        if ((payload as Record<string, unknown>).savedMachine)
+          savedAttempts.push((payload as Record<string, unknown>).savedMachine);
+      } else if (command === "ssh_saved_machines") {
+        return saved;
       } else if (command === "ssh_inspect_answer") {
         answers.push(payload);
       } else if (command === "ssh_inspect_action") {
@@ -111,6 +138,7 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       clientVersion: "0.0.11",
       clientTooOld: false,
       pendingUpdate: false,
+      canConnect: false,
       offer: null,
       notice: null,
       update: null,
@@ -445,6 +473,122 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       expect(button("Close")).toBeTruthy();
       expect(actions).toHaveLength(acceptedActions);
       await click("Close");
+
+      // Compatible installation: the host handshake is explicit; its first
+      // profile is editable, and the machine stays saved even with no projects.
+      await click("Add machine");
+      await fill("ssh-address", "fixture");
+      await submit();
+      const bridged = {
+        ...view,
+        kind: "inspected" as const,
+        viewId: "bridge",
+        supported: true,
+        canConnect: true,
+        report: {
+          ...report,
+          installation: {
+            state: "installed" as const,
+            active: {
+              kind: "standalone" as const,
+              version: "0.0.11",
+              sshBridge: true,
+            },
+            pending: null,
+          },
+        },
+      };
+      await send(8, bridged);
+      await click("Connect");
+      expect(actions.at(-1)).toEqual({
+        attemptId: attempts[8]!.id,
+        viewId: "bridge",
+        action: { kind: "connect" },
+      });
+      const machine = {
+        id: "00000000-0000-0000-0000-000000000001",
+        name: "Host A",
+      };
+      saved.push({ machine, address: "fixture" });
+      await send(8, {
+        kind: "profile",
+        machine,
+        viewId: "profile",
+        proposed: { name: "Local Name", email: "local@example.org" },
+        notice: null,
+      });
+      expect(
+        (document.getElementById("ssh-owner-name") as HTMLInputElement).value,
+      ).toBe("Local Name");
+      await fill("ssh-owner-name", "Owner A");
+      await submit();
+      expect(actions.at(-1)).toEqual({
+        attemptId: attempts[8]!.id,
+        viewId: "profile",
+        action: {
+          kind: "confirm_profile",
+          profile: { name: "Owner A", email: "local@example.org" },
+        },
+      });
+      await send(8, {
+        kind: "projects",
+        machine,
+        viewId: "empty",
+        projects: [],
+        notice: null,
+      });
+      expect(document.body.textContent).toContain("No known projects");
+      await click("Choose later");
+      expect(document.body.textContent).toContain("Host A");
+
+      await click("Connect");
+      expect(savedAttempts).toEqual([machine.id]);
+      const known = {
+        address: { machineId: machine.id, projectId: "host-proj" },
+        path: "/host/project",
+      };
+      await send(9, {
+        kind: "projects",
+        machine,
+        viewId: "known",
+        projects: [known],
+        notice: null,
+      });
+      await fill("ssh-project-path", "/host/path/typed-by-user");
+      await submit();
+      expect(actions.at(-1)).toEqual({
+        attemptId: attempts[9]!.id,
+        viewId: "known",
+        action: {
+          kind: "select_project",
+          selection: { kind: "path", path: "/host/path/typed-by-user" },
+        },
+      });
+      await send(9, {
+        kind: "projects",
+        machine,
+        viewId: "retry-project",
+        projects: [known],
+        notice: "The folder is not a project.",
+      });
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+        "not a project",
+      );
+      await click("/host/project");
+      expect(actions.at(-1)).toEqual({
+        attemptId: attempts[9]!.id,
+        viewId: "retry-project",
+        action: {
+          kind: "select_project",
+          selection: { kind: "registered", address: known.address },
+        },
+      });
+      const key =
+        'svode-remote:["00000000-0000-0000-0000-000000000001","host-proj"]';
+      await send(9, { kind: "project_ready", key });
+      expect(opened).toEqual([key]);
+      expect(routes).toEqual(["/space"]);
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
     } finally {
       await act(async () => {
         root.unmount();

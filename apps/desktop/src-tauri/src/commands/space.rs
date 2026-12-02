@@ -492,9 +492,21 @@ pub fn ensure_assets_scope(app: AppHandle, space_path: String) -> Result<(), App
 impl ProjectOperations for LocalRuntime<'_> {
     async fn list_projects(&self) -> Result<Vec<SpaceInfo>, AppError> {
         let host = self.host.clone();
+        let app = self.app.clone();
         blocking(move || {
             let reg = host.projects()?;
-            Ok(reg.spaces.iter().map(listed_project_info).collect())
+            let mut projects: Vec<_> = reg.spaces.iter().map(listed_project_info).collect();
+            match app
+                .state::<crate::ssh::catalog::MachineCatalog>()
+                .snapshots()
+            {
+                Ok(remote) => projects.extend(remote),
+                Err(error) => tracing::warn!(
+                    "failed to read the saved machine projects: {}",
+                    error.message
+                ),
+            }
+            Ok(projects)
         })
         .await
     }

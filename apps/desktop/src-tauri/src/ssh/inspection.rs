@@ -3,17 +3,30 @@
 //! svode-install. A retained interactive attempt owns the connection until dismissed.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::{
+    bridge::{self, BridgeIo, ConnectError},
+    catalog::MachineCatalog,
+};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use svode_core::process::{ProcessTree, TreeStop};
+use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
 use svode_install::host_inspection::HostInspection;
 use svode_install::portable_inspection::{MAX_OUTPUT, SCRIPT, parse, supported_target};
+use svode_runtime::{
+    Capability,
+    channel::{ChannelClient, ChannelError, Rejection, RequestAddress},
+    identity::ProjectAddress,
+    project_open::{KnownProject, LIST_OPERATION, ProjectSelection, SELECT_OPERATION},
+};
 use tauri::{AppHandle, Manager, Webview, ipc::Channel};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
 
 use super::installation::{self, Action, InstallOffer, UpdateWork};
 use ulid::Ulid;
@@ -23,17 +36,37 @@ use super::{askpass, client};
 #[derive(Debug, Serialize)]
 pub(crate) struct SshError {
     code: &'static str,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl SshError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
 
+    pub(super) fn catalog(error: impl std::fmt::Display) -> Self {
+        Self::new("SSH_CATALOG_FAILED", error.to_string())
+    }
+    fn channel(error: ChannelError) -> Self {
+        match error {
+            ChannelError::Rejected(Rejection::MachineChanged { .. }) => Self::new(
+                "SSH_MACHINE_CHANGED",
+                "A different machine answers this saved address. Add it explicitly to keep the old project bindings.",
+            ),
+            ChannelError::Rejected(Rejection::IncompatibleGenerations { client, runtime })
+                if client.max < runtime.min =>
+            {
+                Self::new(
+                    "SSH_CLIENT_TOO_OLD",
+                    "Update Svode Desktop on this computer.",
+                )
+            }
+            error => Self::new("SSH_RUNTIME_FAILED", error.to_string()),
+        }
+    }
     fn io(error: std::io::Error) -> Self {
         Self::new("SSH_FAILED", error.to_string())
     }
@@ -42,6 +75,9 @@ impl SshError {
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum InspectionEvent {
+    Connecting {
+        address: String,
+    },
     Prompt {
         id: String,
         #[serde(rename = "promptKind")]
@@ -59,11 +95,30 @@ pub(crate) enum InspectionEvent {
         client_too_old: bool,
         #[serde(rename = "pendingUpdate")]
         pending_update: bool,
+        #[serde(rename = "canConnect")]
+        can_connect: bool,
         offer: Option<InstallOffer>,
         notice: Option<String>,
         #[serde(rename = "changeAttempted")]
         change_attempted: bool,
         update: Option<UpdateWork>,
+    },
+    Profile {
+        #[serde(rename = "viewId")]
+        view_id: String,
+        machine: MachineIdentity,
+        proposed: ParticipantProfile,
+        notice: Option<String>,
+    },
+    Projects {
+        #[serde(rename = "viewId")]
+        view_id: String,
+        machine: MachineIdentity,
+        projects: Vec<KnownProject>,
+        notice: Option<String>,
+    },
+    ProjectReady {
+        key: String,
     },
     Failed {
         code: &'static str,
@@ -229,6 +284,18 @@ impl Attempts {
         sender.send(answer).map_err(|_| stale())
     }
 
+    fn transfer(&self, owner: &str, id: &str) -> Result<(), SshError> {
+        let mut attempts = self.0.lock().unwrap();
+        let attempt = attempts
+            .get_mut(owner)
+            .filter(|attempt| attempt.id == id)
+            .ok_or_else(stale)?;
+        attempt.stop = None;
+        attempt.master_stop = None;
+        attempt.prompt = None;
+        Ok(())
+    }
+
     fn finish(&self, owner: &str, id: &str) -> Option<Active> {
         let mut attempts = self.0.lock().unwrap();
         if attempts.get(owner).is_some_and(|attempt| attempt.id == id) {
@@ -256,9 +323,14 @@ pub(crate) fn ssh_inspect_start(
     webview: Webview,
     attempt_id: String,
     address: String,
+    saved_copy: Option<String>,
+    saved_machine: Option<Uuid>,
     events: Channel<InspectionEvent>,
 ) -> Result<(), SshError> {
-    if !client::valid_address(&address) || attempt_id.len() > 128 || attempt_id.is_empty() {
+    if (saved_copy.is_none() && saved_machine.is_none() && !client::valid_address(&address))
+        || attempt_id.len() > 128
+        || attempt_id.is_empty()
+    {
         return Err(SshError::new(
             "SSH_INVALID_ADDRESS",
             "Enter an SSH alias or user@host, without options or a path",
@@ -268,15 +340,49 @@ pub(crate) fn ssh_inspect_start(
     let owner = webview.label().to_owned();
     let (cancel, actions) = app.state::<Attempts>().begin(&owner, &attempt_id);
     tauri::async_runtime::spawn(async move {
-        let result = run_attempt(
-            &app,
-            &owner,
-            &attempt_id,
-            &address,
-            &events,
-            cancel,
-            actions,
-        )
+        let result = async {
+            let (address, expected, selection) = if saved_copy.is_some() || saved_machine.is_some()
+            {
+                let app = app.clone();
+                tokio::task::spawn_blocking(move || {
+                    let catalog = app.state::<MachineCatalog>();
+                    if let Some(key) = saved_copy {
+                        let (saved, project) = catalog.saved_project(&key)?;
+                        Ok::<_, SshError>((saved.address, Some(saved.machine.id), Some(project)))
+                    } else {
+                        let saved = catalog.saved_machine(saved_machine.ok_or_else(stale)?)?;
+                        Ok((saved.address, Some(saved.machine.id), None))
+                    }
+                })
+                .await
+                .map_err(SshError::catalog)??
+            } else {
+                (address, None, None)
+            };
+            if !client::valid_address(&address) {
+                return Err(SshError::new(
+                    "SSH_INVALID_ADDRESS",
+                    "The stored SSH address is invalid. Add the machine explicitly.",
+                ));
+            }
+            events
+                .send(InspectionEvent::Connecting {
+                    address: address.clone(),
+                })
+                .map_err(|_| stale())?;
+            run_attempt(
+                &app,
+                &owner,
+                &attempt_id,
+                &address,
+                &events,
+                cancel,
+                actions,
+                expected,
+                selection,
+            )
+            .await
+        }
         .await;
         if app
             .state::<Attempts>()
@@ -395,12 +501,11 @@ struct Session<'a> {
     id: &'a str,
     address: &'a str,
     events: &'a Channel<InspectionEvent>,
-    client: client::Client,
+    client: Arc<client::Client>,
     listener: TcpListener,
     token: String,
     cancel: watch::Receiver<bool>,
-    #[cfg(unix)]
-    master: Option<ProcessTree>,
+    master: Option<Arc<Mutex<ProcessTree>>>,
 }
 
 impl Session<'_> {
@@ -434,7 +539,10 @@ impl Session<'_> {
         attempts.set_master(self.owner, self.id, tree.stop())?;
         let ready = async {
             loop {
-                if self.client.master_ready() {
+                if Arc::get_mut(&mut self.client)
+                    .expect("master not shared yet")
+                    .master_ready()
+                {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -450,7 +558,7 @@ impl Session<'_> {
             _ = self.cancel.changed() => return Err(stale()),
             _ = tokio::time::sleep(Duration::from_secs(300)) => return Err(SshError::new("SSH_TIMEOUT", "Timed out waiting for SSH authentication.")),
         }
-        self.master = Some(tree);
+        self.master = Some(Arc::new(Mutex::new(tree)));
         Ok(())
     }
 
@@ -476,6 +584,30 @@ impl Session<'_> {
         result
     }
 
+    async fn connect_bridge(
+        &mut self,
+        device: DeviceIdentity,
+        expected: Option<Uuid>,
+    ) -> Result<ChannelClient, ConnectError> {
+        let mut command = self.client.command(self.address);
+        command.arg(bridge::COMMAND);
+        self.authenticate(&mut command).map_err(ConnectError::Ssh)?;
+        let attempts = self.app.state::<Attempts>();
+        let tree = ProcessTree::spawn_without_terminal(&mut command)
+            .map_err(|error| ConnectError::Ssh(SshError::io(error)))?;
+        attempts
+            .set_stop(self.owner, self.id, tree.stop())
+            .map_err(ConnectError::Ssh)?;
+        let io = BridgeIo::new(tree, self.client.clone(), self.master.clone());
+        let result = tokio::select! {
+            result = io.connect(device, expected) => result,
+            error = serve_prompts(&self.listener, &self.token, &attempts, self.owner, self.id, self.events) => Err(ConnectError::Ssh(error)),
+            _ = self.cancel.changed() => Err(ConnectError::Ssh(stale())),
+        };
+        attempts.clear_prompt(self.owner, self.id);
+        result
+    }
+
     async fn inspect(&mut self) -> Result<HostInspection, SshError> {
         let output = self
             .run("/bin/sh -s", SCRIPT.as_bytes(), MAX_OUTPUT)
@@ -492,6 +624,8 @@ async fn run_attempt(
     events: &Channel<InspectionEvent>,
     cancel: watch::Receiver<bool>,
     mut actions: mpsc::Receiver<Action>,
+    expected: Option<Uuid>,
+    selection: Option<ProjectAddress>,
 ) -> Result<(), SshError> {
     let client = client::Client::new().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -509,11 +643,10 @@ async fn run_attempt(
         id,
         address,
         events,
-        client,
+        client: Arc::new(client),
         listener,
         token: format!("{}{}", Ulid::new(), Ulid::new()),
         cancel,
-        #[cfg(unix)]
         master: None,
     };
     #[cfg(unix)]
@@ -523,36 +656,120 @@ async fn run_attempt(
     let mut notice = None;
     let mut change_attempted = false;
     let mut update = None;
+    let mut negotiated_update = false;
+    let mut auto_connect = expected.is_some();
     loop {
-        let offer = installation::offer(&report, &client_version);
-        let view = Ulid::new().to_string();
-        app.state::<Attempts>().publish_view(owner, id, &view)?;
-        events
-            .send(InspectionEvent::Inspected {
-                supported: supported_target(&report).is_some(),
-                report: Box::new(report.clone()),
-                view_id: view,
-                client_version: client_version.clone(),
-                client_too_old: svode_install::host_inspection::legacy_upgrade_would_downgrade(
-                    &report,
-                    &client_version,
-                ),
-                offer,
-                pending_update: installation::pending_standalone(&report),
-                notice: notice.take(),
-                change_attempted,
-                update: update.clone(),
-            })
-            .map_err(|_| stale())?;
-        let Some(action) = (tokio::select! {
-            action = actions.recv() => action,
-            _ = session.cancel.changed() => None,
-        }) else {
-            return Ok(());
+        let offer = if negotiated_update && installation::can_upgrade(&report, &client_version) {
+            Some(InstallOffer::Update)
+        } else {
+            installation::offer(&report, &client_version)
+        };
+        let can_connect = supported_target(&report).is_some()
+            && offer.is_none()
+            && installation::has_bridge(&report)
+            && !negotiated_update;
+        if expected.is_some()
+            && (offer.is_some() || (!can_connect && installation::pending_standalone(&report)))
+        {
+            return Err(SshError::new(
+                "SSH_MACHINE_UNVERIFIED",
+                "The saved machine cannot be verified before installation. Add the machine explicitly to approve changes.",
+            ));
+        }
+        let action = if auto_connect && can_connect {
+            auto_connect = false;
+            Action::Connect
+        } else {
+            auto_connect = false;
+            let view = Ulid::new().to_string();
+            app.state::<Attempts>().publish_view(owner, id, &view)?;
+            events
+                .send(InspectionEvent::Inspected {
+                    supported: supported_target(&report).is_some(),
+                    report: Box::new(report.clone()),
+                    view_id: view,
+                    client_version: client_version.clone(),
+                    client_too_old: svode_install::host_inspection::legacy_upgrade_would_downgrade(
+                        &report,
+                        &client_version,
+                    ),
+                    offer,
+                    pending_update: expected.is_none() && installation::pending_standalone(&report),
+                    can_connect,
+                    notice: notice.take(),
+                    change_attempted,
+                    update: update.clone(),
+                })
+                .map_err(|_| stale())?;
+            let Some(action) = (tokio::select! {
+                action = actions.recv() => action,
+                _ = session.cancel.changed() => None,
+            }) else {
+                return Ok(());
+            };
+            action
         };
         match action {
+            Action::Connect => {
+                if !can_connect {
+                    return Err(stale());
+                }
+                let host = app.state::<crate::runtime::identity::EmbeddedHost>();
+                let identity = host.get().await.map_err(SshError::catalog)?;
+                let device = DeviceIdentity {
+                    id: identity.identity().owner().device_id,
+                    name: identity.identity().machine.name.clone(),
+                };
+                let before = report.clone();
+                match session.connect_bridge(device, expected).await {
+                    Ok(channel) => {
+                        let machine = channel.hello().machine.clone();
+                        let app = app.clone();
+                        let addr = address.to_owned();
+                        let persisted = machine.clone();
+                        tokio::task::spawn_blocking(move || {
+                            app.state::<MachineCatalog>().save_machine(persisted, addr)
+                        })
+                        .await
+                        .map_err(SshError::catalog)??;
+                        return project_flow(
+                            &mut session,
+                            channel,
+                            machine,
+                            selection,
+                            &mut actions,
+                        )
+                        .await;
+                    }
+                    Err(ConnectError::Channel(error)) if installation::host_too_old(&error) => {
+                        report = session.inspect().await?;
+                        if report != before {
+                            negotiated_update = false;
+                            notice = Some("The installation changed while connecting. Check compatibility again.".to_owned());
+                        } else if expected.is_none()
+                            && (installation::can_upgrade(&report, &client_version)
+                                || installation::pending_standalone(&report))
+                        {
+                            negotiated_update = true;
+                            notice = Some("The host runtime protocol must be updated.".to_owned());
+                        } else {
+                            let reason = if installation::desktop_owned(&report) {
+                                "Update Svode Desktop on the host machine."
+                            } else if expected.is_some() {
+                                "Update Svode on the host. Add the machine explicitly to approve an update because this saved installation's identity could not be verified."
+                            } else {
+                                "Update Svode on the host; the current installation cannot be replaced by this client."
+                            };
+                            return Err(SshError::new("SSH_HOST_TOO_OLD", reason));
+                        }
+                    }
+                    Err(ConnectError::Channel(error)) => return Err(SshError::channel(error)),
+                    Err(ConnectError::Ssh(error)) => return Err(error),
+                }
+            }
             Action::Refresh => {
                 report = session.inspect().await?;
+                negotiated_update = false;
                 update = None;
             }
             Action::Install { archive } => {
@@ -585,6 +802,7 @@ async fn run_attempt(
                             SshError::new("INSTALL_OUTCOME_UNKNOWN", format!(
                                 "The installation result is unknown. Inspect the host before retrying. {}", error.message))
                         })?;
+                        negotiated_update = false;
                         notice = result.err().map(|error| error.message);
                         update = None;
                         if installation::pending_standalone(&report) {
@@ -598,10 +816,11 @@ async fn run_attempt(
                 }
             }
             Action::UpdateStatus => {
-                if !installation::pending_standalone(&report) {
+                if expected.is_some() || !installation::pending_standalone(&report) {
                     return Err(stale());
                 }
                 report = session.inspect().await?;
+                negotiated_update = false;
                 if installation::pending_standalone(&report) {
                     // This is an already approved candidate. Runtime status
                     // can complete recovery of that candidate, so report its
@@ -616,10 +835,12 @@ async fn run_attempt(
                     }
                 } else {
                     update = None;
+                    negotiated_update = false;
                 }
             }
             Action::ConfirmUpdate { confirmation } => {
-                if !installation::pending_standalone(&report)
+                if expected.is_some()
+                    || !installation::pending_standalone(&report)
                     || update
                         .as_ref()
                         .is_none_or(|work: &UpdateWork| work.work.is_empty())
@@ -649,6 +870,7 @@ async fn run_attempt(
                     Err(error) => Some(error.message),
                 };
                 update = None;
+                negotiated_update = false;
                 if installation::pending_standalone(&report) {
                     match read_work(&mut session, &mut report).await {
                         Ok(work) => update = work,
@@ -656,8 +878,221 @@ async fn run_attempt(
                     }
                 }
             }
+            _ => return Err(stale()),
         }
     }
+}
+
+async fn project_flow(
+    session: &mut Session<'_>,
+    channel: ChannelClient,
+    machine: MachineIdentity,
+    saved: Option<ProjectAddress>,
+    actions: &mut mpsc::Receiver<Action>,
+) -> Result<(), SshError> {
+    let app = session.app;
+    let attempts = app.state::<Attempts>();
+    let mut notice = None;
+    if channel.owner_profile_at_handshake().is_none() {
+        let git = crate::git::require_cli(&app.state::<crate::git::GitState>());
+        let mut proposed = match git {
+            Ok(cli) => crate::identity::get_global_identity_result(&cli)
+                .await
+                .ok()
+                .and_then(|identity| identity.global)
+                .map(|identity| ParticipantProfile {
+                    name: identity.name,
+                    email: identity.email,
+                }),
+            Err(_) => None,
+        }
+        .unwrap_or(ParticipantProfile {
+            name: String::new(),
+            email: String::new(),
+        });
+        loop {
+            let view = Ulid::new().to_string();
+            attempts.publish_view(session.owner, session.id, &view)?;
+            session
+                .events
+                .send(InspectionEvent::Profile {
+                    view_id: view,
+                    machine: machine.clone(),
+                    proposed: proposed.clone(),
+                    notice: notice.take(),
+                })
+                .map_err(|_| stale())?;
+            let Some(Action::ConfirmProfile { profile }) = (tokio::select! {
+                action = actions.recv() => action,
+                _ = session.cancel.changed() => None,
+            }) else {
+                return Ok(());
+            };
+            proposed = profile.clone();
+            match channel.confirm_owner_profile(&profile).await {
+                Ok(_) => break,
+                Err(ChannelError::Operation(error)) => notice = Some(operation_notice(error)),
+                Err(error) => return Err(SshError::channel(error)),
+            }
+        }
+    }
+
+    if !channel
+        .hello()
+        .capabilities
+        .contains(&Capability::ProjectSelection)
+        || !channel
+            .hello()
+            .capabilities
+            .contains(&Capability::ProjectDetails)
+        || !channel.hello().capabilities.contains(&Capability::Pages)
+    {
+        return Err(SshError::new(
+            "SSH_PROJECT_CAPABILITY",
+            "The host runtime cannot open projects with this Desktop. Update the host runtime.",
+        ));
+    }
+
+    let mut selected = saved.map(|address| ProjectSelection::Registered { address });
+    loop {
+        if *session.cancel.borrow() {
+            return Ok(());
+        }
+        if let Some(selection) = selected.take() {
+            match select_project(&channel, selection).await {
+                Ok((address, snapshot)) => {
+                    if address.machine_id != machine.id {
+                        return Err(SshError::new(
+                            "SSH_MACHINE_CHANGED",
+                            "The host returned a project for another machine.",
+                        ));
+                    }
+                    let app = app.clone();
+                    let address_to_save = address.clone();
+                    tokio::task::spawn_blocking(move || {
+                        app.state::<MachineCatalog>()
+                            .save_project(address_to_save, snapshot)
+                    })
+                    .await
+                    .map_err(SshError::catalog)??;
+                    session
+                        .app
+                        .state::<crate::runtime::RuntimeSignals>()
+                        .publish(&svode_runtime::signals::Signal::Project(
+                            svode_runtime::signals::ProjectSignal::RegistryChanged(()),
+                        ));
+                    // Cancel now only ends the dialog. Its bridge and master
+                    // have been handed to this copy's one-shot connector.
+                    attempts.transfer(session.owner, session.id)?;
+                    let (key, prepared) = session
+                        .app
+                        .state::<crate::runtime::remote::RemoteRoutes>()
+                        .prepare_authenticated_copy(address, channel);
+                    session
+                        .events
+                        .send(InspectionEvent::ProjectReady { key })
+                        .map_err(|_| stale())?;
+                    // The connector consumes the channel only after the
+                    // guarded frontend opening starts. Dismissing the
+                    // dialog releases any channel not yet taken by a window.
+                    tokio::select! {
+                        _ = prepared.taken() => {},
+                        _ = session.cancel.changed() => {},
+                        _ = tokio::time::sleep(Duration::from_secs(300)) => {},
+                    }
+                    return Ok(());
+                }
+                Err(ChannelError::Operation(error)) => notice = Some(operation_notice(error)),
+                Err(error) => {
+                    return Err(SshError::new(
+                        "SSH_SELECTION_UNKNOWN",
+                        format!(
+                            "Could not confirm project selection. Reconnect to check the host registry before retrying: {error}"
+                        ),
+                    ));
+                }
+            }
+        }
+        let value = channel
+            .call(RequestAddress::Host, LIST_OPERATION, Map::new())
+            .await
+            .map_err(SshError::channel)?;
+        let projects: Vec<KnownProject> =
+            serde_json::from_value(value).map_err(SshError::catalog)?;
+        let view = Ulid::new().to_string();
+        attempts.publish_view(session.owner, session.id, &view)?;
+        session
+            .events
+            .send(InspectionEvent::Projects {
+                view_id: view,
+                machine: machine.clone(),
+                projects,
+                notice: notice.take(),
+            })
+            .map_err(|_| stale())?;
+        match tokio::select! {
+            action = actions.recv() => action,
+            _ = session.cancel.changed() => None,
+        } {
+            Some(Action::SelectProject { selection }) => selected = Some(selection),
+            Some(Action::ListProjects) => continue,
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn operation_notice(error: svode_runtime::RuntimeError) -> String {
+    use svode_runtime::RuntimeError;
+    match error {
+        RuntimeError::Operation { code, evidence } => evidence
+            .as_str()
+            .or_else(|| evidence.get("message").and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or(code),
+        RuntimeError::InvalidParameters { message } => message,
+        RuntimeError::AddressDenied => {
+            "The project is no longer available on the host. Choose a project on this machine."
+                .into()
+        }
+        error => format!("{error:?}"),
+    }
+}
+
+async fn select_project(
+    channel: &ChannelClient,
+    selection: ProjectSelection,
+) -> Result<(ProjectAddress, svode_runtime::projects::SpaceInfo), ChannelError> {
+    // Keyed operation, sent once. A lost response does not retry a mutation.
+    let Value::Object(params) =
+        serde_json::to_value(selection).map_err(|_| ChannelError::InvalidMessage)?
+    else {
+        return Err(ChannelError::InvalidMessage);
+    };
+    let key = channel.operation_key();
+    let value = channel
+        .call_keyed(RequestAddress::Host, SELECT_OPERATION, params, key)
+        .await?;
+    let address: ProjectAddress =
+        serde_json::from_value(value).map_err(|_| ChannelError::InvalidMessage)?;
+    if address.machine_id != channel.hello().machine.id {
+        return Err(ChannelError::InvalidMessage);
+    }
+    let value = channel
+        .call(
+            RequestAddress::Space {
+                project: address.clone(),
+                space_id: None,
+            },
+            "get_space_config",
+            Map::new(),
+        )
+        .await?;
+    let config = serde_json::from_value(value).map_err(|_| ChannelError::InvalidMessage)?;
+    let snapshot = crate::runtime::remote::copy::project_snapshot(
+        &crate::runtime::copy_address::project_key(&address),
+        &config,
+    );
+    Ok((address, snapshot))
 }
 
 async fn read_work(
