@@ -157,17 +157,14 @@ impl ProjectPlacement {
         project: &Path,
         operation: &str,
     ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_runtime::RuntimeError> {
-        use svode_runtime::{RuntimeError, channel::RequestAddress, lifecycle::Work};
+        use svode_runtime::RuntimeError;
         let entry =
             svode_core::project::registry::find_by_path(self.identity().config_dir(), project)
                 .map_err(|_| RuntimeError::AddressDenied)?;
         let address = self.identity().local_project_address(entry.id);
         self.0
             .lifecycle
-            .admit(Work::Operation {
-                operation: operation.to_owned(),
-                address: RequestAddress::Project { project: address },
-            })
+            .admit_project_maintenance(address, operation)
             .map(Some)
     }
 

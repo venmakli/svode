@@ -132,8 +132,10 @@ pub enum StopOutcome {
 #[derive(Default)]
 struct State {
     revision: u64,
+    next_work_id: u64,
     work: BTreeMap<u64, Work>,
     work_projects: HashMap<u64, ProjectAddress>,
+    maintenance: BTreeMap<u64, (ProjectAddress, Work)>,
     retiring: HashSet<ProjectAddress>,
     retired: HashSet<ProjectAddress>,
     stopping: bool,
@@ -186,11 +188,42 @@ impl Lifecycle {
             return Err(RuntimeError::AddressDenied);
         }
         state.revision += 1;
-        let id = state.revision;
+        state.next_work_id += 1;
+        let id = state.next_work_id;
         if let Some(project) = project {
             state.work_projects.insert(id, project);
         }
         state.work.insert(id, work);
+        Ok(WorkLease {
+            owner: self.clone(),
+            id,
+        })
+    }
+
+    /// Maintenance must not race project retirement, but it is not accepted
+    /// user work requiring a separate confirmation to stop the whole runtime.
+    /// The normal shutdown owners already drain or close their maintenance.
+    pub fn admit_project_maintenance(
+        &self,
+        project: ProjectAddress,
+        operation: &str,
+    ) -> Result<WorkLease, RuntimeError> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.stopping {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        if state.retiring.contains(&project) || state.retired.contains(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        state.next_work_id += 1;
+        let id = state.next_work_id;
+        let work = Work::Operation {
+            operation: operation.to_owned(),
+            address: RequestAddress::Project {
+                project: project.clone(),
+            },
+        };
+        state.maintenance.insert(id, (project, work));
         Ok(WorkLease {
             owner: self.clone(),
             id,
@@ -218,7 +251,7 @@ impl Lifecycle {
         if state.stopping || state.retiring.contains(&project) || state.retired.contains(&project) {
             return Err(AppError::PathNotAccessible(project.project_id));
         }
-        let work: Vec<_> = state
+        let mut work: Vec<_> = state
             .work
             .iter()
             .filter(|(id, work)| {
@@ -235,12 +268,24 @@ impl Lifecycle {
                 work: work.clone(),
             })
             .collect();
+        work.extend(
+            state
+                .maintenance
+                .iter()
+                .filter(|(_, (owner, _))| owner == &project)
+                .map(|(id, (_, work))| ActiveWork {
+                    id: *id,
+                    work: work.clone(),
+                }),
+        );
+        work.sort_by_key(|item| item.id);
         if !work.is_empty() {
             return Err(AppError::ProjectLiveWork { work });
         }
         state.retiring.insert(project.clone());
         state.revision += 1;
-        let id = state.revision;
+        state.next_work_id += 1;
+        let id = state.next_work_id;
         state.work.insert(
             id,
             Work::Operation {
@@ -417,7 +462,7 @@ impl Drop for ProjectRetirement {
     }
 }
 
-/// Keeps accepted work visible and prevents idle shutdown until the work exits.
+/// Keeps admitted work under the lifecycle fence for its lifetime.
 pub struct WorkLease {
     owner: Lifecycle,
     id: u64,
@@ -426,6 +471,9 @@ pub struct WorkLease {
 impl Drop for WorkLease {
     fn drop(&mut self) {
         let mut state = self.owner.0.state.lock().unwrap();
+        if state.maintenance.remove(&self.id).is_some() {
+            return;
+        }
         state.work.remove(&self.id);
         state.work_projects.remove(&self.id);
         state.revision += 1;
@@ -562,6 +610,52 @@ mod tests {
         retirement.commit();
         drop(retirement);
         assert!(owner.admit(target_work).is_err());
+    }
+
+    #[test]
+    fn maintenance_fences_project_removal_without_changing_the_stop_contract() {
+        let owner = lifecycle();
+        let project = ProjectAddress {
+            machine_id: Uuid::new_v4(),
+            project_id: "target".into(),
+        };
+        let initial = owner.status().confirmation;
+        let maintenance = owner
+            .admit_project_maintenance(project.clone(), "background_index")
+            .unwrap();
+        let status = owner.status();
+        assert!(status.work.is_empty());
+        assert_eq!(status.confirmation, initial);
+        let Err(AppError::ProjectLiveWork { work }) =
+            owner.begin_project_retirement(project.clone(), Path::new("/project"))
+        else {
+            panic!("retirement must account for active maintenance");
+        };
+        assert_eq!(work.len(), 1);
+        assert_eq!(
+            work[0].work,
+            Work::Operation {
+                operation: "background_index".into(),
+                address: RequestAddress::Project {
+                    project: project.clone(),
+                },
+            },
+        );
+        drop(maintenance);
+        assert_eq!(owner.status().confirmation, initial);
+        let retirement = owner
+            .begin_project_retirement(project.clone(), Path::new("/project"))
+            .unwrap();
+        assert!(
+            owner
+                .admit_project_maintenance(project.clone(), "background_sync")
+                .is_err()
+        );
+        drop(retirement);
+        let _maintenance = owner
+            .admit_project_maintenance(project, "background_sync")
+            .unwrap();
+        assert!(owner.stop_if_idle());
     }
 
     #[tokio::test]

@@ -127,6 +127,13 @@ if (process.env.SVODE_USER_MENU_DOM_PROCESS !== "1") {
     async function settle() {
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
+    async function waitForTransition(condition: () => boolean) {
+      const deadline = Date.now() + 600;
+      while (!condition() && Date.now() < deadline) {
+        await act(settle);
+      }
+      expect(condition()).toBe(true);
+    }
     async function key(element: Element, value: string) {
       await act(async () => {
         element.dispatchEvent(
@@ -238,8 +245,20 @@ if (process.env.SVODE_USER_MENU_DOM_PROCESS !== "1") {
         doc.querySelector('[data-slot="dropdown-menu-content"]'),
       ).toBeNull();
       await key(doc.activeElement!, "Escape");
+      await waitForTransition(
+        () => doc.querySelector('[role="dialog"]') === null,
+      );
       await key(trigger, "ArrowDown");
+      await waitForTransition(
+        () =>
+          doc.activeElement?.getAttribute("role") === "menuitem" &&
+          doc.activeElement.textContent?.includes(email) === true,
+      );
       await key(doc.activeElement!, "ArrowDown");
+      await waitForTransition(
+        () =>
+          doc.activeElement === doc.querySelectorAll('[role="menuitem"]')[1],
+      );
       await key(doc.activeElement!, "Enter");
       expect(
         doc.querySelector('[role="dialog"]')?.textContent?.includes("settings"),

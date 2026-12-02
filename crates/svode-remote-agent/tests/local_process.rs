@@ -1979,28 +1979,11 @@ async fn exercise_managed_process() {
     let second = connect(&installation, &mut replacement).await;
     assert_ne!(old_instance, second.hello().instance_id);
     assert_eq!(saved_machine, second.hello().machine.id);
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let status: LifecycleStatus = serde_json::from_value(
-                call(&second, RequestAddress::Host, STATUS_OPERATION, json!({})).await,
-            )
-            .unwrap();
-            assert!(
-                !status
-                    .work
-                    .iter()
-                    .any(|item| matches!(item.work, Work::AgentTurn { .. }))
-            );
-            if status.work.is_empty() {
-                break;
-            }
-            // The new project's actual initial index work is now visible,
-            // unlike an inactive session. Let it drain normally.
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
+    let status: LifecycleStatus = serde_json::from_value(
+        call(&second, RequestAddress::Host, STATUS_OPERATION, json!({})).await,
+    )
     .unwrap();
+    assert!(status.work.is_empty());
     fs::remove_file(release.with_extension("entered")).unwrap();
     let started = second
         .call_keyed(

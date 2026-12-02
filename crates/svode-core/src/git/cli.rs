@@ -1415,7 +1415,7 @@ mod tests {
                 "configure_std_process_env(",
             ),
             (
-                "apps/desktop/src-tauri/src/git/clone.rs",
+                "crates/svode-runtime/src/git/clone.rs",
                 "configure_process_env(",
             ),
         ];

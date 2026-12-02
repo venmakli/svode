@@ -161,7 +161,10 @@ if (process.env.SVODE_LETTER_DOM !== "1") {
   mock.module("@/features/branding", () => ({
     ProjectLoadingLogo: () => null,
   }));
-  mock.module("@/features/settings", () => ({ useAppVersion: () => "test" }));
+  mock.module("@/features/settings", () => ({
+    useAppVersion: () => "test",
+    AddMachineDialog: () => null,
+  }));
   mock.module("@/features/home/ui/empty-state", () => ({
     EmptyState: () => null,
   }));
