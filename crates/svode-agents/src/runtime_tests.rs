@@ -4906,7 +4906,9 @@ async fn a_root_that_exits_during_initialize_reports_its_stderr_while_a_descenda
 async fn closed_connections_keep_their_state_but_no_process_tasks_or_pipes() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = AgentRuntime::new(RuntimeConfig {
-        connection_idle: Duration::from_millis(60),
+        // Exercise idle closure after acquisition, not an initialization
+        // racing the deliberately short maintenance timer under test load.
+        connection_idle: Duration::from_millis(750),
         request_timeout: Duration::from_millis(500),
         ..RuntimeConfig::default()
     });
