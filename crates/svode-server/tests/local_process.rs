@@ -304,6 +304,8 @@ async fn exercise_owner_devices() {
         Capability::Actors,
         Capability::RoutineDefinitions,
         Capability::Mcp,
+        Capability::Storage,
+        Capability::Variables,
         Capability::AgentSessions,
         Capability::Lifecycle,
     ];
@@ -518,6 +520,8 @@ async fn exercise_process() {
             Capability::Actors,
             Capability::RoutineDefinitions,
             Capability::Mcp,
+            Capability::Storage,
+            Capability::Variables,
             Capability::AgentSessions,
             Capability::Lifecycle
         ]
