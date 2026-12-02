@@ -3,6 +3,7 @@ export type AppSettingsSection =
   | "appearance"
   | "variables"
   | "providers"
+  | "machines"
   | "sessions"
   | "shortcuts"
   | "about";
@@ -19,6 +20,7 @@ export const APP_SETTINGS_SECTION_KINDS = {
   appearance: "app-preference",
   variables: "owner-setting",
   providers: "owner-integration",
+  machines: "owner-integration",
   sessions: "owner-setting",
   shortcuts: "read-only",
   about: "command-derived",

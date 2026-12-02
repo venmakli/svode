@@ -63,6 +63,7 @@ pub fn run() {
             app_windows::handle_single_instance(app, args, cwd);
         }))
         .plugin(webview_file_drop::plugin())
+        .manage(ssh::inspection::Attempts::default())
         .manage(agent_context::AgentContextState::new())
         .manage(svode_runtime::agent_sessions::AgentSessionCatalog::new())
         .manage(agent_runtime::WebviewClients::default())
@@ -96,6 +97,9 @@ pub fn run() {
                     .state::<runtime::RuntimeSignals>()
                     .release(webview.label());
                 agent_runtime::release_webview(webview.app_handle(), webview.label());
+                webview
+                    .state::<ssh::inspection::Attempts>()
+                    .release_webview(webview.label());
                 speech::commands::reload_webview(webview.app_handle(), webview.label());
                 webview
                     .state::<apps::AppSourceState>()
@@ -187,6 +191,9 @@ pub fn run() {
         })
         .invoke_handler(commands::ordered::ordered_handler![
             runtime::runtime_request,
+            ssh::inspection::ssh_inspect_start,
+            ssh::inspection::ssh_inspect_answer,
+            ssh::inspection::ssh_inspect_cancel,
             attachments::commands::attachments_inspect_import_source,
             attachments::commands::attachments_import_file,
             apps::commands::app_process_control,
@@ -316,6 +323,7 @@ fn run_event_loop<T>(event_loop: impl FnOnce() -> T, emergency_stop: impl FnOnce
 /// processes, the agent process trees and the terminal processes. The
 /// speech recognizer exits by itself once its stdin closes.
 fn emergency_stop(app_handle: &tauri::AppHandle) {
+    app_handle.state::<ssh::inspection::Attempts>().cancel_all();
     app_handle.state::<apps::AppProcessState>().kill_all();
     force_stop_managed_processes(app_handle);
 }
@@ -341,6 +349,7 @@ fn shutdown_desktop(app_handle: &tauri::AppHandle) {
 /// What stops without any wait before the exit waits (DF-365 R3 step 1):
 /// the Routine scheduler and the App processes, which get their signal.
 fn stop_before_exit_waits(app_handle: &tauri::AppHandle) {
+    app_handle.state::<ssh::inspection::Attempts>().cancel_all();
     app_handle
         .state::<routines::RoutineSchedulerState>()
         .stop_all();

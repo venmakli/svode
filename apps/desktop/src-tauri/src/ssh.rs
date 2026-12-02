@@ -1,4 +1,12 @@
-//! Desktop-side preparation and delivery of a standalone runtime archive.
+//! Desktop-side SSH connection and standalone runtime archive delivery.
+
+mod askpass;
+mod client;
+pub(crate) mod inspection;
+
+pub fn askpass_main() -> Option<i32> {
+    askpass::run_if_requested()
+}
 
 use std::path::{Path, PathBuf};
 

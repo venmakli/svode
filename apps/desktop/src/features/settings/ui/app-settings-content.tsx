@@ -11,6 +11,7 @@ import {
 } from "./app-settings-sections";
 import { AppShortcutsSection } from "./app-shortcuts-section";
 import { GlobalVariablesSection } from "./app-variables-section";
+import { MachinesSection } from "./machines-section";
 import { ProvidersSection } from "./providers-section";
 import { VoiceInputGroup } from "./voice-input-group";
 
@@ -35,6 +36,7 @@ export function AppSettingsContent({
         <GlobalVariablesSection registerLeaveGuard={registerLeaveGuard} />
       )}
       {section === "providers" && <ProvidersSection />}
+      {section === "machines" && <MachinesSection />}
       {section === "sessions" && <VoiceInputGroup />}
       {section === "shortcuts" && (
         <AppShortcutsSection groups={shortcutGroups} />

@@ -6,6 +6,7 @@ import {
   KeyRound,
   Keyboard,
   MessagesSquare,
+  Monitor,
   Paintbrush,
   User,
 } from "lucide-react";
@@ -34,6 +35,11 @@ export const APP_SETTINGS_NAV_ITEMS: {
     key: "providers",
     label: () => m.settings_providers(),
     icon: Bot,
+  },
+  {
+    key: "machines",
+    label: () => m.settings_machines(),
+    icon: Monitor,
   },
   {
     key: "sessions",

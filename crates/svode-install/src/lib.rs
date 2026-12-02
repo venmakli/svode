@@ -32,6 +32,7 @@ pub mod host_inspection;
 mod layout;
 #[cfg(unix)]
 mod ownership;
+pub mod portable_inspection;
 #[cfg(unix)]
 pub mod shell_path;
 #[cfg(unix)]

@@ -617,6 +617,9 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             remember_last_view(app);
         }
         WindowEvent::Destroyed => {
+            if let Some(attempts) = app.try_state::<crate::ssh::inspection::Attempts>() {
+                attempts.release_webview(&label);
+            }
             app.state::<crate::runtime::RuntimeSignals>()
                 .release(&label);
             let (released, had_projects) = window_state.remove_window(&label);

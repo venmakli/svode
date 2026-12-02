@@ -121,6 +121,27 @@ impl Machine {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn inspect_portable(&self) -> HostInspection {
+        let mut process = self
+            .command(Path::new("/bin/sh"))
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start();
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(svode_install::portable_inspection::SCRIPT.as_bytes())
+            .unwrap();
+        let output = process.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let mut stdout = b"login shell banner\n".to_vec();
+        stdout.extend(output.stdout);
+        svode_install::portable_inspection::parse(&stdout).unwrap()
+    }
+
     /// Runs the `svode` launcher and returns its stdout.
     fn svode(&self) -> String {
         let output = self
@@ -192,6 +213,7 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
     let layout = machine.layout();
     fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o500)).unwrap();
     let report = machine.inspect_host();
+    assert_eq!(machine.inspect_portable(), report);
     assert_eq!(report.installation, HostInstallation::Absent);
     let id = Command::new("/usr/bin/id").arg("-un").run();
     assert_eq!(report.account, stdout(&id).trim_end());
@@ -206,6 +228,10 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
     symlink("missing-installation", layout.root()).unwrap();
     assert!(matches!(
         machine.inspect_host().installation,
+        HostInstallation::Unknown { .. }
+    ));
+    assert!(matches!(
+        machine.inspect_portable().installation,
         HostInstallation::Unknown { .. }
     ));
     fs::remove_file(layout.root()).unwrap();
@@ -226,6 +252,8 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
                 && !active.ssh_bridge
     ));
 
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
+
     // A bridge declared by the bundle is metadata. Inspection must never
     // run a program from the installed bundle, even to query its version.
     record.ssh_bridge = true;
@@ -241,6 +269,7 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
         HostInstallation::Installed { active, pending: None }
             if active.kind == RuntimeKind::Standalone && active.ssh_bridge
     ));
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
     assert!(!machine.home.join("probe-ran-installed-code").exists());
     assert_eq!(fs::read(&manifest).unwrap(), bridged);
 
@@ -248,6 +277,10 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
     assert!(matches!(
         machine.inspect_host().installation,
         HostInstallation::Unknown { code, .. } if code == "INVALID_RUNTIME"
+    ));
+    assert!(matches!(
+        machine.inspect_portable().installation,
+        HostInstallation::Unknown { .. }
     ));
     fs::write(&manifest, &bridged).unwrap();
 
@@ -260,6 +293,7 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
                 && active.version == "0.0.8"
                 && active.ssh_bridge
     ));
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
     assert_eq!(fs::read(&manifest).unwrap(), bridged);
 }
 
@@ -286,6 +320,7 @@ fn host_inspection_does_not_take_ownership_or_recover_interrupted_activation() {
         HostInstallation::Installed { active, pending: Some(pending) }
             if active.version == "1.1.0" && pending.candidate.version == "1.2.0"
     ));
+    assert_eq!(machine.inspect_portable(), machine.inspect_host());
     assert_eq!(fs::read(&pending_path).unwrap(), waiting);
     assert_eq!(
         layout
@@ -311,6 +346,9 @@ fn host_inspection_does_not_take_ownership_or_recover_interrupted_activation() {
         machine.inspect_host().installation,
         HostInstallation::Unknown { code, .. } if code == "INSTALL_UPDATE_IN_PROGRESS"
     ));
+    assert!(
+        matches!(machine.inspect_portable().installation, HostInstallation::Unknown { code, .. } if code == "INSTALL_UPDATE_IN_PROGRESS")
+    );
     assert_eq!(fs::read(&pending_path).unwrap(), interrupted);
     assert_eq!(
         fs::read_link(layout.root().join("current")).unwrap(),
