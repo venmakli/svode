@@ -60,9 +60,17 @@ pub enum HostInstallation {
 
 #[cfg(unix)]
 pub fn inspect_host() -> Result<HostInspection, crate::InstallError> {
+    inspect_host_with(|| crate::Layout::user()?.inspect_installation())
+}
+
+/// Produce the same report with a caller-held installation transaction.
+#[cfg(unix)]
+pub(crate) fn inspect_host_with(
+    installation: impl FnOnce() -> Result<HostInstallation, crate::InstallError>,
+) -> Result<HostInspection, crate::InstallError> {
     use std::process::{Command, Stdio};
 
-    use crate::{InstallError, Layout};
+    use crate::InstallError;
 
     // The login account comes from the process's effective UID, not USER or LOGNAME.
     let id = Command::new("/usr/bin/id")
@@ -80,12 +88,10 @@ pub fn inspect_host() -> Result<HostInspection, crate::InstallError> {
                 "Could not identify the login account",
             )
         })?;
-    let installation = Layout::user()
-        .and_then(|layout| layout.inspect_installation())
-        .unwrap_or_else(|error| HostInstallation::Unknown {
-            code: error.code.to_owned(),
-            reason: error.message,
-        });
+    let installation = installation().unwrap_or_else(|error| HostInstallation::Unknown {
+        code: error.code.to_owned(),
+        reason: error.message,
+    });
 
     Ok(HostInspection {
         account: account.to_owned(),
@@ -93,6 +99,69 @@ pub fn inspect_host() -> Result<HostInspection, crate::InstallError> {
         architecture: host_architecture().to_owned(),
         installation,
     })
+}
+
+/// A consent is tied to the exact account, platform and installation shown to
+/// the user. Both inspection sources serialize the same typed report.
+pub fn consent_digest(report: &HostInspection) -> Result<String, InstallError> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(report)
+        .map_err(|error| InstallError::new("HOST_INSPECTION_INVALID", error.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// A clean host or an explicitly approved standalone upgrade. An unknown
+/// or Desktop-owned installation cannot authorize a standalone write.
+pub fn can_deliver(report: &HostInspection) -> bool {
+    match &report.installation {
+        HostInstallation::Absent => true,
+        HostInstallation::Installed { active, pending } => {
+            active.kind == RuntimeKind::Standalone
+                && !pending
+                    .as_ref()
+                    .is_some_and(|p| p.candidate.kind == RuntimeKind::Desktop)
+        }
+        HostInstallation::Unknown { .. } => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallOffer {
+    Install,
+    Update,
+}
+
+/// A pre-bridge standalone newer than this client cannot be replaced with
+/// its older bundle. Bridge-capable installations negotiate in the handshake.
+pub fn legacy_upgrade_would_downgrade(report: &HostInspection, client_version: &str) -> bool {
+    let Ok(selected) = semver::Version::parse(client_version) else {
+        return true;
+    };
+    matches!(&report.installation, HostInstallation::Installed { active, .. }
+        if active.kind == RuntimeKind::Standalone && !active.ssh_bridge
+            && semver::Version::parse(&active.version).is_ok_and(|active| selected.cmp_precedence(&active).is_lt()))
+}
+
+/// The pre-handshake inspection can recognize a clean or pre-bridge host.
+/// A bridged host negotiates compatibility before an update is requested.
+pub fn install_offer(report: &HostInspection, client_version: &str) -> Option<InstallOffer> {
+    if semver::Version::parse(client_version).is_err() || !can_deliver(report) {
+        return None;
+    }
+    match &report.installation {
+        HostInstallation::Absent => Some(InstallOffer::Install),
+        HostInstallation::Installed { active, pending }
+            if !active.ssh_bridge
+                && pending
+                    .as_ref()
+                    .is_none_or(|pending| pending.error.is_some())
+                && !legacy_upgrade_would_downgrade(report, client_version) =>
+        {
+            Some(InstallOffer::Update)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -241,4 +310,45 @@ pub(crate) fn inspect_installation(
         })
         .transpose()?;
     Ok(HostInstallation::Installed { active, pending })
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+
+    #[test]
+    fn negotiation_not_build_number_controls_a_bridge_capable_host() {
+        let mut report = HostInspection {
+            account: "owner".into(),
+            operating_system: "linux".into(),
+            architecture: "x86_64".into(),
+            installation: HostInstallation::Absent,
+        };
+        assert_eq!(install_offer(&report, "1.0.0"), Some(InstallOffer::Install));
+        let record = |kind, bridge| RuntimeRecord {
+            kind,
+            version: "2.0.0".into(),
+            binaries: None,
+            ssh_bridge: bridge,
+        };
+        report.installation = HostInstallation::Installed {
+            active: record(RuntimeKind::Standalone, false),
+            pending: None,
+        };
+        assert!(legacy_upgrade_would_downgrade(&report, "1.0.0"));
+        assert_eq!(install_offer(&report, "1.0.0"), None);
+        assert_eq!(install_offer(&report, "2.0.0"), Some(InstallOffer::Update));
+        report.installation = HostInstallation::Installed {
+            active: record(RuntimeKind::Standalone, true),
+            pending: None,
+        };
+        assert_eq!(install_offer(&report, "3.0.0"), None);
+        assert!(can_deliver(&report)); // after a compatible-status negotiation says update
+        report.installation = HostInstallation::Installed {
+            active: record(RuntimeKind::Desktop, false),
+            pending: None,
+        };
+        assert!(!can_deliver(&report));
+        assert_eq!(install_offer(&report, "3.0.0"), None);
+    }
 }

@@ -18,6 +18,8 @@ import {
   type SshInspectionStep,
 } from "../hooks/use-ssh-inspection";
 import { MachineInspectionResult } from "./machine-inspection-result";
+import { MachineInstallConsent } from "./machine-install-consent";
+import { MachineUpdateWork } from "./machine-update-work";
 
 function SshPrompt({
   prompt,
@@ -115,6 +117,27 @@ export function AddMachineDialog({
     </Button>
   );
 
+  const inspected = flow.step.kind === "inspected" ? flow.step : null;
+  const result = inspected && (
+    <>
+      <MachineInspectionResult
+        address={flow.address}
+        report={inspected.report}
+        supported={inspected.supported}
+        changeAttempted={inspected.changeAttempted}
+        clientTooOld={inspected.clientTooOld}
+      />
+      {inspected.notice && !inspected.offer && (
+        <p
+          role="alert"
+          className="text-sm text-destructive wrap-break-word whitespace-pre-wrap"
+        >
+          {inspected.notice}
+        </p>
+      )}
+    </>
+  );
+
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
@@ -174,10 +197,28 @@ export function AddMachineDialog({
             >
               <LoaderCircle className="size-4 shrink-0 animate-spin" />
               <span className="wrap-break-word">
-                {m.settings_machines_checking({ address: flow.address })}
+                {flow.step.action === "install"
+                  ? m.settings_machines_installing({ address: flow.address })
+                  : flow.step.action === "confirm_update"
+                    ? m.settings_machines_updating({ address: flow.address })
+                    : m.settings_machines_checking({ address: flow.address })}
               </span>
             </div>
-            <DialogFooter>{cancelItem}</DialogFooter>
+            {flow.step.action === "install" ||
+            flow.step.action === "confirm_update" ? (
+              <>
+                <p className="text-sm text-muted-foreground">
+                  {m.settings_machines_install_close_note()}
+                </p>
+                <DialogFooter>
+                  <Button variant="outline" onClick={close}>
+                    {m.settings_tools_close()}
+                  </Button>
+                </DialogFooter>
+              </>
+            ) : (
+              <DialogFooter>{cancelItem}</DialogFooter>
+            )}
           </>
         ) : flow.step.kind === "prompt" ? (
           <SshPrompt
@@ -187,22 +228,44 @@ export function AddMachineDialog({
             onAnswer={(id, reply) => void flow.answer(id, reply)}
             onCancel={close}
           />
+        ) : flow.step.offer ? (
+          <MachineInstallConsent
+            key={flow.step.viewId}
+            offer={flow.step.offer}
+            version={flow.step.clientVersion}
+            notice={flow.step.notice}
+            onApprove={(archive) =>
+              void flow.action({ kind: "install", archive })
+            }
+            onCancel={close}
+          >
+            {result}
+          </MachineInstallConsent>
+        ) : flow.step.pendingUpdate ? (
+          <MachineUpdateWork
+            key={flow.step.viewId}
+            update={flow.step.update}
+            onRefresh={() => void flow.action({ kind: "update_status" })}
+            onConfirm={(confirmation) =>
+              void flow.action({ kind: "confirm_update", confirmation })
+            }
+            onClose={close}
+          >
+            {result}
+          </MachineUpdateWork>
         ) : (
           <>
-            <div className="min-h-0 overflow-y-auto">
-              <MachineInspectionResult
-                address={flow.address}
-                report={flow.step.report}
-                supported={flow.step.supported}
-              />
-            </div>
+            <div className="min-h-0 overflow-y-auto grid gap-4">{result}</div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={flow.edit}>
                 {m.settings_machines_change_address()}
               </Button>
               {flow.step.report.installation.state === "unknown" &&
               flow.step.supported ? (
-                <Button type="button" onClick={() => void flow.start()}>
+                <Button
+                  type="button"
+                  onClick={() => void flow.action({ kind: "refresh" })}
+                >
                   {m.app_retry()}
                 </Button>
               ) : (

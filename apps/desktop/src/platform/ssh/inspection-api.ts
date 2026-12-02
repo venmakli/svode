@@ -1,4 +1,5 @@
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
+import { openDialog } from "@/platform/native/dialog";
 
 export type SshRuntimeRecordDto = {
   kind: "desktop" | "standalone";
@@ -30,9 +31,59 @@ export type SshHostInspectionDto = {
 
 export type SshPromptKind = "secret" | "confirm" | "notice";
 
+export type SshInstallOffer = "install" | "update";
+
+export type SshActiveWorkDto =
+  | {
+      id: number;
+      kind: "operation";
+      operation: string;
+      address:
+        | { scope: "host" }
+        | {
+            scope: "project";
+            project: { machineId: string; projectId: string };
+          }
+        | {
+            scope: "space";
+            project: { machineId: string; projectId: string };
+            spaceId: string | null;
+          };
+    }
+  | {
+      id: number;
+      kind: "agent_turn";
+      agent: string;
+      session: { agent: string; namespace: string; sessionId: string } | null;
+      cwd: string;
+    };
+
+export type SshUpdateWorkDto = {
+  work: SshActiveWorkDto[];
+  updateConfirmation: string | null;
+};
+
+export type SshInspectionAction =
+  | { kind: "refresh" }
+  | { kind: "install"; archive: string }
+  | { kind: "update_status" }
+  | { kind: "confirm_update"; confirmation: string };
+
 export type SshInspectionEventDto =
   | { kind: "prompt"; id: string; promptKind: SshPromptKind; text: string }
-  | { kind: "inspected"; report: SshHostInspectionDto; supported: boolean }
+  | {
+      kind: "inspected";
+      report: SshHostInspectionDto;
+      supported: boolean;
+      viewId: string;
+      clientVersion: string;
+      clientTooOld: boolean;
+      pendingUpdate: boolean;
+      offer: SshInstallOffer | null;
+      notice: string | null;
+      changeAttempted: boolean;
+      update: SshUpdateWorkDto | null;
+    }
   | { kind: "failed"; code: string; message: string };
 
 export function startSshInspection(
@@ -62,4 +113,25 @@ export function answerSshInspection(
 
 export function cancelSshInspection(attemptId: string) {
   return invokeCommand<void>("ssh_inspect_cancel", { attemptId });
+}
+
+export function actOnSshInspection(
+  attemptId: string,
+  viewId: string,
+  action: SshInspectionAction,
+) {
+  return invokeCommand<void>("ssh_inspect_action", {
+    attemptId,
+    viewId,
+    action,
+  });
+}
+
+export async function chooseStandaloneArchive(): Promise<string | null> {
+  const path = await openDialog({
+    multiple: false,
+    directory: false,
+    filters: [{ name: "Svode standalone archive", extensions: ["gz"] }],
+  });
+  return typeof path === "string" ? path : null;
 }

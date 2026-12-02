@@ -14,10 +14,14 @@ export function MachineInspectionResult({
   address,
   report,
   supported,
+  changeAttempted,
+  clientTooOld,
 }: {
   address: string;
   report: SshHostInspectionDto;
   supported: boolean;
+  changeAttempted?: boolean;
+  clientTooOld?: boolean;
 }) {
   const { installation } = report;
   return (
@@ -80,7 +84,9 @@ export function MachineInspectionResult({
         <p className="text-muted-foreground text-sm">
           {installation.active.kind === "desktop"
             ? m.settings_machines_update_desktop()
-            : m.settings_machines_update_standalone()}
+            : clientTooOld
+              ? m.runtime_connection_update_client()
+              : m.settings_machines_update_standalone()}
         </p>
       ) : (
         <p className="text-muted-foreground text-sm">
@@ -88,7 +94,9 @@ export function MachineInspectionResult({
         </p>
       )}
       <p className="text-muted-foreground text-sm">
-        {m.settings_machines_readonly_note()}
+        {changeAttempted
+          ? m.settings_machines_current_state_note()
+          : m.settings_machines_readonly_note()}
       </p>
     </div>
   );

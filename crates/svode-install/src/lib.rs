@@ -45,8 +45,8 @@ pub use layout::{Layout, Runtime};
 #[cfg(unix)]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
-    install_delivered, install_standalone, resolve_launch, take_desktop_ownership,
-    uninstall_standalone,
+    install_delivered, install_delivered_with_consent, install_standalone, resolve_launch,
+    take_desktop_ownership, uninstall_standalone,
 };
 #[cfg(unix)]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};

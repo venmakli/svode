@@ -3,6 +3,7 @@
 mod askpass;
 mod client;
 pub(crate) mod inspection;
+mod installation;
 
 pub fn askpass_main() -> Option<i32> {
     askpass::run_if_requested()

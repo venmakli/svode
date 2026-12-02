@@ -36,8 +36,8 @@ mod unix {
     use svode_install::shell_path::{self, PathEntry, Shell};
     use svode_install::{
         InstallError, Layout, RuntimeKind, RuntimeRecord, StandaloneInstall, StandaloneRemoval,
-        Unavailable, VERSION, diagnostic, install_delivered, install_standalone, resolve_launch,
-        uninstall_standalone,
+        Unavailable, VERSION, diagnostic, install_delivered, install_delivered_with_consent,
+        install_standalone, resolve_launch, uninstall_standalone,
     };
 
     /// Runs `name` of the active runtime with `args`. When that is not
@@ -76,8 +76,9 @@ mod unix {
 
     pub fn installer(args: &[String]) -> i32 {
         let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["install"] => install(false),
-            ["install", "--delivered"] => install(true),
+            ["install"] => install(false, None),
+            ["install", "--delivered"] => install(true, None),
+            ["install", "--delivered", "--consent", digest] => install(true, Some(digest)),
             ["status"] | ["status", "--json"] => status(),
             ["inspect-host"] => inspect(),
             ["uninstall"] => uninstall(),
@@ -116,7 +117,7 @@ mod unix {
             .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))
     }
 
-    fn install(delivered: bool) -> Result<String, InstallError> {
+    fn install(delivered: bool, consent: Option<&str>) -> Result<String, InstallError> {
         let exe = std::env::current_exe()
             .and_then(|exe| exe.canonicalize())
             .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))?;
@@ -128,12 +129,14 @@ mod unix {
         })?;
         let layout = Layout::user()?;
         let launchers = launchers(&layout);
-        let install = if delivered {
-            install_delivered
+        let installed = if let Some(digest) = consent {
+            install_delivered_with_consent(&layout, source, VERSION, digest)?
+        } else if delivered {
+            install_delivered(&layout, source, VERSION)?
         } else {
-            install_standalone
+            install_standalone(&layout, source, VERSION)?
         };
-        let mut report = match install(&layout, source, VERSION)? {
+        let mut report = match installed {
             StandaloneInstall::Active { previous } => format!(
                 "Installed the standalone Svode runtime {VERSION}{}; it is the active runtime.\n{launchers}{}",
                 replaced(previous.as_ref()),

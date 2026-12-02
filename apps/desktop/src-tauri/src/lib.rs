@@ -192,6 +192,7 @@ pub fn run() {
         .invoke_handler(commands::ordered::ordered_handler![
             runtime::runtime_request,
             ssh::inspection::ssh_inspect_start,
+            ssh::inspection::ssh_inspect_action,
             ssh::inspection::ssh_inspect_answer,
             ssh::inspection::ssh_inspect_cancel,
             attachments::commands::attachments_inspect_import_source,

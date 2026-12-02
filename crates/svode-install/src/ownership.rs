@@ -93,7 +93,7 @@ pub fn install_standalone(
     source: &Path,
     version: &str,
 ) -> Result<StandaloneInstall, InstallError> {
-    install_archive(layout, source, version, false)
+    install_archive(layout, source, version, false, None)
 }
 
 /// A delivered update was approved for a standalone installation.
@@ -102,7 +102,18 @@ pub fn install_delivered(
     source: &Path,
     version: &str,
 ) -> Result<StandaloneInstall, InstallError> {
-    install_archive(layout, source, version, true)
+    install_archive(layout, source, version, true, None)
+}
+
+/// Install only if the account and coherent installation still match the
+/// report approved by the client before the transfer.
+pub fn install_delivered_with_consent(
+    layout: &Layout,
+    source: &Path,
+    version: &str,
+    expected: &str,
+) -> Result<StandaloneInstall, InstallError> {
+    install_archive(layout, source, version, true, Some(expected))
 }
 
 fn install_archive(
@@ -110,11 +121,24 @@ fn install_archive(
     source: &Path,
     version: &str,
     delivered: bool,
+    consent: Option<&str>,
 ) -> Result<StandaloneInstall, InstallError> {
     layout.check_not_project()?;
     let (binaries, payload) = (source.join("bin"), source.join(PAYLOAD));
     layout::check_source(&binaries, &payload)?;
     let _transaction = layout.installation_lock()?;
+    if let Some(expected) = consent {
+        use crate::host_inspection::{
+            can_deliver, consent_digest, inspect_host_with, inspect_installation,
+        };
+        let actual = inspect_host_with(|| inspect_installation(layout))?;
+        if !can_deliver(&actual) || consent_digest(&actual)? != expected {
+            return Err(InstallError::new(
+                "INSTALL_CONSENT_STALE",
+                "The host installation or account changed. Inspect the host and approve the action again.",
+            ));
+        }
+    }
     layout.prepare_update()?;
     let desktop = active_desktop(layout);
     if (delivered && desktop.is_some()) || layout.has_desktop_update()? {

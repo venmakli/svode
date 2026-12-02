@@ -10,7 +10,7 @@
 set -eu
 
 usage() {
-  echo "usage: sh install.sh <svode archive .tar.gz> | --delivered <archive .tar.gz> <expected SHA-256> | --uninstall" >&2
+  echo "usage: sh install.sh <svode archive .tar.gz> | --delivered <archive .tar.gz> <expected SHA-256> | --delivered-stdin <expected SHA-256> <consent digest> | --uninstall" >&2
   exit 2
 }
 
@@ -20,6 +20,8 @@ invalid_digest() {
 }
 
 expected=
+consent=
+streamed=no
 case "${1-}" in
   --uninstall)
     [ "$#" -eq 1 ] || usage
@@ -38,11 +40,17 @@ case "${1-}" in
     [ "$#" -eq 3 ] || usage
     archive=$2
     expected=$3
-    [ "${#expected}" -eq 64 ] || invalid_digest
-    case "$expected" in
-      *[!0123456789abcdefABCDEF]*) invalid_digest ;;
+    ;;
+  --delivered-stdin)
+    [ "$#" -eq 3 ] || usage
+    streamed=yes
+    archive=stdin
+    expected=$2
+    consent=$3
+    [ "${#consent}" -eq 64 ] || invalid_digest
+    case "$consent" in
+      *[!0123456789abcdef]*) invalid_digest ;;
     esac
-    expected=$(printf '%s' "$expected" | tr 'ABCDEF' 'abcdef')
     ;;
   *)
     [ "$#" -eq 1 ] || usage
@@ -50,7 +58,14 @@ case "${1-}" in
     ;;
 esac
 
-[ -f "$archive" ] || usage
+if [ "$streamed" = yes ] || [ "${1-}" = --delivered ]; then
+  [ "${#expected}" -eq 64 ] || invalid_digest
+  case "$expected" in
+    *[!0123456789abcdefABCDEF]*) invalid_digest ;;
+  esac
+  expected=$(printf '%s' "$expected" | tr 'ABCDEF' 'abcdef')
+fi
+[ "$streamed" = yes ] || [ -f "$archive" ] || usage
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/svode-install.XXXXXX")
 trap 'rm -rf "$workdir"' EXIT
 
@@ -58,7 +73,11 @@ input=$archive
 if [ -n "$expected" ]; then
   # Verify a private copy so changing the delivered file cannot change what tar reads.
   input=$workdir/archive.tar.gz
-  cat < "$archive" > "$input"
+  if [ "$streamed" = yes ]; then
+    cat > "$input"
+  else
+    cat < "$archive" > "$input"
+  fi
   if command -v sha256sum >/dev/null 2>&1; then
     checksum=$(sha256sum < "$input")
   elif command -v shasum >/dev/null 2>&1; then
@@ -78,7 +97,9 @@ mkdir "$unpacked"
 tar -xzf "$input" -C "$unpacked"
 for root in "$unpacked"/svode-*; do
   if [ -x "$root/bin/svode-launcher" ]; then
-    if [ -n "$expected" ]; then
+    if [ -n "$consent" ]; then
+      "$root/bin/svode-launcher" install --delivered --consent "$consent"
+    elif [ -n "$expected" ]; then
       "$root/bin/svode-launcher" install --delivered
     else
       "$root/bin/svode-launcher" install

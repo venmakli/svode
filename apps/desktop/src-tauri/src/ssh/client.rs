@@ -12,6 +12,7 @@ use tokio::process::Command;
 pub(super) struct Client {
     executable: std::path::PathBuf,
     config: TempDir,
+    multiplex: bool,
 }
 
 /// Accept a single OpenSSH destination (alias, hostname or user@host) -- no
@@ -44,20 +45,79 @@ impl Client {
         options
             .open(config.path().join("config"))?
             .write_all(policy.as_bytes())?;
-        Ok(Self { executable, config })
+        Ok(Self {
+            executable,
+            config,
+            multiplex: false,
+        })
     }
 
-    pub(super) fn command(&self, address: &str) -> Command {
+    fn base_command(&self) -> Command {
         let mut command = Command::new(&self.executable);
         command
             // A relative -F also works when the temporary directory has
             // spaces: OpenSSH forwards this argument to implicit jump commands.
             .current_dir(self.config.path())
-            .args(["-T", "-F", "config", "--", address])
+            .args(["-T", "-F", "config"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
+    }
+
+    pub(super) fn command(&self, address: &str) -> Command {
+        let mut command = self.base_command();
+        if self.multiplex {
+            // OpenSSH can fall back to a new login if a control socket has
+            // disappeared. Commands in an already-authenticated attempt must
+            // instead fail closed: only its own live master can carry them.
+            command.args([
+                "-S",
+                "control",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ProxyCommand=/usr/bin/false",
+            ]);
+        }
+        command.args(["--", address]);
+        command
+    }
+
+    #[cfg(unix)]
+    pub(super) fn master(&self, address: &str) -> io::Result<Command> {
+        let mut command = self.base_command();
+        command
+            .args(["-N", "-M", "-S", "control", "--", address])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(
+                self.config.path().join("master.stderr"),
+            )?);
+        Ok(command)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn master_ready(&mut self) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(self.config.path().join("control"))
+            .is_ok_and(|metadata| metadata.file_type().is_socket())
+        {
+            self.multiplex = true;
+        }
+        self.multiplex
+    }
+
+    #[cfg(unix)]
+    pub(super) fn master_diagnostic(&self) -> String {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if let Ok(file) = std::fs::File::open(self.config.path().join("master.stderr")) {
+            let _ = file.take(64 * 1024).read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).trim().to_owned()
     }
 }
 
@@ -93,9 +153,8 @@ fn configuration(system: &Path, interactive: bool) -> io::Result<String> {
     }
     let trust = if interactive { "ask" } else { "yes" };
     let batch = if interactive { "no" } else { "yes" };
-    // This slice opens one inspection command. Later multi-step callers
-    // must own a private multiplex connection rather than attach to a user
-    // ControlMaster authenticated under an unrelated host-key policy.
+    // Only the process we own may opt in to a private multiplex connection.
+    // Jump processes never attach under an unrelated host-key policy.
     // Never run a configured RemoteCommand or start unrelated forwards as a
     // side effect of this connection. User identity, aliases, agent and the
     // known-hosts stores are still OpenSSH configuration.
@@ -132,6 +191,40 @@ mod tests {
         ] {
             assert!(!valid_address(address), "{address}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_multiplex_commands_cannot_fall_back_to_independent_login() {
+        let client = Client {
+            executable: "ssh".into(),
+            config: tempfile::tempdir().unwrap(),
+            multiplex: true,
+        };
+        let command = client.command("fixture");
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-T",
+                "-F",
+                "config",
+                "-S",
+                "control",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ProxyCommand=/usr/bin/false",
+                "--",
+                "fixture"
+            ]
+        );
     }
 
     #[cfg(unix)]

@@ -1016,3 +1016,109 @@ fn install_update_and_uninstall_keep_the_secrets_file_and_uninstall_names_it() {
         stdout(&output)
     );
 }
+
+#[test]
+fn streamed_install_requires_the_exact_read_only_consent_under_the_installation_lock() {
+    use svode_install::host_inspection::consent_digest;
+
+    let machine = Machine::new();
+    let clean = machine.inspect_portable();
+    let consent = consent_digest(&clean).unwrap();
+    let archive = machine.archive("consent");
+    let bytes = archive_bytes(&machine, &archive);
+    let deliver = |consent: &str| stream_install(&machine, &bytes, consent);
+
+    let wrong = deliver(&"0".repeat(64));
+    assert!(!wrong.status.success());
+    assert!(stderr(&wrong).contains("INSTALL_CONSENT_STALE"));
+    assert_eq!(machine.inspect_portable(), clean);
+    assert!(!machine.home.join(".zshrc").exists());
+
+    let received = deliver(&consent);
+    assert!(received.status.success(), "{}", stderr(&received));
+    let installed = machine.inspect_portable();
+    assert!(
+        matches!(&installed.installation, HostInstallation::Installed { active, pending: None }
+        if active.kind == RuntimeKind::Standalone && active.version == svode_install::VERSION)
+    );
+    let duplicate = deliver(&consent);
+    assert!(!duplicate.status.success());
+    assert_eq!(machine.inspect_portable(), installed);
+
+    let approved = consent_digest(&installed).unwrap();
+    let (binaries, payload) = machine.desktop("new-owner");
+    take_desktop_ownership(
+        &machine.layout(),
+        &DesktopRuntime {
+            binaries: &binaries,
+            payload: &payload,
+            version: svode_install::VERSION,
+        },
+    )
+    .unwrap();
+    let desktop = machine.inspect_portable();
+    let rejected = deliver(&approved);
+    assert!(!rejected.status.success());
+    assert!(stderr(&rejected).contains("INSTALL_CONSENT_STALE"));
+    assert_eq!(machine.inspect_portable(), desktop);
+}
+
+fn archive_bytes(machine: &Machine, archive: &Path) -> Vec<u8> {
+    let tarball = machine.home.join("archive.tar.gz");
+    let output = Command::new("/usr/bin/tar")
+        .args(["-czf"])
+        .arg(&tarball)
+        .arg("-C")
+        .arg(archive.parent().unwrap())
+        .arg(archive.file_name().unwrap())
+        .run();
+    assert!(output.status.success(), "{}", stderr(&output));
+    fs::read(&tarball).unwrap()
+}
+
+fn stream_install(machine: &Machine, bytes: &[u8], consent: &str) -> Output {
+    use sha2::{Digest, Sha256};
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh");
+    let mut child = machine
+        .command(Path::new("/bin/sh"))
+        .arg(&script)
+        .args(["--delivered-stdin", &sha, consent])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_consented_stream_prepares_the_candidate_without_retiring_live_installation() {
+    use svode_install::host_inspection::consent_digest;
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let old = machine.archive("old");
+    install_standalone(&layout, &old, "0.0.7").unwrap();
+    let executable = layout
+        .active_binary(REMOTE_AGENT_BINARY)
+        .canonicalize()
+        .unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("fixture must hold the live installation");
+    };
+    let before = machine.inspect_portable();
+    let consent = consent_digest(&before).unwrap();
+    let candidate = machine.archive("candidate");
+    let sent = stream_install(&machine, &archive_bytes(&machine, &candidate), &consent);
+    assert!(sent.status.success(), "{}", stderr(&sent));
+    let pending = machine.inspect_portable();
+    assert!(matches!(&pending.installation,
+      HostInstallation::Installed { active, pending: Some(candidate) }
+        if active.version == "0.0.7" && candidate.candidate.version == svode_install::VERSION));
+    assert!(!layout.apply_idle_update().unwrap());
+    assert_eq!(machine.inspect_portable(), pending);
+    drop(lease);
+    assert!(layout.apply_idle_update().unwrap());
+    assert!(matches!(machine.inspect_portable().installation,
+      HostInstallation::Installed { active, pending: None } if active.version == svode_install::VERSION));
+}

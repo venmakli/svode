@@ -42,6 +42,8 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
     }[] = [];
     const answers: unknown[] = [];
     const cancellations: string[] = [];
+    const actions: unknown[] = [];
+    let pick: string | null = null;
     mockNativeIpc((command, payload) => {
       if (command === "ssh_inspect_start") {
         const { attemptId, address, events } = payload as {
@@ -52,6 +54,10 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         attempts.push({ id: attemptId, address, send: events.onmessage });
       } else if (command === "ssh_inspect_answer") {
         answers.push(payload);
+      } else if (command === "ssh_inspect_action") {
+        actions.push(payload);
+      } else if (command === "plugin:dialog|open") {
+        return pick;
       } else if (command === "ssh_inspect_cancel") {
         cancellations.push((payload as { attemptId: string }).attemptId);
       } else {
@@ -100,6 +106,16 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         await tick();
       });
     };
+    const view = {
+      viewId: "view",
+      clientVersion: "0.0.11",
+      clientTooOld: false,
+      pendingUpdate: false,
+      offer: null,
+      notice: null,
+      update: null,
+      changeAttempted: false,
+    } as const;
     const report = {
       account: "fixture",
       operatingSystem: "linux",
@@ -187,6 +203,7 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
 
       await send(2, {
         kind: "inspected",
+        ...view,
         supported: true,
         report: {
           ...report,
@@ -201,8 +218,16 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         "Cannot verify owner",
       );
       await click("Retry");
-      await send(3, {
+      expect(actions).toEqual([
+        {
+          attemptId: attempts[2]!.id,
+          viewId: "view",
+          action: { kind: "refresh" },
+        },
+      ]);
+      await send(2, {
         kind: "inspected",
+        ...view,
         supported: false,
         report: {
           ...report,
@@ -216,8 +241,9 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       expect(document.body.textContent).toContain("linux / aarch64");
       await click("Change address");
       await submit();
-      await send(4, {
+      await send(3, {
         kind: "inspected",
+        ...view,
         supported: true,
         report: {
           ...report,
@@ -237,6 +263,188 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       );
       await click("Close");
       expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+      await click("Add machine");
+      await fill("ssh-address", "fixture");
+      await submit();
+      const clean = {
+        kind: "inspected" as const,
+        ...view,
+        viewId: "clean",
+        supported: true,
+        offer: "install" as const,
+        report: { ...report, installation: { state: "absent" as const } },
+      };
+      await send(4, clean);
+      expect(document.body.textContent).toContain("Install Svode 0.0.11?");
+      expect(document.body.textContent).toContain("~/.svode");
+      expect(document.body.textContent).toContain("PATH");
+      expect(button("Install Svode").disabled).toBe(true);
+      pick = "/client/svode-archive.tar.gz";
+      await click("Choose archive…");
+      expect(document.body.textContent).toContain(pick);
+      expect(button("Install Svode").disabled).toBe(false);
+      expect(actions).toHaveLength(1);
+      await click("Cancel");
+      expect(actions).toHaveLength(1);
+
+      await click("Add machine");
+      await fill("ssh-address", "fixture");
+      await submit();
+      await send(5, clean);
+      await click("Choose archive…");
+      await click("Install Svode");
+      expect(actions.at(-1)).toEqual({
+        attemptId: attempts[5]!.id,
+        viewId: "clean",
+        action: { kind: "install", archive: pick },
+      });
+      expect(document.querySelector('[role="status"]')?.textContent).toContain(
+        "Delivering and installing",
+      );
+      await send(5, {
+        ...clean,
+        viewId: "bad-digest",
+        notice: "Archive SHA-256 does not match",
+      });
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+        "SHA-256",
+      );
+      expect(button("Install Svode").disabled).toBe(true);
+      await click("Choose archive…");
+      await click("Install Svode");
+      const pending = {
+        ...view,
+        kind: "inspected" as const,
+        viewId: "pending",
+        pendingUpdate: true,
+        supported: true,
+        changeAttempted: true,
+        report: {
+          ...report,
+          installation: {
+            state: "installed" as const,
+            active: { kind: "standalone" as const, version: "0.0.10" },
+            pending: {
+              id: "candidate",
+              candidate: {
+                kind: "standalone" as const,
+                version: "0.0.11",
+                sshBridge: true,
+              },
+              restarting: false,
+              confirmationQueued: false,
+              error: null,
+            },
+          },
+        },
+        update: {
+          work: [
+            {
+              id: 1,
+              kind: "agent_turn" as const,
+              agent: "agent-a",
+              session: null,
+              cwd: "/host/project",
+            },
+          ],
+          updateConfirmation: "candidate:instance/1",
+        },
+      };
+      await send(5, pending);
+      expect(document.body.textContent).toContain("Pending update");
+      expect(document.body.textContent).toContain(
+        "after current work finishes",
+      );
+      expect(document.body.textContent).not.toContain(
+        "No installation or runtime changes",
+      );
+      await click("Update now");
+      expect(document.body.textContent).toContain("agent-a");
+      expect(document.body.textContent).toContain("/host/project");
+      const beforeConfirm = actions.length;
+      await click("Cancel");
+      expect(actions).toHaveLength(beforeConfirm);
+      await click("Update now");
+      await click("Interrupt work and update");
+      expect(actions.at(-1)).toEqual({
+        attemptId: attempts[5]!.id,
+        viewId: "pending",
+        action: {
+          kind: "confirm_update",
+          confirmation: "candidate:instance/1",
+        },
+      });
+      await send(5, {
+        ...pending,
+        viewId: "stale",
+        notice: "The work changed",
+        update: { work: [], updateConfirmation: null },
+      });
+      expect(document.body.textContent).toContain("The work changed");
+      expect(
+        [...document.querySelectorAll("button")].some(
+          (button) => button.textContent === "Update now",
+        ),
+      ).toBe(false);
+      await click("Check work");
+      expect(actions.at(-1)).toEqual({
+        attemptId: attempts[5]!.id,
+        viewId: "stale",
+        action: { kind: "update_status" },
+      });
+      await send(5, {
+        ...clean,
+        offer: null,
+        viewId: "installed",
+        changeAttempted: true,
+        report: {
+          ...report,
+          installation: {
+            state: "installed",
+            active: { kind: "standalone", version: "0.0.11", sshBridge: true },
+            pending: null,
+          },
+        },
+      });
+      expect(document.body.textContent).toContain("Standalone Svode 0.0.11");
+      await click("Close");
+
+      await click("Add machine");
+      await fill("ssh-address", "fixture");
+      await submit();
+      await send(6, clean);
+      await click("Choose archive…");
+      await click("Install Svode");
+      const acceptedActions = actions.length;
+      await send(6, {
+        kind: "failed",
+        code: "INSTALL_OUTCOME_UNKNOWN",
+        message: "Installation result unknown. Inspect before retrying.",
+      });
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+        "Inspect before retrying",
+      );
+      await click("Retry");
+      expect(attempts).toHaveLength(8);
+      expect(actions).toHaveLength(acceptedActions);
+      await send(7, {
+        ...clean,
+        offer: null,
+        viewId: "observed-after-loss",
+        report: {
+          ...report,
+          installation: {
+            state: "installed",
+            active: { kind: "standalone", version: "0.0.11", sshBridge: true },
+            pending: null,
+          },
+        },
+      });
+      expect(document.body.textContent).toContain("Standalone Svode 0.0.11");
+      expect(button("Close")).toBeTruthy();
+      expect(actions).toHaveLength(acceptedActions);
+      await click("Close");
     } finally {
       await act(async () => {
         root.unmount();
