@@ -326,7 +326,7 @@ impl ResolvedAddress {
             let path = params.get_mut(*field).ok_or(RuntimeError::AddressDenied)?;
             let relative = normalize_repo_relative(
                 path.as_str().ok_or(RuntimeError::AddressDenied)?,
-                RootMode::Reject,
+                RootMode::Allow,
             )
             .map_err(|_| RuntimeError::AddressDenied)?;
             let document = project.join(relative);

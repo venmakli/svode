@@ -1,7 +1,7 @@
 //! Admission and shutdown of an independently served runtime instance.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::channel::{RequestAddress, ResolvedAddress};
+use crate::error::AppError;
+use crate::identity::ProjectAddress;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
 use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
 
@@ -131,6 +133,9 @@ pub enum StopOutcome {
 struct State {
     revision: u64,
     work: BTreeMap<u64, Work>,
+    work_projects: HashMap<u64, ProjectAddress>,
+    retiring: HashSet<ProjectAddress>,
+    retired: HashSet<ProjectAddress>,
     stopping: bool,
 }
 
@@ -156,16 +161,101 @@ impl Lifecycle {
     }
 
     pub fn admit(&self, work: Work) -> Result<WorkLease, RuntimeError> {
+        let project = match &work {
+            Work::Operation {
+                address: RequestAddress::Project { project } | RequestAddress::Space { project, .. },
+                ..
+            } => Some(project.clone()),
+            _ => None,
+        };
+        self.admit_in_project(work, project)
+    }
+
+    pub fn admit_in_project(
+        &self,
+        work: Work,
+        project: Option<ProjectAddress>,
+    ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.stopping {
             return Err(RuntimeError::RuntimeUnavailable);
         }
+        if project.as_ref().is_some_and(|address| {
+            state.retiring.contains(address) || state.retired.contains(address)
+        }) {
+            return Err(RuntimeError::AddressDenied);
+        }
         state.revision += 1;
         let id = state.revision;
+        if let Some(project) = project {
+            state.work_projects.insert(id, project);
+        }
         state.work.insert(id, work);
         Ok(WorkLease {
             owner: self.clone(),
             id,
+        })
+    }
+
+    pub(crate) fn check_project(&self, address: &RequestAddress) -> Result<(), RuntimeError> {
+        let state = self.0.state.lock().unwrap();
+        if let RequestAddress::Project { project } | RequestAddress::Space { project, .. } = address
+            && (state.retiring.contains(project) || state.retired.contains(project))
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(())
+    }
+
+    /// Atomically fence this exact registration and inspect the work admitted
+    /// before the fence. The removal request is added only after the check.
+    pub fn begin_project_retirement(
+        &self,
+        project: ProjectAddress,
+        path: &Path,
+    ) -> Result<ProjectRetirement, AppError> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.stopping || state.retiring.contains(&project) || state.retired.contains(&project) {
+            return Err(AppError::PathNotAccessible(project.project_id));
+        }
+        let work: Vec<_> = state
+            .work
+            .iter()
+            .filter(|(id, work)| {
+                state
+                    .work_projects
+                    .get(id)
+                    .map(|owner| owner == &project)
+                    .unwrap_or_else(
+                        || matches!(work, Work::AgentTurn { cwd, .. } if cwd.starts_with(path)),
+                    )
+            })
+            .map(|(id, work)| ActiveWork {
+                id: *id,
+                work: work.clone(),
+            })
+            .collect();
+        if !work.is_empty() {
+            return Err(AppError::ProjectLiveWork { work });
+        }
+        state.retiring.insert(project.clone());
+        state.revision += 1;
+        let id = state.revision;
+        state.work.insert(
+            id,
+            Work::Operation {
+                operation: "delete_project".into(),
+                address: RequestAddress::Project {
+                    project: project.clone(),
+                },
+            },
+        );
+        state.work_projects.insert(id, project.clone());
+        Ok(ProjectRetirement {
+            owner: self.clone(),
+            project,
+            id,
+            retired: false,
         })
     }
 
@@ -299,6 +389,34 @@ struct StopParameters {
     confirmation: Option<String>,
 }
 
+/// The retirement fence lasts through the registry/file effect. A successful
+/// removal keeps the old address closed even for already resolved requests.
+pub struct ProjectRetirement {
+    owner: Lifecycle,
+    project: ProjectAddress,
+    id: u64,
+    retired: bool,
+}
+
+impl ProjectRetirement {
+    pub fn commit(&mut self) {
+        self.retired = true;
+    }
+}
+
+impl Drop for ProjectRetirement {
+    fn drop(&mut self) {
+        let mut state = self.owner.0.state.lock().unwrap();
+        state.retiring.remove(&self.project);
+        if self.retired {
+            state.retired.insert(self.project.clone());
+        }
+        state.work.remove(&self.id);
+        state.work_projects.remove(&self.id);
+        state.revision += 1;
+    }
+}
+
 /// Keeps accepted work visible and prevents idle shutdown until the work exits.
 pub struct WorkLease {
     owner: Lifecycle,
@@ -309,6 +427,7 @@ impl Drop for WorkLease {
     fn drop(&mut self) {
         let mut state = self.owner.0.state.lock().unwrap();
         state.work.remove(&self.id);
+        state.work_projects.remove(&self.id);
         state.revision += 1;
     }
 }
@@ -399,5 +518,72 @@ mod tests {
         assert!(!owner.status().stopping);
         assert!(owner.stop_for_update(Some(&owner.status().confirmation)));
         assert!(owner.admit(work()).is_err());
+    }
+    #[test]
+    fn project_retirement_refuses_only_live_work_of_that_project() {
+        let owner = lifecycle();
+        let project = ProjectAddress {
+            machine_id: Uuid::new_v4(),
+            project_id: "target".into(),
+        };
+        let other = ProjectAddress {
+            project_id: "other".into(),
+            ..project.clone()
+        };
+        let target_work = Work::Operation {
+            operation: "write_page_body".into(),
+            address: RequestAddress::Project {
+                project: project.clone(),
+            },
+        };
+        let other_work = Work::Operation {
+            operation: "clone".into(),
+            address: RequestAddress::Project {
+                project: other.clone(),
+            },
+        };
+        let _other = owner.admit(other_work.clone()).unwrap();
+        let running = owner.admit(target_work.clone()).unwrap();
+        let Err(AppError::ProjectLiveWork { work }) =
+            owner.begin_project_retirement(project.clone(), Path::new("/project"))
+        else {
+            panic!("must list live work");
+        };
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].work, target_work);
+        let retryable = owner.admit(target_work.clone()).unwrap();
+        drop((running, retryable));
+        let mut retirement = owner
+            .begin_project_retirement(project.clone(), Path::new("/project"))
+            .unwrap();
+        assert!(owner.admit(target_work.clone()).is_err());
+        assert!(owner.admit(other_work).is_ok());
+        assert_eq!(owner.status().work.len(), 2);
+        retirement.commit();
+        drop(retirement);
+        assert!(owner.admit(target_work).is_err());
+    }
+
+    #[tokio::test]
+    async fn project_retirement_and_new_admission_are_atomic() {
+        for _ in 0..32 {
+            let owner = lifecycle();
+            let address = ProjectAddress {
+                machine_id: Uuid::new_v4(),
+                project_id: "target".into(),
+            };
+            let work = Work::Operation {
+                operation: "new operation".into(),
+                address: RequestAddress::Project {
+                    project: address.clone(),
+                },
+            };
+            let admitting = owner.clone();
+            let lease = tokio::task::spawn_blocking(move || admitting.admit(work));
+            let retirement = owner.begin_project_retirement(address, Path::new("/project"));
+            // Keep the winner alive until the competing admission finishes.
+            let lease = lease.await.unwrap();
+            assert_ne!(retirement.is_ok(), lease.is_ok());
+        }
     }
 }

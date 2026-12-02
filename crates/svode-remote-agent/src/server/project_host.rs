@@ -41,6 +41,7 @@ struct Installation {
     agents: Arc<AgentSessionHost>,
     catalog: AgentSessionCatalog,
     executor: Handle,
+    lifecycle: svode_runtime::lifecycle::Lifecycle,
 }
 
 struct Repositories {
@@ -50,7 +51,11 @@ struct Repositories {
 }
 
 impl ProjectPlacement {
-    pub(super) fn new(identity: Arc<RuntimeHost>, data: &Path) -> Self {
+    pub(super) fn new(
+        identity: Arc<RuntimeHost>,
+        data: &Path,
+        lifecycle: svode_runtime::lifecycle::Lifecycle,
+    ) -> Self {
         let executor = Handle::current();
         let setup = AgentSetupHost::new(data, identity.config_dir().to_path_buf());
         let agents = Arc::new(AgentSessionHost::for_installation(
@@ -89,6 +94,7 @@ impl ProjectPlacement {
                 agents,
                 catalog,
                 executor,
+                lifecycle,
             }
         }))
     }
@@ -117,6 +123,10 @@ impl ProjectPlacement {
         self.0.catalog.clone()
     }
 
+    pub(super) fn git_runtime(&self) -> &GitRuntime {
+        &self.0.repositories.cli
+    }
+
     pub(super) fn autocommit(&self) -> &AutocommitService {
         &self.0.autocommit
     }
@@ -140,6 +150,25 @@ impl ProjectPlacement {
     pub(super) fn serves(&self, path: &Path) -> bool {
         path.canonicalize()
             .is_ok_and(|path| self.projects().owns_project(&path))
+    }
+
+    fn admit_runtime_work(
+        &self,
+        project: &Path,
+        operation: &str,
+    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_runtime::RuntimeError> {
+        use svode_runtime::{RuntimeError, channel::RequestAddress, lifecycle::Work};
+        let entry =
+            svode_core::project::registry::find_by_path(self.identity().config_dir(), project)
+                .map_err(|_| RuntimeError::AddressDenied)?;
+        let address = self.identity().local_project_address(entry.id);
+        self.0
+            .lifecycle
+            .admit(Work::Operation {
+                operation: operation.to_owned(),
+                address: RequestAddress::Project { project: address },
+            })
+            .map(Some)
     }
 
     pub(super) async fn authorize_repository(
@@ -231,6 +260,13 @@ impl ProjectHost for ProjectPlacement {
         self.publish_signal(&Signal::Project(signal));
     }
 
+    fn admit_index_work(
+        &self,
+        project: &Path,
+    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_runtime::RuntimeError> {
+        self.admit_runtime_work(project, "background_index")
+    }
+
     fn commit_creations(&self, project: &Path) {
         let hold = self.projects().hold_repository(project);
         let placement = self.clone();
@@ -314,6 +350,20 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
 
     fn project_runtime(&self) -> &ProjectRuntime {
         &self.projects
+    }
+
+    fn admit_background_work(
+        &self,
+        repo: &Path,
+        operation: &str,
+    ) -> Result<Option<svode_runtime::lifecycle::WorkLease>, svode_runtime::RuntimeError> {
+        use svode_runtime::RuntimeError;
+        let placement = self.placement().ok_or(RuntimeError::RuntimeUnavailable)?;
+        let project = self
+            .projects
+            .project_for_path(repo)
+            .ok_or(RuntimeError::AddressDenied)?;
+        placement.admit_runtime_work(&project, operation)
     }
 
     fn signal(&self, signal: GitSignal) {

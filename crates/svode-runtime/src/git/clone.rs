@@ -1,12 +1,12 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use svode_runtime::projects::CloneProgress;
-use svode_runtime::stream::Stream;
+use crate::projects::CloneProgress;
+use crate::stream::Stream;
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStderr, Command};
 
-use crate::{AppError, process};
+use crate::error::AppError;
 use svode_core::git::cli::{self as git_cli, GitCli};
 
 /// Clone a repository and stream Git progress to the calling operation.
@@ -33,7 +33,8 @@ pub async fn clone_with_progress(
     // (`storage::lfs::download_in_background`). Without this, a missing/wrong
     // LFS credential would fail the entire clone.
     let mut cmd = Command::new(cli.git_path());
-    process::hide_tokio_window(&mut cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     git_cli::configure_process_env(&mut cmd, None).await;
     let mut child = cmd
         .args([
@@ -120,7 +121,8 @@ pub async fn submodule_add_with_progress(
         .to_string();
 
     let mut cmd = Command::new(cli.git_path());
-    process::hide_tokio_window(&mut cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     git_cli::configure_process_env(&mut cmd, Some(project_path)).await;
     let mut child = cmd
         .args([

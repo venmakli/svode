@@ -593,6 +593,11 @@ pub enum AppError {
     #[error("Path not accessible: {0}")]
     PathNotAccessible(String),
 
+    #[error("The project still has live work")]
+    ProjectLiveWork {
+        work: Vec<crate::lifecycle::ActiveWork>,
+    },
+
     #[error("Project already exists at: {0}")]
     ProjectAlreadyExists(String),
 
@@ -774,6 +779,7 @@ impl AppError {
             AppError::Watcher(_) => "watcher",
             AppError::SpaceNotFound(_) => "space_not_found",
             AppError::PathNotAccessible(_) => "path_not_accessible",
+            AppError::ProjectLiveWork { .. } => "project_live_work",
             AppError::ProjectAlreadyExists(_) => "project_already_exists",
             AppError::ProjectNested { .. } => "project_nested",
             AppError::AgentCliNotFound(_) => "agent_cli_not_found",
@@ -874,6 +880,9 @@ impl Serialize for AppError {
             }
             AppError::PathInOtherSpace { path, space_id } => {
                 serde_json::json!({ "kind": self.kind(), "message": self.to_string(), "path": path, "spaceId": space_id }).serialize(serializer)
+            }
+            AppError::ProjectLiveWork { work } => {
+                serde_json::json!({ "kind": self.kind(), "message": self.to_string(), "work": work }).serialize(serializer)
             }
             AppError::ProjectNested { path, project } => {
                 serde_json::json!({ "kind": self.kind(), "message": self.to_string(), "path": path, "project": project }).serialize(serializer)

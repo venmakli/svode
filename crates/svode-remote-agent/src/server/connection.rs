@@ -40,6 +40,8 @@ pub(super) struct ClientPlacement {
     client: AgentClientId,
     subscriber: Option<Arc<SignalSubscriber>>,
     lifecycle: Lifecycle,
+    clone_progress: svode_runtime::spaces::CloneProgressStreams,
+    removal_access: Option<ProjectAccess>,
 }
 
 impl ClientPlacement {
@@ -48,6 +50,7 @@ impl ClientPlacement {
         subscriber: Option<Arc<SignalSubscriber>>,
         lifecycle: Lifecycle,
         local_access: Option<ProjectAccess>,
+        removal_access: Option<ProjectAccess>,
     ) -> ChannelRegistry {
         let client = placement.agents().open_client();
         let host = Arc::new(Self {
@@ -55,12 +58,18 @@ impl ClientPlacement {
             client,
             subscriber,
             lifecycle: lifecycle.clone(),
+            clone_progress: Default::default(),
+            removal_access: removal_access.clone(),
         });
         let mut capabilities = vec![
             pages::Operation::bind_channel(host.clone())
                 .expect("Pages have a complete channel binding"),
             project_details::Operation::bind_channel(host.clone())
                 .expect("ProjectDetails has a complete channel binding"),
+            svode_runtime::spaces::Operation::bind_channel(host.clone())
+                .expect("Spaces have a complete channel binding"),
+            svode_runtime::index::Operation::bind_channel(host.clone())
+                .expect("Index has a complete channel binding"),
             svode_runtime::git::access::Operation::bind_channel(host.clone())
                 .expect("RepositoryAccess has a complete channel binding"),
             svode_runtime::collections::Operation::bind_channel(host.clone())
@@ -69,16 +78,24 @@ impl ClientPlacement {
                 .expect("Attachments have a complete channel binding"),
             svode_runtime::app_manifest::Operation::bind_channel(host.clone())
                 .expect("AppManifest has a complete channel binding"),
-            agent_sessions::Operation::bind_channel(host)
+            agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
+        if removal_access.is_some() {
+            capabilities.push(
+                svode_runtime::project_removal::Operation::bind_channel(host.clone())
+                    .expect("complete project removal binding"),
+            );
+        }
         if let Some(access) = local_access {
             capabilities.push(svode_runtime::project_open::bind(move |path| {
                 let access = access.clone();
                 async move { access.open(path).await.map_err(RuntimeError::from) }
             }));
         }
-        ChannelRegistry::new(capabilities).with_lifecycle(lifecycle)
+        ChannelRegistry::new(capabilities)
+            .with_lifecycle(lifecycle)
+            .with_streams(host)
     }
 }
 
@@ -277,13 +294,21 @@ impl AgentHost for ClientPlacement {
             .projects()
             .hold_repository(&project)
             .ok_or_else(outside_project)?;
+        let entry = svode_core::project::registry::find_by_path(
+            self.placement.identity().config_dir(),
+            &project,
+        )?;
+        let address = self.placement.identity().local_project_address(entry.id);
         let work = self
             .lifecycle
-            .admit(Work::AgentTurn {
-                agent: agent.to_owned(),
-                session: session.cloned(),
-                cwd: cwd.to_owned(),
-            })
+            .admit_in_project(
+                Work::AgentTurn {
+                    agent: agent.to_owned(),
+                    session: session.cloned(),
+                    cwd: cwd.to_owned(),
+                },
+                Some(address),
+            )
             .map_err(|_| AppError::General("The runtime is stopping".into()))?;
         Ok(Some(Arc::new((project_lease, work))))
     }
@@ -416,5 +441,64 @@ impl ChannelStreamProvider for ProjectPlacement {
             );
             Ok(StreamSource::positioned(items))
         })
+    }
+}
+
+impl svode_runtime::index::IndexHost for ClientPlacement {
+    fn index_project_runtime(&self) -> &svode_runtime::project_runtime::ProjectRuntime {
+        self.placement.projects()
+    }
+    fn index_files_project_relative(&self) -> bool {
+        true
+    }
+}
+
+impl svode_runtime::spaces::SpaceHost for ClientPlacement {
+    fn space_git_runtime(&self) -> &svode_core::git::state::GitRuntime {
+        self.placement.git_runtime()
+    }
+
+    fn clone_progress(&self, id: Option<&str>, project: &str) -> Result<Option<Stream>, AppError> {
+        self.clone_progress.take(id, project)
+    }
+
+    async fn download_materialized_space(&self, _project: &Path, _id: &str) {
+        // Host LFS materialization is delivered by 3.7b. Cloning itself
+        // retains pointers exactly as the embedded clone does.
+    }
+}
+
+impl ChannelStreamProvider for ClientPlacement {
+    fn open<'a>(
+        &'a self,
+        caller: &'a Connection,
+        target: &'a ResolvedAddress,
+        capability: Capability,
+        query: &'a StreamQuery,
+    ) -> futures_util::future::BoxFuture<'a, Result<StreamSource, RuntimeError>> {
+        Box::pin(async move {
+            if capability == Capability::Spaces {
+                return self.clone_progress.open(target, query);
+            }
+            self.placement.open(caller, target, capability, query).await
+        })
+    }
+}
+
+impl svode_runtime::project_removal::ProjectRemovalOperations for ClientPlacement {
+    async fn delete_project(
+        &self,
+        id: String,
+        delete_files: Option<bool>,
+        host_address: Option<svode_runtime::identity::ProjectAddress>,
+    ) -> Result<(), AppError> {
+        let address = host_address
+            .filter(|address| address.project_id == id)
+            .ok_or_else(|| AppError::PathNotAccessible(id.clone()))?;
+        self.removal_access
+            .as_ref()
+            .ok_or(AppError::RuntimeCapabilityUnavailable)?
+            .remove_project(&self.lifecycle, address, delete_files.unwrap_or(false))
+            .await
     }
 }

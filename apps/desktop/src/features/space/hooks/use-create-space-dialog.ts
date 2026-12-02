@@ -6,6 +6,9 @@ import {
   type FormEvent,
 } from "react";
 import { toast } from "sonner";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { RuntimeCreationUnconfirmed } from "@/features/runtime-connection/recovery";
+import { RemoteRuntimeActionError } from "@/platform/runtime/client";
 import * as m from "@/paraglide/messages.js";
 import {
   gitAuthChallengeFromRemoteUrl,
@@ -37,7 +40,7 @@ interface UseCreateSpaceDialogInput {
 export function useCreateSpaceDialog({
   onOpenChange,
 }: UseCreateSpaceDialogInput) {
-  const { activeRootPath, loadSpaces } = useSpaceStore();
+  const { activeRootPath, activeRootName, loadSpaces } = useSpaceStore();
   const { createSpace } = useSpaceActions();
 
   const [tab, setTab] = useState<CreateSpaceTab>("create");
@@ -84,11 +87,16 @@ export function useCreateSpaceDialog({
     activeRootPath && effectiveFolder
       ? `${activeRootPath}/${effectiveFolder}`
       : null;
-  const { checking: slugChecking, collision: slugCollision } =
-    useSpacePathCollision(activeRootPath, targetPath);
-  const projectFolderName = activeRootPath
-    ? (activeRootPath.split("/").pop() ?? "")
-    : "";
+  const {
+    checking: slugChecking,
+    collision: slugCollision,
+    error: slugError,
+  } = useSpacePathCollision(activeRootPath, targetPath);
+  const projectFolderName = isRemoteCopyKey(activeRootPath)
+    ? (activeRootName ?? "")
+    : activeRootPath
+      ? (activeRootPath.split("/").pop() ?? "")
+      : "";
   const trimmedUrl = url.trim();
   const urlValid = tab === "create" || isCloneUrlValid(trimmedUrl);
   const isCreateValid =
@@ -96,14 +104,16 @@ export function useCreateSpaceDialog({
     name.trim() !== "" &&
     resolvedFolder !== null &&
     !slugChecking &&
-    !slugCollision;
+    !slugCollision &&
+    !slugError;
   const isCloneValid =
     tab === "clone" &&
     trimmedUrl !== "" &&
     urlValid &&
     resolvedFolder !== null &&
     !slugChecking &&
-    !slugCollision;
+    !slugCollision &&
+    !slugError;
   const isValid = isCreateValid || isCloneValid;
   const submitLabel =
     tab === "clone" ? m.git_clone_action() : m.project_create();
@@ -148,7 +158,12 @@ export function useCreateSpaceDialog({
         onOpenChange(false);
         resetForm();
       } catch (err) {
-        if (isGitAuthRequiredError(err)) {
+        if (err instanceof RuntimeCreationUnconfirmed) {
+          onOpenChange(false);
+          resetForm();
+          return;
+        }
+        if (!isRemoteCopyKey(opts.parentPath) && isGitAuthRequiredError(err)) {
           setPendingClone(opts);
           setCloneAuthChallenge(
             gitAuthChallengeFromRemoteUrl({
@@ -168,7 +183,10 @@ export function useCreateSpaceDialog({
 
         console.error("git_clone_space failed:", err);
         toast.error(m.git_clone_failed(), {
-          description: gitBranchErrorMessage(err) ?? undefined,
+          description:
+            err instanceof RemoteRuntimeActionError
+              ? err.message
+              : (gitBranchErrorMessage(err) ?? undefined),
         });
         setCloneProgress(null);
       }
@@ -230,8 +248,17 @@ export function useCreateSpaceDialog({
           onOpenChange(false);
           resetForm();
         } catch (err) {
+          if (err instanceof RuntimeCreationUnconfirmed) {
+            onOpenChange(false);
+            resetForm();
+            return;
+          }
           console.error("Failed to create space:", err);
-          toast.error(m.toast_error());
+          toast.error(
+            err instanceof RemoteRuntimeActionError
+              ? err.message
+              : m.toast_error(),
+          );
         }
         return;
       }
@@ -297,6 +324,7 @@ export function useCreateSpaceDialog({
     setTab,
     setUrl,
     slugCollision,
+    slugError,
     submitLabel,
     tab,
     trimmedUrl,

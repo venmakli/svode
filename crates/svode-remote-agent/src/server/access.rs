@@ -18,7 +18,14 @@ use super::{Result, project_host::ProjectPlacement, service};
 pub(super) struct ProjectAccess {
     placement: ProjectPlacement,
     owner: LocalOwner,
-    transient: Arc<Mutex<BTreeMap<String, PathBuf>>>,
+    hosted: Arc<Mutex<BTreeMap<String, HostedProject>>>,
+}
+
+struct HostedProject {
+    root: PathBuf,
+    // Startup projects already have an explicit lifetime; a selected
+    // project follows service approvals once its temporary access ends.
+    transient: bool,
 }
 
 impl ProjectAccess {
@@ -26,7 +33,7 @@ impl ProjectAccess {
         Self {
             placement,
             owner,
-            transient: Arc::default(),
+            hosted: Arc::default(),
         }
     }
 
@@ -78,7 +85,7 @@ impl ProjectAccess {
     ) -> std::result::Result<ProjectAddress, AppError> {
         let path = path.canonicalize()?;
         space_config::read(&path)?;
-        let mut transient = self.transient.lock().await;
+        let mut hosted = self.hosted.lock().await;
         let host = self.placement.identity();
         let config = host.config_dir();
         let opened = !self.placement.serves(&path);
@@ -98,7 +105,13 @@ impl ProjectAccess {
         match result {
             Ok(id) => {
                 if opened {
-                    transient.insert(id.clone(), path);
+                    hosted.insert(
+                        id.clone(),
+                        HostedProject {
+                            root: path,
+                            transient: true,
+                        },
+                    );
                 }
                 Ok(host.local_project_address(id))
             }
@@ -114,7 +127,129 @@ impl ProjectAccess {
         }
     }
 
-    pub(super) async fn open_claimed(
+    pub(super) async fn remove_project(
+        &self,
+        lifecycle: &svode_runtime::lifecycle::Lifecycle,
+        address: ProjectAddress,
+        delete_files: bool,
+    ) -> std::result::Result<(), AppError> {
+        let host = self.placement.identity();
+        let startup = try_lock_startup(host.config_dir())
+            .await
+            .map_err(AppError::from)?;
+        let mut hosted = self.hosted.lock().await;
+        let id = address.project_id.clone();
+        let entry = host
+            .resolve_project(&address)
+            .map_err(|error| AppError::General(error.to_string()))?;
+        let expected_path = entry.path;
+        let registered_path = PathBuf::from(&expected_path);
+        let project = match registered_path.canonicalize() {
+            Ok(path) => {
+                if hosted.get(&id).is_some_and(|hosted| hosted.root != path) {
+                    return Err(AppError::PathNotAccessible(id));
+                }
+                path
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hosted
+                .get(&id)
+                .map(|hosted| hosted.root.clone())
+                .unwrap_or(registered_path),
+            Err(error) => return Err(error.into()),
+        };
+        let mut retirement = lifecycle.begin_project_retirement(address, &project)?;
+        // A registration can outlast service or its directory. Never open
+        // it just to remove it; retain or acquire the exclusive project claim.
+        let claim = if project.exists() {
+            Some(self.owner.claim_project(&project)?)
+        } else {
+            None
+        };
+        if delete_files && project.exists() {
+            self.placement.authorize_repository(&project).await?;
+        }
+        let previous = service::remove_selection(&startup, host, &id)
+            .map_err(|error| AppError::Storage(error.to_string()))?;
+        if hosted.contains_key(&id)
+            || self
+                .placement
+                .projects()
+                .project_for_path(&project)
+                .as_ref()
+                == Some(&project)
+        {
+            self.placement
+                .projects()
+                .close_project(&self.placement, &project, false)
+                .await;
+        }
+        let config = host.config_dir().to_path_buf();
+        let id_owned = id.clone();
+        let expected_project = project.clone();
+        let result = tokio::task::spawn_blocking(move || -> std::result::Result<(), AppError> {
+            if let Some(claim) = &claim {
+                claim.validate(&expected_project)?;
+                let recorded = Path::new(&expected_path);
+                if recorded.exists() && recorded.canonicalize()? != expected_project {
+                    return Err(AppError::PathNotAccessible(expected_path));
+                }
+            } else if Path::new(&expected_path).exists() {
+                // A fresh directory appeared since admission. It has not
+                // been claimed by this operation.
+                return Err(AppError::FileAlreadyExists(expected_path));
+            }
+            svode_core::project::root::delete_registered(
+                &config,
+                &id_owned,
+                Some(&expected_path),
+                delete_files,
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| AppError::General(format!("Project removal failed: {error}")))
+        .and_then(|result| result);
+        if let Err(error) = result {
+            if let Some(previous) = previous {
+                if let Err(restore) = service::restore_selection(&startup, previous) {
+                    tracing::warn!(%restore, "could not restore project approval after removal failure");
+                }
+            }
+            // Re-open is an explicit user action on failure; do not resume
+            // writers while the failed filesystem operation may be partial.
+            return Err(error);
+        }
+        hosted.remove(&id);
+        retirement.commit();
+        self.placement
+            .signals()
+            .publish(&svode_runtime::signals::Signal::Project(
+                svode_runtime::signals::ProjectSignal::ProjectRetired {
+                    project_path: svode_core::system_path::user_facing_path(&project),
+                },
+            ));
+        Ok(())
+    }
+
+    pub(super) async fn open_startup_project(
+        &self,
+        path: &Path,
+        claim: ProjectLease,
+    ) -> std::result::Result<(), AppError> {
+        let mut hosted = self.hosted.lock().await;
+        let id = check_registration(self.placement.identity().config_dir(), path, None)?;
+        self.open_claimed(path, claim).await?;
+        hosted.insert(
+            id,
+            HostedProject {
+                root: path.to_path_buf(),
+                transient: false,
+            },
+        );
+        Ok(())
+    }
+
+    async fn open_claimed(
         &self,
         path: &Path,
         claim: ProjectLease,
@@ -132,14 +267,26 @@ impl ProjectAccess {
 
     pub(super) async fn reap(&self) -> Result<()> {
         let approved = service::Config::read(self.placement.identity().config_dir())?.projects;
-        let mut transient = self.transient.lock().await;
-        for (id, path) in std::mem::take(&mut *transient) {
-            if !approved.contains(&id) {
-                self.placement
-                    .projects()
-                    .close_project(&self.placement, &path, false)
-                    .await;
+        let mut hosted = self.hosted.lock().await;
+        for (id, project) in hosted.iter_mut() {
+            if approved.contains(id) {
+                project.transient = false;
             }
+        }
+        let departing = hosted
+            .iter()
+            .filter(|(id, project)| project.transient && !approved.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in departing {
+            let path = hosted
+                .remove(&id)
+                .expect("entry selected from this owner")
+                .root;
+            self.placement
+                .projects()
+                .close_project(&self.placement, &path, false)
+                .await;
         }
         Ok(())
     }

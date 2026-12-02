@@ -5,7 +5,8 @@ import {
   type PageLinkResolveResultDto,
   type PageLinkFixSuggestionDto,
 } from "@/platform/pages/page-links-api";
-import { cloneMissingSpace } from "@/platform/space/space-api";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { cloneMissingSpace } from "@/features/space";
 import { searchPagesByTitle, type SearchItem } from "@/features/search";
 import type { TreeNode } from "@/features/space";
 
@@ -32,6 +33,7 @@ export async function makeRelativePageUrl(
       targetPagePath: toAbsPath,
     });
   } catch (err) {
+    if (isRemoteCopyKey(fromAbsPath) || isRemoteCopyKey(toAbsPath)) throw err;
     console.warn("Relative Page link failed, using frontend fallback:", err);
     return makeRelativePath(fromAbsPath, toAbsPath);
   }
@@ -58,7 +60,7 @@ export function cloneMissingPageLinkSpace(input: {
   projectPath: string;
   spaceId: string;
 }): Promise<void> {
-  return cloneMissingSpace(input.projectPath, input.spaceId);
+  return cloneMissingSpace(input);
 }
 
 export async function searchPageLinkTargets(

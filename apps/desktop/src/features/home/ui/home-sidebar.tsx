@@ -127,8 +127,8 @@ export function HomeSidebar({
               }
               onStartChat={() => onStartChat(project)}
               onSearch={() => onSearch(project)}
-              onRemove={(deleteFiles) =>
-                void workflow.handleDeleteProject(project.id, deleteFiles)
+              onRemove={(deleteFiles, checkOnly) =>
+                workflow.handleDeleteProject(project.id, deleteFiles, checkOnly)
               }
               items={projectItems(project, availability(project))}
             />

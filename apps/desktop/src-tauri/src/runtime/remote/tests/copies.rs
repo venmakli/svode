@@ -19,6 +19,7 @@ struct ServedCopy {
     root: PathBuf,
     instance: Mutex<String>,
     collection_caps: AtomicBool,
+    structure_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
     file: Mutex<(String, usize)>,
     tree: &'static str,
@@ -37,6 +38,7 @@ impl ServedCopy {
             root: root.to_owned(),
             instance: Mutex::new(test_id()),
             collection_caps: AtomicBool::new(false),
+            structure_caps: AtomicBool::new(false),
             created: Mutex::new(None),
             file: Mutex::new((body.into(), 1)),
             tree,
@@ -79,6 +81,9 @@ impl ServedCopy {
                 Capability::Attachments,
                 Capability::AppManifest,
             ]);
+        }
+        if self.structure_caps.load(Ordering::Relaxed) {
+            capabilities.extend([Capability::Spaces, Capability::Index]);
         }
         let welcome = json!({
             "type": "welcome", "generation": 1, "build": "test",
@@ -127,9 +132,35 @@ impl ServedCopy {
                     "icon": "",
                     "description": "",
                     "path": self.root,
+                    "relativePath": "host-child",
                     "status": "ready",
                     "hasSpaces": false
                 }]),
+                "search_project_pages_by_title" => {
+                    assert_eq!(params["scope"]["spaceId"], "same/child:space");
+                    json!({"items":[{"id":"same-page","spaceId":"same/child:space","spacePath": self.root.join("host-child"),"path":"Plan.md","title":self.tree}],"indexedSpaces":1,"totalSpaces":1})
+                }
+                "search_project_files" => json!(["host-child/Brief.pdf", "Project.txt"]),
+                "get_knowledge_documents" => {
+                    assert_eq!(params["scope"]["spaceId"], "same/child:space");
+                    json!({"nodes":[{"id":"node","source":{"spaceId":"same/child:space","path":"Plan.md"}}],
+                         "edges":[{"sourceId":"node","targetId":"root","source":{"spaceId":"same/child:space"},"target":{"spaceId":null}}],
+                         "searchItems":[{"nodeId":"node","source":{"spaceId":"same/child:space"}}],
+                         "freshness":[{"spaceId":"same/child:space"}]})
+                }
+                "make_relative_link" => {
+                    assert_eq!(params["sourceDocPath"], "host-child/Plan.md");
+                    assert_eq!(params["targetDocPath"], "README.md");
+                    json!("../README.md")
+                }
+                "resolve_doc_link" => {
+                    assert_eq!(params["sourceSpaceId"], "same/child:space");
+                    json!({"targetSpaceId":null,"targetSpacePath":self.root,"targetPath":"README.md","exists":true,"status":"ready"})
+                }
+                "project_path_exists" => {
+                    assert_eq!(params["path"], "host-child/Plan.md");
+                    json!(true)
+                }
                 "get_space_config" => json!({ "name": "Remote copy" }),
                 "get_collection_schema" | "add_schema_column" => {
                     if operation == "add_schema_column" {
@@ -707,4 +738,127 @@ async fn collection_metadata_routes_to_the_copy_and_creation_outcome_is_read_onl
         .await
         .unwrap();
     assert_eq!(rows[0]["meta"]["title"], "B");
+}
+
+#[tokio::test]
+async fn structure_and_index_issued_keys_translate_without_using_client_disk() {
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(&fixture.path().join("host-a"), "A", "Body A");
+    let b = ServedCopy::new(&fixture.path().join("host-b"), "B", "Body B");
+    a.structure_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key_a = routes.prepare_copy(a.address.clone(), a.connector());
+    let key_b = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key_a).await;
+    let space = child_key(&routes, &key_a).await;
+    let foreign_space = space_key(&b.address, "same/child:space");
+    let search = route
+        .call(
+            "search_project_pages_by_title",
+            json!({
+                "projectPath":key_a,"query":"Plan","scope":{"kind":"space","spaceId":space}
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(search["items"][0]["spacePath"], space);
+    assert_eq!(search["items"][0]["spaceId"], space);
+    assert_eq!(search["items"][0]["title"], "A");
+    let knowledge = route
+        .call(
+            "get_knowledge_documents",
+            json!({
+                "projectPath":key_a,"scope":{"kind":"space","spaceId":space}
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        knowledge["edges"][0]["sourceId"],
+        knowledge["nodes"][0]["id"]
+    );
+    assert_eq!(
+        knowledge["searchItems"][0]["nodeId"],
+        knowledge["nodes"][0]["id"]
+    );
+    assert_eq!(knowledge["nodes"][0]["source"]["spaceId"], space);
+    assert_eq!(knowledge["freshness"][0]["spaceId"], space);
+    let files = route
+        .call(
+            "search_project_files",
+            json!({"projectPath":key_a,"query":"Brief","limit":10}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(files[0], format!("{space}/Brief.pdf"));
+    assert_eq!(files[1], format!("{key_a}/Project.txt"));
+    let link = route.call("make_relative_link", json!({
+        "sourceDocPath":format!("{space}/Plan.md"),"targetDocPath":format!("{key_a}/README.md")
+    }), None).await.unwrap();
+    assert_eq!(link, "../README.md");
+    let resolved = route
+        .call(
+            "resolve_doc_link",
+            json!({
+                "projectPath":key_a,"sourceSpaceId":space,"sourcePath":"Plan.md","url":link
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved["targetSpacePath"], key_a);
+    assert!(
+        route
+            .call(
+                "project_path_exists",
+                json!({
+                    "projectPath":key_a,"path":format!("{space}/Plan.md")
+                }),
+                None
+            )
+            .await
+            .unwrap()
+            .as_bool()
+            .unwrap()
+    );
+    for path in [
+        format!("{foreign_space}/Plan.md"),
+        format!("{space}/../other"),
+        fixture.path().display().to_string(),
+    ] {
+        assert!(matches!(
+            route
+                .call(
+                    "project_path_exists",
+                    json!({
+                        "projectPath":key_a, "path":path
+                    }),
+                    None
+                )
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+    }
+    assert!(matches!(route.call("search_project_pages_by_title", json!({
+        "projectPath":key_a,"query":"Plan","scope":{"kind":"space","spaceId":foreign_space}
+    }), None).await, Err(RuntimeError::AddressDenied)));
+    // Old host has Pages but no Index: never fall back to the client filesystem.
+    let other = choose(&routes, &key_b).await;
+    assert!(matches!(
+        other
+            .call(
+                "search_project_files",
+                json!({
+                    "projectPath":key_b,"query":"Brief","limit":10
+                }),
+                None
+            )
+            .await,
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
+    assert!(!a.root.exists());
+    assert!(!b.root.exists());
 }

@@ -243,6 +243,17 @@ impl RemoteProject {
             }
             previous = Some(client.clone());
             while let Ok(signal) = client.next_signal().await {
+                if matches!(&signal, SignalNotification::Changed { address, name, .. } if address == &self.project_target() && name == "project:retired")
+                {
+                    let mut state = self.state.lock().await;
+                    if self.require_client(&state, &client).is_ok() {
+                        state
+                            .reconnect
+                            .failed(ConnectionFailure::hydration(RuntimeError::AddressDenied));
+                        client.disconnect();
+                    }
+                    break;
+                }
                 if let Some(signal) = self.translate(&client, signal).await {
                     let state = self.state.lock().await;
                     if self.require_client(&state, &client).is_ok() {
@@ -305,6 +316,10 @@ impl RemoteProject {
             }
         } else if address == self.project_target() {
             match name.as_str() {
+                "spaces:list_changed" => {
+                    self.reload_spaces(client).await?;
+                    evidence["projectPath"] = json!(self.root);
+                }
                 "space:added" | "space:removed" | "space:status_changed" => {
                     self.reload_spaces(client).await?;
                     evidence["projectPath"] = json!(self.root);

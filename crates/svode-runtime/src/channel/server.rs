@@ -399,7 +399,10 @@ impl Server<'_> {
                 // These owners can commit or start work before their future
                 // returns. Once invoked, report their outcome even if the
                 // caller requested cancellation.
-                let _lease = if kind == Kind::Change && group.capability != Capability::Lifecycle {
+                let lease = if group.capability != Capability::Lifecycle
+                    && group.capability != Capability::ProjectRemoval
+                    && (kind == Kind::Change || !matches!(address, RequestAddress::Host))
+                {
                     self.admit_work(Work::Operation {
                         operation: operation.clone(),
                         address,
@@ -407,17 +410,30 @@ impl Server<'_> {
                 } else {
                     None
                 };
-                if kind != Kind::Read {
-                    cancellable.store(false, Ordering::Relaxed);
-                }
-                let result = (group.dispatch)(
+                let call = (group.dispatch)(
                     &operation,
                     Invocation::Channel {
                         params,
                         address: resolved,
                     },
-                )
-                .await?;
+                );
+                let result = if lease.is_some() || group.capability == Capability::ProjectRemoval {
+                    // Accepted project work can touch the index and host files
+                    // even after the transport disappears. Its lease and owner
+                    // must outlive the waiter, including on disconnect.
+                    cancellable.store(false, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let _lease = lease;
+                        call.await
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::OperationOutcomeUnknown)??
+                } else {
+                    if kind != Kind::Read {
+                        cancellable.store(false, Ordering::Relaxed);
+                    }
+                    call.await?
+                };
                 if result.stop.is_some() {
                     Ok(Response::Stop(result))
                 } else {
@@ -455,6 +471,9 @@ impl Server<'_> {
                 enabled,
             } => {
                 self.registry.admit_capability(self.caller, capability)?;
+                if let Some(lifecycle) = &self.registry.lifecycle {
+                    lifecycle.check_project(&address)?;
+                }
                 let resolved = address
                     .resolve(address.scope(), self.runtime, self.caller, self.may_serve)
                     .await?;
@@ -470,12 +489,18 @@ impl Server<'_> {
                 query,
             } => {
                 self.registry.admit_capability(self.caller, capability)?;
+                if let Some(lifecycle) = &self.registry.lifecycle {
+                    lifecycle.check_project(&address)?;
+                }
                 let resolved = address
                     .resolve(address.scope(), self.runtime, self.caller, self.may_serve)
                     .await?;
                 let source = self
+                    .registry
                     .streams
-                    .as_ref()
+                    .as_deref()
+                    .map(|source| source as &dyn ChannelStreamProvider)
+                    .or(self.streams)
                     .ok_or(RuntimeError::CapabilityUnavailable)?;
                 source
                     .open(self.caller, &resolved, capability, &query)

@@ -68,7 +68,8 @@ pub struct ProjectLease {
 }
 
 impl ProjectLease {
-    pub(crate) fn validate(&self, project: &Path) -> Result<(), LocalError> {
+    /// Recheck that the registered directory still has this physical owner.
+    pub fn validate(&self, project: &Path) -> Result<(), LocalError> {
         if Folder::read(project)? != self._claim.folder {
             return Err(LocalError::WrongProject(project.to_path_buf()));
         }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::space_config::{SpaceConfig, Unreadable};
-use svode_core::storage::{config::SpaceGitType, lfs::LfsState};
+use svode_core::storage::lfs::LfsState;
 
 use crate::{Address, error::AppError, registry::operations};
 
@@ -12,7 +12,7 @@ use crate::{Address, error::AppError, registry::operations};
 pub enum EnterProjectResult {
     Opened {
         config: Box<SpaceConfig>,
-        project: SpaceInfo,
+        project: Box<SpaceInfo>,
     },
     OtherWindow,
 }
@@ -38,6 +38,13 @@ pub struct SpaceInfo {
     pub icon: String,
     pub description: String,
     pub path: String,
+    /// The registered child folder relative to its project. Omitted for root projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_address: Option<String>,
     pub has_spaces: bool,
     #[serde(default)]
     pub has_schema: bool,
@@ -88,39 +95,13 @@ operations! {
           -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
         OpenProjectFolder => open_project_folder(path: String)
           -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
-        DeleteProject => delete_project(id: String, delete_files: Option<bool>)
-          -> (), AppError; Host, Change; |_p| Address::Host;
         OpenProject => open_project(id: String)
           -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
         ActivateHomeProject => activate_home_project(id: String, request: ProjectWindowRequest<serde_json::Value>)
           -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
-        ReorderSpaces => reorder_spaces(project_path: String, ordered_space_ids: Vec<String>)
-          -> Vec<SpaceInfo>, AppError; Project, Change; |p| Address::Project(&p.project_path);
-        CreateSpace => create_space(parent_path: String, name: String, icon: String, folder_name: String, git_type: SpaceGitType)
-          -> SpaceInfo, AppError; Project, Create; |p| Address::Project(&p.parent_path);
-        DeleteSpace => delete_space(parent_path: String, space_id: String, delete_files: Option<bool>)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.parent_path);
-        RegisterClonedSpace => register_cloned_space(parent_path: String, folder_name: String, fallback_name: String, fallback_icon: String, url: String, git_type: String)
-          -> SpaceInfo, AppError; Project, Create; |p| Address::Project(&p.parent_path);
         ProjectClone => project_clone(url: String, target_path: String)
           -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
-        EnsureSpaceScaffold => ensure_space_scaffold(project_path: String, space_path: String)
-          -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: Some(&p.project_path) };
-        SaveSpaceConfig => save_space_config(space_path: String, config_data: SpaceConfig, project_path: Option<String>)
-          -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space_path, project: p.project_path.as_deref() };
-        CloneMissingSpace => clone_missing_space(project_path: String, space_id: String)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.project_path);
-        RemoveMissingSpace => remove_missing_space(project_path: String, space_id: String)
-          -> (), AppError; Project, Change; |p| Address::Project(&p.project_path);
         ProjectTargetExists => project_target_exists(path: String)
           -> bool, AppError; Host, Read; |_p| Address::Host;
-        ProjectPathExists => project_path_exists(project_path: String, path: String)
-          -> bool, AppError; Project, Read; |p| Address::Project(&p.project_path);
-        ProjectPathKind => project_path_kind(project_path: String, path: String)
-          -> Option<LocalPath>, AppError; Project, Read; |p| Address::Project(&p.project_path);
-    }
-    trait CloneSpaceOperation {
-        GitCloneSpace => git_clone_space(url: String, target_path: String, project_path: String, git_type: String)
-          -> (), AppError; Project, Create; |p| Address::Project(&p.project_path);
     }
 }

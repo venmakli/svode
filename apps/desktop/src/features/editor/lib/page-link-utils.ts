@@ -1,3 +1,5 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+
 export function isPageLink(url: string | undefined): boolean {
   if (!url) return false;
   if (
@@ -36,7 +38,7 @@ export function isWebLink(url: string | undefined): boolean {
 
 export function joinAbs(base: string, rel: string): string {
   if (!rel) return base;
-  if (rel.startsWith("/")) return rel;
+  if (rel.startsWith("/") || isRemoteCopyKey(rel)) return rel;
   return `${base.replace(/\/+$/, "")}/${rel.replace(/^\/+/, "")}`;
 }
 
@@ -50,7 +52,9 @@ export function relativeDocumentPath(path: string, spacePath: string): string {
 }
 
 export function absoluteDocumentPath(path: string, spacePath: string): string {
-  return path.startsWith("/") ? path : joinAbs(spacePath, path);
+  return path.startsWith("/") || isRemoteCopyKey(path)
+    ? path
+    : joinAbs(spacePath, path);
 }
 
 export function stripAnchor(url: string): string {

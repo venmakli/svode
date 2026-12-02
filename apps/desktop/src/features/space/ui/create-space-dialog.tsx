@@ -59,6 +59,7 @@ export function CreateSpaceDialog({
     setTab,
     setUrl,
     slugCollision,
+    slugError,
     submitLabel,
     tab,
     trimmedUrl,
@@ -124,6 +125,11 @@ export function CreateSpaceDialog({
                     {folderInvalid && (
                       <p className="text-xs text-destructive">
                         {m.space_folder_invalid()}
+                      </p>
+                    )}
+                    {slugError && (
+                      <p role="alert" className="text-xs text-destructive">
+                        {slugError}
                       </p>
                     )}
                     {slugCollision && (
@@ -218,6 +224,11 @@ export function CreateSpaceDialog({
                     {folderInvalid && (
                       <p className="text-xs text-destructive">
                         {m.space_folder_invalid()}
+                      </p>
+                    )}
+                    {slugError && (
+                      <p role="alert" className="text-xs text-destructive">
+                        {slugError}
                       </p>
                     )}
                     {slugCollision && (

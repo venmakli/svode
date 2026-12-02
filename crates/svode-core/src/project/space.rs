@@ -478,3 +478,38 @@ impl Journal {
         }
     }
 }
+
+/// Delete a space: remove from parent config, optionally delete files.
+pub fn delete(parent_path: &Path, space_id: &str, delete_files: bool) -> Result<(), ProjectError> {
+    let mut parent_config = space_config::read(parent_path)?;
+
+    let folder_name = parent_config
+        .spaces
+        .as_ref()
+        .and_then(|spaces| spaces.iter().find(|s| s.id == space_id))
+        .map(|s| s.path.clone());
+
+    if let Some(ref folder) = folder_name {
+        if delete_files {
+            let space_path = crate::git::path::contained_file(parent_path, folder)?;
+            if space_path.exists() && space_path.is_dir() {
+                std::fs::remove_dir_all(&space_path)?;
+            }
+        }
+        let _ = ops::remove_independent_gitignore(parent_path, folder);
+    }
+
+    if let Some(ref mut spaces) = parent_config.spaces {
+        spaces.retain(|s| s.id != space_id);
+    }
+    Ok(space_config::write(parent_path, &parent_config)?)
+}
+
+/// Remove a missing space entry from the parent config (no file deletion).
+pub fn remove_missing(parent_path: &Path, space_id: &str) -> Result<(), ProjectError> {
+    let mut parent_config = space_config::read(parent_path)?;
+    if let Some(ref mut spaces) = parent_config.spaces {
+        spaces.retain(|s| s.id != space_id);
+    }
+    Ok(space_config::write(parent_path, &parent_config)?)
+}

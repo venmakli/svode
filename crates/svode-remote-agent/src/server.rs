@@ -435,7 +435,7 @@ async fn serve(
     let mut terminated = signal(SignalKind::terminate())?;
     let mut interrupted = signal(SignalKind::interrupt())?;
     let permanent = spec.guarantees.mode == RuntimeMode::Permanent;
-    let placement = ProjectPlacement::new(runtime.clone(), &data);
+    let placement = ProjectPlacement::new(runtime.clone(), &data, lifecycle.clone());
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     if permanent {
         let current = service::Config::read(runtime.config_dir())?;
@@ -451,7 +451,7 @@ async fn serve(
                 if !current.projects.contains(&entry.id) {
                     return Err("Project is not approved for service".into());
                 }
-                access.open_claimed(&path, claim).await?;
+                access.open_startup_project(&path, claim).await?;
                 Ok::<_, Box<dyn std::error::Error>>(())
             }
             .await;
@@ -481,7 +481,7 @@ async fn serve(
             registry::register(runtime.config_dir(), path)?;
         }
         for (path, claim) in claims {
-            access.open_claimed(&path, claim).await?;
+            access.open_startup_project(&path, claim).await?;
         }
     }
     if permanent && !service::Config::read(runtime.config_dir())?.enabled() {
@@ -559,6 +559,7 @@ async fn serve(
                                 subscriber,
                                 lifecycle,
                                 (permanent && owner_device.is_none()).then(|| access.clone()),
+                                owner_device.is_some().then(|| access.clone()),
                             );
                             match owner_device {
                                 Some(caller) => registry

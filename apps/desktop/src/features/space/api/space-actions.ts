@@ -1,3 +1,4 @@
+import { confirmSpaceCreation } from "./space-creation";
 import { projectPathExists } from "@/platform/filesystem/path-api";
 import {
   cloneMissingSpace as cloneMissingSpaceNative,
@@ -60,30 +61,40 @@ export function cloneMissingSpace(
   input: { projectPath: string; spaceId: string },
   onProgress?: (progress: SpaceCloneProgress) => void,
 ): Promise<void> {
-  return cloneMissingSpaceNative(input.projectPath, input.spaceId, onProgress);
+  return confirmSpaceCreation(
+    cloneMissingSpaceNative(input.projectPath, input.spaceId, onProgress),
+  );
 }
 
 export async function cloneAndRegisterSpace(
   input: CloneAndRegisterSpaceInput,
   onProgress: (progress: SpaceCloneProgress) => void,
 ): Promise<void> {
-  await cloneSpace(
-    {
-      url: input.url,
-      targetPath: input.targetPath,
-      projectPath: input.parentPath,
-      gitType: input.gitType,
-    },
-    onProgress,
+  const register = async () => {
+    await confirmSpaceCreation(
+      registerClonedSpace({
+        parentPath: input.parentPath,
+        folderName: input.folderName,
+        fallbackName: input.fallbackName,
+        fallbackIcon: input.fallbackIcon,
+        url: input.url,
+        gitType: input.gitType,
+      }),
+    );
+  };
+  await confirmSpaceCreation(
+    cloneSpace(
+      {
+        url: input.url,
+        targetPath: input.targetPath,
+        projectPath: input.parentPath,
+        gitType: input.gitType,
+      },
+      onProgress,
+    ),
+    register,
   );
-  await registerClonedSpace({
-    parentPath: input.parentPath,
-    folderName: input.folderName,
-    fallbackName: input.fallbackName,
-    fallbackIcon: input.fallbackIcon,
-    url: input.url,
-    gitType: input.gitType,
-  });
+  await register();
 }
 
 export function removeMissingSpace(input: {

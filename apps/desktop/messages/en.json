@@ -3117,5 +3117,13 @@
   "settings_machines_open_project": "Open project",
   "settings_machines_confirming_profile": "Confirming the owner profile…",
   "settings_machines_selecting_project": "Opening the project on the host…",
-  "settings_machines_changed": "A different machine answers this saved address. Add it explicitly; old project bindings remain unchanged."
+  "settings_machines_changed": "A different machine answers this saved address. Add it explicitly; old project bindings remain unchanged.",
+  "project_delete_on_host": "On {machine} ({address})",
+  "project_delete_live_work": "This project has live work. Wait until the work finishes, then retry. Nothing was removed.",
+  "project_delete_retry": "Retry",
+  "project_delete_agent_work": "Agent: {agent}",
+  "space_creation_checking": "Checking whether the Space action was completed…",
+  "space_creation_confirmed": "Space action completed",
+  "space_creation_refused": "The runtime refused the Space action.",
+  "home_project_search_open_first": "Open the project first"
 }

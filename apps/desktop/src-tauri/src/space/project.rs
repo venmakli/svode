@@ -1,17 +1,13 @@
 use std::path::Path;
-use svode_runtime::projects::SpaceInfo;
 
 use crate::error::AppError;
 use crate::repo_path::{RootMode, normalize_repo_relative};
 use svode_core::git::ops::SubmoduleConfig;
-use svode_core::project::registry;
 use svode_core::project::scaffold::folder_name;
-use svode_core::system_path;
 
 use super::config;
 use super::types::{SpaceConfig, SpaceRef, SpaceStatus, Unreadable};
 use svode_core::space_config::SpaceConfigError;
-use svode_core::storage::lfs::LfsState;
 
 /// The config of a registered project or space. A missing file is an error;
 /// one that cannot be read gives the name of its folder and the reason.
@@ -97,73 +93,6 @@ pub fn import_existing_submodule_spaces(
     Ok(imported)
 }
 
-/// Delete a root project: remove from registry, optionally delete files.
-pub fn delete_project(config_dir: &Path, id: &str, delete_files: bool) -> Result<(), AppError> {
-    if delete_files {
-        if let Some(sp_ref) = registry::find(config_dir, id)? {
-            let path = Path::new(&sp_ref.path);
-            if path.exists() {
-                std::fs::remove_dir_all(path)?;
-            }
-        }
-    }
-    Ok(registry::remove(config_dir, id)?)
-}
-
-/// The info of a child space that is ready in its folder now: just created
-/// or connected.
-pub fn ready_space_info(
-    id: String,
-    config: SpaceConfig,
-    config_unreadable: Option<Unreadable>,
-    space_dir: &Path,
-) -> SpaceInfo {
-    SpaceInfo {
-        id,
-        name: config.name,
-        icon: config.icon,
-        description: config.description,
-        path: system_path::user_facing_path(space_dir),
-        has_spaces: config.spaces.as_ref().is_some_and(|s| !s.is_empty()),
-        has_schema: has_schema_capability(space_dir, SpaceStatus::Ready),
-        has_app: has_app_capability(space_dir, SpaceStatus::Ready),
-        last_opened: None,
-        status: SpaceStatus::Ready,
-        lfs_state: LfsState::NotApplicable,
-        config_unreadable,
-    }
-}
-
-/// Delete a space: remove from parent config, optionally delete files.
-pub fn delete_space(
-    parent_path: &Path,
-    space_id: &str,
-    delete_files: bool,
-) -> Result<(), AppError> {
-    let mut parent_config = config::read_space_config(parent_path)?;
-
-    let folder_name = parent_config
-        .spaces
-        .as_ref()
-        .and_then(|spaces| spaces.iter().find(|s| s.id == space_id))
-        .map(|s| s.path.clone());
-
-    if let Some(ref folder) = folder_name {
-        if delete_files {
-            let space_path = parent_path.join(folder);
-            if space_path.exists() && space_path.is_dir() {
-                std::fs::remove_dir_all(&space_path)?;
-            }
-        }
-        let _ = svode_core::git::ops::remove_independent_gitignore(parent_path, folder);
-    }
-
-    if let Some(ref mut spaces) = parent_config.spaces {
-        spaces.retain(|s| s.id != space_id);
-    }
-    config::write_space_config(parent_path, &parent_config)
-}
-
 /// Update the repo URL for a space in the parent config.
 pub fn reconcile_space_url(
     parent_path: &Path,
@@ -183,25 +112,19 @@ pub fn reconcile_space_url(
     Ok(())
 }
 
-/// Remove a missing space entry from the parent config (no file deletion).
-pub fn remove_missing_space(parent_path: &Path, space_id: &str) -> Result<(), AppError> {
-    let mut parent_config = config::read_space_config(parent_path)?;
-    if let Some(ref mut spaces) = parent_config.spaces {
-        spaces.retain(|s| s.id != space_id);
-    }
-    config::write_space_config(parent_path, &parent_config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        delete_space, has_schema_capability, import_existing_submodule_spaces,
-        read_registered_config, reconcile_space_url, remove_missing_space,
+        has_schema_capability, import_existing_submodule_spaces, read_registered_config,
+        reconcile_space_url,
     };
     use crate::space::types::{SpaceStatus, Unreadable};
     use std::path::Path;
     use svode_core::git::ops::SubmoduleConfig;
     use svode_core::project::scaffold::{self, Storage};
+    use svode_core::project::space::{
+        delete as delete_space, remove_missing as remove_missing_space,
+    };
     use svode_runtime::project_details::list_spaces;
 
     /// Connect an inline child space the way a registration does.
@@ -292,8 +215,8 @@ mod tests {
         write_config(project, contents);
 
         let refusals = [
-            delete_space(project, "missing", false),
-            remove_missing_space(project, "missing"),
+            delete_space(project, "missing", false).map_err(crate::AppError::from),
+            remove_missing_space(project, "missing").map_err(crate::AppError::from),
             reconcile_space_url(project, "missing", None),
             crate::space::config::write_space_config(
                 project,

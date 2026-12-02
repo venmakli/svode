@@ -46,7 +46,7 @@ export function PageLinkInputElement(
     [fileTrees, sourceSpace, sourceSpaceId],
   );
   const [query, setQuery] = useState("");
-  const { items, loading } = usePageLinkTargetSearch({
+  const { items, loading, error } = usePageLinkTargetSearch({
     debounceMs: 0,
     localCurrentSpace,
     projectPath,
@@ -78,7 +78,7 @@ export function PageLinkInputElement(
                 {m.common_loading()}
               </span>
             ) : (
-              m.editor_page_link_no_results()
+              (error ?? m.editor_page_link_no_results())
             )}
           </InlineComboboxEmpty>
           <InlineComboboxGroup>

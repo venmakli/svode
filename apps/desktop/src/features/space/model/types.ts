@@ -59,6 +59,9 @@ export interface SpaceInfo {
   icon: string;
   description: string;
   path: string;
+  relativePath?: string;
+  machineName?: string;
+  machineAddress?: string;
   hasSpaces: boolean;
   hasSchema: boolean;
   hasApp?: boolean;

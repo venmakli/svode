@@ -38,6 +38,7 @@ export function listenProjectSpacesChanged(
     (signal) => {
       switch (signal.name) {
         case "runtime:refresh":
+        case "spaces:list_changed":
         case "space:added":
         case "space:removed":
         case "space:status_changed":

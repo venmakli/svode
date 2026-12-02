@@ -10,9 +10,10 @@ export function useRootSpacesFollow() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    listenRootSpacesChanged(
-      () => void useSpaceStore.getState().refreshRootSpaces(),
-    )
+    listenRootSpacesChanged((removedId) => {
+      if (removedId) useSpaceStore.getState().forgetRoot(removedId);
+      void useSpaceStore.getState().refreshRootSpaces();
+    })
       .then((cleanup) => {
         if (disposed) cleanup();
         else {

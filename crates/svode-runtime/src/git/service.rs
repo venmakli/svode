@@ -31,6 +31,14 @@ pub trait GitEffects: Send + Sync {
     fn message_language(&self) -> MessageLanguage;
     fn client_visible(&self, client: &str) -> bool;
     fn project_runtime(&self) -> &ProjectRuntime;
+    /// Background work begins at the servicing runtime, not at timer creation.
+    fn admit_background_work(
+        &self,
+        _repo: &Path,
+        _operation: &str,
+    ) -> Result<Option<crate::lifecycle::WorkLease>, crate::RuntimeError> {
+        Ok(None)
+    }
     fn signal(&self, signal: GitSignal);
 
     fn authorize_repository<'a>(

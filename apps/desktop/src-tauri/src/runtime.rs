@@ -28,6 +28,8 @@ const CAPABILITIES: &[Capability] = &[
     Capability::AgentSessions,
     Capability::Routines,
     Capability::Projects,
+    Capability::ProjectRemoval,
+    Capability::Spaces,
     Capability::ProjectDetails,
     Capability::Git,
     Capability::RepositoryAccess,
@@ -302,6 +304,28 @@ impl PageHost for LocalRuntime<'_> {
 
     fn executor(&self) -> tokio::runtime::Handle {
         tauri::async_runtime::handle().inner().clone()
+    }
+}
+
+impl svode_runtime::spaces::SpaceHost for LocalRuntime<'_> {
+    fn space_git_runtime(&self) -> &svode_core::git::state::GitRuntime {
+        self.app.state::<crate::git::GitState>().inner().runtime()
+    }
+
+    fn clone_progress(&self, _: Option<&str>, _: &str) -> Result<Option<Stream>, AppError> {
+        Ok(self.stream.clone())
+    }
+
+    async fn download_materialized_space(&self, project: &Path, id: &str) {
+        match self
+            .app
+            .state::<IndexState>()
+            .key_for_project_space_id(project, Some(id))
+            .await
+        {
+            Ok(key) => crate::storage::lfs::download_in_background(self.app, key),
+            Err(error) => tracing::warn!("post-clone LFS download: key resolution failed: {error}"),
+        }
     }
 }
 

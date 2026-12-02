@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
+import { remoteActionFailureMessage } from "@/platform/runtime/client";
 import * as m from "@/paraglide/messages.js";
 
 interface UseSpaceSidebarDeleteInput {
@@ -27,7 +28,7 @@ export function useSpaceSidebarDelete({
         await deleteSpace(activeRootPath, spaceId, deleteFiles);
       } catch (err) {
         console.error("Failed to delete space:", err);
-        toast.error(m.toast_error());
+        toast.error(remoteActionFailureMessage(err, m.toast_error()));
       }
       resetDeleteDialog();
     },

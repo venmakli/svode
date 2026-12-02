@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::outcomes::OperationOutcomes;
 use crate::{Connection, Projection};
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectAddress {
     pub machine_id: Uuid,

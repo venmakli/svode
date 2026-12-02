@@ -1,3 +1,5 @@
+import { getSpaceSnapshot } from "@/features/space";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { searchPagesByTitle } from "@/features/search";
 import type { SvodeDraggedResource } from "@/features/space/resource-drag";
 import {
@@ -26,7 +28,11 @@ import {
 } from "../model/attachments";
 import { isNetworkPath } from "@/shared/lib/local-paths";
 
-export { pathExists as attachmentExists, readClipboardFilePaths, savePastedImage };
+export {
+  pathExists as attachmentExists,
+  readClipboardFilePaths,
+  savePastedImage,
+};
 export type { PathKindDto as LocalPathKind };
 
 /**
@@ -89,18 +95,34 @@ export async function searchMentionTargets(
   projectPath: string,
   query: string,
 ): Promise<MentionTarget[]> {
+  const remote = isRemoteCopyKey(projectPath);
   const [pages, files] = await Promise.all([
     searchPagesByTitle({ projectPath, query, limit: MENTION_LIMIT }).catch(
-      () => ({ items: [] }),
+      (error) => {
+        if (remote) throw error;
+        return { items: [] };
+      },
     ),
-    searchProjectFiles(projectPath, query, MENTION_LIMIT).catch(() => []),
+    searchProjectFiles(projectPath, query, MENTION_LIMIT).catch((error) => {
+      if (remote) throw error;
+      return [];
+    }),
   ]);
+  const spaces = remote ? getSpaceSnapshot().spaces : [];
+  const location = (path: string) => {
+    for (const space of spaces) {
+      if (path.startsWith(`${space.path}/`)) {
+        return `${space.relativePath ?? space.name}/${path.slice(space.path.length + 1)}`;
+      }
+    }
+    return relativeTo(projectPath, path);
+  };
   const targets: MentionTarget[] = pages.items.map((item) => {
     const path = joinPath(item.spacePath, item.path);
     return {
       kind: "page",
       attachment: { path, name: item.title || item.path },
-      location: relativeTo(projectPath, path),
+      location: location(path),
       icon: item.icon || null,
     };
   });
@@ -108,7 +130,7 @@ export async function searchMentionTargets(
     targets.push({
       kind: "file",
       attachment: attachmentOf(path),
-      location: relativeTo(projectPath, path),
+      location: location(path),
       icon: null,
     });
   }
@@ -127,17 +149,20 @@ export type DroppedAttachments =
 export async function droppedPathAttachments(
   paths: string[],
 ): Promise<DroppedAttachments> {
-  const kinds = await Promise.all(
-    paths.map((path) => readableKind(path)),
-  );
+  const kinds = await Promise.all(paths.map((path) => readableKind(path)));
   const unavailable = paths.filter((_, index) => kinds[index] === null);
   if (unavailable.length > 0) {
-    return { ok: false, unavailable: unavailable.map((path) => fileName(path)) };
+    return {
+      ok: false,
+      unavailable: unavailable.map((path) => fileName(path)),
+    };
   }
   return {
     ok: true,
     attachments: paths.map((path, index) =>
-      kinds[index] === "directory" ? folderAttachment(path) : attachmentOf(path),
+      kinds[index] === "directory"
+        ? folderAttachment(path)
+        : attachmentOf(path),
     ),
   };
 }

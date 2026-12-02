@@ -44,3 +44,5 @@ export { RootSpacesFollower } from "./ui/root-spaces-follower";
 export { listChildSpaces as readProjectSpaces } from "./api/space-store-actions";
 export { CreateSpaceDialog } from "./ui/create-space-dialog";
 export { lfsMissingDescription } from "./ui/lfs-missing-copy";
+
+export { cloneMissingSpace } from "./api/space-actions";

@@ -26,12 +26,14 @@ mod outcomes;
 pub mod pages;
 pub mod project_details;
 pub mod project_open;
+pub mod project_removal;
 pub mod project_runtime;
 pub mod project_sessions;
 pub mod projects;
 mod registry;
 pub mod routines;
 pub mod signals;
+pub mod spaces;
 pub mod ssh_bridge;
 pub mod storage;
 pub mod stream;
@@ -94,9 +96,11 @@ pub enum Capability {
     Actors,
     Routines,
     Projects,
+    Spaces,
     ProjectDetails,
     LocalProjectOpen,
     ProjectSelection,
+    ProjectRemoval,
     OwnerIdentity,
     Lifecycle,
     Git,
@@ -221,7 +225,9 @@ register_operations! {
     agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
     routines: [RoutineOperations],
     project_details: [ProjectDetailsOperations],
-    projects: [ProjectOperations, CloneSpaceOperation],
+    projects: [ProjectOperations],
+    project_removal: [ProjectRemovalOperations],
+    spaces: [SpaceOperations],
     git: [GitTransferOperations, GitOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
     repository_access: [RepositoryAccessOperations],
     apps: [AppOperations],

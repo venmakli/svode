@@ -9,26 +9,25 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use crate::app_windows::{WindowBinding, WindowView};
 use crate::commands::{blocking, ordered};
 use crate::error::AppError;
+use crate::git::GitState;
 use crate::git::access::{RepositoryAccessSnapshot, require_repository_mutation};
-use crate::git::commands::{auto_commit_structural_enabled, init_repo_with_policy};
-use crate::git::{GitState, require_cli};
-use crate::index::{IndexKey, IndexState};
+use crate::git::commands::init_repo_with_policy;
+use crate::index::IndexKey;
 use crate::project_runtime::ProjectRuntimeState;
 use crate::routines::RoutineSchedulerState;
 use crate::runtime::LocalRuntime;
 use crate::space::{config, project, settings, types::*};
 use svode_core::git::autocommit::{AutocommitService, SystemCommitKind};
-use svode_core::git::path::normalize_space_folder;
 use svode_core::git::{local_repair, ops};
 use svode_core::project::registry::{self, RegistryEntry};
 use svode_core::project::root as project_create;
-use svode_core::project::scaffold::{self, Storage};
-use svode_core::project::space as space_create;
+use svode_core::project::scaffold;
 use svode_core::storage::lfs::LfsState;
 use svode_core::system_path;
 use svode_runtime::projects::{
-    EnterProjectResult, LocalPath, PathKind, ProjectOperations, ProjectWindowRequest, SpaceInfo,
+    EnterProjectResult, LocalPath, ProjectOperations, ProjectWindowRequest, SpaceInfo,
 };
+use svode_runtime::spaces::local_path_kind;
 
 /// How a window enters a project. Opening shows its Space and records the
 /// project as last opened; Home activation keeps the window on Home and leaves
@@ -131,6 +130,9 @@ fn root_project_info(
         icon: cfg.icon.clone(),
         description: cfg.description.clone(),
         path: system_path::user_facing_path(path),
+        relative_path: None,
+        machine_name: None,
+        machine_address: None,
         has_spaces: cfg.spaces.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
         has_schema: project::has_schema_capability(path, SpaceStatus::Ready),
         has_app: project::has_app_capability(path, SpaceStatus::Ready),
@@ -231,6 +233,9 @@ fn listed_project_info(entry: &RegistryEntry) -> SpaceInfo {
         icon: String::new(),
         description: String::new(),
         path: system_path::user_facing_path(path),
+        relative_path: None,
+        machine_name: None,
+        machine_address: None,
         has_spaces: false,
         has_schema: false,
         has_app: false,
@@ -365,7 +370,7 @@ async fn enter_project(
     );
     Ok(EnterProjectResult::Opened {
         config: Box::new(cfg),
-        project,
+        project: Box::new(project),
     })
 }
 
@@ -452,26 +457,6 @@ pub fn path_exists(path: String) -> Result<bool, AppError> {
 #[tauri::command]
 pub fn path_kind(path: String) -> Result<Option<LocalPath>, AppError> {
     Ok(local_path_kind(Path::new(&path)))
-}
-
-/// A network share is not a local object (Stage 10 `08` security): its path
-/// is not looked at, since even its metadata reaches the server.
-fn local_path_kind(path: &Path) -> Option<LocalPath> {
-    if system_path::is_network_path(&path.to_string_lossy()) {
-        return None;
-    }
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(if metadata.is_dir() {
-        LocalPath {
-            kind: PathKind::Directory,
-            readable: std::fs::read_dir(path).is_ok(),
-        }
-    } else {
-        LocalPath {
-            kind: PathKind::File,
-            readable: std::fs::File::open(path).is_ok(),
-        }
-    })
 }
 
 /// Register the `<space_path>/.assets` directory with the Tauri asset
@@ -667,47 +652,6 @@ impl ProjectOperations for LocalRuntime<'_> {
             config_unreadable,
         ))
     }
-    async fn delete_project(&self, id: String, delete_files: Option<bool>) -> Result<(), AppError> {
-        let app = self.app.clone();
-        let project_runtime = self.app.state::<ProjectRuntimeState>();
-        let app_process_state = self.app.state::<crate::apps::AppProcessState>();
-        let config_dir = app
-            .path()
-            .app_config_dir()
-            .map_err(|e| AppError::General(e.to_string()))?;
-
-        let project_ref = registry::find(&config_dir, &id)?;
-        let delete_files = delete_files.unwrap_or(false);
-        let _delete_claim = if delete_files && let Some(sp_ref) = project_ref.as_ref() {
-            let path = Path::new(&sp_ref.path);
-            let claim = crate::project_runtime::claim_project(&app, path).await?;
-            require_repository_mutation(&app, path).await?;
-            Some(claim)
-        } else {
-            None
-        };
-
-        // Close the project's pools before any filesystem operations so SQLite
-        // releases file handles (Windows would otherwise refuse to remove the
-        // directory).
-        let routine_schedulers = app.state::<RoutineSchedulerState>();
-        if let Some(sp_ref) = project_ref {
-            app_process_state.stop_project(Path::new(&sp_ref.path));
-            project_runtime
-                .close_project(&app, Path::new(&sp_ref.path))
-                .await;
-            routine_schedulers
-                .remove_project(&app, &id, Path::new(&sp_ref.path))
-                .await;
-        }
-
-        let deleted = project::delete_project(&config_dir, &id, delete_files);
-        routine_schedulers.sync(&app);
-        deleted?;
-        crate::app_windows::release_project_window(&app, &id);
-        refresh_recent_projects_menu(&app);
-        Ok(())
-    }
     async fn open_project(&self, id: String) -> Result<EnterProjectResult, AppError> {
         let project = self.registered_project(id).await?;
         let app = self.app.clone();
@@ -751,208 +695,6 @@ impl ProjectOperations for LocalRuntime<'_> {
         )
         .await
     }
-    async fn reorder_spaces(
-        &self,
-        project_path: String,
-        ordered_space_ids: Vec<String>,
-    ) -> Result<Vec<SpaceInfo>, AppError> {
-        let app = self.app.clone();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let parent = PathBuf::from(&project_path);
-        require_repository_mutation(&app, &parent).await?;
-        let outcome =
-            crate::git::access::scope_authorized_mutation_paths(vec![parent.clone()], async {
-                Ok::<_, AppError>(svode_core::structure::reorder_child_spaces(
-                    &parent,
-                    ordered_space_ids,
-                )?)
-            })
-            .await?;
-
-        if outcome.changed {
-            if let Err(e) = autocommit
-                .commit_system_now(
-                    parent.clone(),
-                    parent.clone(),
-                    SystemCommitKind::ReorderSpaces,
-                )
-                .await
-            {
-                tracing::warn!("commit reorder spaces failed: {e}");
-            }
-        }
-
-        svode_runtime::project_details::list_spaces(&parent)
-    }
-    async fn create_space(
-        &self,
-        parent_path: String,
-        name: String,
-        icon: String,
-        folder_name: String,
-        git_type: SpaceGitType,
-    ) -> Result<SpaceInfo, AppError> {
-        let app = self.app.clone();
-        let project_runtime = self.app.state::<ProjectRuntimeState>();
-        let parent = Path::new(&parent_path);
-        let created = space_create::create(
-            &crate::git::delivery::runtime(&app),
-            crate::git::delivery::host(&app).as_ref(),
-            space_create::SpaceCreate {
-                project: parent.to_path_buf(),
-                name,
-                folder: folder_name,
-                git_type,
-                icon: Some(icon),
-                description: None,
-            },
-        )
-        .await?;
-        let config = SpaceConfig {
-            icon: created.icon,
-            description: created.description,
-            ..SpaceConfig::named(&created.name)
-        };
-        let info = project::ready_space_info(created.id, config, None, &created.path);
-        space_created(&app, &project_runtime, parent).await;
-        Ok(info)
-    }
-    async fn delete_space(
-        &self,
-        parent_path: String,
-        space_id: String,
-        delete_files: Option<bool>,
-    ) -> Result<(), AppError> {
-        let app = self.app.clone();
-        let git_state = self.app.state::<GitState>();
-        let project_runtime = self.app.state::<ProjectRuntimeState>();
-        let parent = Path::new(&parent_path);
-        require_repository_mutation(&app, parent).await?;
-        crate::git::delivery::repair_scope_best_effort(&app, parent, parent).await;
-
-        // Look up folder name + detect git type before deletion so we know which
-        // commit message to use in the root repo.
-        let (folder_name, git_type) = {
-            let parent_cfg = config::read_space_config(parent)?;
-            let folder = parent_cfg
-                .spaces
-                .as_ref()
-                .and_then(|spaces| spaces.iter().find(|s| s.id == space_id))
-                .map(|s| s.path.clone());
-            let Some(folder) = folder else {
-                // Nothing to delete — still call through to remove the registry entry.
-                project::delete_space(parent, &space_id, delete_files.unwrap_or(false))?;
-                return Ok(());
-            };
-            let space_dir = parent.join(&folder);
-            let gt = if let Some(cli) = git_state.detected() {
-                match ops::detect_space_git_type(cli, parent, &space_dir).await {
-                    Ok(gt) => gt,
-                    Err(_) => SpaceGitType::Inline,
-                }
-            } else {
-                SpaceGitType::Inline
-            };
-            (folder, gt)
-        };
-
-        if delete_files.unwrap_or(false) && !matches!(git_type, SpaceGitType::Inline) {
-            require_repository_mutation(&app, &parent.join(&folder_name)).await?;
-        }
-
-        project::delete_space(parent, &space_id, delete_files.unwrap_or(false))?;
-
-        let type_label = match git_type {
-            SpaceGitType::Inline => "inline",
-            SpaceGitType::Independent => "independent",
-            SpaceGitType::Submodule => "submodule",
-        };
-        let message = format!("Remove {} space {}", type_label, folder_name);
-
-        if auto_commit_structural_enabled(parent) {
-            if let Some(cli) = git_state.detected() {
-                let lock = git_state.get_lock(parent).await;
-                let _guard = lock.lock().await;
-                ops::add_all(cli, parent).await?;
-                let _ = ops::commit(cli, parent, &message).await?;
-            }
-        }
-
-        reconcile_spaces(&app, &project_runtime, parent).await;
-
-        Ok(())
-    }
-    async fn register_cloned_space(
-        &self,
-        parent_path: String,
-        folder_name: String,
-        fallback_name: String,
-        fallback_icon: String,
-        url: String,
-        git_type: String,
-    ) -> Result<SpaceInfo, AppError> {
-        let app = self.app.clone();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let project_runtime = self.app.state::<ProjectRuntimeState>();
-        let path = Path::new(&parent_path);
-        require_repository_mutation(&app, path).await?;
-        let folder_name = normalize_space_folder(&folder_name)?;
-        let repo = if git_type == "independent" {
-            Some(url)
-        } else {
-            None
-        };
-
-        let space_dir = path.join(&folder_name);
-        let svode_existed_before = space_dir.join(".svode").join("config.json").exists();
-        let readme_existed_before = space_dir.join("README.md").exists();
-
-        let connected =
-            scaffold::connect_child(path, &folder_name, &fallback_name, &fallback_icon, repo)?;
-        let info = project::ready_space_info(
-            connected.id,
-            connected.opened.config,
-            connected.opened.config_unreadable,
-            &space_dir,
-        );
-
-        crate::git::delivery::repair_project(&app, path).await;
-        crate::git::delivery::repair_scope_best_effort(&app, path, &space_dir).await;
-
-        if !svode_existed_before || !readme_existed_before {
-            let commit_result = if !svode_existed_before && readme_existed_before {
-                autocommit
-                    .commit_scaffold(PathBuf::from(&parent_path), space_dir.clone())
-                    .await
-            } else if !svode_existed_before {
-                autocommit
-                    .commit_scaffold_with_readme(PathBuf::from(&parent_path), space_dir.clone())
-                    .await
-            } else {
-                autocommit
-                    .commit_scope_readme(PathBuf::from(&parent_path), space_dir.clone())
-                    .await
-            };
-            if let Err(e) = commit_result {
-                tracing::warn!("commit_scaffold failed after register_cloned_space: {e}");
-            }
-        }
-
-        reconcile_spaces(&app, &project_runtime, path).await;
-        // The end of `git_clone_space`: the clone keeps LFS pointers
-        // (`GIT_LFS_SKIP_SMUDGE=1`); their content downloads in the background
-        // once the Space is known (DF-368 R1).
-        match app
-            .state::<IndexState>()
-            .key_for_project_space_id(path, Some(&info.id))
-            .await
-        {
-            Ok(key) => crate::storage::lfs::download_in_background(&app, key),
-            Err(e) => tracing::warn!("post-clone LFS download: key resolution failed: {e}"),
-        }
-
-        Ok(info)
-    }
     async fn project_clone(&self, url: String, target_path: String) -> Result<SpaceInfo, AppError> {
         let app = self.app.clone();
         let git_state = self.app.state::<GitState>();
@@ -961,7 +703,8 @@ impl ProjectOperations for LocalRuntime<'_> {
         let cli = crate::git::require_cli(&git_state)?;
         let lock = git_state.get_lock(&path).await;
         let _guard = lock.lock().await;
-        crate::git::clone::clone_with_progress(&cli, self.stream.as_ref(), &url, &path).await?;
+        svode_runtime::git::clone::clone_with_progress(&cli, self.stream.as_ref(), &url, &path)
+            .await?;
         drop(_guard);
 
         let config_dir = app
@@ -1019,219 +762,61 @@ impl ProjectOperations for LocalRuntime<'_> {
 
         Ok(root_project_info(id, &path, &cfg, None, config_unreadable))
     }
-    async fn ensure_space_scaffold(
-        &self,
-        project_path: String,
-        space_path: String,
-    ) -> Result<(), AppError> {
-        let app = self.app.clone();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let path = Path::new(&space_path);
-        if !path.is_dir() {
-            return Err(AppError::PathNotAccessible(space_path));
-        }
-        require_repository_mutation(&app, path).await?;
-
-        let svode_existed_before = path.join(".svode").join("config.json").exists();
-        let readme_existed_before = path.join("README.md").exists();
-        let fallback_name = scaffold::folder_name(path);
-        if svode_existed_before {
-            scaffold::ensure_scope_readme(path, &fallback_name)?;
-        } else {
-            scaffold::scaffold(path, &fallback_name, "", "", Storage::of_folder(path))?;
-        }
-
-        crate::git::delivery::repair_project(&app, Path::new(&project_path)).await;
-        crate::git::delivery::repair_scope_best_effort(&app, Path::new(&project_path), path).await;
-
-        if !svode_existed_before || !readme_existed_before {
-            let commit_result = if !svode_existed_before && readme_existed_before {
-                autocommit
-                    .commit_scaffold(PathBuf::from(project_path), path.to_path_buf())
-                    .await
-            } else if !svode_existed_before {
-                autocommit
-                    .commit_scaffold_with_readme(PathBuf::from(project_path), path.to_path_buf())
-                    .await
-            } else {
-                autocommit
-                    .commit_scope_readme(PathBuf::from(project_path), path.to_path_buf())
-                    .await
-            };
-            if let Err(e) = commit_result {
-                tracing::warn!("commit_scaffold failed in ensure_space_scaffold: {e}");
-            }
-        }
-
-        Ok(())
-    }
-    async fn save_space_config(
-        &self,
-        space_path: String,
-        config_data: SpaceConfig,
-        project_path: Option<String>,
-    ) -> Result<(), AppError> {
-        let app = self.app.clone();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let path = Path::new(&space_path);
-        require_repository_mutation(&app, path).await?;
-        config::write_space_config(path, &config_data)?;
-        if let Some(proj) = project_path.filter(|p| !p.is_empty()) {
-            if let Err(e) = autocommit
-                .commit_system_now(
-                    PathBuf::from(proj),
-                    PathBuf::from(&space_path),
-                    SystemCommitKind::SpaceConfig,
-                )
-                .await
-            {
-                tracing::warn!("commit_system_now (SpaceConfig) failed: {e}");
-            }
-        }
-        Ok(())
-    }
-    async fn clone_missing_space(
-        &self,
-        project_path: String,
-        space_id: String,
-    ) -> Result<(), AppError> {
-        let app = self.app.clone();
-        let git_state = self.app.state::<GitState>();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let project_runtime = self.app.state::<ProjectRuntimeState>();
-        let parent = PathBuf::from(&project_path);
-        let root_mutation_allowed = require_repository_mutation(&app, &parent).await.is_ok();
-        let parent_config = config::read_space_config(&parent)?;
-        let space_ref = parent_config
-            .spaces
-            .as_ref()
-            .and_then(|spaces| spaces.iter().find(|s| s.id == space_id))
-            .ok_or_else(|| AppError::SpaceNotFound(space_id.clone()))?
-            .clone();
-
-        let space_dir = parent.join(&space_ref.path);
-
-        if let Some(url) = &space_ref.repo {
-            // Independent: clone + gitignore
-            let cli = require_cli(&git_state)?;
-            let lock = git_state.get_lock(&space_dir).await;
-            let _guard = lock.lock().await;
-            crate::git::clone::clone_with_progress(&cli, self.stream.as_ref(), url, &space_dir)
-                .await?;
-            if let Err(e) = ops::copy_local_identity(&cli, &parent, &space_dir).await {
-                tracing::warn!("copy_local_identity failed after clone: {e}");
-            }
-            if root_mutation_allowed
-                && crate::git::delivery::repair_scope(&app, &parent, &parent).await?
-                    != local_repair::RepairOutcome::Skipped
-            {
-                ops::add_independent_gitignore(&parent, &space_ref.path)?;
-            } else {
-                tracing::warn!(
-                    "clone_missing_space: skipped root .gitignore update because repository access is not writable"
-                );
-            }
-        } else {
-            let cli = require_cli(&git_state)?;
-            let space_lock = git_state.get_lock(&space_dir).await;
-            let _space_guard = space_lock.lock().await;
-            let root_lock = git_state.get_lock(&parent).await;
-            let _root_guard = root_lock.lock().await;
-            svode_core::git::branch::materialize(&cli, &parent, &space_dir, &space_ref.path)
-                .await?;
-            if let Err(e) = ops::copy_local_identity(&cli, &parent, &space_dir).await {
-                tracing::warn!("copy_local_identity failed after submodule update: {e}");
-            }
-        }
-
-        crate::git::delivery::repair_scope_best_effort(&app, &parent, &space_dir).await;
-
-        // Scaffold .svode/ and README.md if not present
-        let svode_dir = space_dir.join(".svode");
-        let svode_existed_before = svode_dir.exists();
-        let readme_existed_before = space_dir.join("README.md").exists();
-        if svode_existed_before {
-            scaffold::ensure_scope_readme(&space_dir, &space_ref.path)?;
-        } else {
-            scaffold::scaffold(&space_dir, &space_ref.path, "", "", Storage::Own)?;
-        }
-        if !svode_existed_before || !readme_existed_before {
-            let commit_result = if !svode_existed_before && readme_existed_before {
-                autocommit
-                    .commit_scaffold(parent.clone(), space_dir.clone())
-                    .await
-            } else if !svode_existed_before {
-                autocommit
-                    .commit_scaffold_with_readme(parent.clone(), space_dir.clone())
-                    .await
-            } else {
-                autocommit
-                    .commit_scope_readme(parent.clone(), space_dir.clone())
-                    .await
-            };
-            if let Err(e) = commit_result {
-                tracing::warn!("commit_scaffold failed after clone_missing_space: {e}");
-            }
-        }
-
-        reconcile_spaces(&app, &project_runtime, &parent).await;
-
-        // The clone keeps LFS pointers (`GIT_LFS_SKIP_SMUDGE=1`); their content
-        // downloads in the background (DF-368 R1).
-        match app
-            .state::<IndexState>()
-            .key_for_project_space_id(&parent, Some(&space_id))
-            .await
-        {
-            Ok(key) => crate::storage::lfs::download_in_background(&app, key),
-            Err(e) => tracing::warn!("post-clone LFS download: key resolution failed: {e}"),
-        }
-
-        Ok(())
-    }
-    async fn remove_missing_space(
-        &self,
-        project_path: String,
-        space_id: String,
-    ) -> Result<(), AppError> {
-        let app = self.app.clone();
-        let project_runtime = self.app.state::<ProjectRuntimeState>();
-        let parent = Path::new(&project_path);
-        require_repository_mutation(&app, parent).await?;
-        project::remove_missing_space(parent, &space_id)?;
-        reconcile_spaces(&app, &project_runtime, parent).await;
-        Ok(())
-    }
-
     async fn project_target_exists(&self, path: String) -> Result<bool, AppError> {
         blocking(move || path_exists(path)).await
     }
-
-    async fn project_path_exists(
-        &self,
-        project_path: String,
-        path: String,
-    ) -> Result<bool, AppError> {
-        let path = project_probe_path(&project_path, &path)?;
-        blocking(move || Ok(path.exists())).await
-    }
-
-    async fn project_path_kind(
-        &self,
-        project_path: String,
-        path: String,
-    ) -> Result<Option<LocalPath>, AppError> {
-        let path = project_probe_path(&project_path, &path)?;
-        blocking(move || Ok(local_path_kind(&path))).await
-    }
 }
 
-fn project_probe_path(project: &str, path: &str) -> Result<PathBuf, AppError> {
-    use crate::repo_path::{RootMode, repo_relative_from_base};
+impl svode_runtime::project_removal::ProjectRemovalOperations for LocalRuntime<'_> {
+    async fn delete_project(
+        &self,
+        id: String,
+        delete_files: Option<bool>,
+        host_address: Option<svode_runtime::identity::ProjectAddress>,
+    ) -> Result<(), AppError> {
+        if host_address.is_some() {
+            return Err(AppError::PathNotAccessible(id));
+        }
+        let app = self.app.clone();
+        let project_runtime = self.app.state::<ProjectRuntimeState>();
+        let app_process_state = self.app.state::<crate::apps::AppProcessState>();
+        let config_dir = app
+            .path()
+            .app_config_dir()
+            .map_err(|e| AppError::General(e.to_string()))?;
 
-    let path = PathBuf::from(path);
-    repo_relative_from_base(Path::new(project), &path, RootMode::Allow)?;
-    Ok(path)
+        let project_ref = registry::find(&config_dir, &id)?;
+        let delete_files = delete_files.unwrap_or(false);
+        let _delete_claim = if delete_files && let Some(sp_ref) = project_ref.as_ref() {
+            let path = Path::new(&sp_ref.path);
+            let claim = crate::project_runtime::claim_project(&app, path).await?;
+            require_repository_mutation(&app, path).await?;
+            Some(claim)
+        } else {
+            None
+        };
+
+        // Close the project's pools before any filesystem operations so SQLite
+        // releases file handles (Windows would otherwise refuse to remove the
+        // directory).
+        let routine_schedulers = app.state::<RoutineSchedulerState>();
+        if let Some(sp_ref) = project_ref {
+            app_process_state.stop_project(Path::new(&sp_ref.path));
+            project_runtime
+                .close_project(&app, Path::new(&sp_ref.path))
+                .await;
+            routine_schedulers
+                .remove_project(&app, &id, Path::new(&sp_ref.path))
+                .await;
+        }
+
+        let deleted = project_create::delete(&config_dir, &id, delete_files);
+        routine_schedulers.sync(&app);
+        deleted?;
+        crate::app_windows::release_project_window(&app, &id);
+        refresh_recent_projects_menu(&app);
+        Ok(())
+    }
 }
 
 fn decode_window_request(
@@ -1254,6 +839,8 @@ fn decode_window_request(
 mod tests {
     use super::*;
     use crate::git::access::RepositoryAccessStatus;
+    use svode_runtime::projects::PathKind;
+    use svode_runtime::spaces::project_probe_path;
 
     #[test]
     fn a_project_probe_accepts_prospective_paths_inside_that_project() {

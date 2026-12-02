@@ -12,6 +12,16 @@ export class RemoteRuntimeActionError extends Error {}
 export class RuntimeOutcomeUnknownError extends Error {}
 export class RuntimeCopySupersededError extends Error {}
 
+export function remoteActionFailureMessage(
+  error: unknown,
+  fallback: string,
+): string {
+  return error instanceof RemoteRuntimeActionError ||
+    error instanceof RuntimeOutcomeUnknownError
+    ? error.message
+    : fallback;
+}
+
 export class RuntimeCreationNeedsCheck extends Error {
   constructor(
     private readonly readOutcome: () => Promise<unknown>,
@@ -41,8 +51,30 @@ export function openRuntimeStream<TResult, TMessage>(
   onMessage: (message: TMessage) => void,
   connectionId?: number,
 ): Promise<TResult> {
-  const channel = new NativeChannel<TMessage>(onMessage);
+  const copySession = Object.values(params).some(
+    (value) => typeof value === "string" && isRemoteCopyKey(value),
+  )
+    ? getActiveCopySession()
+    : undefined;
+  const channel = new NativeChannel<TMessage>((message) => {
+    if (isCurrentCopySession(copySession)) onMessage(message);
+  });
   return invokeRuntimeCall(operation, params, { channel, connectionId });
+}
+
+/** Host registry management is explicit on a separately authenticated saved copy,
+ * independent of the current window's opened project. */
+export function removeRemoteProject(
+  projectKey: string,
+  deleteFiles: boolean,
+  checkOnly: boolean,
+): Promise<void> {
+  return invokeRuntimeRequest({
+    type: "remove_remote_project",
+    projectKey,
+    deleteFiles,
+    checkOnly,
+  });
 }
 
 async function invokeRuntimeCall<T>(
@@ -111,7 +143,14 @@ async function invokeRuntimeRequest<T>(
                     type:
                       request.operation === "create_page"
                         ? "check_page_creation"
-                        : "check_collection_creation",
+                        : [
+                              "create_space",
+                              "git_clone_space",
+                              "register_cloned_space",
+                              "clone_missing_space",
+                            ].includes(String(request.operation))
+                          ? "check_space_creation"
+                          : "check_collection_creation",
                     ...(request.operation === "create_page"
                       ? {}
                       : { operation: request.operation }),

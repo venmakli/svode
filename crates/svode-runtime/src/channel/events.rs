@@ -245,6 +245,12 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
                 }
             },
         ),
+        Signal::Project(ProjectSignal::ProjectRetired { .. }) => {
+            (Some("project:retired".into()), Value::Null)
+        }
+        Signal::Project(ProjectSignal::SpaceListChanged { .. }) => {
+            (Some("spaces:list_changed".into()), json!({}))
+        }
         Signal::Project(ProjectSignal::SpaceAdded {
             space_id, status, ..
         }) => (

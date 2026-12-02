@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { SearchItem } from "@/features/search";
 import type { TreeNode } from "@/features/space";
 
@@ -29,6 +30,7 @@ export function usePageLinkTargetSearch({
 }: UsePageLinkTargetSearchInput): {
   items: SearchItem[];
   loading: boolean;
+  error: string | null;
 } {
   const request = useMemo(
     () =>
@@ -41,7 +43,8 @@ export function usePageLinkTargetSearch({
   const [result, setResult] = useState<{
     request: typeof request;
     items: SearchItem[];
-  }>({ request: null, items: [] });
+    error: string | null;
+  }>({ request: null, items: [], error: null });
 
   useEffect(() => {
     if (!request) return;
@@ -53,12 +56,21 @@ export function usePageLinkTargetSearch({
         request.query,
         request.localCurrentSpace,
       )
+        .then((items) => {
+          if (!cancelled) setResult({ request, items, error: null });
+        })
         .catch((err) => {
           console.error("doc link search failed:", err);
-          return [];
-        })
-        .then((items) => {
-          if (!cancelled) setResult({ request, items });
+          if (!cancelled)
+            setResult({
+              request,
+              items: [],
+              error: isRemoteCopyKey(request.projectPath)
+                ? err instanceof Error
+                  ? err.message
+                  : String(err)
+                : null,
+            });
         });
     }, debounceMs);
 
@@ -68,6 +80,10 @@ export function usePageLinkTargetSearch({
     };
   }, [debounceMs, request]);
 
-  if (!request) return { items: [], loading: false };
-  return { items: result.items, loading: result.request !== request };
+  if (!request) return { items: [], loading: false, error: null };
+  return {
+    items: result.request?.projectPath === projectPath ? result.items : [],
+    loading: result.request !== request,
+    error: result.request === request ? result.error : null,
+  };
 }

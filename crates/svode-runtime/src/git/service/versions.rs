@@ -274,6 +274,13 @@ impl GitService {
     }
 
     async fn run_version(&self, repo: PathBuf, closing: Closing) {
+        let Ok(_work) = self
+            .state
+            .effects
+            .admit_background_work(&repo, "automatic_version")
+        else {
+            return;
+        };
         let result = auto::close(
             &self.state.runtime,
             self,
@@ -313,6 +320,13 @@ impl GitService {
     }
 
     pub async fn commit_space_creations(&self, autocommit: &AutocommitService, project: &Path) {
+        let Ok(_work) = self
+            .state
+            .effects
+            .admit_background_work(project, "space_creation_version")
+        else {
+            return;
+        };
         match autocommit.commit_space_creations(project).await {
             Ok(_) => {}
             Err(GitError::SourceBusy { .. }) => {

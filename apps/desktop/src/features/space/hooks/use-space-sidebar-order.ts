@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { arrayMove } from "@dnd-kit/sortable";
 import { toast } from "sonner";
+import { remoteActionFailureMessage } from "@/platform/runtime/client";
 import * as m from "@/paraglide/messages.js";
 import type { SpaceInfo } from "../model";
 
@@ -26,7 +27,7 @@ export function useSpaceSidebarOrder({
         await reorderSpaces(nextSpaces.map((space) => space.id));
       } catch (err) {
         console.error("Failed to reorder spaces:", err);
-        toast.error(m.toast_error());
+        toast.error(remoteActionFailureMessage(err, m.toast_error()));
       }
     },
     [reorderSpaces, spaces],

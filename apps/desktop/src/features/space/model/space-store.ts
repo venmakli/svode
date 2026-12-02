@@ -7,6 +7,7 @@ import {
   isRemoteCopyKey,
   setActiveCopySession,
 } from "@/platform/runtime/copy-address";
+import { RuntimeOutcomeUnknownError } from "@/platform/runtime/client";
 import { logTiming, nowMs } from "@/shared/lib/performance";
 import * as spaceActions from "../api/space-store-actions";
 import {
@@ -66,7 +67,12 @@ export interface SpaceState extends SpaceTreeState {
     path: string,
   ) => Promise<SpaceInfo>;
   openRootFolder: (path: string) => Promise<SpaceInfo>;
-  deleteRoot: (id: string, deleteFiles?: boolean) => Promise<void>;
+  deleteRoot: (
+    id: string,
+    deleteFiles?: boolean,
+    checkOnly?: boolean,
+  ) => Promise<void>;
+  forgetRoot: (id: string) => void;
   getWindowOpenIntent: () => Promise<WindowOpenIntent | null>;
   goHome: () => void;
 
@@ -127,7 +133,15 @@ export function upsertSpaceSnapshot(
   const index = spaces.findIndex((space) => space.id === snapshot.id);
   if (index === -1) return [...spaces, snapshot];
   return spaces.map((space, currentIndex) =>
-    currentIndex === index ? snapshot : space,
+    currentIndex === index
+      ? isRemoteCopyKey(snapshot.id)
+        ? {
+            machineName: space.machineName,
+            machineAddress: space.machineAddress,
+            ...snapshot,
+          }
+        : snapshot
+      : space,
   );
 }
 
@@ -248,8 +262,12 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     return ws;
   },
 
-  deleteRoot: async (id, deleteFiles) => {
-    await spaceActions.deleteRootSpace(id, deleteFiles);
+  deleteRoot: async (id, deleteFiles, checkOnly) => {
+    await spaceActions.deleteRootSpace(id, deleteFiles, checkOnly);
+    get().forgetRoot(id);
+  },
+
+  forgetRoot: (id) => {
     const { activeRootId } = get();
     set((s) => ({
       rootSpaces: s.rootSpaces.filter((w) => w.id !== id),
@@ -267,6 +285,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
         : {}),
     }));
     if (activeRootId === id) {
+      setActiveCopySession(undefined);
       spaceActions
         .clearActiveMcpContext()
         .catch((err) => console.warn("mcp_clear_active_context failed:", err));
@@ -303,7 +322,8 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     } catch (err) {
       if (!isCurrent()) return;
       console.error("Failed to load spaces:", err);
-      set({ spaces: [] });
+      // A missing transport is not evidence of an empty remote project.
+      if (!isRemoteCopyKey(rootPath)) set({ spaces: [] });
     } finally {
       if (isCurrent()) set({ isLoadingSpaces: false });
     }
@@ -342,7 +362,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
       }
     };
 
-    if (space.path && activeRootPath && !isRemoteCopyKey(activeRootPath)) {
+    if (space.path && activeRootPath) {
       spaceActions
         .ensureChildSpaceScaffold(activeRootPath, space.path)
         .catch((err) => console.warn("ensure_space_scaffold failed:", err))
@@ -386,7 +406,16 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   },
 
   deleteSpace: async (parentPath, spaceId, deleteFiles) => {
-    await spaceActions.deleteChildSpace(parentPath, spaceId, deleteFiles);
+    try {
+      await spaceActions.deleteChildSpace(parentPath, spaceId, deleteFiles);
+    } catch (error) {
+      if (
+        error instanceof RuntimeOutcomeUnknownError &&
+        isRemoteCopyKey(parentPath)
+      )
+        await get().loadSpaces(parentPath);
+      throw error;
+    }
     const { activeSpaceId } = get();
     set((s) => ({
       spaces: s.spaces.filter((w) => w.id !== spaceId),
@@ -401,11 +430,20 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   reorderSpaces: async (orderedSpaceIds) => {
     const { activeRootPath } = get();
     if (!activeRootPath) return;
-    const spaces = await spaceActions.reorderChildSpaces(
-      activeRootPath,
-      orderedSpaceIds,
-    );
-    set({ spaces });
+    try {
+      const spaces = await spaceActions.reorderChildSpaces(
+        activeRootPath,
+        orderedSpaceIds,
+      );
+      set({ spaces });
+    } catch (error) {
+      if (
+        error instanceof RuntimeOutcomeUnknownError &&
+        isRemoteCopyKey(activeRootPath)
+      )
+        await get().loadSpaces(activeRootPath);
+      throw error;
+    }
   },
 
   patchSpaceMetadata: (spacePath, updates) => {

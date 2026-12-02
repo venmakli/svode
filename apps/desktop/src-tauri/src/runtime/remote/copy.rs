@@ -127,7 +127,15 @@ impl RemoteRoutes {
         (key, PreparedCopy(ready))
     }
 
-    pub(super) fn project_copy(&self, key: &str) -> Result<Arc<RemoteProject>, RuntimeError> {
+    pub(in crate::runtime) fn forget_copy(&self, key: &str) {
+        self.copies.lock().unwrap().remove(key);
+        self.release_project(key);
+    }
+
+    pub(in crate::runtime) fn project_copy(
+        &self,
+        key: &str,
+    ) -> Result<Arc<RemoteProject>, RuntimeError> {
         self.copies
             .lock()
             .unwrap()
@@ -217,7 +225,7 @@ pub(in crate::runtime) async fn open_copy(
         Ok(CopyOpenResult {
             result: EnterProjectResult::Opened {
                 config: Box::new(config),
-                project,
+                project: Box::new(project),
             },
             copy_session: route.copy_session(),
         })
@@ -234,6 +242,9 @@ pub(crate) fn project_snapshot(
         icon: config.icon.clone(),
         description: config.description.clone(),
         path: key.to_owned(),
+        relative_path: None,
+        machine_name: None,
+        machine_address: None,
         has_spaces: config
             .spaces
             .as_ref()

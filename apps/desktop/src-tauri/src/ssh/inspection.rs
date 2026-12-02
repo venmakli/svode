@@ -328,9 +328,12 @@ pub(crate) fn ssh_inspect_start(
     saved_copy: Option<String>,
     saved_machine: Option<Uuid>,
     recovery_copy_session: Option<u64>,
+    registry_only: Option<bool>,
     events: Channel<InspectionEvent>,
 ) -> Result<(), SshError> {
-    if (saved_copy.is_none() && saved_machine.is_none() && !client::valid_address(&address))
+    let registry_only = registry_only.unwrap_or(false);
+    if (registry_only && (saved_copy.is_none() || recovery_copy_session.is_some()))
+        || (saved_copy.is_none() && saved_machine.is_none() && !client::valid_address(&address))
         || attempt_id.len() > 128
         || attempt_id.is_empty()
     {
@@ -395,6 +398,7 @@ pub(crate) fn ssh_inspect_start(
                 expected,
                 selection,
                 recovery,
+                registry_only,
             )
             .await
         }
@@ -642,6 +646,7 @@ async fn run_attempt(
     expected: Option<Uuid>,
     selection: Option<ProjectAddress>,
     recovery: Option<Arc<RemoteProject>>,
+    registry_only: bool,
 ) -> Result<(), SshError> {
     let client = client::Client::new().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -755,6 +760,7 @@ async fn run_attempt(
                             device,
                             selection,
                             recovery,
+                            registry_only,
                             &mut actions,
                         )
                         .await;
@@ -908,6 +914,7 @@ async fn project_flow(
     device: DeviceIdentity,
     saved: Option<ProjectAddress>,
     recovery: Option<Arc<RemoteProject>>,
+    registry_only: bool,
     actions: &mut mpsc::Receiver<Action>,
 ) -> Result<(), SshError> {
     let app = session.app;
@@ -971,6 +978,26 @@ async fn project_flow(
             "SSH_PROJECT_CAPABILITY",
             "The host runtime cannot open projects with this Desktop. Update the host runtime.",
         ));
+    }
+
+    if registry_only {
+        let address = saved.ok_or_else(stale)?;
+        attempts.transfer(session.owner, session.id)?;
+        let (key, prepared) = app.state::<RemoteRoutes>().prepare_authenticated_copy(
+            address,
+            channel,
+            bridge::reconnect_connector(session.address.to_owned(), device, machine.id),
+        );
+        session
+            .events
+            .send(InspectionEvent::ProjectReady { key })
+            .map_err(|_| stale())?;
+        tokio::select! {
+            _ = prepared.taken() => {},
+            _ = session.cancel.changed() => {},
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {},
+        }
+        return Ok(());
     }
 
     let mut selected = saved

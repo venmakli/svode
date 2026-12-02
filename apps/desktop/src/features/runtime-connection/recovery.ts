@@ -19,6 +19,7 @@ export async function confirmRuntimeCreation<T>(
     checking: string;
     confirmed: string;
     refused(error: unknown): string;
+    afterLateConfirmation?(value: T): Promise<void>;
   },
 ): Promise<T> {
   try {
@@ -51,11 +52,29 @@ export async function confirmRuntimeCreation<T>(
       checking = true;
       toast.loading(copy.checking, { id: notice });
       try {
-        await error.check();
+        const value = await error.check<T>();
+        try {
+          await copy.afterLateConfirmation?.(value);
+        } catch (continuationError) {
+          // The first creation is confirmed. Never turn a failure of its
+          // separate follow-up action into another attempt at that action.
+          if (
+            continuationError instanceof RuntimeCreationUnconfirmed ||
+            continuationError instanceof RuntimeCopySupersededError
+          ) {
+            toast.dismiss(notice);
+          } else {
+            toast.error(copy.refused(continuationError), { id: notice });
+          }
+          return;
+        }
         // This resolves a past action. The user keeps their current selection.
         toast.success(copy.confirmed, { id: notice });
       } catch (issue) {
-        if (issue instanceof RuntimeCopySupersededError) {
+        if (
+          issue instanceof RuntimeCopySupersededError ||
+          issue instanceof RuntimeCreationUnconfirmed
+        ) {
           toast.dismiss(notice);
         } else if (isDefiniteRefusal(issue)) {
           toast.error(copy.refused(issue), { id: notice });

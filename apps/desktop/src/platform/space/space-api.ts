@@ -6,7 +6,12 @@ import {
 } from "@/platform/runtime/signals";
 import type { VariableSourceDto } from "@/platform/settings/app-variables-api";
 import { invokeCommand } from "@/platform/native/invoke";
-import { invokeRuntime, openRuntimeStream } from "@/platform/runtime/client";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  invokeRuntime,
+  openRuntimeStream,
+  removeRemoteProject,
+} from "@/platform/runtime/client";
 import type { CloneProgressDto } from "@/platform/git/git-types";
 import { listenCurrentAppWindowEvent } from "@/platform/native/window";
 import { listen, type UnlistenFn } from "@/platform/native/events";
@@ -141,10 +146,12 @@ export function listProjectsInOtherWindows(): Promise<string[]> {
 
 /** The list of projects of the device changed on disk. */
 export function listenProjectListChanged(
-  handler: () => void,
+  handler: (removedId?: string) => void,
 ): Promise<UnlistenFn> {
   return listenScopedSignal({ kind: "host" }, (signal) => {
     if (signal.name === "projects:changed") handler();
+    if (signal.name === "projects:saved-copy-removed")
+      handler(signal.payload.projectId);
   });
 }
 
@@ -192,7 +199,10 @@ export function cloneProject(
 export function deleteProject(
   id: string,
   deleteFiles?: boolean,
+  checkOnly = false,
 ): Promise<void> {
+  if (isRemoteCopyKey(id))
+    return removeRemoteProject(id, deleteFiles ?? false, checkOnly);
   return invokeRuntime<void>("delete_project", { id, deleteFiles });
 }
 

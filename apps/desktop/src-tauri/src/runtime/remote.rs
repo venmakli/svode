@@ -326,6 +326,7 @@ pub(crate) struct RemoteProject {
     placement: ProjectPlacement,
     stopped: watch::Sender<bool>,
     spaces: Mutex<HashMap<String, String>>,
+    space_folders: Mutex<HashMap<String, String>>,
     state: AsyncMutex<Connected>,
     connection_state: Mutex<ConnectionState>,
     reconnect_wake: tokio::sync::Notify,
@@ -350,6 +351,7 @@ impl RemoteProject {
             },
             stopped: watch::channel(false).0,
             spaces: Mutex::default(),
+            space_folders: Mutex::default(),
             state: AsyncMutex::default(),
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
@@ -366,6 +368,7 @@ impl RemoteProject {
             },
             stopped: watch::channel(false).0,
             spaces: Mutex::default(),
+            space_folders: Mutex::default(),
             state: AsyncMutex::default(),
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
@@ -502,8 +505,12 @@ impl RemoteProject {
             .as_array_mut()
             .ok_or(RuntimeError::RuntimeUnavailable)?;
         let mut spaces = HashMap::new();
+        let mut folders = HashMap::new();
         for row in rows {
             let info = decode::<SpaceInfo>(row.clone())?;
+            if let Some(folder) = &info.relative_path {
+                folders.insert(info.id.clone(), folder.clone());
+            }
             let key = if self.is_external() {
                 space_key(&self.address, &info.id)
             } else {
@@ -517,7 +524,79 @@ impl RemoteProject {
             spaces.insert(info.id, key);
         }
         *self.spaces.lock().unwrap() = spaces;
+        *self.space_folders.lock().unwrap() = folders;
         Ok(())
+    }
+
+    /// Convert an issued Space/project key, optionally followed by a relative
+    /// artifact path, to a portable path within the selected host project.
+    fn relative_wire(&self, path: &str) -> Result<String, RuntimeError> {
+        use svode_core::git::path::{RootMode, normalize_repo_relative};
+        if !self.is_external() {
+            return Ok(self
+                .relative(Path::new(path))?
+                .to_str()
+                .ok_or(RuntimeError::AddressDenied)?
+                .replace('\\', "/"));
+        }
+        fn tail<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+            if path == key {
+                Some("")
+            } else {
+                path.strip_prefix(key)?.strip_prefix('/')
+            }
+        }
+        let relative = if let Some(rest) = tail(path, &self.root_key()) {
+            rest.to_owned()
+        } else {
+            let spaces = self.spaces.lock().unwrap();
+            let folders = self.space_folders.lock().unwrap();
+            let (id, rest) = spaces
+                .iter()
+                .find_map(|(id, key)| tail(path, key).map(|rest| (id, rest)))
+                .ok_or(RuntimeError::AddressDenied)?;
+            let folder = folders.get(id).ok_or(RuntimeError::CapabilityUnavailable)?;
+            if rest.is_empty() {
+                folder.clone()
+            } else {
+                format!("{folder}/{rest}")
+            }
+        };
+        normalize_repo_relative(&relative, RootMode::Allow).map_err(|_| RuntimeError::AddressDenied)
+    }
+
+    /// Inverse of the project-relative projection; registered child paths
+    /// use their issued Space key, not an absolute path of either machine.
+    fn artifact_key(&self, relative: &str) -> Result<String, RuntimeError> {
+        use svode_core::git::path::{RootMode, normalize_repo_relative};
+        let relative = normalize_repo_relative(relative, RootMode::Allow)
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        if !self.is_external() {
+            return Ok(self.root.join(relative).to_string_lossy().into_owned());
+        }
+        let folders = self.space_folders.lock().unwrap();
+        if let Some((id, folder)) = folders.iter().find(|(_, folder)| {
+            relative == **folder
+                || relative
+                    .strip_prefix(folder.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            let rest = relative
+                .strip_prefix(folder)
+                .expect("checked")
+                .trim_start_matches('/');
+            let key = space_key(&self.address, id);
+            return Ok(if rest.is_empty() {
+                key
+            } else {
+                format!("{key}/{rest}")
+            });
+        }
+        Ok(if relative == "." {
+            self.root_key()
+        } else {
+            format!("{}/{relative}", self.root_key())
+        })
     }
 
     pub(super) fn matches(&self, target: &Address<'_>, operation: OperationRouting) -> bool {
@@ -530,7 +609,7 @@ impl RemoteProject {
             }
             Address::AgentWorkdir(path) => self.contains(path),
             Address::DocumentPair { source, target } => {
-                self.contains(Path::new(source)) || self.contains(Path::new(target))
+                self.relative_wire(source).is_ok() || self.relative_wire(target).is_ok()
             }
             Address::SpaceSet(spaces) => spaces.iter().any(|path| self.contains(Path::new(path))),
             Address::ReleaseSpace(space) => space.is_some_and(|path| {

@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
+import { remoteActionFailureMessage } from "@/platform/runtime/client";
 import * as m from "@/paraglide/messages.js";
 import type { SpaceConfig } from "@/features/space";
 import { getSettingsSpaceConfig, saveSettingsSpaceConfig } from "../api";
@@ -37,7 +38,7 @@ export function useSpaceSettingsConfigActions({
       } catch (err) {
         if (await recoverFromError?.(err)) return "recovering";
         console.error("Failed to save workspace config:", err);
-        toast.error(m.toast_error());
+        toast.error(remoteActionFailureMessage(err, m.toast_error()));
         return "failed";
       }
     },

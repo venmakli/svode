@@ -562,6 +562,12 @@ fn process_published_events(
             .filter(|project| Path::new(&user_facing_path(project)) == space_root)
             .is_some_and(|project| executor.block_on(pick_up_spaces(project, host)));
 
+    if spaces_config_changed && let Some(project) = observed_project {
+        host.publish(crate::signals::ProjectSignal::SpaceListChanged {
+            project_path: user_facing_path(project),
+        });
+    }
+
     let nonces = host.write_nonces();
     let membership_requires_rebuild = membership_only_paths
         .values()

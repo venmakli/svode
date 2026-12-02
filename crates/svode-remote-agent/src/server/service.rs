@@ -460,6 +460,26 @@ pub(super) fn record_opening(
     save_approvals(lock, config, Config::read(config)?, projects)
 }
 
+pub(super) fn remove_selection(
+    lock: &LocalStartup,
+    runtime: &RuntimeHost,
+    id: &str,
+) -> Result<Option<Config>> {
+    let mut next = Config::read(runtime.config_dir())?;
+    let previous = next.clone();
+    next.projects.retain(|project| project != id);
+    if next.projects != previous.projects {
+        next.write(lock)?;
+        Ok(Some(previous))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn restore_selection(lock: &LocalStartup, previous: Config) -> Result<()> {
+    previous.write(lock)
+}
+
 pub(super) fn record_selection(lock: &LocalStartup, runtime: &RuntimeHost, id: &str) -> Result<()> {
     if installation_kind(&Layout::user()?) == Some(RuntimeKind::Standalone) {
         let record = Config::read(runtime.config_dir())?;

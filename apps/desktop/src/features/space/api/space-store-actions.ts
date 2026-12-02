@@ -1,4 +1,5 @@
 import * as m from "@/paraglide/messages.js";
+import { confirmSpaceCreation } from "./space-creation";
 import { RuntimeCapabilityUnavailableError } from "@/platform/runtime/client";
 import { createPage, type PageDto } from "@/platform/pages/pages-api";
 import {
@@ -43,7 +44,7 @@ export function listRootSpaces() {
   return listProjects();
 }
 
-export function listenRootSpacesChanged(handler: () => void) {
+export function listenRootSpacesChanged(handler: (removedId?: string) => void) {
   return listenProjectListChanged(handler);
 }
 
@@ -94,8 +95,12 @@ export async function openRootFolderSpace(path: string) {
   }
 }
 
-export function deleteRootSpace(id: string, deleteFiles?: boolean) {
-  return deleteProject(id, deleteFiles);
+export function deleteRootSpace(
+  id: string,
+  deleteFiles?: boolean,
+  checkOnly?: boolean,
+) {
+  return deleteProject(id, deleteFiles, checkOnly);
 }
 
 export function listChildSpaces(rootPath: string) {
@@ -109,7 +114,7 @@ export function createChildSpace(input: {
   folderName: string;
   gitType: SpaceGitType;
 }) {
-  return createSpace(input);
+  return confirmSpaceCreation(createSpace(input));
 }
 
 export function deleteChildSpace(

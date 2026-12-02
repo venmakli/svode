@@ -1,5 +1,10 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
+import {
+  RuntimeOutcomeUnknownError,
+  remoteActionFailureMessage,
+} from "@/platform/runtime/client";
+import { RuntimeCreationUnconfirmed } from "@/features/runtime-connection/recovery";
 import * as m from "@/paraglide/messages.js";
 import {
   gitBranchErrorMessage,
@@ -25,6 +30,11 @@ export function useMissingSpaceClone(
         await loadSpaces(rootPath);
         progress.complete();
       } catch (err) {
+        if (err instanceof RuntimeCreationUnconfirmed) {
+          await loadSpaces(rootPath);
+          progress.fail(err.message);
+          return;
+        }
         console.error("clone_missing_space failed:", err);
         const branchMessage = gitBranchErrorMessage(err);
         if (branchMessage) {
@@ -55,8 +65,10 @@ export function useMissingSpaceClone(
         await removeMissingSpace({ projectPath: rootPath, spaceId });
         await loadSpaces(rootPath);
       } catch (err) {
+        if (err instanceof RuntimeOutcomeUnknownError)
+          await loadSpaces(rootPath);
         console.error("remove_missing_space failed:", err);
-        toast.error(m.toast_error());
+        toast.error(remoteActionFailureMessage(err, m.toast_error()));
       }
     },
     [loadSpaces, rootPath],

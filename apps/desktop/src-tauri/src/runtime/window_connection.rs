@@ -29,10 +29,16 @@ pub(crate) enum WindowConnectionRequest {
     RetryProjectConnection {
         project_path: String,
     },
+    RemoveRemoteProject {
+        project_key: String,
+        delete_files: bool,
+        check_only: bool,
+    },
     CheckPageCreation {
         params: Value,
         key: OperationKey,
     },
+    #[serde(alias = "check_space_creation")]
     CheckCollectionCreation {
         operation: String,
         params: Value,
@@ -61,6 +67,35 @@ impl WindowConnectionRequest {
                         .filter(|route| route.connection_status(&project_path).is_some())
                         .ok_or(RuntimeError::AddressDenied)?;
                     route.retry_connection().await?;
+                    Ok(Value::Null)
+                }
+                Self::RemoveRemoteProject {
+                    project_key,
+                    delete_files,
+                    check_only,
+                } => {
+                    let catalog = app.state::<crate::ssh::catalog::MachineCatalog>();
+                    let (_, address) = catalog
+                        .saved_project(&project_key)
+                        .map_err(|_| RuntimeError::AddressDenied)?;
+                    let route = routes.project_copy(&project_key)?;
+                    route
+                        .remove_saved_project(delete_files, check_only, app.package_info())
+                        .await?;
+                    // Only confirmed host absence removes this exact snapshot.
+                    catalog.remove_project(&address).map_err(|error| {
+                        tracing::warn!(reason = %error.message, "Host deletion confirmed; could not remove saved project");
+                        RuntimeError::OperationOutcomeUnknown
+                    })?;
+                    crate::app_windows::release_project_window(app, &project_key);
+                    routes.forget_copy(&project_key);
+                    app.state::<super::RuntimeSignals>().publish(
+                        &svode_runtime::signals::Signal::Project(
+                            svode_runtime::signals::ProjectSignal::SavedCopyRemoved {
+                                project_id: project_key,
+                            },
+                        ),
+                    );
                     Ok(Value::Null)
                 }
                 Self::CheckCollectionCreation {

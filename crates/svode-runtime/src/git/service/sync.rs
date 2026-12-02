@@ -281,6 +281,13 @@ impl GitService {
     }
 
     async fn run_sync(&self, repo: PathBuf, work: Work) {
+        let Ok(_work) = self
+            .state
+            .effects
+            .admit_background_work(&repo, "background_sync")
+        else {
+            return;
+        };
         let runtime = &self.state.runtime;
         let cli = runtime.require_cli().ok();
         let before = match &cli {

@@ -7,20 +7,38 @@ const MENTION_DEBOUNCE_MS = 150;
 export function useMentionTargets(
   projectPath: string | null,
   query: string,
-): MentionTarget[] {
-  const [targets, setTargets] = useState<MentionTarget[]>([]);
+): { targets: MentionTarget[]; error: string | null } {
+  const [result, setResult] = useState<{
+    projectPath: string;
+    query: string;
+    targets: MentionTarget[];
+    error: string | null;
+  } | null>(null);
   useEffect(() => {
     if (!projectPath) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void searchMentionTargets(projectPath, query).then((found) => {
-        if (!cancelled) setTargets(found);
-      });
+      void searchMentionTargets(projectPath, query)
+        .then((found) => {
+          if (!cancelled)
+            setResult({ projectPath, query, targets: found, error: null });
+        })
+        .catch((error: unknown) => {
+          if (!cancelled)
+            setResult({
+              projectPath,
+              query,
+              targets: [],
+              error: error instanceof Error ? error.message : String(error),
+            });
+        });
     }, MENTION_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
   }, [projectPath, query]);
-  return targets;
+  return result?.projectPath === projectPath && result.query === query
+    ? result
+    : { targets: [], error: null };
 }

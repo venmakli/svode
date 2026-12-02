@@ -18,6 +18,7 @@ import {
   useSpace,
   type SpaceInfo,
 } from "@/features/space";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { projectPathExists } from "@/platform/filesystem/path-api";
 import { sendProjectWindowRequest } from "@/platform/space/space-api";
 import { useOpenInactiveProjectItem } from "./use-inactive-project-items";
@@ -104,7 +105,11 @@ function HomeProjectSearch({
       const exists = await projectPathExists(
         project.path,
         `${root}/${target.path}`,
-      ).catch(() => true);
+      ).catch((error) => {
+        if (!isRemoteCopyKey(project.path)) return true;
+        toast.error(error instanceof Error ? error.message : m.toast_error());
+        return false;
+      });
       if (!exists) {
         toast.error(m.search_result_unavailable({ title: target.title }));
         return;

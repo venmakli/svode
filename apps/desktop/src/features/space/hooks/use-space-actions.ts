@@ -33,7 +33,9 @@ export function useSpaceActions() {
   const openRoot = useCallback(
     async (id: string): Promise<boolean> => {
       const wasActive = useSpaceStore.getState().activeRootId === id;
-      const entry = spaceNotifications.reportRootEntry(await openRootAction(id));
+      const entry = spaceNotifications.reportRootEntry(
+        await openRootAction(id),
+      );
       if (entry === "opened" && !wasActive) selectRootHome(id);
       return entry === "opened";
     },
@@ -42,7 +44,9 @@ export function useSpaceActions() {
 
   const activateHomeRoot = useCallback(
     async (id: string, request: ProjectWindowRequest): Promise<RootEntry> => {
-      return spaceNotifications.reportRootEntry(await activateHomeRootAction(id, request));
+      return spaceNotifications.reportRootEntry(
+        await activateHomeRootAction(id, request),
+      );
     },
     [activateHomeRootAction],
   );
@@ -74,8 +78,12 @@ export function useSpaceActions() {
   );
 
   const deleteRoot = useCallback(
-    async (id: string, deleteFiles?: boolean): Promise<void> => {
-      await deleteRootAction(id, deleteFiles);
+    async (
+      id: string,
+      deleteFiles?: boolean,
+      checkOnly?: boolean,
+    ): Promise<void> => {
+      await deleteRootAction(id, deleteFiles, checkOnly);
       spaceNotifications.notifyProjectDeleted();
     },
     [deleteRootAction],

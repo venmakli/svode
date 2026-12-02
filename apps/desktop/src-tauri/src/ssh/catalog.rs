@@ -87,6 +87,10 @@ impl MachineCatalog {
         })
     }
 
+    pub(crate) fn remove_project(&self, address: &ProjectAddress) -> Result<(), SshError> {
+        self.change(|catalog| catalog.projects.retain(|item| &item.address != address))
+    }
+
     pub(crate) fn machines(&self) -> Result<Vec<SavedMachine>, SshError> {
         let _guard = self.lock.lock().unwrap();
         Ok(self.read()?.machines)
@@ -108,6 +112,14 @@ impl MachineCatalog {
                 let key = project_key(&item.address);
                 item.snapshot.id = key.clone();
                 item.snapshot.path = key;
+                if let Some(machine) = catalog
+                    .machines
+                    .iter()
+                    .find(|machine| machine.machine.id == item.address.machine_id)
+                {
+                    item.snapshot.machine_name = Some(machine.machine.name.clone());
+                    item.snapshot.machine_address = Some(machine.address.clone());
+                }
                 item.snapshot
             })
             .collect())
@@ -222,6 +234,12 @@ mod tests {
         let snapshots = catalog.snapshots().unwrap();
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].path, project_key(&old));
+        assert_eq!(snapshots[0].machine_name.as_deref(), Some("Old host"));
         assert_eq!(snapshots[1].path, project_key(&new));
+        catalog.remove_project(&old).unwrap();
+        let snapshots = catalog.snapshots().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].id, project_key(&new));
+        assert_eq!(catalog.machines().unwrap().len(), 2);
     }
 }

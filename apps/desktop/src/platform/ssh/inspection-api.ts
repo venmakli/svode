@@ -118,7 +118,7 @@ export type SshInspectionEventDto =
   | { kind: "failed"; code: string; message: string };
 
 export type SshSavedTarget =
-  | { savedCopy: string; recoveryCopySession?: number }
+  | { savedCopy: string; recoveryCopySession?: number; registryOnly?: boolean }
   | { savedMachine: string };
 
 export function listSavedMachines() {

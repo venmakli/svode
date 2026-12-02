@@ -3123,5 +3123,13 @@
   "settings_machines_open_project": "Открыть проект",
   "settings_machines_confirming_profile": "Подтверждение профиля владельца…",
   "settings_machines_selecting_project": "Открытие проекта на удалённой машине…",
-  "settings_machines_changed": "По сохранённому адресу отвечает другая машина. Добавьте её явно; привязки прежних проектов сохранятся."
+  "settings_machines_changed": "По сохранённому адресу отвечает другая машина. Добавьте её явно; привязки прежних проектов сохранятся.",
+  "project_delete_on_host": "На машине {machine} ({address})",
+  "project_delete_live_work": "В проекте идёт работа. Дождитесь её завершения и повторите. Ничего не удалено.",
+  "project_delete_retry": "Повторить",
+  "project_delete_agent_work": "Агент: {agent}",
+  "space_creation_checking": "Проверяем, завершилось ли действие с пространством…",
+  "space_creation_confirmed": "Действие с пространством завершено",
+  "space_creation_refused": "Runtime отклонил действие с пространством.",
+  "home_project_search_open_first": "Сначала откройте проект"
 }

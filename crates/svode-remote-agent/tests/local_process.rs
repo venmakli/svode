@@ -261,6 +261,8 @@ async fn exercise_owner_devices() {
     let local_capabilities = [
         Capability::Pages,
         Capability::ProjectDetails,
+        Capability::Spaces,
+        Capability::Index,
         Capability::RepositoryAccess,
         Capability::Collections,
         Capability::Attachments,
@@ -468,6 +470,8 @@ async fn exercise_process() {
         [
             Capability::Pages,
             Capability::ProjectDetails,
+            Capability::Spaces,
+            Capability::Index,
             Capability::RepositoryAccess,
             Capability::Collections,
             Capability::Attachments,
@@ -681,6 +685,58 @@ async fn exercise_process() {
         "One turn"
     );
 
+    let device = DeviceIdentity {
+        id: RuntimeHost::open(tempfile::tempdir().unwrap().path())
+            .unwrap()
+            .identity()
+            .owner()
+            .device_id,
+        name: "Removal client".into(),
+    };
+    let (remover, _removal_bridge) = open_owner_bridge(
+        &installation,
+        &device,
+        Some(&first.hello().machine),
+        SUPPORTED_GENERATIONS,
+    )
+    .await;
+    let remover = remover.unwrap();
+    remover
+        .confirm_owner_profile(&ParticipantProfile {
+            name: "Owner".into(),
+            email: "owner@example.test".into(),
+        })
+        .await
+        .unwrap();
+    let removing = object(json!({"id": "primary", "hostAddress": primary, "deleteFiles": false}));
+    let registry_before = fs::read(registry::file(installation.config())).unwrap();
+    let denied_removal = remover
+        .call(RequestAddress::Host, "delete_project", removing.clone())
+        .await;
+    let Err(ChannelError::Operation(RuntimeError::Operation { code, evidence })) = denied_removal
+    else {
+        panic!("live turn must refuse removal: {denied_removal:?}");
+    };
+    assert_eq!(code, "project_live_work");
+    assert!(
+        evidence["work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|work| work["kind"] == "agent_turn")
+    );
+    assert_eq!(
+        fs::read(registry::file(installation.config())).unwrap(),
+        registry_before
+    );
+    assert!(notes.join("Diary.md").exists());
+    assert!(matches!(
+        first
+            .call(RequestAddress::Host, "delete_project", removing.clone())
+            .await,
+        Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+    ));
+
     assert!(matches!(
         second
             .follow(
@@ -795,6 +851,57 @@ async fn exercise_process() {
     drop(resumed);
     drop(right);
     assert_project_signals(&second, &primary, &project).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match remover
+                .call(RequestAddress::Host, "delete_project", removing.clone())
+                .await
+            {
+                Ok(_) => break,
+                Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
+                    if code == "project_live_work" =>
+                {
+                    // A continuing background Git operation is a live refusal too.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                result => panic!("confirmed removal: {result:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        registry::find(installation.config(), "primary")
+            .unwrap()
+            .is_none()
+    );
+    assert!(project.join("notes/Diary.md").exists());
+    assert!(
+        registry::find(installation.config(), "other")
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        returned
+            .call(project_target.clone(), "list_spaces", Map::new())
+            .await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
+    assert!(embedded_claim.claim_project(&project).is_ok());
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let SignalNotification::Changed { address, name, .. } =
+                second.next_signal().await.unwrap()
+                && name == "project:retired"
+            {
+                assert_eq!(address, project_target);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(remover);
     drop(returned);
     drop(second);
     let pid = process.id().unwrap().to_string();
@@ -897,6 +1004,319 @@ async fn assert_project_signals(
             .iter()
             .any(|space| space["id"] == added.id)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_spaces_search_and_project_removal_use_the_host_copy() {
+    timeout(Duration::from_secs(45), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("primary");
+        let other = fixture.path().join("other");
+        let child = make_project(&project, "Primary", Some("notes")).unwrap();
+        make_project(&other, "Other", None);
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let primary = register(&installation, &project, "primary", &host);
+        let other_address = register(&installation, &other, "other", &host);
+        let notes = project.join("notes");
+        let origin = fixture.path().join("origin");
+        make_project(&origin, "Clone source", None);
+        fs::write(origin.join("Origin.md"), "A host repository source.").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&origin)
+            .args(["add", "."]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&origin)
+            .args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Fixture"]).status().unwrap().success());
+        let url = "https://example.invalid/svode-local-fixture";
+        let rewrite = format!("url.file://{}.insteadOf", origin.display());
+        let mut process = installation
+            .command(&[project.as_path()])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", rewrite)
+            .env("GIT_CONFIG_VALUE_0", url)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let local = connect(&installation, &mut process).await;
+        let device = DeviceIdentity {
+            id: RuntimeHost::open(tempfile::tempdir().unwrap().path())
+                .unwrap()
+                .identity()
+                .owner()
+                .device_id,
+            name: "Structure client".into(),
+        };
+        let (remote, _bridge) = open_owner_bridge(
+            &installation,
+            &device,
+            Some(&local.hello().machine),
+            SUPPORTED_GENERATIONS,
+        )
+        .await;
+        let remote = remote.unwrap();
+        remote
+            .confirm_owner_profile(&ParticipantProfile {
+                name: "Author".into(),
+                email: "author@example.test".into(),
+            })
+            .await
+            .unwrap();
+        let target = project_scope(&primary);
+        let space = space_scope(&primary, Some(child.clone()));
+        assert!(remote.hello().capabilities.contains(&Capability::Index));
+        assert!(remote.hello().capabilities.contains(&Capability::Spaces));
+        assert!(
+            remote
+                .hello()
+                .capabilities
+                .contains(&Capability::ProjectRemoval)
+        );
+        let listed = call(&remote, target.clone(), "list_spaces", json!({})).await;
+        assert_eq!(listed[0]["relativePath"], "notes");
+        call(&remote, space.clone(), "ensure_space_scaffold", json!({})).await;
+        call(&remote, space.clone(), "watch_space", json!({})).await;
+        let created = remote
+            .call_keyed(
+                target.clone(),
+                "create_space",
+                object(json!({
+                    "name": "Fresh", "icon": "", "folderName":"fresh", "gitType":"inline"
+                })),
+                remote.operation_key(),
+            )
+            .await
+            .unwrap();
+        let fresh = created["id"].as_str().unwrap();
+        assert!(project.join("fresh").join(".svode").is_dir());
+        local.set_signal_interest(target.clone(), Capability::ProjectDetails, true).await.unwrap();
+        let reordered = call(
+            &remote,
+            target.clone(),
+            "reorder_spaces",
+            json!({"orderedSpaceIds":[fresh, child]}),
+        )
+        .await;
+        assert_eq!(reordered[0]["id"], fresh);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let SignalNotification::Changed { address, name, .. } = local.next_signal().await.unwrap()
+                    && name == "spaces:list_changed" {
+                    assert_eq!(address, target);
+                    break;
+                }
+            }
+        }).await.unwrap();
+
+        fs::write(
+            notes.join("ExternalUnique.md"),
+            "External content for Knowledge.",
+        )
+        .unwrap();
+        std::fs::create_dir(notes.join("Folder")).unwrap();
+        assert!(
+            call(
+                &remote,
+                target.clone(),
+                "project_path_exists",
+                json!({"path":"notes/ExternalUnique.md"})
+            )
+            .await
+            .as_bool()
+            .unwrap()
+        );
+        let moved = call(
+            &remote,
+            space.clone(),
+            "move_content",
+            json!({"from":"ExternalUnique.md","toParent":"Folder"}),
+        )
+        .await;
+        assert_eq!(moved["newPath"], "Folder/ExternalUnique.md");
+        assert!(notes.join("Folder/ExternalUnique.md").is_file());
+        let link = call(
+            &remote,
+            target.clone(),
+            "make_relative_link",
+            json!({
+                "sourceDocPath":"fresh/README.md","targetDocPath":"notes/Folder/ExternalUnique.md"
+            }),
+        )
+        .await;
+        let resolved = call(
+            &remote,
+            target.clone(),
+            "resolve_doc_link",
+            json!({
+                "sourceSpaceId":fresh,"sourcePath":"README.md","url":link
+            }),
+        )
+        .await;
+        assert_eq!(resolved["targetSpaceId"], child);
+        assert_eq!(resolved["targetPath"], "Folder/ExternalUnique.md");
+        call(
+            &remote,
+            target.clone(),
+            "reindex_space",
+            json!({"spaceId":child}),
+        )
+        .await;
+        call(&remote, target.clone(), "reindex_project", json!({})).await;
+        let found = call(
+            &remote,
+            target.clone(),
+            "search_project_pages_by_title",
+            json!({
+                "query":"ExternalUnique", "scope":{"kind":"space","spaceId":child}
+            }),
+        )
+        .await;
+        assert!(
+            found["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["path"] == "Folder/ExternalUnique.md")
+        );
+        fs::write(notes.join("Folder/ExternalUnique.pdf"), b"search fixture").unwrap();
+        let files = call(
+            &remote,
+            target.clone(),
+            "search_project_files",
+            json!({"query":"ExternalUnique","limit":10}),
+        )
+        .await;
+        assert!(
+            files
+                .as_array()
+                .unwrap()
+                .contains(&json!("notes/Folder/ExternalUnique.pdf"))
+        );
+        let knowledge = call(
+            &remote,
+            target.clone(),
+            "get_knowledge_documents",
+            json!({
+                "query":"ExternalUnique","scope":{"kind":"space","spaceId":child}
+            }),
+        )
+        .await;
+        assert!(
+            knowledge["searchItems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["source"]["spaceId"] == child)
+        );
+        assert!(
+            call(&remote, target.clone(), "count_broken_links", json!({}))
+                .await
+                .is_number()
+        );
+        assert!(matches!(
+            remote
+                .call(
+                    project_scope(&other_address),
+                    "search_project_files",
+                    object(json!({"query":"Unique","limit":10}))
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+
+        // The host clones from a local fixture using a URL rewrite. No
+        // external Git network is contacted; the real process emits progress.
+        let progress_id = "00000000-0000-4000-8000-000000000001";
+        let mut progress = remote.follow(target.clone(), Capability::Spaces, progress_id.into(), None).await.unwrap();
+        let request = object(json!({
+            "url":url,"targetPath":"cloned","gitType":"independent","progressId":progress_id
+        }));
+        let (done, seen) = tokio::join!(
+            remote.call_keyed(target.clone(), "git_clone_space", request, remote.operation_key()),
+            async {
+                loop {
+                    match progress.next().await.unwrap() {
+                        Some(PositionedItem::Snapshot { value, .. }) if value.is_object() => break true,
+                        Some(_) => continue,
+                        None => break false,
+                    }
+                }
+            }
+        );
+        done.unwrap();
+        assert!(seen, "clone progress travels over the positioned stream");
+        let cloned = remote.call_keyed(
+            target.clone(), "register_cloned_space", object(json!({
+                "folderName":"cloned","fallbackName":"Cloned","fallbackIcon":"","url":url,"gitType":"independent"
+            })), remote.operation_key()
+        ).await.unwrap();
+        assert_eq!(cloned["relativePath"], "cloned");
+        assert!(project.join("cloned/Origin.md").exists());
+
+        let cloned_id = cloned["id"].as_str().unwrap().to_owned();
+        let inline_scope = space_scope(&primary, Some(fresh.to_owned()));
+        let mut config = call(&remote, inline_scope.clone(), "get_space_config", json!({})).await;
+        config["name"] = json!("Renamed inline Space");
+        call(&remote, inline_scope, "save_space_config", json!({"configData": config})).await;
+        let names = call(&local, target.clone(), "list_spaces", json!({})).await;
+        assert!(names.as_array().unwrap().iter().any(|space| space["id"] == fresh && space["name"] == "Renamed inline Space"));
+        assert_eq!(
+            call(&remote, target.clone(), "project_path_kind", json!({"path":"notes/Folder/ExternalUnique.pdf"})).await,
+            json!({"kind":"file","readable":true})
+        );
+        // A missing registration uses the same host clone owner, not a local
+        // folder or a new registration.
+        fs::remove_dir_all(project.join("cloned")).unwrap();
+        remote.call_keyed(target.clone(), "clone_missing_space", object(json!({"spaceId":cloned_id})), remote.operation_key()).await.unwrap();
+        assert!(project.join("cloned/Origin.md").exists());
+        fs::remove_dir_all(project.join("cloned")).unwrap();
+        call(&remote, target.clone(), "remove_missing_space", json!({"spaceId":cloned_id})).await;
+        let listed = call(&local, target.clone(), "list_spaces", json!({})).await;
+        assert!(!listed.as_array().unwrap().iter().any(|space| space["id"] == cloned_id));
+
+        // Removal operates on the exact host registry; the other project has
+        // never been served/opened or added to the service by this client.
+        call(
+            &remote,
+            RequestAddress::Host,
+            "delete_project",
+            json!({
+                "id":"other","hostAddress":other_address,"deleteFiles":true
+            }),
+        )
+        .await;
+        assert!(!other.exists());
+        assert!(
+            registry::find(installation.config(), "other")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            registry::find(installation.config(), "primary")
+                .unwrap()
+                .is_some()
+        );
+        assert!(notes.join("Folder/ExternalUnique.md").exists());
+        call(
+            &remote,
+            target.clone(),
+            "delete_space",
+            json!({"spaceId":fresh,"deleteFiles":true}),
+        )
+        .await;
+        assert!(!project.join("fresh").exists());
+        drop(remote);
+        drop(local);
+        let pid = process.id().unwrap().to_string();
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(process.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1559,11 +1979,28 @@ async fn exercise_managed_process() {
     let second = connect(&installation, &mut replacement).await;
     assert_ne!(old_instance, second.hello().instance_id);
     assert_eq!(saved_machine, second.hello().machine.id);
-    let status: LifecycleStatus = serde_json::from_value(
-        call(&second, RequestAddress::Host, STATUS_OPERATION, json!({})).await,
-    )
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let status: LifecycleStatus = serde_json::from_value(
+                call(&second, RequestAddress::Host, STATUS_OPERATION, json!({})).await,
+            )
+            .unwrap();
+            assert!(
+                !status
+                    .work
+                    .iter()
+                    .any(|item| matches!(item.work, Work::AgentTurn { .. }))
+            );
+            if status.work.is_empty() {
+                break;
+            }
+            // The new project's actual initial index work is now visible,
+            // unlike an inactive session. Let it drain normally.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
     .unwrap();
-    assert!(status.work.is_empty());
     fs::remove_file(release.with_extension("entered")).unwrap();
     let started = second
         .call_keyed(
@@ -1782,7 +2219,18 @@ async fn exercise_installation_update() {
     assert_ne!(updated.hello().instance_id, recovered.hello().instance_id);
     assert_eq!(process.id(), Some(pid));
     assert!(!release.exists());
-    call(&updated, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let stopped = call(&updated, RequestAddress::Host, STOP_OPERATION, json!({})).await;
+            if stopped["outcome"] == "stopping" {
+                break;
+            }
+            assert_eq!(stopped["outcome"], "needs_confirmation");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(process.wait().await.unwrap().success());
 }
 

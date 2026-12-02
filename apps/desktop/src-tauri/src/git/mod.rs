@@ -1,5 +1,4 @@
 pub mod access;
-pub mod clone;
 pub mod commands;
 pub mod dates;
 pub mod delivery;

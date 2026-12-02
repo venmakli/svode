@@ -1,6 +1,8 @@
 import { useCallback, useState } from "react";
 import { usePluginOption } from "platejs/react";
 import { toast } from "sonner";
+import { RuntimeCreationUnconfirmed } from "@/features/runtime-connection/recovery";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 
 import { useOpenArtifact } from "@/features/artifact";
 import { useOpenPage } from "@/features/page/navigation";
@@ -165,7 +167,9 @@ export function usePageLinkOpener(): UsePageLinkOpenerResult {
         }
       } catch (err) {
         console.error("resolve_page_link failed:", err);
-        openUnresolved();
+        if (isRemoteCopyKey(activeRootPath))
+          toast.error(err instanceof Error ? err.message : m.toast_error());
+        else openUnresolved();
       }
     },
     [
@@ -194,6 +198,11 @@ export function usePageLinkOpener(): UsePageLinkOpenerResult {
       });
       setCloneTarget(null);
     } catch (err) {
+      if (err instanceof RuntimeCreationUnconfirmed) {
+        setCloneTarget(null);
+        await loadSpaces(activeRootPath);
+        return;
+      }
       console.error("clone_missing_space failed:", err);
       toast.error(m.page_link_clone_missing_failed());
     } finally {

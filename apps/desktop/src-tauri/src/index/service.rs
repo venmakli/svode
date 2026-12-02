@@ -1,34 +1,8 @@
-use std::path::{Path, PathBuf};
-
-use crate::error::AppError;
-#[cfg(test)]
-use crate::index::IndexKey;
-use crate::index::IndexState;
-use svode_core::index::service::{SearchResponse, SearchScope};
-
-pub async fn search_by_title(
-    state: &IndexState,
-    project: PathBuf,
-    query: String,
-    scope: Option<SearchScope>,
-    limit: Option<i64>,
-) -> Result<SearchResponse, AppError> {
-    Ok(
-        svode_core::index::service::search_by_title(&state.core, project, query, scope, limit)
-            .await?,
-    )
-}
-
-pub async fn count_broken_links(state: &IndexState, project: &Path) -> Result<i64, AppError> {
-    state.core.ensure_project_backlinks_built(project).await?;
-    Ok(svode_core::index::service::count_broken_links(&state.core, project).await?)
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::index::{IndexKey, IndexState};
     use std::sync::atomic::Ordering;
-
-    use super::*;
+    use svode_core::index::service::{SearchScope, search_by_title};
 
     #[test]
     fn search_space_scope_deserializes_frontend_space_id() {
@@ -75,7 +49,7 @@ mod tests {
             .await
             .store(true, Ordering::SeqCst);
 
-        let response = search_by_title(&state, project, "Needle".to_string(), None, Some(1))
+        let response = search_by_title(&state.core, project, "Needle".to_string(), None, Some(1))
             .await
             .unwrap();
 

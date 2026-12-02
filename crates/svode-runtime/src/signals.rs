@@ -84,6 +84,12 @@ pub enum RelocationSignal {
 pub enum ProjectSignal {
     #[serde(rename = "projects:changed")]
     RegistryChanged(()),
+    #[serde(rename = "projects:saved-copy-removed")]
+    SavedCopyRemoved { project_id: String },
+    #[serde(rename = "project:retired")]
+    ProjectRetired { project_path: String },
+    #[serde(rename = "spaces:list_changed")]
+    SpaceListChanged { project_path: String },
     #[serde(rename = "space:added")]
     SpaceAdded {
         project_path: String,
@@ -317,7 +323,9 @@ impl Signal {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
             Self::Attachments { .. } => Capability::Attachments,
             Self::Routine { .. } => Capability::Routines,
-            Self::Project(ProjectSignal::RegistryChanged(_)) => Capability::Projects,
+            Self::Project(
+                ProjectSignal::RegistryChanged(_) | ProjectSignal::SavedCopyRemoved { .. },
+            ) => Capability::Projects,
             Self::Project(_) => Capability::ProjectDetails,
             Self::DeviceAgents(_) => Capability::DeviceAgents,
             Self::Actors(_) => Capability::Actors,
@@ -365,8 +373,12 @@ impl Signal {
                 },
             },
             Self::Project(signal) => match signal {
-                ProjectSignal::RegistryChanged(()) => SignalTarget::Host,
-                ProjectSignal::SpaceAdded { project_path, .. }
+                ProjectSignal::RegistryChanged(()) | ProjectSignal::SavedCopyRemoved { .. } => {
+                    SignalTarget::Host
+                }
+                ProjectSignal::ProjectRetired { project_path }
+                | ProjectSignal::SpaceListChanged { project_path }
+                | ProjectSignal::SpaceAdded { project_path, .. }
                 | ProjectSignal::SpaceRemoved { project_path, .. }
                 | ProjectSignal::SpaceStatusChanged { project_path, .. } => {
                     SignalTarget::Project(project_path)

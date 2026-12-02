@@ -138,7 +138,7 @@ export function MentionSearchElement(
   const { editor, element } = props;
   const projectPath = useSpace((state) => state.activeRootPath);
   const [query, setQuery] = useState("");
-  const targets = useMentionTargets(projectPath, query);
+  const { targets, error } = useMentionTargets(projectPath, query);
 
   return (
     <PlateElement {...props} as="span">
@@ -155,7 +155,9 @@ export function MentionSearchElement(
           className="placeholder:text-muted-foreground"
         />
         <InlineComboboxContent>
-          <InlineComboboxEmpty>{m.sessions_chat_mention_empty()}</InlineComboboxEmpty>
+          <InlineComboboxEmpty>
+            {error ?? m.sessions_chat_mention_empty()}
+          </InlineComboboxEmpty>
           <InlineComboboxGroup>
             {targets.map((target) => (
               <InlineComboboxItem

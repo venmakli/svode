@@ -52,6 +52,7 @@ interface SpaceMembership {
 }
 
 export type ProjectSpacesSignal =
+  | { name: "spaces:list_changed"; payload: { projectPath: string } }
   | {
       name: "space:added";
       payload: SpaceMembership & { spacePath: string; status: SpaceStatusDto };
@@ -166,6 +167,7 @@ type RuntimeSignal =
     }
   | ProjectSpacesSignal
   | { name: "projects:changed"; payload: null }
+  | { name: "projects:saved-copy-removed"; payload: { projectId: string } }
   | { name: FileSignalName; payload: FileSignal }
   | { name: "content:relocation"; payload: ContentRelocationSignal }
   | {

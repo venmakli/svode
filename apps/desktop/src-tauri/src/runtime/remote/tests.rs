@@ -182,18 +182,10 @@ async fn exercise_routes(binary: PathBuf) {
         .unwrap()
         .is_none()
     );
-    assert!(matches!(
-        remote
-            .call(
-                "reindex_project",
-                json!({
-                    "projectPath": alias
-                }),
-                None
-            )
-            .await,
-        Err(RuntimeError::CapabilityUnavailable)
-    ));
+    assert_eq!(
+        call(&remote, "reindex_project", json!({"projectPath": alias})).await,
+        Value::Null
+    );
     assert!(matches!(
         remote
             .call(

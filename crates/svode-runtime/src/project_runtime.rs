@@ -40,6 +40,12 @@ pub trait ProjectHost {
     fn space_unready(&self, key: IndexKey) -> impl Future<Output = ()> + Send;
     fn publish(&self, signal: ProjectSignal);
     fn commit_creations(&self, project: &Path);
+    fn admit_index_work(
+        &self,
+        _project: &Path,
+    ) -> Result<Option<crate::lifecycle::WorkLease>, crate::RuntimeError> {
+        Ok(None)
+    }
 }
 
 pub struct ProjectRuntime {
@@ -251,7 +257,7 @@ impl ProjectRuntime {
         }
         let semaphore = Arc::new(Semaphore::new(REINDEX_PARALLELISM));
         for key in keys {
-            self.spawn_index_task(key, IndexJob::Reconcile(semaphore.clone()));
+            self.spawn_index_task(host, key, IndexJob::Reconcile(semaphore.clone()));
         }
         host.commit_creations(project);
         Ok(())
@@ -498,7 +504,7 @@ impl ProjectRuntime {
             }
         }
         for key in rebuild {
-            self.spawn_index_task(key, IndexJob::Rebuild);
+            self.spawn_index_task(host, key, IndexJob::Rebuild);
         }
         for signal in space_events(project, &change) {
             host.publish(signal);
@@ -582,11 +588,15 @@ impl ProjectRuntime {
         }
     }
 
-    fn spawn_index_task(&self, key: IndexKey, job: IndexJob) {
+    fn spawn_index_task(&self, host: &impl ProjectHost, key: IndexKey, job: IndexJob) {
+        let Ok(work) = host.admit_index_work(key.project()) else {
+            return;
+        };
         let index = self.index.clone();
         let updates = self.updates.clone();
         let task_key = key.clone();
         let task = tokio::spawn(async move {
+            let _work = work;
             let git = detected_cli();
             let result = match job {
                 IndexJob::Reconcile(semaphore) => {

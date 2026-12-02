@@ -44,7 +44,7 @@ export function PageLinkTargetPicker() {
         : null,
     [fileTrees, sourceSpace, sourceSpaceId],
   );
-  const { items, loading } = usePageLinkTargetSearch({
+  const { items, loading, error } = usePageLinkTargetSearch({
     localCurrentSpace,
     projectPath,
     query,
@@ -67,7 +67,7 @@ export function PageLinkTargetPicker() {
               {m.common_loading()}
             </span>
           ) : (
-            m.editor_page_link_no_results()
+            (error ?? m.editor_page_link_no_results())
           )}
         </CommandEmpty>
         <CommandGroup>

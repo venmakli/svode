@@ -38,7 +38,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { revealInFileManagerLabel } from "@/features/external-open";
-import type { SpaceInfo } from "@/features/space";
+import { useSpace, type SpaceInfo } from "@/features/space";
 import { relativeTime } from "@/shared/lib/relative-time";
 import { cn } from "@/shared/lib/utils";
 import * as m from "@/paraglide/messages.js";
@@ -64,7 +64,7 @@ interface HomeProjectRowProps {
   onStartChat: () => void;
   /** Search in the project, without entering or activating it. */
   onSearch: () => void;
-  onRemove: (deleteFiles: boolean) => void;
+  onRemove: (deleteFiles: boolean, checkOnly?: boolean) => void | Promise<void>;
   /** The rows under the expanded project; mounted only while expanded. */
   items: ReactNode;
 }
@@ -93,6 +93,7 @@ export function HomeProjectRow({
   const otherWindow = availability === "otherWindow";
   const unavailable = availability === "missing" || availability === "broken";
   const reason = homeProjectUnavailableReason(availability);
+  const activeRootId = useSpace((state) => state.activeRootId);
 
   if (isRemoteProjectKey(project.id)) {
     // The saved remote address opens through the SSH workflow rather than
@@ -101,10 +102,25 @@ export function HomeProjectRow({
       <li>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton type="button" onClick={onOpen}>
-              <span aria-hidden>{project.icon || <Box />}</span>
-              <span className="flex-1 truncate">{project.name}</span>
-            </SidebarMenuButton>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <SidebarMenuButton type="button" onClick={onOpen}>
+                  <span aria-hidden>{project.icon || <Box />}</span>
+                  <span className="flex-1 truncate">{project.name}</span>
+                </SidebarMenuButton>
+              </TooltipTrigger>
+              <TooltipContent
+                side="right"
+                className="flex max-w-80 flex-col items-start gap-1 text-left"
+              >
+                <span className="font-medium">{project.name}</span>
+                {project.machineName && <span>{project.machineName}</span>}
+                {project.machineAddress && (
+                  <span className="break-all">{project.machineAddress}</span>
+                )}
+                {reason && <span>{reason}</span>}
+              </TooltipContent>
+            </Tooltip>
             <SidebarMenuBadge
               aria-label={
                 otherWindow
@@ -118,6 +134,58 @@ export function HomeProjectRow({
                 <Server className="size-3" />
               )}
             </SidebarMenuBadge>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <SidebarMenuAction
+                  ref={menuTrigger}
+                  type="button"
+                  showOnHover
+                  className="right-7"
+                  aria-label={m.home_project_actions({ project: project.name })}
+                >
+                  <Ellipsis />
+                </SidebarMenuAction>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                side="bottom"
+                onCloseAutoFocus={(event) => {
+                  if (!searchAfterMenu.current) return;
+                  searchAfterMenu.current = false;
+                  event.preventDefault();
+                  menuTrigger.current?.focus();
+                  onSearch();
+                }}
+              >
+                <DropdownMenuItem
+                  disabled={!otherWindow && activeRootId !== project.id}
+                  onSelect={() => {
+                    searchAfterMenu.current = true;
+                  }}
+                >
+                  <Search />
+                  {m.home_project_search()}
+                  {!otherWindow && activeRootId !== project.id && (
+                    <span className="text-xs text-muted-foreground">
+                      {m.home_project_search_open_first()}
+                    </span>
+                  )}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => setRemoveOpen(true)}
+                >
+                  <Trash2 />
+                  {m.project_remove()}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <RemoveProjectDialog
+              open={removeOpen}
+              onOpenChange={setRemoveOpen}
+              onRemove={onRemove}
+              remoteProject={project}
+            />
           </SidebarMenuItem>
         </SidebarMenu>
       </li>

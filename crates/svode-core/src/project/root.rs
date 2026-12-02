@@ -442,3 +442,39 @@ pub fn open_folder(registry_dir: &Path, path: &Path) -> Result<OpenedProject, Pr
         config_unreadable: opened.config_unreadable,
     })
 }
+
+/// Delete a root project: remove from registry, optionally delete files.
+pub fn delete(config_dir: &Path, id: &str, delete_files: bool) -> Result<(), ProjectError> {
+    delete_registered(config_dir, id, None, delete_files)
+}
+
+/// The serving host holds the exclusive project claim. Check its exact
+/// registration again under the existing registry writer lock before the
+/// destructive effect, so an externally changed registry cannot redirect it.
+pub fn delete_registered(
+    config_dir: &Path,
+    id: &str,
+    expected_path: Option<&str>,
+    delete_files: bool,
+) -> Result<(), ProjectError> {
+    registry::mutate(config_dir, |registry| -> Result<(), ProjectError> {
+        let mut entries = registry.spaces.iter().filter(|entry| entry.id == id);
+        let entry = entries.next();
+        if let Some(expected) = expected_path
+            && (entry.is_none_or(|entry| entry.path != expected) || entries.next().is_some())
+        {
+            return Err(ProjectError::PathNotAccessible(id.to_owned()));
+        }
+        if delete_files && let Some(entry) = entry {
+            let path = Path::new(&entry.path);
+            if path.exists() {
+                std::fs::remove_dir_all(path)?;
+            }
+        }
+        registry.spaces.retain(|entry| entry.id != id);
+        if registry.last_active.as_deref() == Some(id) {
+            registry.last_active = None;
+        }
+        Ok(())
+    })?
+}

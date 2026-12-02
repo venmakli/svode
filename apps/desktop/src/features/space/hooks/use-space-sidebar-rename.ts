@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import {
+  RuntimeOutcomeUnknownError,
+  remoteActionFailureMessage,
+} from "@/platform/runtime/client";
 import * as m from "@/paraglide/messages.js";
 import { renameSpace } from "../api/space-actions";
-import type { SpaceInfo } from "../model";
+import { useSpaceStore, type SpaceInfo } from "../model";
 import { useSpaceRenameRequest } from "../model/space-rename-request";
 
 interface UseSpaceSidebarRenameInput {
@@ -68,8 +72,10 @@ export function useSpaceSidebarRename({
       });
       patchSpaceMetadata(space.path, { name: nextName });
     } catch (err) {
+      if (err instanceof RuntimeOutcomeUnknownError)
+        await useSpaceStore.getState().loadSpaces(activeRootPath);
       console.error("Failed to rename space:", err);
-      toast.error(m.toast_error());
+      toast.error(remoteActionFailureMessage(err, m.toast_error()));
     }
     setEditingSpaceId(null);
   }, [activeRootPath, editValue, editingSpaceId, patchSpaceMetadata, spaces]);

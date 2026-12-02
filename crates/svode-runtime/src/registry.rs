@@ -44,6 +44,8 @@ pub struct ChannelCapability {
 pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
+    pub(crate) streams:
+        Option<std::sync::Arc<dyn crate::channel::ChannelStreamProvider + Send + Sync>>,
 }
 
 impl ChannelRegistry {
@@ -51,6 +53,7 @@ impl ChannelRegistry {
         let mut registry = Self {
             groups: Vec::new(),
             lifecycle: None,
+            streams: None,
         };
         for group in groups {
             registry.push(group);
@@ -77,6 +80,16 @@ impl ChannelRegistry {
         );
         self.push(lifecycle.bind_channel());
         self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// A connection-owned stream provider can share per-call delivery state with its bound operations.
+    pub fn with_streams(
+        mut self,
+        owner: std::sync::Arc<impl crate::channel::ChannelStreamProvider + Send + 'static>,
+    ) -> Self {
+        assert!(self.streams.is_none(), "one connection stream owner");
+        self.streams = Some(owner);
         self
     }
 

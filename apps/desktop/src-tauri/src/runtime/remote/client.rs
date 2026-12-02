@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use svode_agents::identity::SessionKey;
 use svode_core::space_config::SpaceConfig;
 use svode_runtime::channel::{
-    ChannelClient, ChannelError, OperationKey, OperationOutcome, RequestAddress,
+    ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, RequestAddress,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use svode_runtime::local::{OwnerIdentity, Placement};
@@ -33,6 +33,79 @@ pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl RemoteProject {
+    /// Deletion is host registry management and must not open the project
+    /// or create a new service approval just to remove its registration.
+    pub(in crate::runtime) async fn remove_saved_project(
+        &self,
+        delete_files: bool,
+        check_only: bool,
+        package: &tauri::PackageInfo,
+    ) -> Result<Value, RuntimeError> {
+        let (channel, _) = self.connect_channel(None).await.map_err(|error| {
+            if matches!(error.error, RuntimeError::RuntimeUnavailable) {
+                RuntimeError::RemoteConnectionUnavailable
+            } else {
+                error.error
+            }
+        })?;
+        if check_only {
+            return self.check_removal(&channel).await;
+        }
+        if !channel
+            .hello()
+            .capabilities
+            .contains(&Capability::ProjectRemoval)
+        {
+            let update_host = channel
+                .hello()
+                .build
+                .parse()
+                .ok()
+                .is_some_and(|build| std::cmp::Ord::cmp(&build, &package.version).is_lt());
+            return Err(RuntimeError::RemoteCapabilityUnavailable { update_host });
+        }
+        match channel
+            .call(
+                RequestAddress::Host,
+                "delete_project",
+                Map::from_iter([
+                    ("id".into(), json!(self.address.project_id)),
+                    ("hostAddress".into(), json!(self.address)),
+                    ("deleteFiles".into(), json!(delete_files)),
+                ]),
+            )
+            .await
+        {
+            Ok(_) => Ok(Value::Null),
+            Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
+                // Never replay the destructive request. A fresh authenticated
+                // host registry read can confirm absence, not a pending or
+                // failed filesystem mutation.
+                let Ok((reader, _)) = self.connect_channel(None).await else {
+                    return Err(RuntimeError::OperationOutcomeUnknown);
+                };
+                self.check_removal(&reader)
+                    .await
+                    .map_err(|_| RuntimeError::OperationOutcomeUnknown)
+            }
+            Err(error) => Err(channel_error(error)),
+        }
+    }
+
+    async fn check_removal(&self, channel: &ChannelClient) -> Result<Value, RuntimeError> {
+        use svode_runtime::project_open::{KnownProject, LIST_OPERATION};
+        let records: Vec<KnownProject> = decode(
+            channel
+                .call(RequestAddress::Host, LIST_OPERATION, Map::new())
+                .await
+                .map_err(channel_error)?,
+        )?;
+        if records.iter().any(|record| record.address == self.address) {
+            return Err(RuntimeError::OperationOutcomeUnknown);
+        }
+        Ok(Value::Null)
+    }
+
     pub(crate) async fn config(&self) -> Result<SpaceConfig, AppError> {
         let client = self.connect(None).await.map_err(remote_open_error)?;
         let config = client
@@ -455,6 +528,161 @@ impl RemoteProject {
         Ok(())
     }
 
+    fn un_scope_space_id(&self, value: &mut Value) -> Result<(), RuntimeError> {
+        if !self.is_external() || value.is_null() {
+            return Ok(());
+        }
+        let key = value.as_str().ok_or(RuntimeError::AddressDenied)?;
+        let spaces = self.spaces.lock().unwrap();
+        let id = spaces
+            .iter()
+            .find(|(_, issued)| issued.as_str() == key)
+            .map(|(id, _)| id)
+            .ok_or(RuntimeError::AddressDenied)?;
+        *value = json!(id);
+        Ok(())
+    }
+
+    fn un_scope_index_filters(&self, value: &mut Value) -> Result<(), RuntimeError> {
+        match value {
+            Value::Object(fields) => {
+                if let Some(id) = fields.get_mut("spaceId") {
+                    self.un_scope_space_id(id)?;
+                }
+                for child in fields.values_mut() {
+                    self.un_scope_index_filters(child)?;
+                }
+            }
+            Value::Array(children) => {
+                for child in children {
+                    self.un_scope_index_filters(child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn scope_space_response(&self, row: &mut Value) -> Result<(), RuntimeError> {
+        if !self.is_external() {
+            return Ok(());
+        }
+        let id = row["id"]
+            .as_str()
+            .ok_or(RuntimeError::AddressDenied)?
+            .to_owned();
+        let key = space_key(&self.address, &id);
+        self.spaces.lock().unwrap().insert(id.clone(), key.clone());
+        if let Some(folder) = row["relativePath"].as_str() {
+            self.space_folders
+                .lock()
+                .unwrap()
+                .insert(id, folder.to_owned());
+        }
+        row["id"] = json!(&key);
+        row["path"] = json!(&key);
+        Ok(())
+    }
+
+    fn scope_index_source(&self, source: &mut Value) {
+        if let Some(raw) = source["spaceId"].as_str() {
+            source["spaceId"] = json!(space_key(&self.address, raw));
+        }
+    }
+
+    fn scope_knowledge_sources(&self, value: &mut Value) {
+        for (list, sources) in [
+            ("nodes", &["source"][..]),
+            ("edges", &["source", "target"][..]),
+            ("searchItems", &["source"][..]),
+        ] {
+            if let Some(rows) = value[list].as_array_mut() {
+                for row in rows {
+                    for field in sources {
+                        if let Some(source) = row.get_mut(*field) {
+                            self.scope_index_source(source);
+                        }
+                    }
+                    if let Some(provenance) = row.get_mut("provenance")
+                        && let Some(id) = provenance["effectiveSpaceId"].as_str()
+                    {
+                        provenance["effectiveSpaceId"] = json!(space_key(&self.address, id));
+                    }
+                }
+            }
+        }
+        for list in ["freshness", "diagnostics"] {
+            if let Some(rows) = value[list].as_array_mut() {
+                for row in rows {
+                    self.scope_index_source(row);
+                }
+            }
+        }
+    }
+
+    fn scope_structure_index_result(
+        &self,
+        operation: &str,
+        value: &mut Value,
+    ) -> Result<(), RuntimeError> {
+        match operation {
+            "list_spaces" | "reorder_spaces" => self.install_spaces(value)?,
+            "create_space" | "register_cloned_space" => self.scope_space_response(value)?,
+            "search_project_files" => {
+                for path in value.as_array_mut().ok_or(RuntimeError::AddressDenied)? {
+                    *path = json!(
+                        self.artifact_key(path.as_str().ok_or(RuntimeError::AddressDenied)?)?
+                    );
+                }
+            }
+            "resolve_doc_link" if self.is_external() => {
+                let key = value["targetSpaceId"]
+                    .as_str()
+                    .map(|id| space_key(&self.address, id));
+                if !value["targetSpacePath"].is_null() {
+                    value["targetSpacePath"] =
+                        json!(key.clone().unwrap_or_else(|| self.root_key()));
+                }
+                value["targetSpaceId"] = json!(key);
+            }
+            "search_project_pages_by_title" if self.is_external() => {
+                if let Some(items) = value["items"].as_array_mut() {
+                    for item in items {
+                        let key = item["spaceId"]
+                            .as_str()
+                            .map(|id| space_key(&self.address, id));
+                        item["spacePath"] = json!(key.clone().unwrap_or_else(|| self.root_key()));
+                        item["spaceId"] = json!(key);
+                        if let Some(id) = item["id"].as_str() {
+                            item["id"] = json!(related_key(&self.address, "search", id));
+                        }
+                    }
+                }
+            }
+            "get_knowledge_documents" if self.is_external() => {
+                self.scope_knowledge_sources(value);
+                for (list, fields) in [
+                    ("nodes", &["id"][..]),
+                    ("edges", &["sourceId", "targetId"][..]),
+                    ("searchItems", &["nodeId"][..]),
+                ] {
+                    if let Some(rows) = value[list].as_array_mut() {
+                        for row in rows {
+                            for field in fields {
+                                if let Some(id) = row[*field].as_str() {
+                                    row[*field] =
+                                        json!(related_key(&self.address, "knowledge", id));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn scope_page_result(&self, operation: &str, value: &mut Value) {
         let (sources, key) = match operation {
             "write_page_body" | "restore_page_file" => {
@@ -488,8 +716,8 @@ impl RemoteProject {
             Address::AgentWorkdir(path) => self.space_target(path),
             Address::ReleaseSpace(Some(space)) => self.space_target(Path::new(space)),
             Address::DocumentPair { source, target } => {
-                self.relative(Path::new(source))?;
-                self.relative(Path::new(target))?;
+                self.relative_wire(source)?;
+                self.relative_wire(target)?;
                 Ok(self.project_target())
             }
             _ => Err(RuntimeError::AddressDenied),
@@ -542,6 +770,38 @@ impl RemoteProject {
         if declaration.channel_stream {
             return self.activity(operation, params, stream).await;
         }
+        // Releasing a connection-owned hold must work even if reconnect no
+        // longer advertises the capability. It does not require a new call.
+        if matches!(
+            operation,
+            "agent_sessions_release_catalog" | "agent_runtime_release_draft"
+        ) {
+            return self
+                .agent_hold(operation, target, std::mem::take(params))
+                .await;
+        }
+        let client = self.connect(None).await?;
+        if !client
+            .hello()
+            .capabilities
+            .contains(&declaration.capability)
+        {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+
+        let progress_path = match operation {
+            "git_clone_space" => params.get("targetPath"),
+            "clone_missing_space" if self.is_external() => params.get("spaceId"),
+            _ => None,
+        }
+        .cloned()
+        .or_else(|| {
+            if operation != "clone_missing_space" || self.is_external() {
+                return None;
+            }
+            let id = params.get("spaceId")?.as_str()?;
+            self.spaces.lock().unwrap().get(id).map(|path| json!(path))
+        });
         match operation {
             "add_schema_column" => {
                 if let Some(column) = params.get_mut("column") {
@@ -560,8 +820,44 @@ impl RemoteProject {
             }
             _ => {}
         }
-        if matches!(operation, "attachments_list" | "app_manifest_metadata") {
+        if matches!(
+            operation,
+            "attachments_list"
+                | "app_manifest_metadata"
+                | "reindex_space"
+                | "delete_space"
+                | "clone_missing_space"
+                | "remove_missing_space"
+        ) {
             self.un_scope_child_id(params)?;
+        }
+        if self.is_external() {
+            for name in ["sourceSpaceId", "targetSpaceId"] {
+                if matches!(operation, "resolve_doc_link" | "suggest_link_fix")
+                    && let Some(value) = params.get_mut(name)
+                {
+                    self.un_scope_space_id(value)?;
+                }
+            }
+            if operation == "reorder_spaces"
+                && let Some(ids) = params
+                    .get_mut("orderedSpaceIds")
+                    .and_then(Value::as_array_mut)
+            {
+                for id in ids {
+                    self.un_scope_space_id(id)?;
+                }
+            }
+            if matches!(
+                operation,
+                "search_project_pages_by_title" | "get_knowledge_documents"
+            ) {
+                for field in ["scope", "filters"] {
+                    if let Some(value) = params.get_mut(field) {
+                        self.un_scope_index_filters(value)?;
+                    }
+                }
+            }
         }
         for field in declaration.channel_fields.unwrap_or_default() {
             params.remove(*field);
@@ -579,24 +875,12 @@ impl RemoteProject {
         }
         match operation {
             "watch_space" => return self.watch_space(target, std::mem::take(params)).await,
-            "agent_sessions_hold_catalog"
-            | "agent_sessions_release_catalog"
-            | "agent_runtime_hold_draft"
-            | "agent_runtime_release_draft" => {
+            "agent_sessions_hold_catalog" | "agent_runtime_hold_draft" => {
                 return self
                     .agent_hold(operation, target, std::mem::take(params))
                     .await;
             }
             _ => {}
-        }
-
-        let client = self.connect(None).await?;
-        if !client
-            .hello()
-            .capabilities
-            .contains(&declaration.capability)
-        {
-            return Err(RuntimeError::CapabilityUnavailable);
         }
 
         if operation == "agent_runtime_start_session" {
@@ -607,6 +891,17 @@ impl RemoteProject {
             }
         }
 
+        let mut progress = if stream.is_some() && progress_path.is_some() {
+            let id = uuid::Uuid::new_v4().to_string();
+            let follower = client
+                .follow(target.clone(), Capability::Spaces, id.clone(), None)
+                .await
+                .map_err(channel_error)?;
+            params.insert("progressId".into(), json!(id));
+            Some(follower)
+        } else {
+            None
+        };
         let key = (declaration.kind == Kind::Create).then(|| client.operation_key());
         let request = std::mem::take(params);
         let attachment_space = (operation == "attachments_list")
@@ -623,21 +918,43 @@ impl RemoteProject {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let reply = match key {
-            Some(key) => {
-                client
-                    .call_keyed(target.clone(), operation, request, key)
-                    .await
+        let request_call = async {
+            match key {
+                Some(key) => {
+                    client
+                        .call_keyed(target.clone(), operation, request, key)
+                        .await
+                }
+                None => client.call(target.clone(), operation, request).await,
             }
-            None => client.call(target.clone(), operation, request).await,
+        };
+        tokio::pin!(request_call);
+        let reply = if let (Some(follower), Some(stream), Some(progress_path)) =
+            (&mut progress, stream, progress_path)
+        {
+            loop {
+                tokio::select! {
+                    result = &mut request_call => break result,
+                    item = follower.next() => match item {
+                        Ok(Some(PositionedItem::Snapshot { mut value, .. } | PositionedItem::Delta { mut value, .. })) => {
+                            if value.is_object() {
+                                value["spacePath"] = progress_path.clone();
+                                if !stream.send(value) { break request_call.await; }
+                            }
+                        }
+                        Ok(Some(PositionedItem::Gap)) => {},
+                        Ok(None) | Err(_) => break request_call.await,
+                    }
+                }
+            }
+        } else {
+            request_call.await
         };
         let value = match reply {
             Ok(mut value) => {
                 let state = self.state.lock().await;
                 self.require_client(&state, &client)?;
-                if operation == "list_spaces" {
-                    self.install_spaces(&mut value)?;
-                }
+                self.scope_structure_index_result(operation, &mut value)?;
                 self.scope_collection_result(operation, &mut value);
                 if operation == "attachments_list" {
                     self.scope_attachments_result(&mut value, attachment_space.as_deref())?;
@@ -660,12 +977,19 @@ impl RemoteProject {
                     (Some(key), _, _)
                         if self.is_external()
                             && (operation == "create_page"
-                                || declaration.capability == Capability::Collections) =>
+                                || matches!(
+                                    declaration.capability,
+                                    Capability::Collections | Capability::Spaces
+                                )) =>
                     {
                         return Err(RuntimeError::CreationOutcomeUnknown { key });
                     }
-                    (Some(key), _, _) => self.recover_key(target, operation, key).await?,
-                    (None, Some(request), _) => self.recover_body(target, request).await?,
+                    (Some(key), _, _) => {
+                        let mut result = self.recover_key(target.clone(), operation, key).await?;
+                        self.scope_structure_index_result(operation, &mut result)?;
+                        result
+                    }
+                    (None, Some(request), _) => self.recover_body(target.clone(), request).await?,
                     (_, _, Kind::Read | Kind::Subscription) => {
                         return Err(RuntimeError::RuntimeUnavailable);
                     }
@@ -715,18 +1039,23 @@ impl RemoteProject {
             svode_runtime::inspect_operation(operation, &params, |address, routing| {
                 (self.target(address, routing.scope), routing)
             })?;
-        if routing.capability != Capability::Collections || routing.kind != Kind::Create {
+        if !matches!(
+            routing.capability,
+            Capability::Collections | Capability::Spaces
+        ) || routing.kind != Kind::Create
+        {
             return Err(RuntimeError::AddressDenied);
         }
         let mut result = self.recover_key(target?, operation, key).await?;
         self.scope_collection_result(operation, &mut result);
+        self.scope_structure_index_result(operation, &mut result)?;
         Ok(result)
     }
 
     fn relative_value(&self, path: &Value) -> Result<Value, RuntimeError> {
-        let path = Path::new(path.as_str().ok_or(RuntimeError::AddressDenied)?);
-        let relative = self.relative(path)?;
-        Ok(json!(relative.to_str().ok_or(RuntimeError::AddressDenied)?))
+        Ok(json!(self.relative_wire(
+            path.as_str().ok_or(RuntimeError::AddressDenied)?
+        )?))
     }
 
     pub(super) async fn recover_key(
