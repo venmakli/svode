@@ -1919,6 +1919,7 @@ async fn exercise_definition_owners() {
     assert!(command.starts_with(home.to_str().unwrap()), "{command}");
     let doctor = call(&second, target.clone(), "mcp_run_doctor", json!({})).await;
     assert!(!doctor["desktopReachable"].as_bool().unwrap());
+    assert!(doctor["bridgeCompatible"].is_null());
     assert!(matches!(
         first
             .call(project_scope(&denied), "mcp_get_status", Map::new())

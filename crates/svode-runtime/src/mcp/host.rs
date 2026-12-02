@@ -3,13 +3,19 @@ use super::{ConnectionsStatus, McpOperations};
 use crate::error::AppError;
 use std::path::{Path, PathBuf};
 use svode_agents::environment::ProcessPath;
-use svode_connect::{Client, ConnectError, DoctorReport, Machine};
-use svode_mcp::bridge;
+use svode_connect::{BridgeProbe, Client, ConnectError, DoctorReport, Machine};
 use tokio::sync::Mutex;
 
 pub trait McpHost: Sync {
     fn mcp_config(&self) -> &McpConfigState;
     fn mcp_project(&self, selected: Option<&str>) -> Option<PathBuf>;
+    /// Observe the transitional Desktop bridge only in a Desktop placement.
+    /// Standalone placements have no Desktop bridge to observe.
+    fn mcp_desktop_bridge_probe(
+        &self,
+    ) -> impl std::future::Future<Output = Option<BridgeProbe>> + Send {
+        async { None }
+    }
     fn emit_mcp_changed(&self);
 }
 
@@ -41,7 +47,7 @@ impl<T: McpHost + Sync> McpOperations for T {
         if changed {
             self.emit_mcp_changed();
         }
-        Ok(status(state, &machine, &errors).await)
+        Ok(status(self, state, &machine, &errors).await)
     }
 
     /// Connects the client completely: skill, `svode` and MCP.
@@ -82,15 +88,13 @@ impl<T: McpHost + Sync> McpOperations for T {
         if changed {
             self.emit_mcp_changed();
         }
-        Ok(status(state, &machine, &[]).await)
+        Ok(status(self, state, &machine, &[]).await)
     }
 
     async fn mcp_run_doctor(&self, project_path: Option<String>) -> Result<DoctorReport, AppError> {
         let machine = machine(self.mcp_project(project_path.as_deref()).as_deref()).await?;
-        Ok(svode_connect::doctor(
-            &machine,
-            Some(&bridge::probe().await),
-        ))
+        let bridge = self.mcp_desktop_bridge_probe().await;
+        Ok(svode_connect::doctor(&machine, bridge.as_ref()))
     }
 }
 
@@ -109,16 +113,18 @@ async fn change_client(
     if changed {
         host.emit_mcp_changed();
     }
-    Ok(status(state, &machine, &[]).await)
+    Ok(status(host, state, &machine, &[]).await)
 }
 
 async fn status(
+    host: &impl McpHost,
     state: &McpConfigState,
     machine: &Machine,
     failed: &[(Client, ConnectError)],
 ) -> ConnectionsStatus {
+    let bridge = host.mcp_desktop_bridge_probe().await;
     ConnectionsStatus {
-        status: svode_connect::status(machine, failed, Some(&bridge::probe().await)),
+        status: svode_connect::status(machine, failed, bridge.as_ref()),
         runtime_updated_from: state
             .runtime_updated_from
             .lock()

@@ -5369,7 +5369,6 @@ dependencies = [
  "svode-agents",
  "svode-connect",
  "svode-core",
- "svode-mcp",
  "svode-testkit",
  "svode-tools",
  "sysinfo",
