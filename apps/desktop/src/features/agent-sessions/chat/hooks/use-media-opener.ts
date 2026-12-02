@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { toast } from "sonner";
 import type { HeldMedia } from "@/features/media/app-shell";
 import { openInSystem } from "../api/attachments";
@@ -39,7 +40,7 @@ export function useOpenMedia(
   const openAttachment = useOpenAttachment();
   const openHeld = useContext(HeldMediaOpenerContext);
   return (media) => {
-    if (media.path) {
+    if (media.path && !isRemoteCopyKey(media.path) && !isRemoteCopyKey(session?.sessionId)) {
       if (openAttachment) {
         openAttachment(attachmentOf(media.path, media.name ?? undefined));
       } else {
@@ -66,8 +67,9 @@ export function useOpenMediaInApp(
   session: AgentSessionKeyDto | null,
 ): (media: ChatMedia) => void {
   return (media) => {
-    if (media.path) void openInSystem(media.path);
-    else if (media.data && session) {
+    if (media.path && !isRemoteCopyKey(media.path) && !isRemoteCopyKey(session?.sessionId)) {
+      void openInSystem(media.path);
+    } else if (media.data && session) {
       openMediaData(session, media).catch(mediaOpenFailed);
     }
   };

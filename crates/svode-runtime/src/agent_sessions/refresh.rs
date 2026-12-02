@@ -364,6 +364,7 @@ mod tests {
 
     fn empty_result(project_path: &str) -> AgentSessionsListResult {
         AgentSessionsListResult {
+            owner: None,
             status: AgentSessionsListStatus::Ok,
             generated_at: "2026-07-25T00:00:00Z".to_string(),
             project_path: project_path.to_string(),

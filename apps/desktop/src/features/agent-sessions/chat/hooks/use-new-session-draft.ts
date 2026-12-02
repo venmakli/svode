@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { signalSessionMessage } from "@/features/navigation";
 import {
   agentRuntimeErrorCode,
@@ -59,7 +60,8 @@ export function useNewSessionDraft(
 ) {
   const draftKey = newSessionDraftKey(initialSpacePath);
   const [draft, updateDraft] = useComposerDraft(draftKey);
-  const { agents, failed: agentsFailed, reload } = useChatAgents();
+  const runtime = useSessionRuntime();
+  const { agents, failed: agentsFailed, reload } = useChatAgents(runtime.available);
   const defaultAgent = useDefaultAgent();
   // No agent starts before the draft knows which one it begins with.
   const agent =
@@ -117,7 +119,7 @@ export function useNewSessionDraft(
     if (isDraftBlank(draft.parts) || !agent || sending || chosen.changing) {
       return;
     }
-    if (!ready) return;
+    if (!ready || !runtime.available) return;
     setRefusal(null);
     chosen.dismissRefusal();
     beginDraftSend(draftKey);
@@ -178,6 +180,7 @@ export function useNewSessionDraft(
     onStarted,
     ready,
     reload,
+    runtime.available,
     sending,
     spacePath,
     updateDraft,

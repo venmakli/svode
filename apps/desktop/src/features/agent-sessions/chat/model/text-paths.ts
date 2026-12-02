@@ -29,6 +29,8 @@ export interface LocalReference {
 
 /** What relative paths and `~` resolve against. */
 export interface PathBase {
+  /** File links on a remote machine are not local object addresses. */
+  remote?: boolean;
   /** The session's working directory. */
   cwd: string | null;
   home: string | null;
@@ -57,6 +59,7 @@ export function linkTarget(href: string, base: PathBase): LinkTarget | null {
   if (WEB_LINK.test(value)) {
     return isUrl(value) ? { kind: "web", url: value } : null;
   }
+  if (base.remote) return null;
   const hash = value.indexOf("#");
   const fragment = hash >= 0 ? value.slice(hash + 1) : "";
   const written = hash >= 0 ? value.slice(0, hash) : value;
@@ -103,6 +106,7 @@ export function localReference(
   base: PathBase,
   { relative }: { relative: boolean },
 ): LocalReference | null {
+  if (base.remote) return null;
   const value = text.trim();
   if (!value || value.includes("\n")) return null;
   if (/^file:/i.test(value)) {

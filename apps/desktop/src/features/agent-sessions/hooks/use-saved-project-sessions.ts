@@ -21,8 +21,13 @@ export interface SavedProjectSessions {
 export function useSavedProjectSessions(
   projectPath: string,
 ): SavedProjectSessions {
-  const [sessions, setSessions] = useState<AgentSession[] | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [snapshot, setSnapshot] = useState<{
+    projectPath: string;
+    sessions: AgentSession[] | null;
+    failed: boolean;
+  } | null>(null);
+  const sessions = snapshot?.projectPath === projectPath ? snapshot.sessions : null;
+  const failed = snapshot?.projectPath === projectPath && snapshot.failed;
   const request = useRef(0);
 
   const refresh = useCallback(() => {
@@ -30,13 +35,15 @@ export function useSavedProjectSessions(
     listSavedAgentSessions(projectPath).then(
       (result) => {
         if (current !== request.current) return;
-        setSessions(result.sessions);
-        setFailed(false);
+        setSnapshot({ projectPath, sessions: result.sessions, failed: false });
       },
       (error: unknown) => {
         if (current !== request.current) return;
         console.warn("agent_sessions_list_saved failed:", error);
-        setFailed(true);
+        setSnapshot((previous) => ({
+          projectPath, sessions: previous?.projectPath === projectPath ? previous.sessions : null,
+          failed: true,
+        }));
       },
     );
   }, [projectPath]);

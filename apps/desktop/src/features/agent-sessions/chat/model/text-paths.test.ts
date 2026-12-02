@@ -301,3 +301,13 @@ test("a badge is named by the object and its line suffix", () => {
   ).toBe("app.rs:42:7");
   expect(referenceName({ path: "C:\\work\\docs", line: null })).toBe("docs");
 });
+
+test("a remote transcript has no authority over coincidentally identical local paths", () => {
+  const remote = { cwd: 'svode-remote:["m","p"]', home: null, remote: true };
+  for (const text of ["/Users/me/private.md", "~/private.md", "file:///Users/me/private.md", "notes.md"]) {
+    expect(linkTarget(text, remote)).toBeNull();
+    expect(localReference(text, remote, { relative: true })).toBeNull();
+    expect(inlineCodeReference(text, remote)).toBeNull();
+  }
+  expect(linkTarget("https://example.com", remote)?.kind).toBe("web");
+});

@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { useAgentSessionScopes } from "../../hooks/use-agent-session-scopes";
+import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { draftScopeMark } from "../../lib";
 import type {
   AgentSessionScopeGroup,
@@ -68,6 +69,7 @@ export function NewSessionDraft({
    */
   renderHeader?: (header: { spacePath: string }) => ReactNode;
 }) {
+  const runtime = useSessionRuntime();
   const draft = useNewSessionDraft(spacePath, onStarted);
   const dictionary = useAgentAdapterDictionary();
   const scopes = useAgentSessionScopes();
@@ -80,7 +82,7 @@ export function NewSessionDraft({
   const agent = draft.agent;
 
   const startSignIn =
-    agent && !agent.startsWith(CUSTOM_PREFIX)
+    !runtime.remote && agent && !agent.startsWith(CUSTOM_PREFIX)
       ? () => {
           void signInAgent(agent)
             .then((terminal) => setSignIn({ agent, ptyId: terminal.ptyId }))
@@ -100,9 +102,9 @@ export function NewSessionDraft({
   const snapshot = draft.snapshot;
   const mode = draft.settings ? sessionControls(draft.settings).mode : null;
   // A draft that keeps its values changes them without the agent.
-  const canChange = draft.keepsValues
+  const canChange = runtime.available && (draft.keepsValues
     ? !draft.sending
-    : snapshot?.writer === "acp" && !draft.sending;
+    : snapshot?.writer === "acp" && !draft.sending);
   const changeSetting = (value: Parameters<typeof draft.changeSetting>[0]) =>
     void draft.changeSetting(value);
 
@@ -121,6 +123,16 @@ export function NewSessionDraft({
       <div className="min-h-0 flex-1" />
       {/* As wide as the chat's message column. */}
       <div className="mx-auto flex w-full max-w-[calc(var(--container-3xl)+--spacing(16))] shrink-0 flex-col gap-1.5 px-8 pt-2">
+        {!runtime.available && (
+          <p className="text-xs text-muted-foreground">
+            {runtime.supported ? m.runtime_error_connection_unavailable() : m.runtime_error_capability_unavailable()}
+          </p>
+        )}
+        {draft.agentsFailed && runtime.available && (
+          <Button size="sm" variant="outline" onClick={draft.reloadAgents}>
+            {m.sessions_chat_agent_retry()}
+          </Button>
+        )}
         {noAgents ? (
           <NoChatAgents onOpenSettings={onOpenAgentSettings} />
         ) : (
@@ -153,7 +165,7 @@ export function NewSessionDraft({
               running={false}
               cancelling={false}
               sending={draft.sending}
-              canSend={ready && !draft.changingSetting}
+              canSend={runtime.available && ready && !draft.changingSetting}
               commands={snapshot?.commands}
               autoFocus
               placeholder={

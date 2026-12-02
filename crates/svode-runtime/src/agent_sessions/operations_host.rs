@@ -39,17 +39,19 @@ pub trait AgentHost: Sync {
     fn claim_turn(
         &self,
         cwd: &Path,
+        project: Option<&Path>,
         agent: &str,
         session: Option<&SessionKey>,
     ) -> impl Future<Output = Result<Option<TurnHold>, AppError>> + Send;
     fn repair_catalog_scope(&self, root: &Path) -> impl Future<Output = ()> + Send;
     fn observe_session_rows(&self, sessions: &[AgentSession]);
 
-    /// Embedded clients supply window context. Byte clients resolve the
-    /// Space's canonical path before entering the shared owner.
+    /// Embedded clients supply window context. Byte clients forward the
+    /// authenticated project and Space paths, resolved together by the channel.
     fn session_project(
         &self,
         cwd: &Path,
+        project: Option<&Path>,
     ) -> impl Future<Output = Result<Option<PathBuf>, AppError>> + Send;
 
     fn resolve_prompt(
@@ -64,7 +66,7 @@ pub trait AgentHost: Sync {
         &self,
         session: &SessionKey,
         project: Option<&str>,
-    ) -> Result<(), AppError>;
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
 }
 
 impl<T: AgentHost> AgentRuntimeOperations for T {
@@ -95,7 +97,8 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         item_id: String,
         project_path: Option<String>,
     ) -> Result<DetailOutcome, AppError> {
-        self.authorize_session(&session, project_path.as_deref())?;
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
         let state = self.sessions();
         Ok(state.runtime().detail(&session, &item_id))
     }
@@ -109,7 +112,8 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         segment_id: String,
         project_path: Option<String>,
     ) -> Result<MediaOutcome, AppError> {
-        self.authorize_session(&session, project_path.as_deref())?;
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
         let state = self.sessions();
         Ok(state.runtime().media(&session, &item_id, &segment_id))
     }
@@ -124,12 +128,18 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         mark: Option<TurnMark>,
         project_path: Option<String>,
     ) -> Result<String, AppError> {
-        self.authorize_session(&session, project_path.as_deref())?;
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
         let prompt = self.resolve_prompt(prompt, project_path.as_deref().map(Path::new))?;
         let state = self.sessions();
         let cwd = state.runtime().session_workdir(&session)?;
         let claim = self
-            .claim_turn(&cwd, &session.agent, Some(&session))
+            .claim_turn(
+                &cwd,
+                project_path.as_deref().map(Path::new),
+                &session.agent,
+                Some(&session),
+            )
             .await?;
         Ok(state
             .runtime()
@@ -144,7 +154,8 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         value: SettingValue,
         project_path: Option<String>,
     ) -> Result<(), AppError> {
-        self.authorize_session(&session, project_path.as_deref())?;
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
         let state = self.sessions();
         Ok(state.runtime().set_setting(&session, &value).await?)
     }
@@ -154,7 +165,8 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         session: SessionKey,
         project_path: Option<String>,
     ) -> Result<(), AppError> {
-        self.authorize_session(&session, project_path.as_deref())?;
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
         let state = self.sessions();
         Ok(state.runtime().cancel(&session)?)
     }
@@ -166,7 +178,8 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         answer: InteractionAnswer,
         project_path: Option<String>,
     ) -> Result<AnswerOutcome, AppError> {
-        self.authorize_session(&session, project_path.as_deref())?;
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
         let state = self.sessions();
         Ok(state.runtime().answer(&session, &interaction, answer)?)
     }
@@ -186,10 +199,12 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         &self,
         agent: String,
         cwd: PathBuf,
+        project_path: Option<String>,
     ) -> Result<DraftAgent, AppError> {
         let connections = self.sessions();
         session_dir(&cwd)?;
-        self.session_project(&cwd).await?;
+        self.session_project(&cwd, project_path.as_deref().map(Path::new))
+            .await?;
         Ok(connections
             .hold_draft(self.agent_client(), &agent, &cwd)
             .await)
@@ -222,14 +237,19 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         prompt: Vec<PromptPart>,
         hold: Option<u64>,
         mark: Option<TurnMark>,
+        project_path: Option<String>,
     ) -> Result<StartedSession, AppError> {
         let connections = self.sessions();
         session_dir(&cwd)?;
         let source = AgentId::parse(&agent)
             .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
-        let project = self.session_project(&cwd).await?;
+        let project = self
+            .session_project(&cwd, project_path.as_deref().map(Path::new))
+            .await?;
         let prompt = self.resolve_prompt(prompt, project.as_deref())?;
-        let claim = self.claim_turn(&cwd, &agent, None).await?;
+        let claim = self
+            .claim_turn(&cwd, project.as_deref(), &agent, None)
+            .await?;
         let origin = begin_session_origin(self.identity_host(), project, cwd.clone()).await?;
         match connections
             .start_session_holding(
@@ -288,7 +308,8 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         session: SessionKey,
         project_path: Option<String>,
     ) -> Result<(), AppError> {
-        self.authorize_session(&session, project_path.as_deref())?;
+        self.authorize_session(&session, project_path.as_deref())
+            .await?;
         let connections = self.sessions();
         Ok(connections.release_session(&session).await?)
     }
@@ -304,9 +325,10 @@ impl<T: AgentHost> AgentSessionsOperations for T {
         let setup = self.setup();
         let root = normalize_project_path(&project_path)?;
         self.repair_catalog_scope(&root).await;
-        let result = catalog
+        let mut result = catalog
             .list(root, agents, setup, self.catalog_terminals())
             .await?;
+        result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
         self.observe_session_rows(&result.sessions);
         Ok(result)
     }
@@ -319,9 +341,11 @@ impl<T: AgentHost> AgentSessionsOperations for T {
         let catalog = self.session_catalog();
         let agents = self.sessions();
         let root = normalize_project_path(&project_path)?;
-        catalog
+        let mut result = catalog
             .list_saved(root, agents, self.catalog_terminals())
-            .await
+            .await?;
+        result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
+        Ok(result)
     }
 
     async fn agent_sessions_refresh(
@@ -333,9 +357,10 @@ impl<T: AgentHost> AgentSessionsOperations for T {
         let setup = self.setup();
         let root = normalize_project_path(&project_path)?;
         self.repair_catalog_scope(&root).await;
-        let result = catalog
+        let mut result = catalog
             .refresh(root, agents, setup, self.catalog_terminals())
             .await?;
+        result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
         self.observe_session_rows(&result.sessions);
         Ok(result)
     }
@@ -368,9 +393,10 @@ impl<T: AgentHost> AgentSessionsOperations for T {
         let agents = self.sessions();
         let root = normalize_project_path(&project_path)?;
         self.repair_catalog_scope(&root).await;
-        let result = catalog
+        let mut result = catalog
             .hot_status(root, session_ids, agents, self.catalog_terminals())
             .await?;
+        result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
         self.observe_session_rows(&result.sessions);
         Ok(result)
     }
@@ -385,4 +411,12 @@ fn session_dir(cwd: &std::path::Path) -> Result<(), AppError> {
             cwd.to_string_lossy().into_owned(),
         ))
     }
+}
+
+fn project_owner(host: &RuntimeHost, rows: &mut [AgentSession]) -> super::CatalogOwner {
+    let owner = super::CatalogOwner::for_host(host);
+    for row in rows {
+        row.owner = Some(owner);
+    }
+    owner
 }

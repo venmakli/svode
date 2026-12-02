@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useState } from "react";
 import {
   ChevronRight,
@@ -98,8 +99,9 @@ function ChangedFileRow({
   const hasDiff = file.lines !== null && file.diffCalls.length > 0;
   // A deleted file without unsaved changes has nothing left to open.
   const removed = state?.exists === false && !state.dirty;
+  const hostFile = isRemoteCopyKey(file.path);
   const open = () => {
-    if (!state || removed) return;
+    if (!state || removed || hostFile) return;
     if (state.dirty && state.location && openChanges) {
       openChanges({
         spaceId: state.location.spaceId,
@@ -137,7 +139,7 @@ function ChangedFileRow({
           <TooltipTrigger asChild>
             <button
               type="button"
-              aria-disabled={removed}
+              aria-disabled={removed || hostFile}
               onClick={open}
               className={cn(
                 "min-w-0 truncate rounded-sm text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50",

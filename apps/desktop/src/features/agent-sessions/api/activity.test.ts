@@ -125,3 +125,19 @@ test("a refused subscription reports its error", async () => {
 
   expect(errors).toEqual([refusal]);
 });
+
+test("a foreign snapshot cannot replace this session and relay loss is not an agent stop", () => {
+  const { transport, deliveries } = fakeTransport();
+  const states: AgentSessionSnapshotDto[] = [];
+  const errors: unknown[] = [];
+  openAgentSessionActivity(session, (state) => states.push(state), (error) => errors.push(error), transport);
+  deliveries[0]({ type: "snapshot", value: activitySnapshot({ seq: 2 }) });
+  deliveries[0]({ type: "snapshot", value: activitySnapshot({
+    seq: 99, session: { ...session, sessionId: "another-copy:s1" },
+  }) });
+  deliveries[0]({ type: "unavailable" });
+  expect(states.map((state) => state.seq)).toEqual([2]);
+  expect(errors).toHaveLength(1);
+  deliveries[0]({ type: "snapshot", value: activitySnapshot({ seq: 9 }) });
+  expect(states.map((state) => state.seq)).toEqual([2, 9]);
+});

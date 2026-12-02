@@ -65,6 +65,7 @@ impl AgentHost for LocalRuntime<'_> {
     async fn claim_turn(
         &self,
         cwd: &Path,
+        _project: Option<&Path>,
         _agent: &str,
         _session: Option<&SessionKey>,
     ) -> Result<Option<TurnHold>, AppError> {
@@ -80,7 +81,11 @@ impl AgentHost for LocalRuntime<'_> {
         crate::git::turns::observe_sessions(self.app, sessions);
     }
 
-    async fn session_project(&self, _cwd: &Path) -> Result<Option<PathBuf>, AppError> {
+    async fn session_project(
+        &self,
+        _cwd: &Path,
+        _project: Option<&Path>,
+    ) -> Result<Option<PathBuf>, AppError> {
         let id = self
             .app
             .state::<crate::app_windows::AppWindowState>()
@@ -91,7 +96,7 @@ impl AgentHost for LocalRuntime<'_> {
         }
     }
 
-    fn authorize_session(
+    async fn authorize_session(
         &self,
         _session: &SessionKey,
         _project: Option<&str>,

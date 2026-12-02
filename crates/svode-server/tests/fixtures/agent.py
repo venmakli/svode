@@ -38,6 +38,25 @@ for line in sys.stdin:
         result = {"sessionId": "fixture-session"}
     elif method == "session/prompt":
         session = message["params"]["sessionId"]
+        if message["params"]["prompt"][0]["text"] == "Ask for permission":
+            send({
+                "id": 9001,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session,
+                    "toolCall": {"toolCallId": "fixture-tool", "title": "Fixture permission"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            })
+            reply = json.loads(sys.stdin.readline())
+            if reply.get("id") != 9001 or reply["result"]["outcome"]["optionId"] != "allow":
+                sys.exit("unexpected permission reply")
+            chunk(session, "Permission answered.")
+            send({"id": message["id"], "result": {"stopReason": "end_turn"}})
+            continue
         chunk(session, "Before disconnect. ")
         entered = release.with_suffix(".entered")
         writing = release.with_suffix(".writing")

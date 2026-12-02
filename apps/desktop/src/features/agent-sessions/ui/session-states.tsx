@@ -70,6 +70,12 @@ export function SessionMetadataPopover({
               {m.sessions_metadata_source()}
             </dt>
             <dd>{agents.label(session.source)}</dd>
+            {session.machineName && (
+              <>
+                <dt className="text-muted-foreground">{m.settings_machines_host()}</dt>
+                <dd>{session.machineName}</dd>
+              </>
+            )}
             <dt className="text-muted-foreground">
               {m.sessions_metadata_scope()}
             </dt>
@@ -90,7 +96,7 @@ export function SessionMetadataPopover({
               {m.sessions_metadata_cwd()}
             </dt>
             <dd className="break-all">
-              {session.cwd ?? session.resumeCommand?.cwd ?? "—"}
+              {session.cwdLabel ?? session.cwd ?? session.resumeCommand?.cwd ?? "—"}
             </dd>
             <dt className="text-muted-foreground">
               {m.sessions_metadata_session_id()}

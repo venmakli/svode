@@ -68,16 +68,18 @@ export type AttachOutcome =
  * process writes to the session, and attaching a read session before its
  * first send.
  */
-export function useSessionOpening(projectPath: string | null, sessionId: string) {
+export function useSessionOpening(projectPath: string | null, sessionId: string, available = true) {
   const [opening, setOpening] = useState<SessionOpening>({ state: "opening" });
   const [attaching, setAttaching] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [continueRefusal, setContinueRefusal] = useState<ContinueRefusal | null>(null);
   const generation = useRef(0);
+  const openedTarget = useRef<string | null>(null);
+  const target = JSON.stringify([projectPath, sessionId]);
 
   const open = useCallback(
     async (mode: OpenMode) => {
-      if (!projectPath) return;
+      if (!projectPath || !available) return;
       const own = ++generation.current;
       // "Load history" is the user's confirmation of this attempt.
       const attach = mode === "load_history";
@@ -91,6 +93,7 @@ export function useSessionOpening(projectPath: string | null, sessionId: string)
           attach ? "confirmed" : "read",
         );
         if (own !== generation.current) return;
+        openedTarget.current = outcome.outcome === "opened" ? target : null;
         setOpening((current) => opened(current, outcome));
         if (attach && outcome.outcome === "opened") {
           requestAgentSessionCatalogFastRefresh();
@@ -106,15 +109,16 @@ export function useSessionOpening(projectPath: string | null, sessionId: string)
         }
       }
     },
-    [projectPath, sessionId],
+    [available, projectPath, sessionId, target],
   );
 
   useEffect(() => {
+    if (!available || openedTarget.current === target) return;
     void open("read");
     return () => {
       generation.current += 1;
     };
-  }, [open]);
+  }, [open, available, target]);
 
   /**
    * Attaches a read session for its first send with the values chosen for
@@ -132,7 +136,7 @@ export function useSessionOpening(projectPath: string | null, sessionId: string)
         refusedSetting: null,
         confirm: false,
       } as const;
-      if (!projectPath) return notAttached;
+      if (!projectPath || !available) return notAttached;
       setContinueRefusal(null);
       setAttaching(true);
       let outcome: AgentSessionOpeningDto;
@@ -177,7 +181,7 @@ export function useSessionOpening(projectPath: string | null, sessionId: string)
           return notAttached;
       }
     },
-    [projectPath, sessionId],
+    [projectPath, sessionId, available],
   );
 
   return {

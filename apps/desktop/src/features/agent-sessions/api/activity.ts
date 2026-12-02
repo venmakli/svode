@@ -6,6 +6,7 @@ import {
   type AgentSessionSnapshotDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
 import { applyAgentActivityMessage } from "../model/activity";
+import * as m from "@/paraglide/messages.js";
 
 export {
   agentRuntimeErrorCode,
@@ -66,6 +67,17 @@ export function openAgentSessionActivity(
     let current: AgentSessionSnapshotDto | null = null;
     const subscription = transport.subscribe(session, (message) => {
       if (closed || own !== generation) return;
+      if (message.type === "unavailable") {
+        onError(new Error(m.runtime_error_connection_unavailable()));
+        return;
+      }
+      if (message.type === "snapshot" && (
+        message.value.session.agent !== session.agent ||
+        message.value.session.namespace !== session.namespace ||
+        message.value.session.sessionId !== session.sessionId
+      )) {
+        return;
+      }
       const step = applyAgentActivityMessage(current, message);
       if (step.kind === "state") {
         current = step.state;

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use svode_agents::identity::SessionKey;
 use svode_core::space_config::SpaceConfig;
 use svode_runtime::channel::{
     ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, RequestAddress,
@@ -243,6 +242,12 @@ impl RemoteProject {
         owner: Option<OwnerIdentity>,
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
         let hello = client.hello();
+        if state
+            .participant
+            .is_some_and(|owner| owner != hello.caller.participant_id)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
         let project_target = self.project_target();
         if !hello.capabilities.contains(&Capability::ProjectDetails)
             || !hello.capabilities.contains(&Capability::Pages)
@@ -311,6 +316,8 @@ impl RemoteProject {
         }
         self.live()?;
         state.drafts.clear();
+        state.participant = Some(hello.caller.participant_id);
+        self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();
         let client = Arc::new(client);
         state.client = Some(client.clone());
         Ok(client)
@@ -969,6 +976,9 @@ impl RemoteProject {
             return Err(RuntimeError::CapabilityUnavailable);
         }
 
+        if declaration.capability == Capability::AgentSessions {
+            self.un_scope_agent_call(&client, operation, params)?;
+        }
         let progress_path = match operation {
             "git_clone_space" => params.get("targetPath"),
             "clone_missing_space" if self.is_external() => params.get("spaceId"),
@@ -1102,8 +1112,14 @@ impl RemoteProject {
         if operation == "agent_runtime_start_session" {
             let state = self.state.lock().await;
             self.require_client(&state, &client)?;
-            if let Some(hold) = params.get_mut("hold") {
-                *hold = json!(hold.as_u64().and_then(|id| state.drafts.get(&id)));
+            if let Some(hold) = params.get_mut("hold")
+                && !hold.is_null()
+            {
+                let wire = hold
+                    .as_u64()
+                    .and_then(|id| state.drafts.get(&id))
+                    .ok_or(RuntimeError::RuntimeUnavailable)?;
+                *hold = json!(wire);
             }
         }
 
@@ -1168,8 +1184,17 @@ impl RemoteProject {
         };
         let value = match reply {
             Ok(mut value) => {
-                let state = self.state.lock().await;
+                let mut state = self.state.lock().await;
                 self.require_client(&state, &client)?;
+                if declaration.capability == Capability::AgentSessions {
+                    self.scope_agent_result(
+                        &client,
+                        &mut state,
+                        operation,
+                        &mut value,
+                        opened_id.as_deref(),
+                    )?;
+                }
                 self.scope_structure_index_result(operation, &mut value)?;
                 self.scope_collection_result(operation, &mut value);
                 self.scope_phase_36e_result(operation, &mut value, standalone_space.as_deref())?;
@@ -1230,6 +1255,18 @@ impl RemoteProject {
                     (Some(key), _, _) => {
                         let mut result = self.recover_key(target.clone(), operation, key).await?;
                         self.scope_structure_index_result(operation, &mut result)?;
+                        if declaration.capability == Capability::AgentSessions {
+                            let client = self.connect(None).await?;
+                            let mut state = self.state.lock().await;
+                            self.require_client(&state, &client)?;
+                            self.scope_agent_result(
+                                &client,
+                                &mut state,
+                                operation,
+                                &mut result,
+                                opened_id.as_deref(),
+                            )?;
+                        }
                         self.scope_phase_36e_result(
                             operation,
                             &mut result,
@@ -1246,15 +1283,6 @@ impl RemoteProject {
             }
             Err(error) => return Err(channel_error(error)),
         };
-        if let Some(session_id) = opened_id.or_else(|| {
-            value
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        }) && let Ok(session) = decode::<SessionKey>(value["session"].clone())
-        {
-            self.state.lock().await.sessions.insert(session, session_id);
-        }
         Ok(value)
     }
 

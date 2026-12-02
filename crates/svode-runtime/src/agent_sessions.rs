@@ -21,7 +21,9 @@ mod types;
 
 pub use host::{AgentSessionCatalog, CatalogTerminals};
 pub use live_status::external_liveness;
-pub use origins::{begin_session_origin, bind_session_origin};
+pub use origins::{
+    CatalogOwner, begin_session_origin, bind_session_origin, session_origin_project,
+};
 pub use scope::{normalize_project_path, resolve_safe_cwd};
 pub use terminal_outcomes::{SavedTerminalOutcome, read_terminal_outcomes, save_terminal_outcome};
 pub use types::{catalog_session_id, native_writer_key, terminal_resume_argv};
@@ -125,9 +127,9 @@ operations! {
         Check => agent_runtime_check(agent: String)
           -> AgentCheck, AppError; Host, Read; |_p| Address::Host;
           @channel [];
-        HoldDraft => agent_runtime_hold_draft(agent: String, cwd: PathBuf)
+        HoldDraft => agent_runtime_hold_draft(agent: String, cwd: PathBuf, project_path: Option<String>)
           -> DraftAgent, AppError; Space, Subscription; |p| Address::AgentWorkdir(&p.cwd);
-          @channel ["cwd" => space_path];
+          @channel ["cwd" => space_path, "projectPath" => project_path];
         LastDeclarations => agent_runtime_last_declarations(agent: String)
           -> Vec<AgentDeclaration>, AppError; Host, Read; |_p| Address::Host;
           @channel [];
@@ -135,9 +137,9 @@ operations! {
           -> (), AppError; Host, Subscription; |_p| Address::Host;
           @channel [];
         StartSession => agent_runtime_start_session(agent: String, cwd: PathBuf, settings: Vec<SettingValue>,
-          prompt: Vec<PromptPart>, hold: Option<u64>, mark: Option<TurnMark>)
+          prompt: Vec<PromptPart>, hold: Option<u64>, mark: Option<TurnMark>, project_path: Option<String>)
           -> StartedSession, AppError; Space, Create; |p| Address::AgentWorkdir(&p.cwd);
-          @channel ["cwd" => space_path];
+          @channel ["cwd" => space_path, "projectPath" => project_path];
         OpenSession => agent_runtime_open_session(project_path: String, session_id: String,
           intent: OpenIntent, settings: Vec<SettingValue>)
           -> SessionOpening, AppError; Project, Change; |p| Address::Project(&p.project_path);

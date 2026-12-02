@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { AgentSessionKeyDto } from "../api/chat";
 import {
   loadImage,
@@ -54,6 +55,7 @@ export function useMediaView(
     };
     const fromFile = async (): Promise<MediaView> => {
       if (!path) return { state: "error" };
+      if (isRemoteCopyKey(path) || isRemoteCopyKey(session?.sessionId)) return { state: "missing" };
       const outcome = await loadLocalMedia(path);
       if (!outcome.ok) {
         return outcome.failure === "missing"

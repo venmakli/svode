@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useRef, useState } from "react";
 import { File, FileText, FileX, Folder, Image } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -46,6 +47,7 @@ export function AttachmentBadge({
   const openAttachment = useOpenAttachment();
   const kind = attachmentKind(attachment.path);
   const missing = available === false;
+  const hostFile = isRemoteCopyKey(attachment.path);
   const Icon = missing ? FileX : KIND_ICONS[kind];
 
   return (
@@ -74,8 +76,9 @@ export function AttachmentBadge({
                 : attachment.name
             }
             {...hoverCard.triggerProps}
+            aria-disabled={hostFile || missing}
             onClick={() => {
-              if (available === false) return;
+              if (hostFile || available === false) return;
               if (onOpen) onOpen();
               else if (openAttachment) openAttachment(attachment);
               else return;

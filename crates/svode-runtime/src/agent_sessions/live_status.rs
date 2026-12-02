@@ -309,6 +309,7 @@ pub(super) fn map_listed(
 
     let mut session = AgentSession {
         id,
+        owner: None,
         launch_id,
         source,
         source_session_id,
@@ -491,6 +492,7 @@ pub(super) fn map_runtime_session(
         .map(|argv| resume_command(argv, scope.cwd.clone()));
     AgentSession {
         id: catalog_session_id(&source, &runtime.key),
+        owner: None,
         launch_id: None,
         source,
         source_session_id,

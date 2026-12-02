@@ -34,6 +34,7 @@ export function useSessionComposer(
   activity: SessionActivity | null,
   attach?: (settings: AgentSettingValueDto[], confirmed: boolean) => Promise<AttachOutcome>,
   sessionValues: AgentSettingValueDto[] = NO_VALUES,
+  available = true,
 ) {
   const draftKey = sessionDraftKey(sessionId);
   const [draft, updateDraft] = useComposerDraft(draftKey);
@@ -77,14 +78,15 @@ export function useSessionComposer(
   const cancelling = snapshot?.turn.phase === "cancelling";
 
   const stop = useCallback(() => {
-    if (!running || cancelling) return;
+    if (!available || !running || cancelling) return;
     void cancelAgentTurn(session).catch((error: unknown) => {
       setStopRefusal({ code: agentRuntimeErrorCode(error), message: errorMessage(error) });
     });
-  }, [cancelling, running, session]);
+  }, [available, cancelling, running, session]);
 
   const answer = useCallback(
     async (interaction: string, value: AgentInteractionAnswerDto) => {
+      if (!available) return;
       setAnswerError(null);
       try {
         // `not_pending` means the request was closed meanwhile; the
@@ -94,7 +96,7 @@ export function useSessionComposer(
         setAnswerError(errorMessage(error));
       }
     },
-    [session],
+    [available, session],
   );
 
   return {
@@ -110,11 +112,12 @@ export function useSessionComposer(
     answerError,
     send: () => {
       setStopRefusal(null);
-      return sendSessionDraft(target);
+      if (available) return sendSessionDraft(target);
+      return Promise.resolve();
     },
-    sendDictated: () => void sendSessionDraft(target, { dictated: true }),
+    sendDictated: () => { if (available) void sendSessionDraft(target, { dictated: true }); },
     confirmation: sendState.confirmation && !attached,
-    confirmSend: () => sendSessionDraft(target, { confirmed: true }),
+    confirmSend: () => available ? sendSessionDraft(target, { confirmed: true }) : Promise.resolve(),
     cancelConfirmation: () => cancelSendConfirmation(draftKey),
     stop,
     answer,

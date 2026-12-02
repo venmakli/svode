@@ -1,3 +1,4 @@
+import { getActiveCopySession } from "@/platform/runtime/copy-address";
 import { signalSessionMessage } from "@/features/navigation";
 import {
   agentRuntimeErrorCode,
@@ -196,6 +197,7 @@ export function resumeSessionSend(target: SessionSendTarget) {
 
 function startSend(target: SessionSendTarget) {
   const { draftKey, sessionId } = target;
+  const copySession = getActiveCopySession();
   const activity = target.activity ?? createSessionActivity(target.session);
   let settled = false;
   let deadline: number | undefined;
@@ -220,7 +222,7 @@ function startSend(target: SessionSendTarget) {
       ),
     );
     setSendState(draftKey, state);
-    if (accepted) signalSessionMessage(sessionId);
+    if (accepted && getActiveCopySession() === copySession) signalSessionMessage(sessionId);
   };
 
   return {

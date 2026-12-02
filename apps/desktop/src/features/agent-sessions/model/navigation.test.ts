@@ -180,3 +180,23 @@ test("a session is gone once two lists in a row confirm it missing (DF-210 R3)",
   expect(second.gone).toEqual([old]);
   expect(goneAgentSessionKeys(second.missing, []).gone).toEqual([]);
 });
+
+test("an equal canonical session on another machine or participant cannot satisfy or remove this copy's key", () => {
+  const projectPath = 'svode-remote:["machine-a","same-project"]';
+  const owner = { machineId: "machine-a", participantId: "owner-a" };
+  const key = (machine: string, participant: string, id: string): NavigationKey => ({
+    kind: "session",
+    sessionId: "svode-remote:" + JSON.stringify([machine, "same-project", "catalog-session:" + participant, id]),
+  });
+  const same = key("machine-a", "owner-a", "codex:same");
+  const anotherMachine = key("machine-b", "owner-a", "codex:same");
+  const anotherParticipant = key("machine-a", "owner-b", "codex:same");
+  if (same.kind !== "session") throw new Error("session key");
+  const row = listedSession({ id: same.sessionId, projectPath, owner });
+  expect(agentSessionForNavigationKey(same, [row])).toBe(row);
+  expect(agentSessionForNavigationKey(anotherMachine, [row])).toBeNull();
+  expect(agentSessionForNavigationKey(anotherParticipant, [row])).toBeNull();
+  expect(confirmedMissingAgentSessionKeys(fullList({
+    projectPath, owner, sessions: [],
+  }), [same, anotherMachine, anotherParticipant])).toEqual([same]);
+});

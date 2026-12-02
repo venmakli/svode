@@ -22,6 +22,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { useAgentSessionCatalog } from "../../hooks/use-agent-session-catalog";
+import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import type { ScopeMark } from "../../lib";
 import { signInAgent, type AgentSessionKeyDto } from "../api/chat";
 import type { ComposerFocusRequest } from "../hooks/use-composer-focus";
@@ -73,7 +74,8 @@ export function OpenedSessionChat({
   onOpenAgentSettings?: () => void;
 }) {
   const projectPath = useAgentSessionCatalog((state) => state.projectPath);
-  const opening = useSessionOpening(projectPath, sessionId);
+  const runtime = useSessionRuntime();
+  const opening = useSessionOpening(projectPath, sessionId, runtime.available);
   const dictionary = useAgentAdapterDictionary();
   const [signIn, setSignIn] = useState<string | null>(null);
   const state = opening.opening;
@@ -88,7 +90,7 @@ export function OpenedSessionChat({
   ) {
     setLapsed(focusRequest);
   }
-  const openInTerminal = canOpenInTerminal ? () => onOpenInTerminal(null) : null;
+  const openInTerminal = canOpenInTerminal && !runtime.remote ? () => onOpenInTerminal(null) : null;
   useEffect(() => {
     if (state.state === "unavailable") {
       onChatUnavailable({ kind: "agent_unavailable", reason: state.reason });
@@ -122,6 +124,12 @@ export function OpenedSessionChat({
       />
     );
   }
+  if (!runtime.available) {
+    return (
+      <OpeningState icon={<AlertCircle />} title={m.sessions_chat_unavailable()}
+        description={runtime.supported ? m.runtime_error_connection_unavailable() : m.runtime_error_capability_unavailable()} children={null} />
+    );
+  }
   if (state.state === "opening") {
     return (
       <ChatDropSurface refusal={m.sessions_chat_history_loading()}>
@@ -139,7 +147,7 @@ export function OpenedSessionChat({
     );
   }
 
-  const startSignIn = !agent.startsWith(CUSTOM_PREFIX)
+  const startSignIn = !runtime.remote && !agent.startsWith(CUSTOM_PREFIX)
     ? () => {
         void signInAgent(agent)
           .then((terminal) => setSignIn(terminal.ptyId))
@@ -164,7 +172,7 @@ export function OpenedSessionChat({
               : m.sessions_chat_load_history_description()
           }
         >
-          <Button size="sm" disabled={opening.attaching} onClick={opening.loadHistory}>
+          <Button size="sm" disabled={opening.attaching || !runtime.available} onClick={opening.loadHistory}>
             <History data-icon="inline-start" />
             {opening.attaching
               ? m.sessions_chat_history_loading()
@@ -200,10 +208,10 @@ export function OpenedSessionChat({
           title={m.sessions_chat_terminal_writer_title()}
           description={m.sessions_chat_terminal_writer_description()}
         >
-          <Button size="sm" onClick={onShowTerminal}>
+          {!runtime.remote && <Button size="sm" onClick={onShowTerminal}>
             <SquareTerminal data-icon="inline-start" />
             {m.sessions_chat_show_terminal()}
-          </Button>
+          </Button>}
         </OpeningState>
       );
       break;
@@ -236,7 +244,7 @@ export function OpenedSessionChat({
           title={m.sessions_chat_open_failed_title()}
           description={state.message}
         >
-          <Button size="sm" variant="outline" onClick={opening.retry}>
+          <Button size="sm" variant="outline" disabled={!runtime.available} onClick={opening.retry}>
             <RotateCw data-icon="inline-start" />
             {m.sessions_chat_agent_retry()}
           </Button>

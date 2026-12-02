@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import {
   holdDraftAgent,
   releaseDraftAgent,
@@ -43,9 +45,11 @@ export function useDraftAgent(agent: string | null, cwd: string) {
     value: DraftAgentState;
     hold: DraftHold;
   } | null>(null);
-  const key = `${agent}\n${cwd}\n${attempt}`;
+  const { available } = useSessionRuntime();
+  const enabled = !isRemoteCopyKey(cwd) || available;
+  const key = `${agent}\n${cwd}\n${attempt}\n${enabled}`;
   useEffect(() => {
-    if (!agent) return;
+    if (!agent || !enabled) return;
     let current = true;
     let hold: number | null = null;
     holdDraftAgent(agent, cwd)
@@ -80,7 +84,7 @@ export function useDraftAgent(agent: string | null, cwd: string) {
       current = false;
       if (hold !== null) void releaseDraftAgent(hold).catch(() => {});
     };
-  }, [agent, cwd, key]);
+  }, [agent, cwd, key, enabled]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
   const current = result && result.key === key ? result : null;
   const value = current?.value ?? null;

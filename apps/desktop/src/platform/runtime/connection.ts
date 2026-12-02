@@ -20,6 +20,7 @@ export interface ProjectConnectionStatus {
   phase: ProjectConnectionPhase;
   machineName: string | null;
   diagnostic?: string | null;
+  capabilities?: string[];
 }
 
 export function readProjectConnection(projectPath: string) {

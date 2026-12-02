@@ -32,7 +32,7 @@ export function createSessionActivity(session: AgentSessionKeyDto): SessionActiv
     subscription = openAgentSessionActivity(
       session,
       (snapshot) => publish({ snapshot, error: null }),
-      (error) => publish({ snapshot: null, error }),
+      (error) => publish({ snapshot: current.snapshot, error }),
     );
   };
 

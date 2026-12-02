@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useState, type ReactNode } from "react";
 import {
   AlertCircle,
@@ -408,7 +409,7 @@ function UserMessageText({
   const text = item.hasDetail
     ? (detailText(detail) ?? item.summary)
     : item.summary;
-  return messageParts(item.segments, text).map((part, index) => {
+  return messageParts(item.segments, text, isRemoteCopyKey(session.sessionId)).map((part, index) => {
     switch (part.type) {
       case "text":
         return <span key={index}>{part.text}</span>;

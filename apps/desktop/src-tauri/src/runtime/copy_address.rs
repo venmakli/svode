@@ -86,7 +86,7 @@ pub(crate) fn has_remote_path_argument(value: &Value) -> bool {
             ((name.contains("path")
                 || matches!(
                     name.as_str(),
-                    "cwd" | "space" | "id" | "projectid" | "itemid"
+                    "cwd" | "space" | "id" | "projectid" | "itemid" | "sessionid" | "sessionids"
                 ))
                 && contains_key(value))
                 || has_remote_path_argument(value)

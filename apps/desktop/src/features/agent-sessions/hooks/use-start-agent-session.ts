@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { toast } from "sonner";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import type { AgentSessionTarget } from "../model";
@@ -18,6 +19,7 @@ export function useStartAgentSession() {
   );
   return useCallback(
     async (spacePath: string): Promise<AgentSessionTarget | null> => {
+      if (isRemoteCopyKey(spacePath)) return null;
       const scope = scopes.find((candidate) => candidate.path === spacePath);
       if (!scope || scope.status !== "ready") return null;
       try {

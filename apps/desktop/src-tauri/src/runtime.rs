@@ -379,6 +379,26 @@ pub(crate) async fn runtime_request(
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
+            // Home can show the passive catalogue of a saved remote copy
+            // without assigning that copy to the window or starting agents.
+            if operation == "agent_sessions_list_saved"
+                && let Some(key) = params
+                    .get("projectPath")
+                    .and_then(serde_json::Value::as_str)
+                && copy_address::is_remote_key(key)
+            {
+                let routes = app.state::<remote::RemoteRoutes>();
+                app.state::<crate::ssh::catalog::MachineCatalog>()
+                    .saved_project(key)
+                    .map_err(|_| RuntimeError::AddressDenied)?;
+                let route = routes.project_copy(key)?;
+                let result = route.call(&operation, params, None).await;
+                let result = route
+                    .describe_action_error(result, app.package_info())
+                    .await;
+                route.close();
+                return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
+            }
             if let Some(remote) = remote_call_route(app, window_label, &operation, &params)? {
                 if copy_session.is_some() && copy_session != remote.copy_session() {
                     return Err(RuntimeError::RuntimeRestarted);
@@ -490,6 +510,21 @@ fn remote_call_route(
 ) -> Result<Option<Arc<remote::RemoteProject>>, RuntimeError> {
     let routes = app.state::<remote::RemoteRoutes>();
     if !routes.may_route(window, params) {
+        return Ok(None);
+    }
+    // This passive Home read explicitly addresses a local project, even
+    // while another copy is active. A known separate owner still fences
+    // the embedded owner.
+    if operation == "agent_sessions_list_saved"
+        && let Some(path) = params
+            .get("projectPath")
+            .and_then(serde_json::Value::as_str)
+        && !copy_address::is_remote_key(path)
+        && !routes.separate(Path::new(path))
+        && routes
+            .window(window)
+            .is_some_and(|route| route.is_external())
+    {
         return Ok(None);
     }
     routes.route_call(window, operation, params)

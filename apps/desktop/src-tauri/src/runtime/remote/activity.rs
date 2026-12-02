@@ -71,6 +71,7 @@ impl RemoteProject {
                     state.drafts.insert(id, wire);
                     result["hold"] = json!(id);
                 }
+                self.scope_agent_result(&client, &mut state, operation, &mut result, None)?;
                 Ok(result)
             }
             "agent_sessions_hold_catalog" => {
@@ -107,8 +108,9 @@ impl RemoteProject {
         let stream = stream.ok_or(RuntimeError::InvalidParameters {
             message: "A runtime stream channel is required".into(),
         })?;
-        let session = decode::<SessionKey>(params["session"].clone())?;
         let client = self.connect(None).await?;
+        let mut session = params["session"].clone();
+        let session = self.un_scope_session_key(&client, &mut session)?;
         let target = self.project_target();
         let object = session.origin_storage_key();
         // Establish the first snapshot before the subscription is returned.
@@ -152,9 +154,7 @@ impl RemoteProject {
                 .capabilities
                 .contains(&Capability::AgentSessions)
             {
-                if let Some(ready) = ready.take() {
-                    let _ = ready.send(Err(RuntimeError::CapabilityUnavailable));
-                }
+                fail_activity(&mut ready, &stream, RuntimeError::CapabilityUnavailable);
                 return;
             }
             if client.hello().instance_id != instance {
@@ -187,20 +187,18 @@ impl RemoteProject {
                 Ok(mut activity) => loop {
                     let item = match activity.next().await {
                         Ok(Some(item)) => item,
-                        Ok(None) if !client.is_closed() => return,
+                        Ok(None) if !client.is_closed() => {
+                            fail_activity(&mut ready, &stream, RuntimeError::RuntimeUnavailable);
+                            return;
+                        }
                         Ok(None) | Err(ChannelError::Closed | ChannelError::PositionGap) => break,
                         Err(ChannelError::StreamClosed(_)) if client.is_closed() => break,
                         Err(error) => {
-                            if let Some(ready) = ready.take() {
-                                let _ = ready.send(Err(channel_error(error)));
-                            }
+                            fail_activity(&mut ready, &stream, channel_error(error));
                             return;
                         }
                     };
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(Ok(()));
-                    }
-                    let (kind, value) = match item {
+                    let (kind, mut value) = match item {
                         PositionedItem::Snapshot { value, .. } => ("snapshot", value),
                         PositionedItem::Delta { value, .. } => ("delta", value),
                         PositionedItem::Gap => break,
@@ -208,6 +206,16 @@ impl RemoteProject {
                     let state = self.state.lock().await;
                     if self.require_client(&state, &client).is_err() {
                         break;
+                    }
+                    if self
+                        .scope_agent_activity(&client, &state, kind == "snapshot", &mut value)
+                        .is_err()
+                    {
+                        fail_activity(&mut ready, &stream, RuntimeError::AddressDenied);
+                        return;
+                    }
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Ok(()));
                     }
                     if !stream.send(json!({ "type": kind, "value": value })) {
                         return;
@@ -220,6 +228,7 @@ impl RemoteProject {
                         return;
                     }
                     if !client.is_closed() {
+                        fail_activity(&mut ready, &stream, channel_error(error));
                         return;
                     }
                 }
@@ -232,5 +241,18 @@ impl RemoteProject {
                 }
             }
         }
+    }
+}
+
+fn fail_activity(
+    ready: &mut Option<tokio::sync::oneshot::Sender<Result<(), RuntimeError>>>,
+    stream: &Stream,
+    error: RuntimeError,
+) {
+    if let Some(ready) = ready.take() {
+        let _ = ready.send(Err(error));
+    } else {
+        // Loss of delivery is not an agent stop or a session status change.
+        let _ = stream.send(json!({"type": "unavailable"}));
     }
 }

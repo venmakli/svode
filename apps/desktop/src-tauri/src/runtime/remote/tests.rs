@@ -301,6 +301,74 @@ async fn exercise_routes(binary: PathBuf) {
     )
     .await;
 
+    // The very same process is also reached through the external-copy
+    // connector: Desktop receives issued keys, while the stream is opened
+    // at the canonical provider key on the server.
+    let address = root.local_project_address(entry.id.clone());
+    let copy_services = services.clone();
+    let key = routes.prepare_copy(
+        address,
+        Arc::new(move || {
+            let config = copy_services.clone();
+            Box::pin(async move {
+                let socket = svode_runtime::local::connect(&config)
+                    .await
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+                svode_runtime::channel::ChannelClient::connect(
+                    socket,
+                    svode_runtime::channel::ClientHello {
+                        client_class: svode_runtime::channel::ClientClass::Desktop,
+                        build: "external-activity-test".into(),
+                        generations: svode_runtime::channel::SUPPORTED_GENERATIONS,
+                    },
+                )
+                .await
+                .map_err(Into::into)
+            })
+        }),
+    );
+    let external = routes.project_copy(&key).unwrap();
+    let catalogue = call(
+        &external,
+        "agent_sessions_list_saved",
+        json!({"projectPath":key}),
+    )
+    .await;
+    let row = catalogue["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sourceSessionId"] == "fixture-session")
+        .unwrap();
+    let opened = call(
+        &external,
+        "agent_runtime_open_session",
+        json!({"projectPath":key, "sessionId":row["id"],"intent":"read","settings":[]}),
+    )
+    .await;
+    assert_eq!(opened["outcome"], "opened");
+    let scoped = &opened["session"];
+    assert_ne!(scoped, &started["session"]);
+    let (follow, mut activity_rx) = activity(&external, scoped).await;
+    let snap = activity_rx.recv().await.unwrap();
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["value"]["session"], scoped.clone());
+    external.connect(None).await.unwrap().disconnect();
+    loop {
+        let next = activity_rx.recv().await.unwrap();
+        if next["type"] == "snapshot" {
+            assert_eq!(next["value"]["session"], scoped.clone());
+            break;
+        }
+    }
+    call(
+        &external,
+        "agent_runtime_unsubscribe",
+        json!({"subscription":follow}),
+    )
+    .await;
+    external.close();
+
     let wire_target = remote.space_target(&child).unwrap();
     let relay = remote.connect(None).await.unwrap();
     let key = relay.operation_key();

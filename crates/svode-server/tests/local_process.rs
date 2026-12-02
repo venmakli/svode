@@ -811,15 +811,24 @@ async fn exercise_process() {
     assert_eq!(rows.len(), 1, "{catalog:?}");
     assert_eq!(rows[0]["id"], started["sessionId"]);
     assert_eq!(rows[0]["spaceId"].as_str(), origin.as_deref());
+    assert_eq!(rows[0]["owner"], catalog["owner"]);
+    assert_eq!(
+        catalog["owner"]["machineId"],
+        json!(second.hello().machine.id)
+    );
+    assert_eq!(
+        catalog["owner"]["participantId"],
+        json!(second.hello().caller.participant_id)
+    );
 
-    let object = session.origin_storage_key();
+    let stream_object = session.origin_storage_key();
     // Wait for the first ACP update to be folded into the owner before
     // comparing the two snapshots of its paused turn.
     let mut before = second
         .follow(
             project_target.clone(),
             Capability::AgentSessions,
-            object.clone(),
+            stream_object.clone(),
             None,
         )
         .await
@@ -839,7 +848,7 @@ async fn exercise_process() {
         .follow(
             project_target.clone(),
             Capability::AgentSessions,
-            object.clone(),
+            stream_object.clone(),
             None,
         )
         .await
@@ -848,7 +857,7 @@ async fn exercise_process() {
         .follow(
             project_target.clone(),
             Capability::AgentSessions,
-            object.clone(),
+            stream_object.clone(),
             None,
         )
         .await
@@ -880,7 +889,7 @@ async fn exercise_process() {
         .follow(
             project_target.clone(),
             Capability::AgentSessions,
-            object,
+            stream_object,
             resume,
         )
         .await
@@ -890,6 +899,45 @@ async fn exercise_process() {
         snapshot_after
     );
 
+    // A fresh client opens the same session and sends a second prompt;
+    // another client can follow and answer the provider's pending request.
+    let opened = call(
+        &returned,
+        project_target.clone(),
+        "agent_runtime_open_session",
+        json!({"sessionId": started["sessionId"], "intent":"read","settings":[]}),
+    )
+    .await;
+    assert_eq!(opened["outcome"], "opened");
+    let continuation = returned.call_keyed(project_target.clone(), "agent_runtime_prompt",
+        object(json!({"session": opened["session"], "prompt":[{"type":"text","text":"Ask for permission"}]})),
+        returned.operation_key()).await.unwrap();
+    assert!(continuation.is_string(), "{continuation:?}");
+    while snapshot_after.pending.is_none() {
+        let item = right.next().await.unwrap().unwrap();
+        if let PositionedItem::Delta { position, value } = item {
+            let delta: SessionDelta = serde_json::from_value(value).unwrap();
+            assert_eq!(delta.seq, position);
+            assert!(snapshot_after.apply(&delta));
+        }
+    }
+    let pending = snapshot_after.pending.as_ref().unwrap().id.clone();
+    let answered = call(&second, project_target.clone(), "agent_runtime_answer",
+        json!({"session":session,"interaction":pending,"answer":{"type":"option","optionId":"allow"}})).await;
+    assert_eq!(answered["outcome"], "accepted");
+    while snapshot_after.turn.phase != TurnPhase::None {
+        let item = right.next().await.unwrap().unwrap();
+        if let PositionedItem::Delta { position, value } = item {
+            let delta: SessionDelta = serde_json::from_value(value).unwrap();
+            assert_eq!(delta.seq, position);
+            assert!(snapshot_after.apply(&delta));
+        }
+    }
+    assert!(
+        serde_json::to_string(&snapshot_after)
+            .unwrap()
+            .contains("Permission answered.")
+    );
     drop(resumed);
     drop(right);
     assert_project_signals(&second, &primary, &project).await;
@@ -2994,4 +3042,62 @@ fn snapshot(item: PositionedItem) -> SessionSnapshot {
     let snapshot: SessionSnapshot = serde_json::from_value(value).unwrap();
     assert_eq!(snapshot.seq, position);
     snapshot
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issued_space_keeps_its_project_origin_even_with_a_deeper_served_project() {
+    timeout(Duration::from_secs(35), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let outer = fixture.path().join("outer");
+        let nested = outer.join("nested");
+        make_project(&outer, "Outer", None);
+        make_project(&nested, "Nested", None);
+        let space = scaffold::connect_child(&outer, "nested", "Nested", "", None).unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let outer_address = register(&installation, &outer, "outer", &host);
+        let nested_address = register(&installation, &nested, "nested", &host);
+        let release = fixture.path().join("finish-turn");
+        fs::write(&release, []).unwrap();
+        let agent = acp::install(&installation.data, installation.config(), fixture.path(), &release);
+        let mut process = installation.command(&[&outer, &nested]).stdout(Stdio::null()).spawn().unwrap();
+        let client = connect(&installation, &mut process).await;
+        let outer_target = project_scope(&outer_address);
+        let nested_target = project_scope(&nested_address);
+        let selected = space_scope(&outer_address, Some(space.id.clone()));
+        // Both projects really are served. They happen to resolve the same
+        // directory as different issued Spaces.
+        call(&client, outer_target.clone(), "list_spaces", json!({})).await;
+        call(&client, nested_target.clone(), "list_spaces", json!({})).await;
+        assert!(matches!(client.call(selected.clone(), "agent_runtime_hold_draft",
+            object(json!({"agent":agent, "projectPath":nested}))).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))));
+        let draft = call(&client, selected.clone(), "agent_runtime_hold_draft", json!({"agent":agent})).await;
+        let key = client.operation_key();
+        let started = client.call_keyed(selected.clone(), "agent_runtime_start_session",
+            object(json!({"agent":agent, "hold":draft["hold"], "settings":[],
+                "prompt":[{"type":"text","text":"Original outer Space"}]})), key).await.unwrap();
+        assert_eq!(started["outcome"], "started");
+        let session: SessionKey = serde_json::from_value(started["session"].clone()).unwrap();
+        let saved = svode_core::runtime::session_origin::SessionOriginStore::new(
+            installation.config(), client.hello().machine.id, client.hello().caller.participant_id)
+            .lookup(&session.origin_storage_key()).unwrap().unwrap();
+        assert_eq!(saved.project_id, "outer");
+        assert_eq!(saved.space_id.as_deref(), Some(space.id.as_str()));
+        let original = call(&client, outer_target.clone(), "agent_sessions_list", json!({})).await;
+        let row = original["sessions"].as_array().unwrap().iter()
+            .find(|row| row["id"] == started["sessionId"]).unwrap();
+        assert_eq!(row["spaceId"], space.id);
+        let wrong = call(&client, nested_target.clone(), "agent_sessions_list", json!({})).await;
+        assert!(wrong["sessions"].as_array().unwrap().iter().all(|row| row["id"] != started["sessionId"]));
+        assert!(matches!(client.call(nested_target.clone(), "agent_runtime_cancel",
+            object(json!({"session":session}))).await, Err(ChannelError::Operation(_))));
+        let mut activity = client.follow(outer_target, Capability::AgentSessions,
+            session.origin_storage_key(), None).await.unwrap();
+        assert_eq!(snapshot(activity.next().await.unwrap().unwrap()).session, session);
+        assert!(matches!(client.follow(nested_target, Capability::AgentSessions, session.origin_storage_key(), None).await,
+            Err(ChannelError::Operation(_))));
+        assert!(matches!(client.operation_outcome(selected, "agent_runtime_start_session", key).await.unwrap(),
+            svode_runtime::channel::OperationOutcome::Completed {value} if value == started));
+    }).await.unwrap();
 }

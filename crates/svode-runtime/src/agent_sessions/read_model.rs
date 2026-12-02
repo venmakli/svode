@@ -244,6 +244,7 @@ fn list(
     summary.returned_sessions = sessions.len();
 
     Ok(AgentSessionsListResult {
+        owner: None,
         status: list_status(&reports),
         generated_at,
         project_path: project.to_string_lossy().into_owned(),
@@ -316,6 +317,7 @@ pub(crate) fn hot_status(
     sessions.sort_by(compare_sessions);
 
     Ok(AgentSessionsHotStatusResult {
+        owner: None,
         generated_at,
         project_path: project.to_string_lossy().into_owned(),
         sessions,

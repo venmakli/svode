@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useEffect, useMemo, useState } from "react";
 import { htmlDocumentApp } from "@/features/document";
 import { normalizeGitStatusPath, useGitStore } from "@/features/git";
@@ -34,7 +35,7 @@ export function useWebPreviews(changes: TurnChanges | null): WebPreview[] {
     (space) => space.id === activeRootId,
   )?.path;
   const known = useMemo(() => [...rootSpaces, ...spaces], [rootSpaces, spaces]);
-  const candidates = webPreviewCandidates(changes, known);
+  const candidates = webPreviewCandidates(changes, known).filter((file) => !isRemoteCopyKey(file.path));
   const key = candidates.map((file) => file.path).join("\n");
 
   // The Git state of each candidate in the project; "" outside or clean.

@@ -15,7 +15,9 @@ use svode_core::index::{state::IndexRuntimeState, update::IndexUpdateState};
 use svode_core::page::nonce::WriteNonceRegistry;
 use svode_runtime::agent_sessions::catalog::AgentSession;
 use svode_runtime::agent_sessions::operations_host::AgentHost;
-use svode_runtime::agent_sessions::{AgentSessionCatalog, CatalogTerminals};
+use svode_runtime::agent_sessions::{
+    AgentSessionCatalog, CatalogTerminals, session_origin_project,
+};
 use svode_runtime::channel::{
     ChannelStreamProvider, PositionedItem, ResolvedAddress, StreamQuery, StreamSource,
 };
@@ -124,11 +126,17 @@ impl AddressResolver for ClientPlacement {
             Address::Host | Address::ReleaseSpace(_) => true,
             Address::Project(path) => self.placement.serves(Path::new(path)),
             Address::Space { space, project } | Address::SpaceConfig { space, project } => {
-                let root = self.placement.projects().project_for_path(Path::new(space));
-                root.is_some_and(|root| {
-                    project.is_none_or(|project| Path::new(project) == root)
-                        && self.placement.serves(&root)
-                })
+                // The channel resolved this Space within its issued project.
+                // A nested served project does not supersede that address.
+                if let Some(project) = project {
+                    Path::new(space).starts_with(Path::new(project))
+                        && self.placement.serves(Path::new(project))
+                } else {
+                    self.placement
+                        .projects()
+                        .project_for_path(Path::new(space))
+                        .is_some_and(|root| self.placement.serves(&root))
+                }
             }
             Address::AgentWorkdir(cwd) => self
                 .placement
@@ -449,13 +457,41 @@ impl AgentHost for ClientPlacement {
     async fn claim_turn(
         &self,
         cwd: &Path,
+        project_hint: Option<&Path>,
         agent: &str,
         session: Option<&SessionKey>,
     ) -> Result<Option<TurnHold>, AppError> {
-        let project = self
-            .session_project(cwd)
-            .await?
-            .ok_or_else(outside_project)?;
+        let origin = if let Some(key) = session {
+            let placement = self.placement.clone();
+            let key = key.clone();
+            let cwd = cwd.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let project = attributed_project(&placement, &key)?;
+                if let Some(project) = &project {
+                    // Do not admit execution outside the attributed project.
+                    if !cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(project))
+                        || !placement.serves(project)
+                    {
+                        return Err(outside_project());
+                    }
+                }
+                Ok::<_, AppError>(project)
+            })
+            .await
+            .map_err(|error| AppError::General(error.to_string()))??
+        } else {
+            None
+        };
+        let project = if let Some(project) = origin {
+            if project_hint.is_some_and(|hint| hint != project) {
+                return Err(outside_project());
+            }
+            project
+        } else {
+            self.session_project(cwd, project_hint)
+                .await?
+                .ok_or_else(outside_project)?
+        };
         let project_lease = self
             .placement
             .projects()
@@ -487,16 +523,27 @@ impl AgentHost for ClientPlacement {
 
     fn observe_session_rows(&self, _sessions: &[AgentSession]) {}
 
-    async fn session_project(&self, cwd: &Path) -> Result<Option<PathBuf>, AppError> {
-        self.placement
-            .projects()
-            .project_for_path(cwd)
-            .filter(|project| self.placement.serves(project))
-            .map(Some)
-            .ok_or_else(outside_project)
+    async fn session_project(
+        &self,
+        cwd: &Path,
+        project_hint: Option<&Path>,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let placement = self.placement.clone();
+        let cwd = cwd.to_owned();
+        let project_hint = project_hint.map(Path::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let cwd = cwd.canonicalize()?;
+            let project = project_hint
+                .or_else(|| placement.projects().project_for_path(&cwd))
+                .filter(|project| cwd.starts_with(project) && placement.serves(project))
+                .ok_or_else(outside_project)?;
+            Ok(Some(project))
+        })
+        .await
+        .map_err(|error| AppError::General(error.to_string()))?
     }
 
-    fn authorize_session(
+    async fn authorize_session(
         &self,
         session: &SessionKey,
         project: Option<&str>,
@@ -506,6 +553,7 @@ impl AgentHost for ClientPlacement {
             session,
             Path::new(project.ok_or_else(outside_project)?),
         )
+        .await
     }
 
     fn resolve_prompt(
@@ -531,16 +579,49 @@ fn outside_project() -> AppError {
     AppError::PathNotAccessible("Address is outside the served project".into())
 }
 
-fn authorize_session(
+fn attributed_project(
+    placement: &ProjectPlacement,
+    key: &SessionKey,
+) -> Result<Option<PathBuf>, AppError> {
+    let host = placement.identity();
+    session_origin_project(host, key)?
+        .map(|id| {
+            svode_core::project::registry::resolve_id(host.config_dir(), &id)
+                .map_err(AppError::from)
+                .and_then(|entry| {
+                    PathBuf::from(entry.path)
+                        .canonicalize()
+                        .map_err(AppError::from)
+                })
+        })
+        .transpose()
+}
+
+async fn authorize_session(
     placement: &ProjectPlacement,
     key: &SessionKey,
     project: &Path,
 ) -> Result<(), AppError> {
     let cwd = placement.agents().runtime().session_workdir(key)?;
-    if placement.projects().project_for_path(&cwd).as_deref() != Some(project) {
-        return Err(AgentRuntimeError::SessionNotFound.into());
-    }
-    Ok(())
+    let placement = placement.clone();
+    let key = key.clone();
+    let project = project.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let authorized = match attributed_project(&placement, &key)? {
+            Some(origin) => origin == project,
+            // Before the first prompt (draft) there is no durable origin.
+            // The explicitly addressed, served project can contain this cwd.
+            None => cwd
+                .canonicalize()
+                .is_ok_and(|cwd| cwd.starts_with(&project)),
+        };
+        if !authorized || !placement.serves(&project) {
+            return Err(AgentRuntimeError::SessionNotFound.into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| AppError::General(error.to_string()))?
 }
 
 impl ChannelStreamProvider for ProjectPlacement {
@@ -564,7 +645,7 @@ impl ChannelStreamProvider for ProjectPlacement {
                 serde_json::from_str(object).map_err(|_| RuntimeError::InvalidParameters {
                     message: "Invalid session stream identifier".into(),
                 })?;
-            authorize_session(self, &session, project)?;
+            authorize_session(self, &session, project).await?;
             let subscription = self
                 .agents()
                 .runtime()

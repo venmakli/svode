@@ -8,6 +8,7 @@ import {
   subscribeManagedTerminalExit,
 } from "@/features/terminal/session-surface";
 import { getNativeErrorMessage } from "@/platform/native/errors";
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import {
   hotStatusAgentSessions,
   listAgentSessions,
@@ -72,6 +73,28 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
       agentSessionCatalog,
       browserRefreshEnvironment,
     );
+  }, [projectPath]);
+
+  // A restored channel invalidates the host projection independently of
+  // foreground visibility and the normal catalogue polling cadence.
+  useEffect(() => {
+    if (!projectPath) return;
+    let disposed = false;
+    let release: (() => void) | undefined;
+    void listenRuntimeSpaceRefresh(projectPath, () => {
+      if (!disposed && agentSessionCatalog.getState().projectPath === projectPath) {
+        void agentSessionCatalog.getState().load();
+      }
+    }).then((stop) => {
+      if (disposed) stop();
+      else release = stop;
+    }).catch((error: unknown) => {
+      if (!disposed) console.warn("Failed to follow runtime session refresh:", error);
+    });
+    return () => {
+      disposed = true;
+      release?.();
+    };
   }, [projectPath]);
 
   // Two full lists in a row that confirm a session is gone remove it from

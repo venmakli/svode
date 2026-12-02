@@ -16,6 +16,7 @@ import {
   type ComposerFocusRequest,
 } from "../hooks/use-composer-focus";
 import { useAgentSessionCatalog } from "../../hooks/use-agent-session-catalog";
+import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { useSessionActivity } from "../hooks/use-session-activity";
 import { useSessionSettings } from "../hooks/use-session-settings";
 import { useSessionComposer } from "../hooks/use-session-composer";
@@ -93,6 +94,8 @@ export function SessionChat({
   onStateChange?: (state: ChatSessionState | null) => void;
 }) {
   const { snapshot, error, activity } = useSessionActivity(session, epoch);
+  const runtime = useSessionRuntime();
+  const available = runtime.available && !error;
   // A replay carries no turn outcomes: the catalogue status tells whether
   // the last turn failed (DF-226 R3).
   const status = useAgentSessionCatalog(
@@ -106,6 +109,7 @@ export function SessionChat({
     activity,
     continuation?.attach,
     continuation?.sessionValues?.values,
+    available,
   );
   const settings = useSessionSettings(session);
   // When the request card replaces the field, or the field comes back,
@@ -155,7 +159,7 @@ export function SessionChat({
   if (!snapshot) {
     return error ? (
       <ChatDropSurface refusal={m.sessions_chat_unavailable()}>
-        <ChatUnavailable />
+        <ChatUnavailable retry={runtime.available ? () => activity?.refresh() : undefined} />
       </ChatDropSurface>
     ) : (
       <ChatDropSurface refusal={m.sessions_chat_history_loading()}>
@@ -168,7 +172,7 @@ export function SessionChat({
   }
 
   const pending = snapshot.pending;
-  const canSend = canSendToSession(
+  const canSend = available && canSendToSession(
     snapshot,
     read && !externalWriter && !continuation.attaching,
   );
@@ -184,9 +188,9 @@ export function SessionChat({
   const shownSettings = planning
     ? plannedSettings(snapshot.settings, composer.plan)
     : snapshot.settings;
-  const canChange = planning
+  const canChange = available && (planning
     ? !composer.sending && !continuation.attaching
-    : snapshot.writer === "acp" && snapshot.connection !== "closed";
+    : snapshot.writer === "acp" && snapshot.connection !== "closed");
   const changing = planning ? null : settings.changing;
   const mode = sessionControls(shownSettings).mode;
   const changeSetting = (value: AgentSettingValueDto) => {
@@ -246,7 +250,17 @@ export function SessionChat({
           continuation.refusal.outcome !== "setting_refused" && (
             <ContinueRefusalLine refusal={continuation.refusal} />
           )}
-        {composer.confirmation && read && !pending && (
+        {!available && (
+          <p className="text-xs text-muted-foreground">
+            {runtime.supported ? m.runtime_error_connection_unavailable() : m.runtime_error_capability_unavailable()}
+            {Boolean(error) && runtime.available && (
+              <Button className="ms-2" size="xs" variant="outline" onClick={() => activity?.refresh(true)}>
+                {m.sessions_chat_agent_retry()}
+              </Button>
+            )}
+          </p>
+        )}
+        {available && composer.confirmation && read && !pending && (
           <AttachConfirmation
             onConfirm={() => void composer.confirmSend()}
             onCancel={composer.cancelConfirmation}
@@ -258,6 +272,7 @@ export function SessionChat({
           </p>
         )}
         {pending ? (
+          <fieldset disabled={!available} className="m-0 min-w-0 border-0 p-0">
           <PendingCard
             session={session}
             pending={pending}
@@ -268,8 +283,9 @@ export function SessionChat({
             onAnswer={(answer) => void composer.answer(pending.id, answer)}
             onStop={composer.stop}
           />
+          </fieldset>
         ) : externalWriter ? (
-          <ExternalWriter continuation={continuation} />
+          <ExternalWriter continuation={continuation} available={available} />
         ) : (
           <div>
             {planRefusal && (
@@ -286,6 +302,7 @@ export function SessionChat({
               onStop={composer.stop}
               running={composer.running}
               cancelling={composer.cancelling}
+              canStop={available}
               sending={composer.sending || Boolean(continuation?.attaching)}
               canSend={canSend}
               placeholder={m.sessions_chat_placeholder_continue()}
@@ -455,8 +472,10 @@ function AttachConfirmation({
  */
 function ExternalWriter({
   continuation: { refresh, refreshing, onCopyResumeCommand },
+  available,
 }: {
   continuation: ChatContinuation;
+  available: boolean;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm">
@@ -464,7 +483,7 @@ function ExternalWriter({
         <p>{m.sessions_chat_external_writer()}</p>
         <p className="text-xs text-muted-foreground">{m.sessions_chat_snapshot()}</p>
       </div>
-      <Button size="sm" variant="outline" disabled={refreshing} onClick={refresh}>
+      <Button size="sm" variant="outline" disabled={refreshing || !available} onClick={refresh}>
         <RotateCw data-icon="inline-start" />
         {refreshing
           ? m.sessions_chat_snapshot_refreshing()
@@ -497,10 +516,11 @@ function ContinueRefusalLine({
   return <p className="text-xs break-words text-destructive">{text}</p>;
 }
 
-function ChatUnavailable() {
+function ChatUnavailable({ retry }: { retry?: () => void }) {
   return (
-    <div className="flex h-full items-center justify-center px-6 text-sm text-muted-foreground">
+    <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-sm text-muted-foreground">
       {m.sessions_chat_unavailable()}
+      {retry && <Button size="sm" variant="outline" onClick={retry}>{m.sessions_chat_agent_retry()}</Button>}
     </div>
   );
 }

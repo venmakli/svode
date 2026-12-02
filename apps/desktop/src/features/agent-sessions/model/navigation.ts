@@ -3,6 +3,7 @@ import {
   type NavigationItem,
   type NavigationKey,
 } from "@/features/navigation";
+import { isRemoteCopyKey, remoteRelatedId } from "@/platform/runtime/copy-address";
 import type { AgentSessionsListResult } from "../api";
 import { isPendingSessionId } from "./pending";
 import { agentSessionHasId } from "./target";
@@ -88,13 +89,24 @@ export function confirmedMissingAgentSessionKeys(
   );
   return keys.filter((key) => {
     if (key.kind === "session") {
-      const source = key.sessionId.slice(0, key.sessionId.indexOf(":"));
+      const raw = isRemoteCopyKey(result.projectPath)
+        ? remoteRelatedId(
+            key.sessionId, result.projectPath,
+            `catalog-session:${result.owner?.participantId}`,
+          )
+        : isRemoteCopyKey(key.sessionId) ? null : key.sessionId;
+      if (raw === null) return false;
+      const source = raw.slice(0, raw.indexOf(":"));
       return (
         sourceRead.get(source) === true &&
         !result.sessions.some((session) => addressesSession(key, session))
       );
     }
     if (key.kind === "sessionLaunch") {
+      if (isRemoteCopyKey(result.projectPath)) {
+        if (remoteRelatedId(key.launchId, result.projectPath,
+          `session-launch:${result.owner?.participantId}`) === null) return false;
+      } else if (isRemoteCopyKey(key.launchId)) return false;
       return (
         everySourceRead &&
         !result.sessions.some((session) => session.launchId === key.launchId)

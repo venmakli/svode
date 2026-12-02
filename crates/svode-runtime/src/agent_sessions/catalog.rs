@@ -64,6 +64,11 @@ pub enum AgentSessionsCacheMode {
 #[serde(rename_all = "camelCase")]
 pub struct AgentSession {
     pub id: String,
+    /// The provider store is personal to this machine and participant.
+    /// Older on-disk catalogue snapshots predate row ownership; the host
+    /// supplies it on every outward projection, not from the cached row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<super::CatalogOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<String>,
     pub source: AgentId,
@@ -196,6 +201,8 @@ pub struct AgentSessionScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionsListResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<super::CatalogOwner>,
     pub status: AgentSessionsListStatus,
     pub generated_at: String,
     pub project_path: String,
@@ -227,6 +234,8 @@ pub struct AgentSessionsCacheReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionsHotStatusResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<super::CatalogOwner>,
     pub generated_at: String,
     pub project_path: String,
     pub sessions: Vec<AgentSession>,

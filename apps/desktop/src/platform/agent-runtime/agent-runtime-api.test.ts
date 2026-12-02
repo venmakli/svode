@@ -116,3 +116,42 @@ test("session activity opens and releases an ordered stream through runtime IPC"
     dom.window.close();
   }
 });
+
+test("a nested remote session key carries the copy lifetime and a retired stream drops late messages", async () => {
+  const { setActiveCopySession } = await import("@/platform/runtime/copy-address");
+  const dom = new JSDOM("", { url: "http://localhost/" });
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", { configurable: true, value: dom.window });
+  setActiveCopySession(71);
+  const session: AgentSessionKeyDto = {
+    agent: "codex", namespace: "native",
+    sessionId: 'svode-remote:["machine","project","runtime-session:owner","same"]',
+  };
+  const received: AgentActivityMessageDto[] = [];
+  let deliver: (message: AgentActivityMessageDto) => void = () => {};
+  mockNativeIpc((command, args) => {
+    expect(command).toBe("runtime_request");
+    const { request, channel, copySession } = args as {
+      request: { operation: string; params: Record<string, unknown> };
+      channel: { id: number }; copySession: number;
+    };
+    expect(copySession).toBe(71);
+    expect(request.params).toEqual({ session });
+    const { runCallback } = (window as unknown as {
+      __TAURI_INTERNALS__: { runCallback(id: number, data: unknown): void };
+    }).__TAURI_INTERNALS__;
+    deliver = (message) => runCallback(channel.id, { index: 0, message });
+    return 1;
+  }, { rawRuntimeRequests: true });
+  try {
+    await subscribeAgentSession(session, (message) => received.push(message));
+    setActiveCopySession(72);
+    deliver({ type: "unavailable" });
+    expect(received).toEqual([]);
+  } finally {
+    setActiveCopySession(undefined);
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", { configurable: true, value: previousWindow });
+    dom.window.close();
+  }
+});

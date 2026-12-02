@@ -53,6 +53,11 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
       selector ? selector(spaceState) : spaceState,
   }));
 
+  const runtime = { remote: false, connected: true, supported: true, available: true };
+  mock.module("@/features/agent-sessions/hooks/use-session-runtime", () => ({
+    useSessionRuntime: () => runtime,
+  }));
+
   const key: AgentSessionKeyDto = {
     agent: "codex",
     namespace: "native",
@@ -177,6 +182,8 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   );
   const { keepLayerOpenOnEscape } = await import("@/shared/lib/escape-key");
   const { NewSessionDraft } = await import("./new-session-draft");
+  const { useDefaultAgent } = await import("../hooks/use-default-agent");
+  const { setActiveCopySession } = await import("@/platform/runtime/copy-address");
   const { AgentModelButton } = await import("./agent-button");
   const { AgentSessionDraftMainSurface } = await import(
     "../../ui/session-main-surface"
@@ -196,6 +203,8 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   function controlsTest(name: string, fn: () => Promise<void>) {
     test(name, async () => {
       calls.length = 0;
+      setActiveCopySession(undefined);
+      Object.assign(runtime, { remote: false, connected: true, supported: true, available: true });
       channels.clear();
       settingAnswer = () => null;
       snapshotFor = (session) => snapshot(session);
@@ -272,6 +281,38 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   function writeDraft(text: string) {
     writeComposerDraft(sessionDraftKey("codex:s1"), { parts: [{ type: "text", text }] });
   }
+
+  controlsTest("a failed default-agent read on a newly opened copy never reuses the first machine's default", async () => {
+    function Probe() {
+      const value = useDefaultAgent();
+      return <output>{value.loaded ? value.value?.agent ?? "none" : "loading"}</output>;
+    }
+    Object.assign(runtime, { remote: true });
+    setActiveCopySession(901);
+    defaultAgentAnswer = () => ({ agent: "codex", settings: [] });
+    const root = await mount(<Probe />);
+    expect(document.querySelector("output")?.textContent).toBe("codex");
+    setActiveCopySession(902);
+    defaultAgentAnswer = () => { throw new Error("second host unavailable"); };
+    await show(root, <Probe />);
+    expect(document.querySelector("output")?.textContent).toBe("none");
+  });
+
+  controlsTest("a disconnected remote chat keeps the draft and disables send and stop", async () => {
+    Object.assign(runtime, { remote: true, connected: false, available: false });
+    writeDraft("Keep while unavailable");
+    const root = await mount(existingChat());
+    expect(field().textContent).toContain("Keep while unavailable");
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(true);
+    expect(document.body.textContent).toContain(m.runtime_error_connection_unavailable());
+    expect(calls.some(({ command }) => command === "agent_runtime_prompt")).toBe(false);
+    Object.assign(runtime, { connected: true, available: true });
+    await show(root, existingChat());
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(false);
+    Object.assign(runtime, { connected: false, available: false });
+    await show(root, existingChat());
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(true);
+  });
 
   controlsTest("↑ sends once to A after navigating to B, keeping B's draft and focus", async () => {
     writeComposerDraft(sessionDraftKey("codex:s1"), {

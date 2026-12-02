@@ -22,7 +22,8 @@ import {
   InlineComboboxItem,
 } from "@/components/ui/inline-combobox";
 import { InputGroupButton } from "@/components/ui/input-group";
-import { useSpace } from "@/features/space";
+import { getSpaceSnapshot, useSpace } from "@/features/space";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   pickDiskFiles,
   readClipboardFilePaths,
@@ -207,6 +208,7 @@ export function AttachMenu({
   disabled: boolean;
   commands: boolean;
 }) {
+  const remote = useSpace((state) => isRemoteCopyKey(state.activeRootPath));
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -226,6 +228,7 @@ export function AttachMenu({
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
         <DropdownMenuItem
+          disabled={remote}
           onSelect={() => {
             void pickDiskFiles().then((attachments) => {
               const caret = editor.selection;
@@ -278,6 +281,10 @@ export function pasteAttachments(
     });
   if (!data.types.includes("Files") && linked.length === 0) return;
   event.preventDefault();
+  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) {
+    toast.error(m.runtime_error_remote_surface_unavailable());
+    return;
+  }
   const images = Array.from(data.files).filter((file) =>
     file.type.startsWith("image/"),
   );

@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::copy_address::related_key;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use svode_runtime::channel::{ClientClass, ClientHello, SUPPORTED_GENERATIONS, SignalNotification};
@@ -18,6 +19,8 @@ struct ServedCopy {
     address: ProjectAddress,
     root: PathBuf,
     instance: Mutex<String>,
+    participant: Mutex<String>,
+    agent_caps: AtomicBool,
     collection_caps: AtomicBool,
     structure_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
@@ -37,6 +40,8 @@ impl ServedCopy {
             .unwrap(),
             root: root.to_owned(),
             instance: Mutex::new(test_id()),
+            participant: Mutex::new(test_id()),
+            agent_caps: AtomicBool::new(false),
             collection_caps: AtomicBool::new(false),
             structure_caps: AtomicBool::new(false),
             created: Mutex::new(None),
@@ -85,13 +90,17 @@ impl ServedCopy {
         if self.structure_caps.load(Ordering::Relaxed) {
             capabilities.extend([Capability::Spaces, Capability::Index]);
         }
+        if self.agent_caps.load(Ordering::Relaxed) {
+            capabilities.push(Capability::AgentSessions);
+        }
+        let participant = self.participant.lock().unwrap().clone();
         let welcome = json!({
             "type": "welcome", "generation": 1, "build": "test",
             "machine": { "id": self.address.machine_id, "name": "Copy" },
             "instanceId": instance_id,
             "capabilities": capabilities,
             "projection": "interface",
-            "caller": {"participantId": test_id(), "deviceId": test_id()}
+            "caller": {"participantId": participant, "deviceId": test_id()}
         });
         assert!(send(&mut channel, welcome).await);
         while let Ok(Some(Frame::Json(request))) = read_frame(&mut channel).await {
@@ -99,7 +108,9 @@ impl ServedCopy {
                 continue;
             }
             let address = &request["address"];
-            assert_eq!(address["project"], json!(self.address));
+            if address["scope"] != "host" {
+                assert_eq!(address["project"], json!(self.address));
+            }
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
             if (operation == "create_page" || operation == "create_template")
@@ -126,6 +137,76 @@ impl ServedCopy {
                     json!({ "status": "completed", "value": value })
                 }
                 "interest" | "watch_space" => Value::Null,
+                "agent_sessions_list"
+                | "agent_sessions_list_saved"
+                | "agent_sessions_refresh"
+                | "agent_sessions_hot_status" => {
+                    if operation == "agent_sessions_hot_status" {
+                        assert_eq!(params["sessionIds"], json!(["fixture:acp:same"]));
+                    }
+                    json!({"projectPath": self.root, "owner": {"machineId": self.address.machine_id, "participantId": participant},
+                        "sessions": [{
+                            "id": "fixture:acp:same", "aliasIds": ["fixture:acp:alias"], "launchId": "same-launch",
+                            "source": "fixture", "sourceSessionId": "same",
+                            "projectId": self.address.project_id, "projectPath": self.root, "spaceId": "same/child:space",
+                            "spacePath": self.root.join("host-child"), "cwd": self.root.join("host-child"),
+                            "runtime": {"acpSession": {"agent": "fixture", "namespace": "acp", "sessionId": "same"}, "live": true},
+                            "status": {"state": "running", "source": "svode_runtime", "confidence": "exact"},
+                            "capabilities": {"canResume": true, "canOpenInChat": true},
+                            "resumeCommand": {"cwd": self.root, "display": "fixture resume same"}
+                    }]})
+                }
+                "agent_runtime_hold_draft" => {
+                    assert_eq!(address["spaceId"], "same/child:space");
+                    json!({"hold": 12, "session": {"agent": "fixture", "namespace": "acp", "sessionId": "same"},
+                        "check": {"state": "ready"}, "keepsValuesUntilSend": false})
+                }
+                "agent_runtime_start_session" => {
+                    assert_eq!(address["spaceId"], "same/child:space");
+                    assert_eq!(params["hold"], 12);
+                    assert_eq!(params["prompt"][0]["path"], "host-child/Plan.md");
+                    json!({"outcome": "started", "sessionId": "fixture:acp:same", "turnId": "same-turn",
+                        "session": {"agent": "fixture", "namespace": "acp", "sessionId": "same"}})
+                }
+                "agent_runtime_open_session" => {
+                    assert!(matches!(
+                        params["sessionId"].as_str(),
+                        Some("fixture:acp:same" | "fixture:acp:alias")
+                    ));
+                    json!({"outcome": "opened", "session": {"agent": "fixture", "namespace": "acp", "sessionId": "same"}})
+                }
+                "agent_runtime_prompt"
+                | "agent_runtime_detail"
+                | "agent_runtime_media"
+                | "agent_runtime_answer"
+                | "agent_runtime_cancel"
+                | "agent_runtime_set_setting"
+                | "agent_runtime_release_session" => {
+                    assert_eq!(params["session"]["sessionId"], "same");
+                    match operation.as_str().unwrap() {
+                        "agent_runtime_prompt" => json!("turn2"),
+                        "agent_runtime_detail" => json!({"outcome": "available", "blocks": [{
+                            "type": "diff", "path": self.root.join("host-child/Plan.md"), "oldText": "a", "newText": "b"
+                        }]}),
+                        "agent_runtime_media" => {
+                            json!({"outcome": "available", "mimeType": "image/png", "data": "AA=="})
+                        }
+                        "agent_runtime_answer" => json!({"outcome": "applied"}),
+                        _ => Value::Null,
+                    }
+                }
+                "agent_sessions_hold_catalog" => json!(3),
+                "agent_sessions_raise_catalog" => Value::Null,
+                "agent_sessions_release_catalog" => {
+                    assert_eq!(params["hold"], 3);
+                    Value::Null
+                }
+                "agent_runtime_release_draft" => {
+                    assert_eq!(params["hold"], 12);
+                    Value::Null
+                }
+                "agent_runtime_check" => json!({"state": "ready"}),
+                "agent_runtime_last_declarations" => json!([]),
                 "list_spaces" => json!([{
                     "id": "same/child:space",
                     "name": "Notes",
@@ -882,4 +963,196 @@ async fn structure_and_index_issued_keys_translate_without_using_client_disk() {
     ));
     assert!(!a.root.exists());
     assert!(!b.root.exists());
+}
+
+#[tokio::test]
+async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(&dir.path().join("host-one"), "left", "left");
+    let right = ServedCopy::new(&dir.path().join("host-two"), "right", "right");
+    left.agent_caps.store(true, Ordering::Relaxed);
+    right.agent_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let left_key = routes.prepare_copy(left.address.clone(), left.connector());
+    let right_key = routes.prepare_copy(right.address.clone(), right.connector());
+    let left_route = choose(&routes, &left_key).await;
+    let left_child = child_key(&routes, &left_key).await;
+    let hold = call(&left_route, "agent_sessions_hold_catalog", json!({})).await;
+    call(&left_route, "agent_sessions_raise_catalog", json!({})).await;
+    for op in [
+        "agent_sessions_list",
+        "agent_sessions_list_saved",
+        "agent_sessions_refresh",
+    ] {
+        let listed = call(&left_route, op, json!({"projectPath": left_key})).await;
+        assert_eq!(listed["projectPath"], left_key);
+        let row = &listed["sessions"][0];
+        assert_eq!(row["owner"], listed["owner"]);
+        assert_eq!(row["spaceId"], left_child);
+        assert_eq!(row["spacePath"], left_child);
+        assert_eq!(row["cwd"], left_child);
+        assert_eq!(row["capabilities"]["canResume"], false);
+        assert_eq!(row["capabilities"]["canOpenInChat"], true);
+        assert!(row["resumeCommand"].is_null());
+        assert_eq!(
+            row["runtime"]["acpSession"]["sessionId"],
+            related_key(
+                &left.address,
+                &format!("runtime-session:{}", left.participant.lock().unwrap()),
+                "same"
+            )
+        );
+    }
+    call(
+        &left_route,
+        "agent_runtime_check",
+        json!({"agent":"fixture"}),
+    )
+    .await;
+    call(
+        &left_route,
+        "agent_runtime_last_declarations",
+        json!({"agent":"fixture"}),
+    )
+    .await;
+    let draft = call(
+        &left_route,
+        "agent_runtime_hold_draft",
+        json!({"agent":"fixture","cwd":left_child}),
+    )
+    .await;
+    let started = call(&left_route, "agent_runtime_start_session", json!({"agent":"fixture","cwd":left_child,
+        "hold":draft["hold"], "settings":[], "prompt":[{"type":"file","path":format!("{left_child}/Plan.md"),"name":"Plan.md"}]})).await;
+    let listed = call(
+        &left_route,
+        "agent_sessions_list",
+        json!({"projectPath":left_key}),
+    )
+    .await;
+    let row = &listed["sessions"][0];
+    assert_eq!(started["sessionId"], row["id"]);
+    assert_eq!(started["session"], row["runtime"]["acpSession"]);
+    let hot = call(
+        &left_route,
+        "agent_sessions_hot_status",
+        json!({"projectPath":left_key, "sessionIds":[row["id"]]}),
+    )
+    .await;
+    assert_eq!(hot["sessions"][0]["id"], row["id"]);
+    let opened = call(&left_route, "agent_runtime_open_session", json!({"projectPath":left_key, "sessionId":row["aliasIds"][0],"intent":"read","settings":[]})).await;
+    assert_eq!(opened["session"], started["session"]);
+    let session = &started["session"];
+    call(
+        &left_route,
+        "agent_runtime_prompt",
+        json!({"session":session,"prompt":[{"type":"text","text":"Continue"}]}),
+    )
+    .await;
+    let detail = call(
+        &left_route,
+        "agent_runtime_detail",
+        json!({"session":session,"itemId":"same-item"}),
+    )
+    .await;
+    assert_eq!(detail["blocks"][0]["path"], format!("{left_child}/Plan.md"));
+    assert_eq!(
+        call(
+            &left_route,
+            "agent_runtime_media",
+            json!({"session":session,"itemId":"same-item","segmentId":"same-segment"})
+        )
+        .await["data"],
+        "AA=="
+    );
+    call(&left_route, "agent_runtime_answer", json!({"session":session,"interaction":"one","answer":{"type":"option","optionId":"allow"}})).await;
+    call(
+        &left_route,
+        "agent_runtime_set_setting",
+        json!({"session":session,"value":{"setting":"mode","value":"default"}}),
+    )
+    .await;
+    call(
+        &left_route,
+        "agent_runtime_cancel",
+        json!({"session":session}),
+    )
+    .await;
+    call(
+        &left_route,
+        "agent_runtime_release_session",
+        json!({"session":session}),
+    )
+    .await;
+    call(
+        &left_route,
+        "agent_runtime_release_draft",
+        json!({"hold":draft["hold"]}),
+    )
+    .await;
+    call(
+        &left_route,
+        "agent_sessions_release_catalog",
+        json!({"hold":hold}),
+    )
+    .await;
+
+    let stale_draft = call(
+        &left_route,
+        "agent_runtime_hold_draft",
+        json!({"agent":"fixture","cwd":left_child}),
+    )
+    .await;
+    left_route.connect(None).await.unwrap().disconnect();
+    // A connection-local draft hold cannot silently turn into a fresh
+    // start after reconnect; the user has to obtain a new draft.
+    assert!(matches!(
+        left_route
+            .call(
+                "agent_runtime_start_session",
+                json!({
+                    "agent":"fixture", "cwd":left_child, "settings":[], "hold":stale_draft["hold"],
+                    "prompt":[{"type":"text","text":"must not send"}]
+                }),
+                None
+            )
+            .await,
+        Err(RuntimeError::RuntimeUnavailable)
+    ));
+
+    let right_route = choose(&routes, &right_key).await;
+    let other = call(
+        &right_route,
+        "agent_sessions_list",
+        json!({"projectPath":right_key}),
+    )
+    .await;
+    assert_ne!(other["sessions"][0]["id"], row["id"]);
+    assert_ne!(
+        other["sessions"][0]["runtime"]["acpSession"],
+        session.clone()
+    );
+    assert!(matches!(
+        right_route
+            .call("agent_runtime_cancel", json!({"session":session}), None)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(
+        right_route
+            .call(
+                "agent_runtime_open_session",
+                json!({"projectPath":right_key,
+        "sessionId":row["id"], "intent":"read","settings":[]}),
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    // Reconnect to the same machine but a different participant must not reuse
+    // the previous participant's scoped IDs or stale activity.
+    let before = right_route.connect(None).await.unwrap();
+    before.disconnect();
+    *right.participant.lock().unwrap() = test_id();
+    assert!(right_route.connect(None).await.is_err());
+    right_route.close();
 }

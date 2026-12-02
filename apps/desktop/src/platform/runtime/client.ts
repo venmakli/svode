@@ -51,9 +51,7 @@ export function openRuntimeStream<TResult, TMessage>(
   onMessage: (message: TMessage) => void,
   connectionId?: number,
 ): Promise<TResult> {
-  const copySession = Object.values(params).some(
-    (value) => typeof value === "string" && isRemoteCopyKey(value),
-  )
+  const copySession = addressesActiveCopy(operation, params)
     ? getActiveCopySession()
     : undefined;
   const channel = new NativeChannel<TMessage>((message) => {
@@ -82,21 +80,9 @@ async function invokeRuntimeCall<T>(
   params: Record<string, unknown>,
   transport: Record<string, unknown>,
 ): Promise<T> {
-  const copySession =
-    operation !== "open_project" &&
-    (operation.startsWith("agent_setup_") ||
-      operation.startsWith("agent_default_") ||
-      operation.startsWith("agent_custom_") ||
-      operation === "agent_adapters_list_identities" ||
-      operation === "agent_runtime_check" ||
-      operation.startsWith("agent_context_") ||
-      operation.startsWith("agent_actors_") ||
-      operation.startsWith("mcp_") ||
-      Object.values(params).some(
-        (value) => typeof value === "string" && isRemoteCopyKey(value),
-      ))
-      ? getActiveCopySession()
-      : undefined;
+  const copySession = addressesActiveCopy(operation, params)
+    ? getActiveCopySession()
+    : undefined;
   return invokeRuntimeRequest<T>(
     { type: "call", operation, params },
     transport,
@@ -200,4 +186,26 @@ async function invokeRuntimeRequest<T>(
     }
     throw error;
   }
+}
+
+function addressesActiveCopy(
+  operation: string,
+  params: Record<string, unknown>,
+): boolean {
+  // Passive Home reads name a saved copy independently of this window.
+  if (operation === "open_project" || operation === "agent_sessions_list_saved") return false;
+  return (
+    operation.startsWith("agent_setup_") ||
+    operation.startsWith("agent_default_") ||
+    operation.startsWith("agent_custom_") ||
+    operation === "agent_adapters_list_identities" ||
+    operation.startsWith("agent_runtime_") ||
+    operation.startsWith("agent_sessions_") ||
+    operation.startsWith("agent_context_") ||
+    operation.startsWith("agent_actors_") ||
+    operation.startsWith("mcp_") ||
+    Object.values(params).some(
+      (value) => typeof value === "string" && isRemoteCopyKey(value),
+    )
+  );
 }

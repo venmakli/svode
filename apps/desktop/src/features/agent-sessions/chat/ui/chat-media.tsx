@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import {
   File,
@@ -337,10 +338,10 @@ function FileCard({
   session: AgentSessionKeyDto | null;
   media: ChatMedia;
 }) {
-  if (media.path) {
+  if (media.path && !isRemoteCopyKey(media.path)) {
     return <PathFileCard session={session} media={media} path={media.path} />;
   }
-  return <FileCardView session={session} media={media} missing={false} />;
+  return <FileCardView session={session} media={media} missing={Boolean(media.path && !media.data)} />;
 }
 
 function PathFileCard({
@@ -441,8 +442,8 @@ function MediaStatus({
           : name;
   // A file too large to show opens in its app; an unreadable media too.
   const action =
-    (view.state === "too_large" && media.path) ||
-    (view.state === "error" && (media.path || media.data)) ? (
+    (view.state === "too_large" && media.path && !isRemoteCopyKey(media.path)) ||
+    (view.state === "error" && ((media.path && !isRemoteCopyKey(media.path)) || media.data)) ? (
       <Button
         type="button"
         variant="outline"

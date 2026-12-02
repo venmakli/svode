@@ -175,6 +175,7 @@ pub(super) struct ConnectionState {
     phase: ConnectionPhase,
     machine_name: Option<String>,
     diagnostic: Option<String>,
+    pub(super) capabilities: Vec<svode_runtime::Capability>,
 }
 
 impl RemoteProject {

@@ -330,7 +330,9 @@ export type AgentSessionDeltaDto = { seq: number } & (
 /** The snapshot first, then the deltas after it in seq order. */
 export type AgentActivityMessageDto =
   | { type: "snapshot"; value: AgentSessionSnapshotDto }
-  | { type: "delta"; value: AgentSessionDeltaDto };
+  | { type: "delta"; value: AgentSessionDeltaDto }
+  /** The Desktop relay could not restore delivery. Not an agent status change. */
+  | { type: "unavailable" };
 
 export type AgentDetailBlockDto =
   | { type: "text"; text: string }

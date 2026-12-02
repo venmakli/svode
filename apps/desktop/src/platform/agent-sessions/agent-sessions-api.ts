@@ -41,7 +41,14 @@ export interface AgentSessionCapabilities {
   continuesInIde?: boolean;
 }
 
+export interface AgentSessionOwner {
+  machineId: string;
+  participantId: string;
+}
+
 export interface AgentSession {
+  /** Identity of the provider store; absent only in legacy/local pending rows. */
+  owner?: AgentSessionOwner;
   id: string;
   launchId?: string;
   source: AgentSessionSource;
@@ -60,6 +67,9 @@ export interface AgentSession {
   spacePath?: string;
   scopeConfidence: AgentSessionScopeConfidence;
   cwd?: string;
+  /** Host path for display only, never an operation address. */
+  cwdLabel?: string;
+  machineName?: string;
   startedAt?: string;
   lastActivityAt: string;
   waitingSince?: string;
@@ -85,6 +95,7 @@ export type AgentSessionSourceReportStatus =
 export type AgentSessionDiagnosticSeverity = "info" | "warning";
 
 export interface AgentSessionsListResult {
+  owner?: AgentSessionOwner;
   status: AgentSessionsListStatus;
   generatedAt: string;
   projectPath: string;
@@ -110,6 +121,7 @@ export interface AgentSessionsCacheState {
 }
 
 export interface AgentSessionsHotStatusResult {
+  owner?: AgentSessionOwner;
   generatedAt: string;
   projectPath: string;
   sessions: AgentSession[];

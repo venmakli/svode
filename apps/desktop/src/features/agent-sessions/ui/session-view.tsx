@@ -47,6 +47,7 @@ import {
   usePanelTerminal,
 } from "@/features/terminal/session-surface";
 import { getNativeErrorMessage } from "@/platform/native/errors";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   useAgentSessionCatalog,
   useAgentSessionScopes,
@@ -319,7 +320,7 @@ export function AgentSessionContent({
           className="min-h-0 flex-1 overflow-hidden"
         >
           <SessionCwdContext.Provider
-            value={view.session?.cwd ?? view.session?.spacePath ?? null}
+            value={view.session?.cwd ?? view.session?.spacePath ?? view.session?.projectPath ?? null}
           >
             <SessionBody
               view={view}
@@ -439,6 +440,16 @@ function SessionBody({
 }) {
   const session = view.session;
 
+  if (view.unavailable) {
+    return (
+      <Empty className="h-full border-0">
+        <EmptyHeader>
+          <EmptyTitle>{m.sessions_chat_unavailable()}</EmptyTitle>
+          <EmptyDescription>{m.runtime_error_connection_unavailable()}</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
+  }
   if (view.ptyId && panelTerminal.inPanel) {
     return (
       <Empty className="h-full border-0">
@@ -553,14 +564,18 @@ function SessionBody({
             <SquareTerminal />
           </EmptyMedia>
           <EmptyTitle>
-            {view.terminalFinished
-              ? m.sessions_terminal_finished_title()
-              : m.sessions_terminal_closed_title()}
+            {isRemoteCopyKey(session?.projectPath)
+              ? m.sessions_chat_unavailable()
+              : view.terminalFinished
+                ? m.sessions_terminal_finished_title()
+                : m.sessions_terminal_closed_title()}
           </EmptyTitle>
           <EmptyDescription>
-            {canContinue
-              ? m.sessions_continue_description()
-              : m.sessions_continue_unavailable_description()}
+            {isRemoteCopyKey(session?.projectPath)
+              ? m.runtime_error_remote_surface_unavailable()
+              : canContinue
+                ? m.sessions_continue_description()
+                : m.sessions_continue_unavailable_description()}
           </EmptyDescription>
         </EmptyHeader>
         {canContinue && (

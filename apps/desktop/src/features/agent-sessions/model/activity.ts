@@ -18,7 +18,7 @@ export type AgentActivityStep =
  */
 export function applyAgentActivityMessage(
   current: AgentSessionSnapshotDto | null,
-  message: AgentActivityMessageDto,
+  message: Exclude<AgentActivityMessageDto, { type: "unavailable" }>,
 ): AgentActivityStep {
   if (message.type === "snapshot") {
     return { kind: "state", state: message.value };

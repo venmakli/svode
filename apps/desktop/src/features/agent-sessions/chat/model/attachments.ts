@@ -196,15 +196,16 @@ const REPLAYED_LINK = /\[@([^\]\n]+)\]\((file:\/\/[^)\s]+)\)/g;
 export function messageParts(
   segments: AgentMessageSegmentDto[],
   text: string,
+  remote = false,
 ): MessagePart[] {
-  if (segments.length === 0) return textParts(text);
+  if (segments.length === 0) return textParts(text, remote);
   const parts: MessagePart[] = [];
   for (const segment of segments) {
     if (segment.type === "text") {
-      parts.push(...textParts(segment.text));
+      parts.push(...textParts(segment.text, remote));
       continue;
     }
-    const path = segment.uri ? fileUriToPath(segment.uri) : null;
+    const path = !remote && segment.uri ? fileUriToPath(segment.uri) : null;
     if (path) {
       parts.push({
         type: "attachment",
@@ -223,7 +224,10 @@ export function messageParts(
   return parts;
 }
 
-function textParts(text: string): MessagePart[] {
+function textParts(text: string, remote = false): MessagePart[] {
+  if (remote) {
+    return text ? [{ type: "text", text }] : [];
+  }
   const parts: MessagePart[] = [];
   let last = 0;
   for (const match of text.matchAll(REPLAYED_LINK)) {

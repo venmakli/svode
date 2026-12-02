@@ -15,9 +15,18 @@ use crate::identity::RuntimeHost;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct CatalogOwner {
+pub struct CatalogOwner {
     pub machine_id: uuid::Uuid,
     pub participant_id: uuid::Uuid,
+}
+
+impl CatalogOwner {
+    pub fn for_host(host: &RuntimeHost) -> Self {
+        Self {
+            machine_id: host.identity().machine.id,
+            participant_id: host.embedded_connection().identity().participant_id,
+        }
+    }
 }
 
 /// The local provider stores belong to the authenticated personal runtime.
@@ -31,11 +40,7 @@ pub(super) struct SessionOrigins {
 impl SessionOrigins {
     pub(super) fn for_host(host: &RuntimeHost) -> Self {
         let config_dir = host.config_dir().to_path_buf();
-        let caller = host.embedded_connection().identity();
-        let owner = CatalogOwner {
-            machine_id: host.identity().machine.id,
-            participant_id: caller.participant_id,
-        };
+        let owner = CatalogOwner::for_host(host);
         let store = SessionOriginStore::new(&config_dir, owner.machine_id, owner.participant_id);
         Self {
             config_dir,
@@ -171,4 +176,15 @@ fn scope_depth(scope: &AgentSessionScope) -> usize {
     Path::new(scope.space_path.as_deref().unwrap_or(&scope.project_path))
         .components()
         .count()
+}
+
+/// A managed session remains attributable to its original project even
+/// when the provider changes its working-directory spelling.
+pub fn session_origin_project(
+    host: &RuntimeHost,
+    session: &SessionKey,
+) -> Result<Option<String>, AppError> {
+    Ok(SessionOrigins::for_host(host)
+        .lookup(session)?
+        .map(|origin| origin.project_id))
 }

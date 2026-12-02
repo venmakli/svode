@@ -29,7 +29,6 @@ import {
 import { isNetworkPath } from "@/shared/lib/local-paths";
 
 export {
-  pathExists as attachmentExists,
   readClipboardFilePaths,
   savePastedImage,
 };
@@ -40,7 +39,15 @@ export type { PathKindDto as LocalPathKind };
  * link opens what it cannot read as well.
  */
 export async function localPathKind(path: string): Promise<PathKindDto | null> {
+  if (isRemoteCopyKey(path)) return null;
   return (await pathKind(path))?.kind ?? null;
+}
+
+export async function attachmentExists(path: string): Promise<boolean> {
+  const projectPath = getSpaceSnapshot().activeRootPath;
+  if (!isRemoteCopyKey(projectPath)) return isRemoteCopyKey(path) ? false : pathExists(path);
+  if (!isRemoteCopyKey(path) || !projectPath) return false;
+  return (await projectPathKind(projectPath, path)) !== null;
 }
 
 /**
@@ -73,6 +80,7 @@ export function homeFolder(): Promise<string | null> {
 
 /** Files the user picks on disk; nothing when the dialog is cancelled. */
 export async function pickDiskFiles(): Promise<Attachment[]> {
+  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) return [];
   const picked = await openDialog({ multiple: true, directory: false });
   if (!picked) return [];
   return (Array.isArray(picked) ? picked : [picked]).map((path) =>
@@ -149,6 +157,9 @@ export type DroppedAttachments =
 export async function droppedPathAttachments(
   paths: string[],
 ): Promise<DroppedAttachments> {
+  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) {
+    return { ok: false, unavailable: paths.map(fileName) };
+  }
   const kinds = await Promise.all(paths.map((path) => readableKind(path)));
   const unavailable = paths.filter((_, index) => kinds[index] === null);
   if (unavailable.length > 0) {
@@ -174,6 +185,10 @@ export async function droppedPathAttachments(
 export async function droppedResourceAttachment(
   resource: SvodeDraggedResource,
 ): Promise<DroppedAttachments> {
+  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath) &&
+      resource.projectPath !== getSpaceSnapshot().activeRootPath) {
+    return { ok: false, unavailable: [resource.title || resource.relativePath] };
+  }
   const title = resource.title || undefined;
   const name = title ?? fileName(resource.relativePath);
   const relative = resource.relativePath.split(/[\\/]/);
@@ -214,6 +229,7 @@ const IMAGE_PREVIEW_LIMIT = 10 * 1024 * 1024;
 
 /** A thumbnail of a local image within a size bound; null beyond it. */
 export async function readImagePreview(path: string): Promise<Blob | null> {
+  if (isRemoteCopyKey(path) || isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) return null;
   const source = await inspectManagedImportSource(path);
   if (source.sizeBytes > IMAGE_PREVIEW_LIMIT) return null;
   return readLocalFile(path);

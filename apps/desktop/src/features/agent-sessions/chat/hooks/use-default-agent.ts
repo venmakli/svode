@@ -1,81 +1,106 @@
 import { useEffect, useState } from "react";
+import { getActiveCopySession } from "@/platform/runtime/copy-address";
+import { RuntimeCopySupersededError } from "@/platform/runtime/client";
+import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { getDefaultAgent, setDefaultAgent } from "../api/chat";
 import type { DefaultAgent } from "../model/agents";
+import * as m from "@/paraglide/messages.js";
 
 export interface DefaultAgentState {
-  /** The device's default agent; null while none is chosen. */
   value: DefaultAgent | null;
-  /** It was read, or reading failed and counts as none. */
   loaded: boolean;
 }
 
-const listeners = new Set<(value: DefaultAgent | null) => void>();
-/** The value this window read or chose last. */
-let known: DefaultAgent | null = null;
-/** Counts choices, so a read that began before one does not undo it. */
-let revision = 0;
-let writes: Promise<unknown> = Promise.resolve();
-
-function publish(value: DefaultAgent | null) {
-  known = value;
-  for (const listener of listeners) listener(value);
+interface SourceState {
+  listeners: Set<(value: DefaultAgent | null) => void>;
+  known: DefaultAgent | null;
+  revision: number;
+  writes: Promise<unknown>;
 }
 
-/**
- * The default agent of this device (Stage 11 `03`): read anew by every
- * surface that shows it, as a new session draft once it opens, and
- * followed while a surface of this window chooses it.
- */
+const local: SourceState = {
+  listeners: new Set(), known: null, revision: 0, writes: Promise.resolve(),
+};
+const remote = new Map<number, SourceState>();
+function sourceFor(copy: number | undefined): SourceState {
+  if (copy === undefined) return local;
+  let source = remote.get(copy);
+  if (!source) {
+    source = { listeners: new Set(), known: null, revision: 0, writes: Promise.resolve() };
+    remote.set(copy, source);
+  }
+  return source;
+}
+
+function publish(source: SourceState, value: DefaultAgent | null) {
+  source.known = value;
+  for (const listener of source.listeners) listener(value);
+}
+
+/** The default belongs to the host currently addressed, not to the window. */
 export function useDefaultAgent(): DefaultAgentState {
-  const [state, setState] = useState<DefaultAgentState>({
-    value: null,
-    loaded: false,
+  const { connected } = useSessionRuntime();
+  const copy = getActiveCopySession();
+  const source = sourceFor(copy);
+  const [state, setState] = useState<{ source: SourceState; connected: boolean; value: DefaultAgent | null; loaded: boolean }>({
+    source, connected, value: null, loaded: false,
   });
+  // A different admission or loss of connection cannot reuse an earlier
+  // read as the next source's default.
+  if (state.source !== source || state.connected !== connected) {
+    setState({ source, connected, value: null, loaded: false });
+  }
   useEffect(() => {
+    if (!connected) return;
     let current = true;
     const listener = (value: DefaultAgent | null) =>
-      setState({ value, loaded: true });
-    listeners.add(listener);
-    const started = revision;
+      setState({ source, connected, value, loaded: true });
+    source.listeners.add(listener);
+    const started = source.revision;
     getDefaultAgent().then(
       (value) => {
-        if (!current) return;
-        if (started !== revision) return setState({ value: known, loaded: true });
-        known = value ?? null;
-        setState({ value: known, loaded: true });
+        if (!current || getActiveCopySession() !== copy) return;
+        if (started !== source.revision) return listener(source.known);
+        source.known = value ?? null;
+        listener(source.known);
       },
       (error: unknown) => {
         console.error("Failed to read the default agent:", error);
-        if (current) setState({ value: known, loaded: true });
+        if (current && getActiveCopySession() === copy) listener(source.known);
       },
     );
     return () => {
       current = false;
-      listeners.delete(listener);
+      source.listeners.delete(listener);
     };
-  }, []);
-  return state;
+  }, [copy, connected, source]);
+  return connected && state.connected === connected && state.source === source
+    ? { value: state.value, loaded: state.loaded }
+    : { value: null, loaded: false };
 }
 
-/** The default agent this window read or chose last. */
 export function knownDefaultAgent(): DefaultAgent | null {
-  return known;
+  return sourceFor(getActiveCopySession()).known;
 }
 
-/**
- * Chooses the device's default agent at once: surfaces of this window show
- * it before it is stored, and a failed write brings back the stored value
- * and rejects. Choices are stored in the order they were made.
- */
 export function chooseDefaultAgent(next: DefaultAgent | null): Promise<void> {
-  revision += 1;
-  publish(next);
-  const write = writes.then(() => setDefaultAgent(next));
-  writes = write.catch(() => {});
+  const copy = getActiveCopySession();
+  const source = sourceFor(copy);
+  source.revision += 1;
+  publish(source, next);
+  const write = source.writes.then(() => {
+    if (getActiveCopySession() !== copy) {
+      throw new RuntimeCopySupersededError(m.runtime_error_restarted());
+    }
+    return setDefaultAgent(next);
+  });
+  source.writes = write.catch(() => {});
   return write.catch(async (error: unknown) => {
-    const stored = await getDefaultAgent().catch(() => known);
-    revision += 1;
-    publish(stored ?? null);
+    if (getActiveCopySession() === copy) {
+      const stored = await getDefaultAgent().catch(() => source.known);
+      source.revision += 1;
+      publish(source, stored ?? null);
+    }
     throw error;
   });
 }

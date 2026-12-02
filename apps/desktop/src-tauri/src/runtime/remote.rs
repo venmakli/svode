@@ -37,6 +37,7 @@ use super::identity::EmbeddedHost;
 use copy::CopySource;
 
 mod activity;
+mod agent_projection;
 mod client;
 pub(crate) mod copy;
 mod signals;
@@ -313,6 +314,8 @@ struct Connected {
     drafts: HashMap<u64, u64>,
     activities: HashMap<u64, JoinHandle<()>>,
     sessions: HashMap<SessionKey, String>,
+    agent_project_root: Option<String>,
+    participant: Option<uuid::Uuid>,
 }
 
 static NEXT_COPY_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -402,7 +405,7 @@ impl RemoteProject {
         self.root.to_string_lossy().into_owned()
     }
 
-    fn close(self: &Arc<Self>) {
+    pub(super) fn close(self: &Arc<Self>) {
         self.stopped.send_replace(true);
         if let Ok(state) = self.state.try_lock() {
             if let Some(client) = &state.client {

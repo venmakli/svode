@@ -108,6 +108,7 @@ export interface ComposerProps {
   sending: boolean;
   /** Sending is possible now: the agent and the writer allow it. */
   canSend: boolean;
+  canStop?: boolean;
   placeholder: string;
   /** Controls inside the field, left of the primary action. */
   controls?: ReactNode;
@@ -137,6 +138,7 @@ export function Composer({
   cancelling,
   sending,
   canSend,
+  canStop = true,
   placeholder,
   controls,
   commands = NO_COMMANDS,
@@ -285,7 +287,7 @@ export function Composer({
           if (!running && !sendDisabled) onSend();
         } else if (action === "stop") {
           takeEscape(event.nativeEvent);
-          onStop();
+          if (canStop) onStop();
         }
       },
     };
@@ -353,6 +355,7 @@ export function Composer({
           <PrimaryAction
             running={running}
             cancelling={cancelling}
+            canStop={canStop}
             sending={sending}
             disabled={sendDisabled}
             onSend={onSend}
@@ -448,6 +451,7 @@ function FieldBox({ boxRef }: { boxRef: RefObject<HTMLElement | null> }) {
 function PrimaryAction({
   running,
   cancelling,
+  canStop,
   sending,
   disabled,
   onSend,
@@ -455,6 +459,7 @@ function PrimaryAction({
 }: {
   running: boolean;
   cancelling: boolean;
+  canStop: boolean;
   sending: boolean;
   disabled: boolean;
   onSend: () => void;
@@ -471,7 +476,7 @@ function PrimaryAction({
             size="icon-sm"
             variant="default"
             className="rounded-full"
-            disabled={cancelling}
+            disabled={cancelling || !canStop}
             aria-label={label}
             onClick={onStop}
           >
