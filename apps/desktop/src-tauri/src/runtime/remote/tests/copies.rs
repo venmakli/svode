@@ -59,6 +59,7 @@ impl ServedCopy {
                     },
                 )
                 .await
+                .map_err(Into::into)
             })
         })
     }
@@ -397,7 +398,8 @@ async fn the_prepared_dialog_channel_transfers_once_and_cancellation_discards_un
     let copy = ServedCopy::new(fixture.path(), "remote", "body");
     let routes = RemoteRoutes::default();
     let first = (copy.connector())().await.unwrap();
-    let (key, lease) = routes.prepare_authenticated_copy(copy.address.clone(), first);
+    let (key, lease) =
+        routes.prepare_authenticated_copy(copy.address.clone(), first, copy.connector());
     let selected = routes.project_copy(&key).unwrap();
     assert_eq!(selected.config().await.unwrap().name, "Remote copy");
     tokio::time::timeout(Duration::from_secs(1), lease.taken())
@@ -408,7 +410,121 @@ async fn the_prepared_dialog_channel_transfers_once_and_cancellation_discards_un
     selected.close();
 
     let second = (copy.connector())().await.unwrap();
-    let (key, lease) = routes.prepare_authenticated_copy(copy.address.clone(), second);
+    let (key, lease) =
+        routes.prepare_authenticated_copy(copy.address.clone(), second, copy.connector());
     drop(lease);
     assert!(routes.project_copy(&key).unwrap().config().await.is_err());
+}
+
+#[tokio::test]
+async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the_same_copy() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use super::super::status::{ConnectionFailure, ConnectionPhase};
+        let local = tempfile::tempdir().unwrap();
+        let copy = ServedCopy::new(local.path(), "Plan", "Source");
+        let first = (copy.connector())().await.unwrap();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let blocked = {
+            let attempts = attempts.clone();
+            Arc::new(move || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::ready(Err(ConnectionFailure::ssh(
+                    ConnectionPhase::NeedsLogin,
+                    "Permission denied (publickey,password)".into(),
+                )))) as _
+            })
+        };
+        let routes = RemoteRoutes::default();
+        let (key, lease) = routes.prepare_authenticated_copy(copy.address.clone(), first, blocked);
+        let route = choose(&routes, &key).await;
+        lease.taken().await;
+        drop(lease);
+        let session = route.copy_session();
+        let space = child_key(&routes, &key).await;
+        route
+            .call(
+                "watch_space",
+                json!({"space": space, "watchFiles": true}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let relay = {
+            let route = route.clone();
+            tokio::spawn(async move {
+                route
+                    .relay_signals(|notice| {
+                        let _ = send.send(notice);
+                    })
+                    .await
+            })
+        };
+        let notice = recv.recv().await.unwrap();
+        assert_eq!(notice["payload"]["status"]["phase"], "connected");
+        route.connect(None).await.unwrap().disconnect();
+        loop {
+            let notice = recv.recv().await.unwrap();
+            if notice["name"] == "runtime:connection"
+                && notice["payload"]["status"]["phase"] == "needsLogin"
+            {
+                assert!(
+                    notice["payload"]["status"]["diagnostic"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Permission denied")
+                );
+                break;
+            }
+        }
+        for _ in 0..5 {
+            assert!(route.connect(None).await.is_err());
+            assert!(route.retry_connection().await.is_err());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Another machine's reply is not allowed to replace this copy.
+        let other = ServedCopy::new(local.path(), "Other", "Other");
+        assert!(matches!(
+            route
+                .restore_channel((other.connector())().await.unwrap())
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        *copy.instance.lock().unwrap() = test_id();
+        route
+            .restore_channel((copy.connector())().await.unwrap())
+            .await
+            .unwrap();
+        assert!(routes.current("window", &route));
+        assert_eq!(route.copy_session(), session);
+        let mut restarted = false;
+        let mut refreshed = false;
+        while !(restarted && refreshed) {
+            let notice = recv.recv().await.unwrap();
+            if notice["name"] == "runtime:connection"
+                && notice["payload"]["status"]["phase"] == "restarted"
+            {
+                restarted = true;
+            }
+            if notice["name"] == "runtime:refresh" {
+                assert_eq!(notice["payload"]["projectPath"], key);
+                assert!(
+                    notice["payload"]["spaces"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(space))
+                );
+                refreshed = true;
+            }
+        }
+        assert!(route.state.lock().await.watches.contains_key(&space));
+        route.close();
+        assert!(route.connect(None).await.is_err());
+        relay.abort();
+    })
+    .await
+    .expect("blocked login and explicit recovery finish");
 }

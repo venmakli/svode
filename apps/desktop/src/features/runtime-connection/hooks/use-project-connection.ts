@@ -4,10 +4,15 @@ import {
   retryProjectConnection,
   type ProjectConnectionStatus,
 } from "@/platform/runtime/connection";
+import { getActiveCopySession } from "@/platform/runtime/copy-address";
 import { listenProjectConnection } from "@/platform/runtime/signals";
 
 export function useProjectConnection(projectPath: string) {
   const [retrying, setRetrying] = useState(false);
+  const [recovery, setRecovery] = useState<{
+    savedCopy: string;
+    recoveryCopySession: number;
+  } | null>(null);
   const [snapshot, setSnapshot] = useState<{
     path: string;
     status: ProjectConnectionStatus | null;
@@ -52,7 +57,16 @@ export function useProjectConnection(projectPath: string) {
     }
   }
 
+  function recover() {
+    const session = getActiveCopySession();
+    if (session !== undefined)
+      setRecovery({ savedCopy: projectPath, recoveryCopySession: session });
+  }
+
   return {
+    recovery: recovery?.savedCopy === projectPath ? recovery : null,
+    recover,
+    closeRecovery: () => setRecovery(null),
     status: snapshot?.path === projectPath ? snapshot.status : null,
     retrying,
     retry,

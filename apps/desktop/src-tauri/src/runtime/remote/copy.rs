@@ -18,10 +18,10 @@ use tauri::{AppHandle, Manager};
 use crate::app_windows::{self, WindowBinding, WindowView};
 use crate::runtime::copy_address::project_key;
 
-use super::{RemoteProject, RemoteRoutes};
+use super::{RemoteProject, RemoteRoutes, status::ConnectionFailure};
 
 pub(crate) type CopyConnector = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<ChannelClient, ChannelError>> + Send>>
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<ChannelClient, ConnectionFailure>> + Send>>
         + Send
         + Sync,
 >;
@@ -92,28 +92,36 @@ impl RemoteRoutes {
 
     /// A live authenticated channel is handed over once. The dialog keeps a
     /// lease on an unconsumed channel and releases it on cancel or timeout.
-    /// 3.4e supplies the persistent reconnect strategy.
+    /// Only a claimed copy may use the join-only reconnect connector.
     pub(crate) fn prepare_authenticated_copy(
         &self,
         address: ProjectAddress,
         channel: ChannelClient,
+        reconnect: CopyConnector,
     ) -> (String, PreparedCopy) {
         let ready = Arc::new(PreparedState {
-            channel: std::sync::Mutex::new(Some(channel)),
+            channel: std::sync::Mutex::new(PreparedChannel::Waiting(Box::new(channel))),
             taken: tokio::sync::Notify::new(),
         });
         let source = ready.clone();
         let key = self.prepare_copy(
             address,
             Arc::new(move || {
-                let result = source
-                    .channel
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .ok_or(ChannelError::Closed);
-                source.taken.notify_one();
-                Box::pin(std::future::ready(result))
+                let mut state = source.channel.lock().unwrap();
+                match std::mem::replace(&mut *state, PreparedChannel::Claimed) {
+                    PreparedChannel::Waiting(channel) => {
+                        source.taken.notify_one();
+                        Box::pin(std::future::ready(Ok(*channel)))
+                    }
+                    PreparedChannel::Claimed => {
+                        drop(state);
+                        reconnect()
+                    }
+                    PreparedChannel::Cancelled => {
+                        *state = PreparedChannel::Cancelled;
+                        Box::pin(std::future::ready(Err(ChannelError::Closed.into())))
+                    }
+                }
             }),
         );
         (key, PreparedCopy(ready))
@@ -130,8 +138,14 @@ impl RemoteRoutes {
     }
 }
 
+enum PreparedChannel {
+    Waiting(Box<ChannelClient>),
+    Claimed,
+    Cancelled,
+}
+
 struct PreparedState {
-    channel: std::sync::Mutex<Option<ChannelClient>>,
+    channel: std::sync::Mutex<PreparedChannel>,
     taken: tokio::sync::Notify,
 }
 
@@ -145,7 +159,10 @@ impl PreparedCopy {
 
 impl Drop for PreparedCopy {
     fn drop(&mut self) {
-        self.0.channel.lock().unwrap().take();
+        let mut state = self.0.channel.lock().unwrap();
+        if matches!(*state, PreparedChannel::Waiting(_)) {
+            *state = PreparedChannel::Cancelled;
+        }
     }
 }
 

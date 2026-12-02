@@ -22,8 +22,8 @@ use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, Run
 use crate::AppError;
 
 use super::{
-    ProjectPlacement, RemoteProject, channel_error, decode, external_channel_open_error,
-    remote_open_error,
+    Connected, ProjectPlacement, RemoteProject, channel_error, decode, remote_open_error,
+    status::{ConnectionFailure, ReconnectGate},
 };
 use crate::runtime::copy_address::{related_key, space_key};
 
@@ -70,10 +70,105 @@ impl RemoteProject {
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
         self.live()?;
         let mut state = self.state.lock().await;
+        self.live()?;
         if let Some(client) = state.client.as_ref().filter(|client| !client.is_closed()) {
             return Ok(client.clone());
         }
-        let (client, owner) = self.connect_channel(expected).await?;
+        if self.is_external()
+            && let Some(error) = state.reconnect.denied()
+        {
+            return Err(error);
+        }
+        let mut stop = self.stopped.subscribe();
+        let attempt = async {
+            let (client, owner) = self.connect_channel(expected).await?;
+            self.install_channel(&mut state, client, owner)
+                .await
+                .map_err(ConnectionFailure::hydration)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable.into()),
+            result = attempt => result,
+        };
+        match result {
+            Ok(client) => {
+                state.reconnect = ReconnectGate::default();
+                Ok(client)
+            }
+            Err(error) if self.is_external() => Err(state.reconnect.failed(error)),
+            Err(error) => Err(error.error),
+        }
+    }
+
+    /// An explicitly authenticated saved-machine channel repairs this same
+    /// window route; it never opens a new copy or resets its interests.
+    pub(crate) async fn restore_channel(&self, channel: ChannelClient) -> Result<(), RuntimeError> {
+        self.live()?;
+        if !self.is_external()
+            || channel.hello().machine.id != self.address.machine_id
+            || channel.hello().projection != Projection::Interface
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let mut state = self.state.lock().await;
+        self.live()?;
+        if state
+            .client
+            .as_ref()
+            .is_some_and(|client| !client.is_closed())
+        {
+            // The background attempt already restored the route. Retire the
+            // extra interactive channel without disturbing its subscriptions.
+            channel.disconnect();
+            return Ok(());
+        }
+        let mut stop = self.stopped.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+            result = self.install_channel(&mut state, channel, None) => result,
+        };
+        match result {
+            Ok(_) => {
+                state.reconnect = ReconnectGate::default();
+                self.reconnect_wake.notify_one();
+                Ok(())
+            }
+            Err(error) => {
+                state
+                    .reconnect
+                    .failed(ConnectionFailure::hydration(error.clone()));
+                self.reconnect_wake.notify_one();
+                Err(error)
+            }
+        }
+    }
+
+    async fn install_channel(
+        &self,
+        state: &mut Connected,
+        client: ChannelClient,
+        owner: Option<OwnerIdentity>,
+    ) -> Result<Arc<ChannelClient>, RuntimeError> {
+        if self.is_external() {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                self.hydrate_channel(state, client, owner),
+            )
+            .await
+            .unwrap_or(Err(RuntimeError::RuntimeUnavailable))
+        } else {
+            self.hydrate_channel(state, client, owner).await
+        }
+    }
+
+    async fn hydrate_channel(
+        &self,
+        state: &mut Connected,
+        client: ChannelClient,
+        owner: Option<OwnerIdentity>,
+    ) -> Result<Arc<ChannelClient>, RuntimeError> {
         let hello = client.hello();
         let project_target = self.project_target();
         if !hello.capabilities.contains(&Capability::ProjectDetails)
@@ -151,19 +246,16 @@ impl RemoteProject {
     async fn connect_channel(
         &self,
         expected: Option<OwnerIdentity>,
-    ) -> Result<(ChannelClient, Option<OwnerIdentity>), RuntimeError> {
+    ) -> Result<(ChannelClient, Option<OwnerIdentity>), ConnectionFailure> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = expected;
         let (client, owner) = match &self.placement {
-            ProjectPlacement::External { connector, .. } => (
-                (connector)().await.map_err(external_channel_open_error)?,
-                None,
-            ),
+            ProjectPlacement::External { connector, .. } => ((connector)().await?, None),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             ProjectPlacement::Local { identity, .. } => {
                 let owner = self.owner().await?;
                 if expected.is_some_and(|expected| expected != owner) {
-                    return Err(RuntimeError::RuntimeRestarted);
+                    return Err(RuntimeError::RuntimeRestarted.into());
                 }
                 let client = tokio::time::timeout(CONNECT_TIMEOUT, async {
                     let socket = svode_runtime::local::connect(identity.config_dir())
@@ -189,15 +281,24 @@ impl RemoteProject {
                 if hello.caller != identity.identity().owner()
                     || hello.instance_id != owner.instance_id
                 {
-                    return Err(RuntimeError::AddressDenied);
+                    return Err(RuntimeError::AddressDenied.into());
                 }
                 (client, Some(owner))
             }
         };
         let hello = client.hello();
+        if self.is_external() && hello.machine.id != self.address.machine_id {
+            return Err(ChannelError::Rejected(
+                svode_runtime::channel::Rejection::MachineChanged {
+                    expected: self.address.machine_id,
+                    actual: hello.machine.id,
+                },
+            )
+            .into());
+        }
         if hello.machine.id != self.address.machine_id || hello.projection != Projection::Interface
         {
-            return Err(RuntimeError::AddressDenied);
+            return Err(RuntimeError::AddressDenied.into());
         }
         Ok((client, owner))
     }
@@ -405,7 +506,10 @@ impl RemoteProject {
     }
 
     pub(in crate::runtime) async fn retry_connection(&self) -> Result<(), RuntimeError> {
-        self.connect(None).await.map(|_| ())
+        self.state.lock().await.reconnect.retry_now();
+        let result = self.connect(None).await.map(|_| ());
+        self.reconnect_wake.notify_one();
+        result
     }
 
     pub(in crate::runtime) async fn check_page_creation(

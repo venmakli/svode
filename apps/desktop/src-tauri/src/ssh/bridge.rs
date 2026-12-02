@@ -18,11 +18,19 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::client::Client;
+use super::client::{Client, valid_address};
 use super::inspection::SshError;
+use crate::runtime::remote::{
+    copy::CopyConnector,
+    status::{ConnectionFailure, ConnectionPhase},
+};
 
 pub(super) const COMMAND: &str =
     r#"/bin/sh -c 'exec "$HOME/.svode/current/bin/svode-remote-agent" stdio-bridge'"#;
+const JOIN_COMMAND: &str =
+    r#"/bin/sh -c 'exec "$HOME/.svode/current/bin/svode-remote-agent" stdio-bridge --join-only'"#;
+const JOIN_READY_TIMEOUT: Duration = Duration::from_secs(20);
+
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -73,15 +81,25 @@ impl BridgeIo {
     }
 
     pub(super) async fn connect(
-        mut self,
+        self,
         device: DeviceIdentity,
         expected: Option<Uuid>,
     ) -> Result<ChannelClient, ConnectError> {
+        self.connect_with_timeout(device, expected, READY_TIMEOUT)
+            .await
+    }
+
+    async fn connect_with_timeout(
+        mut self,
+        device: DeviceIdentity,
+        expected: Option<Uuid>,
+        ready_timeout: Duration,
+    ) -> Result<ChannelClient, ConnectError> {
         if let Err(error) =
-            svode_runtime::ssh_bridge::wait_for_ready(&mut self.read, READY_TIMEOUT).await
+            svode_runtime::ssh_bridge::wait_for_ready(&mut self.read, ready_timeout).await
         {
             if error.kind() == io::ErrorKind::UnexpectedEof {
-                let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.stderr).await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr).await;
             }
             let diagnostic = String::from_utf8_lossy(&self.diagnostic.lock().unwrap())
                 .trim()
@@ -151,11 +169,141 @@ pub(super) enum ConnectError {
     Channel(ChannelError),
 }
 
+/// The connector stored by the chosen copy only creates a strict, noninteractive
+/// join-only bridge. It never runs the installer or uses an existing arbitrary
+/// OpenSSH multiplex socket. Client/BridgeIo own all temporary files/processes.
+pub(super) fn reconnect_connector(
+    address: String,
+    device: DeviceIdentity,
+    expected: Uuid,
+) -> CopyConnector {
+    Arc::new(move || {
+        let address = address.clone();
+        let device = device.clone();
+        Box::pin(async move { join(address, device, expected).await })
+    })
+}
+
+async fn join(
+    address: String,
+    device: DeviceIdentity,
+    expected: Uuid,
+) -> Result<ChannelClient, ConnectionFailure> {
+    if !valid_address(&address) {
+        return Err(ConnectionFailure::ssh(
+            ConnectionPhase::Rejected,
+            "The saved SSH address is invalid.".to_owned(),
+        ));
+    }
+    let client =
+        Arc::new(Client::background().map_err(|error| {
+            ConnectionFailure::ssh(ConnectionPhase::Rejected, error.to_string())
+        })?);
+    let mut command = client.command(&address);
+    command.arg(JOIN_COMMAND);
+    let tree = ProcessTree::spawn_without_terminal(&mut command).map_err(|error| {
+        ConnectionFailure::ssh(ConnectionPhase::HostUnavailable, error.to_string())
+    })?;
+    BridgeIo::new(tree, client, None)
+        .connect_with_timeout(device, Some(expected), JOIN_READY_TIMEOUT)
+        .await
+        .map_err(|error| match error {
+            ConnectError::Channel(error) => error.into(),
+            ConnectError::Ssh(error) => classify_join_failure(error.message),
+        })
+}
+
+fn classify_join_failure(diagnostic: String) -> ConnectionFailure {
+    // OpenSSH's English diagnostic is forced on the local process and its
+    // ProxyJump children. A network timeout is never evidence that runtime
+    // stopped. Only the fixed join-only bridge's explicit report says so.
+    let phase = if diagnostic.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        || diagnostic.contains("POSSIBLE DNS SPOOFING DETECTED")
+    {
+        ConnectionPhase::Rejected
+    } else if diagnostic.contains(
+        "svode-remote-agent: Svode runtime is not running. Connect explicitly to start it.",
+    ) {
+        ConnectionPhase::RuntimeStopped
+    } else if diagnostic.contains("Host key verification failed")
+        || diagnostic.contains("Permission denied (")
+        || diagnostic.contains("Permission denied, please try again")
+        || diagnostic.contains("Too many authentication failures")
+    {
+        ConnectionPhase::NeedsLogin
+    } else {
+        ConnectionPhase::HostUnavailable
+    };
+    ConnectionFailure::ssh(phase, diagnostic)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn join_errors_do_not_guess_that_a_network_failure_means_stopped() {
+        for (diagnostic, expected) in [
+            (
+                "ssh: connect to host fixture port 22: Operation timed out",
+                ConnectionPhase::HostUnavailable,
+            ),
+            (
+                "The runtime bridge ended before the ready marker: svode-remote-agent: Svode runtime is not running. Connect explicitly to start it.",
+                ConnectionPhase::RuntimeStopped,
+            ),
+            (
+                "fixture@host: Permission denied (publickey,password).",
+                ConnectionPhase::NeedsLogin,
+            ),
+            (
+                "No ED25519 host key is known for fixture and you have requested strict checking.\nHost key verification failed.",
+                ConnectionPhase::NeedsLogin,
+            ),
+            (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.",
+                ConnectionPhase::Rejected,
+            ),
+            (
+                "/bin/sh: svode-remote-agent: Permission denied",
+                ConnectionPhase::HostUnavailable,
+            ),
+        ] {
+            assert_eq!(classify_join_failure(diagnostic.into()).phase, expected);
+        }
+        assert!(JOIN_COMMAND.ends_with("stdio-bridge --join-only'"));
+    }
+
+    #[tokio::test]
+    async fn preamble_failure_preserves_join_only_stopped_evidence() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "printf '%s\n' 'svode-remote-agent: Svode runtime is not running. Connect explicitly to start it.' >&2; exit 1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let tree = ProcessTree::spawn_without_terminal(&mut command).unwrap();
+        let io = BridgeIo::new(tree, Arc::new(Client::background().unwrap()), None);
+        let result = io
+            .connect_with_timeout(
+                DeviceIdentity {
+                    id: Uuid::nil(),
+                    name: "fixture".into(),
+                },
+                Some(Uuid::nil()),
+                Duration::from_secs(2),
+            )
+            .await;
+        let Err(ConnectError::Ssh(error)) = result else {
+            panic!("a stopped bridge does not reach handshake");
+        };
+        assert_eq!(
+            classify_join_failure(error.message).phase,
+            ConnectionPhase::RuntimeStopped
+        );
+    }
 
     #[tokio::test]
     async fn process_pipes_keep_bytes_after_ready_and_carry_bidirectional_io() {

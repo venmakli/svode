@@ -104,11 +104,13 @@ export function AddMachineDialog({
   target,
   targetAddress,
   onProjectReady,
+  returnFocus,
 }: {
   trigger?: ReactNode;
   target?: SshSavedTarget;
   targetAddress?: string;
   onProjectReady?: (key: string) => Promise<boolean>;
+  returnFocus?: () => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -129,6 +131,11 @@ export function AddMachineDialog({
   }, [open, target, start]);
 
   useEffect(() => {
+    if (step.kind === "recovered") {
+      reset();
+      onOpenChange(false);
+      return;
+    }
     if (step.kind !== "project_ready" || opened.current === step.key) return;
     opened.current = step.key;
     void onProjectReady?.(step.key).then(() => {
@@ -173,7 +180,15 @@ export function AddMachineDialog({
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
       {trigger && <DialogTrigger asChild>{trigger}</DialogTrigger>}
-      <DialogContent className="sm:max-w-[440px] max-h-[calc(100%-2rem)] flex flex-col">
+      <DialogContent
+        className="sm:max-w-[440px] max-h-[calc(100%-2rem)] flex flex-col"
+        onCloseAutoFocus={(event) => {
+          if (returnFocus) {
+            event.preventDefault();
+            returnFocus();
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>
             {target ? m.settings_machines_connect() : m.settings_machines_add()}
@@ -303,6 +318,8 @@ export function AddMachineDialog({
           />
         ) : flow.step.kind === "project_ready" ? (
           <p role="status">{m.settings_machines_open_project()}</p>
+        ) : flow.step.kind === "recovered" ? (
+          <p role="status">{m.runtime_connection_connected()}</p>
         ) : flow.step.offer ? (
           <MachineInstallConsent
             key={flow.step.viewId}

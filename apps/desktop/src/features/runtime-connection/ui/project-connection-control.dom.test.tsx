@@ -39,8 +39,24 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
     const snapshot = Promise.withResolvers<unknown>();
     let publish: ((message: unknown) => void) | undefined;
     let retried: string | undefined;
+    const loginAttempts: Record<string, unknown>[] = [];
+    const canceled: unknown[] = [];
+    let sshEvent: ((message: unknown) => void) | undefined;
     mockNativeIpc(
       (command, args) => {
+        if (command === "ssh_inspect_start") {
+          loginAttempts.push(args as Record<string, unknown>);
+          sshEvent = (
+            args as {
+              events: { onmessage(message: unknown): void };
+            }
+          ).events.onmessage;
+          return null;
+        }
+        if (command === "ssh_inspect_cancel") {
+          canceled.push(args);
+          return null;
+        }
         expect(command).toBe("runtime_request");
         const { request, channel } = args as {
           request: { type: string; projectPath?: string };
@@ -62,14 +78,19 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
       { rawRuntimeRequests: true },
     );
 
-    const update = (projectPath: string, phase: string, copySession = 7) =>
+    const update = (
+      projectPath: string,
+      phase: string,
+      copySession = 7,
+      diagnostic?: string,
+    ) =>
       act(async () => {
         publish?.({
           name: "runtime:connection",
           copySession,
           payload: {
             projectPath,
-            status: { machineName: "Workstation", phase },
+            status: { machineName: "Workstation", phase, diagnostic },
           },
         });
       });
@@ -110,6 +131,65 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
         dom.document.querySelector('[data-slot="popover-description"]')
           ?.textContent,
       ).toBe("Update Svode on the remote machine.");
+
+      await update(copy, "hostUnavailable", 7, "ssh: Operation timed out");
+      expect(trigger()?.textContent).toContain("Host unavailable");
+      expect(
+        dom.document.querySelector('[data-slot="popover-content"]')
+          ?.textContent,
+      ).toContain("ssh: Operation timed out");
+      await update(copy, "needsLogin");
+      expect(trigger()?.textContent).toContain("Login required");
+      expect(loginAttempts).toHaveLength(0);
+      const reconnect = () =>
+        Array.from(dom.document.querySelectorAll("button")).find(
+          (button) => button.textContent === "Reconnect",
+        );
+      await act(async () => reconnect()?.click());
+      expect(loginAttempts).toHaveLength(1);
+      expect(loginAttempts[0]?.savedCopy).toBe(copy);
+      expect(loginAttempts[0]?.recoveryCopySession).toBe(7);
+      await act(async () =>
+        sshEvent?.({
+          kind: "prompt",
+          id: "secret",
+          promptKind: "secret",
+          text: "Password:",
+        }),
+      );
+      expect(
+        dom.document.querySelector<HTMLInputElement>("#ssh-response")?.type,
+      ).toBe("password");
+      await act(async () =>
+        Array.from(dom.document.querySelectorAll("button"))
+          .find((button) => button.textContent === "Cancel")
+          ?.click(),
+      );
+      expect(canceled).toHaveLength(1);
+      expect(trigger()?.textContent).toContain("Login required");
+
+      await update(copy, "runtimeStopped");
+      await act(async () => trigger()?.click());
+      await act(async () => reconnect()?.click());
+      expect(loginAttempts).toHaveLength(2);
+      // Recovered only closes the login dialog: no open_project or navigation.
+      await act(async () => sshEvent?.({ kind: "recovered" }));
+      await update(copy, "connected");
+      expect(trigger()?.getAttribute("aria-label")).toBe(
+        "Workstation, Connected",
+      );
+      expect(
+        dom.document.querySelector('[data-slot="dialog-content"]'),
+      ).toBeNull();
+
+      await update(copy, "machineChanged");
+      expect(trigger()?.textContent).toContain("Different machine");
+      await act(async () => trigger()?.click());
+      expect(reconnect()).toBeUndefined();
+      expect(
+        dom.document.querySelector('[data-slot="popover-description"]')
+          ?.textContent,
+      ).toContain("bound to the original machine");
 
       await dom.render(
         <ProjectConnectionControl projectPath="/embedded/project" />,

@@ -10,7 +10,7 @@ use svode_runtime::{Capability, RuntimeError};
 use tauri::{AppHandle, Manager};
 
 use super::client::RECONNECT_INTERVAL;
-use super::status::ConnectionPhase;
+use super::status::{ConnectionFailure, ConnectionPhase};
 use super::{RemoteProject, RemoteRoutes, channel_error};
 use crate::runtime::RuntimeSignals;
 
@@ -174,8 +174,31 @@ impl RemoteProject {
             let client = match self.connect(None).await {
                 Ok(client) => client,
                 Err(error) => {
-                    self.publish_connection_state(error.into(), None, &deliver);
-                    tokio::time::sleep(RECONNECT_INTERVAL).await;
+                    if self.is_external() {
+                        let state = self.state.lock().await;
+                        if let Some(failure) = state.reconnect.failure() {
+                            self.publish_connection_state(
+                                failure.phase,
+                                None,
+                                failure.diagnostic.as_deref(),
+                                &deliver,
+                            );
+                        }
+                        let deadline = state.reconnect.next_attempt();
+                        let still_failed = state.reconnect.failure().is_some();
+                        drop(state);
+                        match deadline {
+                            Some(deadline) => tokio::select! {
+                                _ = tokio::time::sleep_until(deadline) => {},
+                                _ = self.reconnect_wake.notified() => {},
+                            },
+                            None if still_failed => self.reconnect_wake.notified().await,
+                            None => {}
+                        }
+                    } else {
+                        self.publish_connection_state(error.into(), None, None, &deliver);
+                        tokio::time::sleep(RECONNECT_INTERVAL).await;
+                    }
                     continue;
                 }
             };
@@ -187,7 +210,12 @@ impl RemoteProject {
             } else {
                 ConnectionPhase::Connected
             };
-            self.publish_connection_state(phase, Some(&client.hello().machine.name), &deliver);
+            self.publish_connection_state(
+                phase,
+                Some(&client.hello().machine.name),
+                None,
+                &deliver,
+            );
             if previous
                 .as_ref()
                 .is_some_and(|old| !Arc::ptr_eq(old, &client))
@@ -203,7 +231,22 @@ impl RemoteProject {
                     }
                 }
             }
-            self.publish_connection_state(ConnectionPhase::Reconnecting, None, &deliver);
+            if self.is_external() {
+                let mut state = self.state.lock().await;
+                if state
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                    && state.reconnect.failure().is_none()
+                {
+                    // Even channels that close immediately after hydration
+                    // must not create a hot retry loop.
+                    state
+                        .reconnect
+                        .failed(ConnectionFailure::from(RuntimeError::RuntimeUnavailable));
+                }
+            }
+            self.publish_connection_state(ConnectionPhase::Reconnecting, None, None, &deliver);
         }
     }
 

@@ -7,6 +7,11 @@ export type ProjectConnectionPhase =
   | "reconnecting"
   | "restarted"
   | "rejected"
+  | "needsLogin"
+  | "hostUnavailable"
+  | "runtimeStopped"
+  | "machineChanged"
+  | "projectUnavailable"
   | "missingCapability"
   | "updateHost"
   | "updateClient";
@@ -14,6 +19,7 @@ export type ProjectConnectionPhase =
 export interface ProjectConnectionStatus {
   phase: ProjectConnectionPhase;
   machineName: string | null;
+  diagnostic?: string | null;
 }
 
 export function readProjectConnection(projectPath: string) {

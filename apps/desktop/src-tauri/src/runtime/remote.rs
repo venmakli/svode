@@ -40,9 +40,9 @@ mod activity;
 mod client;
 pub(crate) mod copy;
 mod signals;
-mod status;
+pub(crate) mod status;
 
-use status::ConnectionState;
+use status::{ConnectionState, ReconnectGate};
 
 #[derive(Default)]
 pub(crate) struct RemoteRoutes {
@@ -163,7 +163,7 @@ impl RemoteRoutes {
         }
     }
 
-    pub(super) fn current(&self, label: &str, remote: &RemoteProject) -> bool {
+    pub(crate) fn current(&self, label: &str, remote: &RemoteProject) -> bool {
         let windows = self.windows.lock().unwrap();
         windows
             .get(label)
@@ -295,6 +295,7 @@ fn remote_open_error(error: RuntimeError) -> AppError {
 #[derive(Default)]
 struct Connected {
     client: Option<Arc<ChannelClient>>,
+    reconnect: ReconnectGate,
     watches: HashMap<String, (RequestAddress, bool)>,
     scopes: HashMap<SignalScope, (RequestAddress, Capability)>,
     catalogs: HashMap<u64, u64>,
@@ -327,6 +328,7 @@ pub(crate) struct RemoteProject {
     spaces: Mutex<HashMap<String, String>>,
     state: AsyncMutex<Connected>,
     connection_state: Mutex<ConnectionState>,
+    reconnect_wake: tokio::sync::Notify,
 }
 
 impl RemoteProject {
@@ -350,6 +352,7 @@ impl RemoteProject {
             spaces: Mutex::default(),
             state: AsyncMutex::default(),
             connection_state: Mutex::default(),
+            reconnect_wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -365,6 +368,7 @@ impl RemoteProject {
             spaces: Mutex::default(),
             state: AsyncMutex::default(),
             connection_state: Mutex::default(),
+            reconnect_wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -372,7 +376,7 @@ impl RemoteProject {
         self.copy_session().is_some()
     }
 
-    pub(in crate::runtime) fn copy_session(&self) -> Option<u64> {
+    pub(crate) fn copy_session(&self) -> Option<u64> {
         match &self.placement {
             ProjectPlacement::External { session, .. } => Some(*session),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -384,12 +388,21 @@ impl RemoteProject {
         self.root.to_string_lossy().into_owned()
     }
 
-    fn close(&self) {
+    fn close(self: &Arc<Self>) {
         self.stopped.send_replace(true);
-        if let Ok(state) = self.state.try_lock()
-            && let Some(client) = &state.client
-        {
-            client.disconnect();
+        if let Ok(state) = self.state.try_lock() {
+            if let Some(client) = &state.client {
+                client.disconnect();
+            }
+        } else {
+            // A route can be retired while it owns the async reconnect
+            // lock. Once that attempt observes stop, retire any old channel.
+            let route = self.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(client) = &route.state.lock().await.client {
+                    client.disconnect();
+                }
+            });
         }
     }
 

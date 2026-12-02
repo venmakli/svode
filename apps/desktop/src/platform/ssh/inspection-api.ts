@@ -114,9 +114,12 @@ export type SshInspectionEventDto =
       notice: string | null;
     }
   | { kind: "project_ready"; key: string }
+  | { kind: "recovered" }
   | { kind: "failed"; code: string; message: string };
 
-export type SshSavedTarget = { savedCopy: string } | { savedMachine: string };
+export type SshSavedTarget =
+  | { savedCopy: string; recoveryCopySession?: number }
+  | { savedMachine: string };
 
 export function listSavedMachines() {
   return invokeCommand<SshSavedMachine[]>("ssh_saved_machines");

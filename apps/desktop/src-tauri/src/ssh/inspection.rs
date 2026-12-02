@@ -32,6 +32,7 @@ use super::installation::{self, Action, InstallOffer, UpdateWork};
 use ulid::Ulid;
 
 use super::{askpass, client};
+use crate::runtime::remote::{RemoteProject, RemoteRoutes};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SshError {
@@ -120,6 +121,7 @@ pub(crate) enum InspectionEvent {
     ProjectReady {
         key: String,
     },
+    Recovered,
     Failed {
         code: &'static str,
         message: String,
@@ -325,6 +327,7 @@ pub(crate) fn ssh_inspect_start(
     address: String,
     saved_copy: Option<String>,
     saved_machine: Option<Uuid>,
+    recovery_copy_session: Option<u64>,
     events: Channel<InspectionEvent>,
 ) -> Result<(), SshError> {
     if (saved_copy.is_none() && saved_machine.is_none() && !client::valid_address(&address))
@@ -338,6 +341,17 @@ pub(crate) fn ssh_inspect_start(
     }
     let app = webview.app_handle().clone();
     let owner = webview.label().to_owned();
+    let recovery = recovery_copy_session
+        .map(|session| {
+            app.state::<RemoteRoutes>()
+                .window(&owner)
+                .filter(|route| {
+                    route.copy_session() == Some(session)
+                        && saved_copy.as_deref() == Some(route.root_key().as_str())
+                })
+                .ok_or_else(stale)
+        })
+        .transpose()?;
     let (cancel, actions) = app.state::<Attempts>().begin(&owner, &attempt_id);
     tauri::async_runtime::spawn(async move {
         let result = async {
@@ -380,6 +394,7 @@ pub(crate) fn ssh_inspect_start(
                 actions,
                 expected,
                 selection,
+                recovery,
             )
             .await
         }
@@ -626,6 +641,7 @@ async fn run_attempt(
     mut actions: mpsc::Receiver<Action>,
     expected: Option<Uuid>,
     selection: Option<ProjectAddress>,
+    recovery: Option<Arc<RemoteProject>>,
 ) -> Result<(), SshError> {
     let client = client::Client::new().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -721,7 +737,7 @@ async fn run_attempt(
                     name: identity.identity().machine.name.clone(),
                 };
                 let before = report.clone();
-                match session.connect_bridge(device, expected).await {
+                match session.connect_bridge(device.clone(), expected).await {
                     Ok(channel) => {
                         let machine = channel.hello().machine.clone();
                         let app = app.clone();
@@ -736,7 +752,9 @@ async fn run_attempt(
                             &mut session,
                             channel,
                             machine,
+                            device,
                             selection,
+                            recovery,
                             &mut actions,
                         )
                         .await;
@@ -887,7 +905,9 @@ async fn project_flow(
     session: &mut Session<'_>,
     channel: ChannelClient,
     machine: MachineIdentity,
+    device: DeviceIdentity,
     saved: Option<ProjectAddress>,
+    recovery: Option<Arc<RemoteProject>>,
     actions: &mut mpsc::Receiver<Action>,
 ) -> Result<(), SshError> {
     let app = session.app;
@@ -953,7 +973,9 @@ async fn project_flow(
         ));
     }
 
-    let mut selected = saved.map(|address| ProjectSelection::Registered { address });
+    let mut selected = saved
+        .clone()
+        .map(|address| ProjectSelection::Registered { address });
     loop {
         if *session.cancel.borrow() {
             return Ok(());
@@ -966,6 +988,35 @@ async fn project_flow(
                             "SSH_MACHINE_CHANGED",
                             "The host returned a project for another machine.",
                         ));
+                    }
+                    if let Some(route) = &recovery {
+                        let routes = app.state::<RemoteRoutes>();
+                        if saved.as_ref() != Some(&address)
+                            || !routes.current(session.owner, route)
+                            || *session.cancel.borrow()
+                        {
+                            return Err(stale());
+                        }
+                        // Do not reopen the project in Desktop. The current
+                        // route and its subscriptions/drafts retain their identity.
+                        attempts.transfer(session.owner, session.id)?;
+                        tokio::select! {
+                            biased;
+                            _ = session.cancel.changed() => return Ok(()),
+                            restored = route.restore_channel(channel) => {
+                                restored.map_err(|error| SshError::new(
+                                    "SSH_RECOVERY_FAILED", operation_notice(error)
+                                ))?;
+                            }
+                        }
+                        if !routes.current(session.owner, route) {
+                            return Err(stale());
+                        }
+                        session
+                            .events
+                            .send(InspectionEvent::Recovered)
+                            .map_err(|_| stale())?;
+                        return Ok(());
                     }
                     let app = app.clone();
                     let address_to_save = address.clone();
@@ -987,7 +1038,15 @@ async fn project_flow(
                     let (key, prepared) = session
                         .app
                         .state::<crate::runtime::remote::RemoteRoutes>()
-                        .prepare_authenticated_copy(address, channel);
+                        .prepare_authenticated_copy(
+                            address,
+                            channel,
+                            bridge::reconnect_connector(
+                                session.address.to_owned(),
+                                device,
+                                machine.id,
+                            ),
+                        );
                     session
                         .events
                         .send(InspectionEvent::ProjectReady { key })
@@ -1001,6 +1060,12 @@ async fn project_flow(
                         _ = tokio::time::sleep(Duration::from_secs(300)) => {},
                     }
                     return Ok(());
+                }
+                Err(ChannelError::Operation(error)) if recovery.is_some() => {
+                    return Err(SshError::new(
+                        "SSH_RECOVERY_FAILED",
+                        operation_notice(error),
+                    ));
                 }
                 Err(ChannelError::Operation(error)) => notice = Some(operation_notice(error)),
                 Err(error) => {
