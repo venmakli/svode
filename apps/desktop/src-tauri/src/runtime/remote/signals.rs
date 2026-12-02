@@ -43,13 +43,15 @@ impl RemoteProject {
                 Capability::Actors,
                 Capability::AgentContext,
                 Capability::RoutineDefinitions,
+                Capability::Storage,
             ],
             Capability::ProjectDetails => &[
                 Capability::Actors,
                 Capability::AgentContext,
                 Capability::RoutineDefinitions,
+                Capability::Storage,
             ],
-            Capability::DeviceAgents => &[Capability::Mcp],
+            Capability::DeviceAgents => &[Capability::Mcp, Capability::Variables],
             _ => &[],
         };
         for &companion in companions {
@@ -318,7 +320,10 @@ impl RemoteProject {
         if address == RequestAddress::Host
             && matches!(
                 name.as_str(),
-                "agents:enabled-changed" | "agents:custom-changed" | "mcp:status-changed"
+                "agents:enabled-changed"
+                    | "agents:custom-changed"
+                    | "mcp:status-changed"
+                    | "app-settings:variables-changed"
             )
         {
             return Some(json!({ "name": name, "payload": null }));
@@ -346,6 +351,29 @@ impl RemoteProject {
             }
             evidence["projectPath"] = json!(self.root);
             return Some(json!({ "name": name, "payload": evidence }));
+        }
+        if name == "space:lfs_state_changed" && address == self.project_target() {
+            let mut payload = evidence["status"].take();
+            let id = evidence["spaceId"].as_str();
+            payload["spaceId"] = match id {
+                Some(id) if self.is_external() => json!(super::space_key(&self.address, id)),
+                Some(id) => json!(id),
+                None => Value::Null,
+            };
+            payload["projectPath"] = json!(self.root);
+            return Some(json!({ "name": name, "payload": payload }));
+        }
+        if name == "space:assets_changed" {
+            let space = if address == self.project_target() {
+                let key = self.artifact_key(evidence["relativePath"].as_str()?).ok()?;
+                let target = self.space_target(Path::new(&key)).ok()?;
+                self.space_path(&target)?
+            } else {
+                self.space_path(&address)?
+            };
+            return Some(
+                json!({ "name": name, "payload": { "projectPath": self.root, "space": space } }),
+            );
         }
         if address == RequestAddress::Host && name == "git:repository-access-changed" {
             evidence["repositoryId"].as_str()?;

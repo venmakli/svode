@@ -12,7 +12,6 @@ use svode_runtime::watcher::{ByteSourceChanges, WatchHost};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::AppError;
-use crate::index::IndexState;
 use crate::runtime::RuntimeSignals;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -220,14 +219,21 @@ impl ProjectHost for DesktopProjectHost {
     }
 
     async fn release_index_keys(&self, keys: Vec<IndexKey>) {
-        self.0.state::<IndexState>().release_lfs_keys(keys).await;
+        self.0
+            .state::<ProjectRuntimeState>()
+            .runtime()
+            .storage()
+            .release_keys(keys)
+            .await;
     }
 
     async fn space_unready(&self, key: IndexKey) {
         self.0
-            .state::<IndexState>()
+            .state::<ProjectRuntimeState>()
+            .runtime()
+            .storage()
             .set_lfs_state_with(
-                &self.0,
+                &|signal| self.0.state::<RuntimeSignals>().publish(signal),
                 &key,
                 svode_core::storage::lfs::LfsState::NotApplicable,
             )

@@ -1,54 +1,53 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::runtime::LocalRuntime;
+use super::host::StorageHost;
+use super::{S3BindingOperations, S3BindingState};
 use svode_core::storage::s3::{AgentConfig, SecretBindings};
-use svode_runtime::storage::{S3BindingOperations, S3BindingState};
-use tauri::{AppHandle, Manager};
 
-use crate::AppError;
-use crate::index::IndexState;
-use crate::space::app_variables::run_locked;
-use crate::space::settings::AppSettingsState;
-use crate::space::types::AssetsS3Config;
+use crate::error::AppError;
+use svode_core::storage::config::AssetsS3Config;
 use svode_core::variables::DeviceSecretStore;
 
-impl S3BindingOperations for LocalRuntime<'_> {
+impl<T: StorageHost> S3BindingOperations for T {
     async fn get_s3_bindings(
         &self,
         project_path: String,
         space_id: Option<String>,
     ) -> Result<S3BindingState, AppError> {
-        let index_state = self.app.state::<IndexState>();
-        let state = self.app.state::<AppSettingsState>();
+        let index_state = self.page_index();
         let scope = super::scope::resolve_effective_storage_scope(
-            &index_state,
+            index_state,
             Path::new(&project_path),
             space_id.as_deref(),
         )
         .await?;
-        run_locked(&state, move || {
-            let config = scope
-                .config
-                .s3
-                .as_ref()
-                .ok_or_else(|| AppError::Storage(svode_core::storage::s3::SETUP_REQUIRED.into()))
-                .and_then(|target| {
-                    AgentConfig::read_for_target(&scope.repo_dir, target).map_err(AppError::Storage)
-                });
-            let (bindings, result) = match config {
-                Ok(config) => (
-                    Some(config.bindings.clone()),
-                    config.resolve().map(|_| ()).map_err(AppError::Storage),
-                ),
-                Err(error) => (None, Err(error)),
-            };
-            Ok(S3BindingState {
-                bindings,
-                ready: result.is_ok(),
-                error: result.err().map(|e| e.to_string()),
+        self.variables_state()
+            .run_locked(move || {
+                let config = scope
+                    .config
+                    .s3
+                    .as_ref()
+                    .ok_or_else(|| {
+                        AppError::Storage(svode_core::storage::s3::SETUP_REQUIRED.into())
+                    })
+                    .and_then(|target| {
+                        AgentConfig::read_for_target(&scope.repo_dir, target)
+                            .map_err(AppError::Storage)
+                    });
+                let (bindings, result) = match config {
+                    Ok(config) => (
+                        Some(config.bindings.clone()),
+                        config.resolve().map(|_| ()).map_err(AppError::Storage),
+                    ),
+                    Err(error) => (None, Err(error)),
+                };
+                Ok(S3BindingState {
+                    bindings,
+                    ready: result.is_ok(),
+                    error: result.err().map(|e| e.to_string()),
+                })
             })
-        })
-        .await
+            .await
     }
 
     async fn check_s3_bindings(
@@ -58,10 +57,9 @@ impl S3BindingOperations for LocalRuntime<'_> {
         target: AssetsS3Config,
         bindings: SecretBindings,
     ) -> Result<bool, AppError> {
-        let index_state = self.app.state::<IndexState>();
-        let state = self.app.state::<AppSettingsState>();
+        let index_state = self.page_index();
         let scope = super::scope::resolve_effective_storage_scope(
-            &index_state,
+            index_state,
             Path::new(&project_path),
             space_id.as_deref(),
         )
@@ -69,22 +67,24 @@ impl S3BindingOperations for LocalRuntime<'_> {
         if scope.inherited_from_project {
             return Err(AppError::StrategyInherited);
         }
-        let catalog_dir = catalog_dir(self.app)?;
+        let catalog_dir = self.variables_config_dir()?;
         let draft_target = target.clone();
-        let credentials = run_locked(&state, move || {
-            let secrets = DeviceSecretStore::new(&catalog_dir);
-            AgentConfig::prepare(
-                &catalog_dir,
-                Path::new(&project_path),
-                space_id.as_deref(),
-                &draft_target,
-                bindings,
-                &secrets,
-            )
-            .and_then(|config| config.resolve_with_store(&secrets))
-            .map_err(AppError::Storage)
-        })
-        .await?;
+        let credentials = self
+            .variables_state()
+            .run_locked(move || {
+                let secrets = DeviceSecretStore::new(&catalog_dir);
+                AgentConfig::prepare(
+                    &catalog_dir,
+                    Path::new(&project_path),
+                    space_id.as_deref(),
+                    &draft_target,
+                    bindings,
+                    &secrets,
+                )
+                .and_then(|config| config.resolve_with_store(&secrets))
+                .map_err(AppError::Storage)
+            })
+            .await?;
         svode_core::storage::s3::check_connection(
             &target.endpoint,
             &target.bucket,
@@ -97,18 +97,16 @@ impl S3BindingOperations for LocalRuntime<'_> {
     }
 }
 
-pub(crate) fn catalog_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
-    app.path()
-        .app_config_dir()
-        .map_err(|e| AppError::General(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::app_variables::{self, AppVariableOwnerContext, SecretStore, VariableScope};
+    use crate::variables::{
+        VariableScope,
+        catalog::{self as app_variables, AppVariableOwnerContext},
+    };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use svode_core::variables::SecretStore;
     use svode_core::variables::{
         self as variables, Kind as AppVariableKind, Mode, Owner, Save, Service, SourceOwner,
         SourceReference,

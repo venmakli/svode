@@ -194,7 +194,11 @@ export function getSecretStore(): Promise<SecretStoreLocationDto> {
 export function listenAppVariablesChanged(
   handler: () => void,
 ): Promise<() => void> {
-  return listenScopedSignal({ kind: "host" }, (signal) => {
-    if (signal.name === "app-settings:variables-changed") handler();
+  return listenScopedSignal({ kind: "execution_host" }, (signal) => {
+    if (
+      signal.name === "app-settings:variables-changed" ||
+      signal.name === "runtime:refresh"
+    )
+      handler();
   });
 }

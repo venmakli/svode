@@ -24,7 +24,7 @@ import type {
   LfsStateChangedEventDto,
   LfsRemoteDiagnosticDto,
   LfsStateDto,
-  LfsStatusDto,
+  LfsStatusSnapshotDto,
   EnterProjectResultDto,
   ProjectWindowRequestDto,
   SpaceDirtyEventDto,
@@ -285,8 +285,10 @@ export function applyAssetsStrategy(
   );
 }
 
-export function getLfsStatus(input: SpacePoolInputDto): Promise<LfsStatusDto> {
-  return invokeRuntime<LfsStatusDto>("get_lfs_status", input);
+export function getLfsStatus(
+  input: SpacePoolInputDto,
+): Promise<LfsStatusSnapshotDto> {
+  return invokeRuntime<LfsStatusSnapshotDto>("get_lfs_status", input);
 }
 
 export function diagnoseLfsRemote(
@@ -316,8 +318,14 @@ export function refreshLfsUnsent(projectPath: string): Promise<void> {
 export function listenLfsStateChanged(
   project: string,
   handler: (payload: LfsStateChangedEventDto) => void,
+  onRefresh?: () => void,
 ): Promise<UnlistenFn> {
   return listenScopedSignal({ kind: "project", project }, (signal) => {
+    if (
+      signal.name === "runtime:refresh" &&
+      signal.payload.projectPath === project
+    )
+      onRefresh?.();
     if (
       signal.name === "space:lfs_state_changed" &&
       signal.payload.projectPath === project

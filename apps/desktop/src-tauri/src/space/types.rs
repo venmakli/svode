@@ -71,9 +71,7 @@ pub use svode_core::space_config::{AgentConfig, SpaceConfig, SpaceDefaults, Spac
 
 // Assets configuration is owned by the storage policy in `svode-core`; the
 // Space config only embeds it.
-pub use svode_core::storage::config::{
-    AssetsS3Config, AssetsSpaceConfig, AssetsStrategy, BinaryRoutingConfig,
-};
+pub use svode_core::storage::config::AssetsStrategy;
 
 // --- Local Config (.svode/local.json) ---
 

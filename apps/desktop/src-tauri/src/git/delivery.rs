@@ -207,20 +207,6 @@ pub(crate) async fn commit_space_creations(app: &AppHandle, project: &Path) {
         .await;
 }
 
-/// Test seam over the same order: deliver the commit, then admit the sync.
-#[cfg(test)]
-pub(crate) fn dispatch_commit(
-    space: &Path,
-    repo: &Path,
-    emit: impl FnOnce(&Path, &Path),
-    sync: impl FnOnce(&Path),
-) {
-    emit(space, repo);
-    if svode_core::git::policy::effective_user_policy(repo).auto_sync {
-        sync(repo);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;

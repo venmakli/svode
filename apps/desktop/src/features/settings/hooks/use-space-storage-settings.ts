@@ -77,6 +77,7 @@ export interface UseSpaceStorageSettingsResult {
   // Untracked files the `local` rules keep out of Git that leaving `local`
   // releases; `null` when they could not be counted.
   pendingLocalFileCount: number | null;
+  external: boolean;
   lfsAvailable: boolean;
   lfsAvailabilityLoaded: boolean;
   lfsVersion: string | null;
@@ -217,6 +218,7 @@ export function useSpaceStorageSettings({
   const [projectConfigStatus, setProjectConfigStatus] =
     useState<StorageProjectConfigStatus>("loading");
   const {
+    external,
     lfsAvailable,
     lfsAvailabilityLoaded,
     lfsVersion,
@@ -646,6 +648,7 @@ export function useSpaceStorageSettings({
     isRoot,
     pendingStrategy,
     pendingLocalFileCount,
+    external,
     lfsAvailable,
     lfsAvailabilityLoaded,
     lfsVersion,

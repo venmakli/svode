@@ -9,14 +9,16 @@ use tauri::{AppHandle, Manager};
 use super::AppProcessState;
 use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use crate::AppError;
-use crate::space::app_variables::{
-    AppEnvironment, AppVariableOwnerContext, VariableScope, VariablesProblem, resolve_environment,
-};
-use crate::space::app_variables::{publish_variables_changed, run_locked};
+use crate::space::app_variables::publish_variables_changed;
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::AppProcessRuntime;
 use svode_core::system_path;
 use svode_runtime::apps::MissingAppVariable;
+use svode_runtime::error::VariablesProblem;
+use svode_runtime::variables::VariableScope;
+use svode_runtime::variables::catalog::{
+    AppEnvironment, AppVariableOwnerContext, resolve_environment,
+};
 
 /// Why Variables keep a process App from launching.
 #[derive(Debug)]
@@ -104,15 +106,18 @@ pub(crate) async fn resolve_runtime_environment(
         .path()
         .app_config_dir()
         .map_err(|error| AppError::General(error.to_string()))?;
-    let resolved = run_locked(&app.state::<AppSettingsState>(), move || {
-        Ok(resolve_environment(
-            &config_dir,
-            &context,
-            &declaration,
-            &svode_core::variables::DeviceSecretStore::new(&config_dir),
-        ))
-    })
-    .await?;
+    let resolved = app
+        .state::<AppSettingsState>()
+        .variables()
+        .run_locked(move || {
+            Ok(resolve_environment(
+                &config_dir,
+                &context,
+                &declaration,
+                &svode_core::variables::DeviceSecretStore::new(&config_dir),
+            ))
+        })
+        .await?;
     if resolved.usage_changed {
         publish_variables_changed(app);
     }

@@ -75,8 +75,17 @@ impl RemoteRoutes {
                     .any(|(root, canonical)| path.starts_with(root) || path.starts_with(canonical))
             })
         };
-        // An addressed request exposes its legacy path as a string or a
-        // string set. Avoid re-decoding unrelated embedded payloads.
+        // A Variables request additionally carries its address in a
+        // nested scope or App context DTO. Inspect those explicit path
+        // fields, not arbitrary payload values or large content trees.
+        let nested_owner = |params: &Value| {
+            ["scope", "context"].iter().any(|name| {
+                params
+                    .get(name)
+                    .and_then(|owner| owner.get("projectPath"))
+                    .is_some_and(known)
+            })
+        };
         params.as_object().is_some_and(|params| {
             params.values().any(|value| {
                 known(value)
@@ -84,7 +93,8 @@ impl RemoteRoutes {
                         .as_array()
                         .is_some_and(|items| items.iter().any(known))
             })
-        })
+        }) || nested_owner(params)
+            || params.get("input").is_some_and(nested_owner)
     }
 
     pub(crate) fn window(&self, label: &str) -> Option<Arc<RemoteProject>> {
@@ -641,6 +651,7 @@ impl RemoteProject {
                     | Capability::AgentContext
                     | Capability::Actors
                     | Capability::Mcp
+                    | Capability::Variables
             ),
             Address::Project(project) => self.contains(Path::new(project)),
             Address::Space { space, project } | Address::SpaceConfig { space, project } => {

@@ -1,3 +1,10 @@
+import * as m from "@/paraglide/messages.js";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  projectRuntimeAvailable,
+  useProjectConnection,
+} from "@/features/runtime-connection/connection";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { useSpace } from "@/features/space";
 import { useProjectSpaceGitTypes } from "../hooks/use-project-space-git-types";
@@ -22,11 +29,20 @@ export function ProjectSettingsContent({
   registerLeaveGuard: (guard: SettingsLeaveGuard) => () => void;
 }) {
   const open = true;
-  const { activeRootPath, activeRootName, activeRootIcon, spaces } =
-    useSpace();
+  const { activeRootPath, activeRootName, activeRootIcon, spaces } = useSpace();
   const projectPath = activeRootPath!;
   const projectName = activeRootName || "Project";
   const { section, spacePath } = destination;
+  const scopedSettings = section === "storage" || section === "variables";
+  const remote = scopedSettings && isRemoteCopyKey(projectPath);
+  const { status } = useProjectConnection(remote ? projectPath : null);
+  const blocked = remote
+    ? !projectRuntimeAvailable(status)
+      ? m.runtime_error_connection_unavailable()
+      : status?.capabilities?.includes(section) === false
+        ? m.runtime_error_capability_unavailable()
+        : null
+    : null;
   const reveal = {
     owner: spacePath === projectPath ? null : spacePath,
     request: destination,
@@ -72,7 +88,24 @@ export function ProjectSettingsContent({
 
       {section === "general" && <ProjectGeneralSection {...owners} />}
 
-      {section === "variables" && (
+      {blocked ? (
+        <Alert>
+          <AlertDescription>{blocked}</AlertDescription>
+        </Alert>
+      ) : (
+        remote && (
+          <Alert>
+            <AlertDescription>
+              {m.settings_runtime_host({
+                machine:
+                  status?.machineName ?? m.runtime_connection_remote_machine(),
+              })}
+            </AlertDescription>
+          </Alert>
+        )
+      )}
+
+      {section === "variables" && !blocked && (
         <ProjectVariablesSection
           {...owners}
           registerLeaveGuard={registerSectionGuard}
@@ -81,7 +114,7 @@ export function ProjectSettingsContent({
 
       {section === "git" && <ProjectGitSection {...owners} />}
 
-      {section === "storage" && (
+      {section === "storage" && !blocked && (
         <ProjectStorageSection
           {...owners}
           registerLeaveGuard={registerSectionGuard}

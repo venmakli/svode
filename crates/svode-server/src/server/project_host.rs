@@ -38,6 +38,7 @@ struct Installation {
     autocommit: AutocommitService,
     nonces: WriteNonceRegistry,
     setup: AgentSetupHost,
+    variables: svode_runtime::variables::VariableState,
     context: svode_runtime::agent_context::state::AgentContextState,
     mcp: svode_runtime::mcp::host::McpConfigState,
     agents: Arc<AgentSessionHost>,
@@ -102,6 +103,7 @@ impl ProjectPlacement {
                 git,
                 nonces: WriteNonceRegistry::default(),
                 setup,
+                variables: Default::default(),
                 context: svode_runtime::agent_context::state::AgentContextState::new(),
                 mcp: svode_runtime::mcp::host::McpConfigState::new(),
                 agents,
@@ -150,6 +152,61 @@ impl ProjectPlacement {
 
     pub(super) fn actor_access(&self) -> &RepositoryAccessState {
         &self.0.repositories.access
+    }
+
+    pub(super) fn variables(&self) -> &svode_runtime::variables::VariableState {
+        &self.0.variables
+    }
+
+    pub(super) fn git_service(&self) -> &Arc<GitService> {
+        &self.0.git
+    }
+
+    pub(super) fn download_lfs(&self, key: IndexKey) {
+        let Ok(lease) = self.admit_runtime_work(key.project(), "background_lfs_download") else {
+            return;
+        };
+        let placement = self.clone();
+        self.executor().spawn(async move {
+            let _lease = lease;
+            let runtime = placement.projects();
+            runtime
+                .storage()
+                .download_missing(
+                    runtime.index(),
+                    placement.git_runtime(),
+                    placement.git_service().clone(),
+                    key,
+                    &|signal| placement.publish_signal(signal),
+                )
+                .await;
+        });
+    }
+
+    fn refresh_unsent_lfs(&self, repository: &Path) {
+        let placement = self.clone();
+        let repository = repository.to_path_buf();
+        self.executor().spawn(async move {
+            let runtime = placement.projects();
+            // Resolve the repository in the serving index before admitting a job.
+            let Some(key) = runtime.index().key_for_space_dir(&repository).await else {
+                return;
+            };
+            let Ok(lease) = placement.admit_runtime_work(key.project(), "background_lfs_unsent")
+            else {
+                return;
+            };
+            let _lease = lease;
+            runtime
+                .storage()
+                .refresh_repository_unsent(
+                    runtime.index(),
+                    placement.git_runtime(),
+                    &repository,
+                    &|signal| placement.publish_signal(signal),
+                )
+                .await;
+        });
     }
 
     pub(super) fn git_runtime(&self) -> &GitRuntime {
@@ -277,10 +334,20 @@ impl ProjectHost for ProjectPlacement {
         self.0.git.repair_scope_best_effort(project, dir).await;
     }
 
-    // Desktop-specific LFS download and WebView asset delivery hold these keys.
-    async fn release_index_keys(&self, _keys: Vec<IndexKey>) {}
+    async fn release_index_keys(&self, keys: Vec<IndexKey>) {
+        self.projects().storage().release_keys(keys).await;
+    }
 
-    async fn space_unready(&self, _key: IndexKey) {}
+    async fn space_unready(&self, key: IndexKey) {
+        self.projects()
+            .storage()
+            .set_lfs_state_with(
+                &|signal| self.publish_signal(signal),
+                &key,
+                svode_core::storage::lfs::LfsState::NotApplicable,
+            )
+            .await;
+    }
 
     fn publish(&self, signal: ProjectSignal) {
         self.publish_signal(&Signal::Project(signal));
@@ -481,6 +548,9 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
                     .index()
                     .invalidate_project_backlinks(key.project())
                     .await;
+                if !cli.file_server_unreachable(repository) {
+                    placement.download_lfs(key);
+                }
             }
             placement.invalidate_actors(repository);
         })
@@ -503,5 +573,9 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
         }
     }
 
-    fn refresh_unsent_lfs(&self, _repository: &Path) {}
+    fn refresh_unsent_lfs(&self, repository: &Path) {
+        if let Some(placement) = self.placement() {
+            placement.refresh_unsent_lfs(repository);
+        }
+    }
 }

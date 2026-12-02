@@ -204,6 +204,8 @@ function addressesActiveCopy(
     operation.startsWith("agent_context_") ||
     operation.startsWith("agent_actors_") ||
     operation.startsWith("mcp_") ||
+    ["get_app_variables", "get_secret_store", "upsert_app_variable", "remove_app_variable",
+      "recover_app_variables", "set_app_variable_binding"].includes(operation) ||
     Object.values(params).some(
       (value) => typeof value === "string" && isRemoteCopyKey(value),
     )

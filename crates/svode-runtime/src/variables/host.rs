@@ -1,48 +1,57 @@
+use super::catalog::{self as app_variables, AppVariableOwnerContext, storage_error};
 use super::mutations::{self, Mutation};
 use super::{
-    self as app_variables, AppVariableOwnerContext, VariableScope, config_dir, run_locked,
-    storage_error,
-};
-use crate::AppError;
-use crate::runtime::{LocalRuntime, RuntimeSignals};
-use crate::space::settings::AppSettingsState;
-use std::path::Path;
-use svode_core::apps::manifest::{read_and_validate_manifest, resolve_app_owner};
-use svode_core::system_path;
-use svode_core::variables::{self as core, DeviceSecretStore, Service, SourceOwner};
-use svode_runtime::signals::{Signal, VariablesChange};
-use svode_runtime::variables::{
     AppVariableBindingInput, AppVariableContextInput, AppVariablesCatalog, RemoveAppVariableInput,
     SecretStoreLocation, UpsertAppVariableInput, VariableMutationResult, VariableOperations,
     VariableRecoveryResult,
 };
-use tauri::{AppHandle, Manager};
+use super::{VariableScope, VariableState};
+use crate::error::AppError;
+use crate::signals::VariablesChange;
+use std::future::Future;
+use std::path::Path;
+use std::path::PathBuf;
+use svode_core::apps::manifest::{read_and_validate_manifest, resolve_app_owner};
+use svode_core::git::state::GitRuntime;
+use svode_core::system_path;
+use svode_core::variables::{self as core, DeviceSecretStore, Service, SourceOwner};
 
-impl VariableOperations for LocalRuntime<'_> {
+pub trait VariableHost: Sync {
+    fn variables_state(&self) -> &VariableState;
+    fn variables_config_dir(&self) -> Result<PathBuf, AppError>;
+    fn variables_git(&self) -> &GitRuntime;
+    fn repair_variable_owner(
+        &self,
+        project: &Path,
+        owner: &Path,
+    ) -> impl Future<Output = ()> + Send;
+    fn variable_owner_committed(&self, owner: &Path, repository: &Path);
+    fn publish_variable_signal(&self, change: VariablesChange);
+}
+
+impl<T: VariableHost> VariableOperations for T {
     async fn get_app_variables(
         &self,
         context: Option<AppVariableContextInput>,
         scope: Option<VariableScope>,
         include_global: Option<bool>,
     ) -> Result<AppVariablesCatalog, AppError> {
-        let app = self.app;
-        let state = app.state::<AppSettingsState>();
-        let config = config_dir(app)?;
-        run_locked(&state, move || {
-            let context = context.map(resolve_context).transpose()?;
-            let scope = context.as_ref().map(|c| &c.scope).or(scope.as_ref());
-            let secrets = DeviceSecretStore::new(&config);
-            if include_global == Some(true) && context.is_none() {
-                app_variables::get_source_catalog(&config, scope, &secrets)
-            } else {
-                app_variables::get_catalog(&config, scope, context.as_ref(), &secrets)
-            }
-        })
-        .await
+        let config = self.variables_config_dir()?;
+        self.variables_state()
+            .run_locked(move || {
+                let context = context.map(resolve_context).transpose()?;
+                let scope = context.as_ref().map(|c| &c.scope).or(scope.as_ref());
+                let secrets = DeviceSecretStore::new(&config);
+                if include_global == Some(true) && context.is_none() {
+                    app_variables::get_source_catalog(&config, scope, &secrets)
+                } else {
+                    app_variables::get_catalog(&config, scope, context.as_ref(), &secrets)
+                }
+            })
+            .await
     }
     async fn get_secret_store(&self) -> Result<SecretStoreLocation, AppError> {
-        let app = self.app;
-        let active = DeviceSecretStore::new(&config_dir(app)?).active();
+        let active = DeviceSecretStore::new(&self.variables_config_dir()?).active();
         Ok(SecretStoreLocation {
             kind: active.kind,
             file: (active.kind == core::StoreKind::File)
@@ -54,11 +63,8 @@ impl VariableOperations for LocalRuntime<'_> {
         &self,
         input: UpsertAppVariableInput,
     ) -> Result<VariableMutationResult, AppError> {
-        let app = self.app;
-        let state = app.state::<AppSettingsState>();
         let mutation = run_mutation(
-            app,
-            &state,
+            self,
             input.scope,
             input.source.owner,
             move |owner, secrets| {
@@ -88,11 +94,8 @@ impl VariableOperations for LocalRuntime<'_> {
         &self,
         input: RemoveAppVariableInput,
     ) -> Result<VariableMutationResult, AppError> {
-        let app = self.app;
-        let state = app.state::<AppSettingsState>();
         let mutation = run_mutation(
-            app,
-            &state,
+            self,
             input.scope,
             input.source.owner,
             move |owner, secrets| {
@@ -114,9 +117,7 @@ impl VariableOperations for LocalRuntime<'_> {
         scope: Option<VariableScope>,
         source: SourceOwner,
     ) -> Result<VariableRecoveryResult, AppError> {
-        let app = self.app;
-        let state = app.state::<AppSettingsState>();
-        let mutation = run_mutation(app, &state, scope, source, |owner, secrets| {
+        let mutation = run_mutation(self, scope, source, |owner, secrets| {
             Service::new(secrets).recover(owner).map_err(storage_error)
         })
         .await?;
@@ -130,56 +131,55 @@ impl VariableOperations for LocalRuntime<'_> {
         &self,
         input: AppVariableBindingInput,
     ) -> Result<(), AppError> {
-        let app = self.app;
-        let state = app.state::<AppSettingsState>();
-        let config = config_dir(app)?;
-        run_locked(&state, move || {
-            let context = resolve_context(input.context)?;
-            app_variables::bind(
-                &config,
-                &context,
-                &input.reference_name,
-                input.source,
-                &input.revision,
-                &DeviceSecretStore::new(&config),
-            )
-        })
-        .await?;
-        super::publish_variables_changed(app);
+        let config = self.variables_config_dir()?;
+        self.variables_state()
+            .run_locked(move || {
+                let context = resolve_context(input.context)?;
+                app_variables::bind(
+                    &config,
+                    &context,
+                    &input.reference_name,
+                    input.source,
+                    &input.revision,
+                    &DeviceSecretStore::new(&config),
+                )
+            })
+            .await?;
+        self.publish_variable_signal(VariablesChange::Unspecified(()));
         Ok(())
     }
 }
 
 async fn run_mutation(
-    app: &AppHandle,
-    state: &AppSettingsState,
+    host: &impl VariableHost,
     scope: Option<VariableScope>,
     source: SourceOwner,
     operation: impl FnOnce(&core::Owner, &DeviceSecretStore) -> Result<Option<core::Change>, AppError>
     + Send
     + 'static,
 ) -> Result<Mutation, AppError> {
-    let config = config_dir(app)?;
+    let config = host.variables_config_dir()?;
     let secrets = DeviceSecretStore::new(&config);
     let project = scope
         .as_ref()
         .map(|s| std::path::PathBuf::from(&s.project_path));
     let result = async {
-        let owner = run_locked(state, move || {
-            Ok(app_variables::owner(&config, scope.as_ref(), &source)?)
-        })
-        .await?;
+        let owner = host
+            .variables_state()
+            .run_locked(move || Ok(app_variables::owner(&config, scope.as_ref(), &source)?))
+            .await?;
         if let (Some(project), Ok(path)) = (project.as_deref(), owner.scope_path()) {
-            crate::git::delivery::repair_scope_best_effort(app, project, path).await;
+            host.repair_variable_owner(project, path).await;
         }
         let write_owner = owner.clone();
-        let git = app.state::<crate::git::GitState>();
+        let git = host.variables_git();
         mutations::apply(
             &owner,
             project.as_deref(),
-            &git,
-            run_locked(state, move || operation(&write_owner, &secrets)),
-            |_cli, space, repo| crate::git::delivery::publish_commit(app, space, repo),
+            git,
+            host.variables_state()
+                .run_locked(move || operation(&write_owner, &secrets)),
+            |_cli, space, repo| host.variable_owner_committed(space, repo),
         )
         .await
     }
@@ -192,8 +192,7 @@ async fn run_mutation(
         }) => VariablesChange::Mutation(change.clone()),
         _ => VariablesChange::Unspecified(()),
     };
-    app.state::<RuntimeSignals>()
-        .publish(&Signal::variables(change));
+    host.publish_variable_signal(change);
     result
 }
 fn resolve_context(input: AppVariableContextInput) -> Result<AppVariableOwnerContext, AppError> {

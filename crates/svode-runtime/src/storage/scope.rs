@@ -1,11 +1,11 @@
-//! Desktop view of the effective assets scope: the shared resolution rule plus
+//! Runtime view of the effective assets scope: the shared resolution rule plus
 //! the default S3 prefix the storage settings surface presents.
 
 use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
-use crate::index::{IndexKey, IndexState};
-use crate::space::types::AssetsSpaceConfig;
+use svode_core::index::{IndexKey, state::IndexRuntimeState};
+use svode_core::storage::config::AssetsSpaceConfig;
 use svode_core::storage::scope::{self as core_scope, AssetsScope};
 use svode_core::storage::strategy::default_s3_prefix;
 
@@ -21,21 +21,21 @@ pub struct AssetsStorageScope {
 }
 
 pub async fn resolve_effective_storage_scope(
-    index_state: &IndexState,
+    index_state: &IndexRuntimeState,
     project: &Path,
     space_id: Option<&str>,
 ) -> Result<AssetsStorageScope, AppError> {
-    let scope = core_scope::resolve_assets_scope(&index_state.core, project, space_id).await?;
+    let scope = core_scope::resolve_assets_scope(index_state, project, space_id).await?;
     Ok(with_default_s3_prefix(project, scope))
 }
 
 pub async fn resolve_effective_storage_scope_for_key(
-    index_state: &IndexState,
+    index_state: &IndexRuntimeState,
     project: &Path,
     requested_key: IndexKey,
 ) -> Result<AssetsStorageScope, AppError> {
     let scope =
-        core_scope::resolve_assets_scope_for_key(&index_state.core, project, requested_key).await?;
+        core_scope::resolve_assets_scope_for_key(index_state, project, requested_key).await?;
     Ok(with_default_s3_prefix(project, scope))
 }
 
@@ -55,8 +55,8 @@ fn with_default_s3_prefix(project: &Path, scope: AssetsScope) -> AssetsStorageSc
 #[cfg(test)]
 mod tests {
     use super::resolve_effective_storage_scope;
-    use crate::index::IndexState;
     use std::path::Path;
+    use svode_core::index::state::IndexRuntimeState;
 
     fn write_config(dir: &Path, strategy: &str) {
         std::fs::create_dir_all(dir.join(".svode")).expect("svode dir");
@@ -79,7 +79,7 @@ mod tests {
         std::fs::create_dir_all(&project).expect("project dir");
         write_config(&project, "lfs-s3");
 
-        let scope = resolve_effective_storage_scope(&IndexState::new(), &project, None)
+        let scope = resolve_effective_storage_scope(&IndexRuntimeState::default(), &project, None)
             .await
             .expect("scope");
 

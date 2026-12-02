@@ -23,6 +23,8 @@ const titles: Record<VariablesProblemCategory, () => string> = {
 // The secrets file refused, not the system password store; the Variables
 // page names the file itself above the catalog.
 function secretsFileFix(problem: VariablesProblem) {
+  if (problem.code === "secret_store")
+    return m.variables_problem_fix_secret_store_host;
   if (problem.code === "secret_file_unsafe")
     return m.variables_problem_fix_secret_file_unsafe;
   if (problem.code === "secret_file_invalid")
@@ -35,7 +37,8 @@ function reason(problem: VariablesProblem) {
     case "unavailable":
       return problem.file
         ? m.variables_problem_reason_unavailable_file()
-        : secretsFileFix(problem)
+        : problem.code === "secret_file_unsafe" ||
+            problem.code === "secret_file_invalid"
           ? m.variables_problem_reason_secret_file()
           : m.variables_problem_reason_unavailable_store();
     case "legacy_format":

@@ -18,34 +18,41 @@ export function useSpaceLfsStateSync(projectPath: string | null): void {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
 
-    listenSpaceLfsStateChanged(projectPath, (event) => {
-      if (cancelled) return;
-      if (event.projectPath !== projectPath) return;
-      const status = {
-        state: event.state,
-        missing: event.missing,
-        unsent: event.unsent ?? null,
-      };
-      const targetId = event.spaceId;
-      // No Space id: the project's own repository, the root Space.
-      if (!targetId) {
-        useSpaceStore.setState({ activeRootLfs: status });
-        return;
-      }
+    listenSpaceLfsStateChanged(
+      projectPath,
+      (event) => {
+        if (cancelled) return;
+        if (event.projectPath !== projectPath) return;
+        const status = {
+          state: event.state,
+          missing: event.missing,
+          unsent: event.unsent ?? null,
+        };
+        const targetId = event.spaceId;
+        // No Space id: the project's own repository, the root Space.
+        if (!targetId) {
+          useSpaceStore.setState({ activeRootLfs: status });
+          return;
+        }
 
-      useSpaceStore.setState((state) => ({
-        spaces: state.spaces.map((space) =>
-          space.id === targetId
-            ? {
-                ...space,
-                lfsState: status.state,
-                lfsMissing: status.missing,
-                lfsUnsent: status.unsent,
-              }
-            : space,
-        ),
-      }));
-    })
+        useSpaceStore.setState((state) => ({
+          spaces: state.spaces.map((space) =>
+            space.id === targetId
+              ? {
+                  ...space,
+                  lfsState: status.state,
+                  lfsMissing: status.missing,
+                  lfsUnsent: status.unsent,
+                }
+              : space,
+          ),
+        }));
+      },
+      () => {
+        if (!cancelled)
+          void requestSpaceLfsUnsent(projectPath).catch(console.warn);
+      },
+    )
       .then((dispose) => {
         if (cancelled) dispose();
         else {

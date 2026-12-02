@@ -264,3 +264,85 @@ test("execution-host interests and device-agent reads carry the copy session, ne
     dom.window.close();
   }
 });
+
+test("Variables read and invalidation stay with their selected execution host", async () => {
+  const { setActiveCopySession } = await import("./copy-address");
+  const { getAppVariables, listenAppVariablesChanged } =
+    await import("@/platform/settings/app-variables-api");
+  const dom = new JSDOM("", { url: "http://localhost/" });
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: dom.window,
+  });
+  let publish: ((signal: unknown) => void) | undefined;
+  let resolveRead!: (value: unknown) => void;
+  const pending = new Promise((resolve) => {
+    resolveRead = resolve;
+  });
+  const requests: Array<{
+    request: Record<string, unknown>;
+    copySession?: number;
+  }> = [];
+  mockNativeIpc(
+    (command, args) => {
+      expect(command).toBe("runtime_request");
+      const request = args as (typeof requests)[number] & {
+        channel?: { onmessage: (signal: unknown) => void };
+      };
+      requests.push(request);
+      if (request.request.type === "connect_signals") {
+        publish = request.channel?.onmessage;
+        return 42;
+      }
+      if (request.request.operation === "get_app_variables") return pending;
+      return null;
+    },
+    { rawRuntimeRequests: true },
+  );
+  try {
+    setActiveCopySession(1);
+    let invalidated = 0;
+    const dispose = await listenAppVariablesChanged(() => invalidated++);
+    expect(requests.at(-1)?.request.scope).toEqual({ kind: "execution_host" });
+    expect(requests.at(-1)?.copySession).toBe(1);
+    publish?.({ name: "app-settings:variables-changed", payload: null });
+    expect(invalidated).toBe(0);
+    publish?.({
+      name: "app-settings:variables-changed",
+      payload: null,
+      copySession: 1,
+    });
+    expect(invalidated).toBe(1);
+    publish?.({
+      name: "runtime:refresh",
+      payload: { projectPath: "svode-remote:project", spaces: [] },
+      copySession: 1,
+    });
+    expect(invalidated).toBe(2);
+    const read = getAppVariables(undefined, {
+      projectPath: "svode-remote:project",
+      spaceId: null,
+    });
+    expect(requests.at(-1)?.request.operation).toBe("get_app_variables");
+    expect(requests.at(-1)?.copySession).toBe(1);
+    setActiveCopySession(2);
+    publish?.({
+      name: "app-settings:variables-changed",
+      payload: null,
+      copySession: 1,
+    });
+    expect(invalidated).toBe(2);
+    resolveRead({ entries: [], owners: [] });
+    await expect(read).rejects.toThrow();
+    dispose();
+  } finally {
+    setActiveCopySession(undefined);
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: previousWindow,
+    });
+    dom.window.close();
+  }
+});

@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::{Mutex, mpsc};
 
 use crate::error::AppError;
 
@@ -24,7 +26,7 @@ pub struct AppSettingsState {
     /// Serializes Variables operations, which hold it around their Keychain
     /// calls (`run_locked`); the preference commands never take it
     /// (DF-365 R2).
-    operation_lock: Arc<Mutex<()>>,
+    variables: svode_runtime::variables::VariableState,
     /// The queue of the settings executor, started with the first write.
     preference_writes: Mutex<Option<mpsc::Sender<PreferenceWrite>>>,
 }
@@ -34,8 +36,8 @@ impl AppSettingsState {
         Self::default()
     }
 
-    pub(crate) fn operation_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.operation_lock)
+    pub(crate) fn variables(&self) -> &svode_runtime::variables::VariableState {
+        &self.variables
     }
 
     /// Queues the locale write behind the earlier preference writes and
@@ -293,10 +295,10 @@ fn set_app_theme(config_dir: &Path, theme: &str) -> Result<PreferenceMutation, A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::app_variables::SecretStore;
     use crate::space::types::{AppAgentSettings, DetectedCli};
     use std::sync::Barrier;
     use std::time::Duration;
+    use svode_core::variables::SecretStore;
     use svode_core::variables::{
         Context, Kind, Mode, Owner, Save, SaveOperation, Service, SourceOwner,
     };
@@ -671,13 +673,15 @@ mod tests {
         let operation = tokio::spawn({
             let state = Arc::clone(state);
             async move {
-                crate::space::app_variables::run_locked(&state, move || {
-                    Service::new(&secrets)
-                        .catalog(&owner)
-                        .map(|catalog| catalog.entries.len())
-                        .map_err(|failure| AppError::Storage(failure.to_string()))
-                })
-                .await
+                state
+                    .variables()
+                    .run_locked(move || {
+                        Service::new(&secrets)
+                            .catalog(&owner)
+                            .map(|catalog| catalog.entries.len())
+                            .map_err(|failure| AppError::Storage(failure.to_string()))
+                    })
+                    .await
             }
         });
         tokio::time::timeout(WITHIN, entered)

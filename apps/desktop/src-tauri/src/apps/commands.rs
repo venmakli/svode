@@ -12,8 +12,7 @@ use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use super::{AppProcessState, AppSourceState};
 use crate::AppError;
 use crate::runtime::LocalRuntime;
-use crate::space::app_variables::{AppEnvironment, clear_owner_usage};
-use crate::space::app_variables::{publish_variables_changed, run_locked};
+use crate::space::app_variables::publish_variables_changed;
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::{
     APP_MANIFEST_NAME, AppManifestDiagnostic, AppProcessRuntime, AppRuntimeType, ResolvedAppOwner,
@@ -23,6 +22,7 @@ use svode_core::system_path;
 use svode_runtime::apps::{
     AppManifestInspection, AppOperations, AppProcessDetails, AppProcessLogs,
 };
+use svode_runtime::variables::catalog::{AppEnvironment, clear_owner_usage};
 #[cfg(test)]
 use svode_runtime::{apps::MissingAppVariable, error::VariablesProblem};
 
@@ -379,10 +379,10 @@ async fn clear_variable_usage(
     let Ok(config_dir) = app.path().app_config_dir() else {
         return;
     };
-    let changed = run_locked(settings_state, move || {
-        clear_owner_usage(&config_dir, &owner_key)
-    })
-    .await;
+    let changed = settings_state
+        .variables()
+        .run_locked(move || clear_owner_usage(&config_dir, &owner_key))
+        .await;
     if matches!(changed, Ok(true)) {
         publish_variables_changed(app);
     }

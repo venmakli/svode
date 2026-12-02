@@ -7,13 +7,20 @@
 //! refuses to run the file meanwhile with `ETXTBSY` ("Text file busy"). That
 //! holds for the test itself and for every process that runs the file later:
 //! git with its hooks, `core.sshCommand` or a Git LFS transfer agent.
-//! [`write_executable`] never opens the file in the test process, so there is
+//! `write_executable` never opens the file in the test process, so there is
 //! no descriptor to inherit.
-#![cfg(unix)]
+//!
+//! The S3 stand also supports Windows for the LFS registration fixtures.
 
+pub mod s3;
+
+#[cfg(unix)]
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 /// Creates or overwrites the executable file `path` with `contents` and mode
@@ -23,6 +30,7 @@ use std::process::{Command, Stdio};
 /// pipe; the test process only sets the permissions, so it never holds a
 /// descriptor of the file a spawned process could inherit. The same path may
 /// be overwritten again, also while nothing runs it.
+#[cfg(unix)]
 pub fn write_executable(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let path = path.as_ref();
     let mut writer = Command::new("/bin/sh")

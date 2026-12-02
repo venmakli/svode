@@ -57,6 +57,11 @@ export interface LfsStatusDto {
   unsent: LfsUnsentDto | null;
 }
 
+export interface LfsStatusSnapshotDto extends LfsStatusDto {
+  gitLfsAvailable?: boolean;
+  gitLfsVersion?: string | null;
+}
+
 export interface LfsStateChangedEventDto extends LfsStatusDto {
   projectPath: string;
   spaceId: string | null;

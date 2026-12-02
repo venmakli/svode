@@ -153,6 +153,7 @@ if (process.env.SVODE_STORAGE_SECTION_DOM !== "1") {
       isRoot: true,
       pendingStrategy: null,
       pendingLocalFileCount: 0,
+      external: false,
       lfsAvailable: true,
       lfsAvailabilityLoaded: true,
       lfsVersion: "3.7.1",
@@ -724,6 +725,35 @@ if (process.env.SVODE_STORAGE_SECTION_DOM !== "1") {
     expect(ready.textContent?.includes("Git LFS remote")).toBe(false);
     expect(ready.textContent?.includes("All files downloaded.")).toBe(true);
     expect(buttons("Download files", ready).length).toBe(0);
+  });
+
+  test("Remote project LFS access never offers a local credentials dialog", async () => {
+    await render(
+      storageFixture({
+        external: true,
+        assetsStrategy: "lfs-remote",
+        savedAssetsStrategy: "lfs-remote",
+        lfsState: "missing-creds",
+        lfsRemoteDiagnostic: {
+          state: "missing-creds",
+          reason: "auth-required",
+          authMethod: "https",
+          remoteUrl: "https://git.example.test/repo.git",
+          terminalCommand: "git lfs install",
+          detail: null,
+        },
+      }),
+    );
+    expect(document.body.textContent).toContain(
+      "Configure Git access on the project machine",
+    );
+    expect(document.body.textContent).toContain(
+      "Command on the project machine",
+    );
+    expect(buttons("Sign in to remote").length).toBe(0);
+    // The provider's check follows the separate routing-policy check.
+    await press(buttons("Check again", group("Status")).at(-1)!);
+    expect(calls).toEqual(["diagnoseLfsRemote"]);
   });
 
   test("LFS objects: all downloaded, the download with its progress, files left with their cause and list, no access", async () => {

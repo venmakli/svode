@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::s3::S3Stand;
 use serde_json::json;
 use svode_core::git::ops::ensure_svode_gitignore;
 use svode_core::git::state::GitRuntime;
@@ -18,6 +17,7 @@ use svode_core::storage::connection::{ConnectRequest, check_readiness, connect};
 use svode_core::storage::lfs::LfsState;
 use svode_core::storage::lfs_download::{DownloadPlan, download, missing_files, plan_download};
 use svode_core::storage::s3::{CONFIG_REL, SecretBindings};
+use svode_testkit::s3::S3Stand;
 
 const PATH_KEY: &str = "lfs.customtransfer.svode-lfs.path";
 const TEST_ROOT: &str = "SVODE_LFS_REGISTRATION_FIXTURE";

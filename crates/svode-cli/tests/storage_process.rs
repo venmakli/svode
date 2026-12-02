@@ -17,10 +17,10 @@ mod unix {
     use serde_json::{Value, json};
 
     use super::common::process::{BIN, ROUTINE_CALLER_TOKEN, TEST_IDENTIFIER, code};
-    use super::common::s3::S3Stand;
     use svode_core::git::cli::GitCli;
     use svode_core::git::state::GitRuntime;
     use svode_core::storage::lfs_download::{DownloadStop, LfsFile, download, missing_files};
+    use svode_testkit::s3::S3Stand;
 
     const ACCESS: &str = "fixture-access";
     /// Values the tests set; none may appear in any output.

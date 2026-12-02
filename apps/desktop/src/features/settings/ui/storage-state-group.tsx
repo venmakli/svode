@@ -61,7 +61,7 @@ export function StorageStateGroup({
                     ? m.storage_lfs_remote_checking()
                     : ready && !diagnostic
                       ? m.storage_lfs_remote_ready_desc()
-                      : remoteDiagnosticMessage(diagnostic)}
+                      : remoteDiagnosticMessage(diagnostic, settings.external)}
                 </span>
                 {diagnostic?.remoteUrl ? (
                   <span className="block break-all">
@@ -93,7 +93,8 @@ export function StorageStateGroup({
                       className="animate-spin"
                     />
                   ) : null}
-                  {diagnostic?.reason === "auth-required" &&
+                  {!settings.external &&
+                  diagnostic?.reason === "auth-required" &&
                   diagnostic.authMethod === "https"
                     ? m.storage_lfs_remote_sign_in()
                     : m.storage_lfs_policy_refresh_action()}
@@ -106,7 +107,11 @@ export function StorageStateGroup({
           <SettingsRow
             key="command"
             layout="stacked"
-            label={m.storage_lfs_remote_command_label()}
+            label={
+              settings.external
+                ? m.storage_lfs_host_command_label()
+                : m.storage_lfs_remote_command_label()
+            }
           >
             <code className="block rounded-md bg-muted/50 px-3 py-2 font-mono text-xs break-all">
               {diagnostic.terminalCommand}
@@ -142,7 +147,7 @@ export function StorageStateGroup({
         ) : null}
       </SettingsGroup>
       <GitRemoteAuthDialog
-        open={settings.lfsRemoteAuthOpen}
+        open={!settings.external && settings.lfsRemoteAuthOpen}
         challenge={settings.lfsRemoteAuthChallenge}
         saving={settings.lfsRemoteAuthSaving}
         error={settings.lfsRemoteAuthError}
@@ -153,7 +158,10 @@ export function StorageStateGroup({
   );
 }
 
-function remoteDiagnosticMessage(diagnostic: RemoteDiagnostic): string {
+function remoteDiagnosticMessage(
+  diagnostic: RemoteDiagnostic,
+  external: boolean,
+): string {
   if (!diagnostic) return m.storage_lfs_remote_setup_desc();
   switch (diagnostic.reason) {
     case "ready":
@@ -163,6 +171,7 @@ function remoteDiagnosticMessage(diagnostic: RemoteDiagnostic): string {
     case "remote-missing":
       return m.storage_lfs_remote_missing_remote();
     case "auth-required":
+      if (external) return m.storage_lfs_host_auth_required();
       return diagnostic.authMethod === "ssh"
         ? m.storage_lfs_remote_auth_required_ssh()
         : m.storage_lfs_remote_auth_required_https();

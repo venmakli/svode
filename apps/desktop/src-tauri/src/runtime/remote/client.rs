@@ -574,6 +574,158 @@ impl RemoteProject {
     /// Some project-scoped operations identify a registered child with a
     /// client-issued key. Only keys belonging to this open copy may cross
     /// the transport, and the host resolves the resulting registered id.
+    fn un_scope_variable_owner(&self, owner: &mut Value) -> Result<(), RuntimeError> {
+        if owner["scope"] == "space" {
+            self.un_scope_space_id(&mut owner["id"])?;
+        }
+        Ok(())
+    }
+
+    fn un_scope_variable_scope(&self, scope: &mut Value) -> Result<(), RuntimeError> {
+        if let Some(project) = scope.get("projectPath").and_then(Value::as_str)
+            && !self.is_root(Path::new(project))
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        if let Some(id) = scope.get_mut("spaceId") {
+            self.un_scope_space_id(id)?;
+        }
+        Ok(())
+    }
+
+    fn un_scope_bindings(&self, bindings: &mut Value) -> Result<(), RuntimeError> {
+        if !bindings.is_null() {
+            for field in ["accessKey", "secretKey"] {
+                if let Some(source) = bindings.get_mut(field) {
+                    self.un_scope_variable_owner(&mut source["owner"])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn un_scope_storage_call(
+        &self,
+        operation: &str,
+        params: &mut Map<String, Value>,
+        capability: Capability,
+    ) -> Result<(), RuntimeError> {
+        match capability {
+            Capability::Storage => {
+                if let Some(id) = params.get_mut("spaceId") {
+                    self.un_scope_space_id(id)?;
+                }
+                for field in ["s3Bindings", "bindings"] {
+                    if let Some(bindings) = params.get_mut(field) {
+                        self.un_scope_bindings(bindings)?;
+                    }
+                }
+            }
+            Capability::Variables => {
+                for field in ["context", "scope"] {
+                    if let Some(scope) = params.get_mut(field) {
+                        self.un_scope_variable_scope(scope)?;
+                    }
+                }
+                if let Some(input) = params.get_mut("input") {
+                    for field in ["scope", "context"] {
+                        if let Some(scope) = input.get_mut(field) {
+                            self.un_scope_variable_scope(scope)?;
+                        }
+                    }
+                    if let Some(source) = input.get_mut("source").filter(|source| !source.is_null())
+                    {
+                        self.un_scope_variable_owner(&mut source["owner"])?;
+                    }
+                }
+                if operation == "recover_app_variables" {
+                    if let Some(source) = params.get_mut("source") {
+                        self.un_scope_variable_owner(source)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn scope_variable_owner(&self, owner: &mut Value) {
+        if owner["scope"] == "space"
+            && let Some(id) = owner["id"].as_str()
+        {
+            owner["id"] = json!(space_key(&self.address, id));
+        }
+    }
+
+    fn scope_storage_result(&self, operation: &str, value: &mut Value) {
+        if !self.is_external() {
+            return;
+        }
+        match operation {
+            "list_assets" => {
+                if let Some(rows) = value.as_array_mut() {
+                    for row in rows {
+                        if let Some(id) = row["id"].as_str() {
+                            row["id"] = json!(related_key(&self.address, "asset", id));
+                        }
+                    }
+                }
+            }
+            "get_assets_config" => {
+                if let Some(id) = value["ownerSpaceId"].as_str() {
+                    value["ownerSpaceId"] = json!(space_key(&self.address, id));
+                }
+            }
+            "get_s3_bindings" => {
+                for field in ["accessKey", "secretKey"] {
+                    if let Some(source) = value["bindings"].get_mut(field) {
+                        self.scope_variable_owner(&mut source["owner"]);
+                    }
+                }
+            }
+            "get_app_variables" => {
+                self.scope_variable_owner(&mut value["defaultOwner"]);
+                if let Some(owners) = value["owners"].as_array_mut() {
+                    for owner in owners {
+                        if owner["owner"]["scope"] == "project" {
+                            owner["label"] = json!(self.root);
+                        }
+                        self.scope_variable_owner(&mut owner["owner"]);
+                        if !owner["problem"].is_null() {
+                            self.scope_variable_owner(&mut owner["problem"]["owner"]);
+                        }
+                    }
+                }
+                if let Some(entries) = value["entries"].as_array_mut() {
+                    for entry in entries {
+                        if entry["source"]["owner"]["scope"] == "project" {
+                            entry["ownerLabel"] = json!(self.root);
+                        }
+                        self.scope_variable_owner(&mut entry["source"]["owner"]);
+                    }
+                }
+                if let Some(context) = value["context"].as_array_mut() {
+                    for reference in context {
+                        self.scope_variable_owner(&mut reference["source"]["owner"]);
+                    }
+                }
+                // usedIn.ownerDirectory and problem.file are display evidence for
+                // this host, never client filesystem targets.
+            }
+            "upsert_app_variable" | "remove_app_variable" | "recover_app_variables" => {
+                if let Some(effects) = value["effects"].as_array_mut() {
+                    for effect in effects {
+                        if let Some(path) = effect["ownerPath"].as_str() {
+                            effect["ownerPath"] =
+                                json!(related_key(&self.address, "variable-owner", path));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn un_scope_child_id(&self, params: &mut Map<String, Value>) -> Result<(), RuntimeError> {
         if !self.is_external() {
             return Ok(());
@@ -942,7 +1094,14 @@ impl RemoteProject {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-            result = self.dispatch(operation, declaration, target, &mut params, stream) => result,
+            result = self.dispatch(operation, declaration, target, &mut params, stream) => result.map_err(|mut error| {
+                if self.is_external() && let RuntimeError::Operation { code, evidence } = &mut error
+                    && code == "variables_problem"
+                {
+                    self.scope_variable_owner(&mut evidence["problem"]["owner"]);
+                }
+                error
+            }),
         }
     }
 
@@ -979,6 +1138,7 @@ impl RemoteProject {
         if declaration.capability == Capability::AgentSessions {
             self.un_scope_agent_call(&client, operation, params)?;
         }
+        self.un_scope_storage_call(operation, params, declaration.capability)?;
         let progress_path = match operation {
             "git_clone_space" => params.get("targetPath"),
             "clone_missing_space" if self.is_external() => params.get("spaceId"),
@@ -1086,7 +1246,19 @@ impl RemoteProject {
         .then(|| self.space_path(&target))
         .flatten();
         for field in declaration.channel_fields.unwrap_or_default() {
-            params.remove(*field);
+            let mut owner = &mut *params;
+            let mut pieces = field.split('.').peekable();
+            while let Some(piece) = pieces.next() {
+                if pieces.peek().is_none() {
+                    owner.remove(piece);
+                    break;
+                }
+                match owner.get_mut(piece) {
+                    Some(Value::Object(nested)) => owner = nested,
+                    None | Some(Value::Null) => break,
+                    _ => return Err(RuntimeError::AddressDenied),
+                }
+            }
         }
         for field in declaration.relative_fields {
             let value = params.get_mut(*field).ok_or(RuntimeError::AddressDenied)?;
@@ -1198,6 +1370,7 @@ impl RemoteProject {
                 self.scope_structure_index_result(operation, &mut value)?;
                 self.scope_collection_result(operation, &mut value);
                 self.scope_phase_36e_result(operation, &mut value, standalone_space.as_deref())?;
+                self.scope_storage_result(operation, &mut value);
                 let instance = json!(client.hello().instance_id);
                 if matches!(
                     operation,
@@ -1255,6 +1428,7 @@ impl RemoteProject {
                     (Some(key), _, _) => {
                         let mut result = self.recover_key(target.clone(), operation, key).await?;
                         self.scope_structure_index_result(operation, &mut result)?;
+                        self.scope_storage_result(operation, &mut result);
                         if declaration.capability == Capability::AgentSessions {
                             let client = self.connect(None).await?;
                             let mut state = self.state.lock().await;

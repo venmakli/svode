@@ -1,5 +1,5 @@
-use crate::git::{GitState, require_cli};
-use crate::{AppError, space::types::SpaceGitType};
+use super::VariableGitOutcome;
+use crate::error::AppError;
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
@@ -8,9 +8,10 @@ use std::{
 use svode_core::git::autocommit::{
     ExactPathPendingReason, ExactPathPersistenceOutcome, GuardedExactPathPlan,
 };
+use svode_core::git::state::GitRuntime;
 use svode_core::git::{autocommit, ops};
+use svode_core::storage::config::SpaceGitType;
 use svode_core::variables::{Change, Owner};
-use svode_runtime::variables::VariableGitOutcome;
 
 const CONFIG_MESSAGE: &str = "Update variables";
 const POINTER_MESSAGE: &str = "Update space pointer";
@@ -51,7 +52,7 @@ fn pending() -> ExactPathPersistenceOutcome {
 pub(crate) async fn apply(
     owner: &Owner,
     project: Option<&Path>,
-    git: &GitState,
+    git: &GitRuntime,
     write: impl Future<Output = Result<Option<Change>, AppError>>,
     committed: impl Fn(&svode_core::git::cli::GitCli, &Path, &Path),
 ) -> Result<Mutation, AppError> {
@@ -62,7 +63,7 @@ pub(crate) async fn apply(
         });
     };
     let target = async {
-        let cli = require_cli(git)?;
+        let cli = git.require_cli()?;
         let root = project
             .ok_or(AppError::General("Missing Variables project".into()))?
             .canonicalize()?;

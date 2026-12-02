@@ -7,6 +7,7 @@ import {
   type GitAuthChallenge,
 } from "@/features/git";
 import type { LfsMissing, LfsState, LfsUnsent } from "@/features/space";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   diagnoseLfsRemote as diagnoseLfsRemoteApi,
   getLfsStatus,
@@ -48,6 +49,7 @@ export function useSpaceStorageLfs({
     null,
   );
   const lfsRemoteDiagnosticInFlightRef = useRef(false);
+  const external = isRemoteCopyKey(projectPath);
   const ownerKey = JSON.stringify([open, projectPath, currentSpaceId]);
   const ownerKeyRef = useRef(ownerKey);
   const stateInterestRef = useRef<Promise<void> | undefined>(undefined);
@@ -69,6 +71,11 @@ export function useSpaceStorageLfs({
         projectPath,
         spaceId: currentSpaceId,
       });
+      if (external && ownerKeyRef.current === ownerKey) {
+        setLfsAvailable(status.gitLfsAvailable === true);
+        setLfsVersion(status.gitLfsVersion ?? null);
+        setLfsAvailabilityLoaded(true);
+      }
       if (
         ownerKeyRef.current === ownerKey &&
         stateReadRef.current === request
@@ -79,6 +86,11 @@ export function useSpaceStorageLfs({
       }
     } catch (err) {
       console.warn("get_lfs_status failed:", err);
+      if (external && ownerKeyRef.current === ownerKey) {
+        setLfsAvailable(false);
+        setLfsVersion(null);
+        setLfsAvailabilityLoaded(false);
+      }
       if (
         ownerKeyRef.current === ownerKey &&
         stateReadRef.current === request
@@ -88,25 +100,32 @@ export function useSpaceStorageLfs({
         setLfsUnsent(null);
       }
     }
-  }, [projectPath, currentSpaceId, ownerKey]);
+  }, [projectPath, currentSpaceId, ownerKey, external]);
 
   const loadLfsAvailability = useCallback(async () => {
+    const owner = ownerKeyRef.current;
     try {
       const avail = await getSettingsGitAvailability();
+      if (owner !== ownerKeyRef.current) return;
       setLfsAvailable(avail.gitLfs);
       setLfsVersion(avail.gitLfsVersion);
     } catch {
+      if (owner !== ownerKeyRef.current) return;
       setLfsAvailable(false);
       setLfsVersion(null);
     } finally {
-      setLfsAvailabilityLoaded(true);
+      if (owner === ownerKeyRef.current) setLfsAvailabilityLoaded(true);
     }
   }, []);
 
   useEffect(() => {
     if (!open) return;
-    void loadLfsAvailability();
-  }, [open, loadLfsAvailability]);
+    setLfsAvailabilityLoaded(false);
+    setLfsAvailable(false);
+    setLfsRemoteAuthOpen(false);
+    setLfsRemoteAuthChallenge(null);
+    if (!external) void loadLfsAvailability();
+  }, [open, projectPath, external, loadLfsAvailability]);
 
   const runLfsRemoteDiagnostic = useCallback(
     async (promptForAuth: boolean) => {
@@ -123,7 +142,7 @@ export function useSpaceStorageLfs({
         setLfsState(diagnostic.state);
         const authChallenge = authChallengeFromLfsDiagnostic(diagnostic);
         setLfsRemoteAuthChallenge(authChallenge);
-        if (promptForAuth && authChallenge) {
+        if (!external && promptForAuth && authChallenge) {
           setLfsRemoteAuthError(null);
           setLfsRemoteAuthOpen(true);
         }
@@ -137,7 +156,7 @@ export function useSpaceStorageLfs({
         setLfsRemoteDiagnosticInFlight(false);
       }
     },
-    [projectPath, currentSpaceId],
+    [projectPath, currentSpaceId, external],
   );
 
   const diagnoseLfsRemote = useCallback(async () => {
@@ -157,17 +176,23 @@ export function useSpaceStorageLfs({
     if (!open || !projectPath) return;
     let unlisten: (() => void) | null = null;
     let cancelled = false;
-    stateInterestRef.current = listenLfsStateChanged(projectPath, (event) => {
-      if (cancelled || (event.spaceId ?? null) !== currentSpaceId) return;
-      stateReadRef.current += 1;
-      const nextState = event.state;
-      setLfsState(nextState);
-      setLfsMissing(event.missing);
-      setLfsUnsent(event.unsent ?? null);
-      setLfsRemoteDiagnostic((current) =>
-        current && current.state !== nextState ? null : current,
-      );
-    })
+    stateInterestRef.current = listenLfsStateChanged(
+      projectPath,
+      (event) => {
+        if (cancelled || (event.spaceId ?? null) !== currentSpaceId) return;
+        stateReadRef.current += 1;
+        const nextState = event.state;
+        setLfsState(nextState);
+        setLfsMissing(event.missing);
+        setLfsUnsent(event.unsent ?? null);
+        setLfsRemoteDiagnostic((current) =>
+          current && current.state !== nextState ? null : current,
+        );
+      },
+      () => {
+        if (!cancelled) void loadLfsState();
+      },
+    )
       .then((nextUnlisten) => {
         if (cancelled) nextUnlisten();
         else unlisten = nextUnlisten;
@@ -221,7 +246,8 @@ export function useSpaceStorageLfs({
 
   const saveLfsRemoteAuthAndRetry = useCallback(
     async (credentials: { username: string; password: string }) => {
-      if (!lfsRemoteAuthChallenge?.remoteUrl || lfsRemoteAuthSaving) return;
+      if (external || !lfsRemoteAuthChallenge?.remoteUrl || lfsRemoteAuthSaving)
+        return;
       setLfsRemoteAuthSaving(true);
       setLfsRemoteAuthError(null);
       try {
@@ -252,10 +278,16 @@ export function useSpaceStorageLfs({
         setLfsRemoteAuthSaving(false);
       }
     },
-    [lfsRemoteAuthChallenge, lfsRemoteAuthSaving, runLfsRemoteDiagnostic],
+    [
+      external,
+      lfsRemoteAuthChallenge,
+      lfsRemoteAuthSaving,
+      runLfsRemoteDiagnostic,
+    ],
   );
 
   return {
+    external,
     lfsAvailable,
     lfsAvailabilityLoaded,
     lfsVersion,

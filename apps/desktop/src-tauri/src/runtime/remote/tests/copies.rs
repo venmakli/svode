@@ -23,6 +23,7 @@ struct ServedCopy {
     agent_caps: AtomicBool,
     collection_caps: AtomicBool,
     structure_caps: AtomicBool,
+    storage_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
     file: Mutex<(String, usize)>,
     tree: &'static str,
@@ -44,6 +45,7 @@ impl ServedCopy {
             agent_caps: AtomicBool::new(false),
             collection_caps: AtomicBool::new(false),
             structure_caps: AtomicBool::new(false),
+            storage_caps: AtomicBool::new(false),
             created: Mutex::new(None),
             file: Mutex::new((body.into(), 1)),
             tree,
@@ -89,6 +91,9 @@ impl ServedCopy {
         }
         if self.structure_caps.load(Ordering::Relaxed) {
             capabilities.extend([Capability::Spaces, Capability::Index]);
+        }
+        if self.storage_caps.load(Ordering::Relaxed) {
+            capabilities.extend([Capability::Storage, Capability::Variables]);
         }
         if self.agent_caps.load(Ordering::Relaxed) {
             capabilities.push(Capability::AgentSessions);
@@ -137,6 +142,45 @@ impl ServedCopy {
                     json!({ "status": "completed", "value": value })
                 }
                 "interest" | "watch_space" => Value::Null,
+                "get_secret_store" => {
+                    assert_eq!(address["scope"], "host");
+                    json!({"kind":"file","file": self.root.join("secrets.json")})
+                }
+                "get_app_variables" => {
+                    if address["scope"] == "host" {
+                        assert!(params["scope"].is_null() && params["context"].is_null());
+                        json!({"entries":[],"owners":[{"owner":{"scope":"global"},"label":self.tree}],"defaultOwner":{"scope":"global"},"bindingRevision":"host-rev"})
+                    } else {
+                        assert_eq!(params["scope"]["spaceId"], "same/child:space");
+                        assert!(params["scope"].get("projectPath").is_none());
+                        json!({"entries":[{"name":"SECRET","source":{"owner":{"scope":"space","id":"same/child:space"},"name":"SECRET"},"ownerLabel":"Notes","kind":"secret","hasValue":true,"usedIn":[]}],
+                            "owners":[{"owner":{"scope":"space","id":"same/child:space"},"label":"Notes","revision":"scope-rev","problem":null}],
+                            "defaultOwner":{"scope":"space","id":"same/child:space"},"bindingRevision":"scope-rev"})
+                    }
+                }
+                "get_assets_config" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert!(params.get("projectPath").is_none());
+                    json!({"strategy":"lfs-s3","ownerSpaceId":"same/child:space","inheritedFromProject":false})
+                }
+                "get_s3_bindings" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    json!({"bindings":{"accessKey":{"owner":{"scope":"space","id":"same/child:space"},"name":"SECRET"},"secretKey":{"owner":{"scope":"global"},"name":"OTHER"}},"ready":true})
+                }
+                "check_s3_bindings" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert_eq!(
+                        params["bindings"]["accessKey"]["owner"]["id"],
+                        "same/child:space"
+                    );
+                    json!(true)
+                }
+                "upsert_app_variable" => {
+                    assert_eq!(params["input"]["scope"]["spaceId"], "same/child:space");
+                    assert_eq!(params["input"]["source"]["owner"]["id"], "same/child:space");
+                    assert!(params["input"]["scope"].get("projectPath").is_none());
+                    json!({"effects":[{"ownerPath":self.root.join("host-child"),"config":{"status":"pending","reason":"policy_off"},"rootPointer":null}]})
+                }
                 "agent_sessions_list"
                 | "agent_sessions_list_saved"
                 | "agent_sessions_refresh"
@@ -1155,4 +1199,123 @@ async fn agent_catalogue_draft_and_actions_are_scoped_to_the_machine_owner_copy(
     *right.participant.lock().unwrap() = test_id();
     assert!(right_route.connect(None).await.is_err());
     right_route.close();
+}
+
+#[tokio::test]
+async fn storage_and_variables_are_scoped_to_the_selected_machine_and_nested_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(&dir.path().join("host-one"), "left", "left");
+    let right = ServedCopy::new(&dir.path().join("host-two"), "right", "right");
+    left.storage_caps.store(true, Ordering::Relaxed);
+    right.storage_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let left_key = routes.prepare_copy(left.address.clone(), left.connector());
+    let right_key = routes.prepare_copy(right.address.clone(), right.connector());
+    let left_route = choose(&routes, &left_key).await;
+    let left_child = child_key(&routes, &left_key).await;
+    let host = project_call(&routes, "get_app_variables", json!({})).await;
+    assert_eq!(host["owners"][0]["label"], "left");
+    let catalog = project_call(
+        &routes,
+        "get_app_variables",
+        json!({"scope":{"projectPath":left_key,"spaceId":left_child}}),
+    )
+    .await;
+    assert_eq!(catalog["defaultOwner"]["id"], left_child);
+    assert_eq!(catalog["entries"][0]["source"]["owner"]["id"], left_child);
+    let loaded = project_call(
+        &routes,
+        "get_assets_config",
+        json!({"projectPath":left_key,"spaceId":left_child}),
+    )
+    .await;
+    assert_eq!(loaded["ownerSpaceId"], left_child);
+    let bindings = project_call(
+        &routes,
+        "get_s3_bindings",
+        json!({"projectPath":left_key,"spaceId":left_child}),
+    )
+    .await;
+    assert_eq!(bindings["bindings"]["accessKey"]["owner"]["id"], left_child);
+    assert_eq!(project_call(&routes, "check_s3_bindings", json!({"projectPath":left_key,"spaceId":left_child,"target":{"endpoint":"http://host","bucket":"bucket","region":"region","prefix":"root"},"bindings":bindings["bindings"]})).await, true);
+    let effect = project_call(&routes, "upsert_app_variable", json!({"input":{"scope":{"projectPath":left_key,"spaceId":left_child},"source":catalog["entries"][0]["source"],"kind":"secret","mode":"local","value":"synthetic","operation":"edit","revision":"scope-rev"}})).await;
+    assert_eq!(
+        effect["effects"][0]["ownerPath"],
+        related_key(
+            &left.address,
+            "variable-owner",
+            left.root.join("host-child").to_str().unwrap()
+        )
+    );
+    let client = left_route.connect(None).await.unwrap();
+    let event = left_route.translate(&client, SignalNotification::Changed {
+        address: left_route.project_target(), name: "space:lfs_state_changed".into(),
+        evidence: json!({"spaceId":"same/child:space","status":{"state":"ready","missing":null,"unsent":null}})
+    }).await.unwrap();
+    assert_eq!(event["payload"]["projectPath"], left_key);
+    assert_eq!(event["payload"]["spaceId"], left_child);
+    assert_eq!(event["payload"]["state"], "ready");
+    for (relative, expected) in [(".", &left_key), ("host-child", &left_child)] {
+        let event = left_route
+            .translate(
+                &client,
+                SignalNotification::Changed {
+                    address: left_route.project_target(),
+                    name: "space:assets_changed".into(),
+                    evidence: json!({"relativePath":relative}),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            event["payload"],
+            json!({"projectPath":left_key, "space":expected})
+        );
+    }
+    assert!(
+        left_route
+            .translate(
+                &client,
+                SignalNotification::Changed {
+                    address: left_route.project_target(),
+                    name: "space:assets_changed".into(),
+                    evidence: json!({"relativePath":"unregistered"}),
+                }
+            )
+            .await
+            .is_none()
+    );
+    let event = left_route
+        .translate(
+            &client,
+            SignalNotification::Changed {
+                address: RequestAddress::Host,
+                name: "app-settings:variables-changed".into(),
+                evidence: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(event["payload"].is_null());
+
+    let right_route = choose(&routes, &right_key).await;
+    let right_child = child_key(&routes, &right_key).await;
+    assert_ne!(left_child, right_child);
+    let host = project_call(&routes, "get_app_variables", json!({})).await;
+    assert_eq!(host["owners"][0]["label"], "right");
+    assert!(matches!(
+        right_route
+            .call(
+                "get_app_variables",
+                json!({"scope":{"projectPath":right_key,"spaceId":left_child}}),
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(right_route.call("get_app_variables",json!({"context":{"projectPath":right_key,"spaceId":right_child,"ownerPath":"."},"scope":{"projectPath":left_key,"spaceId":left_child}}),None).await, Err(RuntimeError::AddressDenied)));
+    assert!(
+        !left.root.exists() && !right.root.exists(),
+        "client disk was never used"
+    );
 }

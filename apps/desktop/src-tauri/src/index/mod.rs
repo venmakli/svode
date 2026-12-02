@@ -8,27 +8,19 @@ mod retention;
 pub mod service;
 pub mod update;
 
-use crate::runtime::RuntimeSignals;
 use sqlx::SqlitePool;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use svode_runtime::signals::{LfsStateChange, Signal, StorageSignal};
-use tauri::{AppHandle, Manager};
-use tokio::sync::Mutex;
 
 use crate::error::AppError;
 use crate::repo_path::{RootMode, normalize_repo_relative};
 #[cfg(test)]
 use crate::space::types::SpaceStatus;
 #[cfg(test)]
+use std::collections::HashMap;
+use std::sync::Arc;
+#[cfg(test)]
 use svode_core::index::backlinks::BacklinkIndex;
-use svode_core::storage::lfs::LfsState;
-use svode_core::storage::lfs_download::LfsStatus;
-use svode_core::storage::lfs_unsent::LfsUnsent;
-use svode_core::system_path;
-
-use crate::storage::lfs::LfsDownloads;
+use tokio::sync::Mutex;
 
 /// Normalize a relative path to forward slashes for cross-platform DB storage.
 pub(crate) fn normalize_rel_result(path: &str) -> Result<String, AppError> {
@@ -44,12 +36,6 @@ pub use svode_core::index::resolver::ProjectSpacesCache;
 #[derive(Clone)]
 pub struct IndexState {
     pub(crate) core: svode_core::index::state::IndexRuntimeState,
-    /// Per-key LFS runtime status. Initial state for any key is
-    /// `NotApplicable`; the actual probe is lazy (triggered by user gestures
-    /// or post-clone/sync downloads). See `storage/lfs.rs`.
-    lfs_states: Arc<Mutex<HashMap<IndexKey, LfsStatus>>>,
-    /// The running LFS downloads, one per repository.
-    lfs_downloads: Arc<LfsDownloads>,
 }
 
 impl IndexState {
@@ -59,11 +45,7 @@ impl IndexState {
     }
 
     pub(crate) fn from_runtime(core: svode_core::index::state::IndexRuntimeState) -> Self {
-        Self {
-            core,
-            lfs_states: Arc::new(Mutex::new(HashMap::new())),
-            lfs_downloads: Arc::default(),
-        }
+        Self { core }
     }
 
     #[cfg(test)]
@@ -83,83 +65,6 @@ impl IndexState {
         update::test_update_state()
             .run_full_reindex(self, key)
             .await
-    }
-
-    /// Read the cached LFS state for `key`. Defaults to `NotApplicable` for
-    /// unknown keys — callers should treat this as "not probed yet".
-    pub async fn get_lfs_state(&self, key: &IndexKey) -> LfsState {
-        self.get_lfs_status(key).await.state
-    }
-
-    /// The cached LFS status for `key`: its state and the files the last
-    /// download left without content.
-    pub async fn get_lfs_status(&self, key: &IndexKey) -> LfsStatus {
-        let map = self.lfs_states.lock().await;
-        map.get(key).cloned().unwrap_or_default()
-    }
-
-    /// Cache what a readiness check outside a download said for `key` (a
-    /// running download keeps its state, missing files stay listed) and
-    /// emit `space:lfs_state_changed`.
-    pub async fn set_lfs_state_with(&self, app: &AppHandle, key: &IndexKey, state: LfsState) {
-        let mut map = self.lfs_states.lock().await;
-        let previous = map.get(key).cloned().unwrap_or_default();
-        let status = LfsStatus {
-            unsent: previous.unsent.clone(),
-            ..previous.probed(state)
-        };
-        map.insert(key.clone(), status.clone());
-        Self::publish_lfs_status(app, key, status);
-    }
-
-    /// Cache the LFS status a download gave `key`, with the send queue it
-    /// does not change, and emit `space:lfs_state_changed`. All setters
-    /// emit, so the frontend never misses a transition.
-    pub async fn set_lfs_status(&self, app: &AppHandle, key: &IndexKey, status: LfsStatus) {
-        let mut map = self.lfs_states.lock().await;
-        let status = LfsStatus {
-            unsent: map.get(key).and_then(|previous| previous.unsent.clone()),
-            ..status
-        };
-        map.insert(key.clone(), status.clone());
-        Self::publish_lfs_status(app, key, status);
-    }
-
-    /// Cache the send queue of the repository of `key` (DF-377 R5) and emit
-    /// `space:lfs_state_changed` when it changed or `always`.
-    pub async fn set_lfs_unsent(
-        &self,
-        app: &AppHandle,
-        key: &IndexKey,
-        unsent: Option<LfsUnsent>,
-        always: bool,
-    ) {
-        let mut map = self.lfs_states.lock().await;
-        let previous = map.get(key).cloned().unwrap_or_default();
-        if previous.unsent == unsent && !always {
-            return;
-        }
-        let status = LfsStatus { unsent, ..previous };
-        map.insert(key.clone(), status.clone());
-        Self::publish_lfs_status(app, key, status);
-    }
-
-    // The caller holds the LFS state lock so a newer snapshot cannot be published first.
-    fn publish_lfs_status(app: &AppHandle, key: &IndexKey, status: LfsStatus) {
-        let project_path = system_path::user_facing_path(key.project());
-        let space_id = Self::space_id_for_key(key);
-        app.state::<RuntimeSignals>()
-            .publish(&Signal::Storage(StorageSignal::LfsStateChanged(
-                LfsStateChange {
-                    project_path,
-                    space_id,
-                    status,
-                },
-            )));
-    }
-
-    pub(crate) fn lfs_downloads(&self) -> &LfsDownloads {
-        &self.lfs_downloads
     }
 
     /// Resolve an absolute path into the owning `IndexKey` and rel-path.
@@ -263,27 +168,17 @@ impl IndexState {
     #[cfg(test)]
     async fn close_key(&self, key: &IndexKey) {
         self.core.close_key(key).await;
-        self.release_lfs_keys([key.clone()]).await;
     }
 
     #[cfg(test)]
     pub async fn close_project(&self, project: &Path) {
-        self.release_lfs_keys(self.core.close_project(project).await)
-            .await;
+        self.core.close_project(project).await;
     }
 
     #[cfg(test)]
     pub async fn open_project(&self, project: &Path) -> Result<Vec<IndexKey>, AppError> {
-        let (keys, closed) = self.core.open_project(project).await?;
-        self.release_lfs_keys(closed).await;
+        let (keys, _) = self.core.open_project(project).await?;
         Ok(keys)
-    }
-
-    pub(crate) async fn release_lfs_keys(&self, keys: impl IntoIterator<Item = IndexKey> + Send) {
-        let mut states = self.lfs_states.lock().await;
-        for key in keys {
-            states.remove(&key);
-        }
     }
 
     /// Snapshot every `IndexKey` belonging to this project — the root key
@@ -304,7 +199,6 @@ impl IndexState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::fs;
     use tempfile::TempDir;
 

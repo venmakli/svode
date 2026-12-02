@@ -1,3 +1,10 @@
+import * as m from "@/paraglide/messages.js";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  projectRuntimeAvailable,
+  useProjectConnection,
+} from "@/features/runtime-connection/connection";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { ShortcutGroup } from "@/shared/lib/shortcut-description";
 import type { SettingsLeaveGuard } from "../model/settings-destination";
 import { useAppSettingsAbout } from "../hooks/use-app-settings-about";
@@ -35,7 +42,10 @@ export function AppSettingsContent({
         <AppAppearanceSection settings={appearanceSettings} />
       )}
       {section === "variables" && (
-        <GlobalVariablesSection registerLeaveGuard={registerLeaveGuard} />
+        <GlobalVariablesHost
+          projectPath={projectPath}
+          registerLeaveGuard={registerLeaveGuard}
+        />
       )}
       {section === "providers" && (
         <ProvidersSection projectPath={projectPath} />
@@ -53,4 +63,48 @@ export function AppSettingsContent({
 function GlobalIdentitySettingsContent() {
   const settings = useGlobalIdentitySettings(true);
   return <AppGitIdentitySection settings={settings} />;
+}
+
+function GlobalVariablesHost({
+  projectPath,
+  registerLeaveGuard,
+}: {
+  projectPath?: string;
+  registerLeaveGuard: (guard: SettingsLeaveGuard) => () => void;
+}) {
+  const remote = isRemoteCopyKey(projectPath);
+  const { status } = useProjectConnection(
+    remote ? (projectPath ?? null) : null,
+  );
+  const blocked = remote
+    ? !projectRuntimeAvailable(status)
+      ? m.runtime_error_connection_unavailable()
+      : status?.capabilities?.includes("variables") === false
+        ? m.runtime_error_capability_unavailable()
+        : null
+    : null;
+  if (blocked)
+    return (
+      <Alert>
+        <AlertDescription>{blocked}</AlertDescription>
+      </Alert>
+    );
+  return (
+    <>
+      {remote && (
+        <Alert>
+          <AlertDescription>
+            {m.settings_runtime_host({
+              machine:
+                status?.machineName ?? m.runtime_connection_remote_machine(),
+            })}
+          </AlertDescription>
+        </Alert>
+      )}
+      <GlobalVariablesSection
+        key={projectPath}
+        registerLeaveGuard={registerLeaveGuard}
+      />
+    </>
+  );
 }

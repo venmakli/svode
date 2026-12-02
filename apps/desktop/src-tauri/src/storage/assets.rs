@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use sqlx::{Row, SqlitePool};
-use svode_runtime::storage::Asset;
+use sqlx::SqlitePool;
 use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::error::AppError;
@@ -191,33 +190,6 @@ async fn register_upload(
     })
 }
 
-/// List all assets registered in this pool, newest first.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<Asset>, AppError> {
-    let rows = sqlx::query(
-        r#"
-        SELECT id, rel_path, file_name, document_id, mime, size_bytes, created_at
-        FROM assets
-        ORDER BY created_at DESC
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(Asset {
-            id: row.try_get("id")?,
-            rel_path: row.try_get("rel_path")?,
-            file_name: row.try_get("file_name")?,
-            document_id: row.try_get("document_id")?,
-            mime: row.try_get("mime")?,
-            size_bytes: row.try_get("size_bytes")?,
-            created_at: row.try_get("created_at")?,
-        });
-    }
-    Ok(out)
-}
-
 /// UPSERT or DELETE a single asset row by absolute path. Used by the file
 /// watcher when something inside `.assets/` changes outside the upload IPC
 /// (e.g. an LFS pull populates a previously-pointer file). Wiring from the
@@ -281,9 +253,10 @@ pub async fn update_asset(
 
 #[cfg(test)]
 mod tests {
-    use super::{import_file, list};
+    use super::import_file;
     use sqlx::SqlitePool;
     use std::path::Path;
+    use svode_runtime::storage::list_asset_rows as list;
 
     async fn test_pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:")

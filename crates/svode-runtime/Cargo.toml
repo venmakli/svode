@@ -37,5 +37,6 @@ libc = "0.2"
 test-support = ["tokio/rt-multi-thread"]
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 svode-testkit = { path = "../svode-testkit" }
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }

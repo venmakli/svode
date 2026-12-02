@@ -1,3 +1,32 @@
+pub mod catalog;
+pub mod host;
+mod mutations;
+
+use std::sync::{Arc, Mutex};
+
+/// One actor per installation serializes catalog and secret operations on a blocking worker.
+#[derive(Default)]
+pub struct VariableState {
+    operation_lock: Arc<Mutex<()>>,
+}
+
+impl VariableState {
+    pub async fn run_locked<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let lock = self.operation_lock.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = lock
+                .lock()
+                .map_err(|_| AppError::General("app settings mutex poisoned".into()))?;
+            operation()
+        })
+        .await
+        .map_err(|_| AppError::General("App variables task failed".into()))?
+    }
+}
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,22 +42,28 @@ operations! {
     trait VariableOperations {
         GetAppVariables => get_app_variables(context: Option<AppVariableContextInput>,
           scope: Option<VariableScope>, include_global: Option<bool>)
-          -> AppVariablesCatalog, AppError; Host, Read; |p| variable_address(
+          -> AppVariablesCatalog, AppError; HostOrProject, Read; |p| variable_address(
             p.context.as_ref().map(|context| context.project_path.as_str())
                 .or_else(|| p.scope.as_ref().map(|scope| scope.project_path.as_str())));
+          @channel ["context.projectPath" => project_path, "scope.projectPath" => project_path];
         GetSecretStore => get_secret_store()
           -> SecretStoreLocation, AppError; Host, Read; |_p| Address::Host;
+          @channel [];
         UpsertAppVariable => upsert_app_variable(input: UpsertAppVariableInput)
-          -> VariableMutationResult, AppError; Host, Change; |p| variable_address(
+          -> VariableMutationResult, AppError; HostOrProject, Change; |p| variable_address(
             p.input.scope.as_ref().map(|scope| scope.project_path.as_str()));
+          @channel ["input.scope.projectPath" => project_path];
         RemoveAppVariable => remove_app_variable(input: RemoveAppVariableInput)
-          -> VariableMutationResult, AppError; Host, Change; |p| variable_address(
+          -> VariableMutationResult, AppError; HostOrProject, Change; |p| variable_address(
             p.input.scope.as_ref().map(|scope| scope.project_path.as_str()));
+          @channel ["input.scope.projectPath" => project_path];
         RecoverAppVariables => recover_app_variables(scope: Option<VariableScope>, source: SourceOwner)
-          -> VariableRecoveryResult, AppError; Host, Change; |p| variable_address(
+          -> VariableRecoveryResult, AppError; HostOrProject, Change; |p| variable_address(
             p.scope.as_ref().map(|scope| scope.project_path.as_str()));
+          @channel ["scope.projectPath" => project_path];
         SetAppVariableBinding => set_app_variable_binding(input: AppVariableBindingInput)
           -> (), AppError; Project, Change; |p| Address::Project(&p.input.context.project_path);
+          @channel ["input.context.projectPath" => project_path];
     }
 }
 
@@ -60,7 +95,7 @@ impl VariableScope {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppVariableContextInput {
     pub project_path: String,
     pub space_id: Option<String>,

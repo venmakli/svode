@@ -192,8 +192,8 @@ impl RequestAddress {
         may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool,
     ) -> Result<ResolvedAddress, RuntimeError> {
         let project = match (scope, self) {
-            (Scope::Host, Self::Host) => return Ok(ResolvedAddress::Host),
-            (Scope::Project, Self::Project { project })
+            (Scope::Host | Scope::HostOrProject, Self::Host) => return Ok(ResolvedAddress::Host),
+            (Scope::Project | Scope::HostOrProject, Self::Project { project })
             | (Scope::Space, Self::Space { project, .. }) => project,
             _ => return Err(RuntimeError::AddressDenied),
         };

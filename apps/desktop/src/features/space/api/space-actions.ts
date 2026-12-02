@@ -107,8 +107,9 @@ export function removeMissingSpace(input: {
 export function listenSpaceLfsStateChanged(
   projectPath: string,
   handler: (event: SpaceLfsStateChanged) => void,
+  onRefresh?: () => void,
 ): Promise<() => void> {
-  return listenLfsStateChanged(projectPath, handler);
+  return listenLfsStateChanged(projectPath, handler, onRefresh);
 }
 
 /**

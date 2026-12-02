@@ -305,6 +305,30 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
                 .and_then(|value| value["name"].as_str().map(str::to_owned)),
             Value::Null,
         ),
+        Signal::Variables { .. } => (Some("app-settings:variables-changed".into()), Value::Null),
+        Signal::Storage(crate::signals::StorageSignal::LfsStateChanged(payload)) => (
+            Some("space:lfs_state_changed".into()),
+            json!({ "spaceId": payload.space_id, "status": payload.status }),
+        ),
+        Signal::Storage(crate::signals::StorageSignal::AssetsChanged(payload)) => {
+            let evidence = if matches!(&issued, RequestAddress::Project { .. }) {
+                // A project interest receives changes from every registered
+                // Space. Supply a portable relative identifier, never the
+                // absolute host path.
+                use svode_core::git::path::{RootMode, repo_relative_from_base};
+                let Ok(relative) = repo_relative_from_base(
+                    std::path::Path::new(&payload.project_path),
+                    std::path::Path::new(&payload.space),
+                    RootMode::Allow,
+                ) else {
+                    return SignalNotification::Refresh;
+                };
+                json!({ "relativePath": relative })
+            } else {
+                Value::Null
+            };
+            (Some("space:assets_changed".into()), evidence)
+        }
         Signal::Mcp { name, .. } => (Some((*name).into()), Value::Null),
         // The remaining payloads are local evidence. The typed address and
         // event name are sufficient to reload the appropriate source.

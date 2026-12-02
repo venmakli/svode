@@ -118,6 +118,8 @@ pub enum Scope {
     Space,
     Project,
     Host,
+    /// One operation with a host-global or project-scoped owner.
+    HostOrProject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -3101,3 +3101,199 @@ async fn issued_space_keeps_its_project_origin_even_with_a_deeper_served_project
             svode_runtime::channel::OperationOutcome::Completed {value} if value == started));
     }).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn variables_storage_and_lfs_use_the_host_catalog_and_repository() {
+    timeout(Duration::from_secs(90), async {
+        use std::os::unix::fs::PermissionsExt;
+        use svode_core::storage::config::BinaryRoutingConfig;
+        use svode_core::variables::DeviceSecretStore;
+        use svode_testkit::s3::S3Stand;
+
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project").canonicalize().unwrap_or_else(|_| fixture.path().join("project"));
+        let child = make_project(&project, "Project", Some("notes")).unwrap();
+        let denied_project = fixture.path().join("other");
+        make_project(&denied_project, "Other", None);
+        for args in [
+            vec!["config", "user.name", "Fixture"],
+            vec!["config", "user.email", "fixture@example.test"],
+        ] {
+            assert!(Command::new("git").arg("-C").arg(&project).args(args).status().unwrap().success());
+        }
+        fs::write(project.join("app.yaml"), "runtime:\n  type: process\n  start:\n    argv: [fixture]\n  url: http://127.0.0.1:3210\nenvironment:\n  TOKEN: ${TOKEN}\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-qm", "Fixture project"]] {
+            assert!(Command::new("git").arg("-C").arg(&project).args(args).status().unwrap().success());
+        }
+        let store = DeviceSecretStore::new(installation.config());
+        store.use_file().unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let address = register(&installation, &project, "storage", &host);
+        let denied = register(&installation, &denied_project, "denied", &host);
+        let target = project_scope(&address);
+        let root_space = space_scope(&address, None);
+        let mut process = installation.command(&[&project]).spawn().unwrap();
+        let first = connect(&installation, &mut process).await;
+        let second = connect(&installation, &mut process).await;
+        for capability in [Capability::Variables, Capability::Storage] {
+            assert!(first.hello().capabilities.contains(&capability));
+        }
+        second.set_signal_interest(RequestAddress::Host, Capability::Variables, true).await.unwrap();
+        second.set_signal_interest(target.clone(), Capability::Storage, true).await.unwrap();
+        second.set_signal_interest(root_space.clone(), Capability::Storage, true).await.unwrap();
+        let store_info = call(&first, RequestAddress::Host, "get_secret_store", json!({})).await;
+        assert_eq!(store_info["kind"], "file");
+        assert!(store_info["file"].as_str().unwrap().ends_with("secrets.json"));
+        let root = call(&first, target.clone(), "get_assets_config", json!({"spaceId":null})).await;
+        assert_eq!(root["strategy"], "local");
+        let inherited = call(&first, target.clone(), "get_assets_config", json!({"spaceId":child})).await;
+        assert_eq!(inherited["strategy"], "local");
+        assert_eq!(inherited["inheritedFromProject"], true);
+        assert!(call(&first, target.clone(), "list_assets", json!({"spaceId":null})).await.is_array());
+        assert!(call(&first, target.clone(), "count_local_files", json!({"spaceId":null})).await.is_number());
+
+        // Two synthetic values live in the one active host store. Neither a
+        // catalog, the channel signal nor S3 readiness returns either value.
+        let access = "fixture-access-for-remote-storage";
+        let secret = "fixture-secret-for-remote-storage";
+        for (name, value) in [("REMOTE_ACCESS", access), ("REMOTE_SECRET", secret)] {
+            let catalog = call(&first, RequestAddress::Host, "get_app_variables", json!({})).await;
+            let revision = catalog["owners"][0]["revision"].clone();
+            let result = call(&first, RequestAddress::Host, "upsert_app_variable", json!({
+                "input": {"source":{"owner":{"scope":"global"},"name":name},
+                    "mode":"local", "kind":"secret", "operation":"create",
+                    "value":value, "revision":revision}
+            })).await;
+            assert_eq!(result["effects"], json!([]));
+        }
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let SignalNotification::Changed { address, name, evidence } = second.next_signal().await.unwrap()
+                    && address == RequestAddress::Host && name == "app-settings:variables-changed" {
+                    assert!(evidence.is_null());
+                    break;
+                }
+            }
+        }).await.expect("the other client sees Variables invalidation");
+        let catalog = call(&second, target.clone(), "get_app_variables", json!({"scope":{"spaceId":child},"includeGlobal":true})).await;
+        assert_eq!(catalog["defaultOwner"], json!({"scope":"space","id":child}));
+        for name in ["REMOTE_ACCESS", "REMOTE_SECRET"] {
+            let entry = catalog["entries"].as_array().unwrap().iter().find(|entry| entry["name"] == name).unwrap();
+            assert_eq!(entry["hasValue"], true);
+            assert!(entry.get("value").is_none());
+        }
+        assert!(!catalog.to_string().contains(access));
+        assert!(!catalog.to_string().contains(secret));
+
+        // Project scope is injected by the issued address, not trusted from
+        // a nested DTO; an unserved project is denied.
+        for (address, params) in [
+            (RequestAddress::Host, json!({"scope":{"spaceId":null}})),
+            (target.clone(), json!({"scope":{"projectPath":denied_project,"spaceId":null}})),
+            (project_scope(&denied), json!({"scope":{"spaceId":null}})),
+        ] {
+            assert!(matches!(first.call(address, "get_app_variables", object(params)).await, Err(ChannelError::Operation(RuntimeError::AddressDenied))));
+        }
+        let scoped = call(&first, target.clone(), "get_app_variables", json!({"scope":{"spaceId":null}})).await;
+        let revision = scoped["owners"][0]["revision"].clone();
+        call(&first, target.clone(), "upsert_app_variable", json!({"input":{
+            "scope":{"spaceId":null}, "source":{"owner":{"scope":"project"},"name":"PROJECT_TEST"},
+            "kind":"variable","mode":"local","value":"fixture-value","operation":"create","revision":revision
+        }})).await;
+        let scoped = call(&first, target.clone(), "get_app_variables", json!({"scope":{"spaceId":null}})).await;
+        let entry = scoped["entries"].as_array().unwrap().iter().find(|e| e["name"] == "PROJECT_TEST").unwrap();
+        assert_eq!(entry["value"], "fixture-value");
+        call(&first, target.clone(), "remove_app_variable", json!({"input":{
+            "scope":{"spaceId":null},"source":entry["source"],"revision":entry["revision"]
+        }})).await;
+        let recovered = call(&first, target.clone(), "recover_app_variables", json!({"scope":{"spaceId":null},"source":{"scope":"project"}})).await;
+        assert_eq!(recovered["completed"], false);
+
+        let app_context = json!({"spaceId":null,"ownerPath":"."});
+        let contextual = call(&first, target.clone(), "get_app_variables", json!({"context":app_context})).await;
+        call(&first, target.clone(), "set_app_variable_binding", json!({"input":{
+            "context":app_context,"referenceName":"TOKEN","source":{"owner":{"scope":"global"},"name":"REMOTE_SECRET"},
+            "revision":contextual["bindingRevision"]
+        }})).await;
+        let contextual = call(&second, target.clone(), "get_app_variables", json!({"context":app_context})).await;
+        assert!(contextual["context"].as_array().unwrap().iter().any(|entry| entry["referenceName"] == "TOKEN" && entry["resolved"] == true && entry["explicit"] == true));
+        assert!(!contextual.to_string().contains(secret));
+
+        let stand = S3Stand::start(access);
+        let s3 = json!({"endpoint":stand.endpoint,"bucket":"assets","region":"us-east-1","prefix":"project/root"});
+        let bindings = json!({"accessKey":{"owner":{"scope":"global"},"name":"REMOTE_ACCESS"},"secretKey":{"owner":{"scope":"global"},"name":"REMOTE_SECRET"}});
+        assert_eq!(call(&first, target.clone(), "check_s3_bindings", json!({"spaceId":null,"target":s3,"bindings":bindings})).await, true);
+        assert!(stand.requests().iter().any(|r| r.starts_with("PUT /assets/.svode-probe/")));
+        assert!(stand.requests().iter().any(|r| r.starts_with("GET /assets/.svode-probe/")));
+        assert!(stand.requests().iter().any(|r| r.starts_with("DELETE /assets/.svode-probe/")));
+        assert!(stand.keys().is_empty());
+        let changed = call(&first, target.clone(), "set_assets_strategy", json!({"spaceId":null,
+            "strategy":"lfs-s3","binaryRouting":BinaryRoutingConfig::new_project_default(),
+            "s3Config":s3,"s3Bindings":bindings
+        })).await;
+        assert!(changed["warnings"].is_array());
+        let config = call(&second, target.clone(), "get_assets_config", json!({"spaceId":child})).await;
+        assert_eq!(config["strategy"], "lfs-s3");
+        assert_eq!(config["inheritedFromProject"], true);
+        let saved = call(&second, target.clone(), "get_s3_bindings", json!({"spaceId":child})).await;
+        assert_eq!(saved["bindings"], bindings);
+        assert_eq!(saved["ready"], true);
+        assert!(!saved.to_string().contains(secret));
+        assert_eq!(call(&second, target.clone(), "has_s3_credentials", json!({"spaceId":null})).await, true);
+        let policy = call(&second, target.clone(), "diagnose_lfs_policy", json!({"spaceId":null})).await;
+        assert_eq!(policy["managedPolicyCurrent"], true);
+        let diagnostic = call(&second, target.clone(), "diagnose_lfs_remote", json!({"spaceId":null})).await;
+        assert_eq!(diagnostic["state"], "n/a"); // S3 has its own diagnostic route.
+        let status = call(&first, target.clone(), "get_lfs_status", json!({"spaceId":null})).await;
+        assert_eq!(status["gitLfsAvailable"], true);
+        assert_eq!(status["state"], "ready");
+        assert_eq!(call(&first, target.clone(), "repair_lfs", json!({"spaceId":null})).await, "ready");
+        let queue = project.join(".git/svode/lfs-unsent.json");
+        fs::create_dir_all(queue.parent().unwrap()).unwrap();
+        fs::write(&queue, json!({"remote":"origin","objects":[{"oid":"ab".repeat(32),"path":"Queued.png","size":321}],"stop":{"kind":"unreachable"}}).to_string()).unwrap();
+        let queued = call(&first, target.clone(), "get_lfs_status", json!({"spaceId":null})).await;
+        assert_eq!(queued["unsent"]["files"][0]["path"], "Queued.png");
+        assert_eq!(queued["unsent"]["bytes"], 321);
+        call(&first, target.clone(), "refresh_lfs_unsent", json!({})).await;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let SignalNotification::Changed { address, name, evidence } = second.next_signal().await.unwrap()
+                    && address == target && name == "space:lfs_state_changed"
+                    && evidence["status"]["unsent"]["files"][0]["path"] == "Queued.png" {
+                    assert!(evidence["status"]["state"].is_string());
+                    assert!(evidence["spaceId"].is_null());
+                    break;
+                }
+            }
+        }).await.expect("the other client hears LFS status");
+        call(&second, root_space.clone(), "watch_space", json!({"watchFiles":true})).await;
+        fs::create_dir_all(project.join(".assets")).unwrap();
+        fs::write(project.join(".assets/remote-fixture.png"), b"fixture image").unwrap();
+        timeout(Duration::from_secs(10), async {
+            let (mut project_seen, mut space_seen) = (false, false);
+            while !project_seen || !space_seen {
+                if let SignalNotification::Changed { address, name, evidence } = second.next_signal().await.unwrap()
+                    && name == "space:assets_changed" {
+                    if address == root_space {
+                        assert!(evidence.is_null());
+                        space_seen = true;
+                    } else if address == target {
+                        assert_eq!(evidence, json!({"relativePath":"."}));
+                        project_seen = true;
+                    }
+                }
+            }
+        }).await.expect("the other client hears host assets invalidation at both scopes");
+        fs::set_permissions(store.file(), fs::Permissions::from_mode(0o644)).unwrap();
+        let unavailable = call(&second, RequestAddress::Host, "get_app_variables", json!({})).await;
+        assert_eq!(unavailable["owners"][0]["problem"]["code"], "secret_file_unsafe");
+        assert!(!unavailable.to_string().contains(access));
+        fs::set_permissions(store.file(), fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = call(&second, RequestAddress::Host, "get_app_variables", json!({})).await;
+        assert!(recovered["owners"][0]["problem"].is_null());
+        assert!(recovered["entries"].as_array().unwrap().iter().all(|entry| entry["hasValue"] == true));
+        assert!(!denied_project.join(".svode/lfs-s3-agent.json").exists());
+        process.kill().await.unwrap();
+    }).await.expect("storage host process scenario finishes");
+}

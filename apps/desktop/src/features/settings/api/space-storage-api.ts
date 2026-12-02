@@ -137,7 +137,12 @@ export function getAssetsConfig(
   return getPlatformAssetsConfig(input);
 }
 
-export function getLfsStatus(input: SpacePoolInput): Promise<LfsStatus> {
+export function getLfsStatus(input: SpacePoolInput): Promise<
+  LfsStatus & {
+    gitLfsAvailable?: boolean;
+    gitLfsVersion?: string | null;
+  }
+> {
   return getPlatformLfsStatus(input);
 }
 
@@ -174,6 +179,7 @@ export function applyAssetsStrategy(
 export function listenLfsStateChanged(
   projectPath: string,
   handler: (event: LfsStateChangedEvent) => void,
+  onRefresh?: () => void,
 ): Promise<() => void> {
-  return listenPlatformLfsStateChanged(projectPath, handler);
+  return listenPlatformLfsStateChanged(projectPath, handler, onRefresh);
 }

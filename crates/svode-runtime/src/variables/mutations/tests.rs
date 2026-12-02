@@ -1,11 +1,12 @@
 use super::*;
-use crate::space::{app_variables::storage_error, types::GitUserPolicy};
+use crate::variables::catalog::storage_error;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     fs,
 };
+use svode_core::git::policy::GitUserPolicy;
 use svode_core::variables::{
     self as core, Context, Kind, Mode, Save, SaveOperation, SecretStore, Service, SourceOwner,
 };
@@ -37,7 +38,7 @@ struct Fixture {
     path: PathBuf,
     repo: PathBuf,
     owner: Owner,
-    git: GitState,
+    git: GitRuntime,
     secrets: Secrets,
     events: RefCell<Vec<(PathBuf, PathBuf, bool)>>,
     submodule: bool,
@@ -76,7 +77,7 @@ impl Fixture {
     ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let state = GitState::new();
+        let state = GitRuntime::new();
         let cli = state
             .detected()
             .expect("Git is required for this acceptance");
@@ -212,16 +213,11 @@ impl Fixture {
             &self.git,
             write,
             |_, space, repo| {
-                crate::git::delivery::dispatch_commit(
-                    space,
-                    repo,
-                    |space, repo| {
-                        self.events
-                            .borrow_mut()
-                            .push((space.into(), repo.into(), false))
-                    },
-                    |_| self.events.borrow_mut().last_mut().unwrap().2 = true,
-                );
+                self.events.borrow_mut().push((
+                    space.into(),
+                    repo.into(),
+                    svode_core::git::policy::effective_user_policy(repo).auto_sync,
+                ));
             },
         )
         .await
@@ -518,7 +514,7 @@ async fn git_failure_and_missing_git_leave_successful_crud_without_secret_diagno
         let mut f = Fixture::new("root", true, true, true, true).await;
         let before = f.before().await;
         if missing {
-            f.git = GitState::without_cli();
+            f.git = GitRuntime::without_cli();
         } else {
             fail_commit(&f.root);
         }
@@ -944,7 +940,7 @@ async fn sync_dispatch_follows_real_commits_and_independent_repo_policy() {
 async fn disabled_policy_with_missing_git_is_a_normal_save() {
     for kind in ["root", "inline", "independent", "submodule"] {
         let mut f = Fixture::new(kind, false, true, true, true).await;
-        f.git = GitState::without_cli();
+        f.git = GitRuntime::without_cli();
         let result = f
             .save("DISABLED", Mode::Git, Kind::Variable, Some("confirmed"))
             .await;

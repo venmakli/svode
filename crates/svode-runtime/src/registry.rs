@@ -396,6 +396,34 @@ macro_rules! channel_bound {
     };
 }
 
+/// Bind path fields supplied only by the authenticated address. For a
+/// nested optional owner, leave a missing/null owner absent; strict decoding
+/// still requires every non-optional owner. A supplied address field is
+/// always refused, including one nested in a DTO.
+pub(crate) fn bind_address_parameter(
+    params: &mut Map<String, Value>,
+    field: &str,
+    resolve: impl FnOnce() -> Result<Value, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let mut owner = params;
+    let mut pieces = field.split('.').peekable();
+    while let Some(piece) = pieces.next() {
+        if pieces.peek().is_none() {
+            if owner.contains_key(piece) {
+                return Err(RuntimeError::AddressDenied);
+            }
+            owner.insert(piece.into(), resolve()?);
+            return Ok(());
+        }
+        match owner.get_mut(piece) {
+            Some(Value::Object(nested)) => owner = nested,
+            None | Some(Value::Null) => return Ok(()),
+            _ => return Err(RuntimeError::AddressDenied),
+        }
+    }
+    Err(RuntimeError::AddressDenied)
+}
+
 macro_rules! decode_channel {
     (($params:ident, $address:ident), $parameters:ident, [$($name:ident : $ty:ty),*], [$($field:literal => $context:ident),*]) => {{
         #[derive(serde::Deserialize)]
@@ -405,10 +433,7 @@ macro_rules! decode_channel {
         #[allow(unused_mut)]
         let mut params = $params;
         $(
-            if params.contains_key($field) {
-                return Err($crate::RuntimeError::AddressDenied);
-            }
-            params.insert($field.into(), $address.$context()?);
+            $crate::registry::bind_address_parameter(&mut params, $field, || $address.$context())?;
         )*
         let StrictParameters { $($name),* } =
             $crate::registry::decode_parameters(serde_json::Value::Object(params))?;

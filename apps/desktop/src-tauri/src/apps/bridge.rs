@@ -19,8 +19,8 @@ use super::AppProcessState;
 use super::launch::{LaunchOutcome, LaunchRequest, VariablesBlock, launch};
 use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use crate::AppError;
-use crate::space::app_variables::AppEnvironment;
 use svode_runtime::apps::{AppProcessLogs, AppProcessPhase};
+use svode_runtime::variables::catalog::AppEnvironment;
 
 /// Event of a process change made through the bridge; the open App surface
 /// of `ownerDirectory` inspects its App again.

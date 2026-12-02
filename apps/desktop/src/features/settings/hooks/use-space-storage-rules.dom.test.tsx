@@ -43,12 +43,19 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
     localExtensions: string[];
   }
 
-  async function setup(strategy: "local" | "lfs-remote", routing: Routing) {
+  async function setup(
+    strategy: "local" | "lfs-remote",
+    routing: Routing,
+    projectPath = "/repo",
+  ) {
+    const remote = projectPath.startsWith("svode-remote:");
+    const commands: string[] = [];
     let state!: UseSpaceStorageSettingsResult;
     const saves: Record<string, unknown>[] = [];
     mockNativeIpc(
       async (command, rawArgs = {}) => {
         const args = rawArgs as Record<string, unknown>;
+        commands.push(command);
         switch (command) {
           case "get_assets_config":
             return {
@@ -67,13 +74,18 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
           case "git_check_availability":
             return { git: true, gitLfs: true, gitLfsVersion: "3.7.1" };
           case "get_lfs_status":
-            return { state: "ready", missing: null };
-          case "diagnose_lfs_remote":
             return {
               state: "ready",
-              reason: "ready",
+              missing: null,
+              gitLfsAvailable: true,
+              gitLfsVersion: "host-fixture",
+            };
+          case "diagnose_lfs_remote":
+            return {
+              state: remote ? "missing-creds" : "ready",
+              reason: remote ? "auth-required" : "ready",
               authMethod: "https",
-              remoteUrl: null,
+              remoteUrl: remote ? "https://test.example/repo" : null,
               terminalCommand: null,
               detail: null,
             };
@@ -101,8 +113,8 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
       const value = useSpaceStorageSettings({
         open: true,
         diagnosticsActive: false,
-        spacePath: "/repo",
-        projectPath: "/repo",
+        spacePath: projectPath,
+        projectPath,
         currentSpaceId: null,
         isRoot: true,
       });
@@ -118,6 +130,7 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
     });
     return {
       saves,
+      commands,
       get state() {
         return state;
       },
@@ -208,6 +221,37 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
         lfsThresholdBytes: null,
         localExtensions: ["mp4"],
       });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("remote LFS uses the selected host availability and never saves credentials on the client", async () => {
+    const h = await setup(
+      "lfs-remote",
+      {
+        lfsExtensions: ["png"],
+        lfsThresholdBytes: null,
+        localExtensions: [],
+      },
+      "svode-remote:fixture",
+    );
+    try {
+      expect(h.state.external).toBe(true);
+      expect(h.state.lfsAvailabilityLoaded).toBe(true);
+      expect(h.state.lfsAvailable).toBe(true);
+      expect(h.state.lfsVersion).toBe("host-fixture");
+      expect(h.commands).not.toContain("git_check_availability");
+      await h.run((state) => state.diagnoseLfsRemote());
+      expect(h.state.lfsRemoteDiagnostic?.reason).toBe("auth-required");
+      expect(h.state.lfsRemoteAuthOpen).toBe(false);
+      await h.run((state) =>
+        state.saveLfsRemoteAuthAndRetry({
+          username: "synthetic",
+          password: "synthetic",
+        }),
+      );
+      expect(h.commands).not.toContain("git_save_http_credentials");
     } finally {
       await h.cleanup();
     }

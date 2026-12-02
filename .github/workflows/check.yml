@@ -102,8 +102,9 @@ jobs:
         run: cargo test -p svode-agents
       - name: Build the standalone fixture for the Desktop router
         run: |
-          cargo build -p svode-server
+          cargo build -p svode-server -p svode-lfs
           install -m 755 target/debug/svode-server "$RUNNER_TEMP/svode-server"
+          install -m 755 target/debug/svode-lfs "$RUNNER_TEMP/svode-lfs"
           echo "SVODE_TEST_SERVER=$RUNNER_TEMP/svode-server" >> "$GITHUB_ENV"
       # Building the desktop crate copies the sidecar placeholders over the
       # svode, svode-mcp, svode-server and svode-launcher binaries their packages' tests

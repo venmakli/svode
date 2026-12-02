@@ -50,6 +50,7 @@ pub trait ProjectHost {
 
 pub struct ProjectRuntime {
     index: IndexRuntimeState,
+    storage: crate::storage::lfs::StorageRuntime,
     routines: Arc<RoutineStoreState>,
     updates: IndexUpdateState,
     sessions: ProjectSessions,
@@ -72,6 +73,7 @@ impl Default for ProjectRuntime {
         let routines = Arc::new(RoutineStoreState::new());
         Self {
             index: IndexRuntimeState::default(),
+            storage: Default::default(),
             updates: IndexUpdateState::new(routines.clone()),
             routines,
             sessions: ProjectSessions::new(),
@@ -88,6 +90,10 @@ impl Default for ProjectRuntime {
 impl ProjectRuntime {
     pub fn index(&self) -> &IndexRuntimeState {
         &self.index
+    }
+
+    pub fn storage(&self) -> &crate::storage::lfs::StorageRuntime {
+        &self.storage
     }
 
     pub fn routines(&self) -> &Arc<RoutineStoreState> {

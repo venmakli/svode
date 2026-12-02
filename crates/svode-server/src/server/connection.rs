@@ -93,6 +93,10 @@ impl ClientPlacement {
                 .expect("Routines definitions have a complete channel binding"),
             svode_runtime::mcp::Operation::bind_channel(host.clone())
                 .expect("Mcp has a complete channel binding"),
+            svode_runtime::storage::Operation::bind_channel(host.clone())
+                .expect("Storage has a complete channel binding"),
+            svode_runtime::variables::Operation::bind_channel(host.clone())
+                .expect("Variables has a complete channel binding"),
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
@@ -710,9 +714,17 @@ impl svode_runtime::spaces::SpaceHost for ClientPlacement {
         self.clone_progress.take(id, project)
     }
 
-    async fn download_materialized_space(&self, _project: &Path, _id: &str) {
-        // Host LFS materialization is delivered by 3.7b. Cloning itself
-        // retains pointers exactly as the embedded clone does.
+    async fn download_materialized_space(&self, project: &Path, id: &str) {
+        match self
+            .placement
+            .projects()
+            .index()
+            .key_for_project_space_id(project, Some(id))
+            .await
+        {
+            Ok(key) => self.placement.download_lfs(key),
+            Err(error) => tracing::warn!(%error, "post-clone LFS key resolution failed"),
+        }
     }
 }
 
@@ -748,5 +760,43 @@ impl svode_runtime::project_removal::ProjectRemovalOperations for ClientPlacemen
             .ok_or(AppError::RuntimeCapabilityUnavailable)?
             .remove_project(&self.lifecycle, address, delete_files.unwrap_or(false))
             .await
+    }
+}
+
+impl svode_runtime::variables::host::VariableHost for ClientPlacement {
+    fn variables_state(&self) -> &svode_runtime::variables::VariableState {
+        self.placement.variables()
+    }
+    fn variables_config_dir(&self) -> Result<PathBuf, AppError> {
+        Ok(self.placement.identity().config_dir().to_owned())
+    }
+    fn variables_git(&self) -> &svode_core::git::state::GitRuntime {
+        self.placement.git_runtime()
+    }
+    async fn repair_variable_owner(&self, project: &Path, owner: &Path) {
+        self.placement
+            .git_service()
+            .repair_scope_best_effort(project, owner)
+            .await;
+    }
+    fn variable_owner_committed(&self, owner: &Path, repository: &Path) {
+        self.placement
+            .git_service()
+            .deliver_commit(owner, repository);
+    }
+    fn publish_variable_signal(&self, change: svode_runtime::signals::VariablesChange) {
+        self.placement.signals().publish(&Signal::variables(change));
+    }
+}
+
+impl svode_runtime::storage::host::StorageHost for ClientPlacement {
+    fn storage_project_runtime(&self) -> &svode_runtime::project_runtime::ProjectRuntime {
+        self.placement.projects()
+    }
+    fn storage_git_service(&self) -> Arc<svode_runtime::git::service::GitService> {
+        self.placement.git_service().clone()
+    }
+    fn publish_storage_signal(&self, signal: &Signal) {
+        self.placement.signals().publish(signal);
     }
 }
