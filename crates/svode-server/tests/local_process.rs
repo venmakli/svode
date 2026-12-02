@@ -306,6 +306,8 @@ async fn exercise_owner_devices() {
         Capability::Mcp,
         Capability::Storage,
         Capability::Variables,
+        Capability::Navigation,
+        Capability::PersonalViewQuery,
         Capability::AgentSessions,
         Capability::Lifecycle,
     ];
@@ -522,6 +524,8 @@ async fn exercise_process() {
             Capability::Mcp,
             Capability::Storage,
             Capability::Variables,
+            Capability::Navigation,
+            Capability::PersonalViewQuery,
             Capability::AgentSessions,
             Capability::Lifecycle
         ]
@@ -1857,19 +1861,6 @@ async fn exercise_definition_owners() {
                 .success()
         );
     }
-    svode_runtime::navigation::state::pin(
-        &project,
-        svode_runtime::navigation::NavigationItem {
-            key: svode_runtime::navigation::NavigationKey::Person {
-                space_id: None,
-                email: "host@example.test".into(),
-            },
-            title: "Host contributor".into(),
-            icon: None,
-            routine: None,
-        },
-    )
-    .unwrap();
     let skill = project.join(".agents/skills/demo");
     fs::create_dir_all(&skill).unwrap();
     fs::write(
@@ -1893,6 +1884,7 @@ async fn exercise_definition_owners() {
     let root = space_scope(&address, None);
     let child = space_scope(&address, Some(child_id.clone()));
     let target = project_scope(&address);
+    call(&first, target.clone(), "navigation_pin", json!({"item":{"key":{"kind":"person","email":"host@example.test"},"title":"Host contributor"}})).await;
     for capability in [
         Capability::DeviceAgents,
         Capability::AgentContext,
@@ -1965,6 +1957,35 @@ async fn exercise_definition_owners() {
             .unwrap()
             .is_ok()
     );
+
+    for enabled in [false, true] {
+        let result = call(
+            &first,
+            RequestAddress::Host,
+            "agent_custom_set_enabled",
+            json!({"agent":agent,"enabled":enabled}),
+        )
+        .await;
+        assert_eq!(result["enabled"], enabled);
+        let rows = call(
+            &second,
+            RequestAddress::Host,
+            "agent_custom_list",
+            json!({}),
+        )
+        .await;
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["agent"] == agent && row["enabled"] == enabled)
+        );
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(second.next_signal().await.unwrap(), SignalNotification::Changed { ref name, .. } if name == "agents:custom-changed") { break; }
+            }
+        }).await.unwrap();
+    }
 
     let status = call(&first, target.clone(), "mcp_get_status", json!({})).await;
     let command = status["manualConfig"]["command"].as_str().unwrap();
@@ -2125,6 +2146,50 @@ async fn exercise_definition_owners() {
             if matches!(notice, SignalNotification::Changed { ref name, .. } if name == "agent-actors:invalidated") { break; }
         }
     }).await.is_ok());
+
+    // A mode is personal, even though the Actor definition is portable.
+    let mode_actor_id = call(
+        &first,
+        RequestAddress::Host,
+        "agent_actors_generate_id",
+        json!({}),
+    )
+    .await;
+    let mode_actor =
+        json!({"id":mode_actor_id,"name":"Mode fixture","binding":{"agent":"codex","settings":[]}});
+    let created_mode = call(
+        &first,
+        root.clone(),
+        "agent_actors_mutate",
+        json!({"expectedVersion":null,"mutation":{"kind":"create","actor":mode_actor}}),
+    )
+    .await;
+    assert_eq!(created_mode["status"], "applied", "{created_mode:?}");
+    let catalog_bytes = fs::read(project.join(".svode/agent-actors.json")).unwrap();
+    let mode = json!({"agent":"codex","setting":"mode","value":"ask"});
+    let changed_mode = call(&first, root.clone(), "agent_actors_mutate",
+        json!({"expectedVersion":created_mode["version"],"mutation":{"kind":"set_mode","actorId":mode_actor_id,"mode":mode}})).await;
+    assert_eq!(changed_mode["status"], "applied", "{changed_mode:?}");
+    let read_mode = call(
+        &second,
+        root.clone(),
+        "agent_actors_get",
+        json!({"standalone":false}),
+    )
+    .await;
+    assert_eq!(
+        read_mode["resolution"]["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["actor"]["id"] == mode_actor_id)
+            .unwrap()["mode"],
+        mode
+    );
+    assert_eq!(
+        fs::read(project.join(".svode/agent-actors.json")).unwrap(),
+        catalog_bytes
+    );
 
     let params = json!({"spaceId":"root","ownerPath":".","ownerKind":"registered_space",
         "definition":{"name":"Daily","enabled":true,"trigger":{"type":"schedule","cron":"0 9 * * *","timeBasis":{"mode":"local"},"missedRuns":"skip"},"action":{"type":"run_agent","executor":format!("agent:{}", id.as_str().unwrap())},"body":"Fixture definition"}});
@@ -3300,4 +3365,101 @@ async fn variables_storage_and_lfs_use_the_host_catalog_and_repository() {
         assert!(!denied_project.join(".svode/lfs-s3-agent.json").exists());
         process.kill().await.unwrap();
     }).await.expect("storage host process scenario finishes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn participant_navigation_and_view_query_are_shared_without_git_or_private_expansion() {
+    timeout(Duration::from_secs(60), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        let child = make_project(&project, "Personal", Some("notes")).unwrap();
+        let other = fixture.path().join("other");
+        make_project(&other, "Other", None);
+        for root in [&project, &other, &project.join("notes")] {
+            fs::write(root.join("Plan.md"), "# Plan\n").unwrap();
+            fs::write(root.join("schema.yaml"), "fields: []\nviews:\n  - name: Cards\n    type: table\n").unwrap();
+        }
+        fs::create_dir(project.join("Folder")).unwrap();
+        for args in [vec!["config","user.name","Owner"],vec!["config","user.email","owner@example.test"],vec!["add","."],vec!["commit","-qm","Fixture"]] {
+            assert!(Command::new("git").arg("-C").arg(&project).args(args).status().unwrap().success());
+        }
+        let shared_schema = fs::read(project.join("schema.yaml")).unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let address = register(&installation, &project, "personal", &host);
+        let other_address = register(&installation, &other, "other", &host);
+        let target = project_scope(&address);
+        let root = space_scope(&address, None);
+        let child_space = space_scope(&address, Some(child.clone()));
+        let other_target = project_scope(&other_address);
+        let mut process = installation.command(&[&project, &other]).spawn().unwrap();
+        let first = connect(&installation, &mut process).await;
+        let device_install = tempfile::tempdir().unwrap();
+        let device_host = RuntimeHost::open(device_install.path()).unwrap();
+        let device = DeviceIdentity { id: device_host.identity().owner().device_id, name: "Second owner device".into() };
+        let (second, mut bridge) = open_owner_bridge(&installation, &device, Some(&first.hello().machine), SUPPORTED_GENERATIONS).await;
+        let second = second.unwrap();
+        second.confirm_owner_profile(&ParticipantProfile {name:"Fixture owner".into(),email:"owner@example.test".into()}).await.unwrap();
+        assert_ne!(first.hello().caller.device_id, second.hello().caller.device_id);
+        assert_eq!(first.hello().caller.participant_id, second.hello().caller.participant_id);
+        for capability in [Capability::Navigation, Capability::PersonalViewQuery] {
+            assert!(first.hello().capabilities.contains(&capability));
+            second.set_signal_interest(target.clone(), capability, true).await.unwrap();
+        }
+        assert!(!first.hello().capabilities.contains(&Capability::NavigationExpansion));
+        assert!(first.call(root.clone(), "navigation_save_expanded_paths", object(json!({"paths":["Folder"]}))).await.is_err());
+
+        let plan = json!({"key":{"kind":"page","path":"Plan.md"},"title":"Snapshot"});
+        let child_plan = json!({"key":{"kind":"page","spaceId":child,"path":"Plan.md"},"title":"Child"});
+        let launch = json!({"key":{"kind":"sessionLaunch","launchId":"fixture-launch"},"title":"Now"});
+        assert_eq!(call(&first,target.clone(),"navigation_describe",json!({"item":plan})).await["available"], true);
+        assert_eq!(call(&first,target.clone(),"navigation_pin",json!({"item":plan})).await["pinned"].as_array().unwrap().len(),1);
+        timeout(Duration::from_secs(5), async {
+            loop { if matches!(second.next_signal().await.unwrap(), SignalNotification::Changed { ref name, .. } if name == "navigation:changed") { break; } }
+        }).await.unwrap();
+        assert_eq!(call(&second,target.clone(),"navigation_read",json!({})).await["pinned"][0]["key"],plan["key"]);
+        call(&second,target.clone(),"navigation_keep",json!({"item":child_plan,"before":null})).await;
+        call(&first,target.clone(),"navigation_keep",json!({"item":launch,"before":child_plan["key"]})).await;
+        let state = call(&second,target.clone(),"navigation_read",json!({})).await;
+        assert_eq!(state["kept"][0]["key"],launch["key"]);
+        assert_eq!(state["kept"][1]["key"],child_plan["key"]);
+        let edited = json!({"key":launch["key"],"title":"Changed"});
+        assert_eq!(call(&second,target.clone(),"navigation_retitle",json!({"item":edited})).await["kept"][0]["title"],"Changed");
+        assert_eq!(call(&first,target.clone(),"navigation_unkeep",json!({"keys":[child_plan["key"]]})).await["kept"].as_array().unwrap().len(),1);
+        assert_eq!(call(&first,target.clone(),"navigation_unpin",json!({"keys":[plan["key"]]})).await["pinned"].as_array().unwrap().len(),0);
+        call(&first,target.clone(),"navigation_pin",json!({"item":plan})).await;
+        let moved = call(&first,root.clone(),"move_content",json!({"from":"Plan.md","toParent":"Folder"})).await;
+        assert_eq!(moved["newPath"],"Folder/Plan.md");
+        assert_eq!(call(&second,target.clone(),"navigation_read",json!({})).await["pinned"][0]["key"]["path"],"Folder/Plan.md");
+        assert_eq!(call(&first,other_target.clone(),"navigation_read",json!({})).await["pinned"],json!([]));
+        assert_eq!(call(&first,target.clone(),"navigation_forget",json!({"keys":[launch["key"]]})).await["kept"],json!([]));
+
+        let state = json!({"filter":[{"field":"title","op":"contains","value":"Plan"}],
+            "sort":[{"field":"updated","desc":true}],"groupBy":null,"baseViewHash":"saved-hash","updatedAt":"2026-12-02"});
+        let lookup = json!({"collectionPath":"","viewName":"Cards"});
+        assert_eq!(call(&first,root.clone(),"personal_view_read",lookup.clone()).await,json!({"owner":"participant","state":null}));
+        let mutation = json!({"collectionPath":"","viewName":"Cards","state":state});
+        assert_eq!(call(&first,root.clone(),"personal_view_write",mutation).await,json!({"owner":"participant","state":state}));
+        timeout(Duration::from_secs(5), async {
+            loop { if matches!(second.next_signal().await.unwrap(), SignalNotification::Changed { ref name, .. } if name == "personal-view:changed") { break; } }
+        }).await.unwrap();
+        assert_eq!(call(&second,root.clone(),"personal_view_read",lookup.clone()).await["state"],state);
+        assert!(call(&second,child_space,"personal_view_read",lookup.clone()).await["state"].is_null());
+        assert!(call(&second,space_scope(&other_address,None),"personal_view_read",lookup.clone()).await["state"].is_null());
+        assert_eq!(fs::read(project.join("schema.yaml")).unwrap(),shared_schema);
+        assert!(first.call(root.clone(),"personal_view_read",object(json!({"collectionPath":"","viewName":"Cards","projectPath":other}))).await.is_err());
+        // The runtime owns the settings across channel disconnect and process restart.
+        drop(first);
+        drop(second);
+        let _ = bridge.kill().await;
+        process.kill().await.unwrap();
+        let _ = process.wait().await;
+        let mut process = installation.command(&[&project,&other]).spawn().unwrap();
+        let reconnected = connect(&installation,&mut process).await;
+        assert_eq!(call(&reconnected,target.clone(),"navigation_read",json!({})).await["pinned"][0]["key"]["path"],"Folder/Plan.md");
+        assert_eq!(call(&reconnected,root.clone(),"personal_view_read",lookup.clone()).await["state"],state);
+        assert_eq!(call(&reconnected,root.clone(),"personal_view_write",json!({"collectionPath":"","viewName":"Cards","state":null})).await["state"],Value::Null);
+        assert_eq!(fs::read(project.join("schema.yaml")).unwrap(),shared_schema);
+        process.kill().await.unwrap();
+    }).await.unwrap();
 }

@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import {
   queryField,
   queryFields,
+  personalQueryStatusNotice,
   type QueryFilter,
   type QuerySort,
   type UseViewQueryResult,
@@ -128,6 +129,7 @@ export function ViewSettingsFilterEditorPane({
         <Button
           type="button"
           className="w-full justify-start"
+          disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
           onClick={applyFilterDraft}
         >
           <Check data-icon="inline-start" />
@@ -137,6 +139,7 @@ export function ViewSettingsFilterEditorPane({
           type="button"
           variant="ghost"
           className="w-full justify-start"
+          disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
           onClick={clearFilterDraft}
         >
           <Trash2 data-icon="inline-start" />
@@ -152,6 +155,7 @@ export function ViewSettingsFilterEditorPane({
         ) : null}
       </div>
     ),
+    notice: localQueryNotice(query),
   };
 }
 
@@ -248,6 +252,7 @@ export function ViewSettingsSortEditorPane({
         <Button
           type="button"
           className="w-full justify-start"
+          disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
           onClick={applySortDraft}
         >
           <Check data-icon="inline-start" />
@@ -257,6 +262,7 @@ export function ViewSettingsSortEditorPane({
           type="button"
           variant="ghost"
           className="w-full justify-start"
+          disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
           onClick={clearSortDraft}
         >
           <Trash2 data-icon="inline-start" />
@@ -272,6 +278,7 @@ export function ViewSettingsSortEditorPane({
         ) : null}
       </div>
     ),
+    notice: localQueryNotice(query),
   };
 }
 
@@ -300,10 +307,14 @@ export function ViewSettingsGroupPane({
         onSaved={(nextSchema) => onSchemaChange(normalizeSchema(nextSchema))}
       />
     ) : null,
+    notice: localQueryNotice(query),
   };
 }
 
 /** The filter and sort lists tell that a local query is not shared yet. */
 function localQueryNotice(query: UseViewQueryResult) {
-  return query.hasLocalChanges ? m.view_query_local_notice() : null;
+  return (
+    personalQueryStatusNotice(query.personalStatus) ??
+    (query.hasLocalChanges ? m.view_query_local_notice() : null)
+  );
 }

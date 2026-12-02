@@ -43,6 +43,8 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Storage,
     Capability::Variables,
     Capability::Navigation,
+    Capability::NavigationExpansion,
+    Capability::PersonalViewQuery,
     Capability::Mcp,
 ];
 
@@ -236,12 +238,19 @@ impl AddressResolver for LocalRuntime<'_> {
 pub(crate) struct EmbeddedPathChange {
     app: AppHandle,
     space: String,
+    project: Option<String>,
     _guard: svode_runtime::navigation::state::PathChange,
 }
 
 impl PagePathChange for EmbeddedPathChange {
     fn moved(&mut self, from: &str, to: &str, _converted: bool) {
-        crate::navigation::artifact_moved(&self.app, &self.space, from, to);
+        crate::navigation::artifact_moved_in_project(
+            &self.app,
+            &self.space,
+            self.project.as_deref(),
+            from,
+            to,
+        );
     }
 }
 
@@ -283,16 +292,20 @@ impl PageHost for LocalRuntime<'_> {
         crate::git::access::require_repository_mutation(self.app, path).await
     }
 
-    fn start_path_change(&self, space: &str) -> Self::PathChange {
+    fn start_path_change(&self, space: &str, project: Option<&str>) -> Self::PathChange {
         EmbeddedPathChange {
             app: self.app.clone(),
             space: space.to_owned(),
-            _guard: svode_runtime::navigation::state::path_change(space),
+            project: project.map(str::to_owned),
+            _guard: svode_runtime::navigation::state::path_change_in_project(
+                project.map(Path::new),
+                space,
+            ),
         }
     }
 
-    fn artifact_removed(&self, space: &str) {
-        crate::navigation::artifact_removed(self.app, space);
+    fn artifact_removed(&self, space: &str, project: Option<&str>) {
+        crate::navigation::artifact_removed(self.app, space, project);
     }
 
     fn watch_host(&self) -> Self::Watch {
@@ -381,11 +394,17 @@ pub(crate) async fn runtime_request(
             });
             // Home can show the passive catalogue of a saved remote copy
             // without assigning that copy to the window or starting agents.
-            if operation == "agent_sessions_list_saved"
+            if (operation == "agent_sessions_list_saved"
+                || (is_personal_navigation_operation(&operation) && copy_session.is_none()))
                 && let Some(key) = params
                     .get("projectPath")
                     .and_then(serde_json::Value::as_str)
                 && copy_address::is_remote_key(key)
+                && (operation == "agent_sessions_list_saved"
+                    || !app
+                        .state::<remote::RemoteRoutes>()
+                        .window(window_label)
+                        .is_some_and(|route| route.root_key() == key))
             {
                 let routes = app.state::<remote::RemoteRoutes>();
                 app.state::<crate::ssh::catalog::MachineCatalog>()
@@ -398,6 +417,21 @@ pub(crate) async fn runtime_request(
                     .await;
                 route.close();
                 return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
+            }
+            // These legacy expansion operations are device-private. When a
+            // separate owner serves this local project, use the client's
+            // own presentation store, not the host navigation state file.
+            if matches!(
+                operation.as_str(),
+                "navigation_expanded_paths" | "navigation_save_expanded_paths"
+            ) && let Some(space) = params.get("space").and_then(serde_json::Value::as_str)
+                && app
+                    .state::<remote::RemoteRoutes>()
+                    .separate(Path::new(space))
+            {
+                return Ok(Response::new(InvokeResponseBody::Json(
+                    r#"{"privateClient":true}"#.into(),
+                )));
             }
             if let Some(remote) = remote_call_route(app, window_label, &operation, &params)? {
                 if copy_session.is_some() && copy_session != remote.copy_session() {
@@ -502,6 +536,20 @@ pub(crate) async fn runtime_request(
     Ok(Response::new(InvokeResponseBody::Json(body)))
 }
 
+fn is_personal_navigation_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "navigation_read"
+            | "navigation_pin"
+            | "navigation_keep"
+            | "navigation_unpin"
+            | "navigation_unkeep"
+            | "navigation_forget"
+            | "navigation_retitle"
+            | "navigation_describe"
+    )
+}
+
 fn remote_call_route(
     app: &AppHandle,
     window: &str,
@@ -515,7 +563,7 @@ fn remote_call_route(
     // This passive Home read explicitly addresses a local project, even
     // while another copy is active. A known separate owner still fences
     // the embedded owner.
-    if operation == "agent_sessions_list_saved"
+    if (operation == "agent_sessions_list_saved" || is_personal_navigation_operation(operation))
         && let Some(path) = params
             .get("projectPath")
             .and_then(serde_json::Value::as_str)

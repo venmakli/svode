@@ -1,4 +1,9 @@
-import type { CollectionSchema, Column, ActorCandidate, PropertyType } from "@/features/properties";
+import type {
+  CollectionSchema,
+  Column,
+  ActorCandidate,
+  PropertyType,
+} from "@/features/properties";
 
 export type FilterOp =
   | "eq"
@@ -77,7 +82,11 @@ export interface QueryField {
 
 export interface QueryValidationIssue {
   field: string;
-  reason: "unknown_field" | "invalid_operator" | "invalid_value" | "invalid_view_type";
+  reason:
+    | "unknown_field"
+    | "invalid_operator"
+    | "invalid_value"
+    | "invalid_view_type";
 }
 
 export interface QueryValidationResult {
@@ -118,9 +127,12 @@ export interface SaveViewQueryOptions {
 
 export interface UseViewQueryResult extends ViewQueryResolvedState {
   storageKey: string;
+  personalStatus: "loading" | "ready" | "saving" | "unavailable";
   setLocalQuery: (patch: ViewQueryPatch) => void;
   clearLocalQuery: (keys?: Array<keyof ViewQueryPatch>) => void;
-  saveForAll: (options?: SaveViewQueryOptions) => Promise<CollectionSchema | null>;
+  saveForAll: (
+    options?: SaveViewQueryOptions,
+  ) => Promise<CollectionSchema | null>;
   reloadLocalQuery: () => void;
 }
 

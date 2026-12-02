@@ -97,6 +97,10 @@ impl ClientPlacement {
                 .expect("Storage has a complete channel binding"),
             svode_runtime::variables::Operation::bind_channel(host.clone())
                 .expect("Variables has a complete channel binding"),
+            svode_runtime::navigation::Operation::bind_channel(host.clone())
+                .expect("Navigation has a complete channel binding"),
+            svode_runtime::personal_view::Operation::bind_channel(host.clone())
+                .expect("Personal view query has a complete channel binding"),
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
@@ -225,17 +229,30 @@ impl PageHost for ClientPlacement {
             .map_err(|error| svode_runtime::git::access::mutation_error(error, path))
     }
 
-    fn start_path_change(&self, space: &str) -> Self::PathChange {
+    fn start_path_change(&self, space: &str, project: Option<&str>) -> Self::PathChange {
         self.placement
             .publish_signal(&Signal::relocation(space.to_owned(), None));
         PathChange {
             signals: self.placement.signals().clone(),
             space: space.to_owned(),
             moves: Vec::new(),
+            project: project.map(str::to_owned),
+            _navigation: svode_runtime::navigation::state::path_change_in_project(
+                project.map(Path::new),
+                space,
+            ),
         }
     }
 
-    fn artifact_removed(&self, _space: &str) {}
+    fn artifact_removed(&self, space: &str, project: Option<&str>) {
+        notify_navigation(
+            self.placement.signals(),
+            svode_runtime::navigation::state::refresh_in_project(
+                project.map(Path::new),
+                Path::new(space),
+            ),
+        );
+    }
 
     fn watch_host(&self) -> ProjectPlacement {
         self.placement.clone()
@@ -254,10 +271,21 @@ pub(super) struct PathChange {
     signals: Arc<SignalSubscriptions>,
     space: String,
     moves: Vec<ContentRelocation>,
+    project: Option<String>,
+    _navigation: svode_runtime::navigation::state::PathChange,
 }
 
 impl PagePathChange for PathChange {
     fn moved(&mut self, from: &str, to: &str, converted: bool) {
+        notify_navigation(
+            &self.signals,
+            svode_runtime::navigation::state::retarget_in_project(
+                self.project.as_deref().map(Path::new),
+                Path::new(&self.space),
+                from,
+                to,
+            ),
+        );
         if from != to {
             self.moves.push(ContentRelocation {
                 from: from.into(),
@@ -368,8 +396,13 @@ impl svode_runtime::actors::host::ActorHost for ClientPlacement {
             self.placement.signals().publish(&signal);
         }
     }
-    fn person_renamed(&self, space: &Path, from: &str, to: &str) {
-        match svode_runtime::navigation::state::rekey_person(space, from, to) {
+    fn person_renamed(&self, project: &Path, space: &Path, from: &str, to: &str) {
+        match svode_runtime::navigation::state::rekey_person_in_project(
+            Some(project),
+            space,
+            from,
+            to,
+        ) {
             Ok(Some(project)) => self
                 .placement
                 .signals()
@@ -798,5 +831,78 @@ impl svode_runtime::storage::host::StorageHost for ClientPlacement {
     }
     fn publish_storage_signal(&self, signal: &Signal) {
         self.placement.signals().publish(signal);
+    }
+}
+
+fn notify_navigation(signals: &SignalSubscriptions, result: Result<Option<PathBuf>, AppError>) {
+    match result {
+        Ok(Some(project)) => signals.publish(&Signal::navigation_changed(
+            svode_core::system_path::user_facing_path(&project),
+        )),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "navigation state not updated"),
+    }
+}
+
+impl svode_runtime::navigation::host::NavigationHost for ClientPlacement {
+    fn navigation_changed(&self, project: &Path) {
+        notify_navigation(self.placement.signals(), Ok(Some(project.to_path_buf())));
+    }
+}
+
+impl svode_runtime::personal_view::PersonalViewOperations for ClientPlacement {
+    async fn personal_view_read(
+        &self,
+        space: String,
+        collection_path: String,
+        view_name: String,
+        project_path: Option<String>,
+    ) -> Result<svode_runtime::personal_view::PersonalViewState, AppError> {
+        let project = project_path
+            .ok_or_else(|| AppError::PathNotAccessible("Missing project address".into()))?;
+        let placement = self.placement.clone();
+        tokio::task::spawn_blocking(move || {
+            svode_runtime::personal_view::read(
+                placement.identity(),
+                Path::new(&project),
+                Path::new(&space),
+                &collection_path,
+                view_name,
+            )
+        })
+        .await
+        .map_err(|e| AppError::General(e.to_string()))?
+    }
+
+    async fn personal_view_write(
+        &self,
+        space: String,
+        collection_path: String,
+        view_name: String,
+        state: Option<serde_json::Value>,
+        project_path: Option<String>,
+    ) -> Result<svode_runtime::personal_view::PersonalViewState, AppError> {
+        let project = project_path
+            .ok_or_else(|| AppError::PathNotAccessible("Missing project address".into()))?;
+        let target = project.clone();
+        let placement = self.placement.clone();
+        let (snapshot, changed) = tokio::task::spawn_blocking(move || {
+            svode_runtime::personal_view::write(
+                placement.identity(),
+                Path::new(&target),
+                Path::new(&space),
+                &collection_path,
+                view_name,
+                state,
+            )
+        })
+        .await
+        .map_err(|e| AppError::General(e.to_string()))??;
+        if changed {
+            self.placement
+                .signals()
+                .publish(&Signal::personal_view_changed(project));
+        }
+        Ok(snapshot)
     }
 }

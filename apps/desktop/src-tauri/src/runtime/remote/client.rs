@@ -255,10 +255,14 @@ impl RemoteProject {
             return Err(RuntimeError::CapabilityUnavailable);
         }
         // Membership changes can race this first read.
-        client
-            .set_signal_interest(project_target.clone(), Capability::ProjectDetails, true)
-            .await
-            .map_err(channel_error)?;
+        self.set_channel_interest(
+            &client,
+            project_target.clone(),
+            Capability::ProjectDetails,
+            true,
+        )
+        .await
+        .map_err(channel_error)?;
         if hello.capabilities.contains(&Capability::RepositoryAccess) {
             client
                 .set_signal_interest(RequestAddress::Host, Capability::RepositoryAccess, true)
@@ -391,7 +395,11 @@ impl RemoteProject {
         }
     }
 
-    fn un_scope_related(&self, value: &mut Value, kind: &str) -> Result<(), RuntimeError> {
+    pub(super) fn un_scope_related(
+        &self,
+        value: &mut Value,
+        kind: &str,
+    ) -> Result<(), RuntimeError> {
         if self.is_external() {
             let raw = un_related_key(
                 &self.address,
@@ -867,7 +875,7 @@ impl RemoteProject {
         Ok(())
     }
 
-    fn un_scope_space_id(&self, value: &mut Value) -> Result<(), RuntimeError> {
+    pub(super) fn un_scope_space_id(&self, value: &mut Value) -> Result<(), RuntimeError> {
         if !self.is_external() || value.is_null() {
             return Ok(());
         }
@@ -1138,6 +1146,9 @@ impl RemoteProject {
         if declaration.capability == Capability::AgentSessions {
             self.un_scope_agent_call(&client, operation, params)?;
         }
+        if declaration.capability == Capability::Navigation {
+            self.un_scope_navigation_call(&client, params)?;
+        }
         self.un_scope_storage_call(operation, params, declaration.capability)?;
         let progress_path = match operation {
             "git_clone_space" => params.get("targetPath"),
@@ -1371,6 +1382,9 @@ impl RemoteProject {
                 self.scope_collection_result(operation, &mut value);
                 self.scope_phase_36e_result(operation, &mut value, standalone_space.as_deref())?;
                 self.scope_storage_result(operation, &mut value);
+                if declaration.capability == Capability::Navigation {
+                    self.scope_navigation_result(&client, operation, &mut value)?;
+                }
                 let instance = json!(client.hello().instance_id);
                 if matches!(
                     operation,

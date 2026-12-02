@@ -15,18 +15,18 @@ impl RemoteProject {
         format!("{kind}:{}", owner.participant_id)
     }
 
-    fn agent_owner(&self, client: &ChannelClient) -> CatalogOwner {
+    pub(super) fn agent_owner(&self, client: &ChannelClient) -> CatalogOwner {
         CatalogOwner {
             machine_id: self.address.machine_id,
             participant_id: client.hello().caller.participant_id,
         }
     }
 
-    fn scope_agent_id(&self, owner: CatalogOwner, kind: &str, id: &str) -> String {
+    pub(super) fn scope_agent_id(&self, owner: CatalogOwner, kind: &str, id: &str) -> String {
         related_key(&self.address, &Self::session_id_kind(owner, kind), id)
     }
 
-    fn un_scope_agent_id(
+    pub(super) fn un_scope_agent_id(
         &self,
         owner: CatalogOwner,
         kind: &str,

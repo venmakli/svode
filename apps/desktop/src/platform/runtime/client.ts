@@ -44,6 +44,16 @@ export function invokeRuntime<T>(
   return invokeRuntimeCall(operation, params, { connectionId });
 }
 
+/** An inactive Home row explicitly names its saved copy, not the
+ * window's currently open copy. The native adapter recognizes only the
+ * supported saved-copy navigation operations. */
+export function invokeSavedNavigation<T>(
+  operation: string,
+  params: Record<string, unknown>,
+): Promise<T> {
+  return invokeRuntimeRequest<T>({ type: "call", operation, params });
+}
+
 /** Open an ordered stream from the runtime operation and return its result. */
 export function openRuntimeStream<TResult, TMessage>(
   operation: string,
@@ -193,7 +203,8 @@ function addressesActiveCopy(
   params: Record<string, unknown>,
 ): boolean {
   // Passive Home reads name a saved copy independently of this window.
-  if (operation === "open_project" || operation === "agent_sessions_list_saved") return false;
+  if (operation === "open_project" || operation === "agent_sessions_list_saved")
+    return false;
   return (
     operation.startsWith("agent_setup_") ||
     operation.startsWith("agent_default_") ||
@@ -204,8 +215,14 @@ function addressesActiveCopy(
     operation.startsWith("agent_context_") ||
     operation.startsWith("agent_actors_") ||
     operation.startsWith("mcp_") ||
-    ["get_app_variables", "get_secret_store", "upsert_app_variable", "remove_app_variable",
-      "recover_app_variables", "set_app_variable_binding"].includes(operation) ||
+    [
+      "get_app_variables",
+      "get_secret_store",
+      "upsert_app_variable",
+      "remove_app_variable",
+      "recover_app_variables",
+      "set_app_variable_binding",
+    ].includes(operation) ||
     Object.values(params).some(
       (value) => typeof value === "string" && isRemoteCopyKey(value),
     )

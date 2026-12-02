@@ -1,13 +1,12 @@
 //! Desktop event adapter for the common navigation state.
 use std::path::{Path, PathBuf};
+use svode_runtime::navigation::host::NavigationHost;
 use svode_runtime::navigation::state::{
-    describe, expanded_paths, forget, keep, keep_launched, pin, read_state, refresh, rekey_person,
-    retarget, retitle, save_expanded_paths, unkeep, unpin,
+    expanded_paths, keep_launched, refresh_in_project, rekey_person_in_project, retarget,
+    retarget_in_project, save_expanded_paths,
 };
-use svode_runtime::navigation::{
-    NavigationItem, NavigationKey, NavigationOperations, NavigationRoutine, NavigationState,
-    ResolvedItem,
-};
+use svode_runtime::navigation::{NavigationItem, NavigationKey, NavigationRoutine};
+use svode_runtime::navigation_expansion::NavigationExpansionOperations;
 use svode_runtime::signals::Signal;
 use tauri::{AppHandle, Manager};
 
@@ -36,16 +35,32 @@ pub fn artifact_moved(app: &AppHandle, space: &str, from: &str, to: &str) {
     notify(app, retarget(Path::new(space), from, to));
 }
 
+pub fn artifact_moved_in_project(
+    app: &AppHandle,
+    space: &str,
+    project: Option<&str>,
+    from: &str,
+    to: &str,
+) {
+    notify(
+        app,
+        retarget_in_project(project.map(Path::new), Path::new(space), from, to),
+    );
+}
+
 /// Keeps a pinned or kept person on an in-app change of its canonical email
 /// in the repository of `space`.
-pub fn person_renamed(app: &AppHandle, space: &Path, from: &str, to: &str) {
-    notify(app, rekey_person(space, from, to));
+pub fn person_renamed(app: &AppHandle, project: &Path, space: &Path, from: &str, to: &str) {
+    notify(app, rekey_person_in_project(Some(project), space, from, to));
 }
 
 /// Drops the pinned and kept items an in-app deletion removed; the read of
 /// their source confirms they are gone.
-pub fn artifact_removed(app: &AppHandle, space: &str) {
-    notify(app, refresh(Path::new(space)));
+pub fn artifact_removed(app: &AppHandle, space: &str, project: Option<&str>) {
+    notify(
+        app,
+        refresh_in_project(project.map(Path::new), Path::new(space)),
+    );
 }
 
 /// Keeps the session of a Routine launch in Now of its Project, whether a
@@ -64,68 +79,13 @@ pub fn routine_launched(
     );
 }
 
-impl NavigationOperations for LocalRuntime<'_> {
-    async fn navigation_read(&self, project_path: String) -> Result<NavigationState, AppError> {
-        blocking(move || Ok(read_state(Path::new(&project_path)))).await
+impl NavigationHost for LocalRuntime<'_> {
+    fn navigation_changed(&self, project: &Path) {
+        notify(self.app, Ok(Some(project.to_path_buf())));
     }
+}
 
-    async fn navigation_pin(
-        &self,
-        project_path: String,
-        item: NavigationItem,
-    ) -> Result<NavigationState, AppError> {
-        blocking(move || pin(Path::new(&project_path), item)).await
-    }
-
-    async fn navigation_keep(
-        &self,
-        project_path: String,
-        item: NavigationItem,
-        before: Option<NavigationKey>,
-    ) -> Result<NavigationState, AppError> {
-        blocking(move || keep(Path::new(&project_path), item, before)).await
-    }
-
-    async fn navigation_unpin(
-        &self,
-        project_path: String,
-        keys: Vec<NavigationKey>,
-    ) -> Result<NavigationState, AppError> {
-        blocking(move || unpin(Path::new(&project_path), keys)).await
-    }
-
-    async fn navigation_unkeep(
-        &self,
-        project_path: String,
-        keys: Vec<NavigationKey>,
-    ) -> Result<NavigationState, AppError> {
-        blocking(move || unkeep(Path::new(&project_path), keys)).await
-    }
-
-    async fn navigation_forget(
-        &self,
-        project_path: String,
-        keys: Vec<NavigationKey>,
-    ) -> Result<NavigationState, AppError> {
-        blocking(move || forget(Path::new(&project_path), keys)).await
-    }
-
-    async fn navigation_retitle(
-        &self,
-        project_path: String,
-        item: NavigationItem,
-    ) -> Result<NavigationState, AppError> {
-        blocking(move || retitle(Path::new(&project_path), item)).await
-    }
-
-    async fn navigation_describe(
-        &self,
-        project_path: String,
-        item: NavigationItem,
-    ) -> Result<Option<ResolvedItem>, AppError> {
-        blocking(move || describe(Path::new(&project_path), item)).await
-    }
-
+impl NavigationExpansionOperations for LocalRuntime<'_> {
     async fn navigation_expanded_paths(&self, space: String) -> Result<Vec<String>, AppError> {
         blocking(move || expanded_paths(Path::new(&space))).await
     }
@@ -136,5 +96,28 @@ impl NavigationOperations for LocalRuntime<'_> {
         paths: Vec<String>,
     ) -> Result<(), AppError> {
         blocking(move || save_expanded_paths(Path::new(&space), paths)).await
+    }
+}
+
+impl svode_runtime::personal_view::PersonalViewOperations for LocalRuntime<'_> {
+    async fn personal_view_read(
+        &self,
+        _: String,
+        _: String,
+        _: String,
+        _: Option<String>,
+    ) -> Result<svode_runtime::personal_view::PersonalViewState, AppError> {
+        Ok(svode_runtime::personal_view::PersonalViewState::Client)
+    }
+
+    async fn personal_view_write(
+        &self,
+        _: String,
+        _: String,
+        _: String,
+        _: Option<serde_json::Value>,
+        _: Option<String>,
+    ) -> Result<svode_runtime::personal_view::PersonalViewState, AppError> {
+        Err(AppError::RuntimeCapabilityUnavailable)
     }
 }

@@ -36,7 +36,7 @@ impl ActorHost for LocalRuntime<'_> {
     fn emit_agent_actor_invalidation(&self, project: &Path, owner: &Path) {
         crate::agent_actors::commands::emit_catalog_invalidation(self.app, project, owner);
     }
-    fn person_renamed(&self, space: &Path, from: &str, to: &str) {
-        crate::navigation::person_renamed(self.app, space, from, to);
+    fn person_renamed(&self, project: &Path, space: &Path, from: &str, to: &str) {
+        crate::navigation::person_renamed(self.app, project, space, from, to);
     }
 }

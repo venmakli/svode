@@ -150,7 +150,10 @@ type RuntimeSignal =
   | { name: "runtime:connection"; payload: ProjectConnectionNotice }
   | RuntimeRefreshSignal
   | { name: "app-settings:variables-changed"; payload: VariablesChangeSignal }
-  | { name: "navigation:changed"; payload: { projectPath: string } }
+  | {
+      name: "navigation:changed" | "personal-view:changed";
+      payload: { projectPath: string };
+    }
   | { name: "mcp:status-changed"; payload: null }
   | {
       name: "space:assets_changed";

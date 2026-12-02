@@ -83,6 +83,7 @@ export async function emitNativeTestEvent<T>(
     name === "space:assets_changed" ||
     name === "app-settings:variables-changed" ||
     name === "navigation:changed" ||
+    name === "personal-view:changed" ||
     name === "mcp:status-changed"
   ) {
     runtimeSignals.get(window)?.({ name, payload });

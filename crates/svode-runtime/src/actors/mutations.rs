@@ -307,7 +307,7 @@ pub async fn apply(
             } = &review.action
                 && *source != plan.canonical_email
             {
-                host.person_renamed(space_path, source, &plan.canonical_email);
+                host.person_renamed(project_path, space_path, source, &plan.canonical_email);
             }
             Ok(ActorMutationApplyResult::Applied {
                 canonical_email: plan.canonical_email,

@@ -37,12 +37,37 @@ if (!isolatedProcess) {
     viewName: string;
     patch: Record<string, unknown>;
   }> = [];
+  const hostSettings = new Map<
+    string,
+    import("../query").StoredViewQueryState
+  >();
+  const hostListeners = new Set<() => void>();
+  let hostUnavailable = false;
   const mock = bunTest.mock;
   const realApi = await import("../api");
 
   mock.module("../api", () => ({
     ...realApi,
     listenCollectionQueryInvalidations: async () => () => undefined,
+    listenPersonalViewChanges: async (_: unknown, refresh: () => void) => {
+      hostListeners.add(refresh);
+      return () => hostListeners.delete(refresh);
+    },
+    readPersonalView: async ({ space }: { space: string }) => {
+      if (!space.includes("svode-remote:")) return { owner: "client" };
+      if (hostUnavailable) throw new Error("disconnected");
+      return { owner: "participant", state: hostSettings.get(space) ?? null };
+    },
+    writePersonalView: async (
+      { space }: { space: string },
+      state: import("../query").StoredViewQueryState | null,
+    ) => {
+      if (hostUnavailable) throw new Error("disconnected");
+      if (state) hostSettings.set(space, state);
+      else hostSettings.delete(space);
+      hostListeners.forEach((refresh) => refresh());
+      return { owner: "participant", state };
+    },
     updateCollectionView: async ({
       viewName,
       patch,
@@ -90,12 +115,18 @@ if (!isolatedProcess) {
   async function renderSettings({
     initialPane,
     readOnly = false,
+    copy = "/project",
+    localOverlay,
   }: {
     initialPane: SettingsPane;
     readOnly?: boolean;
+    copy?: string;
+    localOverlay?: string;
   }) {
     const dom = createDom();
     const restoreGlobals = installDomGlobals(dom);
+    if (localOverlay)
+      dom.window.localStorage.setItem("view-state-Cards-Cards", localOverlay);
     const root = createRoot(dom.window.document.getElementById("app")!);
     function Harness() {
       const [open, setOpen] = useState(true);
@@ -103,8 +134,8 @@ if (!isolatedProcess) {
       const [schema, setSchema] = useState(savedSchema);
       const view = (schema.views?.[0] ?? null) as CollectionView | null;
       const query = useViewQuery({
-        spacePath: "/project",
-        projectPath: "/project",
+        spacePath: copy,
+        projectPath: copy,
         collectionPath: "Cards",
         viewName: "Cards",
         schema,
@@ -127,8 +158,8 @@ if (!isolatedProcess) {
           schema={schema}
           query={query}
           collectionPath="Cards"
-          spacePath="/project"
-          projectPath="/project"
+          spacePath={copy}
+          projectPath={copy}
           readOnly={readOnly}
           onSchemaChange={setSchema}
           autoConfigForType={() => ({})}
@@ -157,6 +188,13 @@ if (!isolatedProcess) {
     };
     return {
       popover,
+      storage: dom.window.localStorage,
+      async refreshHost() {
+        await act(async () => {
+          hostListeners.forEach((refresh) => refresh());
+          await nextFrame(dom);
+        });
+      },
       button,
       click,
       hasNotice: () =>
@@ -262,6 +300,72 @@ if (!isolatedProcess) {
       expect(viewUpdates).toEqual([]);
     } finally {
       await ui.cleanup();
+    }
+  });
+
+  test("personal overlays follow the selected host, never the client store", async () => {
+    const copy = 'svode-remote:["machine-a","project"]';
+    const other = 'svode-remote:["machine-b","project"]';
+    const localOverlay = JSON.stringify({
+      filter: [],
+      sort: [],
+      baseViewHash: "local",
+      updatedAt: "then",
+    });
+    hostSettings.clear();
+    hostUnavailable = false;
+    viewUpdates.length = 0;
+    const first = await renderSettings({
+      initialPane: "sort",
+      copy,
+      localOverlay,
+    });
+    try {
+      expect(first.button("Status")).toBeDefined();
+      await first.click(first.button("Status")!);
+      await first.click(first.button(m.view_query_delete_sort())!);
+      expect(hostSettings.get(copy)?.sort).toEqual([]);
+      expect(first.hasIndicator()).toBe(true);
+      expect(first.storage.getItem("view-state-Cards-Cards")).toBe(
+        localOverlay,
+      );
+      expect(viewUpdates).toEqual([]);
+      hostUnavailable = true;
+      await first.refreshHost();
+      expect(first.popover().textContent).toContain(
+        m.view_query_personal_unavailable(),
+      );
+      expect(first.popover().textContent).toContain(m.view_query_sort_empty());
+      expect(first.button(m.view_query_save_for_all())?.disabled).toBe(true);
+      hostUnavailable = false;
+      await first.refreshHost();
+      expect(first.hasIndicator()).toBe(true);
+    } finally {
+      await first.cleanup();
+    }
+    const second = await renderSettings({ initialPane: "sort", copy });
+    try {
+      expect(second.popover().textContent).toContain(m.view_query_sort_empty());
+      expect(second.hasIndicator()).toBe(true);
+      await second.click(second.button(m.view_query_save_for_all())!);
+      expect(viewUpdates[0]?.patch.sort).toEqual([]);
+      expect(hostSettings.has(copy)).toBe(false);
+    } finally {
+      await second.cleanup();
+    }
+    const distinct = await renderSettings({
+      initialPane: "sort",
+      copy: other,
+      localOverlay,
+    });
+    try {
+      expect(distinct.button("Status")).toBeDefined();
+      expect(distinct.hasIndicator()).toBe(false);
+      expect(distinct.storage.getItem("view-state-Cards-Cards")).toBe(
+        localOverlay,
+      );
+    } finally {
+      await distinct.cleanup();
     }
   });
 }

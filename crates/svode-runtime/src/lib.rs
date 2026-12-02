@@ -22,8 +22,10 @@ pub mod lifecycle;
 pub mod local;
 pub mod mcp;
 pub mod navigation;
+pub mod navigation_expansion;
 mod outcomes;
 pub mod pages;
+pub mod personal_view;
 pub mod project_details;
 pub mod project_open;
 pub mod project_removal;
@@ -110,6 +112,8 @@ pub enum Capability {
     Storage,
     Variables,
     Navigation,
+    NavigationExpansion,
+    PersonalViewQuery,
     Mcp,
 }
 
@@ -244,5 +248,7 @@ register_operations! {
     storage: [StorageOperations, S3BindingOperations, LfsOperations, LfsPolicyOperations],
     variables: [VariableOperations],
     navigation: [NavigationOperations],
+    navigation_expansion: [NavigationExpansionOperations],
+    personal_view: [PersonalViewOperations],
     mcp: [McpOperations],
 }

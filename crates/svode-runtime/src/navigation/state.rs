@@ -1,6 +1,7 @@
-//! Device-local navigation state of one Project: pinned objects, the objects
-//! kept in Now, and the expanded folders of the Artifacts tree of each
-//! registered Space.
+//! Participant navigation state of one Project in the single-owner runtime:
+//! pinned objects and objects kept in Now. The legacy expanded folders of
+//! registered Spaces remain private to the embedded client; standalone
+//! channels never read or change them.
 //!
 //! It is recoverable UI state in its own file under the Project `.svode/`,
 //! covered by the managed Git local policy (`svode_core::git::policy`). It
@@ -297,10 +298,10 @@ fn is_project(project: &Path) -> bool {
 
 /// Read-modify-write of the navigation file; it is written only when the
 /// operation changed it.
-fn mutate<T>(
+fn mutate_changed<T>(
     project: &Path,
     operation: impl FnOnce(&mut NavigationFile) -> Result<T, AppError>,
-) -> Result<T, AppError> {
+) -> Result<(T, bool), AppError> {
     if !is_project(project) {
         return Err(AppError::SpaceNotFound(
             svode_core::system_path::user_facing_path(project),
@@ -320,11 +321,19 @@ fn mutate<T>(
                 .is_none_or(|id| spaces.iter().any(|space| &space.id == id))
         });
     }
-    if file != original {
+    let changed = file != original;
+    if changed {
         file.version = VERSION;
         write_file(project, &file)?;
     }
-    Ok(result)
+    Ok((result, changed))
+}
+
+fn mutate<T>(
+    project: &Path,
+    operation: impl FnOnce(&mut NavigationFile) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    mutate_changed(project, operation).map(|(result, _)| result)
 }
 
 /// The pinned and kept items resolved against their sources, keeping the file
@@ -379,9 +388,12 @@ fn remove_all(items: &mut Vec<NavigationItem>, keys: &[NavigationKey]) {
 
 /// Pins an item at the end, or refreshes the snapshot of an existing pin in
 /// place. A kept item moves to the pinned list.
-pub fn pin(project: &Path, item: NavigationItem) -> Result<NavigationState, AppError> {
+pub(crate) fn pin_changed(
+    project: &Path,
+    item: NavigationItem,
+) -> Result<(NavigationState, bool), AppError> {
     let item = normalized_item(item)?;
-    mutate(project, |file| {
+    mutate_changed(project, |file| {
         remove_all(&mut file.kept, std::slice::from_ref(&item.key));
         match position(&file.pinned, &item.key) {
             Some(index) => file.pinned[index] = item,
@@ -395,14 +407,14 @@ pub fn pin(project: &Path, item: NavigationItem) -> Result<NavigationState, AppE
 /// or when it is not kept, or refreshes the snapshot of a kept item in place.
 /// A pinned item is left pinned. `before` lets a row Now already shows keep
 /// its place among the kept items shown below it (DF-206 R5).
-pub fn keep(
+pub(crate) fn keep_changed(
     project: &Path,
     item: NavigationItem,
     before: Option<NavigationKey>,
-) -> Result<NavigationState, AppError> {
+) -> Result<(NavigationState, bool), AppError> {
     let item = normalized_item(item)?;
     let before = before.map(NavigationKey::normalized).transpose()?;
-    mutate(project, |file| {
+    mutate_changed(project, |file| {
         if position(&file.pinned, &item.key).is_none() {
             match position(&file.kept, &item.key) {
                 Some(index) => file.kept[index] = item,
@@ -420,18 +432,24 @@ pub fn keep(
 }
 
 /// Removes the given keys from the pinned list.
-pub fn unpin(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationState, AppError> {
+pub(crate) fn unpin_changed(
+    project: &Path,
+    keys: Vec<NavigationKey>,
+) -> Result<(NavigationState, bool), AppError> {
     let keys = normalized_keys(keys)?;
-    mutate(project, |file| {
+    mutate_changed(project, |file| {
         remove_all(&mut file.pinned, &keys);
         Ok(resolved(project, file))
     })
 }
 
 /// Removes the given keys from Now.
-pub fn unkeep(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationState, AppError> {
+pub(crate) fn unkeep_changed(
+    project: &Path,
+    keys: Vec<NavigationKey>,
+) -> Result<(NavigationState, bool), AppError> {
     let keys = normalized_keys(keys)?;
-    mutate(project, |file| {
+    mutate_changed(project, |file| {
         remove_all(&mut file.kept, &keys);
         Ok(resolved(project, file))
     })
@@ -439,9 +457,12 @@ pub fn unkeep(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationStat
 
 /// Removes targets whose absence a successful read of their source confirmed
 /// from the whole navigation state.
-pub fn forget(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationState, AppError> {
+pub(crate) fn forget_changed(
+    project: &Path,
+    keys: Vec<NavigationKey>,
+) -> Result<(NavigationState, bool), AppError> {
     let keys = normalized_keys(keys)?;
-    mutate(project, |file| {
+    mutate_changed(project, |file| {
         remove_all(&mut file.pinned, &keys);
         remove_all(&mut file.kept, &keys);
         Ok(resolved(project, file))
@@ -451,9 +472,12 @@ pub fn forget(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationStat
 /// Refreshes the display snapshot of a pinned or kept item, such as the
 /// current title of a session; an item in neither list is not added. A kept
 /// session keeps the Routine it remembers.
-pub fn retitle(project: &Path, item: NavigationItem) -> Result<NavigationState, AppError> {
+pub(crate) fn retitle_changed(
+    project: &Path,
+    item: NavigationItem,
+) -> Result<(NavigationState, bool), AppError> {
     let item = normalized_item(item)?;
-    mutate(project, |file| {
+    mutate_changed(project, |file| {
         for items in [&mut file.pinned, &mut file.kept] {
             if let Some(index) = position(items, &item.key) {
                 items[index] = NavigationItem {
@@ -774,7 +798,13 @@ impl Drop for PathChange {
 /// Held around an in-app rename, move or change of form in `space`, so a
 /// read in between does not take the old path for a removed target.
 pub fn path_change(space: &str) -> PathChange {
-    let project = svode_core::page::project_for_directory(Path::new(space));
+    path_change_in_project(None, space)
+}
+
+pub fn path_change_in_project(project: Option<&Path>, space: &str) -> PathChange {
+    let project = space_target_in_project(project, Path::new(space))
+        .ok()
+        .map(|(project, _)| project);
     if let Some(project) = &project {
         PATH_CHANGES
             .lock()
@@ -788,7 +818,16 @@ pub fn path_change(space: &str) -> PathChange {
 /// `to`, with the Routines of the Collections among them; the moved targets
 /// take the form they have now. Returns the Project if its navigation state changed.
 pub fn retarget(space: &Path, from: &str, to: &str) -> Result<Option<PathBuf>, AppError> {
-    let (project, space_id) = space_target(space)?;
+    retarget_in_project(None, space, from, to)
+}
+
+pub fn retarget_in_project(
+    project: Option<&Path>,
+    space: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Option<PathBuf>, AppError> {
+    let (project, space_id) = space_target_in_project(project, space)?;
     let (from, to) = (key_path(from), key_path(to));
     let changed = mutate(&project, |file| {
         let before = file.clone();
@@ -826,7 +865,16 @@ pub fn retarget(space: &Path, from: &str, to: &str) -> Result<Option<PathBuf>, A
 /// kept twice afterwards stays once, pinned before kept. Returns the Project if its
 /// navigation state changed.
 pub fn rekey_person(space: &Path, from: &str, to: &str) -> Result<Option<PathBuf>, AppError> {
-    let (project, space_id) = space_target(space)?;
+    rekey_person_in_project(None, space, from, to)
+}
+
+pub fn rekey_person_in_project(
+    project: Option<&Path>,
+    space: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Option<PathBuf>, AppError> {
+    let (project, space_id) = space_target_in_project(project, space)?;
     let changed = mutate(&project, |file| {
         let before = file.clone();
         for item in file.pinned.iter_mut().chain(file.kept.iter_mut()) {
@@ -859,7 +907,14 @@ pub fn rekey_person(space: &Path, from: &str, to: &str) -> Result<Option<PathBuf
 /// Re-resolves the pinned and kept items of the Project of `space`. Returns
 /// whether the navigation state changed.
 pub fn refresh(space: &Path) -> Result<Option<PathBuf>, AppError> {
-    let (project, _) = space_target(space)?;
+    refresh_in_project(None, space)
+}
+
+pub fn refresh_in_project(
+    project: Option<&Path>,
+    space: &Path,
+) -> Result<Option<PathBuf>, AppError> {
+    let (project, _) = space_target_in_project(project, space)?;
     let changed = mutate(&project, |file| {
         let before = file.clone();
         resolved(&project, file);
@@ -871,8 +926,18 @@ pub fn refresh(space: &Path) -> Result<Option<PathBuf>, AppError> {
 /// Project and registered Space id (`None` for the Project root) of a Space
 /// directory.
 fn space_target(space: &Path) -> Result<(PathBuf, Option<String>), AppError> {
+    space_target_in_project(None, space)
+}
+
+fn space_target_in_project(
+    project: Option<&Path>,
+    space: &Path,
+) -> Result<(PathBuf, Option<String>), AppError> {
     let not_found = || AppError::SpaceNotFound(svode_core::system_path::user_facing_path(space));
-    let project = svode_core::page::project_for_directory(space).ok_or_else(not_found)?;
+    let project = match project.filter(|p| !p.as_os_str().is_empty()) {
+        Some(project) => project.to_owned(),
+        None => svode_core::page::project_for_directory(space).ok_or_else(not_found)?,
+    };
     if project == space {
         return Ok((project, None));
     }
@@ -914,6 +979,28 @@ pub fn save_expanded_paths(space: &Path, paths: Vec<String>) -> Result<(), AppEr
 
 #[cfg(test)]
 mod tests {
+    fn pin(project: &Path, item: NavigationItem) -> Result<NavigationState, AppError> {
+        pin_changed(project, item).map(|(state, _)| state)
+    }
+    fn keep(
+        project: &Path,
+        item: NavigationItem,
+        before: Option<NavigationKey>,
+    ) -> Result<NavigationState, AppError> {
+        keep_changed(project, item, before).map(|(state, _)| state)
+    }
+    fn unpin(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationState, AppError> {
+        unpin_changed(project, keys).map(|(state, _)| state)
+    }
+    fn unkeep(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationState, AppError> {
+        unkeep_changed(project, keys).map(|(state, _)| state)
+    }
+    fn forget(project: &Path, keys: Vec<NavigationKey>) -> Result<NavigationState, AppError> {
+        forget_changed(project, keys).map(|(state, _)| state)
+    }
+    fn retitle(project: &Path, item: NavigationItem) -> Result<NavigationState, AppError> {
+        retitle_changed(project, item).map(|(state, _)| state)
+    }
     use super::*;
 
     fn project() -> tempfile::TempDir {
@@ -998,6 +1085,35 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_retarget_uses_the_selected_project_not_a_nested_spaces_parent() {
+        let project = project();
+        let child = project.path().join("child");
+        write(&child, "plan.md", &page("Plan"));
+        pin(project.path(), artifact(child_page("plan.md"), "Outer")).unwrap();
+        pin(
+            &child,
+            artifact(
+                NavigationKey::Page {
+                    space_id: None,
+                    path: "plan.md".into(),
+                },
+                "Inner",
+            ),
+        )
+        .unwrap();
+        let outer_file = std::fs::read(file_path(project.path())).unwrap();
+        std::fs::rename(child.join("plan.md"), child.join("next.md")).unwrap();
+        retarget_in_project(Some(&child), &child, "plan.md", "next.md").unwrap();
+        assert_eq!(
+            std::fs::read(file_path(project.path())).unwrap(),
+            outer_file
+        );
+        assert!(
+            matches!(&read_state(&child).pinned[0].item.key, NavigationKey::Page {space_id:None,path} if path == "next.md")
+        );
     }
 
     #[test]

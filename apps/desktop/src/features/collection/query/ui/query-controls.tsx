@@ -520,7 +520,10 @@ export function SaveButton({
       type="button"
       variant="ghost"
       className="w-full justify-start"
-      disabled={query.issues.length > 0}
+      disabled={
+        query.issues.length > 0 ||
+        (query.personalStatus !== undefined && query.personalStatus !== "ready")
+      }
       onClick={() => void saveViewQuery()}
     >
       <Save data-icon="inline-start" />

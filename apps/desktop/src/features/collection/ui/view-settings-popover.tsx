@@ -2,6 +2,7 @@ import { Settings } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/shared/lib/utils";
 import { MultiPanePopover } from "@/shared/ui/multi-pane-popover";
+import { personalQueryStatusNotice } from "@/features/collection/query/model";
 import type {
   CollectionView,
   UseViewQueryResult,
@@ -194,6 +195,7 @@ export function ViewSettingsPopover({
 
   const mainPane = {
     id: "main" as const,
+    notice: personalQueryStatusNotice(query.personalStatus),
     title: view?.name ?? m.collection_view(),
     content: (
       <ViewSettingsMainPane
@@ -312,6 +314,7 @@ export function ViewSettingsPopover({
         : m.view_query_filter_title(),
       content: filterEditorPane.content,
       footer: filterEditorPane.footer,
+      notice: filterEditorPane.notice,
     },
     {
       id: "sort" as const,
@@ -335,12 +338,14 @@ export function ViewSettingsPopover({
         : m.view_query_sort_title(),
       content: sortEditorPane.content,
       footer: sortEditorPane.footer,
+      notice: sortEditorPane.notice,
     },
     {
       id: "group" as const,
       title: m.view_query_group_title(),
       content: groupPane.content,
       footer: groupPane.footer,
+      notice: groupPane.notice,
     },
   ];
 

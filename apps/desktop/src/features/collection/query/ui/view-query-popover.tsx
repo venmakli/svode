@@ -29,6 +29,7 @@ import {
   FILTER_OP_LABELS,
   queryField,
   queryFields,
+  personalQueryStatusNotice,
 } from "../model/query-utils";
 import type {
   QueryEditorActorSource,
@@ -257,9 +258,11 @@ export function ViewQueryPopover({
           ) : null}
         </div>
       ),
-      notice: query.hasLocalChanges ? (
-        <Notice sharedChanged={query.sharedChanged} />
-      ) : null,
+      notice:
+        personalQueryStatusNotice(query.personalStatus) ??
+        (query.hasLocalChanges ? (
+          <Notice sharedChanged={query.sharedChanged} />
+        ) : null),
     },
     {
       id: "filter" as const,
@@ -323,6 +326,7 @@ export function ViewQueryPopover({
           <Button
             type="button"
             className="w-full justify-start"
+            disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
             onClick={applyFilter}
           >
             <Check data-icon="inline-start" />
@@ -332,6 +336,7 @@ export function ViewQueryPopover({
             type="button"
             variant="ghost"
             className="w-full justify-start"
+            disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
             onClick={clearFilter}
           >
             <Trash2 data-icon="inline-start" />
@@ -402,6 +407,7 @@ export function ViewQueryPopover({
           <Button
             type="button"
             className="w-full justify-start"
+            disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
             onClick={applySort}
           >
             <Check data-icon="inline-start" />
@@ -411,6 +417,7 @@ export function ViewQueryPopover({
             type="button"
             variant="ghost"
             className="w-full justify-start"
+            disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
             onClick={clearSort}
           >
             <Trash2 data-icon="inline-start" />
@@ -451,7 +458,9 @@ export function ViewQueryPopover({
           {m.view_query_add_group()}
         </Button>
       ),
-      notice: m.view_query_group_notice(),
+      notice:
+        personalQueryStatusNotice(query.personalStatus) ??
+        m.view_query_group_notice(),
     },
     {
       id: "groupField" as const,
@@ -481,6 +490,7 @@ export function ViewQueryPopover({
           <Button
             type="button"
             className="w-full justify-start"
+            disabled={Boolean(personalQueryStatusNotice(query.personalStatus))}
             onClick={applyGroup}
           >
             <Check data-icon="inline-start" />

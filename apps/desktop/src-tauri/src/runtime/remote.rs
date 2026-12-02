@@ -40,6 +40,7 @@ mod activity;
 mod agent_projection;
 mod client;
 pub(crate) mod copy;
+mod navigation_projection;
 mod signals;
 pub(crate) mod status;
 

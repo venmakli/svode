@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import {
   listenCollectionQueryInvalidations,
   updateCollectionView,
@@ -10,12 +10,9 @@ import {
   viewStateStorageKey,
   viewUpdatePatch,
 } from "../model/query-utils";
-import {
-  readStoredViewQuery,
-  writeStoredViewQuery,
-} from "../api/view-query-storage";
+import { handleError } from "../../hooks/error-feedback";
+import { usePersonalViewStorage } from "./use-personal-view-storage";
 import type {
-  StoredViewQueryState,
   UseViewQueryOptions,
   UseViewQueryResult,
   ViewQueryPatch,
@@ -33,20 +30,18 @@ export function useViewQuery({
     () => viewStateStorageKey(collectionPath, viewName),
     [collectionPath, viewName],
   );
-  const [ephemeralSnapshot, setEphemeralSnapshot] = useState<{
-    storageKey: string;
-    value: StoredViewQueryState | null;
-  }>(() => ({
+  const {
+    value: storedEphemeral,
+    status: personalStatus,
+    write,
+    reload,
+  } = usePersonalViewStorage({
+    spacePath,
+    projectPath,
+    collectionPath,
+    viewName,
     storageKey,
-    value:
-      typeof window === "undefined" ? null : readStoredViewQuery(storageKey),
-  }));
-  const storedEphemeral =
-    ephemeralSnapshot.storageKey === storageKey
-      ? ephemeralSnapshot.value
-      : typeof window === "undefined"
-        ? null
-        : readStoredViewQuery(storageKey);
+  });
   const ephemeral = useMemo(
     () =>
       view && storedEphemeral
@@ -56,22 +51,13 @@ export function useViewQuery({
   );
 
   const reloadLocalQuery = useCallback(() => {
-    setEphemeralSnapshot({
-      storageKey,
-      value: readStoredViewQuery(storageKey),
-    });
-  }, [storageKey]);
+    void reload();
+  }, [reload]);
 
   const resolved = useMemo(
     () => resolveViewQuery(schema, view, ephemeral),
     [ephemeral, schema, view],
   );
-
-  useEffect(() => {
-    if (!view && storedEphemeral) {
-      writeStoredViewQuery(storageKey, null);
-    }
-  }, [storageKey, storedEphemeral, view]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -105,42 +91,35 @@ export function useViewQuery({
         patch,
         resolved.baseViewHash,
       );
-      writeStoredViewQuery(storageKey, next);
-      setEphemeralSnapshot({
-        storageKey,
-        value: readStoredViewQuery(storageKey),
-      });
+      void write(next).catch(handleError);
     },
-    [ephemeral, resolved.baseViewHash, storageKey],
+    [ephemeral, resolved.baseViewHash, write],
   );
 
   const clearLocalQuery = useCallback(
     (keys?: Array<keyof ViewQueryPatch>) => {
       if (!keys || keys.length === 0) {
-        writeStoredViewQuery(storageKey, null);
-        setEphemeralSnapshot({ storageKey, value: null });
+        void write(null).catch(handleError);
         return;
       }
-      const current = readStoredViewQuery(storageKey);
-      if (!current) return;
-      const next = { ...current };
-      for (const key of keys) {
-        delete next[key];
-      }
-      writeStoredViewQuery(storageKey, next);
-      setEphemeralSnapshot({
-        storageKey,
-        value: readStoredViewQuery(storageKey),
-      });
+      if (!storedEphemeral) return;
+      const next = { ...storedEphemeral };
+      for (const key of keys) delete next[key];
+      void write(next).catch(handleError);
     },
-    [storageKey],
+    [storedEphemeral, write],
   );
 
   const saveForAll = useCallback(
     async (options?: {
       confirmOverwrite?: () => boolean | Promise<boolean>;
     }) => {
-      if (!view || !resolved.hasLocalChanges || resolved.issues.length > 0)
+      if (
+        !view ||
+        personalStatus !== "ready" ||
+        !resolved.hasLocalChanges ||
+        resolved.issues.length > 0
+      )
         return null;
       if (resolved.sharedChanged) {
         const confirmed = await options?.confirmOverwrite?.();
@@ -153,8 +132,7 @@ export function useViewQuery({
         patch: viewUpdatePatch(resolved.merged),
         projectPath,
       });
-      writeStoredViewQuery(storageKey, null);
-      setEphemeralSnapshot({ storageKey, value: null });
+      await write(null);
       return updated;
     },
     [
@@ -165,7 +143,8 @@ export function useViewQuery({
       resolved.merged,
       resolved.sharedChanged,
       spacePath,
-      storageKey,
+      personalStatus,
+      write,
       view,
       viewName,
     ],
@@ -175,6 +154,7 @@ export function useViewQuery({
     () => ({
       ...resolved,
       ephemeral,
+      personalStatus,
       storageKey,
       setLocalQuery,
       clearLocalQuery,
@@ -186,6 +166,7 @@ export function useViewQuery({
       ephemeral,
       reloadLocalQuery,
       resolved,
+      personalStatus,
       saveForAll,
       setLocalQuery,
       storageKey,

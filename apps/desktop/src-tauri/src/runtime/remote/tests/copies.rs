@@ -24,6 +24,7 @@ struct ServedCopy {
     collection_caps: AtomicBool,
     structure_caps: AtomicBool,
     storage_caps: AtomicBool,
+    navigation_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
     file: Mutex<(String, usize)>,
     tree: &'static str,
@@ -46,6 +47,7 @@ impl ServedCopy {
             collection_caps: AtomicBool::new(false),
             structure_caps: AtomicBool::new(false),
             storage_caps: AtomicBool::new(false),
+            navigation_caps: AtomicBool::new(false),
             created: Mutex::new(None),
             file: Mutex::new((body.into(), 1)),
             tree,
@@ -95,6 +97,9 @@ impl ServedCopy {
         if self.storage_caps.load(Ordering::Relaxed) {
             capabilities.extend([Capability::Storage, Capability::Variables]);
         }
+        if self.navigation_caps.load(Ordering::Relaxed) {
+            capabilities.extend([Capability::Navigation, Capability::PersonalViewQuery]);
+        }
         if self.agent_caps.load(Ordering::Relaxed) {
             capabilities.push(Capability::AgentSessions);
         }
@@ -142,6 +147,42 @@ impl ServedCopy {
                     json!({ "status": "completed", "value": value })
                 }
                 "interest" | "watch_space" => Value::Null,
+                "navigation_read" | "navigation_pin" | "navigation_keep" | "navigation_retitle"
+                | "navigation_unpin" | "navigation_unkeep" | "navigation_forget" => {
+                    assert!(params.get("projectPath").is_none());
+                    if let Some(item) = params.get("item") {
+                        match item["key"]["kind"].as_str().unwrap() {
+                            "session" => assert_eq!(item["key"]["sessionId"], "fixture:acp:same"),
+                            "contextItem" => assert_eq!(item["key"]["itemId"], "context-same"),
+                            _ => assert_eq!(item["key"]["spaceId"], "same/child:space"),
+                        }
+                    }
+                    if let Some(keys) = params.get("keys") {
+                        assert_eq!(keys[0]["launchId"], "same-launch");
+                    }
+                    if let Some(before) = params.get("before").filter(|v| !v.is_null()) {
+                        assert_eq!(before["launchId"], "same-launch");
+                    }
+                    json!({"pinned":[
+                        {"key":{"kind":"page","spaceId":"same/child:space","path":"Plan.md"},"title":self.tree,"available":true,"openPath":"Plan.md"},
+                        {"key":{"kind":"session","sessionId":"fixture:acp:same"},"title":"Same"},
+                        {"key":{"kind":"contextItem","spaceId":"same/child:space","itemId":"context-same"},"title":"Context"}
+                    ],"kept":[{"key":{"kind":"sessionLaunch","launchId":"same-launch"},"title":"Launch",
+                        "routine":{"spaceId":"same/child:space","ownerKind":"space","ownerPath":".","routineId":"daily"}}]})
+                }
+                "navigation_describe" => {
+                    assert_eq!(params["item"]["key"]["spaceId"], "same/child:space");
+                    json!({"key":params["item"]["key"],"title":self.tree, "available":true,"openPath":"Plan.md"})
+                }
+                "personal_view_read" => {
+                    assert!(params.get("projectPath").is_none());
+                    assert_eq!(address["spaceId"], "same/child:space");
+                    json!({"owner":"participant","state":{"baseViewHash":"origin","updatedAt":"now","sort":[{"field":self.tree}]}})
+                }
+                "personal_view_write" => {
+                    assert_eq!(address["spaceId"], "same/child:space");
+                    json!({"owner":"participant","state":params["state"]})
+                }
                 "get_secret_store" => {
                     assert_eq!(address["scope"], "host");
                     json!({"kind":"file","file": self.root.join("secrets.json")})
@@ -1318,4 +1359,117 @@ async fn storage_and_variables_are_scoped_to_the_selected_machine_and_nested_own
         !left.root.exists() && !right.root.exists(),
         "client disk was never used"
     );
+}
+
+#[tokio::test]
+async fn participant_navigation_and_query_keys_follow_the_issued_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(&dir.path().join("host-one"), "left", "left");
+    let right = ServedCopy::new(&dir.path().join("host-two"), "right", "right");
+    for copy in [&left, &right] {
+        copy.agent_caps.store(true, Ordering::Relaxed);
+        copy.navigation_caps.store(true, Ordering::Relaxed);
+    }
+    let routes = RemoteRoutes::default();
+    let left_key = routes.prepare_copy(left.address.clone(), left.connector());
+    let right_key = routes.prepare_copy(right.address.clone(), right.connector());
+    let left_route = choose(&routes, &left_key).await;
+    let left_child = child_key(&routes, &left_key).await;
+    let nav = call(
+        &left_route,
+        "navigation_read",
+        json!({"projectPath":left_key}),
+    )
+    .await;
+    let catalog = call(
+        &left_route,
+        "agent_sessions_list",
+        json!({"projectPath":left_key}),
+    )
+    .await;
+    assert_eq!(nav["pinned"][0]["key"]["spaceId"], left_child);
+    assert_eq!(
+        nav["pinned"][1]["key"]["sessionId"],
+        catalog["sessions"][0]["id"]
+    );
+    assert_eq!(
+        nav["kept"][0]["key"]["launchId"],
+        catalog["sessions"][0]["launchId"]
+    );
+    assert_eq!(nav["kept"][0]["routine"]["spaceId"], left_child);
+    for item in nav["pinned"].as_array().unwrap() {
+        call(
+            &left_route,
+            "navigation_pin",
+            json!({"projectPath":left_key,"item":{"key":item["key"],"title":item["title"]}}),
+        )
+        .await;
+    }
+    call(
+        &left_route,
+        "navigation_describe",
+        json!({"projectPath":left_key,"item":{"key":nav["pinned"][0]["key"],"title":"Plan"}}),
+    )
+    .await;
+    call(&left_route, "navigation_keep",json!({"projectPath":left_key,"item":{"key":nav["pinned"][1]["key"],"title":"Same"},"before":nav["kept"][0]["key"]})).await;
+    for operation in ["navigation_unpin", "navigation_unkeep", "navigation_forget"] {
+        call(
+            &left_route,
+            operation,
+            json!({"projectPath":left_key,"keys":[nav["kept"][0]["key"]]}),
+        )
+        .await;
+    }
+    call(
+        &left_route,
+        "navigation_retitle",
+        json!({"projectPath":left_key,"item":{"key":nav["pinned"][1]["key"],"title":"Different"}}),
+    )
+    .await;
+    let query = call(
+        &left_route,
+        "personal_view_read",
+        json!({"projectPath":left_key,"space":left_child,"collectionPath":"","viewName":"Cards"}),
+    )
+    .await;
+    assert_eq!(query["state"]["sort"][0]["field"], "left");
+    let written = call(&left_route,"personal_view_write",json!({"projectPath":left_key,"space":left_child,"collectionPath":"","viewName":"Cards","state":query["state"]})).await;
+    assert_eq!(written, query);
+    let client = left_route.connect(None).await.unwrap();
+    for name in ["navigation:changed", "personal-view:changed"] {
+        let signal = left_route
+            .translate(
+                &client,
+                SignalNotification::Changed {
+                    address: left_route.project_target(),
+                    name: name.into(),
+                    evidence: json!({"projectPath":left.root}),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(signal["payload"]["projectPath"], left_key);
+    }
+    let right_route = choose(&routes, &right_key).await;
+    let right_child = child_key(&routes, &right_key).await;
+    let other = call(
+        &right_route,
+        "navigation_read",
+        json!({"projectPath":right_key}),
+    )
+    .await;
+    assert_ne!(other["pinned"][1]["key"], nav["pinned"][1]["key"]);
+    assert_ne!(other["pinned"][0]["key"], nav["pinned"][0]["key"]);
+    for item in nav["pinned"].as_array().unwrap() {
+        assert!(matches!(right_route.call("navigation_pin",json!({"projectPath":right_key,"item":{"key":item["key"],"title":item["title"]}}),None).await,Err(RuntimeError::AddressDenied)));
+    }
+    let other_query = call(
+        &right_route,
+        "personal_view_read",
+        json!({"projectPath":right_key,"space":right_child,"collectionPath":"","viewName":"Cards"}),
+    )
+    .await;
+    assert_eq!(other_query["state"]["sort"][0]["field"], "right");
+    assert!(right_route.call("personal_view_write",json!({"projectPath":right_key,"space":left_child,"collectionPath":"","viewName":"Cards","state":null}),None).await.is_err());
+    right_route.close();
 }

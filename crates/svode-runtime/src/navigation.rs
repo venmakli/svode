@@ -1,3 +1,4 @@
+pub mod host;
 pub mod state;
 use serde::{Deserialize, Serialize};
 use svode_core::routines::model::RoutineOwnerKind;
@@ -9,24 +10,28 @@ operations! {
     trait NavigationOperations {
         Read => navigation_read(project_path: String)
             -> NavigationState, AppError; Project, Read; |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Pin => navigation_pin(project_path: String, item: NavigationItem)
             -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Keep => navigation_keep(project_path: String, item: NavigationItem, before: Option<NavigationKey>)
             -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Unpin => navigation_unpin(project_path: String, keys: Vec<NavigationKey>)
             -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Unkeep => navigation_unkeep(project_path: String, keys: Vec<NavigationKey>)
             -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Forget => navigation_forget(project_path: String, keys: Vec<NavigationKey>)
             -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Retitle => navigation_retitle(project_path: String, item: NavigationItem)
             -> NavigationState, AppError; Project, Change; |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Describe => navigation_describe(project_path: String, item: NavigationItem)
             -> Option<ResolvedItem>, AppError; Project, Read; |p| Address::Project(&p.project_path);
-        ExpandedPaths => navigation_expanded_paths(space: String)
-            -> Vec<String>, AppError; Space, Read; |p| Address::SpaceConfig { space: &p.space, project: None };
-        SaveExpandedPaths => navigation_save_expanded_paths(space: String, paths: Vec<String>)
-            -> (), AppError; Space, Change; |p| Address::SpaceConfig { space: &p.space, project: None };
+            @channel ["projectPath" => project_path];
     }
 }
 

@@ -44,12 +44,15 @@ impl RemoteProject {
                 Capability::AgentContext,
                 Capability::RoutineDefinitions,
                 Capability::Storage,
+                Capability::PersonalViewQuery,
             ],
             Capability::ProjectDetails => &[
                 Capability::Actors,
                 Capability::AgentContext,
                 Capability::RoutineDefinitions,
                 Capability::Storage,
+                Capability::Navigation,
+                Capability::PersonalViewQuery,
             ],
             Capability::DeviceAgents => &[Capability::Mcp, Capability::Variables],
             _ => &[],
@@ -351,6 +354,13 @@ impl RemoteProject {
             }
             evidence["projectPath"] = json!(self.root);
             return Some(json!({ "name": name, "payload": evidence }));
+        }
+        if matches!(
+            name.as_str(),
+            "navigation:changed" | "personal-view:changed"
+        ) && address == self.project_target()
+        {
+            return Some(json!({"name":name, "payload":{"projectPath":self.root}}));
         }
         if name == "space:lfs_state_changed" && address == self.project_target() {
             let mut payload = evidence["status"].take();

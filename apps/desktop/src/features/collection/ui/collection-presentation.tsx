@@ -28,6 +28,7 @@ import { BoardView } from "./board/board-view";
 import { CalendarView } from "./calendar/calendar-view";
 import { GalleryView } from "./gallery/gallery-view";
 import { ListView } from "./list/list-view";
+import * as m from "@/paraglide/messages.js";
 import { NewerViewNotice } from "./newer-view-notice";
 import { TableView } from "./table/table-view";
 
@@ -119,6 +120,15 @@ function SchemaBackedCollectionPresentation({
   onCreatePage,
 }: SchemaBackedCollectionPresentationProps) {
   if (isNewerView(schema, view)) return <NewerViewNotice />;
+  // Do not query the saved shared view before learning whether the
+  // participant has an overlay. Keep the surrounding toolbar and tabs.
+  if (query.personalStatus === "loading") {
+    return (
+      <div className="px-6 py-3 text-sm text-muted-foreground" role="status">
+        {m.view_query_personal_loading()}
+      </div>
+    );
+  }
   const commonProps = {
     readOnly,
     name: view.name,
@@ -195,5 +205,14 @@ function SchemaBackedCollectionPresentation({
       />
     ),
   };
-  return renderers[descriptor.layout.kind]();
+  return (
+    <>
+      {query.personalStatus === "unavailable" && (
+        <div className="px-6 py-2 text-sm text-muted-foreground" role="status">
+          {m.view_query_personal_unavailable()}
+        </div>
+      )}
+      {renderers[descriptor.layout.kind]()}
+    </>
+  );
 }

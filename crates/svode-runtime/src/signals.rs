@@ -235,6 +235,10 @@ pub enum Signal {
         name: &'static str,
         payload: NavigationChange,
     },
+    PersonalView {
+        name: &'static str,
+        payload: NavigationChange,
+    },
     Mcp {
         name: &'static str,
         payload: (),
@@ -312,6 +316,13 @@ impl Signal {
         }
     }
 
+    pub fn personal_view_changed(project_path: String) -> Self {
+        Self::PersonalView {
+            name: "personal-view:changed",
+            payload: NavigationChange { project_path },
+        }
+    }
+
     pub fn mcp_status_changed() -> Self {
         Self::Mcp {
             name: "mcp:status-changed",
@@ -337,6 +348,7 @@ impl Signal {
             Self::Storage(_) => Capability::Storage,
             Self::Variables { .. } => Capability::Variables,
             Self::Navigation { .. } => Capability::Navigation,
+            Self::PersonalView { .. } => Capability::PersonalViewQuery,
             Self::Mcp { .. } => Capability::Mcp,
         }
     }
@@ -363,7 +375,9 @@ impl Signal {
 
             Self::Git(signal) => signal.target(),
             Self::Variables { .. } | Self::Mcp { .. } => SignalTarget::Host,
-            Self::Navigation { payload, .. } => SignalTarget::Project(&payload.project_path),
+            Self::Navigation { payload, .. } | Self::PersonalView { payload, .. } => {
+                SignalTarget::Project(&payload.project_path)
+            }
             Self::Storage(signal) => match signal {
                 StorageSignal::LfsStateChanged(payload) => {
                     SignalTarget::Project(&payload.project_path)

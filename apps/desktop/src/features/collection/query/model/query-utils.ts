@@ -16,6 +16,7 @@ import type {
   StoredViewQueryState,
   ViewQueryConfig,
   ViewQueryPatch,
+  UseViewQueryResult,
   ViewType,
 } from "./types";
 
@@ -524,4 +525,19 @@ function fnv1a(value: string) {
     hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+export function personalQueryStatusNotice(
+  status: UseViewQueryResult["personalStatus"],
+): string | null {
+  switch (status) {
+    case "loading":
+      return m.view_query_personal_loading();
+    case "saving":
+      return m.view_query_personal_saving();
+    case "unavailable":
+      return m.view_query_personal_unavailable();
+    default:
+      return null;
+  }
 }

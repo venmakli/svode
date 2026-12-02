@@ -21,7 +21,7 @@ pub trait ActorHost: Sync {
     fn access_store_path(&self) -> Result<PathBuf, AppError>;
     fn emit_actor_published(&self, repository: &Path, generation: u64);
     fn emit_agent_actor_invalidation(&self, project: &Path, owner: &Path);
-    fn person_renamed(&self, space: &Path, from: &str, to: &str);
+    fn person_renamed(&self, project: &Path, space: &Path, from: &str, to: &str);
 }
 
 impl<T: ActorHost + Sync> ActorOperations for T {

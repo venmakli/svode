@@ -34,9 +34,24 @@ const navigationApi: NavigationStateApi = {
   retitle: retitleNavigationItem,
 };
 
+const savedNavigationApi: NavigationStateApi = {
+  read: (projectPath) => readNavigationState(projectPath, true),
+  pin: (projectPath, item) => pinNavigationItem(projectPath, item, true),
+  keep: (projectPath, item, before) =>
+    keepNavigationItem(projectPath, item, before, true),
+  unpin: (projectPath, keys) => unpinNavigationItems(projectPath, keys, true),
+  unkeep: (projectPath, keys) => unkeepNavigationItems(projectPath, keys, true),
+  forget: (projectPath, keys) => forgetNavigationItems(projectPath, keys, true),
+  retitle: (projectPath, item) =>
+    retitleNavigationItem(projectPath, item, true),
+};
+
 const navigationStore = createNavigationStore(navigationApi);
 
-function useNavigationProject(store: NavigationStore, projectPath: string | null) {
+function useNavigationProject(
+  store: NavigationStore,
+  projectPath: string | null,
+) {
   useLayoutEffect(() => {
     if (!projectPath) return;
     let disposed = false;
@@ -51,7 +66,8 @@ function useNavigationProject(store: NavigationStore, projectPath: string | null
         else unlisten = stop;
       },
       (error: unknown) => {
-        if (!disposed) console.warn("Failed to follow navigation changes:", error);
+        if (!disposed)
+          console.warn("Failed to follow navigation changes:", error);
       },
     );
     store.getState().setProject(projectPath, ready);
@@ -122,7 +138,7 @@ export function useNavigationStateLifecycle(
 export function useProjectNavigationStore(
   projectPath: string,
 ): NavigationStore {
-  const [store] = useState(() => createNavigationStore(navigationApi));
+  const [store] = useState(() => createNavigationStore(savedNavigationApi));
   useNavigationProject(store, projectPath);
   return store;
 }

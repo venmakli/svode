@@ -52,8 +52,8 @@ pub trait PageHost: Sync {
         &self,
         path: &Path,
     ) -> impl Future<Output = Result<RepositoryAccessSnapshot, AppError>> + Send;
-    fn start_path_change(&self, space: &str) -> Self::PathChange;
-    fn artifact_removed(&self, space: &str);
+    fn start_path_change(&self, space: &str, project: Option<&str>) -> Self::PathChange;
+    fn artifact_removed(&self, space: &str, project: Option<&str>);
     fn watch_host(&self) -> Self::Watch;
     fn signal_subscriber(&self) -> Option<Arc<SignalSubscriber>>;
     fn executor(&self) -> Handle;
@@ -607,7 +607,7 @@ impl<T: PageHost> PageOperations for T {
         let fields = std::collections::BTreeMap::from([(field, value)]);
         let authorization_space = space.clone();
         // A title change may rename the Page file.
-        let mut changing = self.start_path_change(&space);
+        let mut changing = self.start_path_change(&space, project_path.as_deref());
         let outcome = writes::update_fields(
             PageFieldUpdate {
                 space: &space,
@@ -737,7 +737,7 @@ impl<T: PageHost> PageOperations for T {
             .await
         })
         .await?;
-        self.artifact_removed(&space);
+        self.artifact_removed(&space, project_path.as_deref());
         Ok(())
     }
 
@@ -760,7 +760,7 @@ impl<T: PageHost> PageOperations for T {
             &to,
         )
         .await?;
-        let mut changing = self.start_path_change(&space);
+        let mut changing = self.start_path_change(&space, project_path.as_deref());
         let renamed = scope_authorized_mutation_paths(authorized_paths, async {
             structural::rename(
                 &space,
@@ -797,7 +797,7 @@ impl<T: PageHost> PageOperations for T {
             &to_parent,
         )
         .await?;
-        let mut changing = self.start_path_change(&space);
+        let mut changing = self.start_path_change(&space, project_path.as_deref());
         let moved = scope_authorized_mutation_paths(authorized_paths, async {
             structural::move_page(
                 &space,
@@ -881,7 +881,7 @@ impl<T: PageHost> StructureOperations for T {
             false,
         )
         .await?;
-        let mut changing = self.start_path_change(&space);
+        let mut changing = self.start_path_change(&space, project_path.as_deref());
         let result = scope_authorized_mutation_paths(authorized_paths, async {
             structural::convert_to_folder(
                 &space,
@@ -915,7 +915,7 @@ impl<T: PageHost> StructureOperations for T {
             &path,
         )
         .await?;
-        let mut changing = self.start_path_change(&space);
+        let mut changing = self.start_path_change(&space, project_path.as_deref());
         let result = scope_authorized_mutation_paths(authorized_paths, async {
             structural::convert_to_collection(
                 &space,
@@ -951,7 +951,7 @@ impl<T: PageHost> StructureOperations for T {
             false,
         )
         .await?;
-        let mut changing = self.start_path_change(&space);
+        let mut changing = self.start_path_change(&space, project_path.as_deref());
         let result = scope_authorized_mutation_paths(authorized_paths, async {
             structural::convert_to_leaf(
                 &space,

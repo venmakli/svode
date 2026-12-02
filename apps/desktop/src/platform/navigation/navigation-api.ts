@@ -1,5 +1,12 @@
-import { invokeRuntime } from "@/platform/runtime/client";
-import { listenScopedSignal } from "@/platform/runtime/signals";
+import {
+  invokeRuntime,
+  invokeSavedNavigation,
+} from "@/platform/runtime/client";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  listenScopedSignal,
+  listenRuntimeRefresh,
+} from "@/platform/runtime/signals";
 
 /**
  * Artifacts are keyed by registered Space id; no `spaceId` is the Project
@@ -53,11 +60,11 @@ export interface NavigationStateDto {
   kept: NavigationResolvedItemDto[];
 }
 
-export function listenNavigationChanged(
+export async function listenNavigationChanged(
   projectPath: string,
   handler: () => void,
 ): Promise<() => void> {
-  return listenScopedSignal(
+  const detach = await listenScopedSignal(
     { kind: "project", project: projectPath },
     (signal) => {
       if (
@@ -68,22 +75,42 @@ export function listenNavigationChanged(
       }
     },
   );
+  try {
+    const detachRefresh = await listenRuntimeRefresh((notice) => {
+      if (notice.projectPath === projectPath) handler();
+    });
+    return () => {
+      detachRefresh();
+      detach();
+    };
+  } catch (error) {
+    detach();
+    throw error;
+  }
 }
 
 export function readNavigationState(
   projectPath: string,
+  saved = false,
 ): Promise<NavigationStateDto> {
-  return invokeRuntime<NavigationStateDto>("navigation_read", { projectPath });
+  return (saved ? invokeSavedNavigation : invokeRuntime)<NavigationStateDto>(
+    "navigation_read",
+    { projectPath },
+  );
 }
 
 export function pinNavigationItem(
   projectPath: string,
   item: NavigationItemDto,
+  saved = false,
 ): Promise<NavigationStateDto> {
-  return invokeRuntime<NavigationStateDto>("navigation_pin", {
-    projectPath,
-    item,
-  });
+  return (saved ? invokeSavedNavigation : invokeRuntime)<NavigationStateDto>(
+    "navigation_pin",
+    {
+      projectPath,
+      item,
+    },
+  );
 }
 
 /** Keeps before the kept item `before`, or last without it. */
@@ -91,77 +118,138 @@ export function keepNavigationItem(
   projectPath: string,
   item: NavigationItemDto,
   before: NavigationKeyDto | null,
+  saved = false,
 ): Promise<NavigationStateDto> {
-  return invokeRuntime<NavigationStateDto>("navigation_keep", {
-    projectPath,
-    item,
-    before,
-  });
+  return (saved ? invokeSavedNavigation : invokeRuntime)<NavigationStateDto>(
+    "navigation_keep",
+    {
+      projectPath,
+      item,
+      before,
+    },
+  );
 }
 
 export function unpinNavigationItems(
   projectPath: string,
   keys: NavigationKeyDto[],
+  saved = false,
 ): Promise<NavigationStateDto> {
-  return invokeRuntime<NavigationStateDto>("navigation_unpin", {
-    projectPath,
-    keys,
-  });
+  return (saved ? invokeSavedNavigation : invokeRuntime)<NavigationStateDto>(
+    "navigation_unpin",
+    {
+      projectPath,
+      keys,
+    },
+  );
 }
 
 export function unkeepNavigationItems(
   projectPath: string,
   keys: NavigationKeyDto[],
+  saved = false,
 ): Promise<NavigationStateDto> {
-  return invokeRuntime<NavigationStateDto>("navigation_unkeep", {
-    projectPath,
-    keys,
-  });
+  return (saved ? invokeSavedNavigation : invokeRuntime)<NavigationStateDto>(
+    "navigation_unkeep",
+    {
+      projectPath,
+      keys,
+    },
+  );
 }
 
 /** Refreshes the snapshot of a pinned or kept item; never adds one. */
 export function retitleNavigationItem(
   projectPath: string,
   item: NavigationItemDto,
+  saved = false,
 ): Promise<NavigationStateDto> {
-  return invokeRuntime<NavigationStateDto>("navigation_retitle", {
-    projectPath,
-    item,
-  });
+  return (saved ? invokeSavedNavigation : invokeRuntime)<NavigationStateDto>(
+    "navigation_retitle",
+    {
+      projectPath,
+      item,
+    },
+  );
 }
 
 /** Resolves an artifact or Space without recording it; null when gone. */
 export function describeNavigationItem(
   projectPath: string,
   item: NavigationItemDto,
+  saved = false,
 ): Promise<NavigationResolvedItemDto | null> {
-  return invokeRuntime<NavigationResolvedItemDto | null>(
-    "navigation_describe",
-    { projectPath, item },
-  );
+  return (
+    saved ? invokeSavedNavigation : invokeRuntime
+  )<NavigationResolvedItemDto | null>("navigation_describe", {
+    projectPath,
+    item,
+  });
 }
 
 /** Drops targets whose absence was confirmed from pinned and kept items. */
 export function forgetNavigationItems(
   projectPath: string,
   keys: NavigationKeyDto[],
+  saved = false,
 ): Promise<NavigationStateDto> {
-  return invokeRuntime<NavigationStateDto>("navigation_forget", {
-    projectPath,
-    keys,
-  });
+  return (saved ? invokeSavedNavigation : invokeRuntime)<NavigationStateDto>(
+    "navigation_forget",
+    {
+      projectPath,
+      keys,
+    },
+  );
 }
 
-export function getNavigationExpandedPaths(space: string): Promise<string[]> {
-  return invokeRuntime<string[]>("navigation_expanded_paths", { space });
+function expansionStorageKey(space: string): string {
+  return `svode:private-navigation-expansion:${space}`;
 }
 
-export function saveNavigationExpandedPaths(
+function readPrivateExpansion(space: string): string[] {
+  try {
+    const value: unknown = JSON.parse(
+      localStorage.getItem(expansionStorageKey(space)) ?? "[]",
+    );
+    return Array.isArray(value)
+      ? value.filter((path): path is string => typeof path === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePrivateExpansion(space: string, paths: string[]): void {
+  localStorage.setItem(expansionStorageKey(space), JSON.stringify(paths));
+}
+
+export async function getNavigationExpandedPaths(
+  space: string,
+): Promise<string[]> {
+  if (isRemoteCopyKey(space)) return readPrivateExpansion(space);
+  const result = await invokeRuntime<string[] | { privateClient: true }>(
+    "navigation_expanded_paths",
+    { space },
+  );
+  if (Array.isArray(result)) return result;
+  if (result?.privateClient) return readPrivateExpansion(space);
+  throw new Error("Invalid navigation expansion owner");
+}
+
+export async function saveNavigationExpandedPaths(
   space: string,
   paths: string[],
 ): Promise<void> {
-  return invokeRuntime<void>("navigation_save_expanded_paths", {
-    space,
-    paths,
-  });
+  if (isRemoteCopyKey(space)) {
+    savePrivateExpansion(space, paths);
+    return;
+  }
+  const result = await invokeRuntime<void | { privateClient: true }>(
+    "navigation_save_expanded_paths",
+    {
+      space,
+      paths,
+    },
+  );
+  if (result?.privateClient) savePrivateExpansion(space, paths);
 }
