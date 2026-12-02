@@ -50,12 +50,17 @@ impl WriteNonceRegistry {
     /// Managed async Page mutations must yield while the watcher holds the
     /// guard: blocking an executor worker can also park the projection work
     /// that will release the watcher. Both paths lock the same publication.
-    pub async fn with_source_publication_async<T>(
+    pub fn with_source_publication_async<T>(
         &self,
         operation: impl FnOnce() -> Result<T, crate::page::PageError>,
-    ) -> Result<T, crate::page::PageError> {
-        let _guard = self.source_publication.lock().await;
-        operation()
+    ) -> impl std::future::Future<Output = Result<T, crate::page::PageError>> {
+        // The operation can own a complete prepared Page write. Keep that
+        // suspended operation off the stack of the enclosing tool dispatch
+        // future while waiting for the watcher to release publication.
+        Box::pin(async move {
+            let _guard = self.source_publication.lock().await;
+            operation()
+        })
     }
 
     /// Only the source for which the writer knows the published bytes can
