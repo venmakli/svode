@@ -91,17 +91,11 @@ operations! {
     trait ProjectOperations {
         ListProjects => list_projects()
           -> Vec<SpaceInfo>, AppError; Host, Read; |_p| Address::Host;
-        CreateProject => create_project(name: String, icon: String, description: Option<String>, path: String)
-          -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
         OpenProjectFolder => open_project_folder(path: String)
           -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
         OpenProject => open_project(id: String)
           -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
         ActivateHomeProject => activate_home_project(id: String, request: ProjectWindowRequest<serde_json::Value>)
           -> EnterProjectResult, AppError; Host, Change; |_p| Address::Host;
-        ProjectClone => project_clone(url: String, target_path: String)
-          -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
-        ProjectTargetExists => project_target_exists(path: String)
-          -> bool, AppError; Host, Read; |_p| Address::Host;
     }
 }

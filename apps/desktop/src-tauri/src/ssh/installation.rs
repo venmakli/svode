@@ -28,6 +28,15 @@ pub(crate) enum Action {
         selection: svode_runtime::project_open::ProjectSelection,
     },
     ListProjects,
+    ProvisionProject {
+        request: super::inspection::ProvisionRequest,
+    },
+    CheckProvision {
+        key: svode_runtime::channel::OperationKey,
+    },
+    ForgetProvision {
+        key: svode_runtime::channel::OperationKey,
+    },
     Install {
         archive: PathBuf,
     },

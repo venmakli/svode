@@ -3212,5 +3212,17 @@
   "space_creation_checking": "Проверяем, завершилось ли действие с пространством…",
   "space_creation_confirmed": "Действие с пространством завершено",
   "space_creation_refused": "Runtime отклонил действие с пространством.",
-  "home_project_search_open_first": "Сначала откройте проект"
+  "home_project_search_open_first": "Сначала откройте проект",
+  "project_machine_where": "Где",
+  "project_machine_on_host": "Создание или клонирование на {machine}. Пути к папкам относятся к этой машине.",
+  "project_machine_absolute_path": "Введите абсолютный путь к папке на host.",
+  "project_machine_provision_unavailable": "Для создания и клонирования проектов обновите runtime на host.",
+  "project_machine_check_previous": "Предыдущие операции проекта — проверьте их результат на этой машине.",
+  "project_machine_check": "Проверить",
+  "project_machine_forget_check": "Забыть проверку",
+  "project_machine_running": "Создание или клонирование проекта на host…",
+  "project_machine_close_note": "Закрытие этого окна не останавливает принятую работу на host. Подключитесь заново, чтобы проверить итог.",
+  "project_machine_lost": "Итог операции проекта не подтверждён. Не повторяйте её: подключитесь заново и проверьте реестр host и ключ операции.",
+  "project_machine_reconnect_check": "Подключиться и проверить",
+  "project_machine_unavailable": "Выбранная машина больше недоступна. Выберите другое место."
 }

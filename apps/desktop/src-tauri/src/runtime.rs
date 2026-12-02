@@ -29,6 +29,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Routines,
     Capability::RoutineDefinitions,
     Capability::Projects,
+    Capability::ProjectProvisioning,
     Capability::ProjectRemoval,
     Capability::Spaces,
     Capability::ProjectDetails,

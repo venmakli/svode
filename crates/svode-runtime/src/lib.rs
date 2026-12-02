@@ -28,6 +28,7 @@ pub mod pages;
 pub mod personal_view;
 pub mod project_details;
 pub mod project_open;
+pub mod project_provisioning;
 pub mod project_removal;
 pub mod project_runtime;
 pub mod project_sessions;
@@ -105,6 +106,7 @@ pub enum Capability {
     LocalProjectOpen,
     ProjectSelection,
     ProjectRemoval,
+    ProjectProvisioning,
     OwnerIdentity,
     Lifecycle,
     Git,
@@ -236,6 +238,7 @@ register_operations! {
     project_details: [ProjectDetailsOperations],
     projects: [ProjectOperations],
     project_removal: [ProjectRemovalOperations],
+    project_provisioning: [ProjectProvisioningOperations],
     spaces: [SpaceOperations],
     git: [GitTransferOperations, GitOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
     repository_access: [RepositoryAccessOperations],

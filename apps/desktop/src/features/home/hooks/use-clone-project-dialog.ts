@@ -7,17 +7,19 @@ import {
   isProjectCloneUrlValid,
   projectCloneTargetPath,
   projectNameFromCloneUrl,
-} from "../model/project-clone";
+} from "@/features/project-provisioning";
 import type { CloneProjectSubmit } from "../model/root-project";
 
 interface UseCloneProjectDialogInput {
   onOpenChange: (open: boolean) => void;
   onSubmit: CloneProjectSubmit;
+  enabled?: boolean;
 }
 
 export function useCloneProjectDialog({
   onOpenChange,
   onSubmit,
+  enabled = true,
 }: UseCloneProjectDialogInput) {
   const [url, setUrl] = useState("");
   const [targetFolder, setTargetFolder] = useState("");
@@ -37,7 +39,7 @@ export function useCloneProjectDialog({
   const targetPath = projectCloneTargetPath(targetFolder, trimmedUrl);
 
   useEffect(() => {
-    if (!urlValid || !targetPath) {
+    if (!enabled || !urlValid || !targetPath) {
       setTargetExists(false);
       setIsCheckingTarget(false);
       return;
@@ -61,7 +63,7 @@ export function useCloneProjectDialog({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [targetPath, urlValid]);
+  }, [enabled, targetPath, urlValid]);
 
   const handleSubmit = useCallback(
     (event: FormEvent) => {

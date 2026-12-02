@@ -106,6 +106,10 @@ impl ClientPlacement {
         ];
         if removal_access.is_some() {
             capabilities.push(
+                svode_runtime::project_provisioning::Operation::bind_channel(host.clone())
+                    .expect("complete project provisioning binding"),
+            );
+            capabilities.push(
                 svode_runtime::project_removal::Operation::bind_channel(host.clone())
                     .expect("complete project removal binding"),
             );
@@ -770,7 +774,10 @@ impl ChannelStreamProvider for ClientPlacement {
         query: &'a StreamQuery,
     ) -> futures_util::future::BoxFuture<'a, Result<StreamSource, RuntimeError>> {
         Box::pin(async move {
-            if capability == Capability::Spaces {
+            if capability == Capability::Spaces && matches!(target, ResolvedAddress::Project(_))
+                || capability == Capability::ProjectProvisioning
+                    && matches!(target, ResolvedAddress::Host)
+            {
                 return self.clone_progress.open(target, query);
             }
             self.placement.open(caller, target, capability, query).await
@@ -904,5 +911,66 @@ impl svode_runtime::personal_view::PersonalViewOperations for ClientPlacement {
                 .publish(&Signal::personal_view_changed(project));
         }
         Ok(snapshot)
+    }
+}
+
+// Project provisioning is exposed only to authenticated owner-device channels.
+impl svode_runtime::project_provisioning::ProjectProvisioningOperations for ClientPlacement {
+    async fn create_project(
+        &self,
+        name: String,
+        icon: String,
+        description: Option<String>,
+        path: String,
+    ) -> Result<svode_runtime::projects::SpaceInfo, AppError> {
+        let path = host_provision_path(&path)?;
+        let access = self
+            .removal_access
+            .as_ref()
+            .ok_or_else(|| AppError::PathNotAccessible(path.display().to_string()))?;
+        access.create_project(name, icon, description, path).await
+    }
+    async fn project_clone(
+        &self,
+        url: String,
+        target_path: String,
+        progress_id: Option<String>,
+    ) -> Result<svode_runtime::projects::SpaceInfo, AppError> {
+        let path = host_provision_path(&target_path)?;
+        let access = self
+            .removal_access
+            .as_ref()
+            .ok_or_else(|| AppError::PathNotAccessible(target_path.clone()))?;
+        if host_target_exists(&path)? {
+            return Err(AppError::FileAlreadyExists(target_path));
+        }
+        // As on Desktop, clone a repository URL, not a local command/helper.
+        if !svode_runtime::project_provisioning::valid_clone_url(&url) {
+            return Err(AppError::General("Invalid repository URL".into()));
+        }
+        let progress = self.clone_progress.take_host(progress_id.as_deref())?;
+        access.clone_project(&url, &path, progress.as_ref()).await
+    }
+    async fn project_target_exists(&self, path: String) -> Result<bool, AppError> {
+        let path = host_provision_path(&path)?;
+        if self.removal_access.is_none() {
+            return Err(AppError::PathNotAccessible(path.display().to_string()));
+        }
+        host_target_exists(&path)
+    }
+}
+
+fn host_provision_path(path: &str) -> Result<PathBuf, AppError> {
+    let target = PathBuf::from(path);
+    if !target.is_absolute() || path.contains('\0') {
+        return Err(AppError::PathNotAccessible(path.to_owned()));
+    }
+    Ok(target)
+}
+fn host_target_exists(path: &Path) -> Result<bool, AppError> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }

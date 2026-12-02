@@ -91,7 +91,16 @@ export function useRootProjectNavigation({
     [openProjectInCurrentWindow],
   );
 
+  const openPreparedProvision = useCallback(
+    async (key: string) => {
+      if (beforeRootOpen && !(await beforeRootOpen())) return false;
+      return openProjectInCurrentWindow(key);
+    },
+    [beforeRootOpen, openProjectInCurrentWindow],
+  );
+
   return {
+    openPreparedProvision,
     remoteCopy,
     closeRemoteCopy,
     openPreparedRemoteCopy,

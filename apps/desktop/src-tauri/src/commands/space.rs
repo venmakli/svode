@@ -18,12 +18,15 @@ use crate::routines::RoutineSchedulerState;
 use crate::runtime::LocalRuntime;
 use crate::space::{config, project, settings, types::*};
 use svode_core::git::autocommit::{AutocommitService, SystemCommitKind};
-use svode_core::git::{local_repair, ops};
+use svode_core::git::local_repair;
 use svode_core::project::registry::{self, RegistryEntry};
 use svode_core::project::root as project_create;
 use svode_core::project::scaffold;
 use svode_core::storage::lfs::LfsState;
 use svode_core::system_path;
+use svode_runtime::project_provisioning::{
+    self, ProjectProvisioningOperations, import_existing_submodules_if_possible, root_project_info,
+};
 use svode_runtime::projects::{
     EnterProjectResult, LocalPath, ProjectOperations, ProjectWindowRequest, SpaceInfo,
 };
@@ -48,34 +51,6 @@ impl ProjectEntry {
 
     fn records_open(self) -> bool {
         self == Self::Open
-    }
-}
-
-async fn import_existing_submodules_if_possible(
-    git_state: &GitState,
-    project_path: &Path,
-) -> usize {
-    let Some(cli) = git_state.detected() else {
-        return 0;
-    };
-
-    match ops::list_submodules(cli, project_path).await {
-        Ok(submodules) => {
-            match project::import_existing_submodule_spaces(project_path, &submodules) {
-                Ok(imported) => imported,
-                Err(e) => {
-                    tracing::warn!(
-                        "import existing submodules failed for {}: {e}",
-                        project_path.display()
-                    );
-                    0
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!("list submodules failed for {}: {e}", project_path.display());
-            0
-        }
     }
 }
 
@@ -114,32 +89,6 @@ async fn reconcile_spaces(app: &AppHandle, project_runtime: &ProjectRuntimeState
 fn refresh_recent_projects_menu(app: &AppHandle) {
     if let Err(error) = crate::app_windows::rebuild_app_menu(app) {
         tracing::warn!("failed to rebuild recent projects menu: {error}");
-    }
-}
-
-fn root_project_info(
-    id: String,
-    path: &Path,
-    cfg: &SpaceConfig,
-    last_opened: Option<String>,
-    config_unreadable: Option<Unreadable>,
-) -> SpaceInfo {
-    SpaceInfo {
-        id,
-        name: cfg.name.clone(),
-        icon: cfg.icon.clone(),
-        description: cfg.description.clone(),
-        path: system_path::user_facing_path(path),
-        relative_path: None,
-        machine_name: None,
-        machine_address: None,
-        has_spaces: cfg.spaces.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
-        has_schema: project::has_schema_capability(path, SpaceStatus::Ready),
-        has_app: project::has_app_capability(path, SpaceStatus::Ready),
-        last_opened,
-        status: SpaceStatus::Ready,
-        lfs_state: LfsState::NotApplicable,
-        config_unreadable,
     }
 }
 
@@ -396,7 +345,7 @@ async fn prepare_project(
     // An imported submodule waits for its creation commit, which opening the
     // project makes (05 «Коммиты создания» n. 2).
     if repairs_allowed {
-        import_existing_submodules_if_possible(git_state, &project_path).await;
+        import_existing_submodules_if_possible(git_state.runtime(), &project_path).await;
     }
     if gitignore_changed {
         if let Err(e) = autocommit
@@ -495,43 +444,6 @@ impl ProjectOperations for LocalRuntime<'_> {
         })
         .await
     }
-    async fn create_project(
-        &self,
-        name: String,
-        icon: String,
-        description: Option<String>,
-        path: String,
-    ) -> Result<SpaceInfo, AppError> {
-        let app = self.app.clone();
-        let config_dir = app
-            .path()
-            .app_config_dir()
-            .map_err(|e| AppError::General(e.to_string()))?;
-        let created = project_create::create(
-            &crate::git::delivery::runtime(&app),
-            crate::git::delivery::host(&app).as_ref(),
-            Some(&config_dir),
-            project_create::ProjectCreate {
-                path: PathBuf::from(&path),
-                name: Some(name),
-                icon: Some(icon),
-                description,
-            },
-        )
-        .await?;
-        let project_create::Registration::Registered { id } = created.registration else {
-            return Err(AppError::General("The project was not registered".into()));
-        };
-        refresh_recent_projects_menu(&app);
-        app.state::<RoutineSchedulerState>().sync(&app);
-
-        let config = SpaceConfig {
-            icon: created.icon,
-            description: created.description,
-            ..SpaceConfig::named(&created.name)
-        };
-        Ok(root_project_info(id, &created.path, &config, None, None))
-    }
     async fn open_project_folder(&self, path: String) -> Result<SpaceInfo, AppError> {
         let app = self.app.clone();
         let git_state = self.app.state::<GitState>();
@@ -591,7 +503,7 @@ impl ProjectOperations for LocalRuntime<'_> {
             false
         };
         let imported_submodules = if repairs_allowed {
-            import_existing_submodules_if_possible(&git_state, sp_path).await
+            import_existing_submodules_if_possible(git_state.runtime(), sp_path).await
         } else {
             0
         };
@@ -695,72 +607,56 @@ impl ProjectOperations for LocalRuntime<'_> {
         )
         .await
     }
-    async fn project_clone(&self, url: String, target_path: String) -> Result<SpaceInfo, AppError> {
-        let app = self.app.clone();
-        let git_state = self.app.state::<GitState>();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
-        let path = PathBuf::from(&target_path);
-        let cli = crate::git::require_cli(&git_state)?;
-        let lock = git_state.get_lock(&path).await;
-        let _guard = lock.lock().await;
-        svode_runtime::git::clone::clone_with_progress(&cli, self.stream.as_ref(), &url, &path)
-            .await?;
-        drop(_guard);
+}
 
-        let config_dir = app
-            .path()
-            .app_config_dir()
-            .map_err(|e| AppError::General(e.to_string()))?;
-
-        // Check if .svode/ existed in the clone before we scaffold it.
-        let svode_existed_before = path.join(".svode").join("config.json").exists();
-        let readme_existed_before = path.join("README.md").exists();
-
-        let project_create::OpenedProject {
-            id,
-            config: mut cfg,
-            config_unreadable,
-        } = project_create::open_folder(&config_dir, &path)?;
-        refresh_recent_projects_menu(&app);
-        app.state::<RoutineSchedulerState>().sync(&app);
-        let gitignore_changed = crate::git::delivery::repair_scope(&app, &path, &path).await?
-            == local_repair::RepairOutcome::Changed;
-        let imported_submodules = import_existing_submodules_if_possible(&git_state, &path).await;
-        if imported_submodules > 0 {
-            cfg = config::read_space_config(&path)?;
-        }
-
-        // If we just scaffolded .svode/ or README.md, commit it.
-        let readme_created = !readme_existed_before && path.join("README.md").exists();
-        if !svode_existed_before || readme_created {
-            let commit_result = if !svode_existed_before && readme_existed_before {
-                autocommit.commit_scaffold(path.clone(), path.clone()).await
-            } else if !svode_existed_before {
-                autocommit
-                    .commit_scaffold_with_readme(path.clone(), path.clone())
-                    .await
-            } else {
-                autocommit
-                    .commit_scope_readme(path.clone(), path.clone())
-                    .await
-            };
-            if let Err(e) = commit_result {
-                tracing::warn!("commit_scaffold failed after project clone: {e}");
-            }
-        } else if gitignore_changed
-            && let Err(e) = autocommit
-                .commit_system_now(path.clone(), path.clone(), SystemCommitKind::Gitignore)
-                .await
-        {
-            tracing::warn!("commit .gitignore repair failed after project clone: {e}");
-        }
-
-        crate::git::delivery::repair_project(&app, &path).await;
-        // The clone keeps LFS pointers (`GIT_LFS_SKIP_SMUDGE=1`); their content
-        // downloads in the background (DF-368 R1).
-        crate::storage::lfs::download_in_background(&app, IndexKey::Root(path.clone()));
-
-        Ok(root_project_info(id, &path, &cfg, None, config_unreadable))
+impl ProjectProvisioningOperations for LocalRuntime<'_> {
+    async fn create_project(
+        &self,
+        name: String,
+        icon: String,
+        description: Option<String>,
+        path: String,
+    ) -> Result<SpaceInfo, AppError> {
+        let app = self.app;
+        let result = project_provisioning::create(
+            &crate::git::delivery::runtime(app),
+            crate::git::delivery::service(app).inner().as_ref(),
+            self.host.config_dir(),
+            name,
+            icon,
+            description,
+            PathBuf::from(path),
+        )
+        .await?;
+        refresh_recent_projects_menu(app);
+        app.state::<RoutineSchedulerState>().sync(app);
+        Ok(result)
+    }
+    async fn project_clone(
+        &self,
+        url: String,
+        target_path: String,
+        _progress_id: Option<String>,
+    ) -> Result<SpaceInfo, AppError> {
+        let app = self.app;
+        let path = PathBuf::from(target_path);
+        let result = project_provisioning::clone(
+            &crate::git::delivery::runtime(app),
+            crate::git::delivery::service(app).inner().as_ref(),
+            self.host.config_dir(),
+            &url,
+            &path,
+            self.stream.as_ref(),
+            project_provisioning::CloneRegistration::BeforeRepairs,
+            || Ok(()),
+            || {
+                refresh_recent_projects_menu(app);
+                app.state::<RoutineSchedulerState>().sync(app);
+            },
+        )
+        .await?;
+        crate::storage::lfs::download_in_background(app, IndexKey::Root(path.clone()));
+        Ok(result)
     }
     async fn project_target_exists(&self, path: String) -> Result<bool, AppError> {
         blocking(move || path_exists(path)).await

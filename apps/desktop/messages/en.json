@@ -3206,5 +3206,17 @@
   "space_creation_checking": "Checking whether the Space action was completed…",
   "space_creation_confirmed": "Space action completed",
   "space_creation_refused": "The runtime refused the Space action.",
-  "home_project_search_open_first": "Open the project first"
+  "home_project_search_open_first": "Open the project first",
+  "project_machine_where": "Where",
+  "project_machine_on_host": "Create or clone on {machine}. Folder paths refer to that machine.",
+  "project_machine_absolute_path": "Enter an absolute folder path on the host.",
+  "project_machine_provision_unavailable": "Creating and cloning projects requires an updated host runtime.",
+  "project_machine_check_previous": "Previous project operations — check their outcome on this host.",
+  "project_machine_check": "Check",
+  "project_machine_forget_check": "Forget check",
+  "project_machine_running": "Creating or cloning a project on the host…",
+  "project_machine_close_note": "Closing this dialog does not stop accepted host work. Reconnect to check its outcome.",
+  "project_machine_lost": "The project operation outcome could not be confirmed. Do not repeat it; reconnect to check the host registry and the operation key.",
+  "project_machine_reconnect_check": "Reconnect to check",
+  "project_machine_unavailable": "The selected machine is no longer available. Choose another destination."
 }

@@ -29,6 +29,18 @@ struct SavedProject {
 struct Catalog {
     machines: Vec<SavedMachine>,
     projects: Vec<SavedProject>,
+    #[serde(default)]
+    provisions: Vec<PendingProvision>,
+}
+
+/// Retain only the key and destination, never the repository URL or credentials.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingProvision {
+    pub machine_id: Uuid,
+    pub key: svode_runtime::channel::OperationKey,
+    pub operation: String,
+    pub path: String,
 }
 
 pub(crate) struct MachineCatalog {
@@ -113,6 +125,7 @@ impl MachineCatalog {
                 ));
             }
             catalog.machines.retain(|saved| saved.machine.id != id);
+            catalog.provisions.retain(|p| p.machine_id != id);
             let removed = catalog
                 .projects
                 .iter()
@@ -221,6 +234,59 @@ impl MachineCatalog {
         Ok((machine, project.address))
     }
 
+    pub(crate) fn pending_provisions(
+        &self,
+        machine_id: Uuid,
+    ) -> Result<Vec<PendingProvision>, SshError> {
+        let _guard = self.lock.lock().unwrap();
+        Ok(self
+            .read()?
+            .provisions
+            .into_iter()
+            .filter(|p| p.machine_id == machine_id)
+            .collect())
+    }
+
+    pub(crate) fn begin_provision(&self, pending: PendingProvision) -> Result<(), SshError> {
+        self.change(|catalog| {
+            if !catalog
+                .machines
+                .iter()
+                .any(|item| item.machine.id == pending.machine_id)
+            {
+                return Err(SshError::new(
+                    "SSH_MACHINE_UNKNOWN",
+                    "This machine binding was removed.",
+                ));
+            }
+            if catalog
+                .provisions
+                .iter()
+                .any(|p| p.machine_id == pending.machine_id && p.path == pending.path)
+            {
+                return Err(SshError::new(
+                    "SSH_OUTCOME_UNKNOWN",
+                    "Check the previous project operation for this destination first.",
+                ));
+            }
+            catalog.provisions.push(pending);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish_provision(
+        &self,
+        machine_id: Uuid,
+        key: svode_runtime::channel::OperationKey,
+    ) -> Result<(), SshError> {
+        self.change(|catalog| {
+            catalog
+                .provisions
+                .retain(|p| p.machine_id != machine_id || p.key != key);
+            Ok(())
+        })
+    }
+
     pub(crate) fn saved_machine(&self, id: Uuid) -> Result<SavedMachine, SshError> {
         self.machines()?
             .into_iter()
@@ -247,6 +313,69 @@ pub(crate) async fn ssh_saved_machines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provision_keys_are_retained_per_machine_and_path_without_a_client_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = MachineCatalog::new(directory.path());
+        let machines = ["First", "Second"].map(|name| MachineIdentity {
+            id: Uuid::new_v4(),
+            name: name.into(),
+        });
+        for machine in &machines {
+            catalog
+                .save_machine(machine.clone(), machine.name.clone())
+                .unwrap();
+        }
+        let key = svode_runtime::channel::OperationKey {
+            instance_id: Uuid::new_v4(),
+            key: Uuid::new_v4(),
+        };
+        let pending = PendingProvision {
+            machine_id: machines[0].id,
+            key,
+            operation: "create_project".into(),
+            path: "/same/project".into(),
+        };
+        catalog.begin_provision(pending.clone()).unwrap();
+        assert!(catalog.begin_provision(pending.clone()).is_err());
+        let second = PendingProvision {
+            machine_id: machines[1].id,
+            key: svode_runtime::channel::OperationKey {
+                instance_id: Uuid::new_v4(),
+                key: Uuid::new_v4(),
+            },
+            ..pending
+        };
+        catalog.begin_provision(second.clone()).unwrap();
+        let reopened = MachineCatalog::new(directory.path());
+        assert_eq!(
+            reopened.pending_provisions(machines[0].id).unwrap()[0].key,
+            key
+        );
+        assert_eq!(
+            reopened.pending_provisions(machines[1].id).unwrap()[0].key,
+            second.key
+        );
+        reopened.finish_provision(machines[0].id, key).unwrap();
+        assert!(
+            reopened
+                .pending_provisions(machines[0].id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reopened.pending_provisions(machines[1].id).unwrap().len(),
+            1
+        );
+        reopened.remove_machine(machines[1].id).unwrap();
+        assert!(
+            reopened
+                .pending_provisions(machines[1].id)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn a_new_machine_at_the_same_alias_keeps_the_old_project_address_after_reload() {

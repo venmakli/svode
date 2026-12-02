@@ -19,6 +19,8 @@ pub(super) struct ProjectAccess {
     placement: ProjectPlacement,
     owner: LocalOwner,
     hosted: Arc<Mutex<BTreeMap<String, HostedProject>>>,
+    provisioning: Arc<Mutex<()>>,
+    preparing_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
 }
 
 struct HostedProject {
@@ -28,12 +30,22 @@ struct HostedProject {
     transient: bool,
 }
 
+struct PreparingPath(Arc<std::sync::Mutex<Option<PathBuf>>>);
+
+impl Drop for PreparingPath {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 impl ProjectAccess {
     pub(super) fn new(placement: ProjectPlacement, owner: LocalOwner) -> Self {
         Self {
             placement,
             owner,
             hosted: Arc::default(),
+            provisioning: Arc::default(),
+            preparing_path: Arc::default(),
         }
     }
 
@@ -41,6 +53,11 @@ impl ProjectAccess {
         &self,
         path: PathBuf,
     ) -> std::result::Result<ProjectAddress, AppError> {
+        if self.is_preparing(&path) {
+            return Err(AppError::General(
+                "The project is still being prepared on this host.".into(),
+            ));
+        }
         self.open_project(path, None, |_| Ok(())).await
     }
 
@@ -69,12 +86,145 @@ impl ProjectAccess {
                 (PathBuf::from(entry.path), Some(address.project_id))
             }
         };
+        if self.is_preparing(&path) {
+            return Err(AppError::General(
+                "The project is still being prepared on this host.".into(),
+            )
+            .into());
+        }
         Ok(self
             .open_project(path, expected.as_deref(), |id| {
                 service::record_selection(&startup, host, id)
                     .map_err(|error| AppError::Storage(error.to_string()))
             })
             .await?)
+    }
+
+    fn prepare_path(&self, path: &Path) -> PreparingPath {
+        *self.preparing_path.lock().unwrap() = Some(path.to_path_buf());
+        PreparingPath(self.preparing_path.clone())
+    }
+
+    fn is_preparing(&self, path: &Path) -> bool {
+        self.preparing_path
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|active| {
+                active == path
+                    || active
+                        .canonicalize()
+                        .ok()
+                        .zip(path.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b)
+            })
+    }
+
+    // A stale registry row may exist for an unprepared destination. Retain
+    // the existing exact project maintenance admission if it does, so
+    // deletion continues to return its ordinary live-work refusal.
+    fn existing_lease(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Option<svode_runtime::lifecycle::WorkLease>, AppError> {
+        match path.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A missing folder with a still-saved host registration
+                // is not a fresh destination. Resolve/remove that existing
+                // record explicitly, never re-create a retiring project.
+                let shown = svode_core::system_path::user_facing_path(path);
+                if self
+                    .placement
+                    .identity()
+                    .projects()?
+                    .spaces
+                    .iter()
+                    .any(|entry| entry.path == shown)
+                {
+                    return Err(AppError::ProjectAlreadyExists(shown));
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        match registry::find_by_path(self.placement.identity().config_dir(), path) {
+            Ok(_) => self
+                .placement
+                .admit_runtime_work(path, "project_provisioning")
+                .map_err(|e| AppError::General(format!("{e:?}"))),
+            Err(registry::RegistryError::NotRegistered) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) async fn create_project(
+        &self,
+        name: String,
+        icon: String,
+        description: Option<String>,
+        path: PathBuf,
+    ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
+        let _gate = self.provisioning.lock().await;
+        let _preparing = self.prepare_path(&path);
+        let _lease = self.existing_lease(&path)?;
+        // Existing folders can be initialized, as in Desktop. Respect any
+        // other runtime's existing claim before touching their files.
+        let claim = if path.is_dir() {
+            Some(self.owner.claim_project(&path)?)
+        } else {
+            None
+        };
+        let project = svode_runtime::project_provisioning::create(
+            self.placement.git_runtime(),
+            self.placement.git_service(),
+            self.placement.identity().config_dir(),
+            name,
+            icon,
+            description,
+            path,
+        )
+        .await?;
+        drop(claim);
+        Ok(project)
+    }
+
+    pub(super) async fn clone_project(
+        &self,
+        url: &str,
+        path: &Path,
+        progress: Option<&svode_runtime::stream::Stream>,
+    ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
+        let _gate = self.provisioning.lock().await;
+        let preparing = self.prepare_path(path);
+        let _lease = self.existing_lease(path)?;
+        let project = svode_runtime::project_provisioning::clone(
+            self.placement.git_runtime(),
+            self.placement.git_service(),
+            self.placement.identity().config_dir(),
+            url,
+            path,
+            progress,
+            svode_runtime::project_provisioning::CloneRegistration::AfterRepairs,
+            || Ok(self.owner.claim_project(path)?),
+            || {},
+        )
+        .await?;
+        drop(preparing);
+        // The existing opening owner records approvals and serves the new
+        // clone. The background LFS materializer needs that exact served
+        // project address. A later window opening attaches to this claim.
+        let address = self
+            .placement
+            .identity()
+            .local_project_address(project.id.clone());
+        if let Err(error) = self.select(ProjectSelection::Registered { address }).await {
+            tracing::warn!(?error, "clone registered but could not start its service");
+        } else if let Ok(root) = path.canonicalize() {
+            self.placement
+                .download_lfs(svode_core::index::IndexKey::Root(root));
+        }
+        Ok(project)
     }
 
     async fn open_project(

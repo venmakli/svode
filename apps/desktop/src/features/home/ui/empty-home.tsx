@@ -27,6 +27,7 @@ export function EmptyHome() {
     setCloneAuthOpen,
     setCloneDialogOpen,
     setCreateDialogOpen,
+    openPreparedProvision,
   } = useRootProjectWorkflow();
   const openCreateDialog = useCallback(
     () => setCreateDialogOpen(true),
@@ -85,6 +86,7 @@ export function EmptyHome() {
       </div>
 
       <RootProjectDialogs
+        openPreparedProvision={openPreparedProvision}
         cloneAuthChallenge={cloneAuthChallenge}
         cloneAuthError={cloneAuthError}
         cloneAuthOpen={cloneAuthOpen}

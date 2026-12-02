@@ -1,0 +1,334 @@
+//! Project provisioning. Desktop and the authenticated host use the same
+//! creation/scaffold/clone owner. Window navigation and service claims remain
+//! placement effects.
+use std::path::{Path, PathBuf};
+
+use crate::{
+    Address, error::AppError, git::service::GitService, projects::SpaceInfo, registry::operations,
+    stream::Stream,
+};
+use svode_core::git::path::{RootMode, normalize_repo_relative};
+use svode_core::git::{
+    autocommit::SystemCommitKind,
+    local_repair,
+    ops::{self, SubmoduleConfig},
+    state::GitRuntime,
+};
+use svode_core::index::resolver::SpaceStatus;
+use svode_core::project::root as project_create;
+use svode_core::space_config::{SpaceConfig, SpaceRef, Unreadable};
+use svode_core::storage::lfs::LfsState;
+use svode_core::system_path;
+
+operations! {
+    capability ProjectProvisioning;
+    trait ProjectProvisioningOperations {
+        CreateProject => create_project(name: String, icon: String, description: Option<String>, path: String)
+          -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
+          @channel [];
+        ProjectClone => project_clone(url: String, target_path: String, progress_id: Option<String>)
+          -> SpaceInfo, AppError; Host, Create; |_p| Address::Host;
+          @channel [];
+        ProjectTargetExists => project_target_exists(path: String)
+          -> bool, AppError; Host, Read; |_p| Address::Host;
+          @channel [];
+    }
+}
+
+pub async fn create(
+    runtime: &GitRuntime,
+    git: &GitService,
+    config_dir: &Path,
+    name: String,
+    icon: String,
+    description: Option<String>,
+    path: PathBuf,
+) -> Result<SpaceInfo, AppError> {
+    let created = project_create::create(
+        runtime,
+        git,
+        Some(config_dir),
+        project_create::ProjectCreate {
+            path,
+            name: Some(name),
+            icon: Some(icon),
+            description,
+        },
+    )
+    .await?;
+    let project_create::Registration::Registered { id } = created.registration else {
+        return Err(AppError::General("The project was not registered".into()));
+    };
+    let config = SpaceConfig {
+        icon: created.icon,
+        description: created.description,
+        ..SpaceConfig::named(&created.name)
+    };
+    Ok(root_project_info(id, &created.path, &config, None, None))
+}
+
+/// A remote clone is not a registered project until preparation ends.
+#[derive(Clone, Copy)]
+pub enum CloneRegistration {
+    BeforeRepairs,
+    AfterRepairs,
+}
+
+pub async fn clone<G: Send>(
+    runtime: &GitRuntime,
+    git: &GitService,
+    config_dir: &Path,
+    url: &str,
+    path: &Path,
+    progress: Option<&Stream>,
+    registration: CloneRegistration,
+    claim: impl FnOnce() -> Result<G, AppError> + Send,
+    registered: impl FnOnce() + Send,
+) -> Result<SpaceInfo, AppError> {
+    let cli = runtime.require_cli()?;
+    let lock = runtime.get_lock(path).await;
+    let guard = lock.lock().await;
+    crate::git::clone::clone_with_progress(&cli, progress, url, path).await?;
+    drop(guard);
+
+    let svode_existed_before = path.join(".svode/config.json").exists();
+    let readme_existed_before = path.join("README.md").exists();
+    let _claim = claim()?;
+    if !path.is_dir() {
+        return Err(AppError::PathNotAccessible(system_path::user_facing_path(
+            path,
+        )));
+    }
+    let scaffold = svode_core::project::scaffold::open(
+        path,
+        &svode_core::project::scaffold::folder_name(path),
+        "",
+        "",
+        svode_core::project::scaffold::Storage::Own,
+    )?;
+    let mut cfg = scaffold.config;
+    let config_unreadable = scaffold.config_unreadable;
+    // Embedded's existing recent-menu and scheduler notification follows
+    // early registration. Host preparation stays private until complete.
+    let early_id = if matches!(registration, CloneRegistration::BeforeRepairs) {
+        let id = svode_core::project::registry::register(config_dir, path)?;
+        registered();
+        Some(id)
+    } else {
+        None
+    };
+    let gitignore_changed =
+        git.repair_scope(path, path).await? == local_repair::RepairOutcome::Changed;
+    let imported_submodules = import_existing_submodules_if_possible(runtime, path).await;
+    if imported_submodules > 0 {
+        cfg = svode_core::space_config::read(path)?;
+    }
+    let autocommit = git.autocommit();
+    let readme_created = !readme_existed_before && path.join("README.md").exists();
+    if !svode_existed_before || readme_created {
+        let commit_result = if !svode_existed_before && readme_existed_before {
+            autocommit
+                .commit_scaffold(path.to_path_buf(), path.to_path_buf())
+                .await
+        } else if !svode_existed_before {
+            autocommit
+                .commit_scaffold_with_readme(path.to_path_buf(), path.to_path_buf())
+                .await
+        } else {
+            autocommit
+                .commit_scope_readme(path.to_path_buf(), path.to_path_buf())
+                .await
+        };
+        if let Err(e) = commit_result {
+            tracing::warn!("commit_scaffold failed after project clone: {e}");
+        }
+    } else if gitignore_changed
+        && let Err(e) = autocommit
+            .commit_system_now(
+                path.to_path_buf(),
+                path.to_path_buf(),
+                SystemCommitKind::Gitignore,
+            )
+            .await
+    {
+        tracing::warn!("commit .gitignore repair failed after project clone: {e}");
+    }
+    git.repair_project(path).await;
+    let id = match early_id {
+        Some(id) => id,
+        None => svode_core::project::registry::register(config_dir, path)?,
+    };
+    Ok(root_project_info(id, path, &cfg, None, config_unreadable))
+}
+
+pub async fn import_existing_submodules_if_possible(
+    git_state: &GitRuntime,
+    project_path: &Path,
+) -> usize {
+    let Some(cli) = git_state.detected() else {
+        return 0;
+    };
+
+    match ops::list_submodules(cli, project_path).await {
+        Ok(submodules) => match import_existing_submodule_spaces(project_path, &submodules) {
+            Ok(imported) => imported,
+            Err(e) => {
+                tracing::warn!(
+                    "import existing submodules failed for {}: {e}",
+                    project_path.display()
+                );
+                0
+            }
+        },
+        Err(e) => {
+            tracing::warn!("list submodules failed for {}: {e}", project_path.display());
+            0
+        }
+    }
+}
+
+/// Register direct git submodules from an existing project as Svode spaces.
+///
+/// This is intentionally conservative: nested submodule paths are skipped
+/// because the current resolver treats project spaces as direct children.
+pub fn import_existing_submodule_spaces(
+    parent_path: &Path,
+    submodules: &[SubmoduleConfig],
+) -> Result<usize, AppError> {
+    if submodules.is_empty() {
+        return Ok(0);
+    }
+
+    let mut parent_config = svode_core::space_config::read(parent_path)?;
+    let spaces = parent_config.spaces.get_or_insert_with(Vec::new);
+    let mut imported = 0usize;
+
+    for submodule in submodules {
+        let normalized =
+            match normalize_repo_relative(&submodule.path.replace('\\', "/"), RootMode::Reject) {
+                Ok(path) => path,
+                Err(e) => {
+                    tracing::warn!("Skipping invalid submodule path {}: {e}", submodule.path);
+                    continue;
+                }
+            };
+
+        if normalized.contains('/') {
+            tracing::warn!(
+                "Skipping nested submodule path {} during Svode import",
+                normalized
+            );
+            continue;
+        }
+
+        if spaces.iter().any(|space| space.path == normalized) {
+            continue;
+        }
+
+        spaces.push(SpaceRef {
+            id: ulid::Ulid::new().to_string().to_lowercase(),
+            path: normalized,
+            // For submodules, `.gitmodules` remains the source of truth.
+            repo: None,
+            extensions: Default::default(),
+        });
+        imported += 1;
+    }
+
+    if imported > 0 {
+        svode_core::space_config::write(parent_path, &parent_config)?;
+    }
+
+    Ok(imported)
+}
+
+pub fn root_project_info(
+    id: String,
+    path: &Path,
+    cfg: &SpaceConfig,
+    last_opened: Option<String>,
+    config_unreadable: Option<Unreadable>,
+) -> SpaceInfo {
+    SpaceInfo {
+        id,
+        name: cfg.name.clone(),
+        icon: cfg.icon.clone(),
+        description: cfg.description.clone(),
+        path: system_path::user_facing_path(path),
+        relative_path: None,
+        machine_name: None,
+        machine_address: None,
+        has_spaces: cfg.spaces.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
+        has_schema: has_schema_capability(path, SpaceStatus::Ready),
+        has_app: svode_core::apps::manifest::has_direct_app_manifest(path),
+        last_opened,
+        status: SpaceStatus::Ready,
+        lfs_state: LfsState::NotApplicable,
+        config_unreadable,
+    }
+}
+
+// Restrict the remote intent to the same URL forms as the Desktop dialog.
+// Git remote helper command syntax is not a repository URL.
+pub fn valid_clone_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(char::is_whitespace) || url.contains('\0') {
+        return false;
+    }
+    if ["https://", "http://", "ssh://", "git://", "file://"]
+        .iter()
+        .any(|prefix| {
+            url.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        })
+    {
+        return true;
+    }
+    let Some((login, path)) = url.split_once(':') else {
+        return false;
+    };
+    let Some((user, host)) = login.split_once('@') else {
+        return false;
+    };
+    let component = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    component(user) && component(host) && !path.is_empty()
+}
+/// Return the Collection capability signal for a directory-backed Space.
+///
+/// Capability depends only on a direct child `schema.yaml` file. Schema
+/// parsing and validation belong to the Collection surface.
+pub fn has_schema_capability(path: &Path, status: SpaceStatus) -> bool {
+    matches!(status, SpaceStatus::Ready) && svode_core::content_tree::has_direct_schema(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_clone_accepts_repository_urls_not_commands_or_plain_paths() {
+        for url in [
+            "https://example.test/repo.git",
+            "ssh://user@example.test/repo",
+            "git://example.test/repo",
+            "file:///host/repo",
+            "user@example.test:dir/repo.git",
+        ] {
+            assert!(valid_clone_url(url), "{url}");
+        }
+        for url in [
+            "",
+            "/client/repo",
+            "https://",
+            "https://host/repo with spaces",
+            "-o",
+            "unsupported:something",
+        ] {
+            assert!(!valid_clone_url(url), "{url}");
+        }
+    }
+}

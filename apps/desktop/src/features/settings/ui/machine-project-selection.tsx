@@ -1,3 +1,8 @@
+import {
+  RemoteProjectForm,
+  type ProjectProvisionRequest,
+} from "@/features/project-provisioning";
+import type { ProvisionKey } from "../api/machine-api";
 import { useState, type FormEvent } from "react";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
@@ -13,12 +18,35 @@ export function MachineProjectSelection({
   step,
   onOpenProject,
   onClose,
+  draft,
+  onProvision,
+  onCheck,
+  onForget,
 }: {
   step: Extract<SshInspectionEventDto, { kind: "projects" }>;
   onOpenProject: (selection: SshProjectSelection) => void;
   onClose: () => void;
+  draft?: ProjectProvisionRequest;
+  onProvision: (request: ProjectProvisionRequest) => void;
+  onCheck: (key: ProvisionKey) => void;
+  onForget: (key: ProvisionKey) => void;
 }) {
   const [path, setPath] = useState("");
+  const [mode, setMode] = useState<ProjectProvisionRequest["kind"] | null>(
+    step.canProvision && !step.pending?.length ? (draft?.kind ?? null) : null,
+  );
+  if (mode)
+    return (
+      <RemoteProjectForm
+        kind={mode}
+        initial={draft?.kind === mode ? draft : undefined}
+        machine={step.machine.name}
+        notice={step.notice}
+        onSubmit={onProvision}
+        onCancel={() => setMode(null)}
+      />
+    );
+
   function submit(event: FormEvent) {
     event.preventDefault();
     if (path.trim()) onOpenProject({ kind: "path", path: path.trim() });
@@ -54,6 +82,59 @@ export function MachineProjectSelection({
           <p className="text-sm text-muted-foreground">
             {m.settings_machines_no_projects()}
           </p>
+        )}
+        {step.canProvision ? (
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setMode("create")}
+            >
+              {m.project_new_title()}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setMode("clone")}
+            >
+              {m.home_clone_title()}
+            </Button>
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            {m.project_machine_provision_unavailable()}
+          </p>
+        )}
+        {!!step.pending?.length && (
+          <div className="grid gap-2">
+            <p className="text-sm">{m.project_machine_check_previous()}</p>
+            {step.pending.map((pending) => (
+              <div key={pending.key.key} className="grid gap-1 text-sm">
+                <span className="wrap-break-word">{pending.path}</span>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!step.canProvision}
+                    onClick={() => onCheck(pending.key)}
+                  >
+                    {m.project_machine_check()}
+                  </Button>
+                  {step.unknownKey?.key === pending.key.key &&
+                    step.unknownKey.instanceId === pending.key.instanceId && (
+                      <Button
+                        variant="ghost"
+                        type="button"
+                        disabled={!step.canProvision}
+                        onClick={() => onForget(pending.key)}
+                      >
+                        {m.project_machine_forget_check()}
+                      </Button>
+                    )}
+                </div>
+              </div>
+            ))}
+          </div>
         )}
         <Label htmlFor="ssh-project-path">
           {m.settings_machines_project_path()}

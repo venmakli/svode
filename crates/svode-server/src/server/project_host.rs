@@ -238,7 +238,7 @@ impl ProjectPlacement {
             .is_ok_and(|path| self.projects().owns_project(&path))
     }
 
-    fn admit_runtime_work(
+    pub(super) fn admit_runtime_work(
         &self,
         project: &Path,
         operation: &str,

@@ -1,12 +1,10 @@
 use std::path::Path;
 
 use crate::error::AppError;
-use crate::repo_path::{RootMode, normalize_repo_relative};
-use svode_core::git::ops::SubmoduleConfig;
 use svode_core::project::scaffold::folder_name;
 
 use super::config;
-use super::types::{SpaceConfig, SpaceRef, SpaceStatus, Unreadable};
+use super::types::{SpaceConfig, Unreadable};
 use svode_core::space_config::SpaceConfigError;
 
 /// The config of a registered project or space. A missing file is an error;
@@ -19,78 +17,6 @@ pub fn read_registered_config(path: &Path) -> Result<(SpaceConfig, Option<Unread
         }
         Err(error) => Err(error.into()),
     }
-}
-
-/// Return the Collection capability signal for a directory-backed Space.
-///
-/// Capability depends only on a direct child `schema.yaml` file. Schema
-/// parsing and validation belong to the Collection surface.
-pub fn has_schema_capability(path: &Path, status: SpaceStatus) -> bool {
-    matches!(status, SpaceStatus::Ready) && crate::files::tree::has_direct_schema(path)
-}
-
-/// Return the App capability signal for a directory-backed Space.
-///
-/// Presence of the exact direct `app.yaml` marker is authoritative before
-/// parsing so an invalid declaration can recover inside the App surface.
-pub fn has_app_capability(path: &Path, status: SpaceStatus) -> bool {
-    matches!(status, SpaceStatus::Ready)
-        && svode_core::apps::manifest::has_direct_app_manifest(path)
-}
-
-/// Register direct git submodules from an existing project as Svode spaces.
-///
-/// This is intentionally conservative: nested submodule paths are skipped
-/// because the current resolver treats project spaces as direct children.
-pub fn import_existing_submodule_spaces(
-    parent_path: &Path,
-    submodules: &[SubmoduleConfig],
-) -> Result<usize, AppError> {
-    if submodules.is_empty() {
-        return Ok(0);
-    }
-
-    let mut parent_config = config::read_space_config(parent_path)?;
-    let spaces = parent_config.spaces.get_or_insert_with(Vec::new);
-    let mut imported = 0usize;
-
-    for submodule in submodules {
-        let normalized =
-            match normalize_repo_relative(&submodule.path.replace('\\', "/"), RootMode::Reject) {
-                Ok(path) => path,
-                Err(e) => {
-                    tracing::warn!("Skipping invalid submodule path {}: {e}", submodule.path);
-                    continue;
-                }
-            };
-
-        if normalized.contains('/') {
-            tracing::warn!(
-                "Skipping nested submodule path {} during Svode import",
-                normalized
-            );
-            continue;
-        }
-
-        if spaces.iter().any(|space| space.path == normalized) {
-            continue;
-        }
-
-        spaces.push(SpaceRef {
-            id: ulid::Ulid::new().to_string().to_lowercase(),
-            path: normalized,
-            // For submodules, `.gitmodules` remains the source of truth.
-            repo: None,
-            extensions: Default::default(),
-        });
-        imported += 1;
-    }
-
-    if imported > 0 {
-        config::write_space_config(parent_path, &parent_config)?;
-    }
-
-    Ok(imported)
 }
 
 /// Update the repo URL for a space in the parent config.
@@ -114,10 +40,7 @@ pub fn reconcile_space_url(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        has_schema_capability, import_existing_submodule_spaces, read_registered_config,
-        reconcile_space_url,
-    };
+    use super::{read_registered_config, reconcile_space_url};
     use crate::space::types::{SpaceStatus, Unreadable};
     use std::path::Path;
     use svode_core::git::ops::SubmoduleConfig;
@@ -126,6 +49,8 @@ mod tests {
         delete as delete_space, remove_missing as remove_missing_space,
     };
     use svode_runtime::project_details::list_spaces;
+    use svode_runtime::project_provisioning::has_schema_capability;
+    use svode_runtime::project_provisioning::import_existing_submodule_spaces;
 
     /// Connect an inline child space the way a registration does.
     fn connect_inline(project: &Path, folder: &str) -> String {

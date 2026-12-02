@@ -55,6 +55,7 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
     remoteCopy,
     closeRemoteCopy,
     openPreparedRemoteCopy,
+    openPreparedProvision,
     saveCloneAuthAndRetry,
     setCloneAuthOpen,
     setCloneDialogOpen,
@@ -131,6 +132,7 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
         remoteCopy={remoteCopy}
         closeRemoteCopy={closeRemoteCopy}
         openPreparedRemoteCopy={openPreparedRemoteCopy}
+        openPreparedProvision={openPreparedProvision}
         cloneAuthChallenge={cloneAuthChallenge}
         cloneAuthError={cloneAuthError}
         cloneAuthOpen={cloneAuthOpen}

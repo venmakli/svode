@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use super::{
     bridge::{self, BridgeIo, ConnectError},
-    catalog::MachineCatalog,
+    catalog::{MachineCatalog, PendingProvision},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use svode_core::process::{ProcessTree, TreeStop};
 use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
@@ -18,7 +18,10 @@ use svode_install::host_inspection::HostInspection;
 use svode_install::portable_inspection::{MAX_OUTPUT, SCRIPT, parse, supported_target};
 use svode_runtime::{
     Capability,
-    channel::{ChannelClient, ChannelError, Rejection, RequestAddress},
+    channel::{
+        ChannelClient, ChannelError, OperationKey, OperationOutcome, PositionedItem, Rejection,
+        RequestAddress,
+    },
     identity::ProjectAddress,
     project_open::{KnownProject, LIST_OPERATION, ProjectSelection, SELECT_OPERATION},
 };
@@ -73,6 +76,51 @@ impl SshError {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ProvisionRequest {
+    Create {
+        name: String,
+        icon: String,
+        description: Option<String>,
+        path: String,
+    },
+    Clone {
+        url: String,
+        #[serde(rename = "targetPath")]
+        target_path: String,
+    },
+}
+
+impl ProvisionRequest {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "create_project",
+            Self::Clone { .. } => "project_clone",
+        }
+    }
+    fn path(&self) -> &str {
+        match self {
+            Self::Create { path, .. } => path,
+            Self::Clone { target_path, .. } => target_path,
+        }
+    }
+    fn parameters(self, progress: Option<String>) -> Map<String, Value> {
+        let value = match self {
+            Self::Create {
+                name,
+                icon,
+                description,
+                path,
+            } => serde_json::json!({"name":name,"icon":icon,"description":description,"path":path}),
+            Self::Clone { url, target_path } => {
+                serde_json::json!({"url":url,"targetPath":target_path,"progressId":progress})
+            }
+        };
+        value.as_object().expect("object parameters").clone()
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum InspectionEvent {
@@ -117,6 +165,18 @@ pub(crate) enum InspectionEvent {
         machine: MachineIdentity,
         projects: Vec<KnownProject>,
         notice: Option<String>,
+        #[serde(rename = "canProvision")]
+        can_provision: bool,
+        pending: Vec<PendingProvision>,
+        #[serde(rename = "unknownKey")]
+        unknown_key: Option<OperationKey>,
+    },
+    ProvisionProgress {
+        phase: String,
+        percent: u32,
+    },
+    ProvisionConnectionLost {
+        machine: MachineIdentity,
     },
     ProjectReady {
         key: String,
@@ -1319,6 +1379,13 @@ async fn project_flow(
     let mut selected = saved
         .clone()
         .map(|address| ProjectSelection::Registered { address });
+    let mut provision_key = None;
+    let mut unknown_key = None;
+    let can_provision = recovery.is_none()
+        && channel
+            .hello()
+            .capabilities
+            .contains(&Capability::ProjectProvisioning);
     loop {
         if *session.cancel.borrow() {
             return Ok(());
@@ -1369,6 +1436,12 @@ async fn project_flow(
                     })
                     .await
                     .map_err(SshError::catalog)??;
+                    if let Some(key) = provision_key.take() {
+                        session
+                            .app
+                            .state::<MachineCatalog>()
+                            .finish_provision(machine.id, key)?;
+                    }
                     session
                         .app
                         .state::<crate::runtime::RuntimeSignals>()
@@ -1406,8 +1479,20 @@ async fn project_flow(
                         operation_notice(error),
                     ));
                 }
-                Err(ChannelError::Operation(error)) => notice = Some(operation_notice(error)),
+                Err(ChannelError::Operation(error)) => {
+                    provision_key = None;
+                    notice = Some(operation_notice(error));
+                }
                 Err(error) => {
+                    if provision_key.is_some() {
+                        session
+                            .events
+                            .send(InspectionEvent::ProvisionConnectionLost {
+                                machine: machine.clone(),
+                            })
+                            .map_err(|_| stale())?;
+                        return Ok(());
+                    }
                     return Err(SshError::new(
                         "SSH_SELECTION_UNKNOWN",
                         format!(
@@ -1432,6 +1517,11 @@ async fn project_flow(
                 machine: machine.clone(),
                 projects,
                 notice: notice.take(),
+                can_provision,
+                pending: app
+                    .state::<MachineCatalog>()
+                    .pending_provisions(machine.id)?,
+                unknown_key: unknown_key.take(),
             })
             .map_err(|_| stale())?;
         match tokio::select! {
@@ -1440,8 +1530,227 @@ async fn project_flow(
         } {
             Some(Action::SelectProject { selection }) => selected = Some(selection),
             Some(Action::ListProjects) => continue,
+            Some(Action::ProvisionProject { request }) if can_provision => {
+                match provision_project(session, &channel, request).await {
+                    Ok((address, key)) => {
+                        provision_key = Some(key);
+                        selected = Some(ProjectSelection::Registered { address });
+                    }
+                    Err(ProvisionError::Refused(message)) => notice = Some(message),
+                    Err(ProvisionError::Unconfirmed) => {
+                        session
+                            .events
+                            .send(InspectionEvent::ProvisionConnectionLost {
+                                machine: machine.clone(),
+                            })
+                            .map_err(|_| stale())?;
+                        return Ok(());
+                    }
+                    Err(ProvisionError::Abandoned) => return Ok(()),
+                }
+            }
+            Some(Action::CheckProvision { key }) if can_provision => {
+                let pending = app
+                    .state::<MachineCatalog>()
+                    .pending_provisions(machine.id)?
+                    .into_iter()
+                    .find(|p| p.key == key)
+                    .ok_or_else(stale)?;
+                match channel
+                    .operation_outcome(RequestAddress::Host, &pending.operation, key)
+                    .await
+                {
+                    Ok(OperationOutcome::Completed { value }) => {
+                        match provision_address(&channel, value) {
+                            Ok(address) => {
+                                provision_key = Some(key);
+                                selected = Some(ProjectSelection::Registered { address });
+                            }
+                            Err(_) => {
+                                unknown_key = Some(key);
+                                notice = Some("The project operation outcome is unknown. Check the host registry.".into());
+                            }
+                        }
+                    }
+                    Ok(OperationOutcome::Failed { error }) => {
+                        app.state::<MachineCatalog>()
+                            .finish_provision(machine.id, key)?;
+                        notice = Some(operation_notice(error));
+                    }
+                    Ok(OperationOutcome::Running) => {
+                        notice = Some("The project operation is still running on the host.".into())
+                    }
+                    Ok(OperationOutcome::Unknown) => {
+                        unknown_key = Some(key);
+                        notice = Some(
+                            "The project operation outcome is unknown. Check the host registry."
+                                .into(),
+                        );
+                    }
+                    Err(_) => {
+                        session
+                            .events
+                            .send(InspectionEvent::ProvisionConnectionLost {
+                                machine: machine.clone(),
+                            })
+                            .map_err(|_| stale())?;
+                        return Ok(());
+                    }
+                }
+            }
+            Some(Action::ForgetProvision { key }) if can_provision => {
+                // This is only available after a read has returned Unknown.
+                // It forgets client verification metadata, not host work.
+                let pending = app
+                    .state::<MachineCatalog>()
+                    .pending_provisions(machine.id)?
+                    .into_iter()
+                    .find(|p| p.key == key)
+                    .ok_or_else(stale)?;
+                match channel
+                    .operation_outcome(RequestAddress::Host, &pending.operation, key)
+                    .await
+                {
+                    Ok(OperationOutcome::Unknown) => app
+                        .state::<MachineCatalog>()
+                        .finish_provision(machine.id, key)?,
+                    _ => {
+                        notice =
+                            Some("The previous project operation must be checked again.".into())
+                    }
+                }
+            }
             _ => return Ok(()),
         }
+    }
+}
+
+enum ProvisionError {
+    Refused(String),
+    Unconfirmed,
+    Abandoned,
+}
+
+fn provision_address(
+    channel: &ChannelClient,
+    value: Value,
+) -> Result<ProjectAddress, ChannelError> {
+    let project: svode_runtime::projects::SpaceInfo =
+        serde_json::from_value(value).map_err(|_| ChannelError::InvalidMessage)?;
+    Ok(ProjectAddress {
+        machine_id: channel.hello().machine.id,
+        project_id: project.id,
+    })
+}
+
+async fn provision_project(
+    session: &mut Session<'_>,
+    channel: &ChannelClient,
+    request: ProvisionRequest,
+) -> Result<(ProjectAddress, OperationKey), ProvisionError> {
+    let operation = request.operation();
+    let path = request.path().to_owned();
+    // Preflight is read-only and uses the selected host, never a client path.
+    let exists = match channel
+        .call(
+            RequestAddress::Host,
+            "project_target_exists",
+            Map::from_iter([("path".into(), serde_json::json!(path))]),
+        )
+        .await
+    {
+        Ok(value) => value.as_bool().ok_or(ProvisionError::Unconfirmed)?,
+        Err(ChannelError::Operation(error)) => {
+            return Err(ProvisionError::Refused(operation_notice(error)));
+        }
+        Err(_) => return Err(ProvisionError::Unconfirmed),
+    };
+    if operation == "project_clone" && exists {
+        return Err(ProvisionError::Refused(format!(
+            "The destination already exists on the host: {path}"
+        )));
+    }
+    let key = channel.operation_key();
+    let progress_id = (operation == "project_clone").then(|| Uuid::new_v4().to_string());
+    let mut follower = if let Some(id) = &progress_id {
+        Some(
+            channel
+                .follow(
+                    RequestAddress::Host,
+                    Capability::ProjectProvisioning,
+                    id.clone(),
+                    None,
+                )
+                .await
+                .map_err(|_| {
+                    ProvisionError::Refused(
+                        "The host could not open the clone progress stream.".into(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let catalog = session.app.state::<MachineCatalog>();
+    catalog
+        .begin_provision(PendingProvision {
+            machine_id: channel.hello().machine.id,
+            key,
+            operation: operation.to_owned(),
+            path,
+        })
+        .map_err(|e| ProvisionError::Refused(e.message))?;
+    // The key is retained before the mutation can leave this device. A
+    // cancelled waiter does not cancel accepted host work or lose the key.
+    let call = channel.call_keyed(
+        RequestAddress::Host,
+        operation,
+        request.parameters(progress_id),
+        key,
+    );
+    tokio::pin!(call);
+    let reply = loop {
+        if let Some(follower) = follower.as_mut() {
+            tokio::select! {
+                result = &mut call => break result,
+                _ = session.cancel.changed() => return Err(ProvisionError::Abandoned),
+                item = follower.next() => {
+                    match item {
+                        Ok(Some(PositionedItem::Snapshot { value, .. } | PositionedItem::Delta { value, .. })) => {
+                            if let (Some(phase), Some(percent)) = (value["phase"].as_str(), value["percent"].as_u64()) {
+                                session.events.send(InspectionEvent::ProvisionProgress { phase:phase.to_owned(), percent:percent.min(100) as u32 }).map_err(|_| ProvisionError::Abandoned)?;
+                            }
+                        }
+                        Ok(Some(PositionedItem::Gap)) => {},
+                        Ok(None) | Err(_) => { break tokio::select! { result = &mut call => result, _ = session.cancel.changed() => return Err(ProvisionError::Abandoned) }; }
+                    }
+                }
+            }
+        } else {
+            break tokio::select! { result = &mut call => result, _ = session.cancel.changed() => return Err(ProvisionError::Abandoned) };
+        }
+    };
+    match reply {
+        Ok(value) => provision_address(channel, value)
+            .map(|address| (address, key))
+            .map_err(|_| ProvisionError::Unconfirmed),
+        Err(ChannelError::Operation(error)) => {
+            // Definite typed rejection/failure; an unknown instance/key is
+            // instead retained for an explicit read-only check.
+            if matches!(
+                error,
+                svode_runtime::RuntimeError::OperationOutcomeUnknown
+                    | svode_runtime::RuntimeError::OperationInstanceChanged
+                    | svode_runtime::RuntimeError::RuntimeUnavailable
+            ) {
+                return Err(ProvisionError::Unconfirmed);
+            }
+            catalog
+                .finish_provision(channel.hello().machine.id, key)
+                .map_err(|_| ProvisionError::Unconfirmed)?;
+            Err(ProvisionError::Refused(operation_notice(error)))
+        }
+        Err(_) => Err(ProvisionError::Unconfirmed),
     }
 }
 

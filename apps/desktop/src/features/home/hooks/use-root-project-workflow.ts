@@ -24,6 +24,7 @@ export function useRootProjectWorkflow({
     remoteCopy,
     closeRemoteCopy,
     openPreparedRemoteCopy,
+    openPreparedProvision,
   } = useRootProjectNavigation({
     beforeRootOpen,
     onRootOpened,
@@ -67,6 +68,7 @@ export function useRootProjectWorkflow({
     remoteCopy,
     closeRemoteCopy,
     openPreparedRemoteCopy,
+    openPreparedProvision,
     saveCloneAuthAndRetry: cloneProject.saveAuthAndRetry,
     setCloneAuthOpen: cloneProject.setAuthDialogOpen,
     setCloneDialogOpen,

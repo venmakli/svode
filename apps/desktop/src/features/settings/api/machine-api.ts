@@ -3,6 +3,8 @@ export {
   listSavedMachines,
   type SshSavedTarget,
   type SshSavedMachine,
+  type ProjectProvisionRequest,
+  type ProvisionKey,
   type SshProjectSelection,
   type SshParticipantProfile,
   chooseStandaloneArchive,

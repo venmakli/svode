@@ -1,3 +1,9 @@
+import { useState } from "react";
+import {
+  useProjectMachines,
+  type SshSavedMachine,
+  type ProjectProvisionRequest,
+} from "@/features/project-provisioning";
 import { AddMachineDialog } from "@/features/settings";
 import { CloneProjectDialog } from "./clone-project-dialog";
 import { CreateProjectDialog } from "./create-project-dialog";
@@ -15,6 +21,7 @@ interface RootProjectDialogsProps {
   remoteCopy?: string | null;
   closeRemoteCopy?: () => void;
   openPreparedRemoteCopy?: (key: string) => Promise<boolean>;
+  openPreparedProvision: (key: string) => Promise<boolean>;
   cloneAuthChallenge: GitAuthChallenge | null;
   cloneAuthError: string | null;
   cloneAuthOpen: boolean;
@@ -35,6 +42,7 @@ export function RootProjectDialogs({
   remoteCopy,
   closeRemoteCopy,
   openPreparedRemoteCopy,
+  openPreparedProvision,
   cloneAuthChallenge,
   cloneAuthError,
   cloneAuthOpen,
@@ -48,8 +56,33 @@ export function RootProjectDialogs({
   onCreateOpenChange,
   onCreateProject,
 }: RootProjectDialogsProps) {
+  const machines = useProjectMachines(createOpen || cloneOpen);
+  const [provision, setProvision] = useState<{
+    machine: SshSavedMachine;
+    request: ProjectProvisionRequest;
+  } | null>(null);
+  function openProvision(
+    machine: SshSavedMachine,
+    request: ProjectProvisionRequest,
+  ) {
+    setProvision({ machine, request });
+  }
   return (
     <>
+      {provision && (
+        <AddMachineDialog
+          key={provision.machine.machine.id}
+          open
+          target={{ savedMachine: provision.machine.machine.id }}
+          targetAddress={provision.machine.address}
+          initialProvision={provision.request}
+          onOpenChange={(open) => {
+            if (!open) setProvision(null);
+          }}
+          onProjectReady={openPreparedProvision}
+        />
+      )}
+
       {remoteCopy && (
         <AddMachineDialog
           key={remoteCopy}
@@ -65,11 +98,15 @@ export function RootProjectDialogs({
         open={createOpen}
         onOpenChange={onCreateOpenChange}
         onSubmit={onCreateProject}
+        machines={machines}
+        onRemote={openProvision}
       />
       <CloneProjectDialog
         open={cloneOpen}
         onOpenChange={onCloneOpenChange}
         onSubmit={onCloneProject}
+        machines={machines}
+        onRemote={openProvision}
       />
       <GitRemoteAuthDialog
         open={cloneAuthOpen}

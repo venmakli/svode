@@ -656,12 +656,15 @@ fn ready_space_info(
 }
 
 /// Per connection, a bounded progress reservation is opened before the clone
-/// request. Only that project and call can consume it. Progress is ephemeral
+/// request. Only that host/project scope and call can consume it. Progress is ephemeral
 /// and each update is a complete snapshot; a slow client does not queue Git I/O.
 #[derive(Default)]
 pub struct CloneProgressStreams {
     pending: std::sync::Mutex<
-        std::collections::HashMap<(String, String), tokio::sync::watch::Sender<serde_json::Value>>,
+        std::collections::HashMap<
+            (Option<String>, String),
+            tokio::sync::watch::Sender<serde_json::Value>,
+        >,
     >,
 }
 
@@ -673,21 +676,27 @@ impl CloneProgressStreams {
     ) -> Result<crate::channel::StreamSource, crate::RuntimeError> {
         use crate::RuntimeError;
         use crate::channel::{PositionedItem, ResolvedAddress, StreamQuery, StreamSource};
-        let (
-            ResolvedAddress::Project(project),
-            StreamQuery::Positioned {
-                object,
-                after: None,
-            },
-        ) = (target, query)
+        let StreamQuery::Positioned {
+            object,
+            after: None,
+        } = query
         else {
             return Err(RuntimeError::AddressDenied);
         };
         if uuid::Uuid::parse_str(object).is_err() {
             return Err(RuntimeError::AddressDenied);
         }
-        let project = project.to_str().ok_or(RuntimeError::AddressDenied)?;
-        let key = (project.to_owned(), object.clone());
+        let project = match target {
+            ResolvedAddress::Host => None,
+            ResolvedAddress::Project(project) => Some(
+                project
+                    .to_str()
+                    .ok_or(RuntimeError::AddressDenied)?
+                    .to_owned(),
+            ),
+            _ => return Err(RuntimeError::AddressDenied),
+        };
+        let key = (project, object.clone());
         let mut pending = self.pending.lock().unwrap();
         pending.retain(|_, sender| sender.receiver_count() != 0);
         if pending.len() >= 8 || pending.contains_key(&key) {
@@ -712,6 +721,18 @@ impl CloneProgressStreams {
     }
 
     pub fn take(&self, id: Option<&str>, project: &str) -> Result<Option<Stream>, AppError> {
+        self.take_scoped(id, Some(project))
+    }
+
+    pub fn take_host(&self, id: Option<&str>) -> Result<Option<Stream>, AppError> {
+        self.take_scoped(id, None)
+    }
+
+    fn take_scoped(
+        &self,
+        id: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Option<Stream>, AppError> {
         let Some(id) = id else {
             return Ok(None);
         };
@@ -719,7 +740,7 @@ impl CloneProgressStreams {
             .pending
             .lock()
             .unwrap()
-            .remove(&(project.to_owned(), id.to_owned()))
+            .remove(&(project.map(str::to_owned), id.to_owned()))
             .ok_or_else(|| {
                 AppError::General("Clone progress was not reserved for this call".into())
             })?;

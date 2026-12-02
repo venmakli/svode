@@ -56,6 +56,9 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         ({ to }: { to: string }) =>
           routes.push(to),
     }));
+    mock.module("@/components/ui/emoji-picker", () => ({
+      EmojiPicker: () => <span />,
+    }));
     const { MachinesSection } = await import("./machines-section");
     const root = createRoot(document.getElementById("app")!);
     const attempts: {
@@ -621,8 +624,40 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         viewId: "empty",
         projects: [],
         notice: null,
+        canProvision: true,
       });
       expect(document.body.textContent).toContain("No known projects");
+      await click("New project");
+      await fill("remote-project-name", "New host project");
+      await fill("remote-project-folder", "/home/host/New");
+      await submit();
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "empty",
+        action: {
+          kind: "provision_project",
+          request: {
+            kind: "create",
+            name: "New host project",
+            path: "/home/host/New",
+          },
+        },
+      });
+      await send(8, {
+        kind: "projects",
+        machine,
+        viewId: "create-refused",
+        projects: [],
+        notice: "Project already exists",
+        canProvision: true,
+      });
+      expect(
+        (document.getElementById("remote-project-name") as HTMLInputElement)
+          .value,
+      ).toBe("New host project");
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+        "already exists",
+      );
+      await click("Cancel");
       await click("Choose later");
       expect(document.body.textContent).toContain("Host A");
       const machineHeading = [
@@ -665,14 +700,77 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         viewId: "retry-project",
         projects: [known],
         notice: "The folder is not a project.",
+        canProvision: true,
       });
       expect(document.querySelector('[role="alert"]')?.textContent).toContain(
         "not a project",
       );
+      await click("Clone project");
+      await fill("remote-project-url", "https://example.test/repo.git");
+      await fill("remote-project-folder", "/same");
+      await submit();
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "retry-project",
+        action: {
+          kind: "provision_project",
+          request: {
+            kind: "clone",
+            url: "https://example.test/repo.git",
+            targetPath: "/same/repo",
+          },
+        },
+      });
+      await send(9, {
+        kind: "provision_progress",
+        phase: "Receiving objects",
+        percent: 45,
+      });
+      expect(
+        document
+          .querySelector('[role="progressbar"]')
+          ?.getAttribute("aria-valuenow"),
+      ).toBe("45");
+      await send(9, { kind: "provision_connection_lost", machine });
+      const count = actions.length;
+      await click("Reconnect to check");
+      expect(attempts.length).toBe(11);
+      const pendingProvision = {
+        machineId: machine.id,
+        key: { instanceId: "instance", key: "operation" },
+        operation: "project_clone",
+        path: "/same/repo",
+      };
+      await send(10, {
+        kind: "projects",
+        machine,
+        viewId: "after-loss",
+        projects: [known],
+        notice: null,
+        canProvision: true,
+        pending: [pendingProvision],
+      });
+      expect(actions.length).toBe(count);
+      await click("Check");
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "after-loss",
+        action: { kind: "check_provision", key: pendingProvision.key },
+      });
+      await send(10, {
+        kind: "projects",
+        machine,
+        viewId: "running-check",
+        projects: [known],
+        notice: "The project operation is still running on the host.",
+        canProvision: true,
+        pending: [pendingProvision],
+      });
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+        "still running",
+      );
       await click("/host/project");
       expect(actions.at(-1)).toEqual({
-        attemptId: attempts[9]!.id,
-        viewId: "retry-project",
+        attemptId: attempts[10]!.id,
+        viewId: "running-check",
         action: {
           kind: "select_project",
           selection: { kind: "registered", address: known.address },
@@ -680,7 +778,7 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       });
       const key =
         'svode-remote:["00000000-0000-0000-0000-000000000001","host-proj"]';
-      await send(9, { kind: "project_ready", key });
+      await send(10, { kind: "project_ready", key });
       expect(opened).toEqual([key]);
       expect(routes).toEqual(["/space"]);
       expect(document.querySelector('[role="dialog"]')).toBeNull();
@@ -843,6 +941,61 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
       ]);
       expect(actions.length).toBe(hostActionsBeforeDisconnect);
       expect(document.body.textContent).not.toContain("Host A");
+
+      // Home submits once after the exact saved machine is authenticated.
+      const { AddMachineDialog } = await import("./add-machine-dialog");
+      const preset = {
+        kind: "create" as const,
+        name: "From Home",
+        icon: "📁",
+        description: null,
+        path: "/same/project",
+      };
+      const homeIndex = attempts.length;
+      await act(async () => {
+        root.render(
+          <AddMachineDialog
+            open
+            target={{ savedMachine: machine.id }}
+            initialProvision={preset}
+            onOpenChange={() => {}}
+            onProjectReady={async () => true}
+          />,
+        );
+        await tick();
+      });
+      expect(attempts.length).toBe(homeIndex + 1);
+      const previousCount = actions.length;
+      await send(homeIndex, {
+        kind: "projects",
+        machine,
+        projects: [],
+        viewId: "home-ready",
+        notice: null,
+        canProvision: true,
+      });
+      expect(actions).toHaveLength(previousCount + 1);
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "home-ready",
+        action: { kind: "provision_project", request: preset },
+      });
+      await send(homeIndex, { kind: "provision_connection_lost", machine });
+      await click("Reconnect to check");
+      await send(homeIndex + 1, {
+        kind: "projects",
+        machine,
+        projects: [],
+        viewId: "home-check",
+        notice: null,
+        canProvision: true,
+        pending: [pendingProvision],
+      });
+      expect(actions).toHaveLength(previousCount + 1);
+      await click("Check");
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "home-check",
+        action: { kind: "check_provision", key: pendingProvision.key },
+      });
     } finally {
       await act(async () => {
         root.unmount();

@@ -1,7 +1,14 @@
-import { useEffect, useRef, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { LoaderCircle } from "lucide-react";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
 import {
   Dialog,
   DialogContent,
@@ -21,7 +28,10 @@ import { MachineInspectionResult } from "./machine-inspection-result";
 import { MachineInstallConsent } from "./machine-install-consent";
 import { MachineOwnerProfile } from "./machine-owner-profile";
 import { MachineProjectSelection } from "./machine-project-selection";
-import type { SshSavedTarget } from "../api/machine-api";
+import type {
+  SshSavedTarget,
+  ProjectProvisionRequest,
+} from "../api/machine-api";
 import { MachineUpdateWork } from "./machine-update-work";
 import { MachineControlStep } from "./machine-control-step";
 
@@ -106,12 +116,14 @@ export function AddMachineDialog({
   targetAddress,
   onProjectReady,
   returnFocus,
+  initialProvision,
 }: {
   trigger?: ReactNode;
   target?: SshSavedTarget;
   targetAddress?: string;
   onProjectReady?: (key: string) => Promise<boolean>;
   returnFocus?: () => void;
+  initialProvision?: ProjectProvisionRequest;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -121,6 +133,26 @@ export function AddMachineDialog({
   const flow = useSshInspection(!target || editing ? targetAddress : undefined);
 
   const started = useRef(false);
+  const submittedInitial = useRef(false);
+  const [provisionDraft, setProvisionDraft] = useState<
+    { machineId: string; request: ProjectProvisionRequest } | undefined
+  >(undefined);
+  const { action } = flow;
+  useEffect(() => {
+    if (
+      initialProvision &&
+      target &&
+      "savedMachine" in target &&
+      flow.step.kind === "projects" &&
+      target.savedMachine === flow.step.machine.id &&
+      flow.step.canProvision &&
+      !submittedInitial.current
+    ) {
+      submittedInitial.current = true;
+      void action({ kind: "provision_project", request: initialProvision });
+    }
+  }, [initialProvision, target, flow.step, action]);
+
   const opened = useRef<string | null>(null);
   const { start, reset, step } = flow;
   useEffect(() => {
@@ -144,12 +176,16 @@ export function AddMachineDialog({
     opened.current = step.key;
     void onProjectReady?.(step.key).then(() => {
       reset();
+      setProvisionDraft(undefined);
       onOpenChange(false);
     });
   }, [step, onProjectReady, onOpenChange, reset]);
 
   function changeOpen(next: boolean) {
-    if (!next) flow.reset();
+    if (!next) {
+      flow.reset();
+      setProvisionDraft(undefined);
+    }
     onOpenChange(next);
   }
 
@@ -305,16 +341,31 @@ export function AddMachineDialog({
                         ? m.settings_machines_confirming_profile()
                         : flow.step.action === "select_project"
                           ? m.settings_machines_selecting_project()
-                          : m.settings_machines_checking({
-                              address:
-                                !target || editing
-                                  ? flow.address
-                                  : (targetAddress ?? flow.address),
-                            })}
+                          : flow.step.action === "provision_project"
+                            ? m.project_machine_running()
+                            : flow.step.action === "check_provision"
+                              ? m.project_machine_check_previous()
+                              : m.settings_machines_checking({
+                                  address:
+                                    !target || editing
+                                      ? flow.address
+                                      : (targetAddress ?? flow.address),
+                                })}
               </span>
             </div>
-            {flow.step.action === "install" ||
-            flow.step.action === "confirm_update" ? (
+            {flow.step.action === "provision_project" ? (
+              <>
+                <p className="text-sm text-muted-foreground">
+                  {m.project_machine_close_note()}
+                </p>
+                <DialogFooter>
+                  <Button variant="outline" onClick={close}>
+                    {m.settings_tools_close()}
+                  </Button>
+                </DialogFooter>
+              </>
+            ) : flow.step.action === "install" ||
+              flow.step.action === "confirm_update" ? (
               <>
                 <p className="text-sm text-muted-foreground">
                   {m.settings_machines_install_close_note()}
@@ -360,7 +411,71 @@ export function AddMachineDialog({
               void flow.action({ kind: "select_project", selection })
             }
             onClose={close}
+            draft={
+              provisionDraft?.machineId === flow.step.machine.id
+                ? provisionDraft.request
+                : initialProvision &&
+                    target &&
+                    "savedMachine" in target &&
+                    target.savedMachine === flow.step.machine.id
+                  ? initialProvision
+                  : undefined
+            }
+            onProvision={(request) => {
+              if (flow.step.kind !== "projects") return;
+              setProvisionDraft({ machineId: flow.step.machine.id, request });
+              void flow.action({ kind: "provision_project", request });
+            }}
+            onCheck={(key) =>
+              void flow.action({ kind: "check_provision", key })
+            }
+            onForget={(key) =>
+              void flow.action({ kind: "forget_provision", key })
+            }
           />
+        ) : flow.step.kind === "provision_progress" ? (
+          <>
+            <div role="status" className="grid gap-2">
+              <p className="text-sm">{m.project_machine_running()}</p>
+              <Progress
+                value={flow.step.percent}
+                aria-valuenow={flow.step.percent}
+                aria-label={m.project_machine_running()}
+              />
+              <p className="text-sm text-muted-foreground wrap-break-word">
+                {flow.step.phase} · {flow.step.percent}%
+              </p>
+            </div>
+            <p className="text-sm text-muted-foreground">
+              {m.project_machine_close_note()}
+            </p>
+            <DialogFooter>
+              <Button variant="outline" onClick={close}>
+                {m.settings_tools_close()}
+              </Button>
+            </DialogFooter>
+          </>
+        ) : flow.step.kind === "provision_connection_lost" ? (
+          <>
+            <p role="alert" className="text-sm">
+              {m.project_machine_lost()}
+            </p>
+            <DialogFooter>
+              {cancelItem}
+              <Button
+                onClick={() =>
+                  void flow.start({
+                    savedMachine:
+                      flow.step.kind === "provision_connection_lost"
+                        ? flow.step.machine.id
+                        : "",
+                  })
+                }
+              >
+                {m.project_machine_reconnect_check()}
+              </Button>
+            </DialogFooter>
+          </>
         ) : flow.step.kind === "manage_machine" ? (
           <MachineControlStep
             step={flow.step}

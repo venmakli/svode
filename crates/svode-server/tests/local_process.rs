@@ -3463,3 +3463,116 @@ async fn participant_navigation_and_view_query_are_shared_without_git_or_private
         process.kill().await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_owner_provisions_projects_with_keyed_outcomes_and_host_progress() {
+    timeout(Duration::from_secs(70), async {
+        use svode_runtime::channel::OperationOutcome;
+        use svode_runtime::project_open::{LIST_OPERATION, SELECT_OPERATION};
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let origin = fixture.path().join("origin");
+        make_project(&origin, "Clone source", None);
+        fs::write(origin.join("Origin.md"), "A real host repository source.").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&origin).args(["add", "."]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&origin).args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Fixture"]).status().unwrap().success());
+        let url = format!("file://{}", origin.display());
+        let (mut process, local) = start_empty_demand(&installation).await;
+        assert!(!local.hello().capabilities.contains(&Capability::ProjectProvisioning));
+        assert!(local.call(RequestAddress::Host,"project_target_exists",object(json!({"path":origin}))).await.is_err());
+        let device = |name:&str| DeviceIdentity{
+            id:RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,
+            name:name.into()
+        };
+        let first_device=device("Creator");
+        let second_device=device("Verifier");
+        let (first, _first_bridge)=open_owner_bridge(&installation,&first_device,Some(&local.hello().machine),SUPPORTED_GENERATIONS).await;
+        let first=first.unwrap();
+        first.confirm_owner_profile(&ParticipantProfile{name:"Fixture".into(),email:"fixture@example.test".into()}).await.unwrap();
+        let (second,_second_bridge)=open_owner_bridge(&installation,&second_device,Some(&local.hello().machine),SUPPORTED_GENERATIONS).await;
+        let second=second.unwrap();
+        assert!(first.hello().capabilities.contains(&Capability::ProjectProvisioning));
+        assert!(call(&first,RequestAddress::Host,LIST_OPERATION,json!({})).await.as_array().unwrap().is_empty());
+        let target = fixture.path().join("New project");
+        assert_eq!(call(&first,RequestAddress::Host,"project_target_exists",json!({"path":target})).await,false);
+        assert!(first.call(RequestAddress::Host,"project_target_exists",object(json!({"path":"relative"}))).await.is_err());
+        let params = object(json!({"name":"New project","icon":"📁","description":"host","path":target}));
+        let key = first.operation_key();
+        assert!(first.call(RequestAddress::Host,"create_project",params.clone()).await.is_err());
+        // Two identical calls cannot create two registrations; deliberately
+        // discard the first result and verify it from another device.
+        let (discarded, created)=tokio::join!(
+            first.call_keyed(RequestAddress::Host,"create_project",params.clone(),key),
+            second.call_keyed(RequestAddress::Host,"create_project",params.clone(),key)
+        );
+        assert!(discarded.is_ok());
+        let created=created.unwrap();
+        drop(first);
+        let result=second.operation_outcome(RequestAddress::Host,"create_project",key).await.unwrap();
+        assert!(matches!(result,OperationOutcome::Completed{value} if value==created));
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),1);
+        assert_eq!(created["name"],"New project");
+        assert!(target.join(".svode/config.json").is_file());
+        let address = ProjectAddress { machine_id: second.hello().machine.id, project_id:created["id"].as_str().unwrap().into() };
+        let selected=second.call_keyed(RequestAddress::Host,SELECT_OPERATION,object(json!({"kind":"registered","address":address})),second.operation_key()).await.unwrap();
+        assert_eq!(selected,json!(address));
+        assert_eq!(call(&second,space_scope(&address,None),"get_space_config",json!({})).await["name"],"New project");
+        assert_eq!(call(&second,RequestAddress::Host,"project_target_exists",json!({"path":target})).await,true);
+        assert!(second.call_keyed(RequestAddress::Host,"create_project",params,second.operation_key()).await.is_err());
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),1);
+        let clone_target=fixture.path().join("Host clone");
+        let (lost_client, mut lost_bridge)=open_owner_bridge(&installation,&first_device,Some(&local.hello().machine),SUPPORTED_GENERATIONS).await;
+        let lost_client=lost_client.unwrap();
+        let progress_id=lost_client.operation_key().key.to_string();
+        let clone_params=object(json!({"url":url,"targetPath":clone_target,"progressId":progress_id}));
+        let clone_key=lost_client.operation_key();
+        {
+            let mut progress=lost_client.follow(RequestAddress::Host,Capability::ProjectProvisioning,progress_id,None).await.unwrap();
+            let request=lost_client.call_keyed(RequestAddress::Host,"project_clone",clone_params.clone(),clone_key);
+            tokio::pin!(request);
+            loop {
+                tokio::select! {
+                    biased;
+                    item=progress.next()=>match item.unwrap() {
+                        Some(PositionedItem::Snapshot{value,..}|PositionedItem::Delta{value,..})=>{
+                            if value.is_object(){assert_eq!(value["spacePath"],json!(clone_target));break;}
+                        },
+                        Some(PositionedItem::Gap)=>{},
+                        None=>panic!("Clone progress ended before Git reported an update"),
+                    },
+                    result=&mut request => panic!("Clone returned before its progress: {result:?}"),
+                }
+            }
+            // A real accepted clone has begun. The request waiter is dropped
+            // without consuming the answer and the SSH bridge disconnects.
+        }
+        drop(lost_client);
+        let _=lost_bridge.kill().await;
+        let cloned=loop {
+            match second.operation_outcome(RequestAddress::Host,"project_clone",clone_key).await.unwrap() {
+                OperationOutcome::Completed{value}=>break value,
+                OperationOutcome::Running=>tokio::time::sleep(Duration::from_millis(20)).await,
+                other=>panic!("Accepted clone outcome did not survive disconnect: {other:?}"),
+            }
+        };
+        assert_eq!(second.call_keyed(RequestAddress::Host,"project_clone",clone_params,clone_key).await.unwrap(),cloned);
+        assert_eq!(fs::read_to_string(clone_target.join("Origin.md")).unwrap(),"A real host repository source.");
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),2);
+        assert!(second.call_keyed(RequestAddress::Host,"project_clone",object(json!({"url":url,"targetPath":clone_target,"progressId":null})),second.operation_key()).await.is_err());
+        let clone_address=ProjectAddress{machine_id:second.hello().machine.id,project_id:cloned["id"].as_str().unwrap().into()};
+        assert_ne!(clone_address,address);
+        let selected=second.call_keyed(RequestAddress::Host,SELECT_OPERATION,object(json!({"kind":"registered","address":clone_address})),second.operation_key()).await.unwrap();
+        assert_eq!(selected,json!(clone_address));
+        assert_eq!(call(&second,space_scope(&clone_address,None),"get_space_config",json!({})).await["name"],"Clone source");
+        // A missing folder whose exact host record still exists is not a
+        // new destination; a concurrent deletion cannot resurrect it.
+        let stale=fixture.path().join("Missing registered project");
+        let stale_id=registry::register(installation.config(),&stale).unwrap();
+        let stale_result=second.call_keyed(RequestAddress::Host,"create_project",
+            object(json!({"name":"New","icon":"","description":null,"path":stale})),second.operation_key()).await;
+        assert!(stale_result.is_err());
+        assert!(!stale.exists());
+        assert!(registry::find(installation.config(),&stale_id).unwrap().is_some());
+        process.kill().await.unwrap();
+    }).await.unwrap();
+}

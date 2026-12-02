@@ -11,7 +11,7 @@ import {
 import { registerRootSpace } from "@/features/space";
 import { cloneRootProject } from "../api/root-project-actions";
 import { getRootProjectErrorDescription } from "../lib/root-project-errors";
-import { projectNameFromCloneUrl } from "../model/project-clone";
+import { projectNameFromCloneUrl } from "@/features/project-provisioning";
 import type { CloneProjectSubmit, CloningProject } from "../model/root-project";
 
 interface UseCloneRootProjectInput {

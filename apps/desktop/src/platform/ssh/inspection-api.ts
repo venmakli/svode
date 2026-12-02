@@ -78,12 +78,32 @@ export type SshProjectSelection =
   | { kind: "registered"; address: SshProjectAddress }
   | { kind: "path"; path: string };
 
+export type ProjectProvisionRequest =
+  | {
+      kind: "create";
+      name: string;
+      icon: string;
+      description: string | null;
+      path: string;
+    }
+  | { kind: "clone"; url: string; targetPath: string };
+export type ProvisionKey = { instanceId: string; key: string };
+export type PendingProvision = {
+  machineId: string;
+  key: ProvisionKey;
+  operation: string;
+  path: string;
+};
+
 export type SshInspectionAction =
   | { kind: "refresh" }
   | { kind: "connect" }
   | { kind: "confirm_profile"; profile: SshParticipantProfile }
   | { kind: "select_project"; selection: SshProjectSelection }
   | { kind: "list_projects" }
+  | { kind: "provision_project"; request: ProjectProvisionRequest }
+  | { kind: "check_provision"; key: ProvisionKey }
+  | { kind: "forget_provision"; key: ProvisionKey }
   | { kind: "install"; archive: string }
   | { kind: "update_status" }
   | { kind: "confirm_update"; confirmation: string }
@@ -122,9 +142,14 @@ export type SshInspectionEventDto =
       kind: "projects";
       machine: SshMachineIdentity;
       projects: SshKnownProject[];
+      canProvision?: boolean;
+      pending?: PendingProvision[];
+      unknownKey?: ProvisionKey | null;
       viewId: string;
       notice: string | null;
     }
+  | { kind: "provision_progress"; phase: string; percent: number }
+  | { kind: "provision_connection_lost"; machine: SshMachineIdentity }
   | { kind: "project_ready"; key: string }
   | {
       kind: "manage_machine";

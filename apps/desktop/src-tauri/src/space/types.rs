@@ -67,7 +67,7 @@ impl Default for AppSettings {
 // --- Space Config (.svode/config.json) ---
 
 // The portable config model and its write rule are owned by `svode-core`.
-pub use svode_core::space_config::{AgentConfig, SpaceConfig, SpaceDefaults, SpaceRef, Unreadable};
+pub use svode_core::space_config::{AgentConfig, SpaceConfig, SpaceDefaults, Unreadable};
 
 // Assets configuration is owned by the storage policy in `svode-core`; the
 // Space config only embeds it.
@@ -147,3 +147,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub use svode_core::space_config::SpaceRef;
