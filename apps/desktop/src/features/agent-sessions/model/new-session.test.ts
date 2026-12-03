@@ -53,3 +53,12 @@ test("the current Space is the first choice", () => {
   expect(newSessionScopeChoices(scopes, docs)).toEqual([docs, root, lost, bad]);
   expect(newSessionScopeChoices(scopes, null)).toEqual(scopes);
 });
+
+test("an issued path waits for an authoritative Space list rather than falling back to the root", () => {
+  const target = { spaceId: null, spacePath: docs.path };
+  expect(resolveNewSessionTarget([root], target, "pending")).toEqual({ status: "pending" });
+  expect(resolveNewSessionTarget([root], target, "unavailable")).toEqual({ status: "unavailable" });
+  expect(resolveNewSessionTarget([root], target, "ready")).toEqual({ status: "unavailable" });
+  expect(resolveNewSessionTarget(scopes, target, "ready")).toEqual({ status: "ready", scope: docs });
+  expect(resolveNewSessionTarget([root], { spaceId: null, spacePath: root.path }, "pending")).toEqual({ status: "ready", scope: root });
+});

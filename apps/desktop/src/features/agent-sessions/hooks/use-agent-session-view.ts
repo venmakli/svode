@@ -107,7 +107,7 @@ export function useAgentSessionView(
     };
   }, [loadTarget, targetKey, targetLaunchId, targetSessionId]);
   const unresolved = !session && !ptyId;
-  const checking = unresolved && checkedKey !== targetKey;
+  const checking = unresolved && (checkedKey !== targetKey || runtime.pending);
   const remoteAbsenceUnconfirmed = runtime.remote && (
     !runtime.available ||
     catalogError !== null ||

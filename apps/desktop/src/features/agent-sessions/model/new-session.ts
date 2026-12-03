@@ -3,6 +3,8 @@ import type { AgentSessionScopeGroup } from "./types";
 /** A registered Space by id; null is the project root. */
 export interface NewSessionSpaceRef {
   spaceId: string | null;
+  /** An issued Space path when its id has not yet been read. */
+  spacePath?: string;
 }
 
 /**
@@ -13,21 +15,27 @@ export interface NewSessionSpaceRef {
 export type NewSessionTarget =
   | { status: "ready"; scope: AgentSessionScopeGroup }
   | { status: "missing" | "broken"; name: string }
-  | { status: "unknown" };
+  | { status: "unknown" | "pending" | "unavailable" };
 
 export function resolveNewSessionTarget(
   scopes: readonly AgentSessionScopeGroup[],
   space: NewSessionSpaceRef | null,
+  spacesStatus: "pending" | "ready" | "unavailable" = "ready",
 ): NewSessionTarget {
-  if (!space) return { status: "unknown" };
+  if (!space)
+    return { status: spacesStatus === "ready" ? "unknown" : spacesStatus };
   const scope =
-    space.spaceId === null
-      ? scopes.find((candidate) => candidate.kind === "project")
-      : scopes.find(
-          (candidate) =>
-            candidate.kind === "space" && candidate.scopeId === space.spaceId,
-        );
+    space.spacePath !== undefined
+      ? scopes.find((candidate) => candidate.path === space.spacePath)
+      : space.spaceId === null
+        ? scopes.find((candidate) => candidate.kind === "project")
+        : scopes.find(
+            (candidate) =>
+              candidate.kind === "space" && candidate.scopeId === space.spaceId,
+          );
   if (!scope) {
+    if (spacesStatus !== "ready") return { status: spacesStatus };
+    if (space.spacePath !== undefined) return { status: "unavailable" };
     return space.spaceId === null
       ? { status: "unknown" }
       : { status: "missing", name: space.spaceId };

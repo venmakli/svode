@@ -116,6 +116,10 @@ function ariaKeyShortcuts(shortcut: ShortcutDescription): string {
 
 function unavailableReason(target: NewSessionTarget): string {
   switch (target.status) {
+    case "pending":
+      return m.sessions_new_space_loading();
+    case "unavailable":
+      return m.sessions_new_space_unavailable();
     case "missing":
       return m.sessions_new_space_missing({ space: target.name });
     case "broken":

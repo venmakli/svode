@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { listenProjectSpaceChanges } from "../api/space-watch-actions";
 import { useSpaceStore } from "../model";
 
@@ -35,6 +36,7 @@ export function useProjectSpacesFollow() {
       const state = useSpaceStore.getState();
       if (
         state.activeRootPath === projectPath &&
+        (!isRemoteCopyKey(projectPath) || state.spacesStatus === "ready") &&
         state.activeSpaceId &&
         !state.spaces.some((space) => space.id === state.activeSpaceId)
       ) {

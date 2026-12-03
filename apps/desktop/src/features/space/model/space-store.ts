@@ -4,6 +4,7 @@ import {
   prepareActiveContentDeactivation,
 } from "@/features/artifact";
 import {
+  getActiveCopySession,
   isRemoteCopyKey,
   setActiveCopySession,
 } from "@/platform/runtime/copy-address";
@@ -42,6 +43,8 @@ export interface SpaceState extends SpaceTreeState {
 
   // Nested spaces inside the active project
   spaces: SpaceInfo[];
+  /** A successfully read list is required before absence can mean missing. */
+  spacesStatus: "pending" | "ready" | "unavailable";
   activeSpaceId: string | null;
 
   isLoadingRoots: boolean;
@@ -194,6 +197,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   activeRootPath: null,
   activeRootLfs: NO_LFS,
   spaces: [],
+  spacesStatus: "pending",
   activeSpaceId: null,
   isLoadingRoots: false,
   isLoadingSpaces: false,
@@ -301,6 +305,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
             activeRootPath: null,
             activeRootLfs: NO_LFS,
             spaces: [],
+            spacesStatus: "pending",
             activeSpaceId: null,
             ...createEmptyLoadedSpaceTreeState(),
           }
@@ -333,19 +338,21 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   loadSpaces: async (rootPath: string) => {
     if (get().activeRootPath !== rootPath) return;
     const request = ++loadingSpaces;
+    const copySession = getActiveCopySession();
     const isCurrent = () =>
-      get().activeRootPath === rootPath && request === loadingSpaces;
-    set({ isLoadingSpaces: true });
+      get().activeRootPath === rootPath && request === loadingSpaces &&
+      getActiveCopySession() === copySession;
+    set({ isLoadingSpaces: true, spacesStatus: "pending" });
     try {
       const spaces = await spaceActions.listChildSpaces(rootPath);
       if (!isCurrent()) return;
-      set({ spaces });
+      set({ spaces, spacesStatus: "ready" });
       syncMcpContext(get(), get().activeSpaceId);
     } catch (err) {
       if (!isCurrent()) return;
       console.error("Failed to load spaces:", err);
       // A missing transport is not evidence of an empty remote project.
-      if (!isRemoteCopyKey(rootPath)) set({ spaces: [] });
+      set({ spacesStatus: "unavailable", ...(!isRemoteCopyKey(rootPath) ? { spaces: [] } : {}) });
     } finally {
       if (isCurrent()) set({ isLoadingSpaces: false });
     }
@@ -532,7 +539,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
         : {}),
     });
     if (project?.configUnreadable) {
-      set({ spaces: [] });
+      set({ spaces: [], spacesStatus: "unavailable" });
       return;
     }
     await get().loadSpaces(activeRootPath);
@@ -590,14 +597,22 @@ async function enterRoot(
         ? store.getState().rootSpaces
         : await store.getState().loadRootSpaces();
     const snapshots = upsertSpaceSnapshot(projects, project);
+    const renewed = remote && getActiveCopySession() !== result.copySession;
     setActiveCopySession(result.copySession);
     const leaveHome = records ? { explicitHome: false } : {};
     if (store.getState().activeRootId === id) {
+      if (renewed) loadingSpaces++;
       store.setState({
         rootSpaces: snapshots,
         rootsLoaded: store.getState().rootsLoaded,
+        ...(renewed ? {
+          spaces: [],
+          spacesStatus: project.configUnreadable ? "unavailable" : "pending",
+          isLoadingSpaces: false,
+        } : {}),
         ...leaveHome,
       });
+      if (renewed && !project.configUnreadable) await store.getState().loadSpaces(project.path);
       return "opened";
     }
     if (remote || isRemoteCopyKey(previous)) {
@@ -614,6 +629,7 @@ async function enterRoot(
       activeRootLfs: NO_LFS,
       activeSpaceId: null,
       spaces: [],
+      spacesStatus: project.configUnreadable ? "unavailable" : "pending",
       isLoadingSpaces: false,
       ...createEmptyLoadedSpaceTreeState(),
       ...leaveHome,

@@ -23,6 +23,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { useAgentSessionCatalog } from "../../hooks/use-agent-session-catalog";
 import { useSessionRuntime } from "../../hooks/use-session-runtime";
+import { sessionRuntimeMessage } from "../../model/runtime-status";
 import type { ScopeMark } from "../../lib";
 import { signInAgent, type AgentSessionKeyDto } from "../api/chat";
 import type { ComposerFocusRequest } from "../hooks/use-composer-focus";
@@ -124,13 +125,13 @@ export function OpenedSessionChat({
       />
     );
   }
-  if (!runtime.available) {
+  if (!runtime.available && !runtime.pending) {
     return (
       <OpeningState icon={<AlertCircle />} title={m.sessions_chat_unavailable()}
-        description={runtime.supported ? m.runtime_error_connection_unavailable() : m.runtime_error_capability_unavailable()} children={null} />
+        description={sessionRuntimeMessage(runtime)} children={null} />
     );
   }
-  if (state.state === "opening") {
+  if (state.state === "opening" || runtime.pending) {
     return (
       <ChatDropSurface refusal={m.sessions_chat_history_loading()}>
         <div

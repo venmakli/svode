@@ -17,6 +17,7 @@ import {
 } from "../hooks/use-composer-focus";
 import { useAgentSessionCatalog } from "../../hooks/use-agent-session-catalog";
 import { useSessionRuntime } from "../../hooks/use-session-runtime";
+import { sessionRuntimeMessage } from "../../model/runtime-status";
 import { useSessionActivity } from "../hooks/use-session-activity";
 import { useSessionSettings } from "../hooks/use-session-settings";
 import { useSessionComposer } from "../hooks/use-session-composer";
@@ -252,7 +253,7 @@ export function SessionChat({
           )}
         {!available && (
           <p className="text-xs text-muted-foreground">
-            {runtime.supported ? m.runtime_error_connection_unavailable() : m.runtime_error_capability_unavailable()}
+            {sessionRuntimeMessage(runtime)}
             {Boolean(error) && runtime.available && (
               <Button className="ms-2" size="xs" variant="outline" onClick={() => activity?.refresh(true)}>
                 {m.sessions_chat_agent_retry()}

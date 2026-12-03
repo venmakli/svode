@@ -11,6 +11,7 @@ export type SpacePublicState = Pick<
   | "activeRootIcon"
   | "activeRootPath"
   | "spaces"
+  | "spacesStatus"
   | "activeSpaceId"
   | "fileTrees"
   | "isLoadingRoots"
@@ -52,6 +53,7 @@ function selectPublicState(state: SpaceState): SpacePublicState {
     activeRootIcon: state.activeRootIcon,
     activeRootPath: state.activeRootPath,
     spaces: state.spaces,
+    spacesStatus: state.spacesStatus,
     activeSpaceId: state.activeSpaceId,
     fileTrees: state.fileTrees,
     isLoadingRoots: state.isLoadingRoots,

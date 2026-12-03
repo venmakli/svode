@@ -84,11 +84,16 @@ if (process.env.SVODE_NEW_SESSION_ROW_DOM !== "1") {
     prepareActiveContentDeactivation: async () =>
       contentAllows ? "ready" : "blocked",
   }));
+  const localSpaceState = {
+    activeRootId: "root",
+    activeRootPath: "/project",
+    spaces: [{ id: "docs", path: "/project/docs" }],
+  };
+  const spaceState = { ...localSpaceState };
   mock.module("@/features/space", () => ({
     useSpace: (selector: (state: unknown) => unknown) =>
       selector({
-        activeRootId: "root",
-        spaces: [{ id: "docs", path: "/project/docs" }],
+        ...spaceState,
         openSpace: async (spaceId: string) => openedSpaces.push(spaceId),
         clearActiveSpace: () => openedSpaces.push(null),
       }),
@@ -109,6 +114,7 @@ if (process.env.SVODE_NEW_SESSION_ROW_DOM !== "1") {
   async function reset() {
     selection = null;
     session = null;
+    Object.assign(spaceState, localSpaceState);
     contentAllows = true;
     started.length = 0;
     openedSpaces.length = 0;
@@ -169,6 +175,22 @@ if (process.env.SVODE_NEW_SESSION_ROW_DOM !== "1") {
     });
     await render();
     expect(lastSpace).toEqual({ spaceId: null });
+  });
+
+  test("a remote child draft before list arrival preserves its issued target", async () => {
+    await reset();
+    const project = 'svode-remote:["machine","project"]';
+    const child = 'svode-remote:["machine","project","docs"]';
+    Object.assign(spaceState, { activeRootId: project, activeRootPath: project, spaces: [] });
+    await setShell({
+      mainSurface: "session",
+      mainSessionDraft: { draftId: "remote", spacePath: child },
+    });
+    await render();
+    expect(lastSpace).toEqual({ spaceId: null, spacePath: child });
+    spaceState.spaces = [{ id: child, path: child }];
+    await render();
+    expect(lastSpace).toEqual({ spaceId: child });
   });
 
   test("the target follows the Space of the main area object", async () => {

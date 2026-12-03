@@ -38,23 +38,24 @@ function publish(source: SourceState, value: DefaultAgent | null) {
 }
 
 /** The default belongs to the host currently addressed, not to the window. */
-export function useDefaultAgent(): DefaultAgentState {
-  const { connected } = useSessionRuntime();
+export function useDefaultAgent(enabled = true): DefaultAgentState {
+  const runtime = useSessionRuntime();
+  const connected = enabled && runtime.connected && runtime.deviceAgentsSupported;
+  const epoch = runtime.epoch;
   const copy = getActiveCopySession();
   const source = sourceFor(copy);
-  const [state, setState] = useState<{ source: SourceState; connected: boolean; value: DefaultAgent | null; loaded: boolean }>({
-    source, connected, value: null, loaded: false,
+  const [state, setState] = useState<{ source: SourceState; connected: boolean; epoch: number; value: DefaultAgent | null; loaded: boolean }>({
+    source, connected, epoch, value: null, loaded: false,
   });
-  // A different admission or loss of connection cannot reuse an earlier
-  // read as the next source's default.
-  if (state.source !== source || state.connected !== connected) {
-    setState({ source, connected, value: null, loaded: false });
+  // A different admission, connection, or epoch requires a fresh read.
+  if (state.source !== source || state.connected !== connected || state.epoch !== epoch) {
+    setState({ source, connected, epoch, value: null, loaded: false });
   }
   useEffect(() => {
     if (!connected) return;
     let current = true;
     const listener = (value: DefaultAgent | null) =>
-      setState({ source, connected, value, loaded: true });
+      setState({ source, connected, epoch, value, loaded: true });
     source.listeners.add(listener);
     const started = source.revision;
     getDefaultAgent().then(
@@ -65,16 +66,17 @@ export function useDefaultAgent(): DefaultAgentState {
         listener(source.known);
       },
       (error: unknown) => {
+        if (!current || getActiveCopySession() !== copy) return;
         console.error("Failed to read the default agent:", error);
-        if (current && getActiveCopySession() === copy) listener(source.known);
+        listener(source.known);
       },
     );
     return () => {
       current = false;
       source.listeners.delete(listener);
     };
-  }, [copy, connected, source]);
-  return connected && state.connected === connected && state.source === source
+  }, [copy, connected, epoch, source]);
+  return connected && state.connected === connected && state.epoch === epoch && state.source === source
     ? { value: state.value, loaded: state.loaded }
     : { value: null, loaded: false };
 }

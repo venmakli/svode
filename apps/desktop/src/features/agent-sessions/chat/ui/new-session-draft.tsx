@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { useAgentSessionScopes } from "../../hooks/use-agent-session-scopes";
-import { useSessionRuntime } from "../../hooks/use-session-runtime";
+import { sessionRuntimeMessage } from "../../model/runtime-status";
 import { draftScopeMark } from "../../lib";
 import type {
   AgentSessionScopeGroup,
@@ -69,8 +69,8 @@ export function NewSessionDraft({
    */
   renderHeader?: (header: { spacePath: string }) => ReactNode;
 }) {
-  const runtime = useSessionRuntime();
   const draft = useNewSessionDraft(spacePath, onStarted);
+  const { runtime, available } = draft;
   const dictionary = useAgentAdapterDictionary();
   const scopes = useAgentSessionScopes();
   const [signIn, setSignIn] = useState<{ agent: string; ptyId: string } | null>(
@@ -98,11 +98,11 @@ export function NewSessionDraft({
     onOpenSettings: onOpenAgentSettings,
     onRetry: draft.retryAgent,
   };
-  const noAgents = draft.agents !== null && draft.agents.agents.length === 0;
+  const noAgents = available && draft.agents !== null && draft.agents.agents.length === 0;
   const snapshot = draft.snapshot;
   const mode = draft.settings ? sessionControls(draft.settings).mode : null;
   // A draft that keeps its values changes them without the agent.
-  const canChange = runtime.available && (draft.keepsValues
+  const canChange = available && (draft.keepsValues
     ? !draft.sending
     : snapshot?.writer === "acp" && !draft.sending);
   const changeSetting = (value: Parameters<typeof draft.changeSetting>[0]) =>
@@ -123,12 +123,23 @@ export function NewSessionDraft({
       <div className="min-h-0 flex-1" />
       {/* As wide as the chat's message column. */}
       <div className="mx-auto flex w-full max-w-[calc(var(--container-3xl)+--spacing(16))] shrink-0 flex-col gap-1.5 px-8 pt-2">
-        {!runtime.available && (
-          <p className="text-xs text-muted-foreground">
-            {runtime.supported ? m.runtime_error_connection_unavailable() : m.runtime_error_capability_unavailable()}
+        {!available && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {!runtime.available
+              ? sessionRuntimeMessage(runtime)
+              : !runtime.deviceAgentsSupported
+                ? m.runtime_error_capability_unavailable()
+                : draft.scopeStatus === "pending"
+                  ? m.sessions_new_space_loading()
+                  : m.sessions_new_space_unavailable()}
           </p>
         )}
-        {draft.agentsFailed && runtime.available && (
+        {draft.agentsLoading && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {m.sessions_chat_agents_loading()}
+          </p>
+        )}
+        {draft.agentsFailed && available && (
           <Button size="sm" variant="outline" onClick={draft.reloadAgents}>
             {m.sessions_chat_agent_retry()}
           </Button>
@@ -137,7 +148,7 @@ export function NewSessionDraft({
           <NoChatAgents onOpenSettings={onOpenAgentSettings} />
         ) : (
           <>
-            <ReadinessLine readiness={readiness} recovery={recovery} />
+            {available && <ReadinessLine readiness={readiness} recovery={recovery} />}
             {draft.settingRefusal && (
               <SettingRefusalLine
                 refusal={draft.settingRefusal}
@@ -165,7 +176,7 @@ export function NewSessionDraft({
               running={false}
               cancelling={false}
               sending={draft.sending}
-              canSend={runtime.available && ready && !draft.changingSetting}
+              canSend={available && ready && !draft.changingSetting}
               commands={snapshot?.commands}
               autoFocus
               placeholder={
@@ -217,7 +228,7 @@ export function NewSessionDraft({
             }}
           />
           <div className="ms-auto flex min-w-0 items-center gap-1">
-            {readiness.state === "connecting" && (
+            {available && readiness.state === "connecting" && (
               <span>{m.sessions_chat_agent_connecting()}</span>
             )}
             {mode && (

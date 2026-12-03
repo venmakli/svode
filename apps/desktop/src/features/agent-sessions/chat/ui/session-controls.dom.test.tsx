@@ -39,21 +39,33 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   const { createRoot } = await import("react-dom/client");
   const { flushSync } = await import("react-dom");
 
-  const spaceState = {
+  const localSpaceState = {
     activeRootIcon: null,
     activeRootId: "root",
     activeRootName: "Project",
     activeRootPath: "/project",
     rootSpaces: [],
-    spaces: [],
+    spaces: [] as { id: string; path: string; name: string; icon: string; status: "ready" }[],
+    spacesStatus: "ready" as "ready" | "pending" | "unavailable",
   };
+  const spaceState = { ...localSpaceState };
   mock.module("@/features/space", () => ({
     getSpaceSnapshot: () => spaceState,
     useSpace: (selector?: (state: typeof spaceState) => unknown) =>
       selector ? selector(spaceState) : spaceState,
   }));
 
-  const runtime = { remote: false, connected: true, supported: true, available: true };
+  const runtime = {
+    remote: false,
+    connected: true,
+    supported: true,
+    deviceAgentsSupported: true,
+    pending: false,
+    epoch: 0,
+    phase: undefined as import("@/platform/runtime/connection").ProjectConnectionPhase | undefined,
+    available: true,
+  };
+  const localRuntime = { ...runtime };
   mock.module("@/features/agent-sessions/hooks/use-session-runtime", () => ({
     useSessionRuntime: () => runtime,
   }));
@@ -204,7 +216,8 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     test(name, async () => {
       calls.length = 0;
       setActiveCopySession(undefined);
-      Object.assign(runtime, { remote: false, connected: true, supported: true, available: true });
+      Object.assign(runtime, localRuntime);
+      Object.assign(spaceState, localSpaceState);
       channels.clear();
       settingAnswer = () => null;
       snapshotFor = (session) => snapshot(session);
@@ -296,6 +309,87 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     defaultAgentAnswer = () => { throw new Error("second host unavailable"); };
     await show(root, <Probe />);
     expect(document.querySelector("output")?.textContent).toBe("none");
+  });
+
+  controlsTest("first remote draft waits for connection and the child address, then starts Codex without changing default", async () => {
+    const project = 'svode-remote:["machine-a","project"]';
+    const child = 'svode-remote:["machine-a","project","docs"]';
+    Object.assign(spaceState, { activeRootId: project, activeRootPath: project, spacesStatus: "pending" });
+    Object.assign(runtime, { remote: true, connected: false, pending: true, available: false });
+    setActiveCopySession(903);
+    defaultAgentAnswer = () => ({ agent: "codex", settings: [] });
+    writeComposerDraft(newSessionDraftKey(child), { parts: [{ type: "text", text: "Keep this" }] });
+    const started: string[] = [];
+    const draft = () => <NewSessionDraft spacePath={child} onStarted={(result) => started.push(result.sessionId)} onOpenAgentSettings={() => {}} />;
+    const root = await mount(draft());
+    expect(document.body.textContent).toContain(m.runtime_connection_connecting());
+    expect(document.body.textContent).not.toContain(m.runtime_error_connection_unavailable());
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(true);
+    expect(calls.filter(({ command }) => command === "agent_runtime_hold_draft")).toHaveLength(0);
+    Object.assign(runtime, { connected: true, pending: false, available: true });
+    await show(root, draft());
+    expect(document.body.textContent).toContain(m.sessions_new_space_loading());
+    expect(calls.filter(({ command }) => command === "agent_runtime_hold_draft")).toHaveLength(0);
+    Object.assign(spaceState, { spacesStatus: "ready", spaces: [{ id: child, path: child, name: "Docs", icon: "", status: "ready" }] });
+    await show(root, draft());
+    expect(lastCall("agent_runtime_hold_draft")).toEqual({ agent: "codex", cwd: child });
+    expect(document.body.textContent).not.toContain(m.sessions_new_space_loading());
+    expect(field().textContent).toContain("Keep this");
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(false);
+    await act(async () => {
+      const send = buttonByLabel(m.sessions_chat_send())!;
+      send.click();
+      send.click();
+    });
+    await settle();
+    expect(calls.filter(({ command }) => command === "agent_runtime_start_session")).toHaveLength(1);
+    expect(lastCall("agent_runtime_start_session")?.cwd).toBe(child);
+    expect(started).toEqual(["codex:d1"]);
+    expect(calls.filter(({ command }) => command === "agent_default_set")).toHaveLength(0);
+  });
+
+  controlsTest("remote root draft refreshes readiness on reconnect, with capability denial authoritative", async () => {
+    const project = 'svode-remote:["machine-a","project"]';
+    setActiveCopySession(904);
+    Object.assign(spaceState, { activeRootPath: project, activeRootId: project, spacesStatus: "pending" });
+    Object.assign(runtime, { remote: true, available: true, connected: true });
+    writeComposerDraft(newSessionDraftKey(project), { parts: [{ type: "text", text: "Keep root" }] });
+    const draft = () => <NewSessionDraft spacePath={project} onStarted={() => {}} onOpenAgentSettings={() => {}} />;
+    const root = await mount(draft());
+    expect(lastCall("agent_runtime_hold_draft")).toEqual({ agent: "codex", cwd: project });
+    Object.assign(runtime, { available: false, connected: false, pending: true, phase: "reconnecting" });
+    await show(root, draft());
+    expect(document.body.textContent).toContain(m.runtime_connection_reconnecting());
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(true);
+    expect(field().textContent).toContain("Keep root");
+    Object.assign(runtime, { available: true, connected: true, pending: false, deviceAgentsSupported: false });
+    await show(root, draft());
+    expect(document.body.textContent).toContain(m.runtime_error_capability_unavailable());
+    expect(calls.filter(({ command }) => command === "agent_runtime_hold_draft")).toHaveLength(1);
+    const refreshedHold = Promise.withResolvers<unknown>();
+    const held = holdAnswer();
+    holdAnswer = () => refreshedHold.promise;
+    Object.assign(runtime, { deviceAgentsSupported: true });
+    await show(root, draft());
+    expect(calls.filter(({ command }) => command === "agent_runtime_hold_draft")).toHaveLength(2);
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(true);
+    await act(async () => refreshedHold.resolve(held));
+    await settle();
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(false);
+    expect(calls.filter(({ command }) => command === "agent_runtime_start_session")).toHaveLength(0);
+  });
+
+  controlsTest("a draft of a retired remote copy cannot launch on the active machine", async () => {
+    const project = 'svode-remote:["machine-b","project"]';
+    const foreign = 'svode-remote:["machine-a","project","docs"]';
+    setActiveCopySession(905);
+    Object.assign(spaceState, { activeRootPath: project, activeRootId: project });
+    Object.assign(runtime, { remote: true });
+    const draft = () => <NewSessionDraft spacePath={foreign} onStarted={() => {}} onOpenAgentSettings={() => {}} />;
+    await mount(draft());
+    expect(document.body.textContent).toContain(m.sessions_new_space_unavailable());
+    expect(calls.filter(({ command }) => command === "agent_runtime_hold_draft")).toHaveLength(0);
+    expect(calls.filter(({ command }) => command === "agent_runtime_start_session")).toHaveLength(0);
   });
 
   controlsTest("a disconnected remote chat keeps the draft and disables send and stop", async () => {

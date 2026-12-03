@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+import { getActiveCopySession, isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { useNewSessionTarget } from "../../hooks/use-new-session-target";
 import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { signalSessionMessage } from "@/features/navigation";
 import {
@@ -18,6 +20,7 @@ import {
 import {
   beginDraftSend,
   endDraftSend,
+  draftSendActive,
   newSessionDraftKey,
   passDraftSend,
   sessionDraftKey,
@@ -61,14 +64,20 @@ export function useNewSessionDraft(
   const draftKey = newSessionDraftKey(initialSpacePath);
   const [draft, updateDraft] = useComposerDraft(draftKey);
   const runtime = useSessionRuntime();
-  const { agents, failed: agentsFailed, reload } = useChatAgents(runtime.available);
-  const defaultAgent = useDefaultAgent();
+  const copySession = getActiveCopySession();
+  const spacePath = draft.spacePath ?? initialSpacePath;
+  const target = useNewSessionTarget({ spaceId: null, spacePath });
+  // A remote draft must belong to an issued, ready scope of the active
+  // project. It cannot start on another machine while its list loads.
+  const scopeStatus = runtime.remote || isRemoteCopyKey(spacePath) ? target.status : "ready";
+  const available = runtime.available && runtime.deviceAgentsSupported && scopeStatus === "ready";
+  const { agents, failed: agentsFailed, reload } = useChatAgents(available);
+  const defaultAgent = useDefaultAgent(available);
   // No agent starts before the draft knows which one it begins with.
   const agent =
-    agents && defaultAgent.loaded
+    available && agents && defaultAgent.loaded
       ? draftAgent(agents, draft.agent, defaultAgent.value?.agent ?? null)
       : null;
-  const spacePath = draft.spacePath ?? initialSpacePath;
   // Until the draft keeps values of its own it has the default agent's.
   const valuesOf = useCallback(
     (latest: ComposerDraft): SettingValue[] =>
@@ -110,16 +119,16 @@ export function useNewSessionDraft(
   const interrupted = Boolean(draft.sending);
   const [sending, setSending] = useState(false);
   useEffect(() => {
-    if (interrupted && !sending) {
+    if (interrupted && !sending && !draftSendActive(draftKey)) {
       updateDraft({ sending: null, notSent: true });
     }
-  }, [interrupted, sending, updateDraft]);
+  }, [draftKey, interrupted, sending, updateDraft]);
 
   const send = useCallback(async () => {
     if (isDraftBlank(draft.parts) || !agent || sending || chosen.changing) {
       return;
     }
-    if (!ready || !runtime.available) return;
+    if (!ready || !available || draftSendActive(draftKey) || getActiveCopySession() !== copySession) return;
     setRefusal(null);
     chosen.dismissRefusal();
     beginDraftSend(draftKey);
@@ -138,13 +147,13 @@ export function useNewSessionDraft(
       if (started.outcome === "started") {
         updateDraft(() => ({ parts: [] }));
         // The first send keeps the new session in Now (`01`, decision 16).
-        signalSessionMessage(started.sessionId);
+        if (getActiveCopySession() === copySession) signalSessionMessage(started.sessionId);
         // What was typed during the send and the focus go to the composer
         // of the created session (DF-199).
         const sessionKey = sessionDraftKey(started.sessionId);
         passDraftSend(draftKey, sessionKey);
         passComposerFocus(draftKey, sessionKey);
-        onStarted({ sessionId: started.sessionId, session: started.session });
+        if (getActiveCopySession() === copySession) onStarted({ sessionId: started.sessionId, session: started.session });
         return;
       }
       updateDraft((latest) => endDraftSend(draftKey, { ...latest, sending: null }));
@@ -180,7 +189,8 @@ export function useNewSessionDraft(
     onStarted,
     ready,
     reload,
-    runtime.available,
+    available,
+    copySession,
     sending,
     spacePath,
     updateDraft,
@@ -190,6 +200,10 @@ export function useNewSessionDraft(
   return {
     draftKey,
     draft,
+    runtime,
+    scopeStatus,
+    available,
+    agentsLoading: runtime.remote && available && !agentsFailed && (!agents || !defaultAgent.loaded),
     setParts: (parts: DraftPart[]) => updateDraft({ parts, notSent: false }),
     agents,
     agentsFailed,

@@ -9,32 +9,66 @@ import type { ChatAgents } from "../model/agents";
  * time `enabled` turns on and on demand; reading starts no agent process.
  */
 export function useChatAgents(enabled = true) {
-  const { connected } = useSessionRuntime();
+  const { connected, deviceAgentsSupported, epoch, remote } =
+    useSessionRuntime();
   const copy = getActiveCopySession();
-  const [state, setState] = useState<{ copy: number | undefined; agents: ChatAgents | null; failed: boolean }>({ copy, agents: null, failed: false });
-  const agents = state.copy === copy ? state.agents : null;
-  const failed = state.copy === copy && state.failed;
+  const active = enabled && connected && deviceAgentsSupported;
+  const sourceActive = remote ? active : connected;
+  const [state, setState] = useState<{
+    copy: number | undefined;
+    sourceActive: boolean;
+    epoch: number;
+    agents: ChatAgents | null;
+    failed: boolean;
+  }>({ copy, sourceActive, epoch, agents: null, failed: false });
+  if (
+    state.copy !== copy ||
+    state.sourceActive !== sourceActive ||
+    state.epoch !== epoch
+  ) {
+    setState({ copy, sourceActive, epoch, agents: null, failed: false });
+  }
+  const agents =
+    state.copy === copy &&
+    sourceActive &&
+    state.sourceActive &&
+    state.epoch === epoch
+      ? state.agents
+      : null;
+  const failed =
+    state.copy === copy &&
+    sourceActive &&
+    state.sourceActive &&
+    state.epoch === epoch &&
+    state.failed;
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (!enabled || !connected) return;
+    if (!active) return;
     let current = true;
     listChatAgents().then(
       (next) => {
-        if (!current) return;
-        if (getActiveCopySession() !== copy) return;
-        setState({ copy, agents: next, failed: false });
+        if (!current || getActiveCopySession() !== copy) return;
+        setState({ copy, sourceActive, epoch, agents: next, failed: false });
       },
       (error: unknown) => {
+        if (!current || getActiveCopySession() !== copy) return;
         console.error("Failed to read the chat agents:", error);
-        if (current && getActiveCopySession() === copy) setState((previous) => ({
-          copy, agents: previous.copy === copy ? previous.agents : null, failed: true,
+        setState((previous) => ({
+          copy,
+          sourceActive,
+          epoch,
+          agents: previous.copy === copy ? previous.agents : null,
+          failed: true,
         }));
       },
     );
     return () => {
       current = false;
     };
-  }, [attempt, enabled, connected, copy]);
-  const reload = useCallback(() => setAttempt((value) => value + 1), []);
+  }, [attempt, active, copy, epoch, sourceActive]);
+  const reload = useCallback(() => {
+    setState((previous) => ({ ...previous, failed: false }));
+    setAttempt((value) => value + 1);
+  }, []);
   return { agents, failed, reload };
 }

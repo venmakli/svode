@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { getActiveCopySession, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import {
   holdDraftAgent,
@@ -45,18 +45,23 @@ export function useDraftAgent(agent: string | null, cwd: string) {
     value: DraftAgentState;
     hold: DraftHold;
   } | null>(null);
-  const { available } = useSessionRuntime();
+  const { available, epoch } = useSessionRuntime();
   const enabled = !isRemoteCopyKey(cwd) || available;
-  const key = `${agent}\n${cwd}\n${attempt}\n${enabled}`;
+  const copySession = getActiveCopySession();
+  const key = JSON.stringify([agent, cwd, attempt, enabled, copySession, epoch]);
   useEffect(() => {
     if (!agent || !enabled) return;
     let current = true;
     let hold: number | null = null;
+    const sameCopy = () => getActiveCopySession() === copySession;
+    const release = () => {
+      if (hold !== null && sameCopy()) void releaseDraftAgent(hold).catch(() => {});
+    };
     holdDraftAgent(agent, cwd)
       .then((outcome) => {
         hold = outcome.hold;
-        if (!current) {
-          if (hold !== null) void releaseDraftAgent(hold).catch(() => {});
+        if (!current || !sameCopy()) {
+          release();
           return;
         }
         setResult({
@@ -70,7 +75,7 @@ export function useDraftAgent(agent: string | null, cwd: string) {
         });
       })
       .catch((error: unknown) => {
-        if (!current) return;
+        if (!current || !sameCopy()) return;
         setResult({
           key,
           value: {
@@ -82,10 +87,13 @@ export function useDraftAgent(agent: string | null, cwd: string) {
       });
     return () => {
       current = false;
-      if (hold !== null) void releaseDraftAgent(hold).catch(() => {});
+      release();
     };
-  }, [agent, cwd, key, enabled]);
+  }, [agent, cwd, key, enabled, copySession]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
+  // Reconnecting to the same Space needs a new hold even if the agent
+  // and Space keys repeat. Never re-expose the previous hold meanwhile.
+  if (result && result.key !== key) setResult(null);
   const current = result && result.key === key ? result : null;
   const value = current?.value ?? null;
   const readiness = useMemo<DraftAgentState>(

@@ -6,12 +6,26 @@ export function isRemoteCopyKey(key: string | null | undefined): boolean {
 // An opening has a shorter lifetime than the copy key. A signal already
 // queued by the native side can arrive after switching away and back.
 const activeCopySessions = new WeakMap<Window, number>();
+const activeCopyListeners = new WeakMap<Window, Set<() => void>>();
+
+/** A project can rebind the same copy key to a new window admission. */
+export function subscribeActiveCopySession(listener: () => void): () => void {
+  const window = globalThis.window;
+  if (!window) return () => {};
+  const listeners = activeCopyListeners.get(window) ?? new Set<() => void>();
+  activeCopyListeners.set(window, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 export function setActiveCopySession(session: number | undefined): void {
   const window = globalThis.window;
-  if (!window) return;
+  if (!window || activeCopySessions.get(window) === session) return;
   if (session === undefined) activeCopySessions.delete(window);
   else activeCopySessions.set(window, session);
+  activeCopyListeners.get(window)?.forEach((listener) => listener());
 }
 
 export function getActiveCopySession(): number | undefined {
