@@ -46,7 +46,7 @@ impl AgentHost for LocalRuntime<'_> {
     fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
         Some(Arc::new(
             self.app
-                .state::<crate::terminal::TerminalManager>()
+                .state::<svode_runtime::terminal::TerminalManager>()
                 .inner()
                 .clone(),
         ))

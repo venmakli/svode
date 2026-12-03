@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 
-use svode_runtime::agent_sessions::terminal_evidence::PtyProcess;
+use crate::agent_sessions::terminal_evidence::PtyProcess;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 /// Interpreters an agent CLI runs under: the process table names the

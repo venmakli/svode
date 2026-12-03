@@ -139,6 +139,15 @@ async function invokeRuntimeRequest<T>(
             { cause: error },
           );
         case "creation_outcome_unknown":
+          // Terminal creation recovery reads the host registry. No page or
+          // collection creation checker can resolve a PTY, and spawn is never
+          // retried automatically.
+          if (request.operation === "terminal_spawn") {
+            throw new RuntimeOutcomeUnknownError(
+              m.runtime_error_outcome_unknown(),
+              { cause: error },
+            );
+          }
           if ("key" in error && typeof request.operation === "string") {
             throw new RuntimeCreationNeedsCheck(
               () =>
@@ -206,6 +215,7 @@ function addressesActiveCopy(
   if (operation === "open_project" || operation === "agent_sessions_list_saved")
     return false;
   return (
+    operation.startsWith("terminal_") ||
     operation.startsWith("agent_setup_") ||
     operation.startsWith("agent_default_") ||
     operation.startsWith("agent_custom_") ||

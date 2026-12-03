@@ -5259,7 +5259,6 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
- "portable-pty",
  "regex",
  "reqwest",
  "serde",
@@ -5276,7 +5275,6 @@ dependencies = [
  "svode-speech",
  "svode-testkit",
  "svode-tools",
- "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -5360,6 +5358,7 @@ dependencies = [
  "libc",
  "md-5",
  "notify",
+ "portable-pty",
  "regex",
  "serde",
  "serde_json",
@@ -5380,6 +5379,7 @@ dependencies = [
  "ulid",
  "url",
  "uuid",
+ "which",
 ]
 
 [[package]]

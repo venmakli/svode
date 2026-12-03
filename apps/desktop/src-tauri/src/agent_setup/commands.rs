@@ -9,7 +9,7 @@ use svode_core::agent_adapters::{AgentAdapterKind, resolve_space_executable};
 use tauri::{AppHandle, Manager, State, Window};
 
 use crate::error::AppError;
-use crate::terminal::{TerminalManager, TerminalSession};
+use svode_runtime::terminal::{TerminalManager, TerminalSession};
 
 /// Opens a terminal in the home directory with the agent's own sign-in
 /// command. The agent keeps its credentials; Svode never sees them (A5).
@@ -41,7 +41,7 @@ pub async fn agent_setup_sign_in(
             AppError::General(format!("{} has no sign-in command", agent.display_name()))
         })?;
     terminals.spawn_command_shell(
-        app,
+        crate::terminal::delivery(&app),
         target.cwd.to_string_lossy().into_owned(),
         &executable.to_string_lossy(),
         &args,

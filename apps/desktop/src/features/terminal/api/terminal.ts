@@ -1,5 +1,8 @@
 import {
   killTerminal as killTerminalCommand,
+  attachPanelRoute,
+  supportsLocalTerminalBinding,
+  detachPanelRoute,
   listTerminals as listTerminalSessions,
   onTerminalError as listenTerminalErrors,
   onTerminalExit as listenTerminalExits,
@@ -9,6 +12,8 @@ import {
   registerAgentTerminalSession as registerAgentTerminalSessionCommand,
   resizeTerminal as resizeTerminalSession,
   spawnTerminal as spawnTerminalSession,
+  spawnManagedTerminal as spawnManagedTerminalSession,
+  readTerminalOutput as readTerminalOutputFromOwner,
   writeTerminal as writeTerminalInput,
 } from "@/platform/terminal";
 import type {
@@ -17,14 +22,20 @@ import type {
   TerminalExitEvent,
   TerminalOutputEvent,
   TerminalSession,
+  PanelTerminal,
+  TerminalOutput,
   TerminalResourcePathDto,
 } from "@/platform/terminal";
+
+export { attachPanelRoute, detachPanelRoute, supportsLocalTerminalBinding };
 
 export type {
   TerminalErrorEvent,
   TerminalExitEvent,
   TerminalOutputEvent,
   TerminalSession,
+  PanelTerminal,
+  TerminalOutput,
   RegisterAgentTerminalSessionInput,
   TerminalResourcePathDto,
 };
@@ -33,9 +44,18 @@ export function spawnTerminal(
   cwd: string,
   cols: number,
   rows: number,
-  mcpProjectPath?: string | null,
+  projectPath: string,
 ): Promise<TerminalSession> {
-  return spawnTerminalSession(cwd, cols, rows, mcpProjectPath);
+  return spawnTerminalSession(cwd, cols, rows, projectPath);
+}
+
+export function spawnManagedTerminal(
+  cwd: string,
+  cols: number,
+  rows: number,
+  mcpProjectPath?: string | null,
+) {
+  return spawnManagedTerminalSession(cwd, cols, rows, mcpProjectPath);
 }
 
 export function writeTerminal(ptyId: string, data: string): Promise<void> {
@@ -54,8 +74,15 @@ export function killTerminal(ptyId: string): Promise<void> {
   return killTerminalCommand(ptyId);
 }
 
-export function listTerminals(): Promise<TerminalSession[]> {
-  return listTerminalSessions();
+export function listTerminals(projectPath: string): Promise<PanelTerminal[]> {
+  return listTerminalSessions(projectPath);
+}
+
+export function readTerminalOutput(
+  ptyId: string,
+  after: number,
+): Promise<TerminalOutput> {
+  return readTerminalOutputFromOwner(ptyId, after);
 }
 
 export function prepareTerminalPaths(

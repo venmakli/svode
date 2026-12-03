@@ -3649,3 +3649,173 @@ async fn authenticated_owner_provisions_projects_with_keyed_outcomes_and_host_pr
         process.kill().await.unwrap();
     }).await.unwrap();
 }
+
+/// The generic terminal is a real host process, not a client shell or a
+/// connection resource. Switching the addressed project and closing the last
+/// client cannot change its cwd, current process, output position or work lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn generic_terminals_keep_their_project_process_across_owner_connections() {
+    timeout(Duration::from_secs(55), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let a = fixture.path().join("project-a");
+        let child = make_project(&a, "A", Some("notes")).unwrap();
+        let b = fixture.path().join("project-b");
+        make_project(&b, "B", None);
+        let resource = a.join("notes/with ' quote.md");
+        fs::write(&resource, "fixture").unwrap();
+        let runtime = RuntimeHost::open(installation.config()).unwrap();
+        let a_address = register(&installation, &a, "terminal-a", &runtime);
+        let b_address = register(&installation, &b, "terminal-b", &runtime);
+        let a_scope = project_scope(&a_address);
+        let b_scope = project_scope(&b_address);
+        let space = space_scope(&a_address, Some(child.clone()));
+
+        // A deterministic real login-shell process without reading the
+        // developer's personal shell initialization.
+        let shell = fixture.path().join("shell");
+        svode_testkit::write_executable(&shell, "#!/bin/sh\nexec /bin/sh\n").unwrap();
+        let mut process = installation.command(&[&a, &b])
+            .env("SHELL", &shell)
+            .spawn().unwrap();
+        let direct = connect(&installation, &mut process).await;
+        let device_install = tempfile::tempdir().unwrap();
+        let device_host = RuntimeHost::open(device_install.path()).unwrap();
+        let device = DeviceIdentity { id: device_host.identity().owner().device_id, name: "Terminal fixture".into() };
+        let (owner, mut bridge) = open_owner_bridge(&installation, &device, Some(&direct.hello().machine), SUPPORTED_GENERATIONS).await;
+        let owner = owner.unwrap();
+        owner.confirm_owner_profile(&ParticipantProfile { name: "Fixture owner".into(), email: "owner@example.test".into() }).await.unwrap();
+        assert!(owner.hello().capabilities.contains(&Capability::Terminals));
+
+        let spawn = |target: RequestAddress| {
+            let client = &owner;
+            async move {
+                client.call_keyed(target, "terminal_spawn",
+                    object(json!({"cols":80,"rows":24})), client.operation_key()).await.unwrap()
+            }
+        };
+        let one = spawn(space.clone()).await;
+        let two = spawn(space_scope(&b_address,None)).await;
+        let one_id = one["ptyId"].as_str().unwrap();
+        let two_id = two["ptyId"].as_str().unwrap();
+        assert_eq!(one["projectAddress"], json!(a_address));
+        assert_eq!(one["spaceId"], child);
+        assert_eq!(one["instanceId"], json!(owner.hello().instance_id));
+        assert_eq!(one["cwd"], a.join("notes").canonicalize().unwrap().to_str().unwrap());
+        assert_eq!(two["projectAddress"], json!(b_address));
+        assert_eq!(call(&owner,a_scope.clone(),"terminal_list",json!({})).await, json!([one.clone()]));
+        assert_eq!(call(&owner,b_scope.clone(),"terminal_list",json!({})).await, json!([two.clone()]));
+        assert!(owner.call(b_scope.clone(),"terminal_resize",object(json!({"ptyId":one_id,"cols":90,"rows":35}))).await.is_err());
+        assert!(owner.call(b_scope.clone(),"terminal_output",object(json!({"ptyId":one_id,"after":0}))).await.is_err());
+        assert!(owner.call(b_scope.clone(),"terminal_kill",object(json!({"ptyId":one_id}))).await.is_err());
+        assert!(owner.call(b_scope.clone(),"terminal_write",object(json!({"ptyId":one_id,"data":"exit\r"}))).await.is_err());
+
+        let quoted = call(&owner, space.clone(), "terminal_prepare_resource_paths",
+            json!({"ptyId":one_id,"version":1,"resourceKind":"file","relativePath":"with ' quote.md"})).await;
+        let quoted_text = quoted.as_str().unwrap();
+        let unquoted = quoted_text.strip_prefix("'").unwrap().strip_suffix("'").unwrap().replace("'\"'\"'", "'");
+        assert_eq!(Path::new(&unquoted).canonicalize().unwrap(), resource.canonicalize().unwrap());
+        assert!(quoted_text.contains("'\"'\"'"));
+        assert!(owner.call(space.clone(),"terminal_prepare_resource_paths",
+            object(json!({"ptyId":one_id,"version":1,"resourceKind":"file","relativePath":"../.svode/config.json"}))).await.is_err());
+        assert!(owner.call(a_scope.clone(),"terminal_prepare_paths",object(json!({"ptyId":one_id,"paths":[resource]}))).await.is_err());
+        let local_quoted = call(&direct,a_scope.clone(),"terminal_prepare_paths",json!({"ptyId":one_id,"paths":[resource]})).await;
+        let local_unquoted = local_quoted.as_str().unwrap().strip_prefix("'").unwrap().strip_suffix("'").unwrap().replace("'\"'\"'", "'");
+        assert_eq!(Path::new(&local_unquoted).canonicalize().unwrap(), resource.canonicalize().unwrap());
+
+        call(&owner,a_scope.clone(),"terminal_resize",json!({"ptyId":one_id,"cols":111,"rows":42})).await;
+        call(&owner,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"data":"printf '\\nPID:%s\\nCWD:%s\\n' \"$$\" \"$PWD\"; stty size\r"})).await;
+        let (position, output) = terminal_until(&owner,&a_scope,one_id,0,|text| text.contains("42 111") && text.lines().any(|line| line.trim().strip_prefix("CWD:").is_some_and(|path| Path::new(path).canonicalize().ok() == a.join("notes").canonicalize().ok()))).await;
+        let pid = output.lines().filter_map(|line| line.trim().strip_prefix("PID:").and_then(|pid| pid.parse::<u32>().ok())).next().unwrap();
+
+        let status: LifecycleStatus = serde_json::from_value(call(&owner,RequestAddress::Host,STATUS_OPERATION,json!({})).await).unwrap();
+        assert_eq!(status.work.iter().filter(|item| matches!(&item.work, Work::Operation {operation, ..} if operation == "terminal")).count(),2);
+        // Neither removal of this project nor an unconfirmed runtime stop can
+        // proceed while its terminal retains the accepted long-running work.
+        assert!(owner.call(RequestAddress::Host,"delete_project",object(json!({"id":a_address.project_id,"hostAddress":a_address,"deleteFiles":false}))).await.is_err());
+        assert_eq!(call(&owner,RequestAddress::Host,STOP_OPERATION,json!({})).await["outcome"],"needs_confirmation");
+
+        let first_instance = owner.hello().instance_id;
+        drop(owner);
+        drop(direct);
+        assert!(bridge.wait().await.unwrap().success());
+
+        let (returned, mut returned_bridge) = open_owner_bridge(&installation,&device,None,SUPPORTED_GENERATIONS).await;
+        let returned = returned.unwrap();
+        assert_eq!(returned.hello().instance_id, first_instance);
+        let b_list = call(&returned,b_scope.clone(),"terminal_list",json!({})).await;
+        assert_eq!(b_list[0]["ptyId"],two_id);
+        let a_list = call(&returned,a_scope.clone(),"terminal_list",json!({})).await;
+        assert_eq!(a_list[0]["ptyId"],one_id);
+        assert_eq!(a_list[0]["cols"],111);
+        let (_, replay) = terminal_until(&returned,&a_scope,one_id,0,|text| text.contains("42 111")).await;
+        assert!(replay.contains(&format!("PID:{pid}")));
+        call(&returned,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"data":"printf '\\nRETURN:%s\\n' \"$$\"\r"})).await;
+        terminal_until(&returned,&a_scope,one_id,position,|text| text.contains(&format!("RETURN:{pid}"))).await;
+
+        call(&returned,b_scope.clone(),"terminal_kill",json!({"ptyId":two_id})).await;
+        assert_eq!(call(&returned,b_scope.clone(),"terminal_list",json!({})).await,json!([]));
+        assert_eq!(call(&returned,a_scope.clone(),"terminal_list",json!({})).await[0]["live"],true);
+        call(&returned,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"data":"exit\r"})).await;
+        timeout(Duration::from_secs(8),async {
+            loop {
+                let list = call(&returned,a_scope.clone(),"terminal_list",json!({})).await;
+                if list[0]["live"] == false {
+                    let status = call(&returned,RequestAddress::Host,STATUS_OPERATION,json!({})).await;
+                    if status["work"].as_array().unwrap().is_empty() { break; }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("shell exit releases live work");
+        call(&returned,a_scope.clone(),"terminal_kill",json!({"ptyId":one_id})).await;
+        assert_eq!(call(&returned,a_scope.clone(),"terminal_list",json!({})).await,json!([]));
+
+        // Confirmation also terminates an actual live shell owned by the host.
+        let remaining = returned.call_keyed(space_scope(&b_address,None),"terminal_spawn",
+            object(json!({"cols":80,"rows":24})),returned.operation_key()).await.unwrap();
+        let remaining_id = remaining["ptyId"].as_str().unwrap();
+        call(&returned,b_scope.clone(),"terminal_write",json!({"ptyId":remaining_id,"data":"printf '\\nPID:%s\\n' \"$$\"\r"})).await;
+        let (_, text) = terminal_until(&returned,&b_scope,remaining_id,0,|text| text.lines().any(|line| line.trim().strip_prefix("PID:").is_some_and(|pid| pid.parse::<u32>().is_ok()))).await;
+        let remaining_pid = text.lines().filter_map(|line| line.trim().strip_prefix("PID:").and_then(|pid| pid.parse::<u32>().ok())).next().unwrap();
+        let status = call(&returned,RequestAddress::Host,STATUS_OPERATION,json!({})).await;
+        assert_eq!(call(&returned,RequestAddress::Host,STOP_OPERATION,json!({"confirmation":status["confirmation"]})).await["outcome"],"stopping");
+        assert!(process.wait().await.unwrap().success());
+        assert!(returned_bridge.wait().await.unwrap().success());
+        assert!(!Command::new("ps").args(["-p", &remaining_pid.to_string()]).output().unwrap().status.success());
+    }).await.expect("shared terminal host process scenario");
+}
+
+async fn terminal_until(
+    client: &ChannelClient,
+    address: &RequestAddress,
+    id: &str,
+    mut after: u64,
+    ready: impl Fn(&str) -> bool,
+) -> (u64, String) {
+    timeout(Duration::from_secs(8), async {
+        let mut text = String::new();
+        loop {
+            let batch = call(
+                client,
+                address.clone(),
+                "terminal_output",
+                json!({"ptyId":id,"after":after}),
+            )
+            .await;
+            assert_eq!(batch["gap"], false);
+            for chunk in batch["chunks"].as_array().unwrap() {
+                assert_eq!(chunk["position"], after + 1);
+                after += 1;
+                text.push_str(chunk["data"].as_str().unwrap());
+            }
+            assert_eq!(batch["next"], after);
+            if ready(&text) {
+                return (after, text);
+            }
+            assert_eq!(batch["live"], true);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("terminal {id} did not produce expected output"))
+}

@@ -1,0 +1,195 @@
+//! Generic terminal operations use the same registry in both placements.
+
+use super::{PanelTerminal, TerminalOutput, TerminalProject};
+use crate::{Address, error::AppError, registry::operations};
+
+operations! {
+    capability Terminals;
+    trait TerminalOperations {
+        Spawn => terminal_spawn(project_path: String, space_path: String, cols: u16, rows: u16)
+            -> PanelTerminal, AppError; Space, Create;
+            |p| Address::Space { space: &p.space_path, project: Some(&p.project_path) };
+            @channel ["projectPath" => project_path, "spacePath" => space_path];
+        List => terminal_list(project_path: String)
+            -> Vec<PanelTerminal>, AppError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        Output => terminal_output(project_path: String, pty_id: String, after: u64)
+            -> TerminalOutput, AppError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        Write => terminal_write(project_path: String, pty_id: String, data: String)
+            -> (), AppError; Project, Change;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        Resize => terminal_resize(project_path: String, pty_id: String, cols: u16, rows: u16)
+            -> (), AppError; Project, Change;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        Kill => terminal_kill(project_path: String, pty_id: String)
+            -> (), AppError; Project, Change;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        Paths => terminal_prepare_paths(project_path: String, pty_id: String, paths: Vec<String>)
+            -> String, AppError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        Resource => terminal_prepare_resource_paths(project_path: String, space_path: String,
+            pty_id: String, version: u8, resource_kind: String, relative_path: String)
+            -> String, AppError; Space, Read;
+            |p| Address::Space { space: &p.space_path, project: Some(&p.project_path) };
+            @channel ["projectPath" => project_path, "spacePath" => space_path];
+    }
+}
+
+use super::{TerminalHost, TerminalManager, TerminalResourcePath};
+use crate::lifecycle::WorkLease;
+use svode_agents::turns::TurnHold;
+
+/// Placement supplies only admission/retention and delivery of local events.
+/// Commands, path checks, process ownership and output live in the runtime.
+pub trait TerminalPlacement: Sync {
+    fn terminal_manager(&self) -> &TerminalManager;
+    fn terminal_host(&self) -> TerminalHost;
+    fn terminal_identity(&self) -> &crate::identity::RuntimeHost;
+    fn terminal_hold(
+        &self,
+        project: &str,
+    ) -> impl std::future::Future<Output = Result<(Option<TurnHold>, Option<WorkLease>), AppError>> + Send;
+    fn allows_device_paths(&self) -> bool;
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|error| AppError::General(format!("Terminal task failed: {error}")))?
+}
+
+async fn project(host: &impl TerminalPlacement, path: &str) -> Result<TerminalProject, AppError> {
+    let identity = host.terminal_identity();
+    let config = identity.config_dir().to_owned();
+    let machine = identity.identity().machine.id;
+    let instance = identity.identity().instance_id;
+    let path = path.to_owned();
+    blocking(move || TerminalProject::resolve(&config, machine, instance, &path)).await
+}
+
+impl<T: TerminalPlacement> TerminalOperations for T {
+    async fn terminal_spawn(
+        &self,
+        project_path: String,
+        space_path: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PanelTerminal, AppError> {
+        let origin = project(self, &project_path).await?;
+        let (claim, work) = self.terminal_hold(&project_path).await?;
+        let manager = self.terminal_manager().clone();
+        let host = self.terminal_host();
+        blocking(move || manager.spawn_panel(host, origin, space_path, cols, rows, claim, work))
+            .await
+    }
+
+    async fn terminal_list(&self, project_path: String) -> Result<Vec<PanelTerminal>, AppError> {
+        let origin = project(self, &project_path).await?;
+        let manager = self.terminal_manager().clone();
+        blocking(move || manager.panel_list(&origin)).await
+    }
+
+    async fn terminal_output(
+        &self,
+        project_path: String,
+        pty_id: String,
+        after: u64,
+    ) -> Result<TerminalOutput, AppError> {
+        let origin = project(self, &project_path).await?;
+        let manager = self.terminal_manager().clone();
+        blocking(move || manager.panel_output(&origin, &pty_id, after)).await
+    }
+
+    async fn terminal_write(
+        &self,
+        project_path: String,
+        pty_id: String,
+        data: String,
+    ) -> Result<(), AppError> {
+        let origin = project(self, &project_path).await?;
+        let manager = self.terminal_manager();
+        manager.require_panel(&origin, &pty_id)?;
+        manager.write_queued(&pty_id, data)?.await
+    }
+
+    async fn terminal_resize(
+        &self,
+        project_path: String,
+        pty_id: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), AppError> {
+        let origin = project(self, &project_path).await?;
+        let manager = self.terminal_manager().clone();
+        blocking(move || {
+            manager.require_panel(&origin, &pty_id)?;
+            manager.resize(&pty_id, cols, rows)
+        })
+        .await
+    }
+
+    async fn terminal_kill(&self, project_path: String, pty_id: String) -> Result<(), AppError> {
+        let origin = project(self, &project_path).await?;
+        let manager = self.terminal_manager().clone();
+        blocking(move || {
+            manager.require_panel(&origin, &pty_id)?;
+            manager.kill(&pty_id)
+        })
+        .await
+    }
+
+    async fn terminal_prepare_paths(
+        &self,
+        project_path: String,
+        pty_id: String,
+        paths: Vec<String>,
+    ) -> Result<String, AppError> {
+        // A file on the device cannot be resolved against a remote host.
+        if !self.allows_device_paths() {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        let origin = project(self, &project_path).await?;
+        let manager = self.terminal_manager().clone();
+        blocking(move || {
+            manager.require_panel(&origin, &pty_id)?;
+            manager.prepare_paths(&pty_id, paths)
+        })
+        .await
+    }
+
+    async fn terminal_prepare_resource_paths(
+        &self,
+        project_path: String,
+        space_path: String,
+        pty_id: String,
+        version: u8,
+        resource_kind: String,
+        relative_path: String,
+    ) -> Result<String, AppError> {
+        let origin = project(self, &project_path).await?;
+        let manager = self.terminal_manager().clone();
+        blocking(move || {
+            manager.prepare_panel_resource(
+                &origin,
+                &pty_id,
+                TerminalResourcePath {
+                    version,
+                    kind: resource_kind,
+                    project_path,
+                    space_path,
+                    relative_path,
+                },
+            )
+        })
+        .await
+    }
+}

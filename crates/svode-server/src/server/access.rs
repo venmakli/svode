@@ -307,7 +307,7 @@ impl ProjectAccess {
                 .unwrap_or(registered_path),
             Err(error) => return Err(error.into()),
         };
-        let mut retirement = lifecycle.begin_project_retirement(address, &project)?;
+        let mut retirement = lifecycle.begin_project_retirement(address.clone(), &project)?;
         // A registration can outlast service or its directory. Never open
         // it just to remove it; retain or acquire the exclusive project claim.
         let claim = if project.exists() {
@@ -371,6 +371,7 @@ impl ProjectAccess {
         }
         hosted.remove(&id);
         retirement.commit();
+        self.placement.terminals().forget_retired_project(&address);
         self.placement
             .signals()
             .publish(&svode_runtime::signals::Signal::Project(

@@ -1,32 +1,13 @@
 use std::ffi::OsStr;
 
 use svode_agents::environment::ProcessPath;
-use svode_runtime::agent_sessions::terminal_evidence::{
-    AgentTerminalSurface, CurrentPtySession, LivePtyProcesses,
-};
-use svode_runtime::agent_sessions::{
-    AgentSessionCatalog, CatalogTerminals, normalize_project_path,
-};
+use svode_runtime::agent_sessions::{AgentSessionCatalog, normalize_project_path};
 use tauri::{AppHandle, Manager, State};
 
 use super::{reentry, types::AgentSessionReentryResult};
 use crate::error::AppError;
 use crate::runtime::identity::EmbeddedHost;
-use crate::terminal::TerminalManager;
-
-impl CatalogTerminals for TerminalManager {
-    fn list_agent_surfaces(&self) -> Result<Vec<AgentTerminalSurface>, AppError> {
-        TerminalManager::list_agent_surfaces(self)
-    }
-
-    fn live_pty_processes(&self) -> Result<Vec<LivePtyProcesses>, AppError> {
-        TerminalManager::live_pty_processes(self)
-    }
-
-    fn follow_current_sessions(&self, current: &[CurrentPtySession]) -> Result<(), AppError> {
-        TerminalManager::follow_current_sessions(self, current)
-    }
-}
+use svode_runtime::terminal::TerminalManager;
 
 #[tauri::command]
 pub async fn agent_sessions_reenter(
@@ -72,7 +53,12 @@ pub async fn agent_sessions_reenter(
             },
             move |spawn, claim| {
                 terminal_manager
-                    .spawn_agent_shell_session(app.clone(), spawn, claim, project_claim.clone())
+                    .spawn_agent_shell_session(
+                        crate::terminal::delivery(&app),
+                        spawn,
+                        claim,
+                        crate::project_runtime::turn_hold(Some(project_claim.clone())),
+                    )
                     .map(|session| session.pty_id)
             },
         )

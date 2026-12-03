@@ -15,7 +15,6 @@ use crate::index::IndexState;
 use crate::index::update::IndexUpdateState;
 use crate::navigation;
 use crate::project_runtime::ProjectRuntimeState;
-use crate::terminal::TerminalManager;
 use svode_agents::adapters::ChatOffer;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::registry::{AdapterRuntimeRegistry, ManualRoutineLaunchInput};
@@ -43,6 +42,7 @@ use svode_core::routines::operational::{
 use svode_core::routines::service;
 use svode_runtime::agent_sessions::{begin_session_origin, catalog_session_id};
 use svode_runtime::navigation::{NavigationItem, NavigationKey, NavigationRoutine};
+use svode_runtime::terminal::TerminalManager;
 
 #[derive(Debug, Clone)]
 pub(super) enum DispatchKind {

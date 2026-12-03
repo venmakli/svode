@@ -65,7 +65,7 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   const ptyInput: Array<{ ptyId: string; data: string }> = [];
   const noListener = async () => () => {};
   mock.module("@/features/terminal/api/terminal", () => ({
-    spawnTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
+    spawnManagedTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
     writeTerminal: async (ptyId: string, data: string) => {
       ptyInput.push({ ptyId, data });
     },

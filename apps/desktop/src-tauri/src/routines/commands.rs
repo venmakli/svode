@@ -14,7 +14,6 @@ use crate::git::GitState;
 use crate::git::access::{RepositoryAccessState, access_store_path};
 use crate::index::IndexState;
 use crate::runtime::LocalRuntime;
-use crate::terminal::TerminalManager;
 use svode_core::routines::authority;
 use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineLaunchLink, RoutineManualDispatchResult,
@@ -25,6 +24,7 @@ use svode_core::routines::operational::QueuedRoutineEvent;
 #[cfg(test)]
 use svode_core::routines::parser;
 use svode_core::routines::service;
+use svode_runtime::terminal::TerminalManager;
 
 impl RoutineExecutionOperations for LocalRuntime<'_> {
     async fn routines_resolve_launches(

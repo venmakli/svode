@@ -41,7 +41,9 @@ pub(crate) fn with_ordered_calls<R: Runtime>(
             return true;
         }
         let ordered: fn(Invoke<R>) = match invoke.message.command() {
-            terminal::commands::TERMINAL_WRITE => terminal::commands::terminal_write,
+            terminal::commands::MANAGED_TERMINAL_WRITE => {
+                terminal::commands::managed_terminal_write
+            }
             space::SET_APP_LOCALE => space::set_app_locale,
             space::SET_APP_THEME => space::set_app_theme,
             _ => return commands(invoke),

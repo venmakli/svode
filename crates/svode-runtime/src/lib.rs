@@ -42,6 +42,7 @@ pub mod ssh_bridge;
 pub mod storage;
 pub mod stream;
 pub mod subscriptions;
+pub mod terminal;
 pub mod variables;
 pub mod watcher;
 
@@ -117,6 +118,7 @@ pub enum Capability {
     Collections,
     Index,
     AgentSessions,
+    Terminals,
     Apps,
     AppManifest,
     Attachments,
@@ -258,6 +260,7 @@ register_operations! {
     collections: [CollectionOperations, SchemaOperations],
     index: [IndexOperations],
     agent_sessions: [AgentRuntimeOperations, AgentSessionsOperations],
+    terminal: [TerminalOperations],
     routines: [RoutineOperations],
     routine_execution: [RoutineExecutionOperations],
     project_details: [ProjectDetailsOperations],

@@ -7,7 +7,6 @@ use super::types::{
     AgentSessionReentryResult,
 };
 use crate::error::AppError;
-use crate::terminal::{AgentTerminalSpawn, quote_agent_shell_command};
 use svode_agents::writer::{UnknownLiveness, Writer, WriterClaim, WriterRefusal, WriterRegistry};
 use svode_core::agent_adapters::{AgentId, resolve_space_executable};
 use svode_core::system_path;
@@ -18,6 +17,7 @@ use svode_runtime::agent_sessions::terminal_evidence::AgentTerminalSurface;
 use svode_runtime::agent_sessions::{
     AgentSessionCatalog, external_liveness, native_writer_key, resolve_safe_cwd,
 };
+use svode_runtime::terminal::{AgentTerminalSpawn, quote_agent_shell_command};
 
 pub(crate) fn reenter_session<ResolveCli, SpawnShell>(
     state: &AgentSessionCatalog,

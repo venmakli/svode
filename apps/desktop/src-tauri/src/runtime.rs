@@ -26,6 +26,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Collections,
     Capability::Index,
     Capability::AgentSessions,
+    Capability::Terminals,
     Capability::Routines,
     Capability::RoutineDefinitions,
     Capability::Projects,

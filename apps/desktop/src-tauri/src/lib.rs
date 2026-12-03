@@ -146,7 +146,9 @@ pub fn run() {
                 tauri::async_runtime::handle().inner().clone(),
             ));
             // Managed PTYs use the same writer registry as the ACP host.
-            app.manage(terminal::TerminalManager::new(agents.runtime().writers()));
+            app.manage(svode_runtime::terminal::TerminalManager::new(
+                agents.runtime().writers(),
+            ));
             app.manage(routines::RoutineAcpLaunches::new(agents.clone()));
             app.manage(agents.clone());
             app.manage(git::access::RepositoryAccessState::new(
@@ -259,12 +261,11 @@ pub fn run() {
             storage::commands::upload_asset,
             storage::commands::read_file_for_upload,
             storage::commands::resolve_asset_url,
-            terminal::commands::terminal_spawn,
-            terminal::commands::terminal_resize,
-            terminal::commands::terminal_kill,
-            terminal::commands::terminal_list,
-            terminal::commands::terminal_prepare_paths,
-            terminal::commands::terminal_prepare_resource_paths,
+            terminal::commands::managed_terminal_spawn,
+            terminal::commands::managed_terminal_resize,
+            terminal::commands::managed_terminal_kill,
+            terminal::commands::managed_terminal_prepare_paths,
+            terminal::commands::managed_terminal_prepare_resource_paths,
             terminal::commands::terminal_register_agent_session,
             native_file_drop::native_file_drop_paths,
             native_file_drop::materialize_file_drop,
@@ -384,7 +385,8 @@ fn exit_waiting_steps(app_handle: &tauri::AppHandle) -> Vec<exit_sequence::Waiti
             app.state::<routines::RoutineAcpLaunches>().record_exit();
         }),
         step("terminals", |app| {
-            app.state::<terminal::TerminalManager>().kill_all();
+            app.state::<svode_runtime::terminal::TerminalManager>()
+                .kill_all();
         }),
         step("automatic versions", |app| {
             on_exit_thread(git::delivery::service(app).close_on_quit());
@@ -421,7 +423,7 @@ fn force_stop_managed_processes(app_handle: &tauri::AppHandle) {
         .runtime()
         .kill_process_trees();
     app_handle
-        .state::<terminal::TerminalManager>()
+        .state::<svode_runtime::terminal::TerminalManager>()
         .force_stop_all();
 }
 

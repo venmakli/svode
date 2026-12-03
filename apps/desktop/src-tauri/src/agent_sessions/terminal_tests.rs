@@ -17,7 +17,8 @@ use svode_runtime::agent_sessions::test_support::{
 };
 use svode_runtime::agent_sessions::{AgentSessionCatalog, CatalogTerminals, native_writer_key};
 
-use crate::{AppError, terminal::TerminalManager};
+use crate::AppError;
+use svode_runtime::terminal::TerminalManager;
 
 struct CodexInventory<'a> {
     terminals: &'a TerminalManager,

@@ -116,3 +116,10 @@ function lastAttachedView(ptyId: string): AttachedView | undefined {
   });
   return last;
 }
+
+/** Release a detached panel's presentation cache. Its runtime still owns
+ * the positional history, to be read when the project opens again. */
+export function detachTerminalOutput(ptyId: string): void {
+  replayBuffers.delete(ptyId);
+  attachedViews.delete(ptyId);
+}

@@ -42,6 +42,7 @@ struct Installation {
     context: svode_runtime::agent_context::state::AgentContextState,
     mcp: svode_runtime::mcp::host::McpConfigState,
     agents: Arc<AgentSessionHost>,
+    terminals: svode_runtime::terminal::TerminalManager,
     catalog: AgentSessionCatalog,
     executor: Handle,
     lifecycle: svode_runtime::lifecycle::Lifecycle,
@@ -69,6 +70,7 @@ impl ProjectPlacement {
             setup.clone(),
             executor.clone(),
         ));
+        let terminals = svode_runtime::terminal::TerminalManager::new(agents.runtime().writers());
         let catalog = AgentSessionCatalog::new().for_host(&identity);
         let projects = Arc::new(ProjectRuntime::default());
         let signals = Arc::new(SignalSubscriptions::default());
@@ -107,6 +109,7 @@ impl ProjectPlacement {
                 context: svode_runtime::agent_context::state::AgentContextState::new(),
                 mcp: svode_runtime::mcp::host::McpConfigState::new(),
                 agents,
+                terminals,
                 catalog,
                 executor,
                 lifecycle,
@@ -128,6 +131,10 @@ impl ProjectPlacement {
 
     pub(super) fn agents(&self) -> &Arc<AgentSessionHost> {
         &self.0.agents
+    }
+
+    pub(super) fn terminals(&self) -> &svode_runtime::terminal::TerminalManager {
+        &self.0.terminals
     }
 
     pub(super) fn context(&self) -> &svode_runtime::agent_context::state::AgentContextState {
@@ -228,6 +235,8 @@ impl ProjectPlacement {
     }
 
     pub(super) async fn shutdown(&self) {
+        let terminals = self.terminals().clone();
+        let _ = tokio::task::spawn_blocking(move || terminals.kill_all()).await;
         self.agents().shutdown().await;
         self.0.git.close_on_quit().await;
         self.projects().close_all(self).await;

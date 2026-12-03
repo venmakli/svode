@@ -696,6 +696,16 @@ impl svode_runtime::project_removal::ProjectRemovalOperations for LocalRuntime<'
         // releases file handles (Windows would otherwise refuse to remove the
         // directory).
         let routine_schedulers = app.state::<RoutineSchedulerState>();
+        let _terminal_retirement = if let Some(sp_ref) = project_ref.as_ref() {
+            let terminals = app
+                .state::<svode_runtime::terminal::TerminalManager>()
+                .inner()
+                .clone();
+            let terminal_project = PathBuf::from(&sp_ref.path);
+            Some(blocking(move || terminals.begin_project_removal(&terminal_project)).await?)
+        } else {
+            None
+        };
         if let Some(sp_ref) = project_ref {
             app_process_state.stop_project(Path::new(&sp_ref.path));
             project_runtime

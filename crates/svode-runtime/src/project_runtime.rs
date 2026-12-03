@@ -349,6 +349,15 @@ impl ProjectRuntime {
         self.routines.close_all().await;
     }
 
+    /// Retain precisely the project chosen for a terminal, not overlapping Projects.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn hold_project(&self, project: &Path) -> Option<svode_agents::turns::TurnHold> {
+        let claims = self.claims.lock().unwrap();
+        let claim = claims.get(project)?;
+        claim.validate(project).ok()?;
+        Some(Arc::new(claim.clone()))
+    }
+
     /// Keep background work on a managed repository inside the lifetime of
     /// every served project that contains it or is contained by it.
     pub fn hold_repository(&self, repository: &Path) -> Option<svode_agents::turns::TurnHold> {

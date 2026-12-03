@@ -385,7 +385,7 @@ impl RoutineRunner for DesktopMcpHost {
                     .app
                     .state::<std::sync::Arc<crate::routines::RoutineStoreState>>(),
                 &self.app.state::<IndexState>(),
-                &self.app.state::<crate::terminal::TerminalManager>(),
+                &self.app.state::<svode_runtime::terminal::TerminalManager>(),
             )
             .await
             .map_err(Into::into)

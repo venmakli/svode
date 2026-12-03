@@ -1,11 +1,17 @@
 import { create } from "zustand";
+import * as m from "@/paraglide/messages.js";
 import type { AgentSession } from "@/platform/agent-sessions/agent-sessions-api";
 import {
   killTerminal,
+  listTerminals,
+  supportsLocalTerminalBinding,
   registerAgentTerminalSession,
   spawnTerminal,
 } from "@/features/terminal/api/terminal";
-import { clearTerminalOutput } from "@/features/terminal/lib/output-bus";
+import {
+  restorePanelOutput,
+  stopPanelOutput,
+} from "@/features/terminal/lib/panel-output";
 import { waitForPaneSize } from "@/features/terminal/lib/pane-size-handoff";
 import {
   createInvalidationGuard,
@@ -30,6 +36,8 @@ const MAX_PANEL_RATIO = 0.72;
 
 interface TerminalState {
   panelOpen: boolean;
+  projectPath: string | null;
+  switchProject: (projectPath: string | null) => Promise<void>;
   panelRatio: number;
   tabs: TerminalTab[];
   activeTabId: string | null;
@@ -74,7 +82,7 @@ function nextActiveTabId(
 }
 
 function disposeTerminalSession(ptyId: string, label: string): void {
-  clearTerminalOutput(ptyId);
+  stopPanelOutput(ptyId);
   killTerminal(ptyId).catch((error) => {
     console.warn(`Failed to kill ${label}:`, error);
   });
@@ -83,12 +91,118 @@ function disposeTerminalSession(ptyId: string, label: string): void {
 const terminalTabSyncInvalidation = createInvalidationGuard();
 const agentSessionSyncQueue = createLatestTaskQueue<void>();
 
+// Window presentation lifetime only; the host is the registry of terminals.
+let projectEpoch = 0;
+let projectLoading: Promise<void> | null = null;
+let projectListed = false;
+const loadingPtys = new Set<string>();
+
+function terminalError(error: unknown) {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object" && "message" in error)
+    return String(error.message);
+  return String(error ?? "Terminal operation failed");
+}
+
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   panelOpen: false,
+  projectPath: null,
   panelRatio: DEFAULT_PANEL_RATIO,
   tabs: [],
   activeTabId: null,
   focusRequest: null,
+
+  switchProject: (projectPath) => {
+    const sameProject = get().projectPath === projectPath;
+    if (sameProject && (projectLoading || projectListed || !projectPath))
+      return projectLoading ?? Promise.resolve();
+    const keepPanelOpen = sameProject && get().panelOpen;
+    const epoch = ++projectEpoch;
+    projectListed = false;
+    terminalTabSyncInvalidation.invalidate();
+    for (const tab of get().tabs) {
+      if (tab.ptyId) stopPanelOutput(tab.ptyId);
+    }
+    for (const id of loadingPtys) stopPanelOutput(id);
+    loadingPtys.clear();
+    set({
+      projectPath,
+      tabs: [],
+      activeTabId: null,
+      panelOpen: keepPanelOpen,
+      focusRequest: null,
+    });
+    if (!projectPath) {
+      projectLoading = null;
+      return Promise.resolve();
+    }
+
+    const load = async () => {
+      try {
+        const sessions = await listTerminals(projectPath);
+        if (projectEpoch !== epoch) return;
+        const tabs = await Promise.all(
+          sessions.map(async (session): Promise<TerminalTab> => {
+            loadingPtys.add(session.ptyId);
+            let status: TerminalTab["status"];
+            let error: string | null = null;
+            try {
+              const live = await restorePanelOutput(
+                session.ptyId,
+                () => get().markExited(session.ptyId),
+                (error) => get().markError(session.ptyId, terminalError(error)),
+              );
+              status = live ? "ready" : "exited";
+            } catch (cause) {
+              status = "error";
+              error = terminalError(cause);
+            } finally {
+              if (projectEpoch === epoch) loadingPtys.delete(session.ptyId);
+            }
+            return {
+              id: session.ptyId,
+              title: session.name,
+              cwd: session.cwd,
+              scope: session.spaceId === null ? "project" : "space",
+              scopeId: session.spaceId ?? projectPath,
+              ptyId: session.ptyId,
+              status,
+              error,
+              createdAt: session.createdAt,
+            };
+          }),
+        );
+        if (projectEpoch !== epoch) return;
+        projectListed = true;
+        set({ tabs, activeTabId: tabs[0]?.id ?? null });
+      } catch (error) {
+        if (projectEpoch !== epoch) return;
+        for (const id of loadingPtys) stopPanelOutput(id);
+        loadingPtys.clear();
+        const tabId = createRuntimeId();
+        set({
+          tabs: [
+            {
+              id: tabId,
+              title: m.terminal_title(),
+              cwd: projectPath,
+              scope: "project",
+              scopeId: projectPath,
+              ptyId: null,
+              status: "error",
+              error: terminalError(error),
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          activeTabId: tabId,
+        });
+      }
+    };
+    projectLoading = load().finally(() => {
+      if (projectEpoch === epoch) projectLoading = null;
+    });
+    return projectLoading;
+  },
 
   openPanel: () => set({ panelOpen: true }),
 
@@ -102,14 +216,36 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     }
 
     set({ panelOpen: true });
+    const epoch = projectEpoch;
+    await projectLoading;
+    if (projectEpoch !== epoch || !get().panelOpen) return;
     if (get().tabs.length === 0 && initialTarget) {
-      await createTab(initialTarget);
+      const projectPath = get().projectPath;
+      // A failed list is not proof of an empty runtime registry.
+      if (projectPath && !projectListed) {
+        await get().switchProject(projectPath);
+        if (
+          get().projectPath !== projectPath ||
+          !get().panelOpen ||
+          !projectListed
+        )
+          return;
+      }
+      if (get().tabs.length === 0) await createTab(initialTarget);
     }
   },
 
   setPanelRatio: (ratio) => set({ panelRatio: clampPanelRatio(ratio) }),
 
   createTab: async (target) => {
+    const projectPath = target.mcpProjectPath ?? target.path;
+    if (get().projectPath === null) {
+      await get().switchProject(projectPath);
+    }
+    if (get().projectPath !== projectPath) return;
+    const epoch = projectEpoch;
+    await projectLoading;
+    if (projectEpoch !== epoch || get().projectPath !== projectPath) return;
     const tabId = createRuntimeId();
     const tab = targetToShellTab(tabId, target, new Date().toISOString());
 
@@ -128,12 +264,43 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         PANE_SIZE_TIMEOUT_MS,
       );
       if (!get().tabs.some((item) => item.id === tabId)) return;
-      const session = await spawnTerminal(
-        target.path,
-        cols,
-        rows,
-        target.mcpProjectPath ?? target.path,
-      );
+      const session = await spawnTerminal(target.path, cols, rows, projectPath);
+      if (projectEpoch !== epoch) return; // A switch detaches accepted work.
+      if (!get().tabs.some((item) => item.id === tabId)) {
+        disposeTerminalSession(session.ptyId, "orphaned terminal session");
+        return;
+      }
+      loadingPtys.add(session.ptyId);
+      let live: boolean;
+      try {
+        live = await restorePanelOutput(
+          session.ptyId,
+          () => get().markExited(session.ptyId),
+          (error) => get().markError(session.ptyId, terminalError(error)),
+        );
+      } catch (error) {
+        if (projectEpoch !== epoch) return;
+        loadingPtys.delete(session.ptyId);
+        if (!get().tabs.some((item) => item.id === tabId)) {
+          disposeTerminalSession(session.ptyId, "orphaned terminal session");
+          return;
+        }
+        set((state) => ({
+          tabs: state.tabs.map((item) =>
+            item.id === tabId
+              ? {
+                  ...item,
+                  ptyId: session.ptyId,
+                  status: "error",
+                  error: terminalError(error),
+                }
+              : item,
+          ),
+        }));
+        return;
+      }
+      if (projectEpoch !== epoch) return;
+      loadingPtys.delete(session.ptyId);
       if (!get().tabs.some((item) => item.id === tabId)) {
         disposeTerminalSession(session.ptyId, "orphaned terminal session");
         return;
@@ -145,17 +312,15 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
                 ...item,
                 cwd: session.cwd,
                 ptyId: session.ptyId,
-                status: "ready",
+                status: live ? "ready" : "exited",
                 error: null,
               }
             : item,
         ),
       }));
     } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : String(error ?? "Terminal spawn failed");
+      if (projectEpoch !== epoch) return;
+      const message = terminalError(error);
       set((state) => ({
         tabs: state.tabs.map((item) =>
           item.id === tabId
@@ -199,6 +364,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   syncAgentSessionTabs: (sessions) => {
+    if (!supportsLocalTerminalBinding(get().projectPath))
+      return Promise.resolve();
     const syncToken = terminalTabSyncInvalidation.capture();
     return agentSessionSyncQueue.run(async () => {
       if (!terminalTabSyncInvalidation.isCurrent(syncToken)) return;

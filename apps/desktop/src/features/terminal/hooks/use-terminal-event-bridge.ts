@@ -4,6 +4,7 @@ import {
   onTerminalExit,
   onTerminalOutput,
 } from "@/features/terminal/api/terminal";
+import { receivePanelOutput } from "@/features/terminal/lib/panel-output";
 import { publishTerminalOutput } from "@/features/terminal/lib/output-bus";
 import { useTerminalStore } from "@/features/terminal/hooks/use-terminal-store";
 
@@ -24,7 +25,8 @@ export function useTerminalEventBridge() {
     }
 
     void onTerminalOutput((event) => {
-      publishTerminalOutput(event.ptyId, event.data);
+      if (event.position != null) receivePanelOutput(event);
+      else publishTerminalOutput(event.ptyId, event.data);
     })
       .then(addUnlistener)
       .catch((error) => {

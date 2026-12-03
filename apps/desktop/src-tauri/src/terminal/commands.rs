@@ -1,20 +1,28 @@
 use tauri::ipc::Invoke;
-use tauri::{AppHandle, Manager, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State, Window};
 
-use super::{TerminalManager, TerminalResourcePath, TerminalSession};
 use crate::commands::ordered;
 use crate::error::AppError;
 use svode_core::agent_adapters::AgentId;
+use svode_runtime::terminal::{TerminalManager, TerminalResourcePath, TerminalSession};
 
 #[tauri::command]
-pub async fn terminal_spawn(
+pub async fn managed_terminal_spawn(
     app: AppHandle,
+    window: Window,
     manager: State<'_, TerminalManager>,
     cwd: String,
     mcp_project_path: Option<String>,
     cols: u16,
     rows: u16,
 ) -> Result<TerminalSession, AppError> {
+    if app
+        .state::<crate::runtime::remote::RemoteRoutes>()
+        .window(window.label())
+        .is_some_and(|route| route.is_external())
+    {
+        return Err(AppError::RuntimeCapabilityUnavailable);
+    }
     let path = mcp_project_path
         .as_deref()
         .filter(|value| !value.trim().is_empty())
@@ -22,46 +30,56 @@ pub async fn terminal_spawn(
         .trim();
     let claim = crate::project_runtime::claim_workdir(&app, std::path::Path::new(path)).await?;
     let manager = manager.inner().clone();
-    crate::commands::blocking(move || manager.spawn(app, cwd, mcp_project_path, cols, rows, claim))
-        .await
+    crate::commands::blocking(move || {
+        manager.spawn(
+            super::delivery(&app),
+            cwd,
+            mcp_project_path,
+            cols,
+            rows,
+            crate::project_runtime::turn_hold(claim),
+        )
+    })
+    .await
 }
 
 /// The command that [`crate::commands::ordered`] dispatches itself.
-pub(crate) const TERMINAL_WRITE: &str = "terminal_write";
+pub(crate) const MANAGED_TERMINAL_WRITE: &str = "managed_terminal_write";
 
-/// `terminal_write`, dispatched by [`crate::commands::ordered`]: the window
+/// `managed_terminal_write`, dispatched by [`crate::commands::ordered`]: the window
 /// sends terminal input without waiting for each call, so the input is queued
 /// on the main thread in call order and the call is answered once the PTY
 /// takes it (DF-365 R2). Its name, arguments, result and errors are those of
 /// the former `#[tauri::command]`.
-pub(crate) fn terminal_write<R: Runtime>(invoke: Invoke<R>) {
-    ordered::answer(invoke, TERMINAL_WRITE, |call| {
+pub(crate) fn managed_terminal_write<R: Runtime>(invoke: Invoke<R>) {
+    ordered::answer(invoke, MANAGED_TERMINAL_WRITE, |call| {
         let pty_id: String = call.arg("ptyId")?;
         let data: String = call.arg("data")?;
-        Ok(call
-            .webview()
-            .state::<TerminalManager>()
-            .write_queued(&pty_id, data)?)
+        let manager = call.webview().state::<TerminalManager>();
+        require_managed(&manager, &pty_id)?;
+        Ok(manager.write_queued(&pty_id, data)?)
     });
 }
 
 #[tauri::command]
-pub fn terminal_resize(
+pub fn managed_terminal_resize(
     manager: State<'_, TerminalManager>,
     pty_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), AppError> {
+    require_managed(&manager, &pty_id)?;
     manager.resize(&pty_id, cols, rows)
 }
 
 /// Stops the terminal off the main thread: the stop waits for its process
 /// and records its outcome (DF-365 R2).
 #[tauri::command]
-pub async fn terminal_kill(
+pub async fn managed_terminal_kill(
     manager: State<'_, TerminalManager>,
     pty_id: String,
 ) -> Result<(), AppError> {
+    require_managed(&manager, &pty_id)?;
     let manager = manager.inner().clone();
     tokio::task::spawn_blocking(move || manager.kill(&pty_id))
         .await
@@ -69,27 +87,22 @@ pub async fn terminal_kill(
 }
 
 #[tauri::command]
-pub fn terminal_list(
-    manager: State<'_, TerminalManager>,
-) -> Result<Vec<TerminalSession>, AppError> {
-    manager.list()
-}
-
-#[tauri::command]
-pub fn terminal_prepare_paths(
+pub fn managed_terminal_prepare_paths(
     manager: State<'_, TerminalManager>,
     pty_id: String,
     paths: Vec<String>,
 ) -> Result<String, AppError> {
+    require_managed(&manager, &pty_id)?;
     manager.prepare_paths(&pty_id, paths)
 }
 
 #[tauri::command]
-pub fn terminal_prepare_resource_paths(
+pub fn managed_terminal_prepare_resource_paths(
     manager: State<'_, TerminalManager>,
     pty_id: String,
     resources: Vec<TerminalResourcePath>,
 ) -> Result<String, AppError> {
+    require_managed(&manager, &pty_id)?;
     manager.prepare_resource_paths(&pty_id, resources)
 }
 
@@ -113,4 +126,13 @@ pub fn terminal_register_agent_session(
         shell_cwd,
         created_at,
     )
+}
+
+// Temporary compatibility for managed Agent Sessions/sign-in only.
+fn require_managed(manager: &TerminalManager, id: &str) -> Result<(), AppError> {
+    if manager.is_panel(id) {
+        Err(AppError::RuntimeCapabilityUnavailable)
+    } else {
+        Ok(())
+    }
 }

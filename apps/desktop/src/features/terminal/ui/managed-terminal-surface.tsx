@@ -4,7 +4,7 @@ import {
   killTerminal,
   onTerminalError,
   onTerminalExit,
-  spawnTerminal,
+  spawnManagedTerminal,
 } from "@/features/terminal/api/terminal";
 import { useTerminalPaneRuntime } from "@/features/terminal/hooks/use-terminal-pane-runtime";
 import { clearTerminalOutput } from "@/features/terminal/lib/output-bus";
@@ -85,7 +85,7 @@ export function spawnManagedTerminalSurface(
   cwd: string,
   mcpProjectPath?: string | null,
 ) {
-  return spawnTerminal(
+  return spawnManagedTerminal(
     cwd,
     DEFAULT_MANAGED_TERMINAL_COLS,
     DEFAULT_MANAGED_TERMINAL_ROWS,

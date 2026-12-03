@@ -101,6 +101,8 @@ impl ClientPlacement {
                 .expect("Navigation has a complete channel binding"),
             svode_runtime::personal_view::Operation::bind_channel(host.clone())
                 .expect("Personal view query has a complete channel binding"),
+            svode_runtime::terminal::Operation::bind_channel(host.clone())
+                .expect("Terminals have a complete channel binding"),
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
@@ -972,5 +974,65 @@ fn host_target_exists(path: &Path) -> Result<bool, AppError> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+impl svode_runtime::terminal::TerminalPlacement for ClientPlacement {
+    fn terminal_manager(&self) -> &svode_runtime::terminal::TerminalManager {
+        self.placement.terminals()
+    }
+
+    fn terminal_host(&self) -> svode_runtime::terminal::TerminalHost {
+        let git = self.placement.git_service().clone();
+        svode_runtime::terminal::TerminalHost {
+            finished: Arc::new(move |id, hold| git.observe_terminal_holding(id, None, hold)),
+            ..Default::default()
+        }
+    }
+
+    fn terminal_identity(&self) -> &RuntimeHost {
+        self.placement.identity()
+    }
+
+    async fn terminal_hold(
+        &self,
+        project: &str,
+    ) -> Result<
+        (
+            Option<TurnHold>,
+            Option<svode_runtime::lifecycle::WorkLease>,
+        ),
+        AppError,
+    > {
+        let placement = self.placement.clone();
+        let lifecycle = self.lifecycle.clone();
+        let project = PathBuf::from(project);
+        tokio::task::spawn_blocking(move || {
+            let project = project.canonicalize()?;
+            let claim = placement
+                .projects()
+                .hold_project(&project)
+                .ok_or_else(outside_project)?;
+            let entry = svode_core::project::registry::find_by_path(
+                placement.identity().config_dir(),
+                &project,
+            )?;
+            let address = placement.identity().local_project_address(entry.id);
+            let work = lifecycle
+                .admit(Work::Operation {
+                    operation: "terminal".into(),
+                    address: svode_runtime::channel::RequestAddress::Project { project: address },
+                })
+                .map_err(|_| {
+                    AppError::General("The runtime is stopping or the project is retiring".into())
+                })?;
+            Ok((Some(claim), Some(work)))
+        })
+        .await
+        .map_err(|error| AppError::General(error.to_string()))?
+    }
+
+    fn allows_device_paths(&self) -> bool {
+        self.removal_access.is_none()
     }
 }
