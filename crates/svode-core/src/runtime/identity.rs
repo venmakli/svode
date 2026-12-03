@@ -46,6 +46,23 @@ pub struct ParticipantProfile {
     pub email: String,
 }
 
+/// Revision belongs to the persisted participant profile, not to a device or
+/// runtime instance. A nil revision describes a pre-revision confirmed profile.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProfileSnapshot {
+    pub participant_id: Uuid,
+    pub profile: Option<ParticipantProfile>,
+    pub revision: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProfileMutation {
+    Saved { canonical: ProfileSnapshot },
+    Conflict { canonical: ProfileSnapshot },
+}
+
 #[derive(Debug)]
 pub struct RuntimeIdentity {
     pub machine: MachineIdentity,
@@ -61,7 +78,7 @@ pub enum IdentityError {
     Io(#[from] io::Error),
     #[error("The local runtime identity is unreadable: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("Another Svode process is initializing the local runtime identity")]
+    #[error("Another Svode process is updating the local runtime identity")]
     Busy,
     #[error("The active runtime identity has changed")]
     Changed,
@@ -86,6 +103,27 @@ struct StoredIdentity {
     owner_desktop_devices: BTreeMap<Uuid, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_profile: Option<ParticipantProfile>,
+    #[serde(default)]
+    owner_profile_revision: Uuid,
+}
+
+impl StoredIdentity {
+    fn profile_snapshot(&self) -> ProfileSnapshot {
+        ProfileSnapshot {
+            participant_id: self.owner_id,
+            profile: self.owner_profile.clone(),
+            revision: self.owner_profile_revision,
+        }
+    }
+
+    fn require_owner_device(&self, caller: CallerIdentity) -> Result<(), IdentityError> {
+        if self.owner_id != caller.participant_id
+            || !self.owner_desktop_devices.contains_key(&caller.device_id)
+        {
+            return Err(IdentityError::UnregisteredDevice);
+        }
+        Ok(())
+    }
 }
 
 struct PlatformIdentity {
@@ -172,34 +210,70 @@ impl RuntimeIdentity {
         caller: CallerIdentity,
         profile: ParticipantProfile,
     ) -> Result<ParticipantProfile, IdentityError> {
-        let profile = ParticipantProfile {
-            name: profile.name.trim().to_owned(),
-            email: profile.email.trim().to_owned(),
-        };
-        let valid_email = valid_label(&profile.email)
-            && !profile.email.contains(char::is_whitespace)
-            && profile.email.split_once('@').is_some_and(|(user, domain)| {
-                !user.is_empty() && !domain.is_empty() && !domain.contains('@')
-            });
-        if !valid_label(&profile.name) || !valid_email {
-            return Err(IdentityError::InvalidProfile);
-        }
+        let profile = normalize_profile(profile)?;
         let _lock = lock(config_dir)?;
         let (file, mut stored) = self.read_current(config_dir)?;
-        if stored.owner_id != caller.participant_id
-            || !stored.owner_desktop_devices.contains_key(&caller.device_id)
-        {
-            return Err(IdentityError::UnregisteredDevice);
-        }
+        stored.require_owner_device(caller)?;
         match stored.owner_profile {
             Some(saved) if saved == profile => Ok(saved),
             Some(_) => Err(IdentityError::ProfileAlreadyConfirmed),
             None => {
                 stored.owner_profile = Some(profile.clone());
+                stored.owner_profile_revision = Uuid::new_v4();
                 persist(config_dir, &file, &stored)?;
                 Ok(profile)
             }
         }
+    }
+
+    /// Read the live profile for a registered owner device, never its stale handshake.
+    pub fn read_owner_profile(
+        &self,
+        config_dir: &Path,
+        caller: CallerIdentity,
+    ) -> Result<ProfileSnapshot, IdentityError> {
+        let (_, stored) = self.read_current(config_dir)?;
+        stored.require_owner_device(caller)?;
+        Ok(stored.profile_snapshot())
+    }
+
+    /// Read the owner profile for newly admitted managed host work. Local Git
+    /// config consumers do not call this method.
+    pub fn managed_owner_profile(
+        &self,
+        config_dir: &Path,
+    ) -> Result<ProfileSnapshot, IdentityError> {
+        let (_, stored) = self.read_current(config_dir)?;
+        Ok(stored.profile_snapshot())
+    }
+
+    /// Edit only a confirmed profile, with optimistic concurrency checked
+    /// under the same interprocess lock as initial confirmation. IDs and
+    /// device registrations remain untouched.
+    pub fn update_owner_profile(
+        &self,
+        config_dir: &Path,
+        caller: CallerIdentity,
+        expected_revision: Uuid,
+        profile: ParticipantProfile,
+    ) -> Result<ProfileMutation, IdentityError> {
+        let profile = normalize_profile(profile)?;
+        let _lock = lock(config_dir)?;
+        let (file, mut stored) = self.read_current(config_dir)?;
+        stored.require_owner_device(caller)?;
+        if stored.owner_profile.is_none() || stored.owner_profile_revision != expected_revision {
+            return Ok(ProfileMutation::Conflict {
+                canonical: stored.profile_snapshot(),
+            });
+        }
+        if stored.owner_profile.as_ref() != Some(&profile) {
+            stored.owner_profile = Some(profile);
+            stored.owner_profile_revision = Uuid::new_v4();
+            persist(config_dir, &file, &stored)?;
+        }
+        Ok(ProfileMutation::Saved {
+            canonical: stored.profile_snapshot(),
+        })
     }
 
     fn read_current(&self, config_dir: &Path) -> Result<(PathBuf, StoredIdentity), IdentityError> {
@@ -237,6 +311,7 @@ impl RuntimeIdentity {
                     device_id: Uuid::new_v4(),
                     owner_desktop_devices: BTreeMap::new(),
                     owner_profile: None,
+                    owner_profile_revision: Uuid::nil(),
                 };
                 persist(config_dir, &file, &stored)?;
                 stored
@@ -263,6 +338,22 @@ fn binding(platform: &PlatformIdentity) -> String {
     fingerprint.update(platform.machine.as_bytes());
     fingerprint.update(&platform.account);
     format!("{:x}", fingerprint.finalize())
+}
+
+fn normalize_profile(profile: ParticipantProfile) -> Result<ParticipantProfile, IdentityError> {
+    let profile = ParticipantProfile {
+        name: profile.name.trim().to_owned(),
+        email: profile.email.trim().to_owned(),
+    };
+    let valid_email = valid_label(&profile.email)
+        && !profile.email.contains(char::is_whitespace)
+        && profile.email.split_once('@').is_some_and(|(user, domain)| {
+            !user.is_empty() && !domain.is_empty() && !domain.contains('@')
+        });
+    if !valid_label(&profile.name) || !valid_email {
+        return Err(IdentityError::InvalidProfile);
+    }
+    Ok(profile)
 }
 
 fn valid_label(value: &str) -> bool {
@@ -381,6 +472,101 @@ mod tests {
             Err(IdentityError::Changed)
         ));
         assert_eq!(fs::read(path.join(IDENTITY_FILE)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn profile_edits_are_revisioned_owner_only_and_survive_restart() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path();
+        let host = RuntimeIdentity::load_on(path, platform(1, 1, "host")).unwrap();
+        let register = || {
+            host.register_owner_device(
+                path,
+                DeviceIdentity {
+                    id: Uuid::new_v4(),
+                    name: "Desktop".into(),
+                },
+            )
+            .unwrap()
+            .0
+        };
+        let first = register();
+        let second = register();
+        let initial = ParticipantProfile {
+            name: "Initial".into(),
+            email: "owner@example.test".into(),
+        };
+        let new = ParticipantProfile {
+            name: "Updated".into(),
+            email: "new@example.test".into(),
+        };
+        let unconfirmed = host.read_owner_profile(path, first).unwrap();
+        assert!(matches!(
+            host.update_owner_profile(path, first, unconfirmed.revision, new.clone())
+                .unwrap(),
+            ProfileMutation::Conflict { .. }
+        ));
+        host.confirm_owner_profile(path, first, initial.clone())
+            .unwrap();
+        // Simulate a durable profile written by a pre-revision runtime.
+        let file = path.join(IDENTITY_FILE);
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("ownerProfileRevision");
+        fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let baseline = host.read_owner_profile(path, first).unwrap();
+        assert_eq!(baseline.revision, Uuid::nil());
+        assert_eq!(baseline, host.read_owner_profile(path, second).unwrap());
+        assert_eq!(baseline.profile, Some(initial.clone()));
+        let config_before = fs::read(&file).unwrap();
+        assert!(matches!(
+            host.update_owner_profile(path, host.owner(), baseline.revision, new.clone()),
+            Err(IdentityError::UnregisteredDevice)
+        ));
+        assert!(matches!(
+            host.update_owner_profile(
+                path,
+                first,
+                baseline.revision,
+                ParticipantProfile {
+                    name: "Invalid\nName".into(),
+                    email: "bad".into()
+                }
+            ),
+            Err(IdentityError::InvalidProfile)
+        ));
+        assert_eq!(fs::read(&file).unwrap(), config_before);
+        let ProfileMutation::Saved { canonical } = host
+            .update_owner_profile(path, first, baseline.revision, new.clone())
+            .unwrap()
+        else {
+            panic!("expected edit")
+        };
+        assert_ne!(canonical.revision, baseline.revision);
+        assert_eq!(canonical.participant_id, first.participant_id);
+        assert_eq!(canonical.profile, Some(new.clone()));
+        assert_eq!(host.read_owner_profile(path, second).unwrap(), canonical);
+        assert_eq!(
+            host.update_owner_profile(path, second, baseline.revision, initial.clone())
+                .unwrap(),
+            ProfileMutation::Conflict {
+                canonical: canonical.clone()
+            }
+        );
+        assert!(matches!(
+            host.confirm_owner_profile(path, second, initial),
+            Err(IdentityError::ProfileAlreadyConfirmed)
+        ));
+        let restarted = RuntimeIdentity::load_on(path, platform(1, 1, "host")).unwrap();
+        assert_eq!(restarted.owner(), host.owner());
+        assert_eq!(restarted.managed_owner_profile(path).unwrap(), canonical);
+        assert_eq!(
+            restarted.read_owner_profile(path, second).unwrap(),
+            canonical
+        );
     }
 
     #[test]

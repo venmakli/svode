@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use svode_core::page::{PageSourceError, ResolvedSpaceTarget, resolve_space_target};
 use svode_core::project::registry::{self, ProjectRegistry, RegistryEntry, RegistryError};
-use svode_core::runtime::identity::{IdentityError, RuntimeIdentity};
+use svode_core::runtime::identity::{IdentityError, ProfileSnapshot, RuntimeIdentity};
 use uuid::Uuid;
 
 use crate::outcomes::OperationOutcomes;
@@ -49,6 +49,21 @@ impl RuntimeHost {
 
     pub fn embedded_connection(&self) -> Connection {
         Connection::authenticated(Projection::Interface, self.identity.owner())
+    }
+
+    /// Current profile source at admission; the version owner must snapshot it
+    /// at the start of managed work (never re-read it during a later commit).
+    pub fn caller_author_profile(
+        &self,
+        connection: &Connection,
+    ) -> Result<Option<ProfileSnapshot>, IdentityError> {
+        match connection.author_source() {
+            crate::AuthorSource::GitConfig => Ok(None),
+            crate::AuthorSource::ParticipantProfile => self
+                .identity
+                .read_owner_profile(self.config_dir(), connection.identity())
+                .map(Some),
+        }
     }
 
     pub fn config_dir(&self) -> &Path {

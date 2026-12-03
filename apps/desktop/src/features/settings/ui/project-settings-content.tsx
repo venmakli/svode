@@ -24,9 +24,11 @@ import { SpaceConfigAlerts } from "./space-config-alerts";
 export function ProjectSettingsContent({
   destination,
   registerLeaveGuard,
+  onEditMachineProfile,
 }: {
   destination: { section: ProjectSettingsSection; spacePath: string };
   registerLeaveGuard: (guard: SettingsLeaveGuard) => () => void;
+  onEditMachineProfile?: (machineId: string) => void;
 }) {
   const open = true;
   const { activeRootPath, activeRootName, activeRootIcon, spaces } = useSpace();
@@ -112,7 +114,12 @@ export function ProjectSettingsContent({
         />
       )}
 
-      {section === "git" && <ProjectGitSection {...owners} />}
+      {section === "git" && (
+        <ProjectGitSection
+          {...owners}
+          onEditMachineProfile={onEditMachineProfile}
+        />
+      )}
 
       {section === "storage" && !blocked && (
         <ProjectStorageSection

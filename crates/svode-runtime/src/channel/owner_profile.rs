@@ -5,10 +5,10 @@ use serde_json::Value;
 use svode_core::runtime::identity::{CallerIdentity, IdentityError, ParticipantProfile};
 
 use crate::identity::RuntimeHost;
-use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
+use crate::registry::{ChannelReply, Invocation, decode_parameters};
 use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
 
-use super::{CONFIRM_OWNER_PROFILE, ResolvedAddress};
+use super::{CONFIRM_OWNER_PROFILE, READ_OWNER_PROFILE, ResolvedAddress, UPDATE_OWNER_PROFILE};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,13 +16,29 @@ struct ConfirmProfile {
     profile: ParticipantProfile,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateProfile {
+    expected_revision: uuid::Uuid,
+    profile: ParticipantProfile,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadProfile {}
+
 impl ChannelRegistry {
     /// Bind only for a connection whose owner device was registered at handshake.
     pub fn with_owner_profile(mut self, runtime: Arc<RuntimeHost>, caller: CallerIdentity) -> Self {
         self.push(ChannelCapability {
             capability: Capability::OwnerIdentity,
-            select: |name| (name == CONFIRM_OWNER_PROFILE).then_some((Scope::Host, Kind::Change)),
-            dispatch: Box::new(move |_, invocation| {
+            select: |name| match name {
+                CONFIRM_OWNER_PROFILE | UPDATE_OWNER_PROFILE => Some((Scope::Host, Kind::Change)),
+                READ_OWNER_PROFILE => Some((Scope::Host, Kind::Read)),
+                _ => None,
+            },
+            dispatch: Box::new(move |name, invocation| {
+                let name = name.to_owned();
                 let runtime = runtime.clone();
                 Box::pin(async move {
                     let Invocation::Channel {
@@ -32,19 +48,53 @@ impl ChannelRegistry {
                     else {
                         return Err(RuntimeError::AddressDenied);
                     };
-                    let ConfirmProfile { profile } = decode_parameters(Value::Object(params))?;
-                    let confirmed = tokio::task::spawn_blocking(move || {
-                        runtime.identity().confirm_owner_profile(
-                            runtime.config_dir(),
-                            caller,
-                            profile,
-                        )
+                    let encoded = tokio::task::spawn_blocking(move || {
+                        let identity = runtime.identity();
+                        let config = runtime.config_dir();
+                        let params = Value::Object(params);
+                        let result = match name.as_str() {
+                            CONFIRM_OWNER_PROFILE => {
+                                let ConfirmProfile { profile } = decode_parameters(params)?;
+                                serde_json::to_string(
+                                    &identity
+                                        .confirm_owner_profile(config, caller, profile)
+                                        .map_err(profile_error)?,
+                                )
+                            }
+                            READ_OWNER_PROFILE => {
+                                let ReadProfile {} = decode_parameters(params)?;
+                                serde_json::to_string(
+                                    &identity
+                                        .read_owner_profile(config, caller)
+                                        .map_err(profile_error)?,
+                                )
+                            }
+                            UPDATE_OWNER_PROFILE => {
+                                let UpdateProfile {
+                                    expected_revision,
+                                    profile,
+                                } = decode_parameters(params)?;
+                                serde_json::to_string(
+                                    &identity
+                                        .update_owner_profile(
+                                            config,
+                                            caller,
+                                            expected_revision,
+                                            profile,
+                                        )
+                                        .map_err(profile_error)?,
+                                )
+                            }
+                            _ => unreachable!("only selected operations are dispatched"),
+                        };
+                        result.map_err(|error| RuntimeError::ResponseEncoding {
+                            message: error.to_string(),
+                        })
                     })
                     .await
-                    .map_err(|_| RuntimeError::RuntimeUnavailable)?
-                    .map_err(profile_error)?;
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)??;
                     Ok(ChannelReply {
-                        encoded: encode_result(confirmed, true).await?,
+                        encoded,
                         stop: None,
                     })
                 })

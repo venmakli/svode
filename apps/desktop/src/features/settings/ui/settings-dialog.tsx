@@ -122,6 +122,7 @@ export function SettingsDialog({
                 section={appSection}
                 projectPath={activeRootPath ?? undefined}
                 machineId={destination.machineId}
+                focusProfile={destination.focusProfile}
               />
             </SettingsPage>
           ) : validProjectTarget ? (
@@ -134,6 +135,14 @@ export function SettingsDialog({
               <ProjectSettingsContent
                 key={activeRootPath}
                 destination={destination}
+                onEditMachineProfile={(machineId) =>
+                  navigate({
+                    scope: "app",
+                    section: "machines",
+                    machineId,
+                    focusProfile: true,
+                  })
+                }
                 registerLeaveGuard={registerLeaveGuard}
               />
             </SettingsPage>

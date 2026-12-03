@@ -141,9 +141,9 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
     } else {
         None
     };
-    let registered_connection = registered
-        .as_ref()
-        .map(|(caller, _)| Connection::authenticated(connection.projection(), *caller));
+    let registered_connection = registered.as_ref().map(|(caller, _)| {
+        Connection::authenticated_owner_device(connection.projection(), *caller)
+    });
     let connection = registered_connection.as_ref().unwrap_or(connection);
 
     tracing::debug!(

@@ -61,10 +61,19 @@ pub enum Projection {
     Agent,
 }
 
+/// The accepting host, not request parameters, establishes the author source.
+/// Local Desktop and local service calls retain Git config precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorSource {
+    GitConfig,
+    ParticipantProfile,
+}
+
 /// Created by the accepting host from the caller it authenticated.
 pub struct Connection {
     projection: Projection,
     identity: CallerIdentity,
+    author_source: AuthorSource,
 }
 
 impl Connection {
@@ -73,7 +82,23 @@ impl Connection {
         Self {
             projection,
             identity,
+            author_source: AuthorSource::GitConfig,
         }
+    }
+
+    pub(crate) fn authenticated_owner_device(
+        projection: Projection,
+        identity: CallerIdentity,
+    ) -> Self {
+        Self {
+            projection,
+            identity,
+            author_source: AuthorSource::ParticipantProfile,
+        }
+    }
+
+    pub fn author_source(&self) -> AuthorSource {
+        self.author_source
     }
 
     pub fn projection(&self) -> Projection {

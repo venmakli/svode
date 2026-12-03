@@ -11,6 +11,13 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  useProjectConnection,
+  projectRuntimeAvailable,
+} from "@/features/runtime-connection/connection";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { useMachineProfile } from "../hooks/use-machine-profile";
+import { RemoteAuthorSection } from "./participant-profile";
 import type { SpaceInfo } from "@/features/space";
 import type { ProjectSpaceGitTypeMap } from "../hooks/use-project-space-git-types";
 import {
@@ -34,6 +41,7 @@ export function ProjectGitSection({
   spaces,
   gitTypes,
   reveal,
+  onEditMachineProfile,
 }: {
   projectPath: string;
   projectName: string;
@@ -41,11 +49,41 @@ export function ProjectGitSection({
   spaces: SpaceInfo[];
   gitTypes: ProjectSpaceGitTypeMap;
   reveal: SettingsOwnerReveal;
+  onEditMachineProfile?: (machineId: string) => void;
 }) {
   const blocks = useSettingsOwnerBlocks(reveal);
+  const remote = isRemoteCopyKey(projectPath);
+  const { status, epoch, pending } = useProjectConnection(
+    remote ? projectPath : null,
+  );
+  const machineId = status?.machineId;
+  const online = projectRuntimeAvailable(status);
+  const profile = useMachineProfile(
+    machineId ?? "",
+    Boolean(machineId && online),
+    epoch,
+  );
+  const remoteAuthor = remote ? (
+    <RemoteAuthorSection
+      machineName={status?.machineName ?? m.runtime_connection_remote_machine()}
+      profile={online ? profile : null}
+      connectionPending={pending}
+      connectionError={
+        !online && !pending
+          ? m.runtime_error_connection_unavailable()
+          : undefined
+      }
+      onEdit={
+        machineId && onEditMachineProfile
+          ? () => onEditMachineProfile(machineId)
+          : undefined
+      }
+    />
+  ) : undefined;
   return (
     <>
       <GitOwner
+        remoteAuthor={remoteAuthor}
         projectPath={projectPath}
         projectName={projectName}
         spacePath={projectPath}
@@ -109,6 +147,7 @@ export function ProjectGitSection({
         return (
           <GitOwner
             key={space.path}
+            remoteAuthor={remoteAuthor}
             projectPath={projectPath}
             projectName={projectName}
             spacePath={space.path}
@@ -148,6 +187,7 @@ function GitOwner({
   spaces,
   open,
   block,
+  remoteAuthor,
 }: {
   projectPath: string;
   projectName: string;
@@ -156,6 +196,7 @@ function GitOwner({
   spaces: SpaceInfo[];
   open: boolean;
   block: (content: ReactNode, summary: ReactNode) => ReactNode;
+  remoteAuthor?: ReactNode;
 }) {
   const git = useSpaceSettingsGit({
     open: true,
@@ -164,7 +205,11 @@ function GitOwner({
     isRoot,
     spaces,
   });
-  const identity = useSpaceSettingsIdentity({ open, spacePath, isRoot });
+  const identity = useSpaceSettingsIdentity({
+    open: open && !remoteAuthor,
+    spacePath,
+    isRoot,
+  });
   return (
     <>
       {block(
@@ -174,6 +219,7 @@ function GitOwner({
           projectName={projectName}
           git={git}
           identity={identity}
+          remoteAuthor={remoteAuthor}
         />,
         <SpaceGitSummary repositoryPath={spacePath} git={git} />,
       )}

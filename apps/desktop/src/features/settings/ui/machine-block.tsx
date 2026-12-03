@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Monitor, Server } from "lucide-react";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
@@ -15,8 +15,11 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { connectionLabel } from "@/features/runtime-connection/connection";
+import { MachineProfileSection } from "./participant-profile";
+import { useMachineProfile } from "../hooks/use-machine-profile";
 import { useMachineStatus } from "../hooks/use-machine-status";
 import { useSavedMachineActions } from "../hooks/use-machine-actions";
+import type { SettingsLeaveGuard } from "../model/settings-destination";
 import { machineModeSummary } from "../model/machine-facts";
 import type {
   LifecycleStatusDto,
@@ -35,6 +38,8 @@ import { LocalMachineStopDialog } from "./local-machine-stop-dialog";
 export function MachineBlock({
   machine,
   focused,
+  focusProfile,
+  registerProfileGuard,
   catalogRevision,
   onConnect,
   onEditAddress,
@@ -44,6 +49,8 @@ export function MachineBlock({
 }: {
   machine: SshSavedMachine | null;
   focused?: boolean;
+  focusProfile?: boolean;
+  registerProfileGuard?: (guard: SettingsLeaveGuard) => () => void;
   catalogRevision: number;
   onConnect: (machine: SshSavedMachine) => void;
   onEditAddress: (machine: SshSavedMachine) => void;
@@ -55,13 +62,22 @@ export function MachineBlock({
   const heading = useRef<HTMLElement | null>(null);
   const status = useMachineStatus(machine?.machine.id, catalogRevision);
   const { report, pending, error, refresh } = status;
+  const profile = useMachineProfile(
+    machine?.machine.id ?? "",
+    Boolean(machine && open),
+    `${catalogRevision}:${report?.phase ?? "checking"}`,
+  );
+  useLayoutEffect(
+    () => registerProfileGuard?.(() => !profile.saving),
+    [registerProfileGuard, profile.saving],
+  );
   const [localStop, setLocalStop] = useState<LifecycleStatusDto | null>(null);
   useEffect(() => {
-    if (focused) {
+    if (focused && !focusProfile) {
       heading.current?.scrollIntoView?.({ block: "nearest" });
       heading.current?.focus();
     }
-  }, [focused]);
+  }, [focused, focusProfile]);
   const title = machine?.machine.name ?? m.settings_machines_this_computer();
   const phase = pending
     ? m.settings_machines_checking_status()
@@ -85,7 +101,12 @@ export function MachineBlock({
         </Badge>
       }
       summary={report ? machineModeSummary(report) : undefined}
-      collapsible={{ open, onOpenChange: setOpen }}
+      collapsible={{
+        open,
+        onOpenChange: (next) => {
+          if (!profile.saving) setOpen(next);
+        },
+      }}
       headingRef={(node) => {
         heading.current = node;
       }}
@@ -209,6 +230,9 @@ export function MachineBlock({
           </SettingsRow>
         )}
       </SettingsGroup>
+      {machine && (
+        <MachineProfileSection profile={profile} focused={focusProfile} />
+      )}
       {machine && (
         <SavedMachineConnection
           machine={machine}

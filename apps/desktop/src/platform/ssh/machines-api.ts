@@ -1,6 +1,10 @@
 import { invokeCommand } from "@/platform/native/invoke";
 import type { ProjectConnectionPhase } from "@/platform/runtime/connection";
-import type { SshActiveWorkDto, SshHostInspectionDto } from "./inspection-api";
+import type {
+  SshActiveWorkDto,
+  SshHostInspectionDto,
+  SshParticipantProfile,
+} from "./inspection-api";
 
 export type RuntimeMode = "on_demand" | "permanent";
 export type MachineIntent = "status" | "stop" | "mode";
@@ -74,4 +78,33 @@ export function forgetMachine(machineId: string) {
 
 export function stopLocalMachine(confirmation: string) {
   return invokeCommand<StopOutcomeDto>("local_machine_stop", { confirmation });
+}
+
+export type ProfileSnapshot = {
+  participantId: string;
+  profile: SshParticipantProfile | null;
+  revision: string;
+};
+export type ProfileMutation = {
+  status: "saved" | "conflict";
+  canonical: ProfileSnapshot;
+};
+
+export function readOwnerProfile(machineId: string) {
+  return invokeCommand<ProfileSnapshot>("ssh_read_owner_profile", {
+    machineId,
+  });
+}
+
+export function updateOwnerProfile(
+  machineId: string,
+  expected: ProfileSnapshot,
+  profile: SshParticipantProfile,
+) {
+  return invokeCommand<ProfileMutation>("ssh_update_owner_profile", {
+    machineId,
+    participantId: expected.participantId,
+    expectedRevision: expected.revision,
+    profile,
+  });
 }

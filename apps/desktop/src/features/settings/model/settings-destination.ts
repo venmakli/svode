@@ -7,7 +7,12 @@ export type ProjectSettingsSection =
   | "storage";
 
 export type SettingsDestination =
-  | { scope: "app"; section: AppSettingsSection; machineId?: string }
+  | {
+      scope: "app";
+      section: AppSettingsSection;
+      machineId?: string;
+      focusProfile?: boolean;
+    }
   | { scope: "project"; section: ProjectSettingsSection; spacePath: string };
 
 export type SettingsLeaveGuard = () => boolean;

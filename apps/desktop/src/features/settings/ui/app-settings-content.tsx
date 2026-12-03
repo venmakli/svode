@@ -26,12 +26,14 @@ export function AppSettingsContent({
   section,
   projectPath,
   machineId,
+  focusProfile,
   shortcutGroups,
   registerLeaveGuard,
 }: {
   section: AppSettingsSection;
   projectPath?: string;
   machineId?: string;
+  focusProfile?: boolean;
   shortcutGroups: readonly ShortcutGroup[];
   registerLeaveGuard: (guard: SettingsLeaveGuard) => () => void;
 }) {
@@ -52,7 +54,13 @@ export function AppSettingsContent({
       {section === "providers" && (
         <ProvidersSection projectPath={projectPath} />
       )}
-      {section === "machines" && <MachinesSection focusMachineId={machineId} />}
+      {section === "machines" && (
+        <MachinesSection
+          focusMachineId={machineId}
+          focusProfile={focusProfile}
+          registerLeaveGuard={registerLeaveGuard}
+        />
+      )}
       {section === "sessions" && <VoiceInputGroup />}
       {section === "shortcuts" && (
         <AppShortcutsSection groups={shortcutGroups} />

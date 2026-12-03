@@ -3228,5 +3228,13 @@
   "project_machine_close_note": "Закрытие этого окна не останавливает принятую работу на host. Подключитесь заново, чтобы проверить итог.",
   "project_machine_lost": "Итог операции проекта не подтверждён. Не повторяйте её: подключитесь заново и проверьте реестр host и ключ операции.",
   "project_machine_reconnect_check": "Подключиться и проверить",
-  "project_machine_unavailable": "Выбранная машина больше недоступна. Выберите другое место."
+  "project_machine_unavailable": "Выбранная машина больше недоступна. Выберите другое место.",
+  "settings_participant_profile": "Профиль участника",
+  "settings_profile_source": "Профиль на {machine}",
+  "settings_profile_history_note": "Имя и email относятся к новым версиям на этой машине. Email записывается в историю версий.",
+  "settings_profile_unconfirmed": "Подтвердите профиль при подключении к машине.",
+  "settings_profile_unavailable": "Профиль участника недоступен",
+  "settings_profile_edit": "Изменить профиль",
+  "settings_profile_check": "Проверить профиль",
+  "settings_profile_check_title": "Проверьте текущий профиль перед сохранением"
 }

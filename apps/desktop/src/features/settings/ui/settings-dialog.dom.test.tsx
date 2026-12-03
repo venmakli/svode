@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import * as bunTest from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { act, useState } from "react";
+import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import type { SettingsDestination } from "../model/settings-destination";
@@ -124,11 +124,49 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
       pendingRemote: null,
     }),
   }));
+  const identityReads: string[] = [];
+  const profileReads: string[] = [];
   mock.module("../hooks/use-space-settings-identity", () => ({
-    useSpaceSettingsIdentity: () => ({
-      handleCancelIdentityEdit: noop,
-      handleStartIdentityEdit: noop,
+    useSpaceSettingsIdentity: ({
+      open,
+      spacePath,
+    }: {
+      open: boolean;
+      spacePath: string;
+    }) => {
+      if (open) identityReads.push(spacePath);
+      return { handleCancelIdentityEdit: noop, handleStartIdentityEdit: noop };
+    },
+  }));
+  mock.module("@/features/runtime-connection/connection", () => ({
+    projectRuntimeAvailable: (status: { phase: string } | null) =>
+      status?.phase === "connected",
+    useProjectConnection: (path: string | null) => ({
+      status: path?.startsWith("svode-remote:")
+        ? {
+            phase: "connected",
+            machineId: path.includes("machine-b") ? "machine-b" : "machine-a",
+            machineName: path.includes("machine-b") ? "build B" : "build A",
+          }
+        : null,
+      epoch: 1,
     }),
+  }));
+  mock.module("../api/machine-api", () => ({
+    readOwnerProfile: async (machineId: string) => {
+      profileReads.push(machineId);
+      return {
+        participantId: machineId,
+        revision: "one",
+        profile: {
+          name: "Owner " + machineId,
+          email: machineId + "@example.test",
+        },
+      };
+    },
+    updateOwnerProfile: async () => {
+      throw new Error("No profile write expected");
+    },
   }));
   mock.module("../hooks/use-space-storage-settings", () => ({
     useSpaceStorageSettings: ({
@@ -154,10 +192,22 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
     },
   }));
   mock.module("./app-settings-content", () => ({
-    AppSettingsContent: ({ section }: { section: string }) => {
+    AppSettingsContent: ({
+      section,
+      machineId,
+      focusProfile,
+    }: {
+      section: string;
+      machineId?: string;
+      focusProfile?: boolean;
+    }) => {
       const [draft, setDraft] = useState("");
       return (
-        <div data-app-section={section}>
+        <div
+          data-app-section={section}
+          data-machine-id={machineId}
+          data-focus-profile={focusProfile || undefined}
+        >
           <input
             aria-label="Global draft"
             value={draft}
@@ -179,9 +229,13 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
     ),
   }));
   mock.module("./space-git-section", () => ({
-    SpaceGitSection: ({ spacePath }: { spacePath: string }) => (
-      <div data-repository={spacePath} />
-    ),
+    SpaceGitSection: ({
+      spacePath,
+      remoteAuthor,
+    }: {
+      spacePath: string;
+      remoteAuthor?: ReactNode;
+    }) => <div data-repository={spacePath}>{remoteAuthor}</div>,
     SpaceGitSummary: ({ repositoryPath }: { repositoryPath: string }) => (
       <span data-git-summary={repositoryPath} />
     ),
@@ -680,6 +734,43 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
       expect(ownerTrigger("Other").getAttribute("aria-expanded")).toBe("true");
       expect(ownerTrigger("Docs").getAttribute("aria-expanded")).toBe("false");
       expect(document.activeElement).toBe(ownerTrigger("Other"));
+
+      // The selected copy, not the global/client Git identity, supplies
+      // the remote author row and its one machine destination.
+      const remoteA = 'svode-remote:["machine-a","project"]';
+      const remoteB = 'svode-remote:["machine-b","project"]';
+      const beforeRemote = identityReads.length;
+      activeRootPath = remoteA;
+      const remoteChildA = 'svode-remote:["machine-a","project","docs"]';
+      spaces[0]!.path = remoteChildA;
+      await draw(project("git", remoteChildA));
+      const childAuthor = [
+        ...document.querySelectorAll("[data-repository]"),
+      ].find((owner) => owner.getAttribute("data-repository") === remoteChildA);
+      expect(childAuthor?.textContent).toContain("Owner machine-a");
+      expect(document.body.textContent).toContain("Profile on build A");
+      expect(document.body.textContent).toContain("Owner machine-a");
+      expect(profileReads).toContain("machine-a");
+      expect(identityReads).toHaveLength(beforeRemote);
+      await click("Edit profile");
+      expect(
+        document
+          .querySelector('[data-app-section="machines"]')
+          ?.getAttribute("data-machine-id"),
+      ).toBe("machine-a");
+      expect(
+        document
+          .querySelector('[data-app-section="machines"]')
+          ?.getAttribute("data-focus-profile"),
+      ).toBe("true");
+
+      activeRootPath = remoteB;
+      await draw(project("git", remoteB));
+      expect(document.body.textContent).toContain("Profile on build B");
+      expect(document.body.textContent).toContain("Owner machine-b");
+      expect(document.body.textContent).not.toContain("Owner machine-a");
+      expect(profileReads).toContain("machine-b");
+      expect(identityReads).toHaveLength(beforeRemote);
 
       activeRootPath = null;
       await draw(project("git", "/project/docs"));

@@ -21,6 +21,9 @@ export {
 
 export {
   readMachineStatus,
+  readOwnerProfile,
+  updateOwnerProfile,
+  type ProfileSnapshot,
   disconnectMachine,
   forgetMachine,
   stopLocalMachine,

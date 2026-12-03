@@ -7,9 +7,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use svode_core::process::ProcessTree;
-use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity};
+use svode_core::runtime::identity::{
+    DeviceIdentity, MachineIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
+};
 use svode_install::host_inspection::HostInstallation;
-use svode_runtime::channel::{ChannelClient, RequestAddress};
+use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
 use svode_runtime::lifecycle::{
     Guarantees, LifecycleStatus, RuntimeMode, STATUS_OPERATION, STOP_OPERATION, StopOutcome,
 };
@@ -384,6 +386,126 @@ async fn saved(app: &AppHandle, id: Uuid) -> Result<SavedMachine, SshError> {
         .map_err(SshError::catalog)?
 }
 
+/// A machine profile is host-scoped, even when accessed from a project row.
+async fn profile_channel(app: &AppHandle, id: Uuid) -> Result<Arc<ChannelClient>, SshError> {
+    let record = saved(app, id).await?;
+    let routes = app.state::<RemoteRoutes>();
+    let unavailable = || {
+        SshError::new(
+            "SSH_PROFILE_UNAVAILABLE",
+            "Connect to the saved machine to read its participant profile.",
+        )
+    };
+    if routes.machine_phase(id).is_some() {
+        return Err(unavailable());
+    }
+    let channel = if let Some(active) = routes.machine_channel(id) {
+        active
+    } else {
+        Arc::new(
+            bridge::join(record.address.clone(), device(app).await?, id)
+                .await
+                .map_err(|error| {
+                    SshError::new(
+                        "SSH_PROFILE_UNAVAILABLE",
+                        error
+                            .diagnostic
+                            .unwrap_or_else(|| format!("{:?}", error.error)),
+                    )
+                })?,
+        )
+    };
+    if routes.machine_phase(id).is_some()
+        || saved(app, id).await?.address != record.address
+        || channel.hello().machine.id != id
+    {
+        return Err(unavailable());
+    }
+    Ok(channel)
+}
+
+fn profile_channel_error(error: ChannelError) -> SshError {
+    match error {
+        ChannelError::Operation(svode_runtime::RuntimeError::CapabilityUnavailable) => {
+            // Older hosts know confirm-first but have no live profile API.
+            SshError::new(
+                "SSH_PROFILE_UPDATE_HOST",
+                "This host does not support reading or editing the participant profile. Update Svode on the host.",
+            )
+        }
+        error => SshError::channel(error),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn ssh_read_owner_profile(
+    app: AppHandle,
+    machine_id: Uuid,
+) -> Result<ProfileSnapshot, SshError> {
+    let channel = profile_channel(&app, machine_id).await?;
+    let snapshot = tokio::time::timeout(STATUS_TIMEOUT, channel.read_owner_profile())
+        .await
+        .map_err(|_| {
+            SshError::new(
+                "SSH_TIMEOUT",
+                "The host did not answer the participant profile request.",
+            )
+        })?
+        .map_err(profile_channel_error)?;
+    if snapshot.participant_id != channel.hello().caller.participant_id {
+        return Err(SshError::new(
+            "SSH_PROFILE_UNAVAILABLE",
+            "The profile belongs to a different participant.",
+        ));
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub(crate) async fn ssh_update_owner_profile(
+    app: AppHandle,
+    machine_id: Uuid,
+    participant_id: Uuid,
+    expected_revision: Uuid,
+    profile: ParticipantProfile,
+) -> Result<ProfileMutation, SshError> {
+    let channel = profile_channel(&app, machine_id).await?;
+    if channel.hello().caller.participant_id != participant_id {
+        return Err(SshError::new(
+            "SSH_PROFILE_UNAVAILABLE",
+            "The saved participant identity has changed.",
+        ));
+    }
+    let unknown = || {
+        SshError::new(
+            "SSH_OUTCOME_UNKNOWN",
+            "The profile update outcome is unknown. Read the current profile before trying again.",
+        )
+    };
+    // An interrupted mutation is never automatically resent. The editor
+    // keeps its draft and requires a host read before another save.
+    match tokio::time::timeout(
+        STATUS_TIMEOUT,
+        channel.update_owner_profile(expected_revision, &profile),
+    )
+    .await
+    {
+        Ok(Ok(mutation)) => {
+            let canonical = match &mutation {
+                ProfileMutation::Saved { canonical } | ProfileMutation::Conflict { canonical } => {
+                    canonical
+                }
+            };
+            if canonical.participant_id != participant_id {
+                return Err(unknown());
+            }
+            Ok(mutation)
+        }
+        Ok(Err(error @ ChannelError::Operation(_))) => Err(profile_channel_error(error)),
+        _ => Err(unknown()),
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn ssh_machine_status(
     app: AppHandle,
@@ -560,6 +682,15 @@ pub(crate) async fn ssh_machine_forget(app: AppHandle, machine_id: Uuid) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_host_profile_api_is_unavailable_not_fallback() {
+        let error = profile_channel_error(ChannelError::Operation(
+            svode_runtime::RuntimeError::CapabilityUnavailable,
+        ));
+        assert_eq!(error.code, "SSH_PROFILE_UPDATE_HOST");
+        assert!(error.message.contains("Update Svode on the host"));
+    }
 
     #[test]
     fn service_control_is_bound_to_fixed_action_and_machine() {

@@ -157,6 +157,13 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
               guarantees: null,
             }
           : running;
+      } else if (command === "ssh_read_owner_profile") {
+        if (disconnected) throw new Error("Disconnected");
+        return {
+          participantId: "fixture-owner",
+          revision: "r1",
+          profile: { name: "Owner A", email: "local@example.org" },
+        };
       } else if (command === "ssh_machine_disconnect") {
         clientOnlyActions.push(command);
         disconnected = true;

@@ -41,6 +41,8 @@ pub use positioned::{
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
 
 const CONFIRM_OWNER_PROFILE: &str = "confirm_owner_profile";
+const READ_OWNER_PROFILE: &str = "read_owner_profile";
+const UPDATE_OWNER_PROFILE: &str = "update_owner_profile";
 
 pub const GENERATION: u16 = 1;
 pub const SUPPORTED_GENERATIONS: Generations = Generations {

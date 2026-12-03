@@ -3222,5 +3222,13 @@
   "project_machine_close_note": "Closing this dialog does not stop accepted host work. Reconnect to check its outcome.",
   "project_machine_lost": "The project operation outcome could not be confirmed. Do not repeat it; reconnect to check the host registry and the operation key.",
   "project_machine_reconnect_check": "Reconnect to check",
-  "project_machine_unavailable": "The selected machine is no longer available. Choose another destination."
+  "project_machine_unavailable": "The selected machine is no longer available. Choose another destination.",
+  "settings_participant_profile": "Participant profile",
+  "settings_profile_source": "Profile on {machine}",
+  "settings_profile_history_note": "Name and email apply to new versions on this machine. Your email is recorded in version history.",
+  "settings_profile_unconfirmed": "Confirm your profile when connecting to the machine.",
+  "settings_profile_unavailable": "Participant profile unavailable",
+  "settings_profile_edit": "Edit profile",
+  "settings_profile_check": "Check profile",
+  "settings_profile_check_title": "Check the current profile before saving"
 }

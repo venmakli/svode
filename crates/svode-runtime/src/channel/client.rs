@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Map, Value};
-use svode_core::runtime::identity::{DeviceIdentity, ParticipantProfile};
+use svode_core::runtime::identity::{
+    DeviceIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -21,9 +23,9 @@ use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::server::MAX_REQUESTS;
 use super::{
     CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink, GENERATION, Link, OperationKey,
-    OperationOutcome, PositionedStream, Rejection, RequestAddress, ResumePosition, ServerHello,
-    SignalNotification, StreamQuery, control_frame, decode, fits_control, read_control, run_link,
-    write_control,
+    OperationOutcome, PositionedStream, READ_OWNER_PROFILE, Rejection, RequestAddress,
+    ResumePosition, ServerHello, SignalNotification, StreamQuery, UPDATE_OWNER_PROFILE,
+    control_frame, decode, fits_control, read_control, run_link, write_control,
 };
 
 enum Response {
@@ -194,6 +196,31 @@ impl ChannelClient {
             .call(RequestAddress::Host, CONFIRM_OWNER_PROFILE, params)
             .await?;
         serde_json::from_value(saved).map_err(|_| ChannelError::InvalidMessage)
+    }
+
+    pub async fn read_owner_profile(&self) -> Result<ProfileSnapshot, ChannelError> {
+        let result = self
+            .call(RequestAddress::Host, READ_OWNER_PROFILE, Map::new())
+            .await?;
+        serde_json::from_value(result).map_err(|_| ChannelError::InvalidMessage)
+    }
+
+    pub async fn update_owner_profile(
+        &self,
+        expected_revision: uuid::Uuid,
+        profile: &ParticipantProfile,
+    ) -> Result<ProfileMutation, ChannelError> {
+        let params = Map::from_iter([
+            (
+                "expectedRevision".to_owned(),
+                serde_json::json!(expected_revision),
+            ),
+            ("profile".to_owned(), serde_json::json!(profile)),
+        ]);
+        let result = self
+            .call(RequestAddress::Host, UPDATE_OWNER_PROFILE, params)
+            .await?;
+        serde_json::from_value(result).map_err(|_| ChannelError::InvalidMessage)
     }
 
     pub async fn call(

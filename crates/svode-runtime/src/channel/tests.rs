@@ -239,7 +239,11 @@ async fn owner_device_identity_is_used_for_operation_admission() {
                     .with_owner_profile(fixture.runtime.clone(), owner.unwrap())
             },
             "runtime-build",
-            |caller, _, entry| caller.identity() == expected && entry.id == "served",
+            |caller, _, entry| {
+                caller.identity() == expected
+                    && caller.author_source() == crate::AuthorSource::ParticipantProfile
+                    && entry.id == "served"
+            },
             ChannelResources {
                 allow_owner_devices: true,
                 ..ChannelResources::default()
@@ -263,6 +267,117 @@ async fn owner_device_identity_is_used_for_operation_admission() {
         });
         served.unwrap();
     }
+}
+
+#[tokio::test]
+async fn owner_profile_readback_and_edits_are_host_scoped() {
+    use svode_core::runtime::identity::{ParticipantProfile, ProfileMutation};
+
+    let fixture = Fixture::new();
+    let local = fixture.runtime.embedded_connection();
+    assert_eq!(local.author_source(), crate::AuthorSource::GitConfig);
+    let (server1, client1) = duplex(1024);
+    let (server2, client2) = duplex(1024);
+    let serve = |server| {
+        serve_channel_with_registry(
+            BufStream::new(server),
+            &fixture.runtime,
+            &local,
+            |_, owner| {
+                fixture
+                    .registry()
+                    .with_owner_profile(fixture.runtime.clone(), owner.unwrap())
+            },
+            "runtime-build",
+            |_, _, _| true,
+            ChannelResources {
+                allow_owner_devices: true,
+                ..ChannelResources::default()
+            },
+        )
+    };
+    let (a, b, ()) = tokio::join!(serve(server1), serve(server2), async {
+        let machine = Some(fixture.runtime.identity().machine.id);
+        let device = |name: &str| DeviceIdentity {
+            id: Uuid::new_v4(),
+            name: name.into(),
+        };
+        let first = ChannelClient::connect_owner(
+            BufStream::new(client1),
+            hello(SUPPORTED_GENERATIONS),
+            device("first"),
+            machine,
+        )
+        .await
+        .unwrap();
+        let second = ChannelClient::connect_owner(
+            BufStream::new(client2),
+            hello(SUPPORTED_GENERATIONS),
+            device("second"),
+            machine,
+        )
+        .await
+        .unwrap();
+        let initial = ParticipantProfile {
+            name: "Initial".into(),
+            email: "initial@example.test".into(),
+        };
+        first.confirm_owner_profile(&initial).await.unwrap();
+        let baseline = second.read_owner_profile().await.unwrap();
+        assert_eq!(baseline.profile, Some(initial.clone()));
+        assert_eq!(baseline.participant_id, first.hello().caller.participant_id);
+        let proposed = ParticipantProfile {
+            name: "Updated".into(),
+            email: "updated@example.test".into(),
+        };
+        let ProfileMutation::Saved { canonical } = first
+            .update_owner_profile(baseline.revision, &proposed)
+            .await
+            .unwrap()
+        else {
+            panic!("expected edit")
+        };
+        assert_eq!(canonical.profile, Some(proposed));
+        assert_eq!(second.read_owner_profile().await.unwrap(), canonical);
+        assert_eq!(
+            second
+                .update_owner_profile(baseline.revision, &initial)
+                .await
+                .unwrap(),
+            ProfileMutation::Conflict {
+                canonical: canonical.clone()
+            }
+        );
+        assert!(
+            second
+                .call(
+                    RequestAddress::Host,
+                    "read_owner_profile",
+                    object(json!({"participantId": Uuid::new_v4()}))
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            second
+                .call(fixture.target("served"), "read_owner_profile", Map::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.runtime.caller_author_profile(&local).unwrap(), None);
+        let remote = Connection::authenticated_owner_device(
+            crate::Projection::Interface,
+            second.hello().caller,
+        );
+        assert_eq!(
+            fixture.runtime.caller_author_profile(&remote).unwrap(),
+            Some(canonical)
+        );
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    });
+    a.unwrap();
+    b.unwrap();
 }
 
 #[tokio::test]

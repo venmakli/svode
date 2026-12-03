@@ -35,12 +35,14 @@ export function SpaceGitSection({
   projectName,
   git,
   identity,
+  remoteAuthor,
 }: {
   spacePath: string;
   isRoot: boolean;
   projectName: string;
   git: SpaceSettingsGit;
   identity: SpaceSettingsIdentity;
+  remoteAuthor?: ReactNode;
 }) {
   const id = useId();
   const remoteInput = useRef<HTMLInputElement>(null);
@@ -250,7 +252,7 @@ export function SpaceGitSection({
             : null}
       </SettingsGroup>
 
-      <IdentitySection isRoot={isRoot} identity={identity} />
+      {remoteAuthor ?? <IdentitySection isRoot={isRoot} identity={identity} />}
     </>
   );
 }

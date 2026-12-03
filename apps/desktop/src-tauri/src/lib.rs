@@ -196,6 +196,8 @@ pub fn run() {
             ssh::inspection::ssh_inspect_start,
             ssh::catalog::ssh_saved_machines,
             ssh::machines::ssh_machine_status,
+            ssh::machines::ssh_read_owner_profile,
+            ssh::machines::ssh_update_owner_profile,
             ssh::machines::ssh_machine_disconnect,
             ssh::machines::ssh_machine_forget,
             ssh::machines::local_machine_stop,

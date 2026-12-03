@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
@@ -10,11 +10,18 @@ import type {
   SshSavedTarget,
   MachineIntent,
 } from "../api/machine-api";
+import type { SettingsLeaveGuard } from "../model/settings-destination";
 import { useSavedMachines } from "../hooks/use-saved-machines";
 
 export function MachinesSection({
   focusMachineId,
-}: { focusMachineId?: string } = {}) {
+  focusProfile,
+  registerLeaveGuard,
+}: {
+  focusMachineId?: string;
+  focusProfile?: boolean;
+  registerLeaveGuard?: (guard: SettingsLeaveGuard) => () => void;
+} = {}) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<{
     machine: SshSavedMachine;
@@ -24,6 +31,20 @@ export function MachinesSection({
   const loadRootSpaces = useSpace((state) => state.loadRootSpaces);
   const navigate = useNavigate();
   const { machines, error, refresh, revision } = useSavedMachines();
+  const profileGuards = useRef(new Set<SettingsLeaveGuard>());
+  const registerProfileGuard = useCallback((guard: SettingsLeaveGuard) => {
+    profileGuards.current.add(guard);
+    return () => {
+      profileGuards.current.delete(guard);
+    };
+  }, []);
+  useLayoutEffect(
+    () =>
+      registerLeaveGuard?.(() =>
+        [...profileGuards.current].every((guard) => guard()),
+      ),
+    [registerLeaveGuard],
+  );
 
   async function openProject(key: string) {
     await loadRootSpaces();
@@ -79,6 +100,8 @@ export function MachinesSection({
           key={`${saved.machine.id}:${focusMachineId === saved.machine.id}`}
           machine={saved}
           focused={focusMachineId === saved.machine.id}
+          focusProfile={focusProfile && focusMachineId === saved.machine.id}
+          registerProfileGuard={registerProfileGuard}
           catalogRevision={revision}
           {...handlers}
         />
