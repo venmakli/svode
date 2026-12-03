@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use svode_agents::turns::TurnHold;
 use svode_runtime::lifecycle::WorkLease;
-use svode_runtime::terminal::{TerminalEvent, TerminalHost, TerminalManager, TerminalPlacement};
+use svode_runtime::terminal::{
+    TerminalClient, TerminalEvent, TerminalHost, TerminalManager, TerminalPlacement,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::AppError;
@@ -43,6 +45,27 @@ impl TerminalPlacement for LocalRuntime<'_> {
 
     fn terminal_identity(&self) -> &svode_runtime::identity::RuntimeHost {
         self.host
+    }
+    fn terminal_client(&self) -> TerminalClient {
+        let identity = self.host.identity();
+        TerminalClient {
+            connection: self.webview_label.to_owned(),
+            device: identity.owner().device_id,
+            name: identity.machine.name.clone(),
+        }
+    }
+
+    fn terminal_stream(&self) -> Option<svode_runtime::stream::Stream> {
+        self.stream.clone()
+    }
+    fn terminal_attachment_current(&self, project_id: &str) -> bool {
+        self.has_active_signal_connection()
+            && self
+                .app
+                .state::<crate::app_windows::AppWindowState>()
+                .bound_project_id(self.window_label)
+                .as_deref()
+                == Some(project_id)
     }
 
     async fn terminal_hold(

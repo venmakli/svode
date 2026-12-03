@@ -16,6 +16,8 @@ export interface TerminalViewAttachment {
 interface AttachedView {
   view: TerminalOutputView;
   restoring: boolean;
+  replayEpoch: number;
+  ready?: () => void;
 }
 
 interface TerminalReplayBuffer {
@@ -46,17 +48,23 @@ export function publishTerminalOutput(ptyId: string, data: string): void {
 export function attachTerminalView(
   ptyId: string,
   view: TerminalOutputView,
+  ready?: () => void,
 ): TerminalViewAttachment {
   if (discardedPtyIds.has(ptyId)) {
     return { acceptsInput: () => false, detach: () => {} };
   }
 
-  const attached: AttachedView = { view, restoring: false };
+  const attached: AttachedView = {
+    view,
+    restoring: false,
+    replayEpoch: 0,
+    ready,
+  };
   const ptyViews = attachedViews.get(ptyId) ?? new Set<AttachedView>();
   ptyViews.add(attached);
   attachedViews.set(ptyId, ptyViews);
 
-  replayTerminalOutput(ptyId, attached);
+  replayTerminalOutput(ptyId, attached, replayBuffers.get(ptyId)?.chunks ?? []);
 
   return {
     acceptsInput: () =>
@@ -65,6 +73,8 @@ export function attachTerminalView(
       const current = attachedViews.get(ptyId);
       if (!current) return;
       current.delete(attached);
+      const last = lastAttachedView(ptyId);
+      if (last && !last.restoring) last.ready?.();
       if (current.size === 0) {
         attachedViews.delete(ptyId);
       }
@@ -91,18 +101,36 @@ function appendReplayOutput(ptyId: string, data: string): void {
   replayBuffers.set(ptyId, replay);
 }
 
-function replayTerminalOutput(ptyId: string, attached: AttachedView): void {
-  const chunks = replayBuffers.get(ptyId)?.chunks ?? [];
-  if (chunks.length === 0) return;
+/** The renderer may already be attached when a connection resumes.
+ * Gate all input (including terminal-generated replies) until replay parsing
+ * completes; overlapping recoveries cannot reopen a newer replay's gate. */
+export function publishTerminalReplay(ptyId: string, chunks: string[]): void {
+  if (discardedPtyIds.has(ptyId)) return;
+  for (const data of chunks) appendReplayOutput(ptyId, data);
+  attachedViews
+    .get(ptyId)
+    ?.forEach((attached) =>
+      replayTerminalOutput(ptyId, attached, chunks.length ? chunks : [""]),
+    );
+}
 
+function replayTerminalOutput(
+  ptyId: string,
+  attached: AttachedView,
+  chunks: string[],
+): void {
+  if (chunks.length === 0) return;
   attached.restoring = true;
+  const epoch = ++attached.replayEpoch;
   const lastIndex = chunks.length - 1;
   chunks.forEach((data, index) => {
     attached.view.write(
       data,
       index === lastIndex
         ? () => {
+            if (attached.replayEpoch !== epoch) return;
             attached.restoring = false;
+            if (lastAttachedView(ptyId) === attached) attached.ready?.();
           }
         : undefined,
     );

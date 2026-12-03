@@ -37,9 +37,12 @@ use tokio::runtime::Handle;
 
 use super::{access::ProjectAccess, project_host::ProjectPlacement};
 
+static NEXT_TERMINAL_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) struct ClientPlacement {
     placement: ProjectPlacement,
     client: AgentClientId,
+    terminal_connection: String,
     subscriber: Option<Arc<SignalSubscriber>>,
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
@@ -60,6 +63,9 @@ impl ClientPlacement {
         let host = Arc::new(Self {
             placement,
             client,
+            terminal_connection: NEXT_TERMINAL_CLIENT
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
             subscriber,
             lifecycle: lifecycle.clone(),
             clone_progress: Default::default(),
@@ -131,6 +137,9 @@ impl ClientPlacement {
 impl Drop for ClientPlacement {
     fn drop(&mut self) {
         self.placement.agents().release_client(self.client);
+        self.placement
+            .terminals()
+            .detach_client(&self.terminal_connection);
     }
 }
 
@@ -782,6 +791,32 @@ impl ChannelStreamProvider for ClientPlacement {
             {
                 return self.clone_progress.open(target, query);
             }
+            if capability == Capability::Terminals {
+                let (ResolvedAddress::Project(project), StreamQuery::Positioned { object, after }) =
+                    (target, query)
+                else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                let identity = self.placement.identity();
+                let client = svode_runtime::terminal::TerminalClient {
+                    connection: self.terminal_connection.clone(),
+                    device: caller.identity().device_id,
+                    name: caller
+                        .device_name()
+                        .unwrap_or(&identity.identity().machine.name)
+                        .to_owned(),
+                };
+                let subscription = svode_runtime::terminal::open_terminal_subscription(
+                    self,
+                    &svode_core::system_path::user_facing_path(project),
+                    object,
+                    client,
+                    after.unwrap_or(0),
+                    false,
+                )
+                .await?;
+                return Ok(subscription.into_source());
+            }
             self.placement.open(caller, target, capability, query).await
         })
     }
@@ -992,6 +1027,14 @@ impl svode_runtime::terminal::TerminalPlacement for ClientPlacement {
 
     fn terminal_identity(&self) -> &RuntimeHost {
         self.placement.identity()
+    }
+    fn terminal_client(&self) -> svode_runtime::terminal::TerminalClient {
+        let identity = self.placement.identity().identity();
+        svode_runtime::terminal::TerminalClient {
+            connection: self.terminal_connection.clone(),
+            device: identity.owner().device_id,
+            name: identity.machine.name.clone(),
+        }
     }
 
     async fn terminal_hold(

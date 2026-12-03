@@ -104,6 +104,9 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
     }
 
     let identity = runtime.identity();
+    let device_name = owner_device
+        .as_ref()
+        .map(|(device, _)| device.name.trim().to_owned());
     let registered = if let Some((device, expected_machine_id)) = owner_device {
         if !resources.allow_owner_devices
             || connection.identity() != identity.owner()
@@ -143,6 +146,7 @@ pub async fn serve_channel_with_registry<R: Borrow<ChannelRegistry>>(
     };
     let registered_connection = registered.as_ref().map(|(caller, _)| {
         Connection::authenticated_owner_device(connection.projection(), *caller)
+            .with_device_name(device_name)
     });
     let connection = registered_connection.as_ref().unwrap_or(connection);
 

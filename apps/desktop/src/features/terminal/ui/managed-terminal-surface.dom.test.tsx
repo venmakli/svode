@@ -64,12 +64,51 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   /** Everything the views wrote to PTY input, in order. */
   const ptyInput: Array<{ ptyId: string; data: string }> = [];
   const noListener = async () => () => {};
+  type AttachmentMessage = import("../api/terminal").TerminalAttachmentMessage;
+  const attachments = new Map<string, (message: AttachmentMessage) => void>();
+  const ptyResize: string[] = [];
+
   mock.module("@/features/terminal/api/terminal", () => ({
+    openTerminalAttachment: async (
+      ptyId: string,
+      _after: number,
+      deliver: (message: AttachmentMessage) => void,
+    ) => {
+      attachments.set(ptyId, deliver);
+      deliver({
+        kind: "snapshot",
+        position: 1,
+        value: {
+          attachmentId: "attachment",
+          writer: { name: "This device", grant: "original" },
+          chunks: [{ position: 1, data: "\x1b[c" }],
+          gap: false,
+          live: true,
+        },
+      });
+    },
+    takeoverTerminal: async (ptyId: string) => {
+      attachments.get(ptyId)?.({
+        kind: "delta",
+        position: 4,
+        value: {
+          type: "writer",
+          writer: { name: "This device", grant: "new" },
+        },
+      });
+    },
+    detachPanelRoute: (ptyId: string) => {
+      attachments.delete(ptyId);
+    },
+    supportsLocalTerminalBinding: () => true,
+    spawnTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
     spawnManagedTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
     writeTerminal: async (ptyId: string, data: string) => {
       ptyInput.push({ ptyId, data });
     },
-    resizeTerminal: async () => {},
+    resizeTerminal: async (ptyId: string) => {
+      ptyResize.push(ptyId);
+    },
     killTerminal: async () => {},
     listTerminals: async () => [],
     prepareTerminalPaths: async () => "",
@@ -81,6 +120,9 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   }));
 
   const { ManagedTerminalSurface } = await import("./managed-terminal-surface");
+  const { TerminalPane } = await import("./terminal-pane");
+  const { restorePanelOutput, stopPanelOutput } =
+    await import("../lib/panel-output");
   const { clearTerminalOutput, publishTerminalOutput } =
     await import("@/features/terminal/lib/output-bus");
 
@@ -178,5 +220,88 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
 
     await unmountView(leaving);
     clearTerminalOutput(ptyId);
+  });
+
+  test("panel reconnect and takeover suppress queued read-only and replay replies", async () => {
+    const ptyId = "restored-panel";
+    await restorePanelOutput(ptyId, () => {});
+    const host = dom.window.document.createElement("div");
+    dom.window.document.getElementById("app")!.append(host);
+    const root = createRoot(host);
+    const tab = {
+      id: ptyId,
+      ptyId,
+      title: "Shell",
+      cwd: "/fixture",
+      scope: "project" as const,
+      scopeId: "fixture",
+      status: "ready" as const,
+      error: null,
+      createdAt: "2026-12-03",
+    };
+    await act(async () =>
+      root.render(<TerminalPane tab={tab} active panelOpen />),
+    );
+    await settle();
+    expect(inputOf(ptyId)).toEqual([]);
+    const emit = attachments.get(ptyId)!;
+    await act(async () => emit({ kind: "reconnecting" }));
+    expect(host.querySelector('[role="status"]')?.textContent).toContain(
+      "Connecting",
+    );
+    await typeInto(host, "x");
+    const resizedBefore = ptyResize.filter((id) => id === ptyId).length;
+    await act(async () =>
+      emit({
+        kind: "snapshot",
+        position: 2,
+        value: {
+          attachmentId: "new-attachment",
+          writer: { name: "Other laptop", grant: null },
+          chunks: [{ position: 2, data: TERMINAL_REQUESTS }],
+          gap: true,
+          live: true,
+        },
+      }),
+    );
+    await settle();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain(
+      "Other laptop",
+    );
+    expect(host.querySelector('[role="status"]')?.textContent).toContain(
+      "partially restored",
+    );
+    await typeInto(host, "y");
+    expect(inputOf(ptyId)).toEqual([]);
+    expect(ptyResize.filter((id) => id === ptyId)).toHaveLength(resizedBefore);
+
+    // A request received while read-only but not parsed yet must not answer
+    // just because takeover succeeds before the renderer drains its queue.
+    await act(async () => {
+      emit({
+        kind: "delta",
+        position: 3,
+        value: { type: "output", data: TERMINAL_REQUESTS },
+      });
+      host.querySelector("button")!.click();
+    });
+    await settle();
+    expect(inputOf(ptyId)).toEqual([]);
+    expect(ptyResize.filter((id) => id === ptyId).length).toBeGreaterThan(
+      resizedBefore,
+    );
+    await act(async () =>
+      emit({
+        kind: "delta",
+        position: 5,
+        value: { type: "output", data: "\x1b[c" },
+      }),
+    );
+    await settle();
+    expect(inputOf(ptyId)).toEqual([DA1_ANSWER]);
+    await typeInto(host, "z");
+    expect(inputOf(ptyId)).toEqual([DA1_ANSWER, "z"]);
+    await unmountView({ host, root });
+    stopPanelOutput(ptyId);
   });
 }

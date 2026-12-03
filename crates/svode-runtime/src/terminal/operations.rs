@@ -1,7 +1,8 @@
 //! Generic terminal operations use the same registry in both placements.
 
-use super::{PanelTerminal, TerminalOutput, TerminalProject};
+use super::{PanelSubscription, PanelTerminal, TerminalClient, TerminalProject};
 use crate::{Address, error::AppError, registry::operations};
+use uuid::Uuid;
 
 operations! {
     capability Terminals;
@@ -14,15 +15,23 @@ operations! {
             -> Vec<PanelTerminal>, AppError; Project, Read;
             |p| Address::Project(&p.project_path);
             @channel ["projectPath" => project_path];
-        Output => terminal_output(project_path: String, pty_id: String, after: u64)
-            -> TerminalOutput, AppError; Project, Read;
+        Subscribe => terminal_subscribe(project_path: String, pty_id: String, after: u64)
+            -> Uuid, AppError; Project, Subscription;
             |p| Address::Project(&p.project_path);
-            @channel ["projectPath" => project_path];
-        Write => terminal_write(project_path: String, pty_id: String, data: String)
+            @stream positioned;
+        Unsubscribe => terminal_unsubscribe(project_path: String, subscription: Uuid)
+            -> (), AppError; Project, Subscription;
+            |p| Address::Project(&p.project_path);
+            @stream positioned;
+        Takeover => terminal_takeover(project_path: String, pty_id: String, attachment: Uuid)
             -> (), AppError; Project, Change;
             |p| Address::Project(&p.project_path);
             @channel ["projectPath" => project_path];
-        Resize => terminal_resize(project_path: String, pty_id: String, cols: u16, rows: u16)
+        Write => terminal_write(project_path: String, pty_id: String, grant: Uuid, data: String)
+            -> (), AppError; Project, Change;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        Resize => terminal_resize(project_path: String, pty_id: String, grant: Uuid, cols: u16, rows: u16)
             -> (), AppError; Project, Change;
             |p| Address::Project(&p.project_path);
             @channel ["projectPath" => project_path];
@@ -52,6 +61,16 @@ pub trait TerminalPlacement: Sync {
     fn terminal_manager(&self) -> &TerminalManager;
     fn terminal_host(&self) -> TerminalHost;
     fn terminal_identity(&self) -> &crate::identity::RuntimeHost;
+    fn terminal_client(&self) -> TerminalClient;
+    fn terminal_stream(&self) -> Option<crate::stream::Stream> {
+        None
+    }
+    /// Embedded admission has a window/renderer lifetime in addition to the
+    /// project address. The byte-channel provider already owns its lifetime.
+    fn terminal_attachment_current(&self, _project_id: &str) -> bool {
+        true
+    }
+
     fn terminal_hold(
         &self,
         project: &str,
@@ -98,41 +117,101 @@ impl<T: TerminalPlacement> TerminalOperations for T {
         blocking(move || manager.panel_list(&origin)).await
     }
 
-    async fn terminal_output(
+    async fn terminal_subscribe(
         &self,
         project_path: String,
         pty_id: String,
         after: u64,
-    ) -> Result<TerminalOutput, AppError> {
+    ) -> Result<Uuid, AppError> {
+        let stream = self
+            .terminal_stream()
+            .ok_or(AppError::RuntimeCapabilityUnavailable)?;
+        let mut subscription = open_terminal_subscription(
+            self,
+            &project_path,
+            &pty_id,
+            self.terminal_client(),
+            after,
+            true,
+        )
+        .await?;
+        let id = subscription.id();
+        if let Some(first) = subscription.next().await {
+            if !stream.send(first) {
+                return Err(AppError::General("Terminal attachment unavailable".into()));
+            }
+        }
+        tokio::spawn(async move {
+            while let Some(item) = subscription.next().await {
+                if !stream.send(item) {
+                    break;
+                }
+            }
+        });
+        Ok(id)
+    }
+
+    async fn terminal_unsubscribe(
+        &self,
+        project_path: String,
+        subscription: Uuid,
+    ) -> Result<(), AppError> {
         let origin = project(self, &project_path).await?;
-        let manager = self.terminal_manager().clone();
-        blocking(move || manager.panel_output(&origin, &pty_id, after)).await
+        self.terminal_manager().detach_panel(
+            &origin,
+            &self.terminal_client().connection,
+            subscription,
+        );
+        Ok(())
+    }
+
+    async fn terminal_takeover(
+        &self,
+        project_path: String,
+        pty_id: String,
+        attachment: Uuid,
+    ) -> Result<(), AppError> {
+        let origin = project(self, &project_path).await?;
+        self.terminal_manager().takeover_panel(
+            &origin,
+            &pty_id,
+            &self.terminal_client().connection,
+            attachment,
+        )
     }
 
     async fn terminal_write(
         &self,
         project_path: String,
         pty_id: String,
+        grant: Uuid,
         data: String,
     ) -> Result<(), AppError> {
         let origin = project(self, &project_path).await?;
-        let manager = self.terminal_manager();
-        manager.require_panel(&origin, &pty_id)?;
-        manager.write_queued(&pty_id, data)?.await
+        self.terminal_manager()
+            .panel_write(
+                &origin,
+                &pty_id,
+                &self.terminal_client().connection,
+                grant,
+                data,
+            )?
+            .await
     }
 
     async fn terminal_resize(
         &self,
         project_path: String,
         pty_id: String,
+        grant: Uuid,
         cols: u16,
         rows: u16,
     ) -> Result<(), AppError> {
         let origin = project(self, &project_path).await?;
         let manager = self.terminal_manager().clone();
+        let client = self.terminal_client();
         blocking(move || {
-            manager.require_panel(&origin, &pty_id)?;
-            manager.resize(&pty_id, cols, rows)
+            manager.panel_resize(&origin, &pty_id, &client.connection, grant, cols, rows)
         })
         .await
     }
@@ -192,4 +271,29 @@ impl<T: TerminalPlacement> TerminalOperations for T {
         })
         .await
     }
+}
+
+/// Open the same attachment from native IPC or an admitted R2 project address.
+pub async fn open_terminal_subscription(
+    host: &impl TerminalPlacement,
+    project_path: &str,
+    pty_id: &str,
+    client: TerminalClient,
+    after: u64,
+    local: bool,
+) -> Result<PanelSubscription, AppError> {
+    let origin = project(host, project_path).await?;
+    if !host.terminal_attachment_current(&origin.address.project_id) {
+        return Err(AppError::RuntimeCapabilityUnavailable);
+    }
+    let subscription = host
+        .terminal_manager()
+        .attach_panel(&origin, pty_id, client, after, local)?;
+    // A local project switch or renderer release may have raced resolution
+    // and insertion. The window's detach and this second fence close both
+    // sides of that race.
+    if !host.terminal_attachment_current(&origin.address.project_id) {
+        return Err(AppError::RuntimeCapabilityUnavailable);
+    }
+    Ok(subscription)
 }

@@ -1132,6 +1132,11 @@ impl RemoteProject {
         stream: Option<Stream>,
     ) -> Result<Value, RuntimeError> {
         if declaration.channel_stream {
+            if declaration.capability == Capability::Terminals {
+                return self
+                    .terminal_subscription(operation, target, params, stream)
+                    .await;
+            }
             return self.activity(operation, params, stream).await;
         }
         // Releasing a connection-owned hold must work even if reconnect no

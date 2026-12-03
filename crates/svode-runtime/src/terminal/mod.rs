@@ -1,5 +1,9 @@
+mod attachment;
+pub use attachment::{PanelSubscription, TerminalClient};
 mod operations;
-pub use operations::{Operation, TerminalOperations, TerminalPlacement};
+pub use operations::{
+    Operation, TerminalOperations, TerminalPlacement, open_terminal_subscription,
+};
 mod process_tree;
 mod pty_ready;
 
@@ -63,7 +67,6 @@ pub struct TerminalSession {
 pub struct TerminalOutputEvent {
     pub pty_id: String,
     pub data: String,
-    pub position: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -112,6 +115,7 @@ struct PanelEntry {
     owner: PanelOwner,
     created_at: String,
     tail: OutputTail,
+    attachments: attachment::Attachments,
     // The live session is owned by TerminalProcess. Move its final
     // descriptor here on exit, so restoration cannot launch another shell.
     ended: Option<TerminalSession>,
@@ -193,22 +197,10 @@ struct OutputTail {
     chunks: VecDeque<OutputChunk>,
     size: usize,
     position: u64,
+    evicted_through: u64,
 }
 
 const MAX_TAIL_BYTES: usize = 2 * 1024 * 1024;
-const MAX_OUTPUT_PAGE_BYTES: usize = 128 * 1024;
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalOutput {
-    pub chunks: Vec<OutputChunk>,
-    /// True if the requested boundary is no longer retained.
-    pub gap: bool,
-    pub live: bool,
-    pub next: u64,
-    pub end: u64,
-}
-
 impl OutputTail {
     fn push(&mut self, data: String) -> u64 {
         self.position += 1;
@@ -220,37 +212,10 @@ impl OutputTail {
         while self.size > MAX_TAIL_BYTES {
             if let Some(oldest) = self.chunks.pop_front() {
                 self.size -= oldest.data.len();
+                self.evicted_through = oldest.position;
             }
         }
         self.position
-    }
-
-    fn read(&self, after: u64, live: bool) -> TerminalOutput {
-        let first = self
-            .chunks
-            .front()
-            .map_or(self.position + 1, |chunk| chunk.position);
-        let gap = after < first.saturating_sub(1) || after > self.position;
-        let boundary = if gap { first.saturating_sub(1) } else { after };
-        let mut size = 0;
-        let chunks: Vec<_> = self
-            .chunks
-            .iter()
-            .filter(|chunk| chunk.position > boundary)
-            .take_while(|chunk| {
-                size += chunk.data.len();
-                size <= MAX_OUTPUT_PAGE_BYTES
-            })
-            .cloned()
-            .collect();
-        let next = chunks.last().map_or(boundary, |chunk| chunk.position);
-        TerminalOutput {
-            chunks,
-            gap,
-            live,
-            next,
-            end: self.position,
-        }
     }
 }
 
@@ -304,6 +269,7 @@ type WriteDone = Box<dyn FnOnce(Result<(), AppError>) + Send>;
 /// One queued write of input to a terminal.
 struct InputWrite {
     data: String,
+    fence: Option<Arc<AtomicBool>>,
     done: WriteDone,
 }
 
@@ -340,6 +306,7 @@ impl TerminalInput {
                             write.data.as_bytes(),
                             ready.as_ref(),
                             &still_open,
+                            write.fence.as_deref(),
                         )
                         .map_err(|error| error.unwrap_or_else(|| session_not_found(&pty_id)))
                         .map(|()| record_input(&agent_surfaces, &pty_id))
@@ -356,9 +323,15 @@ impl TerminalInput {
     }
 
     /// Queues `data` behind the earlier writes; `done` gets its result.
-    fn send(&self, pty_id: &str, data: String, done: WriteDone) -> Result<(), AppError> {
+    fn send(
+        &self,
+        pty_id: &str,
+        data: String,
+        fence: Option<Arc<AtomicBool>>,
+        done: WriteDone,
+    ) -> Result<(), AppError> {
         self.queue
-            .send(InputWrite { data, done })
+            .send(InputWrite { data, fence, done })
             .map_err(|_| session_not_found(pty_id))
     }
 
@@ -383,8 +356,12 @@ fn write_input(
     mut data: &[u8],
     ready: Option<&PtyReady>,
     open: &AtomicBool,
+    fence: Option<&AtomicBool>,
 ) -> Result<(), Option<AppError>> {
     while !data.is_empty() {
+        if fence.is_some_and(|fence| !fence.load(Ordering::Acquire)) {
+            return Err(Some(attachment::writer_refused()));
+        }
         match writer.write(data) {
             Ok(0) => {
                 return Err(Some(
@@ -578,20 +555,6 @@ impl TerminalManager {
         Ok(list)
     }
 
-    pub(crate) fn panel_output(
-        &self,
-        project: &TerminalProject,
-        pty_id: &str,
-        after: u64,
-    ) -> Result<TerminalOutput, AppError> {
-        let panels = self.panels.lock().unwrap();
-        let entry = panels
-            .get(pty_id)
-            .filter(|entry| &entry.owner.project == project)
-            .ok_or_else(|| session_not_found(pty_id))?;
-        Ok(entry.tail.read(after, entry.ended.is_none()))
-    }
-
     pub fn is_panel(&self, pty_id: &str) -> bool {
         self.panels.lock().unwrap().contains_key(pty_id)
     }
@@ -772,6 +735,7 @@ impl TerminalManager {
                     owner,
                     created_at: now_rfc3339(),
                     tail: Default::default(),
+                    attachments: Default::default(),
                     ended: None,
                 },
             );
@@ -932,14 +896,21 @@ impl TerminalManager {
         data: String,
         done: impl FnOnce(Result<(), AppError>) + Send + 'static,
     ) -> Result<(), AppError> {
-        let sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| AppError::General("Terminal state lock poisoned".to_string()))?;
+        self.queue_write_fenced(pty_id, data, None, done)
+    }
+
+    fn queue_write_fenced(
+        &self,
+        pty_id: &str,
+        data: String,
+        fence: Option<Arc<AtomicBool>>,
+        done: impl FnOnce(Result<(), AppError>) + Send + 'static,
+    ) -> Result<(), AppError> {
+        let sessions = self.sessions.lock().unwrap();
         let process = sessions
             .get(pty_id)
             .ok_or_else(|| session_not_found(pty_id))?;
-        process.input.send(pty_id, data, Box::new(done))
+        process.input.send(pty_id, data, fence, Box::new(done))
     }
 
     /// Queues `data` in call order and gives the result of its write as a
@@ -993,7 +964,10 @@ impl TerminalManager {
     }
 
     pub fn kill(&self, pty_id: &str) -> Result<(), AppError> {
-        let panel = self.panels.lock().unwrap().remove(pty_id);
+        let panel = self.panels.lock().unwrap().remove(pty_id).map(|mut entry| {
+            entry.end();
+            entry
+        });
         let process = self
             .sessions
             .lock()
@@ -1082,7 +1056,10 @@ impl TerminalManager {
     }
 
     pub fn kill_all(&self) {
-        let panels = std::mem::take(&mut *self.panels.lock().unwrap());
+        let mut panels = std::mem::take(&mut *self.panels.lock().unwrap());
+        for panel in panels.values_mut() {
+            panel.end();
+        }
         let processes = match self.sessions.lock() {
             Ok(mut sessions) => sessions
                 .drain()
@@ -1422,19 +1399,16 @@ fn deliver_output(
         return;
     }
     update_agent_surface_output(agent_surfaces, pty_id, &data);
-    let position = panels
-        .lock()
-        .unwrap()
-        .get_mut(pty_id)
-        .map(|entry| entry.tail.push(data.clone()));
-    if generic && position.is_none() {
-        return;
+    if generic {
+        if let Some(entry) = panels.lock().unwrap().get_mut(pty_id) {
+            entry.output(data);
+        }
+    } else {
+        (host.deliver)(TerminalEvent::Output(TerminalOutputEvent {
+            pty_id: pty_id.to_owned(),
+            data,
+        }));
     }
-    (host.deliver)(TerminalEvent::Output(TerminalOutputEvent {
-        pty_id: pty_id.to_owned(),
-        data,
-        position,
-    }));
 }
 
 fn spawn_reader_loop(
@@ -1485,7 +1459,13 @@ fn spawn_reader_loop(
                             pty_id: pty_id.clone(),
                             message: e.to_string(),
                         };
-                        (host.deliver)(TerminalEvent::Error(payload));
+                        if generic {
+                            if let Some(entry) = panels.lock().unwrap().get_mut(&pty_id) {
+                                entry.error(payload.message);
+                            }
+                        } else {
+                            (host.deliver)(TerminalEvent::Error(payload));
+                        }
                         break;
                     }
                 }
@@ -1504,6 +1484,7 @@ fn spawn_reader_loop(
                 if let Some(process) = &process {
                     if let Some(entry) = panels.lock().unwrap().get_mut(&pty_id) {
                         entry.ended = Some(process.session.clone());
+                        entry.end();
                     }
                 }
                 process
@@ -1515,9 +1496,18 @@ fn spawn_reader_loop(
             finish_reader_surface(&agent_surfaces, &pty_id);
             release_writer(&writer_claims, &pty_id);
             (host.finished)(&pty_id, project_claim);
-            (host.deliver)(TerminalEvent::Exit(TerminalExitEvent {
-                pty_id: pty_id.clone(),
-            }));
+            // A shell tab linked to a managed session still has the
+            // local catalogue compatibility observer (until managed
+            // consumers move to the common stream). Generic panel views
+            // never read this event.
+            let linked = agent_surfaces
+                .lock()
+                .is_ok_and(|surfaces| surfaces.contains_key(&pty_id));
+            if !generic || linked {
+                (host.deliver)(TerminalEvent::Exit(TerminalExitEvent {
+                    pty_id: pty_id.clone(),
+                }));
+            }
         })
         .map(|_| ())
         .map_err(|e| AppError::General(format!("Failed to spawn terminal reader thread: {e}")))
@@ -3071,6 +3061,7 @@ mod tests {
                 .send(
                     "pty-held",
                     data.to_string(),
+                    None,
                     Box::new(move |result| {
                         let _ = done.send(result);
                     }),
@@ -3602,15 +3593,10 @@ mod panel_tests {
             tail.push(chunk.clone());
         }
         assert!(tail.size <= MAX_TAIL_BYTES);
-        let first = tail.read(0, true);
-        assert!(first.gap);
-        assert_eq!(first.chunks.first().unwrap().position, 45);
-        assert_eq!(first.chunks.len(), MAX_OUTPUT_PAGE_BYTES / 8192);
-        let second = tail.read(first.next, true);
-        assert!(!second.gap);
-        assert_eq!(second.chunks.first().unwrap().position, first.next + 1);
-        let latest = tail.read(300, false);
-        assert!(!latest.live && latest.chunks.is_empty() && latest.next == latest.end);
+        assert_eq!(tail.evicted_through, 44);
+        assert_eq!(tail.chunks.front().unwrap().position, 45);
+        assert_eq!(tail.chunks.back().unwrap().position, 300);
+        assert_eq!(tail.chunks.len(), 256);
     }
 
     #[cfg(unix)]

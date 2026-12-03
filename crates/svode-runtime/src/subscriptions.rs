@@ -109,6 +109,10 @@ impl SignalSubscriber {
         self.id
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.scopes.lock().unwrap().is_some()
+    }
+
     /// Call on the blocking executor since the OS watcher starts synchronously.
     pub fn watch(
         &self,

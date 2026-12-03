@@ -534,6 +534,8 @@ pub fn bind_window_project(
         .bind_project(window_label, project_id, view);
     if let WindowBinding::Bound { previous } = &binding {
         if let Some(previous) = previous {
+            app.state::<svode_runtime::terminal::TerminalManager>()
+                .detach_client(window_label);
             stop_project_runtime(app, previous);
         }
         emit_project_windows_changed(app);
@@ -643,6 +645,8 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             }
             app.state::<crate::runtime::RuntimeSignals>()
                 .release(&label);
+            app.state::<svode_runtime::terminal::TerminalManager>()
+                .detach_client(&label);
             let (released, had_projects) = window_state.remove_window(&label);
             if let Some(project_id) = released {
                 stop_project_runtime(app, &project_id);

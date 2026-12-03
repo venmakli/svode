@@ -381,6 +381,25 @@ impl ChannelClient {
             .await
     }
 
+    /// A position already rendered by this consumer, scoped to the current
+    /// runtime instance and exact source. The new attachment gets a snapshot
+    /// from that boundary (including a gap if history is no longer retained).
+    pub fn resume_at(
+        &self,
+        address: RequestAddress,
+        capability: Capability,
+        object: String,
+        position: u64,
+    ) -> ResumePosition {
+        ResumePosition {
+            instance_id: self.hello().instance_id,
+            address,
+            capability,
+            object,
+            position,
+        }
+    }
+
     pub async fn follow(
         &self,
         address: RequestAddress,

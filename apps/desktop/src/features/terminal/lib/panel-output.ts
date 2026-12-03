@@ -1,138 +1,271 @@
-// Basic positional readback of a generic panel terminal. The runtime owns
-// the tail and lifetime. Local live events continue to feed the active
-// xterm without a new scrollback limit. The future reconnect slice replaces
-// polling with its positioned stream attachment and writer admission.
+// Window attachment state only. The runtime owns the PTY, writer and tail.
 import {
-  readTerminalOutput,
-  attachPanelRoute,
+  openTerminalAttachment,
   detachPanelRoute,
-  type TerminalOutputEvent,
+  takeoverTerminal,
+  type TerminalAttachmentMessage,
 } from "../api/terminal";
-import { detachTerminalOutput, publishTerminalOutput } from "./output-bus";
+import {
+  detachTerminalOutput,
+  publishTerminalOutput,
+  publishTerminalReplay,
+} from "./output-bus";
+
+export interface PanelConnection {
+  phase:
+    | "connecting"
+    | "connected"
+    | "reconnecting"
+    | "unavailable"
+    | "detached"
+    | "exited";
+  writable: boolean;
+  owner: string | null;
+  gap: boolean;
+  error: string | null;
+  takingOver: boolean;
+}
 
 interface PanelReceiver {
+  state: PanelConnection;
   position: number;
-  restoring: boolean;
-  pending: Map<number, string>;
-  timer?: ReturnType<typeof setTimeout>;
+  channelBacked: boolean;
+  onExit: () => void;
 }
 
 const receivers = new Map<string, PanelReceiver>();
-const POLL_MS = 200;
+const listeners = new Map<string, Set<() => void>>();
 
 function current(id: string, receiver: PanelReceiver) {
   return receivers.get(id) === receiver;
 }
 
-function accept(
+function update(
   id: string,
   receiver: PanelReceiver,
-  position: number,
-  data: string,
+  patch: Partial<PanelConnection>,
 ) {
-  if (position <= receiver.position) return;
-  receiver.pending.set(position, data);
-  if (!receiver.restoring) drain(id, receiver);
-}
-
-function drain(id: string, receiver: PanelReceiver) {
-  while (receiver.pending.has(receiver.position + 1)) {
-    const position = receiver.position + 1;
-    const data = receiver.pending.get(position)!;
-    receiver.pending.delete(position);
-    receiver.position = position;
-    publishTerminalOutput(id, data);
-  }
-}
-
-export function receivePanelOutput(event: TerminalOutputEvent) {
-  const receiver = receivers.get(event.ptyId);
-  if (receiver && event.position != null) {
-    accept(event.ptyId, receiver, event.position, event.data);
-  }
-}
-
-async function readBatch(id: string, receiver: PanelReceiver) {
-  const output = await readTerminalOutput(id, receiver.position);
   if (!current(id, receiver)) return;
-  // A local event might have advanced beyond the request while it ran.
-  if (
-    output.gap &&
-    output.chunks.length &&
-    output.chunks[0].position > receiver.position + 1
-  ) {
-    receiver.position = output.chunks[0].position - 1;
-    for (const position of receiver.pending.keys()) {
-      if (position <= receiver.position) receiver.pending.delete(position);
+  receiver.state = { ...receiver.state, ...patch };
+  listeners.get(id)?.forEach((listener) => listener());
+}
+
+export function panelConnection(
+  id: string | null,
+): PanelConnection | undefined {
+  return id ? receivers.get(id)?.state : undefined;
+}
+
+export function subscribePanelConnection(
+  id: string | null,
+  listener: () => void,
+): () => void {
+  if (!id) return () => {};
+  const callbacks = listeners.get(id) ?? new Set();
+  callbacks.add(listener);
+  listeners.set(id, callbacks);
+  return () => {
+    callbacks.delete(listener);
+    if (!callbacks.size) listeners.delete(id);
+  };
+}
+
+function receive(
+  id: string,
+  receiver: PanelReceiver,
+  message: TerminalAttachmentMessage,
+  onExit: () => void,
+) {
+  if (!current(id, receiver)) return;
+  if (message.kind === "snapshot") {
+    // A snapshot includes only output beyond the last forwarded position.
+    // Suppress ghost replies while parsing the replay, even in a live view.
+    const chunks = message.value.chunks.filter(
+      (chunk) => chunk.position > receiver.position,
+    );
+    publishTerminalReplay(
+      id,
+      chunks.map((chunk) => chunk.data),
+    );
+    receiver.position = message.position;
+    receiver.channelBacked = message.value.channelBacked ?? false;
+    const { writer, live, gap } = message.value;
+    update(id, receiver, {
+      phase: live ? "connected" : "exited",
+      writable: live && Boolean(writer?.grant),
+      owner: writer?.name ?? null,
+      gap: receiver.state.gap || gap,
+      error: null,
+      takingOver: false,
+    });
+    if (!live) onExit();
+    return;
+  }
+  if (message.kind === "delta") {
+    if (message.position <= receiver.position) return;
+    receiver.position = message.position;
+    switch (message.value.type) {
+      case "output":
+        publishTerminalOutput(id, message.value.data);
+        break;
+      case "writer":
+        // Drain previously queued read-only output before enabling input.
+        if (message.value.writer?.grant) publishTerminalReplay(id, []);
+        update(id, receiver, {
+          writable: Boolean(message.value.writer?.grant),
+          owner: message.value.writer?.name ?? null,
+          takingOver: false,
+        });
+        break;
+      case "exit":
+        update(id, receiver, {
+          phase: "exited",
+          writable: false,
+          owner: null,
+          takingOver: false,
+        });
+        onExit();
+        break;
+      case "error":
+        update(id, receiver, { error: message.value.message });
+        break;
     }
+    return;
   }
-  for (const chunk of output.chunks) {
-    if (chunk.position <= receiver.position) continue;
-    receiver.pending.set(chunk.position, chunk.data);
-  }
-  // During hydration there is no attached xterm yet; all available history
-  // is replayed by the existing xterm attachment, never as live input.
-  drain(id, receiver);
-  return output;
+  update(id, receiver, {
+    phase:
+      message.kind === "reconnecting"
+        ? "reconnecting"
+        : message.kind === "restarted"
+          ? "exited"
+          : "unavailable",
+    writable: false,
+    owner: null,
+    takingOver: false,
+  });
+  if (message.kind === "restarted") onExit();
 }
 
 export function stopPanelOutput(id: string) {
-  const receiver = receivers.get(id);
-  if (receiver?.timer !== undefined) clearTimeout(receiver.timer);
   receivers.delete(id);
-  detachPanelRoute(id);
+  void detachPanelRoute(id);
   detachTerminalOutput(id);
+  listeners.get(id)?.forEach((listener) => listener());
 }
 
 export async function restorePanelOutput(
   id: string,
   onExit: () => void,
-  onError: (error: unknown) => void,
 ): Promise<boolean> {
   stopPanelOutput(id);
   const receiver: PanelReceiver = {
+    state: {
+      phase: "connecting",
+      writable: false,
+      owner: null,
+      gap: false,
+      error: null,
+      takingOver: false,
+    },
     position: 0,
-    restoring: true,
-    pending: new Map(),
+    channelBacked: false,
+    onExit,
   };
   receivers.set(id, receiver);
-  attachPanelRoute(id);
-  try {
-    let output = await readBatch(id, receiver);
-    if (!output) return false;
-    const boundary = output.end;
-    while (output.next < boundary) {
-      output = await readBatch(id, receiver);
-      if (!output) return false;
-    }
-    receiver.restoring = false;
-    drain(id, receiver);
-    const live = output.live;
-    if (!live && receiver.position >= output.end) return false;
+  return connectPanelOutput(id, receiver);
+}
 
-    const poll = async () => {
-      if (!current(id, receiver)) return;
-      try {
-        const output = await readBatch(id, receiver);
-        if (!output) return;
-        if (!output.live && receiver.position >= output.end) {
-          onExit();
-          return;
-        }
-        if (current(id, receiver)) {
-          receiver.timer = setTimeout(() => void poll(), POLL_MS);
-        }
-      } catch (error) {
-        if (current(id, receiver)) onError(error);
-      }
-    };
-    receiver.timer = setTimeout(() => void poll(), POLL_MS);
-    return live;
+async function connectPanelOutput(
+  id: string,
+  receiver: PanelReceiver,
+): Promise<boolean> {
+  try {
+    await openTerminalAttachment(id, receiver.position, (message) =>
+      receive(id, receiver, message, receiver.onExit),
+    );
+    return current(id, receiver) && receiver.state.phase !== "exited";
   } catch (error) {
     if (current(id, receiver)) {
-      stopPanelOutput(id);
+      update(id, receiver, {
+        phase: "unavailable",
+        writable: false,
+        owner: null,
+        error: error instanceof Error ? error.message : String(error),
+      });
       throw error;
     }
     return false;
   }
+}
+
+/** On an explicit retry/selection, free the long-lived byte-channel streams
+ * held by other panel tabs before reopening the selected one. Their PTYs and
+ * renderer histories stay alive. Ordinary embedded views are not detached. */
+export async function retryPanelOutput(
+  id: string,
+): Promise<boolean | undefined> {
+  const receiver = receivers.get(id);
+  if (
+    !receiver ||
+    (receiver.state.phase !== "unavailable" &&
+      receiver.state.phase !== "detached")
+  )
+    return;
+  update(id, receiver, { phase: "connecting", writable: false, error: null });
+  await Promise.all(
+    [...receivers.entries()]
+      .filter(
+        ([other, view]) =>
+          other !== id &&
+          view.channelBacked &&
+          (view.state.phase === "connected" ||
+            view.state.phase === "reconnecting"),
+      )
+      .map(([other, view]) => {
+        update(other, view, {
+          phase: "detached",
+          writable: false,
+          owner: null,
+          takingOver: false,
+        });
+        return detachPanelRoute(other);
+      }),
+  );
+  if (!current(id, receiver)) return false;
+  return connectPanelOutput(id, receiver);
+}
+
+export async function takePanelControl(id: string): Promise<void> {
+  const receiver = receivers.get(id);
+  if (
+    !receiver ||
+    receiver.state.phase !== "connected" ||
+    receiver.state.takingOver ||
+    receiver.state.writable
+  )
+    return;
+  update(id, receiver, { takingOver: true, error: null });
+  try {
+    await takeoverTerminal(id);
+    // Ownership changes only when the positioned stream says it did.
+  } catch (error) {
+    update(id, receiver, {
+      takingOver: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** The registry no longer contains this identity (closed or old runtime).
+ * Preserve the current console as ended evidence, not a new shell. */
+export function markPanelEnded(id: string) {
+  const receiver = receivers.get(id);
+  if (receiver)
+    update(id, receiver, {
+      phase: "exited",
+      writable: false,
+      owner: null,
+      takingOver: false,
+    });
+  void detachPanelRoute(id);
 }

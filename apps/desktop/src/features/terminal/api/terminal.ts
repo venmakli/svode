@@ -1,6 +1,7 @@
 import {
   killTerminal as killTerminalCommand,
-  attachPanelRoute,
+  openTerminalAttachment,
+  takeoverTerminal,
   supportsLocalTerminalBinding,
   detachPanelRoute,
   listTerminals as listTerminalSessions,
@@ -13,7 +14,6 @@ import {
   resizeTerminal as resizeTerminalSession,
   spawnTerminal as spawnTerminalSession,
   spawnManagedTerminal as spawnManagedTerminalSession,
-  readTerminalOutput as readTerminalOutputFromOwner,
   writeTerminal as writeTerminalInput,
 } from "@/platform/terminal";
 import type {
@@ -23,11 +23,16 @@ import type {
   TerminalOutputEvent,
   TerminalSession,
   PanelTerminal,
-  TerminalOutput,
+  TerminalAttachmentMessage,
   TerminalResourcePathDto,
 } from "@/platform/terminal";
 
-export { attachPanelRoute, detachPanelRoute, supportsLocalTerminalBinding };
+export {
+  openTerminalAttachment,
+  takeoverTerminal,
+  detachPanelRoute,
+  supportsLocalTerminalBinding,
+};
 
 export type {
   TerminalErrorEvent,
@@ -35,7 +40,7 @@ export type {
   TerminalOutputEvent,
   TerminalSession,
   PanelTerminal,
-  TerminalOutput,
+  TerminalAttachmentMessage,
   RegisterAgentTerminalSessionInput,
   TerminalResourcePathDto,
 };
@@ -78,13 +83,6 @@ export function listTerminals(projectPath: string): Promise<PanelTerminal[]> {
   return listTerminalSessions(projectPath);
 }
 
-export function readTerminalOutput(
-  ptyId: string,
-  after: number,
-): Promise<TerminalOutput> {
-  return readTerminalOutputFromOwner(ptyId, after);
-}
-
 export function prepareTerminalPaths(
   ptyId: string,
   paths: string[],
@@ -118,3 +116,13 @@ export function onTerminalExit(handler: (event: TerminalExitEvent) => void) {
 export function onTerminalError(handler: (event: TerminalErrorEvent) => void) {
   return listenTerminalErrors(handler);
 }
+
+export {
+  listenProjectConnection as onTerminalProjectConnection,
+  listenRuntimeSpaceRefresh as onTerminalRuntimeRefresh,
+} from "@/platform/runtime/signals";
+
+export {
+  getActiveCopySession,
+  subscribeActiveCopySession,
+} from "@/platform/runtime/copy-address";

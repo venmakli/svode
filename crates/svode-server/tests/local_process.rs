@@ -20,8 +20,8 @@ use svode_install::{
     install_standalone,
 };
 use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, Generations, PositionedItem, Rejection,
-    RequestAddress, SUPPORTED_GENERATIONS, SignalNotification,
+    ChannelClient, ChannelError, ClientClass, ClientHello, Generations, PositionedItem,
+    PositionedStream, Rejection, RequestAddress, SUPPORTED_GENERATIONS, SignalNotification,
 };
 use svode_runtime::framing::{Frame, read_frame, write_frame};
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
@@ -3707,10 +3707,14 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
         assert_eq!(two["projectAddress"], json!(b_address));
         assert_eq!(call(&owner,a_scope.clone(),"terminal_list",json!({})).await, json!([one.clone()]));
         assert_eq!(call(&owner,b_scope.clone(),"terminal_list",json!({})).await, json!([two.clone()]));
-        assert!(owner.call(b_scope.clone(),"terminal_resize",object(json!({"ptyId":one_id,"cols":90,"rows":35}))).await.is_err());
-        assert!(owner.call(b_scope.clone(),"terminal_output",object(json!({"ptyId":one_id,"after":0}))).await.is_err());
+        let mut view = owner.follow(a_scope.clone(), Capability::Terminals, one_id.into(), None).await.unwrap();
+        let first_snapshot = terminal_snapshot(&mut view).await;
+        let first_grant = first_snapshot["writer"]["grant"].clone();
+        assert!(!first_grant.is_null());
+        assert!(owner.call(b_scope.clone(),"terminal_resize",object(json!({"ptyId":one_id,"grant":first_grant,"cols":90,"rows":35}))).await.is_err());
+        assert!(owner.follow(b_scope.clone(), Capability::Terminals, one_id.into(), None).await.is_err());
         assert!(owner.call(b_scope.clone(),"terminal_kill",object(json!({"ptyId":one_id}))).await.is_err());
-        assert!(owner.call(b_scope.clone(),"terminal_write",object(json!({"ptyId":one_id,"data":"exit\r"}))).await.is_err());
+        assert!(owner.call(b_scope.clone(),"terminal_write",object(json!({"ptyId":one_id,"grant":first_grant,"data":"exit\r"}))).await.is_err());
 
         let quoted = call(&owner, space.clone(), "terminal_prepare_resource_paths",
             json!({"ptyId":one_id,"version":1,"resourceKind":"file","relativePath":"with ' quote.md"})).await;
@@ -3725,11 +3729,32 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
         let local_unquoted = local_quoted.as_str().unwrap().strip_prefix("'").unwrap().strip_suffix("'").unwrap().replace("'\"'\"'", "'");
         assert_eq!(Path::new(&local_unquoted).canonicalize().unwrap(), resource.canonicalize().unwrap());
 
-        call(&owner,a_scope.clone(),"terminal_resize",json!({"ptyId":one_id,"cols":111,"rows":42})).await;
-        call(&owner,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"data":"printf '\\nPID:%s\\nCWD:%s\\n' \"$$\" \"$PWD\"; stty size\r"})).await;
-        let (position, output) = terminal_until(&owner,&a_scope,one_id,0,|text| text.contains("42 111") && text.lines().any(|line| line.trim().strip_prefix("CWD:").is_some_and(|path| Path::new(path).canonicalize().ok() == a.join("notes").canonicalize().ok()))).await;
+        call(&owner,a_scope.clone(),"terminal_resize",json!({"ptyId":one_id,"grant":first_grant,"cols":111,"rows":42})).await;
+        call(&owner,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"grant":first_grant,"data":"printf '\\nPID:%s\\nCWD:%s\\n' \"$$\" \"$PWD\"; stty size\r"})).await;
+        let output = terminal_until(&mut view,|text| text.contains("42 111") && text.lines().any(|line| line.trim().strip_prefix("CWD:").is_some_and(|path| Path::new(path).canonicalize().ok() == a.join("notes").canonicalize().ok()))).await;
         let pid = output.lines().filter_map(|line| line.trim().strip_prefix("PID:").and_then(|pid| pid.parse::<u32>().ok())).next().unwrap();
 
+        let second_install = tempfile::tempdir().unwrap();
+        let second_identity = RuntimeHost::open(second_install.path()).unwrap();
+        let second_device = DeviceIdentity { id: second_identity.identity().owner().device_id, name: "Second terminal device".into() };
+        assert_ne!(device.id, second_device.id);
+        let (observer, mut observer_bridge) = open_owner_bridge(&installation, &second_device, None, SUPPORTED_GENERATIONS).await;
+        let observer = observer.unwrap();
+        let mut second_view = observer.follow(a_scope.clone(), Capability::Terminals, one_id.into(), None).await.unwrap();
+        let second_snapshot = terminal_snapshot(&mut second_view).await;
+        assert_eq!(second_snapshot["writer"]["name"], device.name);
+        assert!(second_snapshot["writer"]["grant"].is_null());
+        assert!(observer.call(a_scope.clone(),"terminal_write",object(json!({"ptyId":one_id,"grant":first_grant,"data":"STALE\r"}))).await.is_err());
+        assert!(observer.call(a_scope.clone(),"terminal_resize",object(json!({"ptyId":one_id,"grant":first_grant,"cols":200,"rows":30}))).await.is_err());
+        call(&observer,a_scope.clone(),"terminal_takeover",json!({"ptyId":one_id,"attachment":second_snapshot["attachmentId"]})).await;
+        let previous_writer = terminal_writer(&mut view).await;
+        assert_eq!(previous_writer["name"], second_device.name);
+        assert!(previous_writer["grant"].is_null());
+        let new_writer = terminal_writer(&mut second_view).await;
+        let second_grant = new_writer["grant"].clone();
+        assert!(!second_grant.is_null());
+        assert!(owner.call(a_scope.clone(),"terminal_write",object(json!({"ptyId":one_id,"grant":first_grant,"data":"STALE\r"}))).await.is_err());
+        assert!(owner.call(a_scope.clone(),"terminal_resize",object(json!({"ptyId":one_id,"grant":first_grant,"cols":200,"rows":30}))).await.is_err());
         let status: LifecycleStatus = serde_json::from_value(call(&owner,RequestAddress::Host,STATUS_OPERATION,json!({})).await).unwrap();
         assert_eq!(status.work.iter().filter(|item| matches!(&item.work, Work::Operation {operation, ..} if operation == "terminal")).count(),2);
         // Neither removal of this project nor an unconfirmed runtime stop can
@@ -3738,9 +3763,14 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
         assert_eq!(call(&owner,RequestAddress::Host,STOP_OPERATION,json!({})).await["outcome"],"needs_confirmation");
 
         let first_instance = owner.hello().instance_id;
+        let resume = view.resume_position();
+        drop(view);
         drop(owner);
         drop(direct);
         assert!(bridge.wait().await.unwrap().success());
+
+        call(&observer,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"grant":second_grant,"data":"printf '\nDURING:%s\n' \"$$\"\r"})).await;
+        terminal_until(&mut second_view, |text| text.contains(&format!("DURING:{pid}"))).await;
 
         let (returned, mut returned_bridge) = open_owner_bridge(&installation,&device,None,SUPPORTED_GENERATIONS).await;
         let returned = returned.unwrap();
@@ -3750,15 +3780,29 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
         let a_list = call(&returned,a_scope.clone(),"terminal_list",json!({})).await;
         assert_eq!(a_list[0]["ptyId"],one_id);
         assert_eq!(a_list[0]["cols"],111);
-        let (_, replay) = terminal_until(&returned,&a_scope,one_id,0,|text| text.contains("42 111")).await;
-        assert!(replay.contains(&format!("PID:{pid}")));
-        call(&returned,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"data":"printf '\\nRETURN:%s\\n' \"$$\"\r"})).await;
-        terminal_until(&returned,&a_scope,one_id,position,|text| text.contains(&format!("RETURN:{pid}"))).await;
+        let mut restored = returned.follow(a_scope.clone(), Capability::Terminals, one_id.into(), resume).await.unwrap();
+        let replay = terminal_snapshot(&mut restored).await;
+        assert!(!replay["gap"].as_bool().unwrap());
+        assert_eq!(replay["writer"]["name"], second_device.name);
+        assert!(replay["writer"]["grant"].is_null());
+        let replayed = replay["chunks"].as_array().unwrap().iter().map(|chunk| chunk["data"].as_str().unwrap()).collect::<String>();
+        assert!(replayed.contains(&format!("DURING:{pid}")));
+        assert!(!replayed.contains(&format!("PID:{pid}")));
+        drop(second_view);
+        drop(observer);
+        assert!(observer_bridge.wait().await.unwrap().success());
+        assert!(terminal_writer(&mut restored).await.is_null());
+        call(&returned,a_scope.clone(),"terminal_takeover",json!({"ptyId":one_id,"attachment":replay["attachmentId"]})).await;
+        let returned_grant = terminal_writer(&mut restored).await["grant"].clone();
+        assert_ne!(returned_grant, first_grant);
+        assert!(returned.call(a_scope.clone(),"terminal_write",object(json!({"ptyId":one_id,"grant":first_grant,"data":"STALE\r"}))).await.is_err());
+        call(&returned,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"grant":returned_grant,"data":"printf '\nRETURN:%s\n' \"$$\"\r"})).await;
+        terminal_until(&mut restored, |text| text.contains(&format!("RETURN:{pid}"))).await;
 
         call(&returned,b_scope.clone(),"terminal_kill",json!({"ptyId":two_id})).await;
         assert_eq!(call(&returned,b_scope.clone(),"terminal_list",json!({})).await,json!([]));
         assert_eq!(call(&returned,a_scope.clone(),"terminal_list",json!({})).await[0]["live"],true);
-        call(&returned,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"data":"exit\r"})).await;
+        call(&returned,a_scope.clone(),"terminal_write",json!({"ptyId":one_id,"grant":returned_grant,"data":"exit\r"})).await;
         timeout(Duration::from_secs(8),async {
             loop {
                 let list = call(&returned,a_scope.clone(),"terminal_list",json!({})).await;
@@ -3769,6 +3813,7 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("shell exit releases live work");
+        drop(restored);
         call(&returned,a_scope.clone(),"terminal_kill",json!({"ptyId":one_id})).await;
         assert_eq!(call(&returned,a_scope.clone(),"terminal_list",json!({})).await,json!([]));
 
@@ -3776,9 +3821,40 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
         let remaining = returned.call_keyed(space_scope(&b_address,None),"terminal_spawn",
             object(json!({"cols":80,"rows":24})),returned.operation_key()).await.unwrap();
         let remaining_id = remaining["ptyId"].as_str().unwrap();
-        call(&returned,b_scope.clone(),"terminal_write",json!({"ptyId":remaining_id,"data":"printf '\\nPID:%s\\n' \"$$\"\r"})).await;
-        let (_, text) = terminal_until(&returned,&b_scope,remaining_id,0,|text| text.lines().any(|line| line.trim().strip_prefix("PID:").is_some_and(|pid| pid.parse::<u32>().is_ok()))).await;
+        let mut final_view = returned.follow(b_scope.clone(), Capability::Terminals, remaining_id.into(), None).await.unwrap();
+        let final_grant = terminal_snapshot(&mut final_view).await["writer"]["grant"].clone();
+        call(&returned,b_scope.clone(),"terminal_write",json!({"ptyId":remaining_id,"grant":final_grant,"data":"printf '\\nPID:%s\\n' \"$$\"\r"})).await;
+        let text = terminal_until(&mut final_view,|text| text.lines().any(|line| line.trim().strip_prefix("PID:").is_some_and(|pid| pid.parse::<u32>().is_ok()))).await;
         let remaining_pid = text.lines().filter_map(|line| line.trim().strip_prefix("PID:").and_then(|pid| pid.parse::<u32>().ok())).next().unwrap();
+        // The inherited byte-channel stream budget is finite. A fifth
+        // attachment receives a typed busy response; cancelling one stream
+        // releases that resource without stopping the PTY or its other views.
+        let mut extra_views = Vec::new();
+        for _ in 1..svode_runtime::channel::MAX_STREAMS_PER_DIRECTION {
+            let mut extra = returned.follow(b_scope.clone(), Capability::Terminals, remaining_id.into(), None).await.unwrap();
+            assert_eq!(terminal_snapshot(&mut extra).await["live"], true);
+            extra_views.push(extra);
+        }
+        assert!(matches!(returned.follow(b_scope.clone(), Capability::Terminals, remaining_id.into(), None).await,
+            Err(ChannelError::Operation(RuntimeError::TransportBusy))));
+        drop(extra_views.pop());
+        let resume_position = final_view.resume_position().unwrap().position;
+        let mut recovered = timeout(Duration::from_secs(8), async {
+            loop {
+                let resume = returned.resume_at(b_scope.clone(), Capability::Terminals, remaining_id.into(), resume_position);
+                match returned.follow(b_scope.clone(), Capability::Terminals, remaining_id.into(), Some(resume)).await {
+                    Ok(view) => break view,
+                    Err(ChannelError::Operation(RuntimeError::TransportBusy)) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(error) => panic!("terminal stream recovery failed: {error:?}"),
+                }
+            }
+        }).await.expect("released stream credit");
+        let recovery = terminal_snapshot(&mut recovered).await;
+        assert_eq!(recovery["live"], true);
+        assert!(recovery["chunks"].as_array().unwrap().iter().all(|chunk| chunk["position"].as_u64().unwrap() > resume_position));
+        assert!(!recovery["chunks"].as_array().unwrap().iter().any(|chunk| chunk["data"].as_str().unwrap().contains(&format!("PID:{remaining_pid}"))));
+        drop(recovered);
+        drop(extra_views);
         let status = call(&returned,RequestAddress::Host,STATUS_OPERATION,json!({})).await;
         assert_eq!(call(&returned,RequestAddress::Host,STOP_OPERATION,json!({"confirmation":status["confirmation"]})).await["outcome"],"stopping");
         assert!(process.wait().await.unwrap().success());
@@ -3787,37 +3863,55 @@ async fn generic_terminals_keep_their_project_process_across_owner_connections()
     }).await.expect("shared terminal host process scenario");
 }
 
-async fn terminal_until(
-    client: &ChannelClient,
-    address: &RequestAddress,
-    id: &str,
-    mut after: u64,
-    ready: impl Fn(&str) -> bool,
-) -> (u64, String) {
+async fn terminal_snapshot(stream: &mut PositionedStream<'_>) -> Value {
+    let item = timeout(Duration::from_secs(8), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let PositionedItem::Snapshot { value, .. } = item else {
+        panic!("terminal attachment did not start with a snapshot")
+    };
+    value
+}
+
+async fn terminal_writer(stream: &mut PositionedStream<'_>) -> Value {
     timeout(Duration::from_secs(8), async {
-        let mut text = String::new();
         loop {
-            let batch = call(
-                client,
-                address.clone(),
-                "terminal_output",
-                json!({"ptyId":id,"after":after}),
-            )
-            .await;
-            assert_eq!(batch["gap"], false);
-            for chunk in batch["chunks"].as_array().unwrap() {
-                assert_eq!(chunk["position"], after + 1);
-                after += 1;
-                text.push_str(chunk["data"].as_str().unwrap());
+            match stream.next().await.unwrap().unwrap() {
+                PositionedItem::Delta { value, .. } if value["type"] == "writer" => {
+                    return value["writer"].clone();
+                }
+                PositionedItem::Snapshot { value, .. } => return value["writer"].clone(),
+                _ => {}
             }
-            assert_eq!(batch["next"], after);
-            if ready(&text) {
-                return (after, text);
-            }
-            assert_eq!(batch["live"], true);
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("terminal {id} did not produce expected output"))
+    .expect("terminal writer transition")
+}
+
+async fn terminal_until(stream: &mut PositionedStream<'_>, ready: impl Fn(&str) -> bool) -> String {
+    timeout(Duration::from_secs(8), async {
+        let mut text = String::new();
+        loop {
+            match stream.next().await.unwrap().unwrap() {
+                PositionedItem::Delta { value, .. } if value["type"] == "output" => {
+                    text.push_str(value["data"].as_str().unwrap())
+                }
+                PositionedItem::Snapshot { value, .. } => {
+                    assert_eq!(value["gap"], false);
+                    for chunk in value["chunks"].as_array().unwrap() {
+                        text.push_str(chunk["data"].as_str().unwrap());
+                    }
+                }
+                _ => {}
+            }
+            if ready(&text) {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("terminal did not produce expected output")
 }

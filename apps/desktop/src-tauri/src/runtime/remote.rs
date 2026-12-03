@@ -43,6 +43,7 @@ pub(crate) mod copy;
 mod navigation_projection;
 mod signals;
 pub(crate) mod status;
+mod terminal;
 
 use status::{ConnectionPhase, ConnectionState, ReconnectGate};
 
@@ -416,6 +417,7 @@ struct Connected {
     catalogs: HashMap<u64, u64>,
     drafts: HashMap<u64, u64>,
     activities: HashMap<u64, JoinHandle<()>>,
+    terminal_streams: HashMap<String, JoinHandle<()>>,
     sessions: HashMap<SessionKey, String>,
     agent_project_root: Option<String>,
     participant: Option<uuid::Uuid>,

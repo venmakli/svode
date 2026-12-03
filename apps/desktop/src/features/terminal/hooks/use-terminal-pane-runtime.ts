@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import {
@@ -10,6 +10,7 @@ import {
   attachTerminalView,
   type TerminalViewAttachment,
 } from "@/features/terminal/lib/output-bus";
+import { panelConnection, subscribePanelConnection } from "../lib/panel-output";
 import { reportPaneSize } from "@/features/terminal/lib/pane-size-handoff";
 import type { TerminalTab } from "@/features/terminal/model/types";
 import { useTerminalDrop } from "@/features/terminal/hooks/use-terminal-drop";
@@ -79,15 +80,30 @@ export function useTerminalPaneRuntime({
 
   useEffect(() => {
     ptyIdRef.current = tab.ptyId;
-    // Resizes before the PTY existed were dropped; catch it up to the pane.
-    const terminal = terminalRef.current;
-    if (!tab.ptyId || !terminal) return;
-    void resizeTerminal(tab.ptyId, terminal.cols, terminal.rows).catch(
-      (error) => {
-        console.warn("Failed to resize terminal:", error);
-      },
-    );
   }, [tab.ptyId]);
+
+  const connection = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => subscribePanelConnection(tab.ptyId, listener),
+      [tab.ptyId],
+    ),
+    useCallback(() => panelConnection(tab.ptyId), [tab.ptyId]),
+  );
+
+  const acceptsInput = useCallback(() => {
+    const ptyId = ptyIdRef.current;
+    if (!ptyId || !viewAttachmentRef.current?.acceptsInput()) return false;
+    const panel = panelConnection(ptyId);
+    return !panel || (panel.phase === "connected" && panel.writable);
+  }, []);
+  const syncSize = useCallback(() => {
+    const terminal = terminalRef.current;
+    const ptyId = ptyIdRef.current;
+    if (!ptyId || !terminal || !acceptsInput()) return;
+    void resizeTerminal(ptyId, terminal.cols, terminal.rows).catch((error) => {
+      console.warn("Failed to resize terminal:", error);
+    });
+  }, [acceptsInput]);
 
   useEffect(() => {
     activeRef.current = active;
@@ -103,7 +119,11 @@ export function useTerminalPaneRuntime({
     containerRef,
     terminalRef,
     ptyId: tab.ptyId,
-    enabled: tab.status === "ready" && active && panelOpen,
+    enabled:
+      tab.status === "ready" &&
+      active &&
+      panelOpen &&
+      (!connection || connection.writable),
   });
 
   const fitTerminal = useCallback((options: FitRequestOptions = {}) => {
@@ -193,7 +213,7 @@ export function useTerminalPaneRuntime({
     const fitAddon = new FitAddon();
     const writeInput = (data: string) => {
       const ptyId = ptyIdRef.current;
-      if (!ptyId || !viewAttachmentRef.current?.acceptsInput()) return;
+      if (!ptyId || !acceptsInput()) return;
       void writeTerminal(ptyId, data).catch((error) => {
         console.warn("Failed to write terminal input:", error);
       });
@@ -225,14 +245,14 @@ export function useTerminalPaneRuntime({
       }),
       terminal.onBinary((data) => {
         const ptyId = ptyIdRef.current;
-        if (!ptyId || !viewAttachmentRef.current?.acceptsInput()) return;
+        if (!ptyId || !acceptsInput()) return;
         void writeTerminal(ptyId, data).catch((error) => {
           console.warn("Failed to write terminal binary input:", error);
         });
       }),
       terminal.onResize(({ cols, rows }) => {
         const ptyId = ptyIdRef.current;
-        if (!ptyId) return;
+        if (!ptyId || !acceptsInput()) return;
         void resizeTerminal(ptyId, cols, rows).catch((error) => {
           console.warn("Failed to resize terminal:", error);
         });
@@ -261,22 +281,39 @@ export function useTerminalPaneRuntime({
       terminalRef.current = null;
       fitAddonRef.current = null;
     };
-  }, [cancelPendingFits, scheduleStabilizedFit, terminalVisible]);
+  }, [acceptsInput, cancelPendingFits, scheduleStabilizedFit, terminalVisible]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
     if (!tab.ptyId || !terminalVisible || !terminal) return;
-    const attachment = attachTerminalView(tab.ptyId, {
-      write: (data, onProcessed) => terminal.write(data, onProcessed),
-    });
+    const attachment = attachTerminalView(
+      tab.ptyId,
+      {
+        write: (data, onProcessed) => terminal.write(data, onProcessed),
+      },
+      syncSize,
+    );
     viewAttachmentRef.current = attachment;
+    syncSize();
     return () => {
       attachment.detach();
       if (viewAttachmentRef.current === attachment) {
         viewAttachmentRef.current = null;
       }
     };
-  }, [tab.ptyId, terminalVisible]);
+  }, [tab.ptyId, terminalVisible, syncSize]);
+
+  useEffect(() => {
+    if (!connection?.writable) return;
+    syncSize();
+    if (active && panelOpen) scheduleStabilizedFit({ focus: true });
+  }, [
+    connection?.writable,
+    active,
+    panelOpen,
+    syncSize,
+    scheduleStabilizedFit,
+  ]);
 
   useEffect(() => {
     const updateTheme = () => {
@@ -319,5 +356,11 @@ export function useTerminalPaneRuntime({
     return () => resizeObserver.disconnect();
   }, [active, panelOpen, requestTerminalFit]);
 
-  return { containerRef, terminalVisible, dropOverlay, dropHandlers };
+  return {
+    containerRef,
+    terminalVisible,
+    dropOverlay,
+    dropHandlers,
+    connection,
+  };
 }

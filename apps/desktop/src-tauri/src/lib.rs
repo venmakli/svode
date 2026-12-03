@@ -96,6 +96,11 @@ pub fn run() {
                 webview
                     .state::<runtime::RuntimeSignals>()
                     .release(webview.label());
+                if let Some(terminals) =
+                    webview.try_state::<svode_runtime::terminal::TerminalManager>()
+                {
+                    terminals.detach_client(webview.label());
+                }
                 agent_runtime::release_webview(webview.app_handle(), webview.label());
                 webview
                     .state::<ssh::inspection::Attempts>()

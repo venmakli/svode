@@ -68,6 +68,12 @@ pub(crate) struct LocalRuntime<'a> {
 }
 
 impl LocalRuntime<'_> {
+    pub(crate) fn has_active_signal_connection(&self) -> bool {
+        self.subscriber
+            .as_ref()
+            .is_some_and(|subscriber| subscriber.is_connected())
+    }
+
     pub(crate) async fn registered_project(&self, id: String) -> Result<RegistryEntry, AppError> {
         let host = self.host.clone();
         crate::commands::blocking(move || {

@@ -3,8 +3,10 @@ import { invokeCommand as invoke } from "@/platform/native/invoke";
 import { listen, type UnlistenFn } from "@/platform/native/events";
 import {
   invokeRuntime,
+  openRuntimeStream,
   RuntimeCapabilityUnavailableError,
 } from "@/platform/runtime/client";
+import { runtimeSignalConnection } from "@/platform/runtime/signals";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 
 export interface TerminalSession {
@@ -18,7 +20,6 @@ export interface TerminalSession {
 export interface TerminalOutputEvent {
   ptyId: string;
   data: string;
-  position?: number | null;
 }
 
 export interface TerminalExitEvent {
@@ -39,26 +40,128 @@ export interface PanelTerminal extends TerminalSession {
   live: boolean;
 }
 
-export interface TerminalOutput {
-  chunks: { position: number; data: string }[];
-  gap: boolean;
-  live: boolean;
-  next: number;
-  end: number;
+export interface TerminalWriter {
+  name: string;
+  grant: string | null;
 }
 
-// These addresses are issued by spawn/list and remain fixed for the PTY.
-// Detached callbacks cannot accidentally send the ID to another project or
-// to the managed local-only compatibility commands.
+export type TerminalAttachmentMessage =
+  | {
+      kind: "snapshot";
+      position: number;
+      value: {
+        attachmentId: string;
+        writer: TerminalWriter | null;
+        chunks: { position: number; data: string }[];
+        gap: boolean;
+        live: boolean;
+        channelBacked?: boolean;
+      };
+    }
+  | {
+      kind: "delta";
+      position: number;
+      value:
+        | { type: "output"; data: string }
+        | { type: "writer"; writer: TerminalWriter | null }
+        | { type: "exit" }
+        | { type: "error"; message: string };
+    }
+  | { kind: "reconnecting" | "restarted" | "unavailable" };
+
+// Addresses are issued by spawn/list and remain fixed for the PTY.
+// A detached callback must not fall through to managed compatibility IPC.
 const panelProjects = new Map<string, string>();
-const activePanels = new Map<string, object>();
 
-export function attachPanelRoute(ptyId: string): void {
-  activePanels.set(ptyId, {});
+interface PanelRoute {
+  attachmentId: string | null;
+  grant: string | null;
+  subscription: string | null;
+}
+const activePanels = new Map<string, PanelRoute>();
+
+function releasePanelSubscription(projectPath: string, subscription: string) {
+  return invokeRuntime("terminal_unsubscribe", {
+    projectPath,
+    subscription,
+  }).catch(() => {});
 }
 
-export function detachPanelRoute(ptyId: string): void {
+export async function openTerminalAttachment(
+  ptyId: string,
+  after: number,
+  onMessage: (message: TerminalAttachmentMessage) => void,
+): Promise<void> {
+  const projectPath = panelProjects.get(ptyId);
+  if (!projectPath) throw new Error("Terminal has no project address");
+  void detachPanelRoute(ptyId);
+  const route: PanelRoute = {
+    attachmentId: null,
+    grant: null,
+    subscription: null,
+  };
+  activePanels.set(ptyId, route);
+  try {
+    const connection = await runtimeSignalConnection();
+    if (activePanels.get(ptyId) !== route) return;
+    const subscription = await openRuntimeStream<
+      string,
+      TerminalAttachmentMessage
+    >(
+      "terminal_subscribe",
+      { projectPath, ptyId, after },
+      (message) => {
+        if (activePanels.get(ptyId) !== route) return;
+        if (message.kind === "snapshot") {
+          route.attachmentId = message.value.attachmentId;
+          route.grant = message.value.writer?.grant ?? null;
+        } else if (message.kind === "delta") {
+          if (message.value.type === "writer")
+            route.grant = message.value.writer?.grant ?? null;
+          if (message.value.type === "exit") route.grant = null;
+        } else {
+          route.attachmentId = null;
+          route.grant = null;
+        }
+        onMessage(message);
+      },
+      connection,
+    );
+    if (activePanels.get(ptyId) !== route) {
+      void releasePanelSubscription(projectPath, subscription);
+    } else {
+      route.subscription = subscription;
+    }
+  } catch (error) {
+    if (activePanels.get(ptyId) === route) activePanels.delete(ptyId);
+    if (
+      error &&
+      typeof error === "object" &&
+      "class" in error &&
+      error.class === "transport_busy"
+    ) {
+      throw new Error(m.terminal_connection_busy(), { cause: error });
+    }
+    throw error;
+  }
+}
+
+export function detachPanelRoute(ptyId: string): Promise<unknown> {
+  const route = activePanels.get(ptyId);
   activePanels.delete(ptyId);
+  const projectPath = panelProjects.get(ptyId);
+  if (route?.subscription && projectPath) {
+    return releasePanelSubscription(projectPath, route.subscription);
+  }
+  return Promise.resolve();
+}
+
+export async function takeoverTerminal(ptyId: string): Promise<void> {
+  const projectPath = panelProjects.get(ptyId);
+  const attachment = activePanels.get(ptyId)?.attachmentId;
+  if (!projectPath || !attachment)
+    throw new Error(m.runtime_error_connection_unavailable());
+  await invokeRuntime("terminal_takeover", { projectPath, ptyId, attachment });
 }
 
 export interface RegisterAgentTerminalSessionInput {
@@ -120,42 +223,51 @@ export async function listTerminals(
   return sessions;
 }
 
-export function readTerminalOutput(
-  ptyId: string,
-  after: number,
-): Promise<TerminalOutput> {
-  const projectPath = panelProjects.get(ptyId);
-  if (!projectPath)
-    return Promise.reject(new Error("Terminal has no project address"));
-  return invokeRuntime("terminal_output", { projectPath, ptyId, after });
-}
-
-// Native runtime requests can be dispatched concurrently. Queue the input
-// of each pane in its original call order, not the workers' scheduling order.
+// Native runtime requests can be dispatched concurrently. Preserve input
+// order, and independently preserve resize order without blocking on a PTY
+// that takes no input. Queued actions never acquire a replacement grant.
 const pendingWrites = new Map<string, Promise<void>>();
+const pendingResizes = new Map<string, Promise<void>>();
+
+function queuePanelMutation(
+  ptyId: string,
+  pending: Map<string, Promise<void>>,
+  send: (grant: string) => Promise<void>,
+): Promise<void> {
+  const attachment = activePanels.get(ptyId);
+  const grant = attachment?.grant;
+  const previous = pending.get(ptyId) ?? Promise.resolve();
+  const current = previous
+    .catch(() => {})
+    .then(() => {
+      if (
+        !grant ||
+        activePanels.get(ptyId) !== attachment ||
+        attachment.grant !== grant
+      )
+        return;
+      return send(grant);
+    });
+  pending.set(ptyId, current);
+  void current
+    .finally(() => {
+      if (pending.get(ptyId) === current) pending.delete(ptyId);
+    })
+    .catch(() => {});
+  return current;
+}
 
 export function writeTerminal(ptyId: string, data: string): Promise<void> {
   const projectPath = panelProjects.get(ptyId);
   if (!projectPath) return invoke("managed_terminal_write", { ptyId, data });
-  const attachment = activePanels.get(ptyId);
-  const previous = pendingWrites.get(ptyId) ?? Promise.resolve();
-  const current = previous
-    .catch(() => {})
-    .then(() => {
-      if (!attachment || activePanels.get(ptyId) !== attachment) return;
-      return invokeRuntime<void>("terminal_write", {
-        projectPath,
-        ptyId,
-        data,
-      });
-    });
-  pendingWrites.set(ptyId, current);
-  void current
-    .finally(() => {
-      if (pendingWrites.get(ptyId) === current) pendingWrites.delete(ptyId);
-    })
-    .catch(() => {});
-  return current;
+  return queuePanelMutation(ptyId, pendingWrites, (grant) =>
+    invokeRuntime<void>("terminal_write", {
+      projectPath,
+      ptyId,
+      grant,
+      data,
+    }),
+  );
 }
 
 export function resizeTerminal(
@@ -164,9 +276,17 @@ export function resizeTerminal(
   rows: number,
 ): Promise<void> {
   const projectPath = panelProjects.get(ptyId);
-  return projectPath
-    ? invokeRuntime("terminal_resize", { projectPath, ptyId, cols, rows })
-    : invoke("managed_terminal_resize", { ptyId, cols, rows });
+  if (!projectPath)
+    return invoke("managed_terminal_resize", { ptyId, cols, rows });
+  return queuePanelMutation(ptyId, pendingResizes, (grant) =>
+    invokeRuntime<void>("terminal_resize", {
+      projectPath,
+      ptyId,
+      grant,
+      cols,
+      rows,
+    }),
+  );
 }
 
 export function killTerminal(ptyId: string): Promise<void> {

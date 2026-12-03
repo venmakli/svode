@@ -44,6 +44,9 @@ const CONFIRM_OWNER_PROFILE: &str = "confirm_owner_profile";
 const READ_OWNER_PROFILE: &str = "read_owner_profile";
 const UPDATE_OWNER_PROFILE: &str = "update_owner_profile";
 
+/// Resource budget of one existing byte connection in either direction.
+pub const MAX_STREAMS_PER_DIRECTION: usize = flow::MAX_STREAMS;
+
 pub const GENERATION: u16 = 1;
 pub const SUPPORTED_GENERATIONS: Generations = Generations {
     min: GENERATION,

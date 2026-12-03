@@ -75,6 +75,7 @@ pub struct Connection {
     projection: Projection,
     identity: CallerIdentity,
     author_source: AuthorSource,
+    device_name: Option<String>,
 }
 
 impl Connection {
@@ -84,6 +85,7 @@ impl Connection {
             projection,
             identity,
             author_source: AuthorSource::GitConfig,
+            device_name: None,
         }
     }
 
@@ -95,7 +97,17 @@ impl Connection {
             projection,
             identity,
             author_source: AuthorSource::ParticipantProfile,
+            device_name: None,
         }
+    }
+
+    pub(crate) fn with_device_name(mut self, name: Option<String>) -> Self {
+        self.device_name = name;
+        self
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        self.device_name.as_deref()
     }
 
     pub fn author_source(&self) -> AuthorSource {
