@@ -29,6 +29,16 @@ pub struct InstallStatus {
 /// Prevents a launcher from switching the serving installation under a process.
 pub struct RuntimeLease(File);
 
+impl RuntimeLease {
+    fn release(self, root: &Path) -> Result<(), InstallError> {
+        // Closing our descriptor alone can leave the shared lock held by
+        // a child that inherited it between fork and exec.
+        self.0
+            .unlock()
+            .map_err(|error| InstallError::io(root, error))
+    }
+}
+
 pub enum ServingBundle {
     External,
     Installed(RuntimeLease),
@@ -324,7 +334,7 @@ impl Layout {
         let transaction = self.installation_lock()?;
         let mut pending = self.named_update(id, Phase::Retiring)?;
         self.require_previous(&pending)?;
-        drop(lease.0);
+        lease.release(self.root())?;
         let lease = self.try_idle_installation()?.ok_or_else(|| {
             InstallError::new(
                 "INSTALL_RUNTIME_BUSY",
@@ -703,4 +713,30 @@ fn runtime_id(runtime: &Runtime) -> Result<&str, InstallError> {
 
 fn open(path: &Path) -> Result<File, InstallError> {
     File::open(path).map_err(|error| InstallError::io(path, error))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_a_retiring_lease_preserves_independent_runtime_fences() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let retiring = open(root).unwrap();
+        retiring.lock_shared().unwrap();
+        // A child between fork and exec can still hold a duplicate of the
+        // retiring runtime's open file description.
+        let inherited = retiring.try_clone().unwrap();
+        let other = open(root).unwrap();
+        other.lock_shared().unwrap();
+        let next = open(root).unwrap();
+        assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+
+        RuntimeLease(retiring).release(root).unwrap();
+        assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+        other.unlock().unwrap();
+        assert!(next.try_lock().is_ok());
+        drop(inherited);
+    }
 }
