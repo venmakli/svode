@@ -118,7 +118,7 @@ pub struct LifecycleStatus {
     pub guarantees: Guarantees,
     pub stopping: bool,
     pub work: Vec<ActiveWork>,
-    /// Confirms exactly this instance and inventory. Any work change invalidates it.
+    /// Confirms exactly this instance and interruptible work inventory.
     pub confirmation: String,
 }
 
@@ -131,14 +131,34 @@ pub enum StopOutcome {
 
 #[derive(Default)]
 struct State {
-    revision: u64,
+    work_revision: u64,
     next_work_id: u64,
     work: BTreeMap<u64, Work>,
     work_projects: HashMap<u64, ProjectAddress>,
+    observations: BTreeMap<u64, (ProjectAddress, Work)>,
     maintenance: BTreeMap<u64, (ProjectAddress, Work)>,
     retiring: HashSet<ProjectAddress>,
     retired: HashSet<ProjectAddress>,
     stopping: bool,
+}
+
+impl State {
+    fn admit(&mut self, project: Option<&ProjectAddress>) -> Result<u64, RuntimeError> {
+        if self.stopping {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        if project.is_some_and(|address| {
+            self.retiring.contains(address) || self.retired.contains(address)
+        }) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.next_work_id += 1;
+        Ok(self.next_work_id)
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.work.is_empty() || !self.observations.is_empty()
+    }
 }
 
 /// One fence for admitted operations, accepted work and runtime teardown.
@@ -150,6 +170,7 @@ struct Inner {
     guarantees: Guarantees,
     state: Mutex<State>,
     shutdown: watch::Sender<bool>,
+    observations_drained: watch::Sender<bool>,
 }
 
 impl Lifecycle {
@@ -159,6 +180,7 @@ impl Lifecycle {
             guarantees,
             state: Mutex::default(),
             shutdown: watch::Sender::new(false),
+            observations_drained: watch::Sender::new(true),
         }))
     }
 
@@ -179,21 +201,37 @@ impl Lifecycle {
         project: Option<ProjectAddress>,
     ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
-        if state.stopping {
-            return Err(RuntimeError::RuntimeUnavailable);
-        }
-        if project.as_ref().is_some_and(|address| {
-            state.retiring.contains(address) || state.retired.contains(address)
-        }) {
-            return Err(RuntimeError::AddressDenied);
-        }
-        state.revision += 1;
-        state.next_work_id += 1;
-        let id = state.next_work_id;
+        let id = state.admit(project.as_ref())?;
+        state.work_revision += 1;
         if let Some(project) = project {
             state.work_projects.insert(id, project);
         }
         state.work.insert(id, work);
+        Ok(WorkLease {
+            owner: self.clone(),
+            id,
+        })
+    }
+
+    /// Readback and connection-scoped subscriptions stay under the project
+    /// fence (even across disconnect), but interrupt no user work on Stop.
+    pub(crate) fn admit_project_observation(
+        &self,
+        operation: String,
+        address: RequestAddress,
+    ) -> Result<WorkLease, RuntimeError> {
+        let project = match &address {
+            RequestAddress::Project { project } | RequestAddress::Space { project, .. } => {
+                project.clone()
+            }
+            RequestAddress::Host => return Err(RuntimeError::AddressDenied),
+        };
+        let mut state = self.0.state.lock().unwrap();
+        let id = state.admit(Some(&project))?;
+        state
+            .observations
+            .insert(id, (project, Work::Operation { operation, address }));
+        self.0.observations_drained.send_replace(false);
         Ok(WorkLease {
             owner: self.clone(),
             id,
@@ -209,14 +247,7 @@ impl Lifecycle {
         operation: &str,
     ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
-        if state.stopping {
-            return Err(RuntimeError::RuntimeUnavailable);
-        }
-        if state.retiring.contains(&project) || state.retired.contains(&project) {
-            return Err(RuntimeError::AddressDenied);
-        }
-        state.next_work_id += 1;
-        let id = state.next_work_id;
+        let id = state.admit(Some(&project))?;
         let work = Work::Operation {
             operation: operation.to_owned(),
             address: RequestAddress::Project {
@@ -272,6 +303,7 @@ impl Lifecycle {
             state
                 .maintenance
                 .iter()
+                .chain(&state.observations)
                 .filter(|(_, (owner, _))| owner == &project)
                 .map(|(id, (_, work))| ActiveWork {
                     id: *id,
@@ -283,7 +315,7 @@ impl Lifecycle {
             return Err(AppError::ProjectLiveWork { work });
         }
         state.retiring.insert(project.clone());
-        state.revision += 1;
+        state.work_revision += 1;
         state.next_work_id += 1;
         let id = state.next_work_id;
         state.work.insert(
@@ -326,13 +358,19 @@ impl Lifecycle {
     }
 
     fn confirmation(&self, state: &State) -> String {
-        format!("{}/{}", self.0.instance_id, state.revision)
+        format!("{}/{}", self.0.instance_id, state.work_revision)
+    }
+
+    /// Reaping project resources after the last client leaves must also
+    /// account for in-flight readback that outlived its channel.
+    pub fn has_pending_work(&self) -> bool {
+        self.0.state.lock().unwrap().has_pending_work()
     }
 
     /// Used by idle retirement and by a host draining an idle runtime.
     pub fn stop_if_idle(&self) -> bool {
         let mut state = self.0.state.lock().unwrap();
-        if state.stopping || !state.work.is_empty() {
+        if state.stopping || state.has_pending_work() {
             return false;
         }
         state.stopping = true;
@@ -343,14 +381,25 @@ impl Lifecycle {
     /// Retirement of the active installation uses the same work fence and
     /// exact work inventory as a deliberate stop.
     pub fn stop_for_update(&self, confirmation: Option<&str>) -> bool {
-        match confirmation {
-            Some(token) => self.request_stop(Some(token.to_owned())).1.is_some(),
-            None => self.stop_if_idle(),
-        }
+        self.request_stop(confirmation.map(str::to_owned))
+            .1
+            .is_some()
     }
 
     pub async fn until_shutdown(&self) {
         let _ = self.0.shutdown.subscribe().wait_for(|stop| *stop).await;
+    }
+
+    /// Channel readback keeps its admission beyond the waiting connection.
+    /// Drain it before tearing down project resources, after closing admission.
+    pub async fn drain_observations(&self) {
+        self.0.state.lock().unwrap().stopping = true;
+        let _ = self
+            .0
+            .observations_drained
+            .subscribe()
+            .wait_for(|drained| *drained)
+            .await;
     }
 
     fn request_stop(&self, confirmation: Option<String>) -> (StopOutcome, Option<StopReceipt>) {
@@ -458,7 +507,7 @@ impl Drop for ProjectRetirement {
         }
         state.work.remove(&self.id);
         state.work_projects.remove(&self.id);
-        state.revision += 1;
+        state.work_revision += 1;
     }
 }
 
@@ -474,9 +523,15 @@ impl Drop for WorkLease {
         if state.maintenance.remove(&self.id).is_some() {
             return;
         }
+        if state.observations.remove(&self.id).is_some() {
+            if state.observations.is_empty() {
+                self.owner.0.observations_drained.send_replace(true);
+            }
+            return;
+        }
         state.work.remove(&self.id);
         state.work_projects.remove(&self.id);
-        state.revision += 1;
+        state.work_revision += 1;
     }
 }
 
@@ -656,6 +711,131 @@ mod tests {
             .admit_project_maintenance(project, "background_sync")
             .unwrap();
         assert!(owner.stop_if_idle());
+    }
+
+    #[tokio::test]
+    async fn observation_is_fenced_and_drained_without_reconfirming_interruptible_work() {
+        let owner = lifecycle();
+        let project = ProjectAddress {
+            machine_id: Uuid::new_v4(),
+            project_id: "target".into(),
+        };
+        let address = RequestAddress::Space {
+            project: project.clone(),
+            space_id: Some("child".into()),
+        };
+        let before = owner.status();
+        let observation = owner
+            .admit_project_observation("read_page".into(), address.clone())
+            .unwrap();
+        assert!(owner.has_pending_work());
+        assert!(!owner.stop_if_idle());
+        assert_eq!(owner.status(), before);
+
+        let Err(AppError::ProjectLiveWork {
+            work: observed_work,
+        }) = owner.begin_project_retirement(project.clone(), Path::new("/project"))
+        else {
+            panic!("project retirement must also fence observations")
+        };
+        assert_eq!(observed_work.len(), 1);
+        assert_eq!(
+            observed_work[0].work,
+            Work::Operation {
+                operation: "read_page".into(),
+                address: address.clone(),
+            }
+        );
+
+        let other = ProjectAddress {
+            project_id: "other".into(),
+            ..project
+        };
+        let mut retiring = owner
+            .begin_project_retirement(other.clone(), Path::new("/other"))
+            .unwrap();
+        let other_address = RequestAddress::Project { project: other };
+        assert!(matches!(
+            owner.admit_project_observation("read".into(), other_address.clone()),
+            Err(RuntimeError::AddressDenied)
+        ));
+        retiring.commit();
+        drop(retiring);
+        assert!(matches!(
+            owner.admit_project_observation("read".into(), other_address),
+            Err(RuntimeError::AddressDenied)
+        ));
+
+        let _turn = owner.admit(work()).unwrap();
+        let confirmed = owner.status();
+        assert_eq!(confirmed.work.len(), 1);
+        let newer_observation = owner
+            .admit_project_observation("read_page".into(), address.clone())
+            .unwrap();
+        drop(newer_observation);
+        assert_eq!(owner.status(), confirmed);
+        assert!(matches!(
+            owner.request_stop(Some(confirmed.confirmation)),
+            (StopOutcome::Stopping, Some(_))
+        ));
+        assert!(matches!(
+            owner.admit_project_observation("read".into(), address),
+            Err(RuntimeError::RuntimeUnavailable)
+        ));
+
+        let draining = owner.drain_observations();
+        tokio::pin!(draining);
+        assert!(futures_util::poll!(&mut draining).is_pending());
+        drop(observation);
+        draining.await;
+    }
+
+    #[tokio::test]
+    async fn update_closes_admission_with_readback_but_no_interruptible_work() {
+        let owner = lifecycle();
+        let address = RequestAddress::Project {
+            project: ProjectAddress {
+                machine_id: Uuid::new_v4(),
+                project_id: "target".into(),
+            },
+        };
+        let observation = owner
+            .admit_project_observation("read".into(), address.clone())
+            .unwrap();
+        assert!(owner.status().work.is_empty());
+        assert!(owner.stop_for_update(None));
+        owner.until_shutdown().await;
+        assert!(matches!(
+            owner.admit_project_observation("read".into(), address),
+            Err(RuntimeError::RuntimeUnavailable)
+        ));
+        let draining = owner.drain_observations();
+        tokio::pin!(draining);
+        assert!(futures_util::poll!(&mut draining).is_pending());
+        drop(observation);
+        draining.await;
+        assert!(!owner.has_pending_work());
+    }
+
+    #[test]
+    fn confirmation_rejects_a_new_turn_even_when_the_inventory_looks_the_same_again() {
+        let owner = lifecycle();
+        let _accepted = owner.admit(work()).unwrap();
+        let initial = owner.status();
+        drop(owner.admit(work()).unwrap());
+        let current = owner.status();
+        assert_eq!(initial.work, current.work);
+        assert!(!owner.stop_for_update(Some(&initial.confirmation)));
+        assert!(!owner.stop_for_update(Some(&lifecycle().status().confirmation)));
+        let project = ProjectAddress {
+            machine_id: Uuid::new_v4(),
+            project_id: "target".into(),
+        };
+        let read = owner
+            .admit_project_observation("read".into(), RequestAddress::Project { project })
+            .unwrap();
+        assert!(owner.stop_for_update(Some(&current.confirmation)));
+        drop(read);
     }
 
     #[tokio::test]

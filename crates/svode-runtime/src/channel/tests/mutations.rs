@@ -12,8 +12,8 @@ use svode_core::routines::store_state::RoutineStoreState;
 use tokio::task::JoinHandle;
 
 use crate::lifecycle::{
-    BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
-    Supervisor, Work,
+    BootStart, Guarantees, HostCondition, Lifecycle, LifecycleStatus, LoginSurvival, OwnerAction,
+    RuntimeMode, STATUS_OPERATION, STOP_OPERATION, StopOutcome, Supervisor, Work,
 };
 use crate::pages::PageRead;
 use crate::registry::operations;
@@ -53,6 +53,9 @@ struct Mutations {
     create_started: Notify,
     finish_create: Notify,
     patch_applied: Notify,
+    pause_read: AtomicBool,
+    read_started: Notify,
+    finish_read: Notify,
     index: IndexRuntimeState,
     updates: IndexUpdateState,
     nonces: WriteNonceRegistry,
@@ -83,6 +86,9 @@ impl Mutations {
             create_started: Notify::new(),
             finish_create: Notify::new(),
             patch_applied: Notify::new(),
+            pause_read: AtomicBool::new(false),
+            read_started: Notify::new(),
+            finish_read: Notify::new(),
             index: IndexRuntimeState::default(),
             updates: IndexUpdateState::new(Arc::new(RoutineStoreState::new())),
             nonces: WriteNonceRegistry::new(),
@@ -180,6 +186,10 @@ impl MutationOperations for Mutations {
     }
 
     async fn fixture_read_page(&self, project: String) -> Result<PageRead, AppError> {
+        if self.pause_read.load(Relaxed) {
+            self.read_started.notify_one();
+            self.finish_read.notified().await;
+        }
         Ok(store::read(&project, PAGE)?.into())
     }
 
@@ -482,4 +492,95 @@ async fn body_replacements_require_the_loaded_version_and_use_core_compare_and_s
         client.close().await.unwrap();
         server.await.unwrap().unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_confirmation_survives_ordinary_project_readback_during_an_agent_turn() {
+    timeout(Duration::from_secs(10), async {
+        let fixture = Mutations::new();
+        let host = fixture.paths.runtime.clone();
+        let owner = host.identity().owner();
+        let target = fixture.paths.target("served");
+        let RequestAddress::Project { project } = &target else {
+            unreachable!()
+        };
+        let _turn = fixture
+            .lifecycle
+            .admit_in_project(
+                Work::AgentTurn {
+                    agent: "fixture".into(),
+                    session: None,
+                    cwd: fixture.paths.root.clone(),
+                },
+                Some(project.clone()),
+            )
+            .unwrap();
+        let (client, server) = fixture.connect(host, Projection::Interface, owner).await;
+        let (reading_client, reading_server) = fixture
+            .connect(fixture.paths.runtime.clone(), Projection::Interface, owner)
+            .await;
+        let stop = client
+            .call(RequestAddress::Host, STOP_OPERATION, Map::new())
+            .await
+            .unwrap();
+        let StopOutcome::NeedsConfirmation { status } = serde_json::from_value(stop).unwrap()
+        else {
+            panic!("live turn requires confirmation")
+        };
+        assert_eq!(status.work.len(), 1);
+        for _ in 0..3 {
+            let page = reading_client
+                .call(target.clone(), READ, Map::new())
+                .await
+                .unwrap();
+            assert_eq!(page["body"], "Original");
+            let current: LifecycleStatus = serde_json::from_value(
+                client
+                    .call(RequestAddress::Host, STATUS_OPERATION, Map::new())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(current.work, status.work);
+            assert_eq!(current.confirmation, status.confirmation);
+        }
+        fixture.pause_read.store(true, Relaxed);
+        let read = tokio::spawn({
+            let target = target.clone();
+            async move { reading_client.call(target, READ, Map::new()).await }
+        });
+        fixture.read_started.notified().await;
+        assert_eq!(fixture.lifecycle.status(), status);
+        read.abort();
+        assert!(read.await.unwrap_err().is_cancelled());
+        reading_server.await.unwrap().unwrap();
+        assert_eq!(fixture.lifecycle.status(), status);
+
+        let result = client
+            .call(
+                RequestAddress::Host,
+                STOP_OPERATION,
+                object(json!({"confirmation": status.confirmation})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_value::<StopOutcome>(result).unwrap(),
+            StopOutcome::Stopping
+        );
+        fixture.lifecycle.until_shutdown().await;
+        assert!(matches!(
+            client.call(target, READ, Map::new()).await,
+            Err(ChannelError::Operation(RuntimeError::RuntimeUnavailable))
+        ));
+        let draining = fixture.lifecycle.drain_observations();
+        tokio::pin!(draining);
+        assert!(futures_util::poll!(&mut draining).is_pending());
+        fixture.finish_read.notify_one();
+        draining.await;
+        client.close().await.unwrap();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }

@@ -589,7 +589,7 @@ async fn serve(
             }
             _ = &mut idle, if (managed || permanent) && clients.is_empty() => {
                 if permanent {
-                    if lifecycle.status().work.is_empty() && let Err(error) = access.reap().await {
+                    if !lifecycle.has_pending_work() && let Err(error) = access.reap().await {
                         tracing::warn!(%error, "Could not release idle local projects");
                     }
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
@@ -608,6 +608,7 @@ async fn serve(
         }
     };
     clients.shutdown().await;
+    lifecycle.drain_observations().await;
     placement.shutdown().await;
     if let (Some(installed), Some(id)) = (installed, replacement) {
         return installed.restart(&id);

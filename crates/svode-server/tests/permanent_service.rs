@@ -415,7 +415,7 @@ async fn guarded_machine_service_controls_are_read_only_until_explicit_authorize
         let accepted = client
             .call_keyed(
                 RequestAddress::Space {
-                    project,
+                    project: project.clone(),
                     space_id: None,
                 },
                 "agent_runtime_start_session",
@@ -442,7 +442,26 @@ async fn guarded_machine_service_controls_are_read_only_until_explicit_authorize
         let service_file = installation.config.join(".rt/service.json");
         let service_bytes = fs::read(&service_file).ok();
         let exact = lifecycle(&client).await;
-        assert!(!exact.work.is_empty());
+        assert_eq!(exact.work.len(), 1);
+        // A second connected window may keep reading the project while the
+        // owner is reviewing Stop. None of those reads is a new live turn.
+        let observer = installation.connect().await;
+        observer
+            .call(
+                RequestAddress::Space {
+                    project: project.clone(),
+                    space_id: None,
+                },
+                "watch_space",
+                Map::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lifecycle(&client).await, exact);
+        for _ in 0..3 {
+            assert_eq!(project_name(&observer, &project).await.unwrap(), "active");
+            assert_eq!(lifecycle(&client).await, exact);
+        }
         // No service-manager registration or actual mode change: unconfirmed
         // and stale confirmations must stop at the existing live-work fence.
         for token in [None, Some("stale")] {

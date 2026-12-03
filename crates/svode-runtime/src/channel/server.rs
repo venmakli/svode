@@ -403,10 +403,19 @@ impl Server<'_> {
                     && group.capability != Capability::ProjectRemoval
                     && (kind == Kind::Change || !matches!(address, RequestAddress::Host))
                 {
-                    self.admit_work(Work::Operation {
-                        operation: operation.clone(),
-                        address,
-                    })?
+                    self.registry
+                        .lifecycle
+                        .as_ref()
+                        .map(|owner| match kind {
+                            Kind::Read | Kind::Subscription => {
+                                owner.admit_project_observation(operation.clone(), address)
+                            }
+                            Kind::Change | Kind::Create => owner.admit(Work::Operation {
+                                operation: operation.clone(),
+                                address,
+                            }),
+                        })
+                        .transpose()?
                 } else {
                     None
                 };
