@@ -308,6 +308,7 @@ async fn exercise_owner_devices() {
         Capability::Variables,
         Capability::Navigation,
         Capability::PersonalViewQuery,
+        Capability::Terminals,
         Capability::AgentSessions,
         Capability::Lifecycle,
     ];
@@ -526,6 +527,7 @@ async fn exercise_process() {
             Capability::Variables,
             Capability::Navigation,
             Capability::PersonalViewQuery,
+            Capability::Terminals,
             Capability::AgentSessions,
             Capability::Lifecycle
         ]
