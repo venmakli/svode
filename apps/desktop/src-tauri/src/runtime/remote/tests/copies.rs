@@ -25,6 +25,7 @@ struct ServedCopy {
     structure_caps: AtomicBool,
     storage_caps: AtomicBool,
     navigation_caps: AtomicBool,
+    routine_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
     file: Mutex<(String, usize)>,
     tree: &'static str,
@@ -48,6 +49,7 @@ impl ServedCopy {
             structure_caps: AtomicBool::new(false),
             storage_caps: AtomicBool::new(false),
             navigation_caps: AtomicBool::new(false),
+            routine_caps: AtomicBool::new(false),
             created: Mutex::new(None),
             file: Mutex::new((body.into(), 1)),
             tree,
@@ -99,6 +101,9 @@ impl ServedCopy {
         }
         if self.navigation_caps.load(Ordering::Relaxed) {
             capabilities.extend([Capability::Navigation, Capability::PersonalViewQuery]);
+        }
+        if self.routine_caps.load(Ordering::Relaxed) {
+            capabilities.push(Capability::RoutineDefinitions);
         }
         if self.agent_caps.load(Ordering::Relaxed) {
             capabilities.push(Capability::AgentSessions);
@@ -169,6 +174,33 @@ impl ServedCopy {
                         {"key":{"kind":"contextItem","spaceId":"same/child:space","itemId":"context-same"},"title":"Context"}
                     ],"kept":[{"key":{"kind":"sessionLaunch","launchId":"same-launch"},"title":"Launch",
                         "routine":{"spaceId":"same/child:space","ownerKind":"space","ownerPath":".","routineId":"daily"}}]})
+                }
+                "routines_list" | "routines_refresh" | "routines_create" | "routines_update"
+                | "routines_delete" => {
+                    assert_eq!(address["scope"], "space");
+                    assert!(params.get("spacePath").is_none());
+                    assert!(params.get("projectPath").is_none());
+                    let id = address["spaceId"].as_str().unwrap_or("root");
+                    assert_eq!(params["spaceId"], id);
+                    let kind = match params["ownerKind"].as_str().unwrap() {
+                        "registered_space" if id == "root" => "project",
+                        "registered_space" => "space",
+                        "collection_directory" => "collection",
+                        kind => panic!("unexpected Routine owner {kind}"),
+                    };
+                    let snapshot = json!({
+                        "owner":{"kind":kind,"spaceId":id,"ownerPath":params["ownerPath"]},
+                        "catalogFingerprint":self.tree,
+                        "routines":[{"routineId":"same-routine","name":self.tree}]
+                    });
+                    if matches!(
+                        operation.as_str().unwrap(),
+                        "routines_list" | "routines_refresh"
+                    ) {
+                        snapshot
+                    } else {
+                        json!({"status":"applied","snapshot":snapshot})
+                    }
                 }
                 "navigation_describe" => {
                     assert_eq!(params["item"]["key"]["spaceId"], "same/child:space");
@@ -1409,6 +1441,121 @@ async fn storage_and_variables_are_scoped_to_the_selected_machine_and_nested_own
         !left.root.exists() && !right.root.exists(),
         "client disk was never used"
     );
+}
+
+#[tokio::test]
+async fn routine_definitions_resolve_the_issued_root_child_and_collection_owners() {
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(&fixture.path().join("host-a"), "A", "Body A");
+    let b = ServedCopy::new(&fixture.path().join("host-b"), "B", "Body B");
+    let routes = RemoteRoutes::default();
+    for copy in [&a, &b] {
+        copy.routine_caps.store(true, Ordering::Relaxed);
+    }
+    let key_a = routes.prepare_copy(a.address.clone(), a.connector());
+    let key_b = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key_a).await;
+    let child = child_key(&routes, &key_a).await;
+    let params = |space: &str, id: &str, collection: bool| {
+        json!({
+            "spacePath":space, "projectPath":key_a, "spaceId":id,
+            "ownerKind":if collection { "collection_directory" } else { "registered_space" },
+            "ownerPath":if collection { "Tasks" } else { "." },
+        })
+    };
+    // The project snapshot passes this same opaque key as its SpaceInfo.id and path.
+    let listed = route
+        .call("routines_list", params(&key_a, &key_a, false), None)
+        .await;
+    assert!(
+        listed.is_ok(),
+        "issued root was denied before host read: {listed:?}"
+    );
+    assert_eq!(listed.unwrap()["owner"]["spaceId"], key_a);
+    for (space, collection) in [
+        (&key_a, false),
+        (&key_a, true),
+        (&child, false),
+        (&child, true),
+    ] {
+        let owner = params(space, space, collection);
+        for operation in [
+            "routines_list",
+            "routines_refresh",
+            "routines_create",
+            "routines_update",
+            "routines_delete",
+        ] {
+            let mut request = owner.clone();
+            if matches!(operation, "routines_create" | "routines_update") {
+                request["definition"] = json!({
+                    "name":"Routine", "trigger":{"type":"manual"},
+                    "action":{"type":"run_agent","executor":""}, "body":""
+                });
+            }
+            if matches!(operation, "routines_update" | "routines_delete") {
+                request["routineId"] = json!("same-routine");
+                request["expectedFingerprint"] = json!("v1");
+            }
+            if operation == "routines_update" {
+                request["materializeFilename"] = json!(false);
+            }
+            let result = route.call(operation, request, None).await.unwrap();
+            let snapshot = if matches!(operation, "routines_list" | "routines_refresh") {
+                &result
+            } else {
+                &result["snapshot"]
+            };
+            assert_eq!(snapshot["owner"]["spaceId"], *space);
+            assert_eq!(snapshot["owner"]["ownerPath"], owner["ownerPath"]);
+            assert_eq!(snapshot["catalogFingerprint"], "A");
+        }
+    }
+    let foreign_child = space_key(&b.address, "same/child:space");
+    for (space, id) in [
+        (&key_a, &key_b),
+        (&key_a, &child),
+        (&child, &foreign_child),
+        (&child, &key_a),
+        (&child, &"root".to_owned()),
+        (&key_a, &"same/child:space".to_owned()),
+    ] {
+        assert!(matches!(
+            route
+                .call("routines_list", params(space, id, false), None)
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+    }
+    // Reconnect reloads registered Spaces and uses the same issued keys.
+    route.connect(None).await.unwrap().disconnect();
+    assert_eq!(
+        route
+            .call("routines_refresh", params(&key_a, &key_a, false), None)
+            .await
+            .unwrap()["catalogFingerprint"],
+        "A"
+    );
+    assert_eq!(
+        route
+            .call("routines_refresh", params(&child, &child, true), None)
+            .await
+            .unwrap()["catalogFingerprint"],
+        "A"
+    );
+    route.install_spaces(&mut json!([])).unwrap();
+    assert!(matches!(
+        route
+            .call("routines_list", params(&key_a, &child, false), None)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let other = choose(&routes, &key_b).await;
+    let other_root = json!({"projectPath":key_b,"spacePath":key_b,"spaceId":key_b,"ownerPath":".","ownerKind":"registered_space"});
+    let other_catalog = call(&other, "routines_list", other_root).await;
+    assert_eq!(other_catalog["owner"]["spaceId"], key_b);
+    assert_eq!(other_catalog["catalogFingerprint"], "B");
+    assert!(!a.root.exists() && !b.root.exists());
 }
 
 #[tokio::test]

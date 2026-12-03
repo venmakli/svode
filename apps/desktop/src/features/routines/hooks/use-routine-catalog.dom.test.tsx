@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
+import * as m from "@/paraglide/messages.js";
 
 import {
   clearNativeMocks,
@@ -9,7 +10,7 @@ import {
   mockNativeIpc,
 } from "@/platform/native/testing";
 
-import { useRoutineCatalog } from "./use-routine-catalog";
+import { routineErrorMessage, useRoutineCatalog } from "./use-routine-catalog";
 
 const owner = {
   ownerKind: "registered_space" as const,
@@ -84,8 +85,73 @@ test("routine invalidation matches the resolved owner before refreshing", async 
   }
 });
 
+test("a typed host catalog refusal is shown and Retry rereads the same owner", async () => {
+  const dom = createDom();
+  const restoreGlobals = installDomGlobals(dom);
+  mockNativeIpc(
+    (command) => {
+      if (command === "routines_list") {
+        throw {
+          class: "operation",
+          code: "source_stale",
+          evidence: { kind: "source_stale", message: "The owner changed" },
+        };
+      }
+      if (command === "routines_refresh") return snapshot("recovered");
+      throw new Error(`Unexpected command: ${command}`);
+    },
+    { shouldMockEvents: true },
+  );
+  const root = createRoot(dom.window.document.getElementById("app")!);
+
+  try {
+    await act(async () => {
+      root.render(<Harness />);
+      await nextTurn();
+      await nextTurn();
+    });
+    expect(dom.window.document.querySelector("[data-error]")?.textContent).toBe(
+      "The owner changed",
+    );
+    await act(async () => {
+      dom.window.document.querySelector<HTMLButtonElement>("button")?.click();
+      await nextTurn();
+      await nextTurn();
+    });
+    expect(
+      dom.window.document.querySelector("[data-fingerprint]")?.textContent,
+    ).toBe("recovered");
+  } finally {
+    await act(async () => root.unmount());
+    clearNativeMocks();
+    restoreGlobals();
+    dom.window.close();
+  }
+});
+
+test("routine errors retain existing string and typed local backend messages", () => {
+  expect(routineErrorMessage("local error")).toBe("local error");
+  expect(routineErrorMessage(new Error("connection lost"))).toBe(
+    "connection lost",
+  );
+  expect(
+    routineErrorMessage({ kind: "io", message: "Could not read owner" }),
+  ).toBe("Could not read owner");
+  expect(String(routineErrorMessage({ class: "address_denied" }))).toBe(
+    String(m.routines_owner_address_denied()),
+  );
+});
+
 function Harness() {
-  const { state } = useRoutineCatalog(owner);
+  const { state, refresh } = useRoutineCatalog(owner);
+  if (state.phase === "blocking_error") {
+    return (
+      <>
+        <span data-error>{state.error}</span>
+        <button onClick={() => void refresh()}>Retry</button>
+      </>
+    );
+  }
   return (
     <span data-fingerprint>
       {state.phase === "ready"

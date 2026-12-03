@@ -1871,6 +1871,11 @@ async fn exercise_definition_owners() {
     fs::write(skill.join("notes.md"), "Host skill notes\n").unwrap();
     fs::write(project.join("AGENTS.md"), "Project layer on the host\n").unwrap();
     fs::write(notes.join("AGENTS.md"), "Child target on the host\n").unwrap();
+    for space in [&project, &notes] {
+        let tasks = space.join("Tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        fs::write(tasks.join("schema.yaml"), "fields: []\nviews: []\n").unwrap();
+    }
     let mut runtime = installation
         .command(&[project.as_path()])
         .env("HOME", &home)
@@ -2256,6 +2261,74 @@ async fn exercise_definition_owners() {
             .unwrap()
             .is_empty()
     );
+    // All three remaining owner kinds use the same definition service, and
+    // refresh from a newly connected reader sees only the addressed owner.
+    let reader = connect(&installation, &mut runtime).await;
+    for (scope, space_id, owner_kind, owner_path, directory) in [
+        (
+            root.clone(),
+            "root",
+            "collection_directory",
+            "Tasks",
+            project.join("Tasks"),
+        ),
+        (
+            child.clone(),
+            child_id.as_str(),
+            "registered_space",
+            ".",
+            notes.clone(),
+        ),
+        (
+            child.clone(),
+            child_id.as_str(),
+            "collection_directory",
+            "Tasks",
+            notes.join("Tasks"),
+        ),
+    ] {
+        let owner = json!({"spaceId":space_id,"ownerKind":owner_kind,"ownerPath":owner_path});
+        let initial = call(&reader, scope.clone(), "routines_list", owner.clone()).await;
+        assert!(initial["routines"].as_array().unwrap().is_empty());
+        let mut create = owner.clone();
+        create["definition"] = json!({"name":"Owner routine","trigger":{"type":"manual"},"action":{"type":"run_agent","executor":format!("agent:{}",id.as_str().unwrap())},"body":"Fixture"});
+        let created = first
+            .call_keyed(
+                scope.clone(),
+                "routines_create",
+                object(create),
+                first.operation_key(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["status"], "applied", "{created:?}");
+        let listed = call(&reader, scope.clone(), "routines_refresh", owner.clone()).await;
+        assert_eq!(listed["owner"]["spaceId"], space_id);
+        assert_eq!(listed["owner"]["ownerPath"], owner_path);
+        let item = &listed["routines"][0];
+        assert_eq!(item["name"], "Owner routine");
+        let definition_path = directory
+            .join(".routines")
+            .join(item["filename"].as_str().unwrap());
+        assert!(definition_path.is_file());
+        let mut update = owner.clone();
+        update["routineId"] = item["routineId"].clone();
+        update["expectedFingerprint"] = item["fingerprint"].clone();
+        update["materializeFilename"] = json!(false);
+        update["definition"] = json!({"name":"Revised","trigger":{"type":"manual"},"action":{"type":"run_agent","executor":format!("agent:{}",id.as_str().unwrap())},"body":"Changed"});
+        let updated = call(&first, scope.clone(), "routines_update", update).await;
+        assert_eq!(updated["status"], "applied", "{updated:?}");
+        let item = &updated["snapshot"]["routines"][0];
+        assert_eq!(item["name"], "Revised");
+        let mut delete = owner.clone();
+        delete["routineId"] = item["routineId"].clone();
+        delete["expectedFingerprint"] = item["fingerprint"].clone();
+        let deleted = call(&first, scope.clone(), "routines_delete", delete).await;
+        assert_eq!(deleted["status"], "applied", "{deleted:?}");
+        let refreshed = call(&reader, scope, "routines_refresh", owner).await;
+        assert!(refreshed["routines"].as_array().unwrap().is_empty());
+        assert!(!definition_path.exists());
+    }
     assert!(matches!(
         first
             .call(root, "routines_dispatch_manual", object(json!({})))

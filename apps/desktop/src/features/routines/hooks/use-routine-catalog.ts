@@ -1,7 +1,9 @@
+import { getNativeErrorMessage } from "@/platform/native/errors";
 import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { listenAgentActorCatalogInvalidated } from "@/features/actors";
+import * as m from "@/paraglide/messages.js";
 import { SingleFlightRefreshCoordinator } from "@/shared/lib/single-flight-refresh-coordinator";
 
 import {
@@ -190,7 +192,23 @@ function routineOwnerEventKey(ownerKind: string, ownerPath: string) {
 }
 
 function errorMessage(error: unknown) {
-  if (error instanceof Error && error.message) return error.message;
-  if (typeof error === "string" && error) return error;
+  if (
+    error &&
+    typeof error === "object" &&
+    "class" in error &&
+    error.class === "address_denied"
+  ) {
+    return m.routines_owner_address_denied();
+  }
+  if (
+    typeof error === "string" ||
+    error instanceof Error ||
+    (error &&
+      typeof error === "object" &&
+      "message" in error &&
+      typeof error.message === "string")
+  ) {
+    return getNativeErrorMessage(error) || "Unknown routines error";
+  }
   return "Unknown routines error";
 }

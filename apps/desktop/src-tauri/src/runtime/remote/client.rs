@@ -440,10 +440,12 @@ impl RemoteProject {
     }
 
     fn scope_routine_snapshot(&self, snapshot: &mut Value) {
-        if let Some(id) = snapshot["owner"]["spaceId"].as_str()
-            && id != "root"
-        {
-            snapshot["owner"]["spaceId"] = json!(space_key(&self.address, id));
+        if let Some(id) = snapshot["owner"]["spaceId"].as_str() {
+            snapshot["owner"]["spaceId"] = json!(if id == "root" {
+                self.root_key()
+            } else {
+                space_key(&self.address, id)
+            });
         }
     }
 
@@ -1252,9 +1254,23 @@ impl RemoteProject {
             }
             if operation.starts_with("routines_")
                 && let Some(id) = params.get_mut("spaceId")
-                && id != "root"
             {
-                self.un_scope_space_id(id)?;
+                let key = id.as_str().ok_or(RuntimeError::AddressDenied)?;
+                // Root SpaceInfo.id is the opaque project key, not a child
+                // Space key. Resolve both owner fields against the same copy.
+                // The legacy literal root is valid only for its exact root target.
+                let owner = if key == "root" {
+                    self.root_target()
+                } else {
+                    self.space_target(Path::new(key))?
+                };
+                if owner != target {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                let RequestAddress::Space { space_id, .. } = owner else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                *id = json!(space_id.as_deref().unwrap_or("root"));
             }
         }
         let standalone_space = (operation == "agent_actors_get"

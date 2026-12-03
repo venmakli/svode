@@ -2037,6 +2037,7 @@
   "routines_executor_agent_only": "The executor is an agent of this space or the project",
   "routines_instruction_not_saved": "Instruction not saved: {reason}",
   "routines_retry": "Retry",
+  "routines_owner_address_denied": "This Space is not available in the selected project. Reopen the project or Space and try again.",
   "routines_storage_reset_trigger": "Local routine data was recreated",
   "routines_storage_reset_title": "Local routine data was recreated",
   "routines_storage_reset_description": "Svode couldn't find or open the previous local data. Your routines are still available, but run history and pending actions may have been lost, so automatic runs were turned off.",

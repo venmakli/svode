@@ -161,6 +161,19 @@ async fn exercise_routes(binary: PathBuf) {
     let spaces = call(&remote, "list_spaces", json!({ "spacePath": alias })).await;
     assert_eq!(spaces[0]["path"], json!(child));
     assert_eq!(spaces[0]["id"], notes_ref.id);
+    for (space, id) in [(&alias, entry.id.as_str()), (&child, notes_ref.id.as_str())] {
+        let catalog = call(
+            &remote,
+            "routines_list",
+            json!({
+                "projectPath":alias,"spacePath":space,"spaceId":id,
+                "ownerKind":"registered_space","ownerPath":"."
+            }),
+        )
+        .await;
+        assert_eq!(catalog["owner"]["spaceId"], id);
+        assert!(catalog["routines"].as_array().unwrap().is_empty());
+    }
     let read_params = json!({ "space": child, "path": "note.md" });
     let route = |window, name, params: &Value| {
         svode_runtime::inspect_operation(name, params, |target, metadata| {
