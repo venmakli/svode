@@ -1344,24 +1344,56 @@ impl TerminalManager {
     }
 
     /// A live shell in a PTY as `terminal_spawn` starts it for a tab of the
-    /// project at `cwd`, without the app-bound environment and output reader.
+    /// project at `cwd`, without the app-bound environment and output delivery.
     #[cfg(any(test, feature = "test-support"))]
     pub fn insert_shell_for_test(&self, pty_id: &str, cwd: &Path) {
-        self.insert_program_for_test(pty_id, cwd, default_shell());
+        self.insert_program_for_test(pty_id, cwd, default_shell(), true);
     }
 
     /// The terminal `pty_id` running `shell` in a PTY, without the app-bound
     /// environment and output reader.
     #[cfg(any(test, feature = "test-support"))]
-    fn insert_program_for_test(&self, pty_id: &str, cwd: &Path, shell: ShellCommand) {
+    fn insert_program_for_test(
+        &self,
+        pty_id: &str,
+        cwd: &Path,
+        shell: ShellCommand,
+        drain_output: bool,
+    ) {
         let size = pty_size(80, 24);
         let pair = native_pty_system().openpty(size).expect("open PTY");
+        let reader = drain_output.then(|| pair.master.try_clone_reader().expect("PTY reader"));
         let child = pair
             .slave
             .spawn_command(shell_command(&shell, cwd))
             .expect("spawn shell");
         let writer = pair.master.take_writer().expect("PTY writer");
-        let (_, write_ready) = master_ready(&*pair.master).expect("PTY readiness");
+        let (read_ready, write_ready) = master_ready(&*pair.master).expect("PTY readiness");
+        // A live shell may print a prompt or echo input. Drain its output so
+        // the tty can finish exiting, without the production reader's
+        // surface removal or outcome delivery. Raw backpressure fixtures
+        // explicitly opt out so their assertions still exercise a full PTY.
+        if let Some(mut reader) = reader {
+            thread::spawn(move || {
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if !read_ready
+                                .as_ref()
+                                .is_some_and(|ready| ready.wait_readable().is_ok())
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
         let input = TerminalInput::start(pty_id, writer, write_ready, self.agent_surfaces.clone())
             .expect("terminal writer");
         let process = TerminalProcess {
@@ -2912,6 +2944,7 @@ mod tests {
                 ],
                 kind: TerminalShellKind::Posix,
             },
+            false,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
