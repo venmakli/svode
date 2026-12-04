@@ -39,6 +39,7 @@ pub async fn call_tool_with_context(
             Ok(provenance) => provenance,
             Err(error) => return ToolCallResult::business_error(error),
         };
+    let managed = routine_caller.is_some();
     let target = request_context
         .as_ref()
         .map(|context| request_target(context, routine_caller));
@@ -55,7 +56,14 @@ pub async fn call_tool_with_context(
     } else {
         None
     };
-    let work = routine_work.or_else(|| crate::git::delivery::service(&app).local_turn_work());
+    let work = if managed {
+        // resolve_routine_caller never permits a managed launch without its
+        // captured Work under the active authority. Do not downgrade a
+        // stale token to the local host identity.
+        routine_work
+    } else {
+        crate::git::delivery::service(&app).local_turn_work()
+    };
     let host = DesktopMcpHost::for_caller(app, context_override);
     if let Some(target) = &target {
         host.session
@@ -467,7 +475,28 @@ fn resolve_routine_caller(
                 "routine caller provenance is not attached to a live managed Routine launch in this project",
             )
         })
-        .map(|(caller, work)| (Some(caller), work))
+        .and_then(|(caller, work)| managed_version_work(caller, work))
+}
+
+/// A verified token is not permission to fabricate a host-author context
+/// once that run's accepted Work is no longer available.
+fn managed_version_work(
+    caller: RoutineCaller,
+    work: Option<svode_core::git::version_context::VersionWork>,
+) -> Result<
+    (
+        Option<RoutineCaller>,
+        Option<svode_core::git::version_context::VersionWork>,
+    ),
+    ToolError,
+> {
+    if svode_core::git::version_context::VERSION_AUTHORITY_ACTIVE && work.is_none() {
+        return Err(ToolError::new(
+            "ROUTINE_CALLER_PROVENANCE_INVALID",
+            "the managed Routine launch no longer owns an accepted version context",
+        ));
+    }
+    Ok((Some(caller), work))
 }
 
 fn freeze_request_context(
@@ -515,5 +544,22 @@ mod tests {
         let frozen = freeze_request_context(Some(context("caller")), &state).unwrap();
 
         assert_eq!(frozen.active_space_id.as_deref(), Some("caller"));
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    #[test]
+    fn a_verified_routine_without_accepted_work_does_not_downgrade_to_host_config() {
+        let result = managed_version_work(
+            RoutineCaller::Launch {
+                routine_run_id: "run".into(),
+                launch_id: "launch".into(),
+            },
+            None,
+        );
+        assert!(matches!(result, Err(error) if error.code == "ROUTINE_CALLER_PROVENANCE_INVALID"));
     }
 }

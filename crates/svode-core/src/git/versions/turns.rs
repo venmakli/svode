@@ -93,6 +93,10 @@ struct Period {
     holds_groups: bool,
     work: Option<VersionWork>,
     mixed: bool,
+    // The period can start with GitConfig and later admit a participant
+    // with an equivalent effective identity. Durability is independent
+    // of the first retained snapshot.
+    participant_works: BTreeSet<u64>,
     /// Running turns by host key, with whether each is wrapped in a version.
     active: HashMap<String, TurnWrap>,
     /// At least one turn of the period is wrapped in a version.
@@ -133,7 +137,105 @@ struct Turns {
     // A mixed period stays stopped in memory even if the filesystem refuses
     // to persist the recovery marker.
     stopped: Mutex<BTreeSet<PathBuf>>,
+    durable: Mutex<HashMap<PathBuf, DurableClaims>>,
     closing: Mutex<HashMap<PathBuf, bool>>,
+}
+
+/// Participant permits keep the marker live across delayed groups, not
+/// just turns. Released claims are in-process evidence for clearing a
+/// completed/no-op scope without annexing unrelated watcher work. Only
+/// the presence of a marker, never these identities or paths, is durable.
+#[derive(Default)]
+struct DurableClaims {
+    live: HashMap<u64, BTreeSet<PathBuf>>,
+    released: HashMap<u64, BTreeSet<PathBuf>>,
+}
+
+pub(crate) fn record_durable_admission(
+    repo: &Path,
+    id: u64,
+    paths: &BTreeSet<PathBuf>,
+) -> Result<Option<BTreeSet<PathBuf>>, GitError> {
+    let repo = canonical(repo);
+    let mut durable = turns().durable.lock().unwrap();
+    // Failure to persist evidence refuses admission before source mutation.
+    mark(&repo)?;
+    Ok(durable
+        .entry(repo)
+        .or_default()
+        .live
+        .insert(id, paths.clone()))
+}
+
+pub(crate) fn rollback_durable_admission(
+    repo: &Path,
+    id: u64,
+    previous: Option<BTreeSet<PathBuf>>,
+) {
+    if let Some(claims) = turns().durable.lock().unwrap().get_mut(&canonical(repo)) {
+        if let Some(previous) = previous {
+            claims.live.insert(id, previous);
+        } else {
+            claims.live.remove(&id);
+        }
+    }
+}
+
+pub(crate) fn release_durable_admission(repo: &Path, id: u64) {
+    let repo = canonical(repo);
+    let mut durable = turns().durable.lock().unwrap();
+    let Some(claims) = durable.get_mut(&repo) else {
+        return;
+    };
+    if let Some(paths) = claims.live.remove(&id) {
+        if !paths.is_empty() {
+            claims.released.insert(id, paths);
+        }
+    }
+    if claims.live.is_empty()
+        && claims.released.values().all(BTreeSet::is_empty)
+        && !turns().retained.lock().unwrap().contains_key(&repo)
+        && !turns().stopped.lock().unwrap().contains(&repo)
+    {
+        // A completed scope was explicitly proved clean before its final
+        // reference dropped. No other accepted work needs this marker.
+        if let Ok(path) = marker_path(&repo) {
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    durable.remove(&repo);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    durable.remove(&repo);
+                }
+                Err(error) => tracing::warn!(%error, "could not clear settled version evidence"),
+            }
+        }
+    }
+}
+
+fn replace_durable_scope(repo: &Path, id: u64, paths: BTreeSet<PathBuf>) {
+    if let Some(claims) = turns().durable.lock().unwrap().get_mut(&canonical(repo)) {
+        if let Some(scope) = claims.live.get_mut(&id) {
+            *scope = paths;
+        } else if let Some(scope) = claims.released.get_mut(&id) {
+            *scope = paths;
+        }
+    }
+}
+
+fn scope_contains(scope: &BTreeSet<PathBuf>, path: &str) -> bool {
+    let path = Path::new(path);
+    scope
+        .iter()
+        .any(|own| path.starts_with(own) || own.starts_with(path))
+}
+
+#[cfg(test)]
+pub(crate) fn forget_live_evidence(repo: &Path) {
+    let repo = canonical(repo);
+    turns().durable.lock().unwrap().remove(&repo);
+    turns().retained.lock().unwrap().remove(&repo);
+    turns().stopped.lock().unwrap().remove(&repo);
 }
 
 tokio::task_local! {
@@ -253,14 +355,25 @@ fn mark(repo: &Path) -> Result<(), GitError> {
 }
 
 fn unmark(repo: &Path) -> Result<(), GitError> {
-    let path = marker_path(repo)?;
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    let root = canonical(repo);
+    let mut durable = turns().durable.lock().unwrap();
+    let keep = if let Some(claims) = durable.get_mut(&root) {
+        claims.released.clear();
+        !claims.live.is_empty()
+    } else {
+        false
+    };
+    if !keep {
+        let path = marker_path(repo)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        durable.remove(&root);
     }
-    turns().retained.lock().unwrap().remove(&canonical(repo));
-    turns().stopped.lock().unwrap().remove(&canonical(repo));
+    turns().retained.lock().unwrap().remove(&root);
+    turns().stopped.lock().unwrap().remove(&root);
     Ok(())
 }
 
@@ -282,41 +395,103 @@ pub(crate) async fn author_stop(cli: &GitCli, repo: &Path) -> Result<bool, GitEr
     if let Some(period) = periods().get(&repo) {
         return Ok(period.mixed);
     }
-    if turns().retained.lock().unwrap().contains_key(&repo) {
+    let stopped = turns().stopped.lock().unwrap().contains(&repo);
+    let retained = turns()
+        .retained
+        .lock()
+        .unwrap()
+        .get(&repo)
+        .cloned()
+        .unwrap_or_default();
+    if !stopped && !marker_path(&repo)?.exists() {
         return Ok(false);
     }
-    if !turns().stopped.lock().unwrap().contains(&repo) && !marker_path(&repo)?.exists() {
+    // No status read on the ordinary live-permit path.
+    if !stopped
+        && turns()
+            .durable
+            .lock()
+            .unwrap()
+            .get(&repo)
+            .is_some_and(|claims| !claims.live.is_empty() && claims.released.is_empty())
+    {
         return Ok(false);
     }
-    if !ops::full_status(cli, &repo)
+    let dirty = ops::full_status(cli, &repo)
         .await?
         .files
-        .iter()
-        .any(|file| !super::super::policy::contains(&file.path))
-    {
+        .into_iter()
+        .map(|file| file.path)
+        .filter(|path| !super::super::policy::contains(path))
+        .collect::<Vec<_>>();
+    if dirty.is_empty() {
         unmark(&repo)?;
         return Ok(false);
     }
-    Ok(true)
+    if stopped {
+        return Ok(true);
+    }
+    let evidence = {
+        let mut durable = turns().durable.lock().unwrap();
+        durable.get_mut(&repo).map(|claims| {
+            // A dropped request has no live registered Work. Retain its
+            // marker until its scope is clean, but do not change the
+            // in-process classification of unregistered watcher paths.
+            // Registered dirty groups retain the Work itself.
+            claims
+                .released
+                .retain(|_, scope| dirty.iter().any(|path| scope_contains(scope, path)));
+            !claims.live.is_empty() || !claims.released.is_empty()
+        })
+    };
+    match evidence {
+        None if retained.is_empty() => {
+            // Never reconstruct a participant from filesystem notifications
+            // or treat an orphan marker as ordinary watcher work.
+            stop_mixed(&repo);
+            Ok(true)
+        }
+        Some(false) if retained.is_empty() => {
+            unmark(&repo)?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }
 
-/// Explicit review is allowed only after the work ended, not while an
-/// inseparable period is still writing. It never starts an agent again.
-pub(crate) async fn commit_allowed(cli: &GitCli, repo: &Path) -> Result<(), GitError> {
-    if turns()
-        .closing
-        .lock()
-        .unwrap()
-        .contains_key(&canonical(repo))
-    {
-        return Ok(());
+/// Only the task closing the accepted period may commit while its
+/// closing guard is held. A concurrent admitted writer (including an
+/// explicit review begun earlier) must wait until the period settles.
+pub(crate) async fn commit_allowed(
+    cli: &GitCli,
+    repo: &Path,
+    reviewed: bool,
+) -> Result<(), GitError> {
+    let repo = canonical(repo);
+    if turns().closing.lock().unwrap().contains_key(&repo) {
+        return if CLOSING_REPOSITORY
+            .try_with(|closing| closing == &repo)
+            .unwrap_or(false)
+        {
+            Ok(())
+        } else {
+            Err(GitError::VersionAuthorConflict)
+        };
     }
-    if author_stop(cli, repo).await? {
+    // The earlier explicit-review precheck may have happened before a
+    // late terminal was observed. A live mixed period must refuse even
+    // that already-scoped review at the actual writer boundary.
+    if periods().get(&repo).is_some_and(|period| period.mixed) {
+        return Err(GitError::VersionAuthorConflict);
+    }
+    if !reviewed && author_stop(cli, &repo).await? {
         return Err(GitError::VersionAuthorConflict);
     }
     Ok(())
 }
 
+/// Explicit review is allowed only after the work ended, not while an
+/// inseparable period is still writing. It never starts an agent again.
 pub(crate) fn review_allowed(repo: &Path) -> Result<(), GitError> {
     if turns()
         .closing
@@ -340,18 +515,42 @@ pub(crate) async fn settle_review(cli: &GitCli, repo: &Path) -> Result<(), GitEr
     if !turns().stopped.lock().unwrap().contains(&repo) && !marker_path(&repo)?.exists() {
         return Ok(());
     }
-    let status = ops::full_status(cli, &repo).await?;
-    let retained = turns().retained.lock().unwrap().get(&repo).cloned();
-    let clean = match retained {
-        Some(paths) => !status.files.iter().any(|file| paths.contains(&file.path)),
-        None => !status
-            .files
-            .iter()
-            .any(|file| !super::super::policy::contains(&file.path)),
-    };
-    if clean {
-        unmark(&repo)?;
+    let dirty = ops::full_status(cli, &repo)
+        .await?
+        .files
+        .into_iter()
+        .map(|file| file.path)
+        .filter(|path| !super::super::policy::contains(path))
+        .collect::<Vec<_>>();
+    // The current explicit save completed its own scope, not another
+    // still-running participant's permit.
+    if let Some(id) = VersionWork::current().and_then(|work| work.participant_work_id()) {
+        let mut durable = turns().durable.lock().unwrap();
+        if let Some(scope) = durable
+            .get_mut(&repo)
+            .and_then(|claims| claims.live.get_mut(&id))
+        {
+            if !dirty.iter().any(|path| scope_contains(scope, path)) {
+                scope.clear();
+            }
+        }
     }
+    if dirty.is_empty() {
+        unmark(&repo)?;
+        return Ok(());
+    }
+    {
+        let mut retained = turns().retained.lock().unwrap();
+        if let Some(paths) = retained.get_mut(&repo) {
+            paths.retain(|path| dirty.contains(path));
+            if paths.is_empty() {
+                retained.remove(&repo);
+            }
+        }
+    }
+    // Same inspection as admission and the watcher. Other live permits
+    // keep their marker; only their own successful settlement removes it.
+    let _ = author_stop(cli, &repo).await?;
     Ok(())
 }
 
@@ -477,6 +676,7 @@ pub async fn begin_bound(
             work = None;
         }
     }
+    let participant_id = work.as_ref().and_then(VersionWork::participant_work_id);
     let prior = periods()
         .get(&canonical)
         .map(|period| (period.work.clone(), period.mixed));
@@ -488,11 +688,15 @@ pub async fn begin_bound(
                 .await
                 .unwrap_or(false);
         }
+        if participant_id.is_some() && mark(&canonical).is_err() {
+            mixed = true;
+        }
         if mixed {
             stop_mixed(&canonical);
         }
         if let Some(period) = periods().get_mut(&canonical) {
             period.mixed |= mixed;
+            period.participant_works.extend(participant_id);
             if period.work.is_none() && !mixed {
                 period.work = work;
             }
@@ -580,6 +784,7 @@ pub async fn begin_bound(
             holds_groups: lifecycle.is_some(),
             work,
             mixed,
+            participant_works: participant_id.into_iter().collect(),
             active: HashMap::new(),
             wraps: false,
             baseline,
@@ -814,13 +1019,32 @@ async fn retain_unclosed(
         .filter(|file| previous.contains(&file.path))
         .map(|file| file.path.clone())
         .collect::<BTreeSet<_>>();
-    if work.participant_source() {
+    if !period.participant_works.is_empty() {
         retained.extend(paths);
+        let registrations = runtime.pending().peek_under(repo);
+        for id in &period.participant_works {
+            let scope = registrations
+                .iter()
+                .filter(|registration| {
+                    registration
+                        .work
+                        .as_ref()
+                        .and_then(VersionWork::participant_work_id)
+                        == Some(*id)
+                })
+                .flat_map(|registration| registration.paths.iter())
+                .filter_map(|path| super::super::version_context::physical_path(path).ok())
+                .filter_map(|path| path.strip_prefix(&root).ok().map(Path::to_owned))
+                .collect();
+            // The period transferred its arbitrary-repository scope to the
+            // actual remaining groups. A compatible join may have already
+            // released its own Work but must not lose the period marker.
+            replace_durable_scope(repo, *id, scope);
+        }
     }
     if retained.is_empty() {
-        if marker_path(repo)?.exists() {
-            unmark(repo)?;
-        }
+        turns().retained.lock().unwrap().remove(&root);
+        let _ = author_stop(cli, repo).await?;
     } else {
         mark(repo)?;
         turns().retained.lock().unwrap().insert(root, retained);

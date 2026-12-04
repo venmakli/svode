@@ -684,6 +684,7 @@ async fn incompatible_late_terminal_leaves_bytes_for_explicit_review_without_sto
         version_author(root).await,
         "Reviewed|reviewed@example.test|Svode|runtime@svode.invalid"
     );
+    drop(review);
     assert!(!root.join(".git/svode-version-author-period").exists());
 }
 
@@ -750,6 +751,8 @@ async fn interrupted_period_is_not_reconstructed_from_the_new_caller_or_watcher(
     .await
     .unwrap();
     assert!(dirty(root).await.is_empty());
+    drop(review);
+    drop(rest);
     assert!(!root.join(".git/svode-version-author-period").exists());
 }
 
@@ -793,6 +796,381 @@ async fn refused_turn_commit_retries_the_original_snapshot_without_rerunning_the
     assert_eq!(
         version_author(root).await,
         "Alice|alice@example.test|Svode|runtime@svode.invalid"
+    );
+    assert!(dirty(root).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_concurrent_admitted_writer_cannot_borrow_the_mixed_closing_guard() {
+    use crate::git::version_context::{AuthorSource, VersionWork};
+    use std::sync::Arc;
+
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Arc::new(Fixture::new());
+    let accepted = fixture.runtime.version_work(participant("Alice"));
+    managed_begin(
+        &fixture,
+        root,
+        "authority-race-acp",
+        TurnWrap::Version,
+        accepted.clone(),
+    )
+    .await
+    .unwrap();
+    write(root, "a.md", "Inseparable late bytes");
+    let terminal = fixture.runtime.version_work(AuthorSource::GitConfig);
+    assert!(matches!(
+        turns::begin_bound(
+            &fixture.runtime,
+            &fixture.host,
+            root,
+            "authority-race-terminal",
+            TurnWrap::Version,
+            MessageLanguage::En,
+            Some(terminal),
+            true,
+        )
+        .await,
+        TurnBegin::Mixed,
+    ));
+    assert!(matches!(
+        fixture.end("authority-race-acp").await,
+        TurnEnd::Continuing { .. },
+    ));
+
+    // Keep the mixed period's last end precisely between removal of the
+    // active keys and the Git lock. Another already-admitted writer must
+    // not see the process-wide closing guard as commit permission.
+    let repository_lock = fixture.runtime.get_lock(root).await;
+    let guard = repository_lock.lock().await;
+    let ending = {
+        let fixture = fixture.clone();
+        tokio::spawn(async move { fixture.end("authority-race-terminal").await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if turns::holds(root) && !turns::running().contains("authority-race-terminal") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("mixed closing waits on the held repository lock");
+
+    let before = log(root).await;
+    let git_config = std::fs::read(root.join(".git/config")).unwrap();
+    let git_cli = cli();
+    let exact = || crate::git::ops::commit_exact_path(&git_cli, root, "a.md", "Must not commit");
+    assert!(matches!(
+        accepted.scope(exact()).await,
+        Err(crate::git::GitError::VersionAuthorConflict),
+    ));
+    let canonical = root.canonicalize().unwrap();
+    assert!(matches!(
+        VersionWork::reviewing(&canonical, accepted.scope(exact())).await,
+        Err(crate::git::GitError::VersionAuthorConflict),
+    ));
+    assert_eq!(log(root).await, before);
+    assert_eq!(dirty(root).await, vec!["a.md"]);
+    assert_eq!(std::fs::read(root.join(".git/config")).unwrap(), git_config);
+
+    drop(guard);
+    assert!(matches!(
+        ending.await.unwrap(),
+        TurnEnd::Ended {
+            version: Err(crate::git::GitError::VersionAuthorConflict),
+            ..
+        },
+    ));
+    drop(accepted);
+    assert_eq!(log(root).await, before);
+    let review = fixture.runtime.version_work(participant("Reviewed"));
+    review
+        .scope(crate::git::save::save(
+            &fixture.runtime,
+            &fixture.host,
+            None,
+            root,
+            None,
+            MessageLanguage::En,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        version_author(root).await,
+        "Reviewed|reviewed@example.test|Svode|runtime@svode.invalid"
+    );
+    assert!(dirty(root).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_compatible_participant_join_requires_restart_evidence_even_after_git_config_first() {
+    use crate::git::version_context::AuthorSource;
+    use crate::runtime::identity::ProfileSnapshot;
+
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let host = fixture.runtime.version_work(AuthorSource::GitConfig);
+    managed_begin(
+        &fixture,
+        root,
+        "durable-first-local",
+        TurnWrap::AgentCommits,
+        host,
+    )
+    .await
+    .unwrap();
+    let marker = root.join(".git/svode-version-author-period");
+    assert!(!marker.exists());
+    // Before profile confirmation, the participant's effective Git
+    // identity is exactly the host's, not a different committer.
+    let participant = fixture
+        .runtime
+        .version_work(AuthorSource::Participant(ProfileSnapshot {
+            participant_id: uuid::Uuid::new_v4(),
+            profile: None,
+            revision: uuid::Uuid::nil(),
+        }));
+    assert!(matches!(
+        managed_begin(
+            &fixture,
+            root,
+            "durable-joined",
+            TurnWrap::AgentCommits,
+            participant
+        )
+        .await
+        .unwrap(),
+        TurnBegin::Joined
+    ));
+    assert!(marker.exists());
+    write(root, "a.md", "Compatible shared period left pending");
+    assert!(matches!(
+        fixture.end("durable-first-local").await,
+        TurnEnd::Continuing { .. }
+    ));
+    assert_eq!(ended(fixture.end("durable-joined").await).0, 0);
+    assert!(marker.exists());
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        b"unclosed version authority\n"
+    );
+    turns::forget_live_evidence(root);
+    let restarted = Fixture::new();
+    assert!(matches!(
+        close(
+            &restarted.runtime,
+            &restarted.host,
+            root,
+            &Closing::all(PAUSE),
+            MessageLanguage::En
+        )
+        .await,
+        Err(crate::git::GitError::VersionAuthorConflict)
+    ));
+    assert_eq!(dirty(root).await, vec!["a.md"]);
+}
+
+#[tokio::test]
+async fn registered_participant_groups_keep_durable_evidence_until_their_own_settlement() {
+    use crate::git::version_context::AuthorSource;
+
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let marker = root.join(".git/svode-version-author-period");
+    for (name, path) in [("Alice", "a.md"), ("Bob", "b.md")] {
+        let work = fixture.runtime.version_work(participant(name));
+        let paths = vec![root.join(path)];
+        work.admit_paths(&paths).await.unwrap();
+        assert!(marker.exists(), "durable evidence precedes the mutation");
+        work.scope(async {
+            write(root, path, name);
+            fixture.runtime.pending().record(root, None, paths);
+        })
+        .await;
+    }
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        b"unclosed version authority\n"
+    );
+    assert!(!turns::author_stop(&cli(), root).await.unwrap());
+    let host = fixture.runtime.version_work(AuthorSource::GitConfig);
+    host.scope(crate::git::save::save(
+        &fixture.runtime,
+        &fixture.host,
+        None,
+        root,
+        Some(vec!["a.md".into()]),
+        MessageLanguage::En,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        version_author(root).await,
+        "Alice|alice@example.test|Svode|runtime@svode.invalid"
+    );
+    assert!(marker.exists(), "Bob's retained group still owns evidence");
+    assert!(dirty(root).await.contains(&"b.md".to_owned()));
+    assert!(!turns::author_stop(&cli(), root).await.unwrap());
+
+    // A new process has only the marker, never an in-memory participant
+    // snapshot or a filesystem-derived guess.
+    turns::forget_live_evidence(root);
+    let restarted = Fixture::new();
+    let before = log(root).await;
+    assert!(matches!(
+        close(
+            &restarted.runtime,
+            &restarted.host,
+            root,
+            &Closing::all(PAUSE),
+            MessageLanguage::En
+        )
+        .await,
+        Err(crate::git::GitError::VersionAuthorConflict)
+    ));
+    assert_eq!(log(root).await, before);
+    let review = restarted.runtime.version_work(participant("Reviewed"));
+    review
+        .scope(crate::git::save::save(
+            &restarted.runtime,
+            &restarted.host,
+            None,
+            root,
+            None,
+            MessageLanguage::En,
+        ))
+        .await
+        .unwrap();
+    drop(review);
+    assert!(!marker.exists());
+    assert_eq!(
+        version_author(root).await,
+        "Reviewed|reviewed@example.test|Svode|runtime@svode.invalid"
+    );
+    assert!(dirty(root).await.is_empty());
+}
+
+#[tokio::test]
+async fn no_op_participant_admission_does_not_poison_an_unrelated_watcher_path() {
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let host = version_author(root).await;
+    let work = fixture.runtime.version_work(participant("Alice"));
+    let marker = root.join(".git/svode-version-author-period");
+    work.admit_paths(&[root.join("a.md")]).await.unwrap();
+    assert!(marker.exists());
+    drop(work);
+    write(root, "z.md", "Unregistered watcher work");
+    assert!(matches!(
+        fixture.close_all(root).await,
+        AutoVersions::Done { commits: 1, .. }
+    ));
+    assert_eq!(version_author(root).await, host);
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn unavailable_durable_marker_refuses_participant_before_source_mutation() {
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let marker = root.join(".git/svode-version-author-period");
+    std::fs::create_dir(&marker).unwrap();
+    let work = fixture.runtime.version_work(participant("Alice"));
+    let before = std::fs::read(root.join("a.md")).unwrap();
+    assert!(work.admit_paths(&[root.join("a.md")]).await.is_err());
+    assert_eq!(std::fs::read(root.join("a.md")).unwrap(), before);
+    std::fs::remove_dir(marker).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_review_rechecks_a_newly_observed_mixed_period_at_commit() {
+    use crate::git::version_context::{AuthorSource, VersionWork};
+    use std::sync::Arc;
+
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Arc::new(Fixture::new());
+    write(root, "a.md", "Interrupted bytes awaiting review");
+    std::fs::write(
+        root.join(".git/svode-version-author-period"),
+        b"unclosed version authority\n",
+    )
+    .unwrap();
+    let git_cli = cli();
+    assert!(turns::author_stop(&git_cli, root).await.unwrap());
+    // The preliminary save check succeeds before asynchronous work.
+    turns::review_allowed(root).unwrap();
+    let before = log(root).await;
+    let canonical = root.canonicalize().unwrap();
+    let reviewed = fixture.runtime.version_work(participant("Reviewed"));
+    VersionWork::reviewing(
+        &canonical,
+        reviewed.scope(async {
+            reviewed.admit_paths(&[root.join("a.md")]).await.unwrap();
+            // A native terminal reports later, on its own task. It cannot
+            // undo input and marks the repository period mixed instead.
+            let observed = {
+                let fixture = fixture.clone();
+                let root = root.to_owned();
+                tokio::spawn(async move {
+                    let terminal = fixture.runtime.version_work(AuthorSource::GitConfig);
+                    turns::begin_bound(
+                        &fixture.runtime,
+                        &fixture.host,
+                        &root,
+                        "authority-review-late",
+                        TurnWrap::Version,
+                        MessageLanguage::En,
+                        Some(terminal),
+                        true,
+                    )
+                    .await
+                })
+            };
+            assert!(matches!(observed.await.unwrap(), TurnBegin::Mixed));
+            write(root, "b.md", "Late terminal bytes");
+            // This represents the actual commit following the earlier review
+            // check, with the same review scope and admitted Work.
+            assert!(matches!(
+                crate::git::ops::commit_exact_path(&git_cli, root, "a.md", "Must wait").await,
+                Err(crate::git::GitError::VersionAuthorConflict),
+            ));
+        }),
+    )
+    .await;
+    assert_eq!(log(root).await, before);
+    assert_eq!(dirty(root).await, vec!["a.md", "b.md"]);
+    assert!(matches!(
+        fixture.end("authority-review-late").await,
+        TurnEnd::Ended {
+            version: Err(crate::git::GitError::VersionAuthorConflict),
+            ..
+        },
+    ));
+    drop(reviewed);
+    let recovery = fixture.runtime.version_work(participant("Reviewed"));
+    recovery
+        .scope(crate::git::save::save(
+            &fixture.runtime,
+            &fixture.host,
+            None,
+            root,
+            None,
+            MessageLanguage::En,
+        ))
+        .await
+        .unwrap();
+    drop(recovery);
+    assert_eq!(
+        version_author(root).await,
+        "Reviewed|reviewed@example.test|Svode|runtime@svode.invalid"
     );
     assert!(dirty(root).await.is_empty());
 }

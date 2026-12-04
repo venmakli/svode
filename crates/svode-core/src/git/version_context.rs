@@ -227,6 +227,9 @@ impl Drop for Work {
     fn drop(&mut self) {
         let mut active = self.authority.0.lock().unwrap_or_else(|e| e.into_inner());
         for repository in self.admitted.get_mut().keys() {
+            if matches!(self.source, AuthorSource::Participant(_)) {
+                super::versions::turns::release_durable_admission(repository, self.id);
+            }
             if let Some(entries) = active.get_mut(repository) {
                 entries.remove(&self.id);
                 if entries.is_empty() {
@@ -276,6 +279,10 @@ impl VersionWork {
 
     pub(crate) fn participant_source(&self) -> bool {
         matches!(self.0.source, AuthorSource::Participant(_))
+    }
+
+    pub(crate) fn participant_work_id(&self) -> Option<u64> {
+        self.participant_source().then_some(self.0.id)
     }
 
     pub(crate) fn same_work(&self, other: &Self) -> bool {
@@ -444,6 +451,26 @@ impl VersionWork {
                 return Err(GitError::VersionAuthorConflict);
             }
         }
+        if let Some(id) = self.participant_work_id() {
+            let mut marked = Vec::new();
+            for (repository, admission) in &pending {
+                match super::versions::turns::record_durable_admission(
+                    repository,
+                    id,
+                    &admission.claim.paths,
+                ) {
+                    Ok(previous) => marked.push((repository, previous)),
+                    Err(error) => {
+                        for (repository, previous) in marked {
+                            super::versions::turns::rollback_durable_admission(
+                                repository, id, previous,
+                            );
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
         for (repository, admission) in pending {
             active
                 .entry(repository.clone())
@@ -604,8 +631,8 @@ pub(crate) async fn commit_author(
     let reviewed = REVIEW_REPOSITORY
         .try_with(|root| root == &repository)
         .unwrap_or(false);
-    if !reviewed && let Some(cli) = &work.0.cli {
-        super::versions::turns::commit_allowed(cli, &repository).await?;
+    if let Some(cli) = &work.0.cli {
+        super::versions::turns::commit_allowed(cli, &repository, reviewed).await?;
     }
     match work.snapshot(&repository).await? {
         Snapshot::Ready(author) => Ok(Some(author)),
