@@ -1091,7 +1091,11 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
     assert_eq!(source["sourceSpacePath"], key_a);
     assert_eq!(source["sourcePath"], ".assets/cover.png");
     assert!(route.call("content_source_issue",json!({"projectPath":key_a,"spaceId":space_key(&b.address,"same/child:space"),"kind":"asset","targetPath":"../.assets/cover.png"}),None).await.is_err());
-    let other = choose(&routes, &key_b).await;
+    // The unrelated copy has its own window. Closing the issuing route
+    // would make HEAD fail before it reaches the gated validation.
+    let other = routes.project_copy(&key_b).unwrap();
+    assert_eq!(other.config().await.unwrap().name, "Remote copy");
+    routes.bind("other-window", other.clone());
     assert!(
         other
             .read_content("test-content-token", true)
@@ -1103,10 +1107,46 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
         let route = route.clone();
         async move { route.read_content("test-content-token", true).await }
     });
-    a.reading.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), a.reading.notified())
+        .await
+        .expect("HEAD reached issuing channel");
     route.release_content();
     a.respond.notify_one();
-    assert!(late.await.unwrap().is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), late)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    a.gate_content_validate.store(false, Ordering::Relaxed);
+    route.call("content_source_issue",json!({"projectPath":key_a,"spaceId":space,"kind":"asset","targetPath":"../.assets/cover.png"}),None).await.unwrap();
+    a.gate_content_validate.store(true, Ordering::Relaxed);
+    let validation = tokio::spawn({
+        let route = route.clone();
+        let key = key_a.clone();
+        async move {
+            route
+                .call(
+                    "content_source_validate",
+                    json!({"projectPath":key,"capabilityToken":"test-content-token"}),
+                    None,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), a.reading.notified())
+        .await
+        .expect("validation reached issuing channel");
+    route.release_content();
+    a.respond.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), validation)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
     a.gate_content_validate.store(false, Ordering::Relaxed);
     route.call("content_source_issue",json!({"projectPath":key_a,"spaceId":space,"kind":"asset","targetPath":"../.assets/cover.png"}),None).await.unwrap();
     route
