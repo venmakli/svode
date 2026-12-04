@@ -478,19 +478,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn git_inventory_keeps_all_fifty_operations_and_positioned_transfer_pair() {
+    fn git_inventory_keeps_existing_calls_scoped_credentials_and_positioned_transfer_pair() {
+        use crate::{Capability, Kind, Scope};
+        use std::collections::BTreeSet;
+
+        let credentials = [
+            ("git_credential_plan_repository", Scope::Space, Kind::Read),
+            ("git_credential_save_repository", Scope::Space, Kind::Change),
+            ("git_credential_check_repository", Scope::Space, Kind::Read),
+            ("git_credential_plan_child", Scope::Project, Kind::Read),
+            ("git_credential_save_child", Scope::Project, Kind::Change),
+            ("git_credential_check_child", Scope::Project, Kind::Read),
+        ];
         let declared = Operation::ALL
             .iter()
             .filter(|operation| !operation.uses_channel_stream())
             .count();
+        let actual_credentials = Operation::ALL
+            .iter()
+            .filter(|operation| operation.name().starts_with("git_credential_"))
+            .map(|operation| operation.name())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            actual_credentials,
+            credentials.iter().map(|(name, _, _)| *name).collect()
+        );
+        for (name, scope, kind) in credentials {
+            let operation = Operation::lookup(name).unwrap();
+            assert_eq!(operation.capability(), Capability::Git);
+            assert_eq!(operation.scope(), scope);
+            assert_eq!(operation.kind(), kind);
+            assert!(!operation.uses_channel_stream());
+        }
+        assert!(Operation::lookup("git_save_http_credentials").is_none());
+        assert_eq!(declared - actual_credentials.len(), 46);
+        assert_eq!(declared, 52);
         let streams = Operation::ALL
             .iter()
             .filter(|operation| operation.uses_channel_stream())
-            .count();
-        assert_eq!(declared, 47);
-        assert_eq!(access::Operation::ALL.len(), 3);
-        assert_eq!(declared + access::Operation::ALL.len(), 50);
-        assert_eq!(streams, 2);
+            .map(|operation| {
+                assert_eq!(operation.scope(), Scope::Project);
+                assert_eq!(operation.kind(), Kind::Subscription);
+                operation.name()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            streams,
+            BTreeSet::from(["subscribe_git_transfer", "unsubscribe_git_transfer"])
+        );
+        assert_eq!(
+            access::Operation::ALL
+                .iter()
+                .map(|operation| operation.name())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "repository_access_get",
+                "repository_access_verify",
+                "repository_access_activate"
+            ])
+        );
+        assert_eq!(declared + access::Operation::ALL.len(), 55);
+
+        use crate::project_provisioning::Operation as Provisioning;
+        assert_eq!(
+            Provisioning::ALL
+                .iter()
+                .map(|operation| operation.name())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "create_project",
+                "project_clone",
+                "project_target_exists",
+                "git_credential_plan_clone",
+                "git_credential_save_clone",
+                "git_credential_check_clone",
+            ])
+        );
+        for (name, kind) in [
+            ("git_credential_plan_clone", Kind::Read),
+            ("git_credential_save_clone", Kind::Change),
+            ("git_credential_check_clone", Kind::Read),
+        ] {
+            let operation = Provisioning::lookup(name).unwrap();
+            assert_eq!(operation.capability(), Capability::ProjectProvisioning);
+            assert_eq!(operation.scope(), Scope::Host);
+            assert_eq!(operation.kind(), kind);
+            assert!(!operation.uses_channel_stream());
+        }
     }
 
     #[test]
