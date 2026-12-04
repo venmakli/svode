@@ -72,11 +72,11 @@ pub async fn clone_with_progress(
     if !status.success() {
         let trimmed = stderr_text.trim().to_string();
         if svode_core::git::ops::is_git_auth_error(&trimmed) {
-            return Err(AppError::GitAuthRequired(trimmed));
+            return Err(AppError::GitAuthRequired(
+                "Git remote authentication required".into(),
+            ));
         }
-        return Err(AppError::GitCommandFailed(format!(
-            "git clone failed: {trimmed}"
-        )));
+        return Err(AppError::GitCommandFailed("git clone failed".into()));
     }
 
     let config_out = cli
@@ -157,11 +157,13 @@ pub async fn submodule_add_with_progress(
     if !status.success() {
         let trimmed = stderr_text.trim().to_string();
         if svode_core::git::ops::is_git_auth_error(&trimmed) {
-            return Err(AppError::GitAuthRequired(trimmed));
+            return Err(AppError::GitAuthRequired(
+                "Git remote authentication required".into(),
+            ));
         }
-        return Err(AppError::GitCommandFailed(format!(
-            "git submodule add failed: {trimmed}"
-        )));
+        return Err(AppError::GitCommandFailed(
+            "git submodule add failed".into(),
+        ));
     }
 
     let target_dir = project_path.join(space_folder);
@@ -230,9 +232,38 @@ async fn read_clone_progress(
 ///   "Receiving objects:  45% (450/1000), 1.2 MiB"
 /// → ("Receiving objects", 45)
 fn parse_progress(line: &str) -> Option<(String, u32)> {
+    let line = line.strip_prefix("remote: ").unwrap_or(line);
     let (phase, rest) = line.split_once(':')?;
-    let percent_str = rest.trim_start();
-    let percent_str = percent_str.split('%').next()?.trim();
-    let percent: u32 = percent_str.parse().ok()?;
-    Some((phase.trim().to_string(), percent))
+    let phase = match phase.trim() {
+        "Enumerating objects" => "Enumerating objects",
+        "Counting objects" => "Counting objects",
+        "Compressing objects" => "Compressing objects",
+        "Receiving objects" => "Receiving objects",
+        "Resolving deltas" => "Resolving deltas",
+        "Updating files" => "Updating files",
+        "Checking out files" => "Checking out files",
+        "Filtering content" => "Filtering content",
+        "Writing objects" => "Writing objects",
+        _ => return None,
+    };
+    let percent: u32 = rest.trim_start().split_once('%')?.0.trim().parse().ok()?;
+    (percent <= 100).then(|| (phase.to_owned(), percent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_progress;
+    #[test]
+    fn progress_exposes_only_known_git_phases() {
+        assert_eq!(
+            parse_progress("Receiving objects: 45% (450/1000)"),
+            Some(("Receiving objects".into(), 45))
+        );
+        assert_eq!(
+            parse_progress("remote: Counting objects: 15%"),
+            Some(("Counting objects".into(), 15))
+        );
+        assert!(parse_progress("synthetic-token: 45%").is_none());
+        assert!(parse_progress("Receiving objects: 120%").is_none());
+    }
 }

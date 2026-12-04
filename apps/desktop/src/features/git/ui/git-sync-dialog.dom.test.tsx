@@ -19,6 +19,7 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
     expect(child.status).toBe(0);
   });
 } else {
+  let openingEpoch = 1;
   let activeSpacePath = "/project";
   let activeRootPath = "/project";
   const space = {
@@ -27,6 +28,7 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
     },
   };
   mock.module("@/features/space", () => ({
+    getRootOpeningEpoch: () => openingEpoch,
     selectActiveSpacePath: () => activeSpacePath,
     getSpaceSnapshot: () => ({ ...space, activeSpacePath }),
     useSpace: (select: (value: typeof space) => unknown) =>
@@ -462,7 +464,7 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
       await dom.dispose();
     }
   });
-  test("remote authentication shows host-required state without collecting credentials", async () => {
+  test("remote authentication displays the executing host and storage before entry; SSH has no fields", async () => {
     const dom = await createTestDom();
     const { GitRemoteAuthDialog } = await import("./git-remote-auth-dialog");
     const m = await import("@/paraglide/messages.js");
@@ -479,7 +481,19 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
       await dom.render(
         <GitRemoteAuthDialog
           open
-          remoteHost
+          inspection={{
+            plan: {
+              machineName: "fixture-machine",
+              remoteUrl: challenge.remoteUrl,
+              authMethod: "ssh",
+              planId: null,
+              storage: null,
+            },
+            save: async () => {
+              throw new Error("must never save");
+            },
+            check: async () => {},
+          }}
           challenge={challenge}
           saving={false}
           error={null}
@@ -491,7 +505,7 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
       );
       expect(dom.document.body.textContent).toContain(
         m.git_remote_auth_host_title({
-          machine: m.runtime_connection_remote_machine(),
+          machine: "fixture-machine",
         }),
       );
       expect(dom.document.querySelector('input[name="password"]')).toBeNull();
@@ -499,7 +513,20 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
       await dom.render(
         <GitRemoteAuthDialog
           open
-          remoteHost={false}
+          inspection={{
+            plan: {
+              machineName: "fixture-machine",
+              remoteUrl: challenge.remoteUrl,
+              authMethod: "https",
+              planId: "fixture",
+              storage: {
+                kind: "file",
+                storagePath: "/fixture/private/.git-credentials",
+              },
+            },
+            save: async () => {},
+            check: async () => {},
+          }}
           challenge={challenge}
           saving={false}
           error={null}
@@ -507,10 +534,185 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
           onSaveAndRetry={async () => {}}
         />,
       );
+      expect(dom.document.body.textContent).toContain(
+        "/fixture/private/.git-credentials",
+      );
       expect(
         dom.document.querySelector('input[name="password"]'),
       ).not.toBeNull();
     } finally {
+      await dom.dispose();
+    }
+  });
+  test("credential save waits for host plan, clears fields, checks unknown outcome without replay and resumes original intent", async () => {
+    const dom = await createTestDom();
+    const { GitRemoteAuthDialog } = await import("./git-remote-auth-dialog");
+    const m = await import("@/paraglide/messages.js");
+    const url = "https://fixture.invalid/repo.git";
+    const target = {
+      kind: "repository" as const,
+      spacePath: "/original",
+      remoteUrl: url,
+    };
+    const challenge = {
+      operation: "sync" as const,
+      authMethod: "https" as const,
+      remoteUrl: url,
+      host: "fixture.invalid",
+      repository: "repo",
+      providerHint: null,
+      detail: null,
+    };
+    let allowPlan!: (plan: unknown) => void;
+    let saved = 0,
+      checked = 0,
+      continued = 0;
+    mockNativeIpc(async (command, args) => {
+      if (command === "prepare_git_credentials")
+        return new Promise((resolve) => {
+          allowPlan = resolve;
+        });
+      if (command === "save_git_credentials") {
+        saved++;
+        expect((args as { target: unknown }).target).toEqual(target);
+        throw { class: "operation_outcome_unknown" };
+      }
+      if (command === "check_git_credentials") {
+        checked++;
+        return "saved";
+      }
+      throw new Error(command);
+    });
+    try {
+      await dom.render(
+        <GitRemoteAuthDialog
+          open
+          target={target}
+          challenge={challenge}
+          saving={false}
+          error={null}
+          onOpenChange={() => {}}
+          onSaveAndRetry={async () => {
+            continued++;
+          }}
+        />,
+      );
+      expect(dom.document.querySelector('input[name="password"]')).toBeNull();
+      await act(async () =>
+        allowPlan({
+          machineName: "host-machine",
+          remoteUrl: url,
+          planId: "fixture-plan",
+          authMethod: "https",
+          storage: { kind: "file", storagePath: "/host/.git-credentials" },
+        }),
+      );
+      const token = dom.document.querySelector<HTMLInputElement>(
+        'input[name="password"]',
+      )!;
+      expect(dom.document.body.textContent).toContain("/host/.git-credentials");
+      token.value = "synthetic-token";
+      dom.document.querySelector<HTMLInputElement>(
+        'input[name="username"]',
+      )!.value = "fixture";
+      await act(async () =>
+        dom.document
+          .querySelector("form")!
+          .dispatchEvent(
+            new window.Event("submit", { bubbles: true, cancelable: true }),
+          ),
+      );
+      expect(saved).toBe(1);
+      expect(continued).toBe(0);
+      expect(token.value).toBe("");
+      expect(dom.document.querySelector('input[name="password"]')).toBeNull();
+      const button = Array.from(dom.document.querySelectorAll("button")).find(
+        (b) => b.textContent === m.git_remote_auth_check_outcome(),
+      )!;
+      await act(async () => button.click());
+      expect(checked).toBe(1);
+      expect(saved).toBe(1);
+      expect(continued).toBe(1);
+    } finally {
+      clearNativeMocks();
+      await dom.dispose();
+    }
+  });
+  test("an accepted save cannot continue after local opening retirement or unmount", async () => {
+    const dom = await createTestDom();
+    const { GitRemoteAuthDialog } = await import("./git-remote-auth-dialog");
+    const url = "https://fixture.invalid/repo.git";
+    const target = {
+      kind: "repository" as const,
+      spacePath: "/original",
+      remoteUrl: url,
+    };
+    const challenge = {
+      operation: "sync" as const,
+      authMethod: "https" as const,
+      remoteUrl: url,
+      host: "fixture.invalid",
+      repository: "repo",
+      providerHint: null,
+      detail: null,
+    };
+    let complete!: () => void;
+    let continued = 0;
+    mockNativeIpc(async (command) => {
+      if (command === "prepare_git_credentials")
+        return {
+          machineName: "fixture",
+          remoteUrl: url,
+          planId: "fixture-plan",
+          authMethod: "https",
+          storage: { kind: "configured_helper" },
+        };
+      if (command === "save_git_credentials")
+        return new Promise<void>((resolve) => {
+          complete = resolve;
+        });
+      throw new Error(command);
+    });
+    async function launch() {
+      await dom.render(
+        <GitRemoteAuthDialog
+          open
+          target={target}
+          challenge={challenge}
+          saving={false}
+          error={null}
+          onOpenChange={() => {}}
+          onSaveAndRetry={async () => {
+            continued++;
+          }}
+        />,
+      );
+      dom.document.querySelector<HTMLInputElement>(
+        'input[name="password"]',
+      )!.value = "synthetic-token";
+      dom.document.querySelector<HTMLInputElement>(
+        'input[name="username"]',
+      )!.value = "fixture";
+      await act(async () =>
+        dom.document
+          .querySelector("form")!
+          .dispatchEvent(
+            new window.Event("submit", { bubbles: true, cancelable: true }),
+          ),
+      );
+    }
+    try {
+      await launch();
+      openingEpoch++;
+      await act(async () => complete());
+      expect(continued).toBe(0);
+      await dom.render(null);
+      await launch();
+      await dom.render(null);
+      await act(async () => complete());
+      expect(continued).toBe(0);
+    } finally {
+      clearNativeMocks();
       await dom.dispose();
     }
   });

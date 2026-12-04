@@ -31,6 +31,15 @@ pub(crate) enum Action {
     ProvisionProject {
         request: super::inspection::ProvisionRequest,
     },
+    SaveProvisionCredentials {
+        submission: ProvisionCredentialSubmission,
+    },
+    CheckProvisionCredentials {
+        request: super::inspection::ProvisionRequest,
+        #[serde(rename = "planId")]
+        plan_id: String,
+    },
+    CancelProvisionCredentials,
     CheckProvision {
         key: svode_runtime::channel::OperationKey,
     },
@@ -51,6 +60,19 @@ pub(crate) enum Action {
         mode: svode_runtime::lifecycle::RuntimeMode,
         confirmation: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProvisionCredentialSubmission {
+    pub(super) plan_id: String,
+    pub(super) username: String,
+    pub(super) password: String,
+}
+impl std::fmt::Debug for ProvisionCredentialSubmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProvisionCredentialSubmission([redacted])")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

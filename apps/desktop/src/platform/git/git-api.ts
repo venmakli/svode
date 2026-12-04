@@ -128,14 +128,6 @@ export function publishGitSpaces(input: {
   return invokeRuntime<SpacesPublicationDto>("git_publish_spaces", input);
 }
 
-export function saveGitHttpCredentials(input: {
-  remoteUrl: string;
-  username: string;
-  password: string;
-}): Promise<void> {
-  return invokeRuntime<void>("git_save_http_credentials", input);
-}
-
 export function commitGitFile(input: {
   projectPath?: string | null;
   spacePath: string;

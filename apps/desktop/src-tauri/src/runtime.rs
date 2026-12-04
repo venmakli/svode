@@ -53,6 +53,7 @@ const CAPABILITIES: &[Capability] = &[
 ];
 
 pub(crate) mod copy_address;
+mod git_credentials;
 mod git_transfer;
 mod web_viewport;
 mod window_connection;
@@ -464,8 +465,9 @@ pub(crate) async fn runtime_request(
     let source_epoch = app
         .state::<svode_runtime::content_source::ContentSourceState>()
         .epoch(label);
-    let request = match request {
-        DesktopRequest::Runtime(request) => request,
+    let (request, credential_request) = match request {
+        DesktopRequest::Runtime(request) => (request, false),
+        DesktopRequest::GitCredentials(request) => (request.into_runtime(), true),
         DesktopRequest::LinkedSession(request) => {
             let stream = channel.map(|id| {
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
@@ -520,6 +522,11 @@ pub(crate) async fn runtime_request(
             // Only the typed device request may stage native bytes and
             // admit a keyed import. The R2 prepare/publish/cancel vocabulary
             // is internal to that adapter, not a second renderer wire.
+            if (!credential_request && operation.starts_with("git_credential_"))
+                || operation == "git_save_http_credentials"
+            {
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
             if operation.starts_with("attachments_import_")
                 || operation.starts_with("session_attachments_")
                 || matches!(
@@ -608,7 +615,10 @@ pub(crate) async fn runtime_request(
                 )));
             }
             if let Some(remote) = remote_call_route(app, window_label, &operation, &params)? {
-                if copy_session.is_some() && copy_session != remote.copy_session() {
+                if (copy_session.is_some()
+                    || (credential_request && remote.copy_session().is_some()))
+                    && copy_session != remote.copy_session()
+                {
                     return Err(RuntimeError::RuntimeRestarted);
                 }
                 if matches!(operation.as_str(), "watch_space" | "unwatch_space")

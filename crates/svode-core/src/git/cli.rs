@@ -369,7 +369,16 @@ impl GitCli {
                 "git {} exited with code {}: {}",
                 args.join(" "),
                 result.exit_code,
-                result.stderr.trim()
+                if super::ops::is_git_auth_error(&result.stderr) {
+                    "Git remote authentication required"
+                } else if args
+                    .iter()
+                    .any(|arg| matches!(*arg, "fetch" | "push" | "clone" | "ls-remote" | "lfs"))
+                {
+                    "Git remote command failed"
+                } else {
+                    result.stderr.trim()
+                }
             );
         }
 
@@ -615,6 +624,80 @@ impl GitCli {
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             exit_code: output.status.code().unwrap_or(-1),
         })
+    }
+
+    /// Credential protocol and configuration inspection have a stricter
+    /// boundary than ordinary Git output: bounded stdout, no stderr or
+    /// tracing, no interactive terminal, and no caller-visible raw errors.
+    pub(super) async fn credential_io(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<(i32, Vec<u8>), GitError> {
+        let unavailable = || GitError::GitCommandFailed("Git credential command failed".into());
+        let mut cmd = Command::new(&self.git_path);
+        hide_tokio_window(&mut cmd);
+        configure_process_env(&mut cmd, Some(cwd)).await;
+        cmd.args(args_with_quote_path(args))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_TRACE") {
+                cmd.env_remove(name);
+            }
+        }
+        for name in [
+            "GIT_TRACE",
+            "GIT_TRACE2",
+            "GIT_TRACE2_EVENT",
+            "GIT_TRACE2_PERF",
+            "GIT_CURL_VERBOSE",
+        ] {
+            cmd.env(name, "0");
+        }
+        let _slot = process_slot().await;
+        let mut tree = ProcessTree::spawn_without_terminal(&mut cmd).map_err(|_| unavailable())?;
+        let child = tree.child();
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().ok_or_else(unavailable)?;
+        let (root_exit, stop) = (tree.root_exit(), tree.stop());
+        const LIMIT: usize = 1024 * 1024;
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            let write = async move {
+                if let Some(mut stdin) = stdin {
+                    let _ = stdin.write_all(input).await;
+                }
+            };
+            let collect = async {
+                let mut bytes = Vec::new();
+                (&mut stdout)
+                    .take((LIMIT + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                Ok::<_, std::io::Error>(bytes)
+            };
+            let reading = async { tokio::join!(write, collect).1 };
+            tokio::pin!(reading);
+            let bytes = tokio::select! {
+                result = &mut reading => result?,
+                () = root_exit => { stop.kill(); reading.await? }
+            };
+            if bytes.len() > LIMIT {
+                stop.kill();
+                return Err(std::io::Error::other("credential output limit"));
+            }
+            Ok::<_, std::io::Error>((tree.wait().await?.code().unwrap_or(-1), bytes))
+        })
+        .await;
+        match result {
+            Ok(Ok(output)) => Ok(output),
+            _ => {
+                tree.kill().await;
+                Err(unavailable())
+            }
+        }
     }
 
     async fn version_output(&self) -> Option<String> {

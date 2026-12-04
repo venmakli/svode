@@ -36,6 +36,8 @@ const CYRILLIC_MAP: Record<string, string> = {
   я: "ya",
 };
 
+import { isProjectCloneUrlValid } from "@/features/project-provisioning";
+
 const CLONE_URL_REGEX = /^(https?:\/\/)\S+|^[\w.-]+@[\w.-]+:\S+$/;
 const FOLDER_NAME_REGEX = /^[A-Za-z0-9_-]+$/;
 const WINDOWS_DRIVE_PREFIX_REGEX = /^[A-Za-z]:/;
@@ -71,7 +73,10 @@ export function normalizeFolderNameInput(value: string): string {
 export function resolveFolderName(value: string): string | null {
   const normalized = normalizeFolderNameInput(value);
   if (!normalized) return null;
-  if (normalized.startsWith("/") || WINDOWS_DRIVE_PREFIX_REGEX.test(normalized)) {
+  if (
+    normalized.startsWith("/") ||
+    WINDOWS_DRIVE_PREFIX_REGEX.test(normalized)
+  ) {
     return null;
   }
 
@@ -89,5 +94,5 @@ export function resolveFolderName(value: string): string | null {
 }
 
 export function isCloneUrlValid(trimmedUrl: string): boolean {
-  return CLONE_URL_REGEX.test(trimmedUrl);
+  return CLONE_URL_REGEX.test(trimmedUrl) && isProjectCloneUrlValid(trimmedUrl);
 }

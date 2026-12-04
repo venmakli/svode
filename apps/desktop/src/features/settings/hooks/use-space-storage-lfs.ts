@@ -3,7 +3,6 @@ import { toast } from "sonner";
 import * as m from "@/paraglide/messages.js";
 import {
   gitAuthChallengeFromRemoteUrl,
-  saveGitRemoteCredentials,
   type GitAuthChallenge,
 } from "@/features/git";
 import type { LfsMissing, LfsState, LfsUnsent } from "@/features/space";
@@ -45,6 +44,7 @@ export function useSpaceStorageLfs({
   const [lfsRemoteAuthChallenge, setLfsRemoteAuthChallenge] =
     useState<GitAuthChallenge | null>(null);
   const [lfsRemoteAuthSaving, setLfsRemoteAuthSaving] = useState(false);
+  const authIntentRef = useRef<"diagnostic" | "repair">("diagnostic");
   const [lfsRemoteAuthError, setLfsRemoteAuthError] = useState<string | null>(
     null,
   );
@@ -128,7 +128,10 @@ export function useSpaceStorageLfs({
   }, [open, projectPath, external, loadLfsAvailability]);
 
   const runLfsRemoteDiagnostic = useCallback(
-    async (promptForAuth: boolean) => {
+    async (
+      promptForAuth: boolean,
+      intent: "diagnostic" | "repair" = "diagnostic",
+    ) => {
       if (!projectPath || lfsRemoteDiagnosticInFlightRef.current) return null;
       lfsRemoteDiagnosticInFlightRef.current = true;
       setLfsRemoteDiagnosticInFlight(true);
@@ -138,11 +141,13 @@ export function useSpaceStorageLfs({
           projectPath,
           spaceId: currentSpaceId,
         });
+        if (ownerKeyRef.current !== ownerKey) return null;
         setLfsRemoteDiagnostic(diagnostic);
         setLfsState(diagnostic.state);
         const authChallenge = authChallengeFromLfsDiagnostic(diagnostic);
         setLfsRemoteAuthChallenge(authChallenge);
-        if (!external && promptForAuth && authChallenge) {
+        if (promptForAuth && authChallenge) {
+          authIntentRef.current = intent;
           setLfsRemoteAuthError(null);
           setLfsRemoteAuthOpen(true);
         }
@@ -156,7 +161,7 @@ export function useSpaceStorageLfs({
         setLfsRemoteDiagnosticInFlight(false);
       }
     },
-    [projectPath, currentSpaceId, external],
+    [projectPath, currentSpaceId, ownerKey],
   );
 
   const diagnoseLfsRemote = useCallback(async () => {
@@ -219,9 +224,10 @@ export function useSpaceStorageLfs({
         projectPath,
         spaceId: currentSpaceId,
       });
+      if (ownerKeyRef.current !== ownerKey) return;
       setLfsState(next);
       if (next === "missing-creds" && lfsRemoteEnabled) {
-        await runLfsRemoteDiagnostic(true);
+        await runLfsRemoteDiagnostic(true, "repair");
       }
     } catch (err) {
       console.error("repair_lfs failed:", err);
@@ -235,6 +241,7 @@ export function useSpaceStorageLfs({
     lfsRepairInFlight,
     lfsRemoteEnabled,
     runLfsRemoteDiagnostic,
+    ownerKey,
   ]);
 
   const setLfsRemoteAuthDialogOpen = useCallback((nextOpen: boolean) => {
@@ -244,47 +251,51 @@ export function useSpaceStorageLfs({
     }
   }, []);
 
-  const saveLfsRemoteAuthAndRetry = useCallback(
-    async (credentials: { username: string; password: string }) => {
-      if (external || !lfsRemoteAuthChallenge?.remoteUrl || lfsRemoteAuthSaving)
+  const saveLfsRemoteAuthAndRetry = useCallback(async () => {
+    if (!lfsRemoteAuthChallenge?.remoteUrl || lfsRemoteAuthSaving) return;
+    setLfsRemoteAuthSaving(true);
+    setLfsRemoteAuthError(null);
+    try {
+      const diagnostic = await runLfsRemoteDiagnostic(false);
+      if (ownerKeyRef.current !== ownerKey) return;
+      if (!diagnostic) {
+        setLfsRemoteAuthError(m.git_remote_auth_save_failed());
         return;
-      setLfsRemoteAuthSaving(true);
-      setLfsRemoteAuthError(null);
-      try {
-        await saveGitRemoteCredentials({
-          remoteUrl: lfsRemoteAuthChallenge.remoteUrl,
-          username: credentials.username,
-          password: credentials.password,
+      }
+      if (diagnostic?.reason === "auth-required") {
+        setLfsRemoteAuthChallenge(
+          authChallengeFromLfsDiagnostic(diagnostic) ?? lfsRemoteAuthChallenge,
+        );
+        setLfsRemoteAuthError(m.git_remote_auth_invalid_error());
+        return;
+      }
+      if (authIntentRef.current === "repair") {
+        const next = await repairLfsApi({
+          projectPath,
+          spaceId: currentSpaceId,
         });
-        const diagnostic = await runLfsRemoteDiagnostic(false);
-        if (!diagnostic) {
-          setLfsRemoteAuthError(m.git_remote_auth_save_failed());
-          return;
-        }
-        if (diagnostic?.reason === "auth-required") {
-          setLfsRemoteAuthChallenge(
-            authChallengeFromLfsDiagnostic(diagnostic) ??
-              lfsRemoteAuthChallenge,
-          );
+        if (ownerKeyRef.current !== ownerKey) return;
+        setLfsState(next);
+        if (next === "missing-creds") {
           setLfsRemoteAuthError(m.git_remote_auth_invalid_error());
           return;
         }
-        setLfsRemoteAuthOpen(false);
-        setLfsRemoteAuthChallenge(null);
-      } catch (err) {
-        console.error("git lfs credential save/retry failed:", err);
-        setLfsRemoteAuthError(m.git_remote_auth_save_failed());
-      } finally {
-        setLfsRemoteAuthSaving(false);
       }
-    },
-    [
-      external,
-      lfsRemoteAuthChallenge,
-      lfsRemoteAuthSaving,
-      runLfsRemoteDiagnostic,
-    ],
-  );
+      setLfsRemoteAuthOpen(false);
+      setLfsRemoteAuthChallenge(null);
+    } catch {
+      setLfsRemoteAuthError(m.git_remote_auth_save_failed());
+    } finally {
+      setLfsRemoteAuthSaving(false);
+    }
+  }, [
+    lfsRemoteAuthChallenge,
+    lfsRemoteAuthSaving,
+    runLfsRemoteDiagnostic,
+    ownerKey,
+    projectPath,
+    currentSpaceId,
+  ]);
 
   return {
     external,

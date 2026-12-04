@@ -11,7 +11,6 @@ import {
   getGitSyncWidgetConfig,
   listenGitSyncCommits,
   refreshGitSyncRemoteStatus,
-  saveGitSyncCredentials,
   syncGitNow,
 } from "../api/git-sync-widget-actions";
 import { refreshGitOnWindowFocus } from "../api/git-focus-actions";
@@ -21,7 +20,6 @@ import {
   type GitAuthChallenge,
   type GitLfsUnsent,
   type GitPublicationBlock,
-  type GitRemoteAuthCredentials,
   type GitStatus,
   type GitSyncMerged,
   type GitSyncOutcome,
@@ -85,7 +83,7 @@ export interface GitSyncWidget {
   /** Finish the Dialog like a successful sync. */
   closeAfterSync: () => void;
   setAuthOpen: (open: boolean) => void;
-  saveAuthAndRetry: (credentials: GitRemoteAuthCredentials) => Promise<void>;
+  saveAuthAndRetry: () => Promise<void>;
 }
 
 /** The outgoing commits read for one remote status of the repository. */
@@ -351,47 +349,38 @@ export function useGitSyncWidget(spacePath: string): GitSyncWidget {
     }
   }, []);
 
-  const saveAuthAndRetry = useCallback(
-    async (credentials: GitRemoteAuthCredentials) => {
-      if (!spacePath || !authChallenge?.remoteUrl || authSaving) return;
+  const saveAuthAndRetry = useCallback(async () => {
+    if (!spacePath || !authChallenge?.remoteUrl || authSaving) return;
 
-      const identity = active.current;
-      setAuthSaving(true);
-      setAuthError(null);
-      try {
-        await saveGitSyncCredentials({
-          remoteUrl: authChallenge.remoteUrl,
-          username: credentials.username,
-          password: credentials.password,
-        });
-        if (active.current !== identity) return;
-        const outcome = await syncGitNow(spacePath);
-        if (active.current !== identity) return;
-        if (isFullSyncSuccess(outcome) && !hasUnsent(outcome)) {
-          toast.success(m.git_sync_success());
-          setAuthOpenState(false);
-          setAuthChallenge(null);
-          closeAfterSync();
-          return;
-        }
-        if (outcome.type === "AuthRequired") {
-          setAuthChallenge(outcome.challenge ?? authChallenge);
-          setAuthError(m.git_remote_auth_invalid_error());
-          return;
-        }
-        notifyGitSyncOutcome(outcome);
+    const identity = active.current;
+    setAuthSaving(true);
+    setAuthError(null);
+    try {
+      if (active.current !== identity) return;
+      const outcome = await syncGitNow(spacePath);
+      if (active.current !== identity) return;
+      if (isFullSyncSuccess(outcome) && !hasUnsent(outcome)) {
+        toast.success(m.git_sync_success());
         setAuthOpenState(false);
         setAuthChallenge(null);
-      } catch (err) {
-        console.error("git credential save/retry failed:", err);
-        if (active.current === identity)
-          setAuthError(m.git_remote_auth_save_failed());
-      } finally {
-        if (active.current === identity) setAuthSaving(false);
+        closeAfterSync();
+        return;
       }
-    },
-    [authChallenge, authSaving, closeAfterSync, spacePath],
-  );
+      if (outcome.type === "AuthRequired") {
+        setAuthChallenge(outcome.challenge ?? authChallenge);
+        setAuthError(m.git_remote_auth_invalid_error());
+        return;
+      }
+      notifyGitSyncOutcome(outcome);
+      setAuthOpenState(false);
+      setAuthChallenge(null);
+    } catch {
+      if (active.current === identity)
+        setAuthError(m.git_remote_auth_save_failed());
+    } finally {
+      if (active.current === identity) setAuthSaving(false);
+    }
+  }, [authChallenge, authSaving, closeAfterSync, spacePath]);
 
   const counters = useMemo(
     () => remoteCounters(remoteStatus, remoteChecked),

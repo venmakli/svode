@@ -78,7 +78,7 @@ impl SshError {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ProvisionRequest {
     Create {
@@ -172,6 +172,28 @@ pub(crate) enum InspectionEvent {
         pending: Vec<PendingProvision>,
         #[serde(rename = "unknownKey")]
         unknown_key: Option<OperationKey>,
+    },
+    ProvisionAuth {
+        #[serde(rename = "viewId")]
+        view_id: String,
+        machine: MachineIdentity,
+        request: ProvisionRequest,
+        plan: Value,
+        notice: Option<String>,
+    },
+    ProvisionAuthConnectionLost {
+        machine: MachineIdentity,
+        request: ProvisionRequest,
+        #[serde(rename = "planId")]
+        plan_id: String,
+    },
+    ProvisionAuthUnconfirmed {
+        #[serde(rename = "viewId")]
+        view_id: String,
+        machine: MachineIdentity,
+        request: ProvisionRequest,
+        #[serde(rename = "planId")]
+        plan_id: String,
     },
     ProvisionProgress {
         phase: String,
@@ -1627,11 +1649,22 @@ async fn project_flow(
         } {
             Some(Action::SelectProject { selection }) => selected = Some(selection),
             Some(Action::ListProjects) => continue,
-            Some(Action::ProvisionProject { request }) if can_provision => {
-                match provision_project(session, &channel, request).await {
+            Some(Action::ProvisionProject { request }) if can_provision => loop {
+                match provision_project(session, &channel, request.clone()).await {
                     Ok((address, key)) => {
                         provision_key = Some(key);
                         selected = Some(ProjectSelection::Registered { address });
+                    }
+                    Err(ProvisionError::AuthRequired) => {
+                        match provision_credentials(
+                            session, &channel, &attempts, actions, &machine, &request,
+                        )
+                        .await?
+                        {
+                            CredentialFollowup::Retry => continue,
+                            CredentialFollowup::Dismissed => {}
+                            CredentialFollowup::Disconnected => return Ok(()),
+                        }
                     }
                     Err(ProvisionError::Refused(message)) => notice = Some(message),
                     Err(ProvisionError::Unconfirmed) => {
@@ -1644,6 +1677,35 @@ async fn project_flow(
                         return Ok(());
                     }
                     Err(ProvisionError::Abandoned) => return Ok(()),
+                }
+                break;
+            },
+            Some(Action::CheckProvisionCredentials { request, plan_id }) if can_provision => {
+                // An authenticated reconnect checks a non-secret receipt for
+                // the exact original known-refused clone. It can never save
+                // credentials again or replay an unknown clone outcome.
+                match check_provision_credentials(
+                    session, &channel, &attempts, actions, &machine, &request, &plan_id,
+                )
+                .await?
+                {
+                    CredentialFollowup::Retry => {
+                        match provision_project(session, &channel, request).await {
+                            Ok((address, key)) => {
+                                provision_key = Some(key);
+                                selected = Some(ProjectSelection::Registered { address });
+                            }
+                            Err(ProvisionError::AuthRequired) => notice = Some("Git authentication is still required. Review the original clone before trying again.".into()),
+                            Err(ProvisionError::Refused(message)) => notice = Some(message),
+                            Err(ProvisionError::Unconfirmed) => {
+                                session.events.send(InspectionEvent::ProvisionConnectionLost { machine: machine.clone() }).map_err(|_| stale())?;
+                                return Ok(());
+                            }
+                            Err(ProvisionError::Abandoned) => return Ok(()),
+                        }
+                    }
+                    CredentialFollowup::Dismissed => {}
+                    CredentialFollowup::Disconnected => return Ok(()),
                 }
             }
             Some(Action::CheckProvision { key }) if can_provision => {
@@ -1723,6 +1785,7 @@ async fn project_flow(
 }
 
 enum ProvisionError {
+    AuthRequired,
     Refused(String),
     Unconfirmed,
     Abandoned,
@@ -1745,6 +1808,13 @@ async fn provision_project(
     channel: &ChannelClient,
     request: ProvisionRequest,
 ) -> Result<(ProjectAddress, OperationKey), ProvisionError> {
+    if let ProvisionRequest::Clone { url, .. } = &request {
+        if !svode_runtime::project_provisioning::valid_clone_url(url) {
+            return Err(ProvisionError::Refused(
+                "Invalid credential-free repository URL".into(),
+            ));
+        }
+    }
     let operation = request.operation();
     let path = request.path().to_owned();
     // Preflight is read-only and uses the selected host, never a client path.
@@ -1845,9 +1915,170 @@ async fn provision_project(
             catalog
                 .finish_provision(channel.hello().machine.id, key)
                 .map_err(|_| ProvisionError::Unconfirmed)?;
-            Err(ProvisionError::Refused(operation_notice(error)))
+            if matches!(&error, svode_runtime::RuntimeError::Operation { code, .. } if code == "git_auth_required")
+            {
+                Err(ProvisionError::AuthRequired)
+            } else {
+                Err(ProvisionError::Refused(operation_notice(error)))
+            }
         }
         Err(_) => Err(ProvisionError::Unconfirmed),
+    }
+}
+
+enum CredentialFollowup {
+    Retry,
+    Dismissed,
+    Disconnected,
+}
+
+fn credential_parameters(request: &ProvisionRequest) -> Option<Map<String, Value>> {
+    let ProvisionRequest::Clone { url, target_path } = request else {
+        return None;
+    };
+    if !svode_runtime::project_provisioning::valid_clone_url(url) {
+        return None;
+    }
+    Some(Map::from_iter([
+        ("targetPath".into(), Value::String(target_path.clone())),
+        ("remoteUrl".into(), Value::String(url.clone())),
+    ]))
+}
+
+async fn provision_credentials(
+    session: &mut Session<'_>,
+    channel: &ChannelClient,
+    attempts: &Attempts,
+    actions: &mut mpsc::Receiver<Action>,
+    machine: &MachineIdentity,
+    request: &ProvisionRequest,
+) -> Result<CredentialFollowup, SshError> {
+    let params = credential_parameters(request).ok_or_else(stale)?;
+    let mut notice = None;
+    loop {
+        let plan = channel.call(RequestAddress::Host, "git_credential_plan_clone", params.clone()).await.unwrap_or_else(|_| {
+            serde_json::json!({"machineName":machine.name,"remoteUrl":params["remoteUrl"],"authMethod":"unknown","planId":null,"storage":null})
+        });
+        if plan["authMethod"] == "unknown" {
+            notice = Some("The host could not verify Git credential storage. Update or check the host before retrying.".into());
+        }
+        let view = Ulid::new().to_string();
+        attempts.publish_view(session.owner, session.id, &view)?;
+        session
+            .events
+            .send(InspectionEvent::ProvisionAuth {
+                view_id: view,
+                machine: machine.clone(),
+                request: request.clone(),
+                plan: plan.clone(),
+                notice: notice.take(),
+            })
+            .map_err(|_| stale())?;
+        match tokio::select! { action = actions.recv() => action, _ = session.cancel.changed() => None }
+        {
+            Some(Action::SaveProvisionCredentials { submission })
+                if plan["authMethod"] == "https"
+                    && plan["planId"].as_str() == Some(&submission.plan_id) =>
+            {
+                let id = submission.plan_id;
+                let mut values = params.clone();
+                values.extend([
+                    ("planId".into(), Value::String(id.clone())),
+                    ("username".into(), Value::String(submission.username)),
+                    ("password".into(), Value::String(submission.password)),
+                ]);
+                match channel
+                    .call(RequestAddress::Host, "git_credential_save_clone", values)
+                    .await
+                {
+                    Ok(_) => return Ok(CredentialFollowup::Retry),
+                    Err(ChannelError::Operation(error))
+                        if !matches!(
+                            error,
+                            svode_runtime::RuntimeError::OperationOutcomeUnknown
+                                | svode_runtime::RuntimeError::OperationInstanceChanged
+                                | svode_runtime::RuntimeError::RuntimeUnavailable
+                        ) =>
+                    {
+                        notice = Some("The host could not verify saved Git credentials. Review the storage plan before trying again.".into());
+                    }
+                    Err(_) => {
+                        session
+                            .events
+                            .send(InspectionEvent::ProvisionAuthConnectionLost {
+                                machine: machine.clone(),
+                                request: request.clone(),
+                                plan_id: id,
+                            })
+                            .map_err(|_| stale())?;
+                        return Ok(CredentialFollowup::Disconnected);
+                    }
+                }
+            }
+            Some(Action::CancelProvisionCredentials) => return Ok(CredentialFollowup::Dismissed),
+            _ => return Ok(CredentialFollowup::Disconnected),
+        }
+    }
+}
+
+async fn check_provision_credentials(
+    session: &mut Session<'_>,
+    channel: &ChannelClient,
+    attempts: &Attempts,
+    actions: &mut mpsc::Receiver<Action>,
+    machine: &MachineIdentity,
+    request: &ProvisionRequest,
+    plan_id: &str,
+) -> Result<CredentialFollowup, SshError> {
+    let mut params = credential_parameters(request).ok_or_else(stale)?;
+    params.insert("planId".into(), Value::String(plan_id.into()));
+    loop {
+        match channel
+            .call(
+                RequestAddress::Host,
+                "git_credential_check_clone",
+                params.clone(),
+            )
+            .await
+        {
+            Ok(value) if value == "saved" => return Ok(CredentialFollowup::Retry),
+            Ok(value) if value == "failed" => return Ok(CredentialFollowup::Dismissed),
+            Err(_) => {
+                session
+                    .events
+                    .send(InspectionEvent::ProvisionAuthConnectionLost {
+                        machine: machine.clone(),
+                        request: request.clone(),
+                        plan_id: plan_id.into(),
+                    })
+                    .map_err(|_| stale())?;
+                return Ok(CredentialFollowup::Disconnected);
+            }
+            _ => {}
+        }
+        let view = Ulid::new().to_string();
+        attempts.publish_view(session.owner, session.id, &view)?;
+        session
+            .events
+            .send(InspectionEvent::ProvisionAuthUnconfirmed {
+                view_id: view,
+                machine: machine.clone(),
+                request: request.clone(),
+                plan_id: plan_id.into(),
+            })
+            .map_err(|_| stale())?;
+        match tokio::select! { action=actions.recv()=>action, _=session.cancel.changed()=>None } {
+            Some(Action::CheckProvisionCredentials {
+                request: next,
+                plan_id: id,
+            }) if id == plan_id
+                && credential_parameters(&next).is_some_and(|mut p| {
+                    p.insert("planId".into(), Value::String(id.clone()));
+                    p == params
+                }) => {}
+            Some(Action::CancelProvisionCredentials) => return Ok(CredentialFollowup::Dismissed),
+            _ => return Ok(CredentialFollowup::Disconnected),
+        }
     }
 }
 

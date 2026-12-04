@@ -282,4 +282,35 @@ impl svode_runtime::git::operations_host::GitOperationHost for crate::runtime::L
     fn local_git_config_allowed(&self) -> bool {
         true
     }
+    fn git_credentials_allowed(&self) -> bool {
+        true
+    }
+    fn git_credential_identity(&self) -> String {
+        self.host
+            .embedded_connection()
+            .identity()
+            .device_id
+            .to_string()
+    }
+    fn git_credential_boundary(&self, space: &Path) -> Result<Option<PathBuf>, crate::AppError> {
+        self.app
+            .state::<crate::project_runtime::ProjectRuntimeState>()
+            .project_for_path(space)
+            .or_else(|| {
+                let space = space.canonicalize().ok()?;
+                self.host
+                    .projects()
+                    .ok()?
+                    .spaces
+                    .into_iter()
+                    .filter_map(|entry| Path::new(&entry.path).canonicalize().ok())
+                    .filter(|root| space.starts_with(root))
+                    .max_by_key(|root| root.components().count())
+            })
+            .map(Some)
+            .ok_or(crate::AppError::RuntimeCapabilityUnavailable)
+    }
+    fn git_credential_machine(&self) -> String {
+        self.host.identity().machine.name.clone()
+    }
 }

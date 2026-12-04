@@ -238,6 +238,44 @@ export function checkChatAttachments<T>(
   });
 }
 
+/** A credential ticket is tied to its captured machine/copy. No generic
+ * runtime Call or ambient active-copy session may submit its password. */
+export async function invokeGitCredentialRequest<T>(
+  request: Record<string, unknown>,
+  copySession: number | undefined,
+): Promise<T> {
+  const saving = request.type === "save_git_credentials";
+  if (!isCurrentCopySession(copySession))
+    throw new RuntimeCopySupersededError(m.runtime_error_restarted());
+  try {
+    const result = await invokeCommand<T>("runtime_request", {
+      request,
+      ...(copySession === undefined ? {} : { copySession }),
+    });
+    if (!isCurrentCopySession(copySession))
+      throw new RuntimeOutcomeUnknownError(m.runtime_error_outcome_unknown());
+    return result;
+  } catch (error) {
+    // A definite typed host refusal is not an ambiguous save. Do not keep
+    // raw evidence as the error/cause; only its stable class is pertinent.
+    if (error && typeof error === "object" && "class" in error) {
+      if (
+        error.class === "operation" ||
+        error.class === "invalid_parameters" ||
+        error.class === "capability_unavailable"
+      )
+        throw new RuntimeCapabilityUnavailableError(
+          m.git_remote_auth_save_failed(),
+        );
+    }
+    if (saving)
+      throw new RuntimeOutcomeUnknownError(m.runtime_error_outcome_unknown());
+    throw new RuntimeCapabilityUnavailableError(
+      m.git_remote_auth_plan_failed(),
+    );
+  }
+}
+
 /** Device-only isolated presentation; source operations are not exposed to
  * the renderer. Cleanup identifies the original token, not the current copy. */
 export function invokeWebViewport<T>(
@@ -449,11 +487,7 @@ function addressesActiveCopy(
   if (operation === "open_project" || operation === "agent_sessions_list_saved")
     return false;
   return (
-    [
-      "git_check_availability",
-      "git_agent_rules",
-      "git_save_http_credentials",
-    ].includes(operation) ||
+    ["git_check_availability", "git_agent_rules"].includes(operation) ||
     (operation === "git_close_version_groups" &&
       Array.isArray(params.spacePaths) &&
       params.spacePaths.some(

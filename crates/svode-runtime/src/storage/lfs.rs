@@ -69,14 +69,21 @@ async fn diagnose_lfs_remote_with_cli(
     };
 
     let auth_method = lfs_remote_auth_method(&remote_url);
-    let safe_remote_url = redact_url_credentials(&remote_url);
+    // LFS diagnostics and the explicit sign-in dialog use the same safe
+    // remote identity. Never project token-bearing query or helper output.
+    let safe_remote_url = svode_core::git::auth::build_auth_challenge_for_remote(
+        Some(&remote_url),
+        svode_core::git::auth::GitRemoteOperation::LfsDiagnostics,
+        None,
+    )
+    .remote_url;
     let out = run_remote_probe(cli, repo_dir).await?;
     if out.exit_code == 0 {
         return Ok(LfsRemoteDiagnostic {
             state: LfsState::Ready,
             reason: LfsRemoteDiagnosticReason::Ready,
             auth_method,
-            remote_url: Some(safe_remote_url),
+            remote_url: safe_remote_url,
             terminal_command: None,
             detail: None,
         });
@@ -94,9 +101,15 @@ async fn diagnose_lfs_remote_with_cli(
         state,
         reason,
         auth_method,
-        remote_url: Some(safe_remote_url),
-        terminal_command: terminal_command_for(auth_method, &remote_url, reason),
-        detail: trim_diagnostic_detail(&redact_url_credentials(&raw_detail)),
+        terminal_command: terminal_command_for(
+            auth_method,
+            safe_remote_url.as_deref().unwrap_or_default(),
+            reason,
+        ),
+        remote_url: safe_remote_url,
+        // Raw stdout/stderr can contain a configured helper's credentials.
+        // `reason` is the structured diagnosis; no process output leaves host.
+        detail: None,
     })
 }
 
@@ -177,45 +190,6 @@ fn command_detail(stdout: &str, stderr: &str) -> String {
     }
 }
 
-fn trim_diagnostic_detail(detail: &str) -> Option<String> {
-    let trimmed = detail.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    const MAX_CHARS: usize = 1200;
-    if trimmed.chars().count() <= MAX_CHARS {
-        Some(trimmed.to_string())
-    } else {
-        let mut out: String = trimmed.chars().take(MAX_CHARS).collect();
-        out.push_str("\n...");
-        Some(out)
-    }
-}
-
-fn redact_url_credentials(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme_idx) = rest.find("://") {
-        let (before, after_before) = rest.split_at(scheme_idx + 3);
-        out.push_str(before);
-        rest = after_before;
-
-        let authority_end = rest
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        let (authority, after_authority) = rest.split_at(authority_end);
-        if let Some(at_idx) = authority.rfind('@') {
-            out.push_str("***@");
-            out.push_str(&authority[at_idx + 1..]);
-        } else {
-            out.push_str(authority);
-        }
-        rest = after_authority;
-    }
-    out.push_str(rest);
-    out
-}
-
 fn looks_like_scp_remote(remote_url: &str) -> bool {
     if remote_url.contains("://") {
         return false;
@@ -228,25 +202,22 @@ fn looks_like_scp_remote(remote_url: &str) -> bool {
 }
 
 fn ssh_probe_command(remote_url: &str) -> Option<String> {
-    if let Some(rest) = remote_url.strip_prefix("ssh://") {
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if authority.is_empty() {
-            return None;
-        }
-        return Some(format!("ssh -T {authority}"));
-    }
-
-    if looks_like_scp_remote(remote_url) {
-        let authority = remote_url.split(':').next()?;
-        if authority.is_empty() {
-            None
-        } else {
-            Some(format!("ssh -T {authority}"))
-        }
+    let authority = if let Some(rest) = remote_url.strip_prefix("ssh://") {
+        rest.split('/').next()?
+    } else if looks_like_scp_remote(remote_url) {
+        remote_url.split(':').next()?
     } else {
-        None
+        return None;
+    };
+    if authority.is_empty()
+        || authority.starts_with('-')
+        || !authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_@:".contains(c))
+    {
+        return None;
     }
+    Some(format!("ssh -T {authority}"))
 }
 
 /// The repositories with a running LFS download (DF-368 R5): a reason to
@@ -801,17 +772,14 @@ mod tests {
     }
 
     #[test]
-    fn redacts_https_credentials_in_details() {
-        let redacted = redact_url_credentials(
-            "fatal: Authentication failed for 'https://token:secret@example.com/org/repo.git/'",
-        );
-
+    fn ssh_guidance_never_embeds_unsafe_authority() {
         assert_eq!(
-            redacted,
-            "fatal: Authentication failed for 'https://***@example.com/org/repo.git/'"
+            ssh_probe_command("ssh://git@fixture.invalid/org/repo"),
+            Some("ssh -T git@fixture.invalid".to_owned())
         );
+        assert!(ssh_probe_command("ssh://***@fixture.invalid/org/repo").is_none());
+        assert!(ssh_probe_command("ssh://-flag@fixture.invalid/org/repo").is_none());
     }
-
     #[test]
     fn builds_ssh_probe_commands_for_remote_shapes() {
         assert_eq!(

@@ -990,6 +990,96 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         viewId: "home-check",
         action: { kind: "check_provision", key: pendingProvision.key },
       });
+      // The same explicit Git dialog is used before a project exists on
+      // the remote machine. A lost save reply only permits a receipt check.
+      const authClone = {
+        kind: "clone" as const,
+        url: "https://fixture.invalid/clone.git",
+        targetPath: "/host/new",
+      };
+      const authIndex = attempts.length;
+      await act(async () => {
+        root.render(
+          <AddMachineDialog
+            key="auth-clone"
+            open
+            target={{ savedMachine: machine.id }}
+            initialProvision={authClone}
+            onOpenChange={() => {}}
+            onProjectReady={async () => true}
+          />,
+        );
+        await tick();
+      });
+      await send(authIndex, {
+        kind: "projects",
+        machine,
+        projects: [],
+        viewId: "auth-ready",
+        notice: null,
+        canProvision: true,
+      });
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "auth-ready",
+        action: { kind: "provision_project", request: authClone },
+      });
+      await send(authIndex, {
+        kind: "provision_auth",
+        viewId: "auth-plan",
+        machine,
+        request: authClone,
+        notice: null,
+        plan: {
+          machineName: machine.name,
+          remoteUrl: authClone.url,
+          authMethod: "https",
+          planId: "fixture-plan",
+          storage: {
+            kind: "file",
+            storagePath: "/host/account/.git-credentials",
+          },
+        },
+      });
+      expect(document.body.textContent).toContain(
+        "/host/account/.git-credentials",
+      );
+      await fill("git-remote-auth-username", "fixture-user");
+      await fill("git-remote-auth-token", "synthetic-token");
+      await submit();
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "auth-plan",
+        action: {
+          kind: "save_provision_credentials",
+          submission: { planId: "fixture-plan" },
+        },
+      });
+      expect(document.querySelector('input[name="password"]')).toBeNull();
+      await send(authIndex, {
+        kind: "provision_auth_connection_lost",
+        machine,
+        request: authClone,
+        planId: "fixture-plan",
+      });
+      await click("Reconnect to check");
+      await send(authIndex + 1, {
+        kind: "projects",
+        machine,
+        projects: [],
+        viewId: "auth-check",
+        notice: null,
+        canProvision: true,
+      });
+      expect(document.querySelector('input[name="password"]')).toBeNull();
+      expect(document.body.textContent).toContain("The save result is unknown");
+      await click("Check save result");
+      expect(actions.at(-1)).toMatchObject({
+        viewId: "auth-check",
+        action: {
+          kind: "check_provision_credentials",
+          request: authClone,
+          planId: "fixture-plan",
+        },
+      });
     } finally {
       await act(async () => {
         root.unmount();

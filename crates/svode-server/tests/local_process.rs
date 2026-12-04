@@ -45,6 +45,7 @@ fn runtime_binary() -> PathBuf {
 struct Installation {
     config: tempfile::TempDir,
     data: PathBuf,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl Installation {
@@ -62,7 +63,11 @@ impl Installation {
             .unwrap()
             .join(config.path().file_name().unwrap());
         fs::create_dir_all(&data).unwrap();
-        Self { config, data }
+        Self {
+            config,
+            data,
+            environment: Vec::new(),
+        }
     }
 
     fn config(&self) -> &Path {
@@ -76,6 +81,7 @@ impl Installation {
     fn command(&self, projects: &[&Path]) -> AsyncCommand {
         let mut command = AsyncCommand::new(runtime_binary());
         command.env(device::PRODUCT_IDENTIFIER_ENV, self.id());
+        command.envs(self.environment.iter().cloned());
         for project in projects {
             command.arg("--project").arg(project);
         }
@@ -1843,7 +1849,11 @@ async fn exercise_definition_owners() {
         home.join("data").join(config.path().file_name().unwrap())
     };
     fs::create_dir_all(&data).unwrap();
-    let installation = Installation { config, data };
+    let installation = Installation {
+        config,
+        data,
+        environment: Vec::new(),
+    };
     let project = fixture.path().join("project");
     let child_id = make_project(&project, "Project", Some("notes")).unwrap();
     let notes = project.join("notes");
@@ -2811,7 +2821,11 @@ async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() 
         home.join("data").join(config.path().file_name().unwrap())
     };
     fs::create_dir_all(&data).unwrap();
-    let installation = Installation { config, data };
+    let installation = Installation {
+        config,
+        data,
+        environment: Vec::new(),
+    };
     let layout = Layout::at(home.join(".svode"));
     let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh");
     let configure = |command: &mut Command| {
@@ -3002,7 +3016,11 @@ async fn exercise_installation_update() {
         home.join("data").join(config.path().file_name().unwrap())
     };
     fs::create_dir_all(&data).unwrap();
-    let installation = Installation { config, data };
+    let installation = Installation {
+        config,
+        data,
+        environment: Vec::new(),
+    };
     let layout = Layout::at(home.join(".svode"));
     let archive = |marker: &str, valid_binary| {
         let path = home.join(marker);
@@ -6265,4 +6283,111 @@ async fn linked_session_sources_keep_same_native_ids_and_work_on_their_own_machi
         assert_eq!(call(&ca,space_scope(&aa,None),"read_page",json!({"path":"README.md"})).await["body"],"A original\n");
         drop(resumed);pa.kill().await.unwrap();pb.kill().await.unwrap();
     }).await.expect("bounded two-machine sessions fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_credential_plan_and_verified_receipt_follow_original_owner_and_clone() {
+    timeout(Duration::from_secs(70), async {
+        let fixture=tempfile::Builder::new().prefix("s14-").tempdir_in("/tmp").unwrap();
+        let home=fixture.path().join("home");
+        fs::create_dir(&home).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home,fs::Permissions::from_mode(0o700)).unwrap();
+        let config_parent=if cfg!(target_os="macos") { home.join("Library/Application Support") } else { home.join("config") };
+        fs::create_dir_all(&config_parent).unwrap();
+        let config=tempfile::Builder::new().prefix("svode-auth-").tempdir_in(&config_parent).unwrap();
+        let data=if cfg!(target_os="macos") { config.path().to_path_buf() } else { home.join("data").join(config.path().file_name().unwrap()) };
+        fs::create_dir_all(&data).unwrap();
+        let origin=fixture.path().join("origin");
+        make_project(&origin,"Synthetic origin",None);
+        fs::write(origin.join("Note.md"),"synthetic").unwrap();
+        let run_git=|args:&[&str]| Command::new("git").arg("-C").arg(&origin).args(args).env("HOME",&home).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).status().unwrap().success();
+        assert!(run_git(&["add","."]));
+        assert!(run_git(&["-c","user.name=Fixture","-c","user.email=fixture@invalid.test","commit","-qm","seed"]));
+        let child_origin=fixture.path().join("child-origin");fs::create_dir(&child_origin).unwrap();
+        fs::write(child_origin.join("Child.md"),"synthetic child").unwrap();
+        let child_git=|args:&[&str]| Command::new("git").arg("-C").arg(&child_origin).args(args).env("HOME",&home).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).status().unwrap().success();
+        assert!(child_git(&["init","-q"]));assert!(child_git(&["add","."]));assert!(child_git(&["-c","user.name=Fixture","-c","user.email=fixture@invalid.test","commit","-qm","seed"]));
+        let real=svode_core::page::dates::detect_git_binary().unwrap();
+        let bin=fixture.path().join("bin");fs::create_dir(&bin).unwrap();
+        let wrapper=bin.join("git");
+        // No provider connection: the fixture's one recognized HTTPS clone
+        // refuses until a genuine Git store exists, then clones local bytes.
+        svode_testkit::write_executable(&wrapper,format!(r#"#!/bin/sh
+if [ "$3" = clone ] && [ "$6" = https://fixture.invalid/repository.git ]; then
+  if [ ! -s "$HOME/.git-credentials" ]; then echo 'Authentication failed for synthetic repository' >&2; exit 128; fi
+  exec '{}' "$1" "$2" "$3" "$4" "$5" 'file://{}' "$7"
+fi
+if [ "$3" = submodule ] && [ "$4" = add ] && [ "$7" = https://fixture.invalid/child.git ]; then
+  if ! printf 'url=https://fixture.invalid/child.git\nusername=fixture-user\n\n' | (cd "$HOME" && '{}' credential fill) >/dev/null 2>&1; then echo 'Authentication failed for synthetic child' >&2; exit 128; fi
+  exec '{}' "$1" "$2" -c protocol.file.allow=always "$3" "$4" "$5" "$6" 'file://{}' "$8"
+fi
+exec '{}' "$@"
+"#,real.display(),origin.display(),real.display(),real.display(),child_origin.display(),real.display())).unwrap();
+        let inherited=std::env::var_os("PATH").unwrap_or_default();
+        let path=std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited))).unwrap();
+        let installation=Installation { config,data,environment:vec![("HOME".into(),home.as_os_str().into()),("XDG_CONFIG_HOME".into(),home.join("config").into_os_string()),("XDG_DATA_HOME".into(),home.join("data").into_os_string()),("GIT_CONFIG_GLOBAL".into(),home.join(".gitconfig").into_os_string()),("GIT_CONFIG_NOSYSTEM".into(),"1".into()),("PATH".into(),path)] };
+        let (mut process,local)=start_empty_demand(&installation).await;
+        let device=|name:&str| DeviceIdentity{id:RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,name:name.into()};
+        let a=device("First");let b=device("Second");
+        let (first,_first_bridge)=open_owner_bridge(&installation,&a,Some(&local.hello().machine),SUPPORTED_GENERATIONS).await;
+        let first=first.unwrap();
+        first.confirm_owner_profile(&ParticipantProfile{name:"Fixture".into(),email:"fixture@invalid.test".into()}).await.unwrap();
+        let (second,_second_bridge)=open_owner_bridge(&installation,&b,Some(&local.hello().machine),SUPPORTED_GENERATIONS).await;
+        let second=second.unwrap();
+        let target=fixture.path().join("clone");
+        let url="https://fixture.invalid/repository.git";
+        let parameters=json!({"targetPath":target,"remoteUrl":url});
+        assert!(first.call(RequestAddress::Host,"git_credential_plan_clone",object(parameters.clone())).await.is_err());
+        let attempt=json!({"url":url,"targetPath":target,"progressId":null});
+        let refused=first.call_keyed(RequestAddress::Host,"project_clone",object(attempt.clone()),first.operation_key()).await.unwrap_err();
+        assert!(matches!(refused,ChannelError::Operation(RuntimeError::Operation{ref code,..}) if code=="git_auth_required"),"unexpected clone outcome");
+        assert!(!target.exists());
+        let plan=call(&first,RequestAddress::Host,"git_credential_plan_clone",parameters.clone()).await;
+        assert_eq!(plan["machineName"],json!(local.hello().machine.name));
+        assert_eq!(plan["storage"]["kind"],"file");
+        assert_eq!(plan["storage"]["storagePath"],json!(home.canonicalize().unwrap().join(".git-credentials")));
+        assert!(!home.join(".git-credentials").exists());
+        let id=plan["planId"].clone();
+        let mut save=parameters.clone();save["planId"]=id.clone();save["username"]=json!("fixture-user");save["password"]=json!("synthetic-token");
+        assert!(second.call(RequestAddress::Host,"git_credential_save_clone",object(save.clone())).await.is_err());
+        let mut foreign=save.clone();foreign["targetPath"]=json!(fixture.path().join("decoy"));
+        assert!(first.call(RequestAddress::Host,"git_credential_save_clone",object(foreign)).await.is_err());
+        assert!(!home.join(".git-credentials").exists());
+        assert!(first.call(RequestAddress::Host,"git_credential_save_clone",object(save)).await.is_ok());
+        let file=home.join(".git-credentials");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777,0o600);
+        let mut check=parameters;check["planId"]=id;
+        assert_eq!(call(&second,RequestAddress::Host,"git_credential_check_clone",check.clone()).await,"unknown");
+        drop(first);
+        let (again,_again_bridge)=open_owner_bridge(&installation,&a,Some(&local.hello().machine),SUPPORTED_GENERATIONS).await;
+        let again=again.unwrap();
+        assert_eq!(call(&again,RequestAddress::Host,"git_credential_check_clone",check).await,"saved");
+        let cloned=again.call_keyed(RequestAddress::Host,"project_clone",object(attempt),again.operation_key()).await.unwrap();
+        assert!(cloned["id"].is_string());
+        assert!(target.join("Note.md").is_file());
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),1);
+        // The independent child-clone portion operates in a genuine local
+        // writable parent, not on the root clone's read-only file origin.
+        assert!(Command::new(&real).arg("-C").arg(&target).args(["remote","remove","origin"]).env("HOME",&home).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).status().unwrap().success());
+        let project=ProjectAddress{machine_id:again.hello().machine.id,project_id:cloned["id"].as_str().unwrap().into()};
+        again.call_keyed(RequestAddress::Host,svode_runtime::project_open::SELECT_OPERATION,object(json!({"kind":"registered","address":project})),again.operation_key()).await.unwrap();
+        // A superproject's local helper is deliberately not inherited by the
+        // newly cloned remote transport context.
+        assert!(Command::new(&real).arg("-C").arg(&target).args(["config","credential.helper","!exit 99"]).env("HOME",&home).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).status().unwrap().success());
+        let child_attempt=json!({"url":"https://fixture.invalid/child.git","targetPath":"child","gitType":"submodule","progressId":null});
+        let scope=project_scope(&project);
+        let access=call(&again,space_scope(&project,None),"repository_access_verify",json!({})).await;
+        assert_eq!(access["status"],"local");
+        let refused=again.call_keyed(scope.clone(),"git_clone_space",object(child_attempt.clone()),again.operation_key()).await.unwrap_err();
+        assert!(matches!(refused,ChannelError::Operation(RuntimeError::Operation{ref code,..}) if code=="git_auth_required"),"unexpected child clone outcome: {refused:?}");
+        let child_params=json!({"targetPath":"child","gitType":"submodule","remoteUrl":"https://fixture.invalid/child.git"});
+        let child_plan=call(&again,scope.clone(),"git_credential_plan_child",child_params.clone()).await;
+        assert_eq!(child_plan["storage"]["kind"],"file");
+        let mut child_save=child_params;child_save["planId"]=child_plan["planId"].clone();child_save["username"]=json!("fixture-user");child_save["password"]=json!("synthetic-token");
+        assert!(again.call(scope.clone(),"git_credential_save_child",object(child_save)).await.is_ok());
+        again.call_keyed(scope,"git_clone_space",object(child_attempt),again.operation_key()).await.unwrap();
+        assert!(target.join("child/Child.md").is_file());
+        process.kill().await.unwrap();
+    }).await.unwrap();
 }

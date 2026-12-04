@@ -5,6 +5,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { GitRemoteAuthDialog, type GitCredentialPlanDto } from "@/features/git";
 import { LoaderCircle } from "lucide-react";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
@@ -147,12 +148,13 @@ export function AddMachineDialog({
       flow.step.kind === "projects" &&
       target.savedMachine === flow.step.machine.id &&
       flow.step.canProvision &&
+      !flow.pendingAuth &&
       !submittedInitial.current
     ) {
       submittedInitial.current = true;
       void action({ kind: "provision_project", request: initialProvision });
     }
-  }, [initialProvision, target, flow.step, action]);
+  }, [initialProvision, target, flow.step, flow.pendingAuth, action]);
 
   const opened = useRef<string | null>(null);
   const { start, reset, step } = flow;
@@ -219,6 +221,64 @@ export function AddMachineDialog({
       )}
     </>
   );
+
+  const auth =
+    step.kind === "provision_auth" || step.kind === "provision_auth_unconfirmed"
+      ? step
+      : step.kind === "projects" &&
+          flow.pendingAuth?.machine.id === step.machine.id
+        ? flow.pendingAuth
+        : null;
+  if (auth) {
+    if (auth.request.kind !== "clone") return null;
+    const known = auth.kind === "provision_auth";
+    const plan: GitCredentialPlanDto = known
+      ? auth.plan
+      : {
+          machineName: auth.machine.name,
+          remoteUrl: auth.request.url,
+          authMethod: "unknown",
+          storage: null,
+          planId: auth.planId,
+        };
+    return (
+      <GitRemoteAuthDialog
+        open={open}
+        inspection={{
+          plan,
+          unknown: !known,
+          save: (planId, credentials) =>
+            flow.action({
+              kind: "save_provision_credentials",
+              submission: { planId, ...credentials },
+            }),
+          check: (planId) =>
+            flow.action({
+              kind: "check_provision_credentials",
+              request: auth.request,
+              planId,
+            }),
+        }}
+        challenge={{
+          operation: "clone",
+          authMethod: plan.authMethod,
+          remoteUrl: auth.request.url,
+          host: null,
+          repository: null,
+          providerHint: null,
+          detail: null,
+        }}
+        saving={false}
+        error={known ? auth.notice : null}
+        onOpenChange={(next) => {
+          if (next) return;
+          if (step.kind === "projects") flow.dismissPendingAuth();
+          else void flow.action({ kind: "cancel_provision_credentials" });
+        }}
+        onSaveAndRetry={async () => {}}
+      />
+    );
+  }
 
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
@@ -459,7 +519,8 @@ export function AddMachineDialog({
               </Button>
             </DialogFooter>
           </>
-        ) : flow.step.kind === "provision_connection_lost" ? (
+        ) : flow.step.kind === "provision_connection_lost" ||
+          flow.step.kind === "provision_auth_connection_lost" ? (
           <>
             <p role="alert" className="text-sm">
               {m.project_machine_lost()}
@@ -470,7 +531,8 @@ export function AddMachineDialog({
                 onClick={() =>
                   void flow.start({
                     savedMachine:
-                      flow.step.kind === "provision_connection_lost"
+                      flow.step.kind === "provision_connection_lost" ||
+                      flow.step.kind === "provision_auth_connection_lost"
                         ? flow.step.machine.id
                         : "",
                   })
@@ -501,7 +563,9 @@ export function AddMachineDialog({
           <p role="status">{m.settings_machines_open_project()}</p>
         ) : flow.step.kind === "recovered" ? (
           <p role="status">{m.runtime_connection_connected()}</p>
-        ) : flow.step.offer ? (
+        ) : flow.step.kind === "provision_auth" ||
+          flow.step.kind === "provision_auth_unconfirmed" ? null : flow.step
+            .offer ? (
           <MachineInstallConsent
             key={flow.step.viewId}
             offer={flow.step.offer}

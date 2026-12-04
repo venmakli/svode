@@ -80,6 +80,7 @@ pub struct GitService {
 struct Inner {
     runtime: Arc<GitRuntime>,
     identity: super::identity::IdentityState,
+    credentials: super::credentials::CredentialOwner,
     effects: Box<dyn GitEffects>,
     executor: Handle,
     last_sync_store: PathBuf,
@@ -92,6 +93,9 @@ struct Inner {
 }
 
 impl GitService {
+    pub fn credentials(&self) -> &super::credentials::CredentialOwner {
+        &self.state.credentials
+    }
     pub fn new(
         runtime: Arc<GitRuntime>,
         effects: impl GitEffects + 'static,
@@ -102,6 +106,7 @@ impl GitService {
             state: Arc::new(Inner {
                 runtime,
                 identity: Default::default(),
+                credentials: Default::default(),
                 effects: Box::new(effects),
                 executor,
                 last_sync_store: config_dir.join(svode_core::git::last_sync::LAST_SYNC_FILE),

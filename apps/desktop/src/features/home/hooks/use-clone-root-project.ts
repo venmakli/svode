@@ -4,9 +4,8 @@ import * as m from "@/paraglide/messages.js";
 import {
   gitAuthChallengeFromRemoteUrl,
   isGitAuthRequiredError,
-  saveGitRemoteCredentials,
   type GitAuthChallenge,
-  type GitRemoteAuthCredentials,
+  type GitCredentialTarget,
 } from "@/features/git";
 import { registerRootSpace } from "@/features/space";
 import { cloneRootProject } from "../api/root-project-actions";
@@ -119,32 +118,32 @@ export function useCloneRootProject({
     }
   }, []);
 
-  const saveAuthAndRetry = useCallback(
-    async (credentials: GitRemoteAuthCredentials) => {
-      if (!authChallenge?.remoteUrl || !pendingClone || authSaving) return;
-      setAuthSaving(true);
-      setAuthError(null);
-      try {
-        await saveGitRemoteCredentials({
-          remoteUrl: authChallenge.remoteUrl,
-          username: credentials.username,
-          password: credentials.password,
-        });
-        setAuthOpen(false);
-        setAuthChallenge(null);
-        setPendingClone(null);
-        await handleCloneProject(pendingClone.url, pendingClone.targetPath);
-      } catch (err) {
-        console.error("project clone credential save failed:", err);
-        setAuthError(m.git_remote_auth_save_failed());
-      } finally {
-        setAuthSaving(false);
-      }
-    },
-    [authChallenge, authSaving, handleCloneProject, pendingClone],
-  );
+  const saveAuthAndRetry = useCallback(async () => {
+    if (!authChallenge?.remoteUrl || !pendingClone || authSaving) return;
+    setAuthSaving(true);
+    setAuthError(null);
+    try {
+      setAuthOpen(false);
+      setAuthChallenge(null);
+      setPendingClone(null);
+      await handleCloneProject(pendingClone.url, pendingClone.targetPath);
+    } catch {
+      setAuthError(m.git_remote_auth_save_failed());
+    } finally {
+      setAuthSaving(false);
+    }
+  }, [authChallenge, authSaving, handleCloneProject, pendingClone]);
 
+  const credentialTarget: GitCredentialTarget | null =
+    pendingClone && authChallenge?.remoteUrl
+      ? {
+          kind: "root_clone",
+          targetPath: pendingClone.targetPath,
+          remoteUrl: authChallenge.remoteUrl,
+        }
+      : null;
   return {
+    credentialTarget,
     authChallenge,
     authError,
     authOpen,

@@ -1,4 +1,3 @@
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { LoaderCircle } from "lucide-react";
 import { getLocale } from "@/paraglide/runtime.js";
 import * as m from "@/paraglide/messages.js";
@@ -147,7 +146,15 @@ export function RepositoryAccessSummary({
 
       <GitRemoteAuthDialog
         open={recovery.authOpen}
-        remoteHost={isRemoteCopyKey(repositoryPath)}
+        target={
+          recovery.challenge?.remoteUrl
+            ? {
+                kind: "repository",
+                spacePath: repositoryPath,
+                remoteUrl: recovery.challenge.remoteUrl,
+              }
+            : null
+        }
         challenge={recovery.challenge}
         saving={recovery.authSaving}
         error={recovery.authError}

@@ -44,6 +44,7 @@ pub(super) struct ClientPlacement {
     client: AgentClientId,
     terminal_connection: String,
     local_git_config: bool,
+    credential_identity: String,
     subscriber: Option<Arc<SignalSubscriber>>,
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
@@ -60,6 +61,7 @@ impl ClientPlacement {
         lifecycle: Lifecycle,
         local_access: Option<ProjectAccess>,
         removal_access: Option<ProjectAccess>,
+        credential_identity: String,
     ) -> ChannelRegistry {
         let client = placement.agents().open_client();
         let host = Arc::new(Self {
@@ -69,6 +71,7 @@ impl ClientPlacement {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 .to_string(),
             local_git_config: removal_access.is_none(),
+            credential_identity,
             subscriber,
             lifecycle: lifecycle.clone(),
             clone_progress: Default::default(),
@@ -223,6 +226,17 @@ impl svode_runtime::git::operations_host::GitOperationHost for ClientPlacement {
     }
     fn local_git_config_allowed(&self) -> bool {
         self.local_git_config
+    }
+    // These placements are created only for the authenticated local OS
+    // owner or the personal SSH owner device. Agent projection is denied.
+    fn git_credentials_allowed(&self) -> bool {
+        true
+    }
+    fn git_credential_identity(&self) -> String {
+        self.credential_identity.clone()
+    }
+    fn git_credential_machine(&self) -> String {
+        self.placement.identity().identity().machine.name.clone()
     }
     fn channel_observer(&self) -> bool {
         true
@@ -1375,7 +1389,84 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
             return Err(AppError::General("Invalid repository URL".into()));
         }
         let progress = self.clone_progress.take_host(progress_id.as_deref())?;
-        access.clone_project(&url, &path, progress.as_ref()).await
+        let target = svode_runtime::git::credentials::root_clone_target(&target_path, &url)?;
+        self.placement
+            .git_service()
+            .credentials()
+            .clear_clone(&self.terminal_connection, &target);
+        let result = access.clone_project(&url, &path, progress.as_ref()).await;
+        if matches!(&result, Err(AppError::GitAuthRequired(_))) {
+            self.placement
+                .git_service()
+                .credentials()
+                .clone_refused(&self.terminal_connection, target);
+        }
+        result
+    }
+    async fn git_credential_plan_clone(
+        &self,
+        target_path: String,
+        remote_url: String,
+    ) -> Result<svode_runtime::git::credentials::Plan, AppError> {
+        if self.removal_access.is_none() {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
+        let git = self.placement.git_service();
+        git.credentials()
+            .plan(
+                self.placement.git_runtime().cli()?,
+                &self.terminal_connection,
+                &self.credential_identity,
+                self.placement.identity().identity().machine.name.clone(),
+                target,
+            )
+            .await
+    }
+    async fn git_credential_save_clone(
+        &self,
+        target_path: String,
+        remote_url: String,
+        plan_id: String,
+        username: String,
+        password: String,
+    ) -> Result<(), AppError> {
+        if self.removal_access.is_none() {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
+        let git = self.placement.git_service();
+        git.credentials()
+            .save(
+                self.placement.git_runtime().cli()?,
+                &self.terminal_connection,
+                &self.credential_identity,
+                target,
+                &plan_id,
+                &username,
+                &password,
+            )
+            .await
+    }
+    async fn git_credential_check_clone(
+        &self,
+        target_path: String,
+        remote_url: String,
+        plan_id: String,
+    ) -> Result<svode_runtime::git::credentials::SaveOutcome, AppError> {
+        if self.removal_access.is_none() {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
+        let git = self.placement.git_service();
+        git.credentials()
+            .check(
+                self.placement.git_runtime().cli()?,
+                &self.credential_identity,
+                target,
+                &plan_id,
+            )
+            .await
     }
     async fn project_target_exists(&self, path: String) -> Result<bool, AppError> {
         let path = host_provision_path(&path)?;

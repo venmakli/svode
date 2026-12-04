@@ -33,6 +33,15 @@ operations! {
         ProjectTargetExists => project_target_exists(path: String)
           -> bool, AppError; Host, Read; |_p| Address::Host;
           @channel [];
+        GitCredentialPlanClone => git_credential_plan_clone(target_path: String, remote_url: String)
+          -> crate::git::credentials::Plan, AppError; Host, Read; |_p| Address::Host;
+          @channel [];
+        GitCredentialSaveClone => git_credential_save_clone(target_path: String, remote_url: String, plan_id: String, username: String, password: String)
+          -> (), AppError; Host, Change; |_p| Address::Host;
+          @channel [];
+        GitCredentialCheckClone => git_credential_check_clone(target_path: String, remote_url: String, plan_id: String)
+          -> crate::git::credentials::SaveOutcome, AppError; Host, Read; |_p| Address::Host;
+          @channel [];
     }
 }
 
@@ -86,6 +95,9 @@ pub async fn clone<G: Send>(
     claim: impl FnOnce() -> Result<G, AppError> + Send,
     registered: impl FnOnce() + Send,
 ) -> Result<SpaceInfo, AppError> {
+    if !valid_clone_url(url) {
+        return Err(AppError::General("Invalid repository URL".into()));
+    }
     let cli = runtime.require_cli()?;
     let lock = runtime.get_lock(path).await;
     let guard = lock.lock().await;
@@ -326,7 +338,15 @@ pub fn root_project_info(
 // Restrict the remote intent to the same URL forms as the Desktop dialog.
 // Git remote helper command syntax is not a repository URL.
 pub fn valid_clone_url(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(char::is_whitespace) || url.contains('\0') {
+    if url.is_empty()
+        || url.chars().any(char::is_whitespace)
+        || url.contains('\0')
+        || (url.contains("://") && url.contains(['?', '#']))
+        || svode_core::git::auth::credentials::contains_url_credentials(url)
+        || (svode_core::git::auth::remote_auth_method(url)
+            == svode_core::git::auth::GitRemoteAuthMethod::Https
+            && svode_core::git::auth::credentials::validate_public_http_remote(url).is_err())
+    {
         return false;
     }
     if ["https://", "http://", "ssh://", "git://", "file://"]

@@ -55,7 +55,10 @@ export { gitBranchErrorMessage } from "./api/git-branch-error";
 export { getGitAvailability } from "./api/git-availability-actions";
 export { trackSpaceCloneProgress } from "./api/git-clone-progress-actions";
 export { getGitStatusSnapshot } from "./api/git-status-actions";
-export { saveGitRemoteCredentials } from "./api/git-actions";
+export type {
+  GitCredentialTarget,
+  GitCredentialPlanDto,
+} from "@/platform/git/git-credentials";
 export { gitSaveErrorFromError, type GitSaveError } from "./api/git-save-error";
 export { gitSaveErrorDescription } from "./ui/git-save-error-copy";
 export { dispatchPageSave, hasPageSaveOwner } from "./model/page-save-owner";

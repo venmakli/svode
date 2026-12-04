@@ -51,6 +51,7 @@ export function useRootProjectWorkflow({
   const handleDeleteProject = useDeleteRootProject();
 
   return {
+    cloneAuthTarget: cloneProject.credentialTarget,
     cloneAuthChallenge: cloneProject.authChallenge,
     cloneAuthError: cloneProject.authError,
     cloneAuthOpen: cloneProject.authOpen,

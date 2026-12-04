@@ -245,6 +245,7 @@ impl GitService {
     }
 
     pub fn release_client(&self, client: &str) {
+        self.credentials().release(client);
         self.plan_sync(|schedule| schedule.release(client));
     }
 

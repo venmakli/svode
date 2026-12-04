@@ -13,9 +13,8 @@ import * as m from "@/paraglide/messages.js";
 import {
   gitAuthChallengeFromRemoteUrl,
   isGitAuthRequiredError,
-  saveGitRemoteCredentials,
   type GitAuthChallenge,
-  type GitRemoteAuthCredentials,
+  type GitCredentialTarget,
 } from "@/features/git";
 import { gitBranchErrorMessage } from "@/features/git";
 import { useSpaceStore, type SpaceGitType } from "../model";
@@ -163,7 +162,7 @@ export function useCreateSpaceDialog({
           resetForm();
           return;
         }
-        if (!isRemoteCopyKey(opts.parentPath) && isGitAuthRequiredError(err)) {
+        if (isGitAuthRequiredError(err)) {
           setPendingClone(opts);
           setCloneAuthChallenge(
             gitAuthChallengeFromRemoteUrl({
@@ -203,33 +202,24 @@ export function useCreateSpaceDialog({
     }
   }, []);
 
-  const saveCloneAuthAndRetry = useCallback(
-    async (credentials: GitRemoteAuthCredentials) => {
-      if (!cloneAuthChallenge?.remoteUrl || !pendingClone || cloneAuthSaving) {
-        return;
-      }
-      setCloneAuthSaving(true);
-      setCloneAuthError(null);
-      try {
-        await saveGitRemoteCredentials({
-          remoteUrl: cloneAuthChallenge.remoteUrl,
-          username: credentials.username,
-          password: credentials.password,
-        });
-        const retry = pendingClone;
-        setCloneAuthOpen(false);
-        setCloneAuthChallenge(null);
-        setPendingClone(null);
-        await runClone(retry);
-      } catch (err) {
-        console.error("git clone credential save failed:", err);
-        setCloneAuthError(m.git_remote_auth_save_failed());
-      } finally {
-        setCloneAuthSaving(false);
-      }
-    },
-    [cloneAuthChallenge, cloneAuthSaving, pendingClone, runClone],
-  );
+  const saveCloneAuthAndRetry = useCallback(async () => {
+    if (!cloneAuthChallenge?.remoteUrl || !pendingClone || cloneAuthSaving) {
+      return;
+    }
+    setCloneAuthSaving(true);
+    setCloneAuthError(null);
+    try {
+      const retry = pendingClone;
+      setCloneAuthOpen(false);
+      setCloneAuthChallenge(null);
+      setPendingClone(null);
+      await runClone(retry);
+    } catch {
+      setCloneAuthError(m.git_remote_auth_save_failed());
+    } finally {
+      setCloneAuthSaving(false);
+    }
+  }, [cloneAuthChallenge, cloneAuthSaving, pendingClone, runClone]);
 
   const handleSubmit = useCallback(
     async (event: FormEvent) => {
@@ -299,8 +289,19 @@ export function useCreateSpaceDialog({
     [onOpenChange, resetForm],
   );
 
+  const cloneAuthTarget: GitCredentialTarget | null =
+    pendingClone && cloneAuthChallenge?.remoteUrl
+      ? {
+          kind: "child_clone",
+          projectPath: pendingClone.parentPath,
+          targetPath: pendingClone.targetPath,
+          gitType: pendingClone.gitType,
+          remoteUrl: cloneAuthChallenge.remoteUrl,
+        }
+      : null;
   return {
     cloneAuthChallenge,
+    cloneAuthTarget,
     cloneAuthError,
     cloneAuthOpen,
     cloneAuthSaving,

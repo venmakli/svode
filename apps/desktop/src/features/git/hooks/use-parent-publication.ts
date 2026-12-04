@@ -4,12 +4,10 @@ import {
   refreshGitPublication,
   retryParentPublication,
 } from "../api/git-publication-actions";
-import { saveGitRemoteCredentials } from "../api/git-actions";
 import {
   useGitStore,
   selectPublication,
   type GitAuthChallenge,
-  type GitRemoteAuthCredentials,
 } from "../model";
 import { parentRecoveryAction } from "../model/publication";
 import { repositoryAccessOwner } from "../model/repository-access-owner";
@@ -76,16 +74,12 @@ export function useParentPublication(spacePath: string | null) {
       if (active.current === identity) setBusy(false);
     }
   }
-  async function saveAuthAndRetry(credentials: GitRemoteAuthCredentials) {
+  async function saveAuthAndRetry() {
     if (!spacePath || !publication || !challenge?.remoteUrl || busy) return;
     const identity = active.current;
     setBusy(true);
     setError(null);
     try {
-      await saveGitRemoteCredentials({
-        ...credentials,
-        remoteUrl: challenge.remoteUrl,
-      });
       if (active.current !== identity) return;
       const access = await repositoryAccessOwner.verify(
         publication.parent.repository,

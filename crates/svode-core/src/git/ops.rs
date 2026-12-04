@@ -47,7 +47,7 @@ pub fn is_git_no_remote_error(stderr: &str) -> bool {
 /// anything else names the repository, the stage and the recognized cause.
 pub fn git_remote_command_error(repo: &Path, stage: GitStage, stderr: &str) -> GitError {
     if is_git_auth_error(stderr) {
-        return GitError::AuthRequired(stderr.to_string());
+        return GitError::AuthRequired("Git remote authentication required".into());
     }
     if is_git_no_remote_error(stderr) {
         return GitError::NoRemote;
@@ -57,10 +57,16 @@ pub fn git_remote_command_error(repo: &Path, stage: GitStage, stderr: &str) -> G
 
 /// A failed sync step of `repo`. Stderr goes only to the log, redacted.
 pub fn sync_failure(repo: &Path, stage: GitStage, stderr: &str, hook_failed: bool) -> GitError {
-    tracing::warn!(
-        "git {stage} failed: {}",
-        super::auth::redact_url_credentials(stderr.trim())
-    );
+    if matches!(stage, GitStage::Fetch | GitStage::Push) {
+        // Credential helpers/remote protocols can emit arbitrary stderr,
+        // including secrets. The structured diagnosis below is sufficient.
+        tracing::warn!("git {stage} failed");
+    } else {
+        tracing::warn!(
+            "git {stage} failed: {}",
+            super::auth::redact_url_credentials(stderr.trim())
+        );
+    }
     GitError::SyncFailed(super::diagnostics::GitFailure::from_output(
         repo,
         stage,

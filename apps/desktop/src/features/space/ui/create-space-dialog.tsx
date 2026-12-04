@@ -36,6 +36,7 @@ export function CreateSpaceDialog({
 }: CreateSpaceDialogProps) {
   const {
     cloneAuthChallenge,
+    cloneAuthTarget,
     cloneAuthError,
     cloneAuthOpen,
     cloneAuthSaving,
@@ -307,6 +308,7 @@ export function CreateSpaceDialog({
       <GitRemoteAuthDialog
         open={cloneAuthOpen}
         challenge={cloneAuthChallenge}
+        target={cloneAuthTarget}
         saving={cloneAuthSaving}
         error={cloneAuthError}
         onOpenChange={setCloneAuthDialogOpen}

@@ -1,4 +1,5 @@
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
+import type { GitCredentialPlanDto } from "@/platform/git/git-credentials";
 import { openDialog } from "@/platform/native/dialog";
 import type {
   MachineControlResult,
@@ -102,6 +103,16 @@ export type SshInspectionAction =
   | { kind: "select_project"; selection: SshProjectSelection }
   | { kind: "list_projects" }
   | { kind: "provision_project"; request: ProjectProvisionRequest }
+  | {
+      kind: "save_provision_credentials";
+      submission: { planId: string; username: string; password: string };
+    }
+  | {
+      kind: "check_provision_credentials";
+      request: ProjectProvisionRequest;
+      planId: string;
+    }
+  | { kind: "cancel_provision_credentials" }
   | { kind: "check_provision"; key: ProvisionKey }
   | { kind: "forget_provision"; key: ProvisionKey }
   | { kind: "install"; archive: string }
@@ -147,6 +158,27 @@ export type SshInspectionEventDto =
       unknownKey?: ProvisionKey | null;
       viewId: string;
       notice: string | null;
+    }
+  | {
+      kind: "provision_auth";
+      viewId: string;
+      machine: SshMachineIdentity;
+      request: ProjectProvisionRequest;
+      plan: GitCredentialPlanDto;
+      notice: string | null;
+    }
+  | {
+      kind: "provision_auth_connection_lost";
+      machine: SshMachineIdentity;
+      request: ProjectProvisionRequest;
+      planId: string;
+    }
+  | {
+      kind: "provision_auth_unconfirmed";
+      viewId: string;
+      machine: SshMachineIdentity;
+      request: ProjectProvisionRequest;
+      planId: string;
     }
   | { kind: "provision_progress"; phase: string; percent: number }
   | { kind: "provision_connection_lost"; machine: SshMachineIdentity }

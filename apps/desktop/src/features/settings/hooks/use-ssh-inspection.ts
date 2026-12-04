@@ -32,6 +32,10 @@ function failure(
 export function useSshInspection(initialAddress = "") {
   const [address, setAddress] = useState(initialAddress);
   const [step, setStep] = useState<SshInspectionStep>({ kind: "address" });
+  const [pendingAuth, setPendingAuth] = useState<Extract<
+    SshInspectionStep,
+    { kind: "provision_auth_connection_lost" }
+  > | null>(null);
   const attempt = useRef<string | null>(null);
   const pendingAction = useRef<SshInspectionAction["kind"] | undefined>(
     undefined,
@@ -49,6 +53,7 @@ export function useSshInspection(initialAddress = "") {
   const reset = useCallback(() => {
     cancel();
     setStep({ kind: "address" });
+    setPendingAuth(null);
     setAddress(initialAddress);
   }, [cancel, initialAddress]);
 
@@ -82,7 +87,26 @@ export function useSshInspection(initialAddress = "") {
               return;
             }
             if (event.kind === "failed") attempt.current = null;
-            if ("viewId" in event) pendingAction.current = undefined;
+            const completedAction = pendingAction.current;
+            if (event.kind === "provision_auth_connection_lost")
+              setPendingAuth(event);
+            else if (
+              event.kind === "provision_progress" ||
+              event.kind === "project_ready" ||
+              event.kind === "provision_auth" ||
+              (event.kind === "projects" &&
+                (completedAction === "check_provision_credentials" ||
+                  completedAction === "cancel_provision_credentials"))
+            )
+              setPendingAuth(null);
+            if (
+              "viewId" in event ||
+              event.kind === "project_ready" ||
+              event.kind === "provision_progress" ||
+              event.kind === "provision_connection_lost" ||
+              event.kind === "provision_auth_connection_lost"
+            )
+              pendingAction.current = undefined;
             setStep(event);
           },
           target,
@@ -116,16 +140,48 @@ export function useSshInspection(initialAddress = "") {
     if (!id || !("viewId" in step) || pendingAction.current !== undefined)
       return;
     pendingAction.current = request.kind;
+    const recovery =
+      request.kind === "save_provision_credentials" &&
+      step.kind === "provision_auth"
+        ? {
+            kind: "provision_auth_connection_lost" as const,
+            machine: step.machine,
+            request: step.request,
+            planId: request.submission.planId,
+          }
+        : request.kind === "check_provision_credentials" && "machine" in step
+          ? {
+              kind: "provision_auth_connection_lost" as const,
+              machine: step.machine,
+              request: request.request,
+              planId: request.planId,
+            }
+          : null;
+    if (recovery) setPendingAuth(recovery);
+    if (request.kind === "cancel_provision_credentials") setPendingAuth(null);
     setStep({ kind: "checking", action: request.kind });
     try {
       await actOnSshInspection(id, step.viewId, request);
     } catch (error) {
-      if (attempt.current === id) {
+      if (attempt.current === id && pendingAction.current === request.kind) {
         cancel();
-        setStep(failure(error));
+        // A failed dispatch may be after the host accepted the save. Preserve
+        // only the non-secret receipt check intent, never the submission.
+        setStep(recovery ?? failure(error));
       }
     }
   }
 
-  return { address, setAddress, step, start, answer, action, edit, reset };
+  return {
+    address,
+    setAddress,
+    step,
+    start,
+    answer,
+    action,
+    edit,
+    reset,
+    pendingAuth,
+    dismissPendingAuth: () => setPendingAuth(null),
+  };
 }

@@ -120,10 +120,7 @@ export interface UseSpaceStorageSettingsResult {
   diagnoseLfsRemote: () => Promise<void>;
   repairLfs: () => Promise<void>;
   setLfsRemoteAuthDialogOpen: (open: boolean) => void;
-  saveLfsRemoteAuthAndRetry: (credentials: {
-    username: string;
-    password: string;
-  }) => Promise<void>;
+  saveLfsRemoteAuthAndRetry: () => Promise<void>;
   updateLfsPolicy: () => Promise<void>;
   updateLocalRules: () => Promise<void>;
   refreshLfsPolicyDiagnostic: () => Promise<void>;

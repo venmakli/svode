@@ -1,11 +1,7 @@
 import { useMemo, useState } from "react";
 import * as m from "@/paraglide/messages.js";
 
-import { saveGitRemoteCredentials } from "../api/git-actions";
-import {
-  gitAuthChallengeFromRemoteUrl,
-  type GitRemoteAuthCredentials,
-} from "../model";
+import { gitAuthChallengeFromRemoteUrl } from "../model";
 import type {
   RepositoryAccessPrimaryAction,
   RepositoryAccessSnapshot,
@@ -62,24 +58,18 @@ export function useRepositoryAccessRecovery({
     }
   }
 
-  async function saveAuthAndVerify(credentials: GitRemoteAuthCredentials) {
+  async function saveAuthAndVerify() {
     if (!challenge?.remoteUrl || authSaving) return;
     setAuthSaving(true);
     setAuthError(null);
     try {
-      await saveGitRemoteCredentials({
-        remoteUrl: challenge.remoteUrl,
-        username: credentials.username,
-        password: credentials.password,
-      });
       const snapshot = await verify();
       if (snapshot?.status === "local" || snapshot?.status === "writable") {
         setAuthOpen(false);
         return;
       }
       setAuthError(m.git_access_auth_still_blocked());
-    } catch (error) {
-      console.error("repository access credential recovery failed:", error);
+    } catch {
       setAuthError(m.git_remote_auth_save_failed());
     } finally {
       setAuthSaving(false);

@@ -10,7 +10,7 @@ import { CreateProjectDialog } from "./create-project-dialog";
 import {
   GitRemoteAuthDialog,
   type GitAuthChallenge,
-  type GitRemoteAuthCredentials,
+  type GitCredentialTarget,
 } from "@/features/git";
 import type {
   CloneProjectSubmit,
@@ -23,15 +23,14 @@ interface RootProjectDialogsProps {
   openPreparedRemoteCopy?: (key: string) => Promise<boolean>;
   openPreparedProvision: (key: string) => Promise<boolean>;
   cloneAuthChallenge: GitAuthChallenge | null;
+  cloneAuthTarget?: GitCredentialTarget | null;
   cloneAuthError: string | null;
   cloneAuthOpen: boolean;
   cloneAuthSaving: boolean;
   cloneOpen: boolean;
   createOpen: boolean;
   onCloneAuthOpenChange: (open: boolean) => void;
-  onCloneAuthSaveAndRetry: (
-    credentials: GitRemoteAuthCredentials,
-  ) => Promise<void>;
+  onCloneAuthSaveAndRetry: () => Promise<void>;
   onCloneOpenChange: (open: boolean) => void;
   onCloneProject: CloneProjectSubmit;
   onCreateOpenChange: (open: boolean) => void;
@@ -44,6 +43,7 @@ export function RootProjectDialogs({
   openPreparedRemoteCopy,
   openPreparedProvision,
   cloneAuthChallenge,
+  cloneAuthTarget,
   cloneAuthError,
   cloneAuthOpen,
   cloneAuthSaving,
@@ -111,6 +111,7 @@ export function RootProjectDialogs({
       <GitRemoteAuthDialog
         open={cloneAuthOpen}
         challenge={cloneAuthChallenge}
+        target={cloneAuthTarget}
         saving={cloneAuthSaving}
         error={cloneAuthError}
         onOpenChange={onCloneAuthOpenChange}

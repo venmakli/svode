@@ -9,19 +9,41 @@ export function gitAuthChallengeFromRemoteUrl({
   operation: GitRemoteOperation;
   detail?: string | null;
 }): GitAuthChallenge {
-  const safeRemoteUrl = redactUrlCredentials(remoteUrl);
+  const method = remoteAuthMethod(remoteUrl);
+  const unsafeQuery = remoteUrl.includes("://") && /[?#]/.test(remoteUrl);
+  // Preserve the SSH account name needed to identify the machine's key route,
+  // never an SSH URL password or HTTP userinfo.
+  const safeRemoteUrl = unsafeQuery
+    ? null
+    : method === "ssh" && !/^ssh:\/\/[^/]*:[^/]*@/i.test(remoteUrl)
+      ? remoteUrl
+      : redactUrlCredentials(remoteUrl);
   return {
     operation,
-    authMethod: remoteAuthMethod(remoteUrl),
+    authMethod: method,
     remoteUrl: safeRemoteUrl,
     host: hostFromRemoteUrl(safeRemoteUrl),
     repository: repositoryFromRemoteUrl(safeRemoteUrl),
     providerHint: providerHintFromRemoteUrl(safeRemoteUrl),
-    detail: detail ? trimDetail(redactUrlCredentials(detail)) : null,
+    detail: detail ? "Git remote authentication required" : null,
   };
 }
 
 export function isGitAuthRequiredError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    if (
+      ("kind" in error && error.kind === "git_auth_required") ||
+      ("code" in error && error.code === "git_auth_required")
+    )
+      return true;
+    if (
+      error instanceof Error &&
+      error.cause &&
+      error.cause !== error &&
+      isGitAuthRequiredError(error.cause)
+    )
+      return true;
+  }
   const message = errorMessage(error).toLowerCase();
   return (
     message.includes("git auth required") ||
@@ -99,15 +121,6 @@ export function redactUrlCredentials(text: string): string {
     rest = rest.slice(end);
   }
   return out + rest;
-}
-
-function trimDetail(detail: string): string | null {
-  const trimmed = detail.trim();
-  if (!trimmed) return null;
-  const maxChars = 1200;
-  return trimmed.length > maxChars
-    ? `${trimmed.slice(0, maxChars)}\n...`
-    : trimmed;
 }
 
 function looksLikeScpRemote(remoteUrl: string): boolean {

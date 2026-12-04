@@ -163,6 +163,7 @@ export function HomeSidebar({
         openPreparedRemoteCopy={workflow.openPreparedRemoteCopy}
         openPreparedProvision={workflow.openPreparedProvision}
         cloneAuthChallenge={workflow.cloneAuthChallenge}
+        cloneAuthTarget={workflow.cloneAuthTarget}
         cloneAuthError={workflow.cloneAuthError}
         cloneAuthOpen={workflow.cloneAuthOpen}
         cloneAuthSaving={workflow.cloneAuthSaving}

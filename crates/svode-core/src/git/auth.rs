@@ -1,8 +1,8 @@
+pub mod credentials;
 use std::path::Path;
 
 use serde::Serialize;
 
-use super::GitError;
 use super::cli::GitCli;
 
 #[allow(dead_code)]
@@ -60,6 +60,9 @@ pub fn build_auth_challenge_for_remote(
     operation: GitRemoteOperation,
     detail: Option<&str>,
 ) -> GitAuthChallenge {
+    // Query/fragment parameters may themselves contain credentials. A
+    // challenge from pre-existing unsafe config must not project them.
+    let remote_url = remote_url.filter(|url| !url.contains("://") || !url.contains(['?', '#']));
     let parts = remote_url.and_then(parse_remote_parts);
     let host = parts.as_ref().map(|parts| parts.host.clone());
     let repository = parts
@@ -73,57 +76,26 @@ pub fn build_auth_challenge_for_remote(
     GitAuthChallenge {
         operation,
         auth_method,
-        remote_url: remote_url.map(redact_url_credentials),
+        remote_url: remote_url.map(|url| {
+            if auth_method == GitRemoteAuthMethod::Ssh
+                && !credentials::contains_url_credentials(url)
+            {
+                // An SSH login name is addressing, not a password. Keep it
+                // so the issued plan can re-prove the original effective URL.
+                url.to_owned()
+            } else {
+                redact_url_credentials(url)
+            }
+        }),
         host,
         repository,
         provider_hint,
-        detail: detail.and_then(|value| trim_detail(&redact_url_credentials(value))),
+        // Helpers may print secret text in stderr, not just URL userinfo.
+        // An auth-required challenge never exports arbitrary process output.
+        detail: detail
+            .filter(|value| !value.trim().is_empty())
+            .map(|_| "Git remote authentication required".into()),
     }
-}
-
-pub async fn approve_http_credentials(
-    cli: &GitCli,
-    remote_url: &str,
-    username: &str,
-    password: &str,
-) -> Result<(), GitError> {
-    let username = username.trim();
-    if username.is_empty() {
-        return Err(GitError::GitCommandFailed(
-            "Git credential username is required".to_string(),
-        ));
-    }
-    if password.is_empty() {
-        return Err(GitError::GitCommandFailed(
-            "Git credential token is required".to_string(),
-        ));
-    }
-    if contains_credential_newline(username) || contains_credential_newline(password) {
-        return Err(GitError::GitCommandFailed(
-            "Git credentials cannot contain newlines".to_string(),
-        ));
-    }
-
-    let Some(parts) = parse_http_remote_parts(remote_url) else {
-        return Err(GitError::GitCommandFailed(
-            "Git HTTP(S) remote URL is required to save credentials".to_string(),
-        ));
-    };
-
-    let payload = format!(
-        "protocol={}\nhost={}\npath={}\nusername={}\npassword={}\n\n",
-        parts.protocol, parts.host, parts.path, username, password
-    );
-    let out = cli
-        .exec_no_dir_with_stdin(&["credential", "approve"], &payload)
-        .await?;
-    if out.exit_code != 0 {
-        return Err(GitError::GitCommandFailed(format!(
-            "git credential approve failed: {}",
-            out.stderr.trim()
-        )));
-    }
-    Ok(())
 }
 
 pub fn remote_auth_method(remote_url: &str) -> GitRemoteAuthMethod {
@@ -262,25 +234,6 @@ fn provider_hint(host: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn trim_detail(detail: &str) -> Option<String> {
-    let trimmed = detail.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    const MAX_CHARS: usize = 1200;
-    if trimmed.chars().count() <= MAX_CHARS {
-        Some(trimmed.to_string())
-    } else {
-        let mut out: String = trimmed.chars().take(MAX_CHARS).collect();
-        out.push_str("\n...");
-        Some(out)
-    }
-}
-
-fn contains_credential_newline(value: &str) -> bool {
-    value.contains('\n') || value.contains('\r')
 }
 
 fn looks_like_scp_remote(remote_url: &str) -> bool {

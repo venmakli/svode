@@ -53,6 +53,7 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
   }, []);
   const {
     cloneAuthChallenge,
+    cloneAuthTarget,
     cloneAuthError,
     cloneAuthOpen,
     cloneAuthSaving,
@@ -149,6 +150,7 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
         openPreparedRemoteCopy={openPreparedRemoteCopy}
         openPreparedProvision={openPreparedProvision}
         cloneAuthChallenge={cloneAuthChallenge}
+        cloneAuthTarget={cloneAuthTarget}
         cloneAuthError={cloneAuthError}
         cloneAuthOpen={cloneAuthOpen}
         cloneAuthSaving={cloneAuthSaving}

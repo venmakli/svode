@@ -226,7 +226,7 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
     }
   });
 
-  test("remote LFS uses the selected host availability and never saves credentials on the client", async () => {
+  test("remote LFS uses selected host availability and shows auth only after explicit diagnostic", async () => {
     const h = await setup(
       "lfs-remote",
       {
@@ -244,13 +244,7 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
       expect(h.commands).not.toContain("git_check_availability");
       await h.run((state) => state.diagnoseLfsRemote());
       expect(h.state.lfsRemoteDiagnostic?.reason).toBe("auth-required");
-      expect(h.state.lfsRemoteAuthOpen).toBe(false);
-      await h.run((state) =>
-        state.saveLfsRemoteAuthAndRetry({
-          username: "synthetic",
-          password: "synthetic",
-        }),
-      );
+      expect(h.state.lfsRemoteAuthOpen).toBe(true);
       expect(h.commands).not.toContain("git_save_http_credentials");
     } finally {
       await h.cleanup();

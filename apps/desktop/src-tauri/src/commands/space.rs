@@ -585,6 +585,11 @@ impl ProjectProvisioningOperations for LocalRuntime<'_> {
         _progress_id: Option<String>,
     ) -> Result<SpaceInfo, AppError> {
         let app = self.app;
+        let credential_target =
+            svode_runtime::git::credentials::root_clone_target(&target_path, &url)?;
+        crate::git::delivery::service(app)
+            .credentials()
+            .clear_clone(self.window_label, &credential_target);
         let path = PathBuf::from(target_path);
         let result = project_provisioning::clone(
             &crate::git::delivery::runtime(app),
@@ -600,9 +605,86 @@ impl ProjectProvisioningOperations for LocalRuntime<'_> {
                 app.state::<RoutineSchedulerState>().sync(app);
             },
         )
-        .await?;
+        .await;
+        if matches!(&result, Err(AppError::GitAuthRequired(_))) {
+            crate::git::delivery::service(app)
+                .credentials()
+                .clone_refused(self.window_label, credential_target);
+        }
+        let result = result?;
         crate::storage::lfs::download_in_background(app, IndexKey::Root(path.clone()));
         Ok(result)
+    }
+    async fn git_credential_plan_clone(
+        &self,
+        target_path: String,
+        remote_url: String,
+    ) -> Result<svode_runtime::git::credentials::Plan, AppError> {
+        let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
+        let git = crate::git::delivery::service(self.app);
+        git.credentials()
+            .plan(
+                crate::git::delivery::runtime(self.app).cli()?,
+                self.window_label,
+                &self
+                    .host
+                    .embedded_connection()
+                    .identity()
+                    .device_id
+                    .to_string(),
+                self.host.identity().machine.name.clone(),
+                target,
+            )
+            .await
+    }
+    async fn git_credential_save_clone(
+        &self,
+        target_path: String,
+        remote_url: String,
+        plan_id: String,
+        username: String,
+        password: String,
+    ) -> Result<(), AppError> {
+        let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
+        let git = crate::git::delivery::service(self.app);
+        git.credentials()
+            .save(
+                crate::git::delivery::runtime(self.app).cli()?,
+                self.window_label,
+                &self
+                    .host
+                    .embedded_connection()
+                    .identity()
+                    .device_id
+                    .to_string(),
+                target,
+                &plan_id,
+                &username,
+                &password,
+            )
+            .await
+    }
+    async fn git_credential_check_clone(
+        &self,
+        target_path: String,
+        remote_url: String,
+        plan_id: String,
+    ) -> Result<svode_runtime::git::credentials::SaveOutcome, AppError> {
+        let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
+        let git = crate::git::delivery::service(self.app);
+        git.credentials()
+            .check(
+                crate::git::delivery::runtime(self.app).cli()?,
+                &self
+                    .host
+                    .embedded_connection()
+                    .identity()
+                    .device_id
+                    .to_string(),
+                target,
+                &plan_id,
+            )
+            .await
     }
     async fn project_target_exists(&self, path: String) -> Result<bool, AppError> {
         blocking(move || path_exists(path)).await

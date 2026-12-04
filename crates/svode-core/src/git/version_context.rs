@@ -291,7 +291,8 @@ pub(crate) fn project_boundary() -> Option<PathBuf> {
     PROJECT_BOUNDARY.try_with(Clone::clone).ok()
 }
 
-pub(crate) fn project_contains(path: &Path) -> bool {
+/// Check an admitted project scope without creating a VersionWork claim.
+pub fn project_contains(path: &Path) -> bool {
     project_boundary().is_none_or(|root| {
         let root = root.canonicalize().unwrap_or(root);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());

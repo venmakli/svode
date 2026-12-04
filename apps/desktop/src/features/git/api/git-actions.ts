@@ -16,7 +16,6 @@ import {
   commitGitPaths,
   continueGitResolve as continuePlatformGitResolve,
   mergeGitServiceFiles as mergePlatformGitServiceFiles,
-  saveGitHttpCredentials,
   syncGit,
   triggerGitSync,
   getGitStatus as getPlatformGitStatus,
@@ -52,20 +51,6 @@ function retainBranchError(error: unknown, spacePath: string) {
 
 export interface GitAutoSyncOptions {
   onSyncOutcome?: (outcome: GitSyncOutcome) => void;
-}
-
-export interface SaveGitRemoteCredentialsInput {
-  remoteUrl: string;
-  username: string;
-  password: string;
-}
-
-export function saveGitRemoteCredentials({
-  remoteUrl,
-  username,
-  password,
-}: SaveGitRemoteCredentialsInput): Promise<void> {
-  return saveGitHttpCredentials({ remoteUrl, username, password });
 }
 
 /**

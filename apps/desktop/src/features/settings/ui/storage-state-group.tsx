@@ -147,7 +147,16 @@ export function StorageStateGroup({
         ) : null}
       </SettingsGroup>
       <GitRemoteAuthDialog
-        open={!settings.external && settings.lfsRemoteAuthOpen}
+        open={settings.lfsRemoteAuthOpen}
+        target={
+          settings.lfsRemoteAuthChallenge?.remoteUrl
+            ? {
+                kind: "repository",
+                spacePath: settings.currentSpacePath,
+                remoteUrl: settings.lfsRemoteAuthChallenge.remoteUrl,
+              }
+            : null
+        }
         challenge={settings.lfsRemoteAuthChallenge}
         saving={settings.lfsRemoteAuthSaving}
         error={settings.lfsRemoteAuthError}

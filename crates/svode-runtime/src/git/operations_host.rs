@@ -30,6 +30,46 @@ pub trait GitOperationHost: Sync {
     fn git_service(&self) -> &GitService;
     fn git_client_id(&self) -> &str;
     fn local_git_config_allowed(&self) -> bool;
+    fn git_credentials_allowed(&self) -> bool {
+        false
+    }
+    fn git_credential_consumer(&self) -> &str {
+        self.git_client_id()
+    }
+    fn git_credential_identity(&self) -> String {
+        self.git_client_id().into()
+    }
+    fn git_credential_machine(&self) -> String {
+        String::new()
+    }
+    fn require_git_credentials(&self) -> Result<(), AppError> {
+        if self.git_credentials_allowed() {
+            Ok(())
+        } else {
+            Err(AppError::RuntimeCapabilityUnavailable)
+        }
+    }
+    /// Embedded placement has no R2 task-local project scope: provide
+    /// its exact registered root so a nested project cannot use unrelated
+    /// ancestor Git configuration.
+    fn git_credential_boundary(&self, _space: &Path) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
+    }
+    fn require_credential_repository(
+        &self,
+        space: &str,
+        target: &super::credentials::Target,
+    ) -> Result<(), AppError> {
+        if let Some(boundary) = self.git_credential_boundary(Path::new(space))? {
+            let root = boundary
+                .canonicalize()
+                .map_err(|_| AppError::RuntimeCapabilityUnavailable)?;
+            if !target.repo().is_some_and(|repo| repo.starts_with(&root)) {
+                return Err(AppError::RuntimeCapabilityUnavailable);
+            }
+        }
+        Ok(())
+    }
     fn channel_observer(&self) -> bool {
         false
     }
@@ -42,23 +82,19 @@ pub trait GitOperationHost: Sync {
     }
 }
 
-fn remote_has_credentials(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let Some((userinfo, _)) = authority.rsplit_once('@') else {
-        return false;
-    };
-    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") || userinfo.contains(':')
-}
-
 fn remote_display(url: String) -> String {
-    if remote_has_credentials(&url) {
+    let mut safe = if git::auth::credentials::contains_url_credentials(&url) {
         git::auth::redact_url_credentials(&url)
     } else {
         url
+    };
+    if safe.contains("://")
+        && let Some(index) = safe.find(['?', '#'])
+    {
+        safe.truncate(index);
+        safe.push_str("?<redacted>");
     }
+    safe
 }
 
 async fn authorize_remote_reconciliation(
@@ -198,11 +234,7 @@ impl<T: GitOperationHost + Sync> GitOperations for T {
         let lock = state.get_lock(&repository).await;
         let _guard = lock.lock().await;
         let remote = ops::get_remote(state.cli()?, &path).await?;
-        Ok(if self.local_git_config_allowed() {
-            remote
-        } else {
-            remote.map(remote_display)
-        })
+        Ok(remote.map(remote_display))
     }
 
     async fn git_set_remote(
@@ -215,7 +247,9 @@ impl<T: GitOperationHost + Sync> GitOperations for T {
         let state = self.git_service().runtime();
         let autocommit = self.git_service().autocommit();
         let path = PathBuf::from(&space_path);
-        if !self.local_git_config_allowed() && remote_has_credentials(&url) {
+        if git::auth::credentials::contains_url_credentials(&url)
+            || (url.contains("://") && url.contains(['?', '#']))
+        {
             return Err(AppError::RuntimeCapabilityUnavailable);
         }
         let reconcile_target = project_path
@@ -568,19 +602,150 @@ impl<T: GitOperationHost + Sync> GitOperations for T {
         .await
     }
 
-    async fn git_save_http_credentials(
+    async fn git_credential_plan_repository(
         &self,
+        space_path: String,
         remote_url: String,
+    ) -> Result<super::credentials::Plan, AppError> {
+        self.require_git_credentials()?;
+        let service = self.git_service();
+        let cli = service.runtime().cli()?;
+        let target = super::credentials::repository_target(cli, &space_path, &remote_url).await?;
+        self.require_credential_repository(&space_path, &target)?;
+        service
+            .credentials()
+            .plan(
+                cli,
+                self.git_credential_consumer(),
+                &self.git_credential_identity(),
+                self.git_credential_machine(),
+                target,
+            )
+            .await
+    }
+    async fn git_credential_save_repository(
+        &self,
+        space_path: String,
+        remote_url: String,
+        plan_id: String,
         username: String,
         password: String,
     ) -> Result<(), AppError> {
-        self.require_local_git_config()?;
-        let state = self.git_service().runtime();
-        let cli = state.cli()?;
-        Ok(
-            svode_core::git::auth::approve_http_credentials(cli, &remote_url, &username, &password)
-                .await?,
-        )
+        self.require_git_credentials()?;
+        let service = self.git_service();
+        let cli = service.runtime().cli()?;
+        let target = super::credentials::repository_target(cli, &space_path, &remote_url).await?;
+        self.require_credential_repository(&space_path, &target)?;
+        service
+            .credentials()
+            .save(
+                cli,
+                self.git_credential_consumer(),
+                &self.git_credential_identity(),
+                target,
+                &plan_id,
+                &username,
+                &password,
+            )
+            .await
+    }
+    async fn git_credential_plan_child(
+        &self,
+        project_path: String,
+        target_path: String,
+        git_type: String,
+        remote_url: String,
+    ) -> Result<super::credentials::Plan, AppError> {
+        self.require_git_credentials()?;
+        let service = self.git_service();
+        let cli = service.runtime().cli()?;
+        let target = super::credentials::child_clone_target(
+            &project_path,
+            &target_path,
+            &git_type,
+            &remote_url,
+        )?;
+        service
+            .credentials()
+            .plan(
+                cli,
+                self.git_credential_consumer(),
+                &self.git_credential_identity(),
+                self.git_credential_machine(),
+                target,
+            )
+            .await
+    }
+    async fn git_credential_save_child(
+        &self,
+        project_path: String,
+        target_path: String,
+        git_type: String,
+        remote_url: String,
+        plan_id: String,
+        username: String,
+        password: String,
+    ) -> Result<(), AppError> {
+        self.require_git_credentials()?;
+        let service = self.git_service();
+        let cli = service.runtime().cli()?;
+        let target = super::credentials::child_clone_target(
+            &project_path,
+            &target_path,
+            &git_type,
+            &remote_url,
+        )?;
+        service
+            .credentials()
+            .save(
+                cli,
+                self.git_credential_consumer(),
+                &self.git_credential_identity(),
+                target,
+                &plan_id,
+                &username,
+                &password,
+            )
+            .await
+    }
+
+    async fn git_credential_check_repository(
+        &self,
+        space_path: String,
+        remote_url: String,
+        plan_id: String,
+    ) -> Result<super::credentials::SaveOutcome, AppError> {
+        self.require_git_credentials()?;
+        let service = self.git_service();
+        let cli = service.runtime().cli()?;
+        let target = super::credentials::repository_target(cli, &space_path, &remote_url).await?;
+        self.require_credential_repository(&space_path, &target)?;
+        service
+            .credentials()
+            .check(cli, &self.git_credential_identity(), target, &plan_id)
+            .await
+    }
+    async fn git_credential_check_child(
+        &self,
+        project_path: String,
+        target_path: String,
+        git_type: String,
+        remote_url: String,
+        plan_id: String,
+    ) -> Result<super::credentials::SaveOutcome, AppError> {
+        self.require_git_credentials()?;
+        let service = self.git_service();
+        let cli = service.runtime().cli()?;
+        let target = super::credentials::child_clone_target(
+            &project_path,
+            &target_path,
+            &git_type,
+            &remote_url,
+        )?;
+        service
+            .credentials()
+            .check(cli, &self.git_credential_identity(), target, &plan_id)
+            .await
     }
 
     async fn git_conflict_files(&self, space_path: String) -> Result<Vec<String>, AppError> {

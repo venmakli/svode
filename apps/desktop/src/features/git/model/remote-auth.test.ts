@@ -26,3 +26,19 @@ test("isGitAuthRequiredError recognizes Tauri git auth errors", () => {
   ).toBe(true);
   expect(isGitAuthRequiredError("ordinary clone failure")).toBe(false);
 });
+
+test("unsafe remote query is never projected, while credential-free SSH login identifies the original target", () => {
+  const blocked = gitAuthChallengeFromRemoteUrl({
+    remoteUrl: "https://fixture.invalid/repo.git?credential=synthetic-secret",
+    operation: "sync",
+    detail: "synthetic-secret",
+  });
+  expect(blocked.remoteUrl).toBeNull();
+  expect(JSON.stringify(blocked).includes("synthetic-secret")).toBe(false);
+  expect(
+    gitAuthChallengeFromRemoteUrl({
+      remoteUrl: "ssh://git@fixture.invalid/repo.git",
+      operation: "clone",
+    }).remoteUrl,
+  ).toBe("ssh://git@fixture.invalid/repo.git");
+});

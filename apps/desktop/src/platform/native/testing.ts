@@ -58,6 +58,15 @@ export function mockNativeIpc(
           }
         | { type: "revoke_web_viewport"; capabilityToken: string }
         | { type: "validate_web_viewport"; capabilityToken: string }
+        | { type: "prepare_git_credentials"; target: unknown }
+        | {
+            type: "save_git_credentials";
+            target: unknown;
+            planId: string;
+            username: string;
+            password: string;
+          }
+        | { type: "check_git_credentials"; target: unknown; planId: string }
         | { type: "connect_signals" }
         | { type: "set_signal_interest" };
       channel?: { onmessage: (signal: RuntimeSignal) => void };
@@ -68,6 +77,14 @@ export function mockNativeIpc(
       return 1;
     }
     if (input.request.type === "set_signal_interest") return null;
+    if (
+      input.request.type === "prepare_git_credentials" ||
+      input.request.type === "save_git_credentials" ||
+      input.request.type === "check_git_credentials"
+    ) {
+      const { type, ...params } = input.request;
+      return handler(type, params);
+    }
     if (
       input.request.type === "open_web_viewport" ||
       input.request.type === "set_web_viewport_theme" ||

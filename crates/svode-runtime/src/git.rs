@@ -1,5 +1,6 @@
 pub mod access;
 pub mod clone;
+pub mod credentials;
 pub mod identity;
 use std::collections::BTreeMap;
 
@@ -354,9 +355,27 @@ operations! {
         GitPublishSpaces => git_publish_spaces(project_path: String, spaces: Vec<String>)
           -> flow::SpacesPublication, SharedError; Project, Change; |p| Address::Project(&p.project_path);
           @channel ["projectPath" => project_path];
-        GitSaveHttpCredentials => git_save_http_credentials(remote_url: String, username: String, password: String)
-          -> (), AppError; Host, Change; |_p| Address::Host;
-          @channel [];
+        GitCredentialPlanRepository => git_credential_plan_repository(space_path: String, remote_url: String)
+          -> credentials::Plan, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
+          @channel ["spacePath" => space_path];
+        GitCredentialSaveRepository => git_credential_save_repository(space_path: String, remote_url: String, plan_id: String, username: String, password: String)
+          -> (), AppError; Space, Change; |p| Address::Space { space: &p.space_path, project: None };
+          @channel ["spacePath" => space_path];
+        GitCredentialPlanChild => git_credential_plan_child(project_path: String, target_path: String, git_type: String, remote_url: String)
+          -> credentials::Plan, AppError; Project, Read; |p| Address::Project(&p.project_path);
+          @relative ["targetPath"];
+          @channel ["projectPath" => project_path];
+        GitCredentialSaveChild => git_credential_save_child(project_path: String, target_path: String, git_type: String, remote_url: String, plan_id: String, username: String, password: String)
+          -> (), AppError; Project, Change; |p| Address::Project(&p.project_path);
+          @relative ["targetPath"];
+          @channel ["projectPath" => project_path];
+        GitCredentialCheckRepository => git_credential_check_repository(space_path: String, remote_url: String, plan_id: String)
+          -> credentials::SaveOutcome, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
+          @channel ["spacePath" => space_path];
+        GitCredentialCheckChild => git_credential_check_child(project_path: String, target_path: String, git_type: String, remote_url: String, plan_id: String)
+          -> credentials::SaveOutcome, AppError; Project, Read; |p| Address::Project(&p.project_path);
+          @relative ["targetPath"];
+          @channel ["projectPath" => project_path];
         GitConflictFiles => git_conflict_files(space_path: String)
           -> Vec<String>, AppError; Space, Read; |p| Address::Space { space: &p.space_path, project: None };
           @channel ["spacePath" => space_path];

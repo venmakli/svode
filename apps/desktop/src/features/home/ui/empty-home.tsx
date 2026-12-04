@@ -15,6 +15,7 @@ export function EmptyHome() {
   const version = useAppVersion();
   const {
     cloneAuthChallenge,
+    cloneAuthTarget,
     cloneAuthError,
     cloneAuthOpen,
     cloneAuthSaving,
@@ -88,6 +89,7 @@ export function EmptyHome() {
       <RootProjectDialogs
         openPreparedProvision={openPreparedProvision}
         cloneAuthChallenge={cloneAuthChallenge}
+        cloneAuthTarget={cloneAuthTarget}
         cloneAuthError={cloneAuthError}
         cloneAuthOpen={cloneAuthOpen}
         cloneAuthSaving={cloneAuthSaving}

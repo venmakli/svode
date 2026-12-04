@@ -63,7 +63,7 @@ operations! {
         }
 }
 
-pub trait SpaceHost: PageHost + Sync {
+pub trait SpaceHost: PageHost + crate::git::operations_host::GitOperationHost + Sync {
     fn space_git_runtime(&self) -> &GitRuntime;
     fn clone_progress(&self, id: Option<&str>, project: &str) -> Result<Option<Stream>, AppError>;
     fn download_materialized_space(
@@ -577,7 +577,19 @@ impl<T: SpaceHost> SpaceOperations for T {
         let git = host
             .git()
             .ok_or_else(|| AppError::General("Git service unavailable".into()))?;
-        ops::validate_clone_url(&url)?;
+        if !crate::project_provisioning::valid_clone_url(&url) {
+            return Err(AppError::General("Invalid repository URL".into()));
+        }
+        ops::validate_clone_url(&url)
+            .map_err(|_| AppError::General("Invalid repository URL".into()))?;
+        let credential_target = crate::git::credentials::child_clone_target(
+            &project_path,
+            &target_path,
+            &git_type,
+            &url,
+        )?;
+        git.credentials()
+            .clear_clone(self.git_credential_consumer(), &credential_target);
         let project_dir = PathBuf::from(&project_path);
         let target = project_probe_path(&project_path, &target_path)?;
         let target_folder = repo_relative_from_base(&project_dir, &target, RootMode::Reject)?;
@@ -595,14 +607,19 @@ impl<T: SpaceHost> SpaceOperations for T {
             let child_guard = child_lock.lock().await;
             let lock = state.get_lock(&project_dir).await;
             let _guard = lock.lock().await;
-            crate::git::clone::submodule_add_with_progress(
+            let result = crate::git::clone::submodule_add_with_progress(
                 &cli,
                 progress.as_ref(),
                 &project_dir,
                 &url,
                 &space_folder,
             )
-            .await?;
+            .await;
+            if matches!(&result, Err(AppError::GitAuthRequired(_))) {
+                git.credentials()
+                    .clone_refused(self.git_credential_consumer(), credential_target.clone());
+            }
+            result?;
             state.record_pending_system(
                 &project_dir,
                 &project_dir,
@@ -640,7 +657,14 @@ impl<T: SpaceHost> SpaceOperations for T {
             let cli = state.require_cli()?;
             let lock = state.get_lock(&target).await;
             let _guard = lock.lock().await;
-            crate::git::clone::clone_with_progress(&cli, progress.as_ref(), &url, &target).await?;
+            let result =
+                crate::git::clone::clone_with_progress(&cli, progress.as_ref(), &url, &target)
+                    .await;
+            if matches!(&result, Err(AppError::GitAuthRequired(_))) {
+                git.credentials()
+                    .clone_refused(self.git_credential_consumer(), credential_target);
+            }
+            result?;
             ops::add_independent_gitignore(&project_dir, &space_folder)?;
             state.record_pending_system(&project_dir, &project_dir, &[".gitignore".into()]);
             drop(_guard);
