@@ -1,5 +1,7 @@
 //! Execution of catalog tools against a host.
 
+use std::{future::Future, pin::Pin};
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -68,6 +70,14 @@ pub async fn call_tool(
     }
 }
 
+/// Allocate only the selected large operation, outside the dispatcher's poll
+/// frame. Boxing an already constructed future in a match arm can still reserve
+/// all the inactive arms' construction temporaries in that frame.
+#[inline(never)]
+fn selected<F: Future>(create: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(create())
+}
+
 async fn call(
     host: &impl ToolHost,
     target: Option<&RequestTarget>,
@@ -114,7 +124,8 @@ async fn call(
         }
         "write_page" => {
             let args = decode(args)?;
-            pages::write_page(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::write_page(host, target, args)).await
         }
         "create_page" => {
             let args = decode(args)?;
@@ -122,35 +133,43 @@ async fn call(
         }
         "update_page_metadata" => {
             let args = decode(args)?;
-            pages::update_page_metadata(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::update_page_metadata(host, target, args)).await
         }
         "write_space_readme" => {
             let args = decode(args)?;
-            pages::write_space_readme(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::write_space_readme(host, target, args)).await
         }
         "update_space_metadata" => {
             let args = decode(args)?;
-            pages::update_space_metadata(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::update_space_metadata(host, target, args)).await
         }
         "write_collection_readme" => {
             let args = decode(args)?;
-            pages::write_collection_readme(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::write_collection_readme(host, target, args)).await
         }
         "update_collection_metadata" => {
             let args = decode(args)?;
-            pages::update_collection_metadata(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::update_collection_metadata(host, target, args)).await
         }
         "update_collection_item_fields" => {
             let args = decode(args)?;
-            pages::update_collection_item_fields(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::update_collection_item_fields(host, target, args)).await
         }
         "update_collection_item_body" => {
             let args = decode(args)?;
-            pages::update_collection_item_body(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::update_collection_item_body(host, target, args)).await
         }
         "update_collection_item_metadata" => {
             let args = decode(args)?;
-            pages::update_collection_item_metadata(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| pages::update_collection_item_metadata(host, target, args)).await
         }
         "get_git_status" => {
             let args = decode(args)?;
@@ -166,7 +185,8 @@ async fn call(
         }
         "create_collection_template" => {
             let args = decode(args)?;
-            collections::create_collection_template(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| collections::create_collection_template(host, target, args)).await
         }
         "query_collection_items" => {
             let args = decode(args)?;
@@ -186,27 +206,33 @@ async fn call(
         }
         "add_collection_column" => {
             let args = decode(args)?;
-            collections::add_collection_column(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| collections::add_collection_column(host, target, args)).await
         }
         "update_collection_column" => {
             let args = decode(args)?;
-            collections::update_collection_column(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| collections::update_collection_column(host, target, args)).await
         }
         "delete_collection_column" => {
             let args = decode(args)?;
-            collections::delete_collection_column(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| collections::delete_collection_column(host, target, args)).await
         }
         "add_collection_view" => {
             let args = decode(args)?;
-            collections::add_collection_view(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| collections::add_collection_view(host, target, args)).await
         }
         "update_collection_view" => {
             let args = decode(args)?;
-            collections::update_collection_view(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| collections::update_collection_view(host, target, args)).await
         }
         "delete_collection_view" => {
             let args = decode(args)?;
-            collections::delete_collection_view(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| collections::delete_collection_view(host, target, args)).await
         }
         "search_pages" => {
             let args = decode(args)?;
@@ -238,54 +264,62 @@ async fn call(
         }
         "convert_to_collection" => {
             let args = decode(args)?;
-            structure::convert_to_collection(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::convert_to_collection(host, target, args)).await
         }
         "convert_page_to_leaf" => {
             let args = decode(args)?;
-            structure::convert_page_to_leaf(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::convert_page_to_leaf(host, target, args)).await
         }
         "delete_page" => {
             let args = decode(args)?;
-            structure::delete_page(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::delete_page(host, target, args)).await
         }
         "delete_collection_item" => {
             let args = decode(args)?;
-            structure::delete_collection_item(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::delete_collection_item(host, target, args)).await
         }
         "delete_collection" => {
             let args = decode(args)?;
-            structure::delete_collection(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::delete_collection(host, target, args)).await
         }
         "rename_content" => {
             let args = decode(args)?;
-            structure::rename_content(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::rename_content(host, target, args)).await
         }
         "move_content" => {
             let args = decode(args)?;
-            structure::move_content(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::move_content(host, target, args)).await
         }
         "reorder_content" => {
             let args = decode(args)?;
-            structure::reorder_content(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::reorder_content(host, target, args)).await
         }
         "create_space" => {
             let args = decode(args)?;
-            // Boxed: the creation future is large, and inlined it would grow
-            // the future of every tool call.
-            Box::pin(creation::create_space(host, require(target)?, args)).await
+            let target = require(target)?;
+            selected(|| creation::create_space(host, target, args)).await
         }
         "create_project" => {
             let args = decode(args)?;
-            // Boxed like `create_space`.
-            Box::pin(creation::create_project(host, target, args)).await
+            selected(|| creation::create_project(host, target, args)).await
         }
         "reorder_spaces" => {
             let args = decode(args)?;
-            structure::reorder_spaces(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| structure::reorder_spaces(host, target, args)).await
         }
         "import_asset" => {
             let args = decode(args)?;
-            import::import_asset(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| import::import_asset(host, target, args)).await
         }
         "list_routines" => {
             let args = decode(args)?;
@@ -309,7 +343,8 @@ async fn call(
         }
         "run_routine" => {
             let args = decode(args)?;
-            routines::run_routine(host, require(target)?, args).await
+            let target = require(target)?;
+            selected(|| routines::run_routine(host, target, args)).await
         }
         "get_app_status" => {
             let args = decode(args)?;
@@ -332,4 +367,18 @@ fn require(target: Option<&RequestTarget>) -> Result<&RequestTarget, ToolError> 
 
 pub fn decode<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, ToolError> {
     serde_json::from_value(value).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standalone::StandaloneHost;
+
+    #[test]
+    fn shared_dispatch_future_stays_bounded_for_every_tool() {
+        let host = StandaloneHost::new("test");
+        let future = call_tool(&host, None, "get_svode_guide", Value::Null);
+        let size = std::mem::size_of_val(&future);
+        assert!(size <= 16 * 1024, "tool dispatch future size: {size} bytes");
+    }
 }

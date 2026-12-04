@@ -1790,12 +1790,27 @@ const INVENTORY: &[(&str, &str, Guard)] = {
         ("attachments/format.rs", "classify_binary_extension", PURE),
         ("attachments/format.rs", "mime_for", PURE),
         ("attachments/import.rs", "inspect_import_source", READ),
-        ("attachments/import.rs", "plan_managed_import", Direct),
+        (
+            "attachments/import.rs",
+            "resolve_managed_import_destination",
+            Direct,
+        ),
+        (
+            "attachments/import.rs",
+            "plan_managed_import",
+            Via("resolve_managed_import_destination"),
+        ),
         (
             "attachments/import.rs",
             "execute_managed_import",
+            Via("execute_managed_import_cancellable"),
+        ),
+        (
+            "attachments/import.rs",
+            "execute_managed_import_cancellable",
             Via("plan_managed_import"),
         ),
+        ("attachments/import.rs", "validate_import_file_name", PURE),
         ("page/changes.rs", "field_changes", PURE),
         ("page/changes.rs", "section_changes", PURE),
         ("page/create.rs", "create", Via("create_with_source_names")),
@@ -2182,10 +2197,12 @@ fn operation_name(file: &str, name: &str) -> &'static str {
         "collections/engine/mutations.rs" | "collections/engine/templates.rs" => "engine",
         other => panic!("no operation name for {other}"),
     };
-    // `execute_managed_import` re-plans with `plan_managed_import`, which
-    // the behavior test runs; the store wrappers run as their own names.
+    // The import executors re-plan through the guarded destination resolver;
+    // the behavior test runs that same plan before any publication.
     let name = match name {
-        "execute_managed_import" => "plan_managed_import",
+        "resolve_managed_import_destination"
+        | "execute_managed_import"
+        | "execute_managed_import_cancellable" => "plan_managed_import",
         name => name,
     };
     Box::leak(format!("{module}::{name}").into_boxed_str())
