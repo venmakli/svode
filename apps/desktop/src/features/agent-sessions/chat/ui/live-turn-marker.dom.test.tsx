@@ -252,6 +252,50 @@ if (process.env.SVODE_LIVE_TURN_MARKER_DOM !== "1") {
     }
   });
 
+  test("a completed turn loses its marker even when WebView frames are paused", async () => {
+    try {
+      const sent = [
+        ...firstTurn,
+        item("u2", "t2", { kind: "user_message", segments: [] }, "Go"),
+      ];
+      await render(snapshot(sent, "running"));
+      expect(marker()).not.toBeNull();
+
+      // A backgrounded native WebView may not deliver animation frames.
+      const requestFrame = window.requestAnimationFrame;
+      const cancelFrame = window.cancelAnimationFrame;
+      window.requestAnimationFrame = () => 99;
+      window.cancelAnimationFrame = () => {};
+      restore.push(() => {
+        window.requestAnimationFrame = requestFrame;
+        window.cancelAnimationFrame = cancelFrame;
+      });
+      const done = [
+        ...sent,
+        item("m2", "t2", { kind: "agent_message", media: [] }, "Done"),
+        item("o2", "t2", {
+          kind: "turn_outcome",
+          reason: "end_turn",
+          durationMs: 10,
+        }),
+      ];
+      await act(async () => {
+        rootOf().render(
+          <TooltipProvider>
+            <ChatTimeline session={key} snapshot={snapshot(done, "none")} />
+          </TooltipProvider>,
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      });
+      expect(Boolean(marker())).toBe(false);
+      expect(ended()).toBe(m.sessions_chat_live_ended());
+    } finally {
+      await unmount();
+    }
+  });
+
   test("a failed or interrupted turn takes the marker away", async () => {
     try {
       const sent = [

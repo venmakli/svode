@@ -36,8 +36,15 @@ export function useLiveEdgeMarker(
   useEffect(() => {
     if (started || !held) return;
     // A frame later: after the scroller saw the turn's rows change.
-    const frame = window.requestAnimationFrame(() => setHeld(null));
-    return () => window.cancelAnimationFrame(frame);
+    // A backgrounded WebView can stop delivering frames altogether. Do
+    // not keep showing an active turn when its snapshot is already done.
+    const clearMarker = () => setHeld(null);
+    const frame = window.requestAnimationFrame(clearMarker);
+    const fallback = window.setTimeout(clearMarker, 250);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(fallback);
+    };
   }, [held, started]);
 
   if (started && caption !== null) return { turnId, caption };
