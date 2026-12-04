@@ -19,6 +19,41 @@ export function TerminalPane({ tab, active, panelOpen }: TerminalPaneProps) {
   const focusRequest = useTerminalStore((state) =>
     state.focusRequest?.tabId === tab.id ? state.focusRequest.seq : 0,
   );
+  return (
+    <AddressedTerminalPane
+      tab={tab}
+      active={active}
+      panelOpen={panelOpen}
+      focusRequest={focusRequest}
+      onRetry={() => retry(tab.id)}
+      onClose={() => closeTab(tab.id)}
+      onTakeover={() =>
+        tab.ptyId ? takePanelControl(tab.ptyId) : Promise.resolve()
+      }
+    />
+  );
+}
+
+export function AddressedTerminalPane({
+  tab,
+  active,
+  panelOpen,
+  focusRequest,
+  autoFocus,
+  className,
+  containerClassName,
+  onRetry,
+  onClose,
+  onTakeover,
+}: TerminalPaneProps & {
+  focusRequest?: number;
+  autoFocus?: boolean;
+  className?: string;
+  containerClassName?: string;
+  onRetry(): Promise<unknown>;
+  onClose(): Promise<unknown>;
+  onTakeover(): Promise<unknown>;
+}) {
   const {
     containerRef,
     terminalVisible,
@@ -30,6 +65,8 @@ export function TerminalPane({ tab, active, panelOpen }: TerminalPaneProps) {
     active,
     panelOpen,
     focusRequest,
+    autoFocus,
+    requiresAttachment: true,
   });
 
   const connected = connection?.phase === "connected";
@@ -46,7 +83,9 @@ export function TerminalPane({ tab, active, panelOpen }: TerminalPaneProps) {
       connection.error ||
       tab.error);
   return (
-    <div className={cn("absolute inset-0", active ? "block" : "hidden")}>
+    <div
+      className={cn("absolute inset-0", active ? "block" : "hidden", className)}
+    >
       {terminalVisible ? (
         <div
           className="relative flex h-full flex-col overflow-hidden"
@@ -78,7 +117,7 @@ export function TerminalPane({ tab, active, panelOpen }: TerminalPaneProps) {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => void retry(tab.id)}
+                  onClick={() => void onRetry()}
                 >
                   {m.terminal_retry_attachment()}
                 </Button>
@@ -88,7 +127,7 @@ export function TerminalPane({ tab, active, panelOpen }: TerminalPaneProps) {
                   size="sm"
                   variant="outline"
                   disabled={connection.takingOver}
-                  onClick={() => void takePanelControl(tab.ptyId!)}
+                  onClick={() => void onTakeover()}
                 >
                   {connection.takingOver
                     ? m.terminal_control_pending()
@@ -99,7 +138,10 @@ export function TerminalPane({ tab, active, panelOpen }: TerminalPaneProps) {
           )}
           <div
             ref={containerRef}
-            className="min-h-0 flex-1 overflow-hidden px-2 py-1"
+            className={cn(
+              "min-h-0 flex-1 overflow-hidden px-2 py-1",
+              containerClassName,
+            )}
           />
           {(tab.status === "exited" || connection?.phase === "exited") && (
             <div className="pointer-events-none absolute right-3 bottom-2 rounded-md border bg-background/90 px-2 py-1 text-xs text-muted-foreground shadow-sm">
@@ -118,19 +160,11 @@ export function TerminalPane({ tab, active, panelOpen }: TerminalPaneProps) {
                 : tab.error || m.terminal_spawn_error()}
           </div>
           {retryable && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void retry(tab.id)}
-            >
+            <Button variant="outline" size="sm" onClick={() => void onRetry()}>
               {m.terminal_retry_attachment()}
             </Button>
           )}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void closeTab(tab.id)}
-          >
+          <Button variant="outline" size="sm" onClick={() => void onClose()}>
             {m.terminal_close_tab()}
           </Button>
         </div>

@@ -2,7 +2,6 @@ mod actors;
 mod agent_actors;
 mod agent_context;
 mod agent_runtime;
-mod agent_sessions;
 mod agent_setup;
 mod app_windows;
 mod apps;
@@ -279,16 +278,13 @@ pub fn run() {
             commands::project_openers::list_artifact_apps,
             commands::project_openers::open_artifact_in_app,
             commands::project_openers::open_artifact_in_tool,
-            agent_sessions::commands::agent_sessions_reenter,
             agent_setup::commands::agent_setup_sign_in,
             storage::commands::read_file_for_upload,
             storage::commands::open_asset_external,
-            terminal::commands::managed_terminal_spawn,
             terminal::commands::managed_terminal_resize,
             terminal::commands::managed_terminal_kill,
             terminal::commands::managed_terminal_prepare_paths,
             terminal::commands::managed_terminal_prepare_resource_paths,
-            terminal::commands::terminal_register_agent_session,
             native_file_drop::native_file_drop_paths,
             native_file_drop::materialize_file_drop,
             native_file_drop::materialize_native_file_drop_paths,

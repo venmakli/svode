@@ -28,7 +28,10 @@ import type { ScopeMark } from "../../lib";
 import { signInAgent, type AgentSessionKeyDto } from "../api/chat";
 import type { ComposerFocusRequest } from "../hooks/use-composer-focus";
 import { useSessionOpening } from "../hooks/use-session-opening";
-import type { ChatSessionState, ChatUnavailableReason } from "../model/interface";
+import type {
+  ChatSessionState,
+  ChatUnavailableReason,
+} from "../model/interface";
 import { AgentRecovery } from "./agent-recovery";
 import { ChatDropSurface } from "./chat-drop-surface";
 import { SessionChat } from "./session-chat";
@@ -91,7 +94,10 @@ export function OpenedSessionChat({
   ) {
     setLapsed(focusRequest);
   }
-  const openInTerminal = canOpenInTerminal && !runtime.remote ? () => onOpenInTerminal(null) : null;
+  const openInTerminal =
+    canOpenInTerminal && runtime.terminalsSupported
+      ? () => onOpenInTerminal(null)
+      : null;
   useEffect(() => {
     if (state.state === "unavailable") {
       onChatUnavailable({ kind: "agent_unavailable", reason: state.reason });
@@ -127,8 +133,12 @@ export function OpenedSessionChat({
   }
   if (!runtime.available && !runtime.pending) {
     return (
-      <OpeningState icon={<AlertCircle />} title={m.sessions_chat_unavailable()}
-        description={sessionRuntimeMessage(runtime)} children={null} />
+      <OpeningState
+        icon={<AlertCircle />}
+        title={m.sessions_chat_unavailable()}
+        description={sessionRuntimeMessage(runtime)}
+        children={null}
+      />
     );
   }
   if (state.state === "opening" || runtime.pending) {
@@ -148,17 +158,18 @@ export function OpenedSessionChat({
     );
   }
 
-  const startSignIn = !runtime.remote && !agent.startsWith(CUSTOM_PREFIX)
-    ? () => {
-        void signInAgent(agent)
-          .then((terminal) => setSignIn(terminal.ptyId))
-          .catch((error: unknown) => {
-            toast.error(m.sessions_chat_sign_in_failed(), {
-              description: getNativeErrorMessage(error),
+  const startSignIn =
+    !runtime.remote && !agent.startsWith(CUSTOM_PREFIX)
+      ? () => {
+          void signInAgent(agent)
+            .then((terminal) => setSignIn(terminal.ptyId))
+            .catch((error: unknown) => {
+              toast.error(m.sessions_chat_sign_in_failed(), {
+                description: getNativeErrorMessage(error),
+              });
             });
-          });
-      }
-    : null;
+        }
+      : null;
 
   let body: ReactNode;
   switch (state.state) {
@@ -173,7 +184,11 @@ export function OpenedSessionChat({
               : m.sessions_chat_load_history_description()
           }
         >
-          <Button size="sm" disabled={opening.attaching || !runtime.available} onClick={opening.loadHistory}>
+          <Button
+            size="sm"
+            disabled={opening.attaching || !runtime.available}
+            onClick={opening.loadHistory}
+          >
             <History data-icon="inline-start" />
             {opening.attaching
               ? m.sessions_chat_history_loading()
@@ -209,10 +224,12 @@ export function OpenedSessionChat({
           title={m.sessions_chat_terminal_writer_title()}
           description={m.sessions_chat_terminal_writer_description()}
         >
-          {!runtime.remote && <Button size="sm" onClick={onShowTerminal}>
-            <SquareTerminal data-icon="inline-start" />
-            {m.sessions_chat_show_terminal()}
-          </Button>}
+          {runtime.terminalsSupported && (
+            <Button size="sm" onClick={onShowTerminal}>
+              <SquareTerminal data-icon="inline-start" />
+              {m.sessions_chat_show_terminal()}
+            </Button>
+          )}
         </OpeningState>
       );
       break;
@@ -222,7 +239,10 @@ export function OpenedSessionChat({
       return null;
     case "auth_required":
       body = (
-        <OpeningState icon={<AlertCircle />} title={m.sessions_chat_agent_unavailable_title()}>
+        <OpeningState
+          icon={<AlertCircle />}
+          title={m.sessions_chat_agent_unavailable_title()}
+        >
           <AgentRecovery
             readiness={{
               state: "checked",
@@ -245,7 +265,12 @@ export function OpenedSessionChat({
           title={m.sessions_chat_open_failed_title()}
           description={state.message}
         >
-          <Button size="sm" variant="outline" disabled={!runtime.available} onClick={opening.retry}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!runtime.available}
+            onClick={opening.retry}
+          >
             <RotateCw data-icon="inline-start" />
             {m.sessions_chat_agent_retry()}
           </Button>
@@ -308,7 +333,9 @@ function OpeningState({
         <EmptyMedia variant="icon">{icon}</EmptyMedia>
         <EmptyTitle>{title}</EmptyTitle>
         {description && (
-          <EmptyDescription className="break-words">{description}</EmptyDescription>
+          <EmptyDescription className="break-words">
+            {description}
+          </EmptyDescription>
         )}
       </EmptyHeader>
       <EmptyContent className="flex-row flex-wrap justify-center">

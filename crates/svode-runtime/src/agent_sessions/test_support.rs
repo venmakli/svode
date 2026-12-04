@@ -10,7 +10,9 @@ use svode_core::agent_adapters::AgentAdapterKind;
 use super::terminal_evidence::AgentTerminalSurface;
 use super::{AgentSessionCatalog, CatalogTerminals, chat, terminal_sessions};
 
-pub use super::native_status::hermes::fixture::{session as hermes_session, store as hermes_store};
+pub use super::native_status::hermes::fixture::{
+    execute as hermes_execute, session as hermes_session, store as hermes_store,
+};
 
 pub fn local_catalog(home: PathBuf) -> AgentSessionCatalog {
     AgentSessionCatalog::with_home(home)

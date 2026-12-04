@@ -1,6 +1,6 @@
 mod attachment;
 pub use attachment::{PanelSubscription, TerminalClient};
-mod operations;
+pub(crate) mod operations;
 pub use operations::{
     Operation, TerminalOperations, TerminalPlacement, open_terminal_subscription,
 };
@@ -52,7 +52,7 @@ const FORCED_STOP_LOCK_WAIT: Duration = Duration::from_millis(100);
 /// again that its terminal is still open.
 const INPUT_WAIT_SLICE: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSession {
     pub pty_id: String,
@@ -109,8 +109,8 @@ pub enum TerminalEvent {
 
 type PanelRegistry = Arc<Mutex<HashMap<String, PanelEntry>>>;
 
-/// Generic panel terminals only. A private sign-in or a managed session
-/// opened outside the panel must not become a generic panel tab.
+/// Addressed panel and Agent Sessions terminals share one attachment/tail
+/// owner. Private sign-in remains outside this registry until 3.9e.2.
 struct PanelEntry {
     owner: PanelOwner,
     created_at: String,
@@ -149,6 +149,13 @@ impl TerminalProject {
         })
     }
 
+    pub(crate) fn project_id(&self) -> &str {
+        &self.address.project_id
+    }
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn validate(&self) -> Result<(), AppError> {
         let current = Self::resolve(
             &self.config,
@@ -168,9 +175,18 @@ struct PanelOwner {
     project: TerminalProject,
     space_id: Option<String>,
     name: String,
+    kind: TerminalViewKind,
+    attempt_id: Option<Uuid>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalViewKind {
+    Panel,
+    PendingSession,
+    Resume,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelTerminal {
     #[serde(flatten)]
@@ -181,6 +197,10 @@ pub struct PanelTerminal {
     pub name: String,
     pub created_at: String,
     pub live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<Uuid>,
+    #[serde(default)]
+    pub session_bound: bool,
 }
 
 /// Each record is one complete decoded output chunk. Positions order this
@@ -444,6 +464,7 @@ pub struct TerminalManager {
     writer_claims: WriterClaims,
     panels: PanelRegistry,
     retiring: Arc<Mutex<HashSet<String>>>,
+    reentry: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub struct TerminalRetirement {
@@ -466,6 +487,7 @@ impl TerminalManager {
             writer_claims: Arc::new(Mutex::new(HashMap::new())),
             panels: Default::default(),
             retiring: Default::default(),
+            reentry: Default::default(),
         }
     }
 
@@ -499,6 +521,8 @@ impl TerminalManager {
                 project: project.clone(),
                 space_id,
                 name,
+                kind: TerminalViewKind::Panel,
+                attempt_id: None,
             }),
             work,
         )?;
@@ -530,12 +554,21 @@ impl TerminalManager {
         &self,
         project: &TerminalProject,
     ) -> Result<Vec<PanelTerminal>, AppError> {
+        self.addressed_list(project, TerminalViewKind::Panel)
+    }
+
+    fn addressed_list(
+        &self,
+        project: &TerminalProject,
+        kind: TerminalViewKind,
+    ) -> Result<Vec<PanelTerminal>, AppError> {
         let sessions = self.sessions.lock().unwrap();
         let panels = self.panels.lock().unwrap();
+        let surfaces = self.agent_surfaces.lock().unwrap();
         let mut list = panels
             .iter()
             .filter_map(|(id, entry)| {
-                if &entry.owner.project != project {
+                if &entry.owner.project != project || entry.owner.kind != kind {
                     return None;
                 }
                 let live = sessions.get(id).map(|process| &process.session);
@@ -548,6 +581,8 @@ impl TerminalManager {
                     name: entry.owner.name.clone(),
                     created_at: entry.created_at.clone(),
                     live: live.is_some(),
+                    attempt_id: entry.owner.attempt_id,
+                    session_bound: surfaces.contains_key(id),
                 })
             })
             .collect::<Vec<_>>();
@@ -555,7 +590,94 @@ impl TerminalManager {
         Ok(list)
     }
 
-    pub fn is_panel(&self, pty_id: &str) -> bool {
+    pub(crate) fn pending_sessions(
+        &self,
+        project: &TerminalProject,
+    ) -> Result<Vec<PanelTerminal>, AppError> {
+        self.addressed_list(project, TerminalViewKind::PendingSession)
+    }
+
+    pub(crate) fn pending_attempt(
+        &self,
+        project: &TerminalProject,
+        space_path: &str,
+        title: &str,
+        attempt_id: Uuid,
+    ) -> Result<Option<PanelTerminal>, AppError> {
+        let (space, space_id) = resolve_terminal_space(&project.root, space_path)?;
+        let found = self
+            .pending_sessions(project)?
+            .into_iter()
+            .find(|item| item.attempt_id == Some(attempt_id));
+        if let Some(item) = &found {
+            if item.name != title
+                || item.space_id != space_id
+                || item.session.cwd != system_path::user_facing_path(&space)
+            {
+                return Err(AppError::PathNotAccessible(space_path.into()));
+            }
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn terminal_for_registration(
+        &self,
+        project: &TerminalProject,
+        pty_id: &str,
+    ) -> Result<(PanelTerminal, bool), AppError> {
+        for kind in [TerminalViewKind::Panel, TerminalViewKind::PendingSession] {
+            if let Some(terminal) = self
+                .addressed_list(project, kind)?
+                .into_iter()
+                .find(|item| item.live && item.session.pty_id == pty_id)
+            {
+                return Ok((terminal, kind == TerminalViewKind::Panel));
+            }
+        }
+        Err(session_not_found(pty_id))
+    }
+
+    pub(crate) async fn lock_reentry(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reentry.lock().await
+    }
+
+    pub(crate) fn spawn_pending_session(
+        &self,
+        host: TerminalHost,
+        project: TerminalProject,
+        space_path: String,
+        title: String,
+        attempt_id: Uuid,
+        cols: u16,
+        rows: u16,
+        claim: Option<TurnHold>,
+        work: Option<WorkLease>,
+    ) -> Result<PanelTerminal, AppError> {
+        let (space, space_id) = resolve_terminal_space(&project.root, &space_path)?;
+        let session = self.spawn_with_mcp_context(
+            host,
+            system_path::user_facing_path(&space),
+            Some(system_path::user_facing_path(&project.root)),
+            None,
+            cols,
+            rows,
+            claim,
+            Some(PanelOwner {
+                project: project.clone(),
+                space_id,
+                name: title,
+                kind: TerminalViewKind::PendingSession,
+                attempt_id: Some(attempt_id),
+            }),
+            work,
+        )?;
+        self.pending_sessions(&project)?
+            .into_iter()
+            .find(|item| item.session.pty_id == session.pty_id)
+            .ok_or_else(|| session_not_found(&session.pty_id))
+    }
+
+    pub fn is_addressed(&self, pty_id: &str) -> bool {
         self.panels.lock().unwrap().contains_key(pty_id)
     }
 
@@ -770,49 +892,115 @@ impl TerminalManager {
         Ok(session)
     }
 
-    /// Starts the agent CLI in a managed PTY that holds `writer_claim`,
-    /// taken by the caller before the start.
-    pub fn spawn_agent_shell_session(
+    /// Prepare the exact managed resume PTY. The accepted Git turn is bound
+    /// before `start_agent_command` delivers the command to the shell.
+    pub(crate) fn spawn_agent_shell_session(
         &self,
         host: TerminalHost,
-        spawn: AgentTerminalSpawn,
+        project: TerminalProject,
+        spawn: &AgentTerminalSpawn,
         writer_claim: WriterClaim,
         project_claim: Option<TurnHold>,
+        work: Option<WorkLease>,
     ) -> Result<TerminalSession, AppError> {
+        let cwd = Path::new(&spawn.cwd).canonicalize()?;
+        if !cwd.starts_with(&project.root) {
+            return Err(AppError::PathNotAccessible(spawn.cwd.clone()));
+        }
+        // The historic cwd can fall back to the ready project. Address the
+        // actual resolved cwd's registered Space, not the stale label.
+        let scope = svode_core::page::ready_child_space_for_directory(&project.root, &cwd)
+            .map(|(_, path)| path)
+            .unwrap_or_else(|| project.root.clone());
+        let (_, space_id) =
+            resolve_terminal_space(&project.root, &system_path::user_facing_path(&scope))?;
         let session = self.spawn_with_mcp_context(
             host,
             spawn.cwd.clone(),
-            spawn.mcp_project_path.clone(),
+            Some(system_path::user_facing_path(&project.root)),
             Some(writer_claim),
             DEFAULT_AGENT_TERMINAL_COLS,
             DEFAULT_AGENT_TERMINAL_ROWS,
             project_claim,
-            None,
-            None,
+            Some(PanelOwner {
+                project,
+                space_id,
+                name: spawn.title.clone().unwrap_or_else(|| "Session".into()),
+                kind: TerminalViewKind::Resume,
+                attempt_id: None,
+            }),
+            work,
         )?;
-        let surface = agent_surface_from_spawn(
-            session.pty_id.clone(),
-            session.cwd.clone(),
-            spawn.clone(),
-            now_rfc3339(),
-        );
-
-        if let Err(error) = self.register_agent_surface(surface) {
-            let _ = self.kill(&session.pty_id);
-            return Err(error);
-        }
-
-        if let Err(error) = self.write(
-            &session.pty_id,
-            &agent_initial_shell_input(&spawn.command.program, &spawn.command.args),
-        ) {
-            let _ = self.kill(&session.pty_id);
-            return Err(error);
-        }
-
         Ok(session)
     }
 
+    pub(crate) fn start_agent_command(
+        &self,
+        session: TerminalSession,
+        spawn: AgentTerminalSpawn,
+    ) -> Result<(), AppError> {
+        let surface = agent_surface_from_spawn(
+            session.pty_id.clone(),
+            session.cwd,
+            spawn.clone(),
+            now_rfc3339(),
+        );
+        self.register_agent_surface(surface)?;
+        self.write(
+            &session.pty_id,
+            &agent_initial_shell_input(&spawn.command.program, &spawn.command.args),
+        )
+    }
+
+    pub(crate) fn register_addressed_session(
+        &self,
+        project: &TerminalProject,
+        pty_id: &str,
+        session: &crate::agent_sessions::catalog::AgentSession,
+    ) -> Result<(), AppError> {
+        self.require_panel(project, pty_id)?;
+        let sessions = self.sessions.lock().unwrap();
+        let process = sessions
+            .get(pty_id)
+            .ok_or_else(|| session_not_found(pty_id))?;
+        let mut surfaces = self.agent_surfaces.lock().unwrap();
+        if let Some(surface) = surfaces.get(pty_id) {
+            return if session.is_addressed_by(&surface.agent_session_id)
+                || (surface.source == session.source
+                    && surface.source_session_id == session.source_session_id)
+            {
+                Ok(())
+            } else {
+                Err(AppError::General(
+                    "Terminal follows a different agent session".into(),
+                ))
+            };
+        }
+        let panels = self.panels.lock().unwrap();
+        let entry = panels
+            .get(pty_id)
+            .filter(|entry| {
+                &entry.owner.project == project && entry.owner.kind != TerminalViewKind::Resume
+            })
+            .ok_or_else(|| session_not_found(pty_id))?;
+        self.hold_existing_session_writer(pty_id, &session.source, &session.source_session_id)?;
+        surfaces.insert(
+            pty_id.into(),
+            agent_surface_from_existing_session(
+                pty_id.into(),
+                session.id.clone(),
+                Some(session.title.clone()),
+                session.source.clone(),
+                session.source_session_id.clone(),
+                process.mcp_project_path.clone(),
+                process.session.cwd.clone(),
+                entry.created_at.clone(),
+            ),
+        );
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn register_existing_agent_session(
         &self,
         pty_id: String,
@@ -1181,6 +1369,26 @@ impl TerminalManager {
         Ok(())
     }
 
+    pub(crate) fn owns_session_surface(
+        &self,
+        pty_id: &str,
+        session: &crate::agent_sessions::catalog::AgentSession,
+    ) -> bool {
+        let Some(runtime) = session.runtime.as_ref() else {
+            return false;
+        };
+        self.agent_surfaces
+            .lock()
+            .unwrap()
+            .get(pty_id)
+            .is_some_and(|surface| {
+                runtime.live == surface.live
+                    && surface.source == session.source
+                    && (session.is_addressed_by(&surface.agent_session_id)
+                        || session.source_session_id == surface.source_session_id)
+            })
+    }
+
     pub fn list_agent_surfaces(&self) -> Result<Vec<AgentTerminalSurface>, AppError> {
         let surfaces = self
             .agent_surfaces
@@ -1528,14 +1736,8 @@ fn spawn_reader_loop(
             finish_reader_surface(&agent_surfaces, &pty_id);
             release_writer(&writer_claims, &pty_id);
             (host.finished)(&pty_id, project_claim);
-            // A shell tab linked to a managed session still has the
-            // local catalogue compatibility observer (until managed
-            // consumers move to the common stream). Generic panel views
-            // never read this event.
-            let linked = agent_surfaces
-                .lock()
-                .is_ok_and(|surfaces| surfaces.contains_key(&pty_id));
-            if !generic || linked {
+            // Only the private sign-in compatibility consumer uses native events.
+            if !generic {
                 (host.deliver)(TerminalEvent::Exit(TerminalExitEvent {
                     pty_id: pty_id.clone(),
                 }));

@@ -67,6 +67,8 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   type AttachmentMessage = import("../api/terminal").TerminalAttachmentMessage;
   const attachments = new Map<string, (message: AttachmentMessage) => void>();
   const ptyResize: string[] = [];
+  const initialTail = new Map<string, string>();
+  const killed: string[] = [];
 
   mock.module("@/features/terminal/api/terminal", () => ({
     openTerminalAttachment: async (
@@ -81,7 +83,7 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
         value: {
           attachmentId: "attachment",
           writer: { name: "This device", grant: "original" },
-          chunks: [{ position: 1, data: "\x1b[c" }],
+          chunks: [{ position: 1, data: initialTail.get(ptyId) ?? "\x1b[c" }],
           gap: false,
           live: true,
         },
@@ -100,7 +102,6 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     detachPanelRoute: (ptyId: string) => {
       attachments.delete(ptyId);
     },
-    supportsLocalTerminalBinding: () => true,
     spawnTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
     spawnManagedTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
     writeTerminal: async (ptyId: string, data: string) => {
@@ -109,7 +110,9 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     resizeTerminal: async (ptyId: string) => {
       ptyResize.push(ptyId);
     },
-    killTerminal: async () => {},
+    killTerminal: async (ptyId: string) => {
+      killed.push(ptyId);
+    },
     listTerminals: async () => [],
     prepareTerminalPaths: async () => "",
     prepareTerminalResourcePaths: async () => "",
@@ -123,8 +126,19 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   const { TerminalPane } = await import("./terminal-pane");
   const { restorePanelOutput, stopPanelOutput } =
     await import("../lib/panel-output");
-  const { clearTerminalOutput, publishTerminalOutput } =
+  const { clearTerminalOutput } =
     await import("@/features/terminal/lib/output-bus");
+  // Observe the real xterm parser's completion callback, not a fixed sleep.
+  const { Terminal } = await import("@xterm/xterm");
+  let parsing = 0;
+  const originalWrite = Terminal.prototype.write;
+  Terminal.prototype.write = function (data, callback) {
+    parsing += 1;
+    return originalWrite.call(this, data, () => {
+      parsing -= 1;
+      callback?.();
+    });
+  };
 
   const TERMINAL_REQUESTS = "\x1b[c\x1b[6n\x1b]11;?\x07";
   const DA1_ANSWER = "\x1b[?1;2c";
@@ -132,11 +146,16 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   const inputOf = (ptyId: string) =>
     ptyInput.filter((entry) => entry.ptyId === ptyId).map(({ data }) => data);
 
-  /** Lets xterm parse queued writes, which it does on timers. */
+  /** Wait for actual replay/live parse completion, even under CPU load. */
   async function settle() {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
+    const deadline = Date.now() + 5_000;
+    while (parsing) {
+      if (Date.now() >= deadline)
+        throw new Error("xterm did not parse queued writes");
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
   }
 
   async function mountView(ptyId: string) {
@@ -144,7 +163,13 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     dom.window.document.getElementById("app")!.append(host);
     const root = createRoot(host);
     await act(async () => {
-      root.render(<ManagedTerminalSurface ptyId={ptyId} autoFocus={false} />);
+      root.render(
+        <ManagedTerminalSurface
+          projectPath="/fixture"
+          ptyId={ptyId}
+          autoFocus={false}
+        />,
+      );
     });
     await settle();
     return { host, root };
@@ -179,15 +204,32 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
 
   test("showing a terminal again does not answer replayed requests", async () => {
     const ptyId = "replayed-requests";
-    publishTerminalOutput(ptyId, "agent prompt ");
-    publishTerminalOutput(ptyId, TERMINAL_REQUESTS);
+    initialTail.set(ptyId, "agent prompt " + TERMINAL_REQUESTS);
 
     const view = await mountView(ptyId);
+    // The parser callback can precede the DOM renderer's animation frame.
+    // Wait for painted prompt evidence, not a guessed number of milliseconds.
+    const deadline = Date.now() + 5_000;
+    while (!view.host.textContent?.includes("agent prompt")) {
+      if (Date.now() >= deadline)
+        throw new Error("xterm did not render the replayed prompt");
+      await act(async () => {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve()),
+        );
+      });
+    }
     expect(view.host.textContent?.includes("agent prompt")).toBe(true);
     expect(inputOf(ptyId)).toEqual([]);
 
     // A request the program sends while the terminal is shown is answered.
-    await act(async () => publishTerminalOutput(ptyId, "\x1b[c"));
+    await act(async () =>
+      attachments.get(ptyId)!({
+        kind: "delta",
+        position: 2,
+        value: { type: "output", data: "\x1b[c" },
+      }),
+    );
     await settle();
     expect(inputOf(ptyId)).toEqual([DA1_ANSWER]);
 
@@ -200,13 +242,19 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
 
   test("only the last shown view of a PTY writes its input", async () => {
     const ptyId = "two-views";
-    publishTerminalOutput(ptyId, TERMINAL_REQUESTS);
+    initialTail.set(ptyId, TERMINAL_REQUESTS);
 
     const leaving = await mountView(ptyId);
     const arriving = await mountView(ptyId);
     expect(inputOf(ptyId)).toEqual([]);
 
-    await act(async () => publishTerminalOutput(ptyId, "\x1b[c"));
+    await act(async () =>
+      attachments.get(ptyId)!({
+        kind: "delta",
+        position: 2,
+        value: { type: "output", data: "\x1b[c" },
+      }),
+    );
     await settle();
     expect(inputOf(ptyId)).toEqual([DA1_ANSWER]);
 
@@ -215,10 +263,13 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     expect(inputOf(ptyId)).toEqual([DA1_ANSWER, "b"]);
 
     await unmountView(arriving);
+    expect(attachments.has(ptyId)).toBe(true);
     await typeInto(leaving.host, "c");
     expect(inputOf(ptyId)).toEqual([DA1_ANSWER, "b", "c"]);
 
     await unmountView(leaving);
+    expect(attachments.has(ptyId)).toBe(false);
+    expect(killed).not.toContain(ptyId);
     clearTerminalOutput(ptyId);
   });
 
@@ -303,5 +354,39 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     expect(inputOf(ptyId)).toEqual([DA1_ANSWER, "z"]);
     await unmountView({ host, root });
     stopPanelOutput(ptyId);
+  });
+  test("managed session uses the same remote writer/gap and detaches on unmount", async () => {
+    const ptyId = "managed-remote";
+    const view = await mountView(ptyId);
+    const emit = attachments.get(ptyId)!;
+    await act(async () => emit({ kind: "reconnecting" }));
+    await typeInto(view.host, "a");
+    expect(inputOf(ptyId)).toEqual([]);
+    await act(async () =>
+      emit({
+        kind: "snapshot",
+        position: 2,
+        value: {
+          attachmentId: "remote",
+          writer: { name: "Other device", grant: null },
+          chunks: [{ position: 2, data: TERMINAL_REQUESTS }],
+          gap: true,
+          live: true,
+          channelBacked: true,
+        },
+      }),
+    );
+    await settle();
+    expect(view.host.querySelector('[role="status"]')?.textContent).toContain(
+      "Other device",
+    );
+    await act(async () => view.host.querySelector("button")!.click());
+    await settle();
+    expect(inputOf(ptyId)).toEqual([]);
+    await typeInto(view.host, "b");
+    expect(inputOf(ptyId)).toEqual(["b"]);
+    await unmountView(view);
+    expect(attachments.has(ptyId)).toBe(false);
+    expect(killed).not.toContain(ptyId);
   });
 }

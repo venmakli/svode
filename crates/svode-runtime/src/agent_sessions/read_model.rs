@@ -259,6 +259,8 @@ fn list(
             },
         },
         agent_terminals_without_session: Vec::new(),
+        pending_terminals: Vec::new(),
+        terminal_instance_id: None,
     })
 }
 

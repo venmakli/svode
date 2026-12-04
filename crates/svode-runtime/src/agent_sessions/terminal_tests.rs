@@ -1,6 +1,14 @@
 use std::fs;
 use std::path::Path;
 
+use crate::agent_sessions::catalog::{AgentSession, AgentSessionsListResult};
+use crate::agent_sessions::terminal_evidence::{
+    AgentTerminalSurface, CurrentPtySession, LivePtyProcesses, PtyProcess,
+};
+use crate::agent_sessions::test_support::{
+    chat_liveness, local_catalog, observe_terminals, seed_acp,
+};
+use crate::agent_sessions::{AgentSessionCatalog, CatalogTerminals, native_writer_key};
 use chrono::{DateTime, Duration, Utc};
 use svode_agents::catalog::{ListedSession, SessionList};
 use svode_agents::identity::SessionKey;
@@ -8,17 +16,9 @@ use svode_agents::writer::{
     ExternalLiveness, UnknownLiveness, Writer, WriterClaim, WriterRegistry,
 };
 use svode_core::agent_adapters::AgentAdapterKind;
-use svode_runtime::agent_sessions::catalog::{AgentSession, AgentSessionsListResult};
-use svode_runtime::agent_sessions::terminal_evidence::{
-    AgentTerminalSurface, CurrentPtySession, LivePtyProcesses, PtyProcess,
-};
-use svode_runtime::agent_sessions::test_support::{
-    chat_liveness, local_catalog, observe_terminals, seed_acp,
-};
-use svode_runtime::agent_sessions::{AgentSessionCatalog, CatalogTerminals, native_writer_key};
 
-use crate::AppError;
-use svode_runtime::terminal::TerminalManager;
+use crate::error::AppError;
+use crate::terminal::TerminalManager;
 
 struct CodexInventory<'a> {
     terminals: &'a TerminalManager,

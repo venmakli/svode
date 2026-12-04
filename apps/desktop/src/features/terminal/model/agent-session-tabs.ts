@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { AgentSession } from "@/platform/agent-sessions/agent-sessions-api";
 import type { TerminalTab, TerminalTarget } from "./types";
 
@@ -89,7 +90,8 @@ function sessionMatchesTabCwd(
   tab: TerminalTab,
 ): boolean {
   const sessionCwd = session.resumeCommand?.cwd ?? session.cwd;
-  if (sessionCwd) return samePath(sessionCwd, tab.cwd);
+  if (sessionCwd && !isRemoteCopyKey(sessionCwd))
+    return samePath(sessionCwd, tab.cwd);
 
   if (session.scopeKind !== tab.scope) return false;
   if (session.scopeKind === "space") {

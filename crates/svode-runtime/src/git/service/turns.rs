@@ -19,7 +19,34 @@ use super::versions::repository_of;
 #[derive(Default)]
 pub(super) struct TurnJobs {
     terminal_reports: HashMap<String, TerminalReports>,
+    explicit_terminal_started: HashMap<String, ExplicitTerminalStart>,
     active: Vec<JoinHandle<()>>,
+}
+
+/// Catalogue timestamps have whole-second precision. An old equal-second
+/// idle row cannot prove that the newly delivered command completed.
+struct ExplicitTerminalStart {
+    after: i64,
+    delivered: bool,
+}
+
+impl ExplicitTerminalStart {
+    fn holds(&self, session: &crate::agent_sessions::catalog::AgentSession) -> bool {
+        use svode_agents::status::SessionState;
+        if !session.runtime.as_ref().is_some_and(|rt| rt.live) {
+            return false;
+        }
+        !self.delivered
+            || !matches!(session.status.state, SessionState::Idle { .. })
+            || activity_seconds(&session.last_activity_at)
+                .is_none_or(|activity| activity <= self.after)
+    }
+}
+
+fn activity_seconds(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|date| date.timestamp())
 }
 
 struct TerminalReports {
@@ -200,6 +227,103 @@ impl GitService {
         });
     }
 
+    /// The caller prepared the original Work before opening this shell. Bind
+    /// it before issuing the first CLI command; a known incompatible turn
+    /// must never enter the provider. Later unstructured input is observed
+    /// through the existing late-native path, not the last attached device.
+    pub async fn begin_terminal_resume(
+        &self,
+        cwd: &Path,
+        pty_id: &str,
+        baseline_activity: &str,
+    ) -> Result<(), GitError> {
+        let Some(repo) = repository_of(cwd) else {
+            return Ok(());
+        };
+        let work = VersionWork::current();
+        if VERSION_AUTHORITY_ACTIVE && work.is_none() {
+            return Err(GitError::VersionAuthorConflict);
+        }
+        let key = format!("terminal:{pty_id}");
+        let after = activity_seconds(baseline_activity)
+            .unwrap_or(i64::MIN)
+            .max(chrono::Utc::now().timestamp());
+        self.plan_turns(|jobs| {
+            jobs.explicit_terminal_started.insert(
+                key.clone(),
+                ExplicitTerminalStart {
+                    after,
+                    delivered: false,
+                },
+            );
+        });
+        let result = turns::begin_bound(
+            &self.state.runtime,
+            self,
+            &repo,
+            &key,
+            TurnWrap::Version,
+            self.state.effects.message_language(),
+            work,
+            false,
+        )
+        .await;
+        match result {
+            TurnBegin::First {
+                closed: Some(closed),
+            } => self.settle_version(repo, closed),
+            TurnBegin::Mixed => {
+                self.settle_version(repo, Err(GitError::VersionAuthorConflict));
+                self.observe_terminal_holding(pty_id, None, None);
+                return Err(GitError::VersionAuthorConflict);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn terminal_resume_command_delivered(&self, pty_id: &str) {
+        let key = format!("terminal:{pty_id}");
+        self.plan_turns(|jobs| {
+            if let Some(start) = jobs.explicit_terminal_started.get_mut(&key) {
+                start.delivered = true;
+            }
+        });
+    }
+
+    /// Both placements observe their own catalogue. Only the current physical
+    /// PTY/session binding can report a turn (a stale row after re-bind cannot
+    /// close a different session). Historic/unknown idle cannot end an
+    /// admitted resume, including before its command reaches the shell.
+    pub fn observe_terminal_sessions(
+        &self,
+        terminals: &crate::terminal::TerminalManager,
+        sessions: &[crate::agent_sessions::catalog::AgentSession],
+    ) {
+        for session in sessions {
+            let Some((pty_id, running_dir)) = terminal_turn(session) else {
+                continue;
+            };
+            if !terminals.owns_session_surface(pty_id, session) {
+                continue;
+            }
+            let key = format!("terminal:{pty_id}");
+            let skip = self.plan_turns(|jobs| {
+                let Some(started) = jobs.explicit_terminal_started.get(&key) else {
+                    return false;
+                };
+                if started.holds(session) {
+                    return true;
+                }
+                jobs.explicit_terminal_started.remove(&key);
+                false
+            });
+            if !skip {
+                self.observe_terminal(pty_id, running_dir);
+            }
+        }
+    }
+
     /// A terminal reports its live turn's directory, or the end of its turn.
     /// Process reports in order for one PTY even when several observers send
     /// status while the first Git operation is still running.
@@ -215,6 +339,9 @@ impl GitService {
     ) {
         let key = format!("terminal:{pty_id}");
         self.plan_turns(|jobs| {
+            if running_cwd.is_none() {
+                jobs.explicit_terminal_started.remove(&key);
+            }
             if let Some(pending) = jobs.terminal_reports.get_mut(&key) {
                 if pending.queue.back() != Some(&running_cwd) {
                     pending.queue.push_back(running_cwd);
@@ -267,5 +394,128 @@ impl GitService {
                 Some(_) => {}
             }
         }
+    }
+}
+
+fn terminal_turn(
+    session: &crate::agent_sessions::catalog::AgentSession,
+) -> Option<(&str, Option<PathBuf>)> {
+    let runtime = session.runtime.as_ref()?;
+    if runtime.acp_session.is_some() {
+        return None;
+    }
+    let pty_id = runtime.pty_id.as_deref()?;
+    let cwd = session
+        .cwd
+        .as_deref()
+        .or(session.space_path.as_deref())
+        .map(PathBuf::from);
+    Some((
+        pty_id,
+        cwd.filter(|_| runtime.live && session.status.state.in_turn()),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_sessions::catalog::{AgentSession, AgentSessionRuntime};
+    use svode_agents::status::{SessionState, SessionStatus, StatusConfidence, StatusSource};
+
+    fn session(status: SessionStatus, runtime: Option<AgentSessionRuntime>) -> AgentSession {
+        let mut session: AgentSession = serde_json::from_value(serde_json::json!({
+            "id": "claude:native:s1",
+            "source": "claude-code",
+            "sourceSessionId": "s1",
+            "title": "Work",
+            "titleSource": "cli-title",
+            "status": { "state": "unknown", "source": "none", "confidence": "approximate" },
+            "scopeKind": "space",
+            "scopeStatus": "ready",
+            "scopeConfidence": "exact",
+            "cwd": "/project/Space",
+            "lastActivityAt": "2026-10-31T00:00:00Z",
+            "capabilities": { "canResume": false }
+        }))
+        .expect("session");
+        session.status = status;
+        session.runtime = runtime;
+        session
+    }
+
+    fn pty(live: bool) -> Option<AgentSessionRuntime> {
+        Some(AgentSessionRuntime {
+            pty_id: Some("p1".into()),
+            pid: None,
+            live,
+            last_output_at: None,
+            last_input_at: None,
+            acp_session: None,
+            approximate_binding: false,
+        })
+    }
+
+    fn known(state: SessionState) -> SessionStatus {
+        SessionStatus {
+            state,
+            source: StatusSource::NativeStatusReader,
+            confidence: StatusConfidence::Approximate,
+        }
+    }
+
+    #[test]
+    fn historical_same_second_idle_cannot_settle_admitted_resume() {
+        let mut idle = session(known(SessionState::Idle { stop_reason: None }), pty(true));
+        let mut start = ExplicitTerminalStart {
+            after: activity_seconds(&idle.last_activity_at).unwrap(),
+            delivered: false,
+        };
+        assert!(start.holds(&idle));
+        start.delivered = true;
+        assert!(start.holds(&idle));
+        idle.last_activity_at = "2026-10-31T00:00:01Z".into();
+        start.delivered = false;
+        assert!(start.holds(&idle));
+        start.delivered = true;
+        assert!(!start.holds(&idle));
+        idle.status = SessionStatus::unknown();
+        assert!(start.holds(&idle));
+        idle.runtime = pty(false);
+        assert!(!start.holds(&idle));
+    }
+
+    #[test]
+    fn a_terminal_session_marks_a_turn_only_with_a_known_running_status() {
+        let running = session(known(SessionState::Running), pty(true));
+        assert_eq!(
+            terminal_turn(&running),
+            Some(("p1", Some(PathBuf::from("/project/Space"))))
+        );
+        // A status Stage 10 does not know defers nothing.
+        let unknown = session(SessionStatus::unknown(), pty(true));
+        assert_eq!(terminal_turn(&unknown), Some(("p1", None)));
+        // An idle session and a terminal whose process ended end the turn.
+        let idle = session(known(SessionState::Idle { stop_reason: None }), pty(true));
+        assert_eq!(terminal_turn(&idle), Some(("p1", None)));
+        let exited = session(known(SessionState::Running), pty(false));
+        assert_eq!(terminal_turn(&exited), Some(("p1", None)));
+    }
+
+    #[test]
+    fn sessions_outside_a_terminal_or_driven_over_acp_are_not_terminal_turns() {
+        assert_eq!(
+            terminal_turn(&session(known(SessionState::Running), None)),
+            None
+        );
+        let mut acp = pty(true);
+        acp.as_mut().unwrap().acp_session = Some(svode_agents::identity::SessionKey::from_acp(
+            "claude-code",
+            "s1",
+            false,
+        ));
+        assert_eq!(
+            terminal_turn(&session(known(SessionState::Running), acp)),
+            None
+        );
     }
 }

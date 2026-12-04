@@ -5,7 +5,7 @@ import {
   closeManagedTerminalSurface,
   registerAgentTerminalSession,
   spawnManagedTerminalSurface,
-  subscribeManagedTerminalExit,
+  subscribeAddressedTerminalExit,
 } from "@/features/terminal/session-surface";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
@@ -82,15 +82,21 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
     let disposed = false;
     let release: (() => void) | undefined;
     void listenRuntimeSpaceRefresh(projectPath, () => {
-      if (!disposed && agentSessionCatalog.getState().projectPath === projectPath) {
+      if (
+        !disposed &&
+        agentSessionCatalog.getState().projectPath === projectPath
+      ) {
         void agentSessionCatalog.getState().load();
       }
-    }).then((stop) => {
-      if (disposed) stop();
-      else release = stop;
-    }).catch((error: unknown) => {
-      if (!disposed) console.warn("Failed to follow runtime session refresh:", error);
-    });
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else release = stop;
+      })
+      .catch((error: unknown) => {
+        if (!disposed)
+          console.warn("Failed to follow runtime session refresh:", error);
+      });
     return () => {
       disposed = true;
       release?.();
@@ -129,7 +135,7 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
   // An exited session terminal is no longer live for any consumer.
   useEffect(
     () =>
-      subscribeManagedTerminalExit((ptyId) =>
+      subscribeAddressedTerminalExit((ptyId) =>
         agentSessionCatalog.getState().releaseTerminal(ptyId),
       ),
     [],

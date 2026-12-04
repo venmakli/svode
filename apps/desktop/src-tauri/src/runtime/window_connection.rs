@@ -38,6 +38,10 @@ pub(crate) enum WindowConnectionRequest {
         delete_files: bool,
         check_only: bool,
     },
+    CheckTerminalCreation {
+        params: Value,
+        key: OperationKey,
+    },
     CheckPageCreation {
         params: Value,
         key: OperationKey,
@@ -124,6 +128,19 @@ impl WindowConnectionRequest {
                         .check_collection_creation(&operation, params, key)
                         .await;
                     if !routes.current(window, &route) {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    outcome
+                }
+                Self::CheckTerminalCreation { params, key } => {
+                    let original =
+                        super::remote_call_route(app, window, "terminal_spawn_session", &params)?
+                            .filter(|route| {
+                                route.is_external() && copy_session == route.copy_session()
+                            })
+                            .ok_or(RuntimeError::AddressDenied)?;
+                    let outcome = original.check_terminal_creation(params, key).await;
+                    if !routes.current(window, &original) {
                         return Err(RuntimeError::AddressDenied);
                     }
                     outcome

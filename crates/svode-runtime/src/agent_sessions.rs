@@ -9,12 +9,16 @@ mod native_status;
 pub mod operations_host;
 mod origins;
 mod read_model;
+mod reentry;
+mod reentry_types;
 mod refresh;
 mod scope;
 mod terminal_agents;
 pub mod terminal_evidence;
 mod terminal_outcomes;
 mod terminal_sessions;
+#[cfg(test)]
+mod terminal_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod types;
@@ -24,6 +28,7 @@ pub use live_status::external_liveness;
 pub use origins::{
     CatalogOwner, begin_session_origin, bind_session_origin, session_origin_project,
 };
+pub use reentry_types::*;
 pub use scope::{normalize_project_path, resolve_safe_cwd};
 pub use terminal_outcomes::{SavedTerminalOutcome, read_terminal_outcomes, save_terminal_outcome};
 pub use types::{catalog_session_id, native_writer_key, terminal_resume_argv};
@@ -150,6 +155,12 @@ operations! {
     }
 
     trait AgentSessionsOperations {
+        Reenter => agent_sessions_reenter(project_path: String, session_id: String)
+          -> AgentSessionReentryResult, AppError; Project, Create; |p| Address::Project(&p.project_path);
+          @channel ["projectPath" => project_path];
+        RegisterTerminal => terminal_register_agent_session(project_path: String, pty_id: String, agent_session_id: String)
+          -> (), AppError; Project, Change; |p| Address::Project(&p.project_path);
+          @channel ["projectPath" => project_path];
         List => agent_sessions_list(project_path: String)
           -> AgentSessionsListResult, AppError; Project, Read; |p| Address::Project(&p.project_path);
           @channel ["projectPath" => project_path];

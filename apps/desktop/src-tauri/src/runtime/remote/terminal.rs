@@ -14,6 +14,74 @@ use super::client::RECONNECT_INTERVAL;
 use super::{RemoteProject, channel_error};
 
 impl RemoteProject {
+    fn terminal_id_kind(client: &ChannelClient) -> String {
+        format!("terminal:{}", client.hello().instance_id)
+    }
+
+    pub(super) fn scope_terminal_id(&self, client: &ChannelClient, id: &str) -> String {
+        if !self.is_external() {
+            return id.into();
+        }
+        crate::runtime::copy_address::related_key(
+            &self.address,
+            &Self::terminal_id_kind(client),
+            id,
+        )
+    }
+
+    pub(super) fn un_scope_terminal_id(
+        &self,
+        client: &ChannelClient,
+        id: &str,
+    ) -> Result<String, RuntimeError> {
+        if !self.is_external() {
+            return Ok(id.into());
+        }
+        crate::runtime::copy_address::un_related_key(
+            &self.address,
+            &Self::terminal_id_kind(client),
+            id,
+        )
+    }
+
+    pub(super) fn scope_terminal_result(
+        &self,
+        client: &ChannelClient,
+        operation: &str,
+        value: &mut Value,
+    ) -> Result<(), RuntimeError> {
+        if !self.is_external() {
+            return Ok(());
+        }
+        let scope = |row: &mut Value| -> Result<(), RuntimeError> {
+            if row["projectAddress"] != json!(self.address)
+                || row["instanceId"] != json!(client.hello().instance_id)
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
+            let raw = row["ptyId"].as_str().ok_or(RuntimeError::AddressDenied)?;
+            row["ptyId"] = json!(self.scope_terminal_id(client, raw));
+            // The shell's cwd is display evidence, never a client filesystem target.
+            row["cwdLabel"] = row["cwd"].clone();
+            let scope = row["spaceId"]
+                .as_str()
+                .map(|id| crate::runtime::copy_address::space_key(&self.address, id));
+            row["spaceId"] = json!(scope);
+            row["cwd"] = json!(scope.unwrap_or_else(|| self.root_key()));
+            Ok(())
+        };
+        match operation {
+            "terminal_spawn" | "terminal_spawn_session" => scope(value),
+            "terminal_list" => {
+                for row in value.as_array_mut().ok_or(RuntimeError::AddressDenied)? {
+                    scope(row)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) async fn terminal_subscription(
         self: &Arc<Self>,
         operation: &str,
@@ -34,8 +102,7 @@ impl RemoteProject {
         }
         let pty = params["ptyId"]
             .as_str()
-            .ok_or(RuntimeError::AddressDenied)?
-            .to_owned();
+            .ok_or(RuntimeError::AddressDenied)?;
         let after = params["after"]
             .as_u64()
             .ok_or(RuntimeError::AddressDenied)?;
@@ -43,6 +110,7 @@ impl RemoteProject {
             message: "A runtime stream channel is required".into(),
         })?;
         let client = self.connect(None).await?;
+        let pty = self.un_scope_terminal_id(&client, pty)?;
         let id = uuid::Uuid::new_v4().to_string();
         let (ready, started) = tokio::sync::oneshot::channel();
         let mut state = self.state.lock().await;

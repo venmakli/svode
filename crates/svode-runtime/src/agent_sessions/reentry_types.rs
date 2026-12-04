@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use svode_runtime::agent_sessions::catalog::AgentSessionResumeCommand;
+use crate::agent_sessions::catalog::AgentSessionResumeCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

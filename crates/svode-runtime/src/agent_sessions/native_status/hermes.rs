@@ -641,6 +641,11 @@ pub(crate) mod fixture {
     /// A synthetic store: `sql` runs after the schema.
     pub fn store(db: &Path, sql: &str) {
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        execute(db, &format!("{SCHEMA}{sql}"));
+    }
+
+    /// Update an already-created synthetic store while a fixture runs.
+    pub fn execute(db: &Path, sql: &str) {
         crate::agent_sessions::block_on_io(async {
             let mut connection = SqliteConnection::connect_with(
                 &SqliteConnectOptions::new()
@@ -649,10 +654,7 @@ pub(crate) mod fixture {
             )
             .await
             .unwrap();
-            sqlx::raw_sql(&format!("{SCHEMA}{sql}"))
-                .execute(&mut connection)
-                .await
-                .unwrap();
+            sqlx::raw_sql(sql).execute(&mut connection).await.unwrap();
             connection.close().await.unwrap();
         });
     }

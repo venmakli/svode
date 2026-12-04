@@ -1,4 +1,9 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
+import {
+  RuntimeCreationNeedsCheck,
+  RuntimeOutcomeUnknownError,
+  RuntimeCopySupersededError,
+} from "@/platform/runtime/client";
 import type {
   AgentSessionReentryResult,
   AgentSessionsHotStatusResult,
@@ -18,13 +23,9 @@ import type { AgentSession, AgentSessionScopeGroup } from "./types";
 
 /** A managed terminal linked to the session its agent CLI runs. */
 export interface AgentSessionTerminalRegistration {
+  projectPath: string;
   ptyId: string;
   agentSessionId: string;
-  title: string;
-  source: string;
-  sourceSessionId: string;
-  shellCwd: string;
-  createdAt: string;
 }
 
 /** Backend and terminal effects the project session catalog depends on. */
@@ -44,7 +45,9 @@ export interface AgentSessionCatalogApi {
   spawnTerminal: (
     cwd: string,
     projectPath: string,
-  ) => Promise<{ ptyId: string; cwd: string }>;
+    title: string,
+    attemptId: string,
+  ) => Promise<SpawnedSessionTerminal>;
   closeTerminal: (ptyId: string) => Promise<void>;
   /**
    * Makes the terminal the backend surface and writer of the session, so
@@ -54,6 +57,29 @@ export interface AgentSessionCatalogApi {
     registration: AgentSessionTerminalRegistration,
   ) => Promise<void>;
   errorMessage: (error: unknown) => string;
+}
+
+interface SpawnedSessionTerminal {
+  ptyId: string;
+  cwd: string;
+  createdAt?: string;
+  live?: boolean;
+  attemptId?: string;
+}
+
+interface PendingSpawnAttempt {
+  id: string;
+  promise?: Promise<string | null>;
+  uncertain?: unknown;
+  instanceId?: string;
+}
+
+function unresolvedSpawn(error: unknown) {
+  return (
+    error instanceof RuntimeCreationNeedsCheck ||
+    error instanceof RuntimeOutcomeUnknownError ||
+    error instanceof RuntimeCopySupersededError
+  );
 }
 
 export interface AgentSessionCatalogLoadOptions {
@@ -97,7 +123,7 @@ export interface AgentSessionCatalogState {
   /** Loads until a list that started after the call has been read for the target. */
   loadTarget: (target: AgentSessionTarget) => Promise<void>;
   loadHotStatus: (sessionIds: string[]) => Promise<void>;
-  reenter: (session: AgentSession) => Promise<void>;
+  reenter: (session: AgentSession, expectedProject?: string) => Promise<void>;
   openNewSessionTerminal: (
     scope: AgentSessionScopeGroup,
     title: string,
@@ -145,6 +171,54 @@ function emptyCatalogData(projectPath: string | null): CatalogData {
     observedSessionIds: {},
     fastRefreshDemand: 0,
   };
+}
+
+function pendingFromList(
+  result: AgentSessionsListResult,
+  previous: PendingAgentSessionTerminal[],
+  projectPath: string,
+  concurrentSpawn: boolean,
+): PendingAgentSessionTerminal[] {
+  if (!result.pendingTerminals) return previous;
+  const restored = result.pendingTerminals
+    .filter(
+      (item) =>
+        item.live &&
+        (!item.sessionBound ||
+          result.sessions.some(
+            (row) => row.runtime?.live && row.runtime.ptyId === item.ptyId,
+          )),
+    )
+    .map((item): PendingAgentSessionTerminal => {
+      const scopeId = item.spaceId ?? projectPath;
+      const kind = item.spaceId === null ? "project" : "space";
+      return {
+        id: pendingSessionId(item.ptyId),
+        ptyId: item.ptyId,
+        title: item.name,
+        cwd: item.cwd,
+        createdAt: item.createdAt,
+        scope: {
+          id: scopeId,
+          kind,
+          scopeId,
+          name: item.name,
+          icon: null,
+          path: item.cwd,
+          status: "ready",
+        },
+      };
+    });
+  const known = new Set(restored.map((item) => item.ptyId));
+  for (const item of previous) {
+    if (
+      !known.has(item.ptyId) &&
+      (concurrentSpawn ||
+        findSessionBoundToPendingTerminal(item, result.sessions))
+    )
+      restored.push(item);
+  }
+  return restored;
 }
 
 function deriveSessions(
@@ -311,6 +385,10 @@ export function createAgentSessionCatalogStore(
     promise: Promise<void>;
   } | null = null;
   let reentryRequestId = 0;
+  let pendingRevision = 0;
+  // An unconfirmed accepted action belongs to its original project even
+  // when this window changes selection. A retry reads that action only.
+  const pendingSpawns = new Map<string, PendingSpawnAttempt>();
   const reentryInFlight = new Map<
     string,
     { generation: number; requestId: number; promise: Promise<void> }
@@ -327,10 +405,16 @@ export function createAgentSessionCatalogStore(
      * session's backend surface; true when one was registered, so the next
      * list reports it as the session runtime.
      */
-    const registerRecognizedTerminals = async (sessions: AgentSession[]) => {
+    const registerRecognizedTerminals = async (
+      sessions: AgentSession[],
+      pendingTerminals: PendingAgentSessionTerminal[],
+      projectPath: string,
+      token: number,
+    ) => {
       const usedSessionIds = new Set<string>();
       let registered = false;
-      for (const pending of get().pendingTerminals) {
+      for (const pending of pendingTerminals) {
+        if (!isCurrentProject(token, projectPath)) return registered;
         if (findSessionBoundToPendingTerminal(pending, sessions)) continue;
         const match = findMatchingSessionForPendingTerminal(
           pending,
@@ -341,13 +425,9 @@ export function createAgentSessionCatalogStore(
         usedSessionIds.add(match.id);
         try {
           await api.registerTerminal({
+            projectPath,
             ptyId: pending.ptyId,
             agentSessionId: match.id,
-            title: match.title,
-            source: match.source,
-            sourceSessionId: match.sourceSessionId,
-            shellCwd: pending.cwd,
-            createdAt: pending.createdAt,
           });
           registered = true;
         } catch (error) {
@@ -361,9 +441,10 @@ export function createAgentSessionCatalogStore(
     /** Hands each pending terminal off to the session listed with it as runtime. */
     const handOffPendingTerminals = (
       sessions: AgentSession[],
+      pendingTerminals: PendingAgentSessionTerminal[],
     ): Partial<CatalogData> => {
-      const { pendingTerminals, reentryResults, pendingHandoffs } = get();
-      if (pendingTerminals.length === 0) return {};
+      const { reentryResults, pendingHandoffs } = get();
+      if (pendingTerminals.length === 0) return { pendingTerminals: [] };
 
       const remaining: PendingAgentSessionTerminal[] = [];
       let nextReentryResults = reentryResults;
@@ -381,7 +462,7 @@ export function createAgentSessionCatalogStore(
         nextHandoffs[pending.id] = session.id;
       });
 
-      if (!handedOff) return {};
+      if (!handedOff) return { pendingTerminals };
       return {
         pendingTerminals: remaining,
         reentryResults: nextReentryResults,
@@ -398,6 +479,7 @@ export function createAgentSessionCatalogStore(
 
       const token = generation;
       const currentRequestId = ++requestId;
+      const pendingAtStart = pendingRevision;
       const hasResult = Boolean(get().result);
       update({
         loading: !force && !hasResult,
@@ -411,16 +493,35 @@ export function createAgentSessionCatalogStore(
             ? await api.refresh(projectPath)
             : await api.list(projectPath);
           if (!isCurrentProject(token, projectPath)) return;
-          if (await registerRecognizedTerminals(next.sessions)) {
+          let pending = pendingFromList(
+            next,
+            get().pendingTerminals,
+            projectPath,
+            pendingAtStart !== pendingRevision,
+          );
+          if (
+            await registerRecognizedTerminals(
+              next.sessions,
+              pending,
+              projectPath,
+              token,
+            )
+          ) {
             if (!isCurrentProject(token, projectPath)) return;
             next = await api.list(projectPath);
             if (!isCurrentProject(token, projectPath)) return;
+            pending = pendingFromList(
+              next,
+              pending,
+              projectPath,
+              pendingAtStart !== pendingRevision,
+            );
           }
           const { result, unlisted } = keepUnlistedTerminals(
             get().result,
             next,
           );
-          const handoff = handOffPendingTerminals(result.sessions);
+          const handoff = handOffPendingTerminals(result.sessions, pending);
           update({
             ...handoff,
             reentryResults: withoutMovedReentryTerminals(
@@ -563,9 +664,13 @@ export function createAgentSessionCatalogStore(
         return promise;
       },
 
-      reenter: (session) => {
+      reenter: (session, expectedProject) => {
         const projectPath = get().projectPath;
-        if (!projectPath || isPendingSessionId(session.id)) {
+        if (
+          !projectPath ||
+          (expectedProject && projectPath !== expectedProject) ||
+          isPendingSessionId(session.id)
+        ) {
           return Promise.resolve();
         }
         // One re-entry per session at a time: a repeated open joins it.
@@ -636,30 +741,150 @@ export function createAgentSessionCatalogStore(
       openNewSessionTerminal: async (scope, title) => {
         const projectPath = get().projectPath;
         if (!projectPath || scope.status !== "ready") return null;
-
         const token = generation;
-        const openedAt = new Date(now()).toISOString();
-        const terminal = await api.spawnTerminal(scope.path, projectPath);
-        if (!isCurrentProject(token, projectPath)) {
-          await api.closeTerminal(terminal.ptyId);
-          return null;
+        // A new intent in another Space is independent, even within the
+        // same project. Never resolve its UI action with this Space's shell.
+        const attemptScope = JSON.stringify([projectPath, scope.path]);
+        let attempt = pendingSpawns.get(attemptScope);
+        if (attempt?.promise) return attempt.promise;
+        if (attempt?.uncertain) {
+          const previous = attempt;
+          const recover = async () => {
+            let confirmed: SpawnedSessionTerminal | undefined;
+            if (previous.uncertain instanceof RuntimeCreationNeedsCheck) {
+              try {
+                confirmed =
+                  await previous.uncertain.check<SpawnedSessionTerminal>();
+              } catch (error) {
+                // A proved operation failure carries domain evidence;
+                // route/reconnect/read failure cannot prove non-acceptance.
+                if (
+                  error &&
+                  typeof error === "object" &&
+                  "kind" in error &&
+                  isCurrentProject(token, projectPath)
+                ) {
+                  pendingSpawns.delete(attemptScope);
+                  throw error;
+                }
+              }
+            }
+            if (!isCurrentProject(token, projectPath)) return null;
+            // Do not use a list admitted before this outcome read.
+            await listInFlight?.promise;
+            if (!isCurrentProject(token, projectPath)) return null;
+            await load({ force: true });
+            if (!isCurrentProject(token, projectPath)) return null;
+            const terminal = get().result?.pendingTerminals?.find(
+              (item) => item.attemptId === previous.id,
+            );
+            if (get().error) throw previous.uncertain;
+            const instance = get().result?.terminalInstanceId;
+            // A fresh instance cannot own PTYs from the previous instance.
+            const restarted =
+              previous.instanceId &&
+              instance &&
+              previous.instanceId !== instance;
+            if (!terminal && !confirmed && !restarted) throw previous.uncertain;
+            pendingSpawns.delete(attemptScope);
+            if (!terminal?.live) return null;
+            const id = pendingSessionId(terminal.ptyId);
+            return (
+              get().pendingHandoffs[id] ??
+              get().sessions.find(
+                (row) => row.runtime?.ptyId === terminal.ptyId,
+              )?.id ??
+              (get().pendingTerminals.some((pending) => pending.id === id)
+                ? id
+                : null)
+            );
+          };
+          previous.promise = recover().finally(() => {
+            previous.promise = undefined;
+          });
+          return previous.promise;
         }
-
-        const pending: PendingAgentSessionTerminal = {
-          id: pendingSessionId(terminal.ptyId),
-          ptyId: terminal.ptyId,
-          title,
-          scope,
-          cwd: terminal.cwd || scope.path,
-          createdAt: openedAt,
+        attempt = {
+          id: crypto.randomUUID(),
+          instanceId: get().result?.terminalInstanceId,
         };
-        update({ pendingTerminals: [...get().pendingTerminals, pending] });
-        void load({ force: true });
-        return pending.id;
+        pendingSpawns.set(attemptScope, attempt);
+        const original = attempt;
+        const openedAt = new Date(now()).toISOString();
+        const start = async () => {
+          try {
+            const terminal = await api.spawnTerminal(
+              scope.path,
+              projectPath,
+              title,
+              original.id,
+            );
+            if (terminal.attemptId && terminal.attemptId !== original.id)
+              throw new RuntimeOutcomeUnknownError(
+                "Terminal creation result has a different attempt",
+              );
+            pendingSpawns.delete(attemptScope);
+            // Switching only detaches the original accepted shell.
+            if (!isCurrentProject(token, projectPath)) return null;
+            if (terminal.live === false) {
+              void load({ force: true });
+              return null;
+            }
+            const id = pendingSessionId(terminal.ptyId);
+            const bound =
+              get().pendingHandoffs[id] ??
+              get().result?.sessions.find(
+                (row) => row.runtime?.ptyId === terminal.ptyId,
+              )?.id;
+            if (bound) return bound;
+            pendingRevision += 1;
+            const pending: PendingAgentSessionTerminal = {
+              id,
+              ptyId: terminal.ptyId,
+              title,
+              scope,
+              cwd: terminal.cwd || scope.path,
+              createdAt: terminal.createdAt ?? openedAt,
+            };
+            update({
+              pendingTerminals: [
+                ...get().pendingTerminals.filter(
+                  (item) => item.ptyId !== terminal.ptyId,
+                ),
+                pending,
+              ],
+            });
+            const existing = listInFlight?.promise;
+            if (existing)
+              void existing.then(() => {
+                if (isCurrentProject(token, projectPath))
+                  void load({ force: true });
+              });
+            else void load({ force: true });
+            return pending.id;
+          } catch (error) {
+            if (unresolvedSpawn(error)) {
+              original.uncertain = error;
+              if (
+                error instanceof RuntimeCreationNeedsCheck &&
+                !original.instanceId
+              )
+                original.instanceId = error.runtimeInstanceId;
+            } else pendingSpawns.delete(attemptScope);
+            throw error;
+          }
+        };
+        original.promise = start().finally(() => {
+          original.promise = undefined;
+        });
+        return original.promise;
       },
 
       closeTerminal: async (sessionId, ptyId) => {
+        const token = generation;
+        const projectPath = get().projectPath;
         await api.closeTerminal(ptyId);
+        if (!projectPath || !isCurrentProject(token, projectPath)) return;
         forgetTerminals(new Set([ptyId]));
         update({
           pendingTerminals: get().pendingTerminals.filter(

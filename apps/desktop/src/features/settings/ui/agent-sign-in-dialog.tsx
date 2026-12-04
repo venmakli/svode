@@ -11,9 +11,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  closeManagedTerminalSurface,
-  ManagedTerminalSurface,
-  subscribeManagedTerminalExit,
+  closePrivateSignInTerminalSurface,
+  PrivateSignInTerminalSurface,
+  subscribePrivateSignInTerminalExit,
 } from "@/features/terminal/session-surface";
 
 /**
@@ -33,7 +33,7 @@ export function AgentSignInDialog({
 }) {
   useEffect(
     () =>
-      subscribeManagedTerminalExit((exited) => {
+      subscribePrivateSignInTerminalExit((exited) => {
         if (exited === ptyId) onSignedIn();
       }),
     [onSignedIn, ptyId],
@@ -44,7 +44,7 @@ export function AgentSignInDialog({
       open
       onOpenChange={(open) => {
         if (open) return;
-        void closeManagedTerminalSurface(ptyId).catch((error) =>
+        void closePrivateSignInTerminalSurface(ptyId).catch((error) =>
           console.warn("Failed to close the sign-in terminal:", error),
         );
         onClose();
@@ -60,7 +60,7 @@ export function AgentSignInDialog({
           </DialogDescription>
         </DialogHeader>
         <div className="h-80 min-w-0 overflow-hidden rounded-md border">
-          <ManagedTerminalSurface ptyId={ptyId} title={agent} />
+          <PrivateSignInTerminalSurface ptyId={ptyId} title={agent} />
         </div>
         <DialogFooter>
           <DialogClose asChild>

@@ -5,7 +5,6 @@ import {
   killTerminal,
   listTerminals,
   type PanelTerminal,
-  supportsLocalTerminalBinding,
   registerAgentTerminalSession,
   spawnTerminal,
 } from "@/features/terminal/api/terminal";
@@ -481,8 +480,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   syncAgentSessionTabs: (sessions) => {
-    if (!supportsLocalTerminalBinding(get().projectPath))
-      return Promise.resolve();
+    const projectPath = get().projectPath;
+    if (!projectPath) return Promise.resolve();
     const syncToken = terminalTabSyncInvalidation.capture();
     return agentSessionSyncQueue.run(async () => {
       if (!terminalTabSyncInvalidation.isCurrent(syncToken)) return;
@@ -502,13 +501,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
         try {
           await registerAgentTerminalSession({
+            projectPath,
             ptyId: tab.ptyId,
             agentSessionId: match.id,
-            title: match.title,
-            source: match.source,
-            sourceSessionId: match.sourceSessionId,
-            shellCwd: tab.cwd,
-            createdAt: tab.createdAt,
           });
           usedSessionIds.add(match.id);
           linkedByTabId.set(tab.id, match);

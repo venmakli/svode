@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { AgentSession, AgentSessionScopeGroup } from "./types";
 
 export const NEW_SESSION_ID_PREFIX = "new-session:";
@@ -96,9 +97,8 @@ function sessionMatchesPendingScope(
   pending: PendingAgentSessionTerminal,
 ): boolean {
   const sessionCwd = session.resumeCommand?.cwd ?? session.cwd;
-  if (sessionCwd) {
+  if (sessionCwd && !isRemoteCopyKey(sessionCwd))
     return samePath(sessionCwd, pending.cwd);
-  }
 
   if (pending.scope.kind !== session.scopeKind) return false;
   if (pending.scope.kind === "project") {

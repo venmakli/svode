@@ -84,7 +84,28 @@ impl AgentHost for LocalRuntime<'_> {
     }
 
     fn observe_session_rows(&self, sessions: &[AgentSession]) {
-        crate::git::turns::observe_sessions(self.app, sessions);
+        crate::git::delivery::service(self.app).observe_terminal_sessions(
+            self.app
+                .state::<svode_runtime::terminal::TerminalManager>()
+                .inner(),
+            sessions,
+        );
+    }
+    async fn begin_terminal_resume(
+        &self,
+        cwd: &Path,
+        pty_id: &str,
+        baseline_activity: &str,
+    ) -> Result<(), AppError> {
+        Ok(crate::git::delivery::service(self.app)
+            .begin_terminal_resume(cwd, pty_id, baseline_activity)
+            .await?)
+    }
+    fn terminal_resume_command_delivered(&self, pty_id: &str) {
+        crate::git::delivery::service(self.app).terminal_resume_command_delivered(pty_id);
+    }
+    fn end_terminal_resume(&self, pty_id: &str) {
+        crate::git::delivery::service(self.app).observe_terminal(pty_id, None);
     }
 
     async fn session_project(

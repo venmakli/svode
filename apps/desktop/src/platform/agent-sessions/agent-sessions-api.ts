@@ -3,7 +3,7 @@ import type {
   AgentSessionKeyDto,
   AgentSessionStatusDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
-import { invokeCommand as invoke } from "@/platform/native/invoke";
+import { bindTerminalProject, type PanelTerminal } from "@/platform/terminal";
 
 /** The id of the session's agent in the registry. */
 export type AgentSessionSource = string;
@@ -108,6 +108,8 @@ export interface AgentSessionsListResult {
    * its ACP list runs, yet no listed session of that agent runs in them.
    */
   agentTerminalsWithoutSession?: string[];
+  pendingTerminals?: PanelTerminal[];
+  terminalInstanceId?: string;
 }
 
 export interface AgentSessionsListSummary {
@@ -183,12 +185,23 @@ export interface AgentSessionReentryResult {
   error?: AgentSessionReentryError;
 }
 
+function bindSessionTerminals<
+  T extends { sessions: AgentSession[]; pendingTerminals?: PanelTerminal[] },
+>(result: T, projectPath: string): T {
+  for (const row of result.sessions) {
+    if (row.runtime?.ptyId) bindTerminalProject(row.runtime.ptyId, projectPath);
+  }
+  for (const pending of result.pendingTerminals ?? [])
+    bindTerminalProject(pending.ptyId, projectPath);
+  return result;
+}
+
 export function listAgentSessions(
   projectPath: string,
 ): Promise<AgentSessionsListResult> {
   return invokeRuntime<AgentSessionsListResult>("agent_sessions_list", {
     projectPath,
-  });
+  }).then((result) => bindSessionTerminals(result, projectPath));
 }
 
 /**
@@ -201,7 +214,7 @@ export function listSavedAgentSessions(
 ): Promise<AgentSessionsListResult> {
   return invokeRuntime<AgentSessionsListResult>("agent_sessions_list_saved", {
     projectPath,
-  });
+  }).then((result) => bindSessionTerminals(result, projectPath));
 }
 
 export function refreshAgentSessions(
@@ -209,7 +222,7 @@ export function refreshAgentSessions(
 ): Promise<AgentSessionsListResult> {
   return invokeRuntime<AgentSessionsListResult>("agent_sessions_refresh", {
     projectPath,
-  });
+  }).then((result) => bindSessionTerminals(result, projectPath));
 }
 
 /**
@@ -236,18 +249,24 @@ export function hotStatusAgentSessions(
   projectPath: string,
   sessionIds: string[],
 ): Promise<AgentSessionsHotStatusResult> {
-  return invokeRuntime<AgentSessionsHotStatusResult>("agent_sessions_hot_status", {
-    projectPath,
-    sessionIds,
-  });
+  return invokeRuntime<AgentSessionsHotStatusResult>(
+    "agent_sessions_hot_status",
+    {
+      projectPath,
+      sessionIds,
+    },
+  ).then((result) => bindSessionTerminals(result, projectPath));
 }
 
 export function reenterAgentSession(
   projectPath: string,
   sessionId: string,
 ): Promise<AgentSessionReentryResult> {
-  return invoke<AgentSessionReentryResult>("agent_sessions_reenter", {
+  return invokeRuntime<AgentSessionReentryResult>("agent_sessions_reenter", {
     projectPath,
     sessionId,
+  }).then((result) => {
+    if (result.ptyId) bindTerminalProject(result.ptyId, projectPath);
+    return result;
   });
 }

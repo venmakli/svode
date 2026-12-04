@@ -38,6 +38,8 @@ export interface PanelTerminal extends TerminalSession {
   name: string;
   createdAt: string;
   live: boolean;
+  attemptId?: string;
+  sessionBound?: boolean;
 }
 
 export interface TerminalWriter {
@@ -72,6 +74,19 @@ export type TerminalAttachmentMessage =
 // Addresses are issued by spawn/list and remain fixed for the PTY.
 // A detached callback must not fall through to managed compatibility IPC.
 const panelProjects = new Map<string, string>();
+// Explicit private sign-in identity only, until 3.9e.2. Missing addressed
+// terminals never fall through to a client-native command.
+const privateSignIn = new Set<string>();
+export function bindTerminalProject(ptyId: string, projectPath: string): void {
+  panelProjects.set(ptyId, projectPath);
+}
+export function bindPrivateSignInTerminal(ptyId: string): void {
+  privateSignIn.add(ptyId);
+}
+function requirePrivateSignIn(ptyId: string): void {
+  if (!privateSignIn.has(ptyId))
+    throw new Error(m.runtime_error_connection_unavailable());
+}
 
 interface PanelRoute {
   attachmentId: string | null;
@@ -165,13 +180,9 @@ export async function takeoverTerminal(ptyId: string): Promise<void> {
 }
 
 export interface RegisterAgentTerminalSessionInput {
+  projectPath: string;
   ptyId: string;
   agentSessionId: string;
-  title?: string | null;
-  source: string;
-  sourceSessionId: string;
-  shellCwd?: string | null;
-  createdAt?: string | null;
 }
 
 export interface TerminalResourcePathDto {
@@ -198,19 +209,24 @@ export async function spawnTerminal(
   return session;
 }
 
-/** Managed Agent Sessions stay on this compatibility path until 3.9c.3. */
-export function spawnManagedTerminal(
-  cwd: string,
+export async function spawnManagedTerminal(
+  spacePath: string,
   cols: number,
   rows: number,
-  mcpProjectPath?: string | null,
-): Promise<TerminalSession> {
-  return invoke<TerminalSession>("managed_terminal_spawn", {
-    cwd,
+  projectPath: string,
+  title: string,
+  attemptId: string,
+): Promise<PanelTerminal> {
+  const session = await invokeRuntime<PanelTerminal>("terminal_spawn_session", {
+    projectPath,
+    spacePath,
     cols,
     rows,
-    mcpProjectPath: mcpProjectPath ?? null,
+    title,
+    attemptId,
   });
+  bindTerminalProject(session.ptyId, projectPath);
+  return session;
 }
 
 export async function listTerminals(
@@ -257,9 +273,15 @@ function queuePanelMutation(
   return current;
 }
 
-export function writeTerminal(ptyId: string, data: string): Promise<void> {
+export async function writeTerminal(
+  ptyId: string,
+  data: string,
+): Promise<void> {
   const projectPath = panelProjects.get(ptyId);
-  if (!projectPath) return invoke("managed_terminal_write", { ptyId, data });
+  if (!projectPath) {
+    requirePrivateSignIn(ptyId);
+    return invoke("managed_terminal_write", { ptyId, data });
+  }
   return queuePanelMutation(ptyId, pendingWrites, (grant) =>
     invokeRuntime<void>("terminal_write", {
       projectPath,
@@ -270,14 +292,16 @@ export function writeTerminal(ptyId: string, data: string): Promise<void> {
   );
 }
 
-export function resizeTerminal(
+export async function resizeTerminal(
   ptyId: string,
   cols: number,
   rows: number,
 ): Promise<void> {
   const projectPath = panelProjects.get(ptyId);
-  if (!projectPath)
+  if (!projectPath) {
+    requirePrivateSignIn(ptyId);
     return invoke("managed_terminal_resize", { ptyId, cols, rows });
+  }
   return queuePanelMutation(ptyId, pendingResizes, (grant) =>
     invokeRuntime<void>("terminal_resize", {
       projectPath,
@@ -289,14 +313,17 @@ export function resizeTerminal(
   );
 }
 
-export function killTerminal(ptyId: string): Promise<void> {
+export async function killTerminal(ptyId: string): Promise<void> {
   const projectPath = panelProjects.get(ptyId);
-  return projectPath
-    ? invokeRuntime("terminal_kill", { projectPath, ptyId })
-    : invoke("managed_terminal_kill", { ptyId });
+  if (projectPath)
+    return invokeRuntime("terminal_kill", { projectPath, ptyId });
+  requirePrivateSignIn(ptyId);
+  return invoke<void>("managed_terminal_kill", { ptyId }).then(() => {
+    privateSignIn.delete(ptyId);
+  });
 }
 
-export function prepareTerminalPaths(
+export async function prepareTerminalPaths(
   ptyId: string,
   paths: string[],
 ): Promise<string> {
@@ -307,9 +334,14 @@ export function prepareTerminalPaths(
         m.runtime_error_remote_surface_unavailable(),
       ),
     );
-  return projectPath
-    ? invokeRuntime("terminal_prepare_paths", { projectPath, ptyId, paths })
-    : invoke<string>("managed_terminal_prepare_paths", { ptyId, paths });
+  if (projectPath)
+    return invokeRuntime("terminal_prepare_paths", {
+      projectPath,
+      ptyId,
+      paths,
+    });
+  requirePrivateSignIn(ptyId);
+  return invoke<string>("managed_terminal_prepare_paths", { ptyId, paths });
 }
 
 export async function prepareTerminalResourcePaths(
@@ -317,11 +349,13 @@ export async function prepareTerminalResourcePaths(
   resources: TerminalResourcePathDto[],
 ): Promise<string> {
   const projectPath = panelProjects.get(ptyId);
-  if (!projectPath)
+  if (!projectPath) {
+    requirePrivateSignIn(ptyId);
     return invoke<string>("managed_terminal_prepare_resource_paths", {
       ptyId,
       resources,
     });
+  }
   if (
     !resources.length ||
     resources.some((resource) => resource.projectPath !== projectPath)
@@ -344,17 +378,12 @@ export async function prepareTerminalResourcePaths(
   return prepared.join(" ");
 }
 
-/** Managed agent binding is still local-only until 3.9c.3. */
-export function supportsLocalTerminalBinding(
-  projectPath: string | null,
-): boolean {
-  return !isRemoteCopyKey(projectPath);
-}
-
 export function registerAgentTerminalSession(
   input: RegisterAgentTerminalSessionInput,
 ): Promise<void> {
-  return invoke("terminal_register_agent_session", { ...input });
+  if (panelProjects.get(input.ptyId) !== input.projectPath)
+    return Promise.reject(new Error(m.runtime_error_connection_unavailable()));
+  return invokeRuntime("terminal_register_agent_session", { ...input });
 }
 
 export function onTerminalOutput(

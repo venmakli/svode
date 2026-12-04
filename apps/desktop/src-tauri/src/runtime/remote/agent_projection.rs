@@ -80,7 +80,7 @@ impl RemoteProject {
         }
         let owner = self.agent_owner(client);
         match operation {
-            "agent_runtime_open_session" => {
+            "agent_runtime_open_session" | "agent_sessions_reenter" => {
                 self.un_scope_agent_id(
                     owner,
                     "catalog-session",
@@ -88,6 +88,20 @@ impl RemoteProject {
                         .get_mut("sessionId")
                         .ok_or(RuntimeError::AddressDenied)?,
                 )?;
+            }
+            "terminal_register_agent_session" => {
+                self.un_scope_agent_id(
+                    owner,
+                    "catalog-session",
+                    params
+                        .get_mut("agentSessionId")
+                        .ok_or(RuntimeError::AddressDenied)?,
+                )?;
+                let pty = params.get_mut("ptyId").ok_or(RuntimeError::AddressDenied)?;
+                *pty = json!(self.un_scope_terminal_id(
+                    client,
+                    pty.as_str().ok_or(RuntimeError::AddressDenied)?
+                )?);
             }
             "agent_sessions_hot_status" => {
                 let ids = params
@@ -252,19 +266,82 @@ impl RemoteProject {
                         if let Some(session) = runtime.get_mut("acpSession") {
                             self.scope_session_key(owner, session)?;
                         }
-                        // Terminal re-entry belongs to the terminal capability.
-                        runtime.as_object_mut().unwrap().remove("ptyId");
+                        if client
+                            .hello()
+                            .capabilities
+                            .contains(&svode_runtime::Capability::Terminals)
+                        {
+                            if let Some(id) = runtime["ptyId"].as_str() {
+                                runtime["ptyId"] = json!(self.scope_terminal_id(client, id));
+                            }
+                        } else {
+                            runtime.as_object_mut().unwrap().remove("ptyId");
+                        }
                         runtime.as_object_mut().unwrap().remove("pid");
                     }
-                    row["capabilities"]["canResume"] = json!(false);
-                    row.as_object_mut().unwrap().remove("resumeCommand");
+                    if !client
+                        .hello()
+                        .capabilities
+                        .contains(&svode_runtime::Capability::Terminals)
+                    {
+                        row["capabilities"]["canResume"] = json!(false);
+                        row.as_object_mut().unwrap().remove("resumeCommand");
+                    } else if let Some(command) = row.get_mut("resumeCommand") {
+                        if let Some(path) = command["cwd"].as_str() {
+                            command["cwd"] = json!(self.scope_session_path(state, path));
+                        }
+                    }
                 }
                 if self.is_external() {
                     value["projectPath"] = json!(self.root_key());
-                    value
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("agentTerminalsWithoutSession");
+                    if client
+                        .hello()
+                        .capabilities
+                        .contains(&svode_runtime::Capability::Terminals)
+                    {
+                        if value.get("terminalInstanceId").is_some()
+                            && value["terminalInstanceId"] != json!(client.hello().instance_id)
+                        {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                        if let Some(pending) = value.get_mut("pendingTerminals") {
+                            self.scope_terminal_result(client, "terminal_list", pending)?;
+                        }
+                        if let Some(ids) = value
+                            .get_mut("agentTerminalsWithoutSession")
+                            .and_then(Value::as_array_mut)
+                        {
+                            for id in ids {
+                                *id = json!(self.scope_terminal_id(
+                                    client,
+                                    id.as_str().ok_or(RuntimeError::AddressDenied)?
+                                ));
+                            }
+                        }
+                    } else {
+                        value.as_object_mut().unwrap().remove("pendingTerminals");
+                        value.as_object_mut().unwrap().remove("terminalInstanceId");
+                        value
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("agentTerminalsWithoutSession");
+                    }
+                }
+            }
+            "agent_sessions_reenter" if self.is_external() => {
+                if let Some(id) = value["sessionId"].as_str() {
+                    value["sessionId"] = json!(self.scope_agent_id(owner, "catalog-session", id));
+                }
+                if let Some(id) = value["ptyId"].as_str() {
+                    value["ptyId"] = json!(self.scope_terminal_id(client, id));
+                }
+                if let Some(cwd) = value["cwd"].as_str() {
+                    value["cwd"] = json!(self.scope_session_path(state, cwd));
+                }
+                if let Some(command) = value.get_mut("command")
+                    && let Some(cwd) = command["cwd"].as_str()
+                {
+                    command["cwd"] = json!(self.scope_session_path(state, cwd));
                 }
             }
             "agent_runtime_start_session"

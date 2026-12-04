@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { useSessionRuntime } from "./use-session-runtime";
 import { listChatAgents } from "../chat/api/chat";
 import { canOpenChatDraft } from "../chat/model/agents";
 import type { AgentSessionTarget, NewSessionDraftTarget } from "../model";
@@ -16,17 +16,24 @@ export type NewSessionOpening =
  */
 export function useOpenNewSession() {
   const startTerminal = useStartAgentSession();
+  const runtime = useSessionRuntime();
   return useCallback(
     async (spacePath: string): Promise<NewSessionOpening | null> => {
-      if (isRemoteCopyKey(spacePath)) {
-        return { kind: "draft", draft: { draftId: crypto.randomUUID(), spacePath } };
+      if (
+        runtime.remote &&
+        (!runtime.available || !runtime.terminalsSupported)
+      ) {
+        return {
+          kind: "draft",
+          draft: { draftId: crypto.randomUUID(), spacePath },
+        };
       }
       const agents = await listChatAgents().catch((error: unknown) => {
         console.error("Failed to read the chat agents:", error);
         return null;
       });
-      // A remote copy has no Desktop terminal fallback. The draft shows
-      // the host's readiness, including no offered agents or a read failure.
+      // The draft remains a truthful unavailable/readiness surface if the
+      // host cannot open a terminal. A fallback, when supported, is on host.
       if (agents && canOpenChatDraft(agents)) {
         return {
           kind: "draft",
@@ -36,6 +43,11 @@ export function useOpenNewSession() {
       const target = await startTerminal(spacePath);
       return target ? { kind: "terminal", target } : null;
     },
-    [startTerminal],
+    [
+      startTerminal,
+      runtime.remote,
+      runtime.available,
+      runtime.terminalsSupported,
+    ],
   );
 }

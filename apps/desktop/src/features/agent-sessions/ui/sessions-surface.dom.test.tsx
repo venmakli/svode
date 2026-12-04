@@ -31,6 +31,9 @@ if (process.env.SVODE_AGENT_SESSIONS_SURFACE_DOM !== "1") {
 
   const spawned: string[] = [];
   mock.module("@/features/terminal/session-surface", () => ({
+    PrivateSignInTerminalSurface: () => null,
+    closePrivateSignInTerminalSurface: async () => undefined,
+    subscribePrivateSignInTerminalExit: () => () => undefined,
     ManagedTerminalSurface: () => null,
     usePanelTerminal: () => ({ inPanel: false, show: () => undefined }),
     closeManagedTerminalSurface: async () => undefined,
@@ -38,7 +41,7 @@ if (process.env.SVODE_AGENT_SESSIONS_SURFACE_DOM !== "1") {
       spawned.push(cwd);
       return { ptyId: "pty-new", cwd };
     },
-    subscribeManagedTerminalExit: () => () => undefined,
+    subscribeAddressedTerminalExit: () => () => undefined,
     registerAgentTerminalSession: async () => undefined,
   }));
   const realExternalOpen = await import("@/features/external-open");

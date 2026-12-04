@@ -53,6 +53,9 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
   const shownPanelPtys: string[] = [];
   let exitListener: ((ptyId: string) => void) | null = null;
   mock.module("@/features/terminal/session-surface", () => ({
+    PrivateSignInTerminalSurface: () => null,
+    closePrivateSignInTerminalSurface: async () => undefined,
+    subscribePrivateSignInTerminalExit: () => () => undefined,
     ManagedTerminalSurface: ({
       ptyId,
       autoFocus,
@@ -84,7 +87,7 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
         if (ptyId) shownPanelPtys.push(ptyId);
       },
     }),
-    subscribeManagedTerminalExit: (listener: (ptyId: string) => void) => {
+    subscribeAddressedTerminalExit: (listener: (ptyId: string) => void) => {
       exitListener = listener;
       return () => {
         if (exitListener === listener) exitListener = null;

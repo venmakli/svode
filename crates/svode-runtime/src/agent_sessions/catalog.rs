@@ -215,6 +215,13 @@ pub struct AgentSessionsListResult {
     /// runs in (DF-225 R3); the catalogue is polled faster while any are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_terminals_without_session: Vec<String>,
+    /// Host-owned managed shell origins, including bound and exited records.
+    /// Consumers render only live unbound shells; the exact attempt identifies
+    /// a previously accepted creation without starting another process.
+    #[serde(default)]
+    pub pending_terminals: Vec<crate::terminal::PanelTerminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_instance_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

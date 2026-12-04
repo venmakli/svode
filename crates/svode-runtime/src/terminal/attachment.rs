@@ -513,6 +513,8 @@ mod tests {
                     project: project.clone(),
                     name: "test".into(),
                     space_id: None,
+                    kind: TerminalViewKind::Panel,
+                    attempt_id: None,
                 },
                 created_at: String::new(),
                 tail: Default::default(),

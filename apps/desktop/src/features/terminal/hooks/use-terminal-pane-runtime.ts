@@ -23,6 +23,7 @@ interface UseTerminalPaneRuntimeOptions {
   autoFocus?: boolean;
   /** Focuses the visible terminal whenever this number changes. */
   focusRequest?: number;
+  requiresAttachment?: boolean;
 }
 
 type Disposable = { dispose: () => void };
@@ -56,6 +57,7 @@ export function useTerminalPaneRuntime({
   panelOpen,
   autoFocus = true,
   focusRequest = 0,
+  requiresAttachment = false,
 }: UseTerminalPaneRuntimeOptions) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -94,8 +96,10 @@ export function useTerminalPaneRuntime({
     const ptyId = ptyIdRef.current;
     if (!ptyId || !viewAttachmentRef.current?.acceptsInput()) return false;
     const panel = panelConnection(ptyId);
-    return !panel || (panel.phase === "connected" && panel.writable);
-  }, []);
+    return panel
+      ? panel.phase === "connected" && panel.writable
+      : !requiresAttachment;
+  }, [requiresAttachment]);
   const syncSize = useCallback(() => {
     const terminal = terminalRef.current;
     const ptyId = ptyIdRef.current;
@@ -123,7 +127,7 @@ export function useTerminalPaneRuntime({
       tab.status === "ready" &&
       active &&
       panelOpen &&
-      (!connection || connection.writable),
+      (connection ? connection.writable : !requiresAttachment),
   });
 
   const fitTerminal = useCallback((options: FitRequestOptions = {}) => {

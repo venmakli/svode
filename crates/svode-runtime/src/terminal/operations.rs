@@ -11,6 +11,10 @@ operations! {
             -> PanelTerminal, AppError; Space, Create;
             |p| Address::Space { space: &p.space_path, project: Some(&p.project_path) };
             @channel ["projectPath" => project_path, "spacePath" => space_path];
+        SpawnSession => terminal_spawn_session(project_path: String, space_path: String, title: String, attempt_id: Uuid, cols: u16, rows: u16)
+            -> PanelTerminal, AppError; Space, Create;
+            |p| Address::Space { space: &p.space_path, project: Some(&p.project_path) };
+            @channel ["projectPath" => project_path, "spacePath" => space_path];
         List => terminal_list(project_path: String)
             -> Vec<PanelTerminal>, AppError; Project, Read;
             |p| Address::Project(&p.project_path);
@@ -65,10 +69,14 @@ pub trait TerminalPlacement: Sync {
     fn terminal_stream(&self) -> Option<crate::stream::Stream> {
         None
     }
-    /// Embedded admission has a window/renderer lifetime in addition to the
-    /// project address. The byte-channel provider already owns its lifetime.
-    fn terminal_attachment_current(&self, _project_id: &str) -> bool {
+    /// The byte-channel provider already resolves the issued project. The
+    /// embedded adapter additionally fences the current window binding.
+    fn terminal_project_current(&self, _project_id: &str) -> bool {
         true
+    }
+    /// A positioned attachment also depends on the renderer connection.
+    fn terminal_attachment_current(&self, project_id: &str) -> bool {
+        self.terminal_project_current(project_id)
     }
 
     fn terminal_hold(
@@ -78,7 +86,7 @@ pub trait TerminalPlacement: Sync {
     fn allows_device_paths(&self) -> bool;
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     task: impl FnOnce() -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError> {
     tokio::task::spawn_blocking(task)
@@ -86,7 +94,10 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| AppError::General(format!("Terminal task failed: {error}")))?
 }
 
-async fn project(host: &impl TerminalPlacement, path: &str) -> Result<TerminalProject, AppError> {
+pub(crate) async fn project(
+    host: &impl TerminalPlacement,
+    path: &str,
+) -> Result<TerminalProject, AppError> {
     let identity = host.terminal_identity();
     let config = identity.config_dir().to_owned();
     let machine = identity.identity().machine.id;
@@ -109,6 +120,40 @@ impl<T: TerminalPlacement> TerminalOperations for T {
         let host = self.terminal_host();
         blocking(move || manager.spawn_panel(host, origin, space_path, cols, rows, claim, work))
             .await
+    }
+
+    async fn terminal_spawn_session(
+        &self,
+        project_path: String,
+        space_path: String,
+        title: String,
+        attempt_id: Uuid,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PanelTerminal, AppError> {
+        let origin = project(self, &project_path).await?;
+        let _admission = self.terminal_manager().lock_reentry().await;
+        if !self.terminal_project_current(origin.project_id()) {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        if let Some(existing) =
+            self.terminal_manager()
+                .pending_attempt(&origin, &space_path, &title, attempt_id)?
+        {
+            return Ok(existing);
+        }
+        let (claim, work) = self.terminal_hold(&project_path).await?;
+        if !self.terminal_project_current(origin.project_id()) {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        let manager = self.terminal_manager().clone();
+        let host = self.terminal_host();
+        blocking(move || {
+            manager.spawn_pending_session(
+                host, origin, space_path, title, attempt_id, cols, rows, claim, work,
+            )
+        })
+        .await
     }
 
     async fn terminal_list(&self, project_path: String) -> Result<Vec<PanelTerminal>, AppError> {

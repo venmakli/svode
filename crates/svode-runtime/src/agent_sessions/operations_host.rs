@@ -50,6 +50,14 @@ pub trait AgentHost: Sync {
     ) -> impl Future<Output = Result<(), AppError>> + Send;
     fn repair_catalog_scope(&self, root: &Path) -> impl Future<Output = ()> + Send;
     fn observe_session_rows(&self, sessions: &[AgentSession]);
+    fn begin_terminal_resume(
+        &self,
+        cwd: &Path,
+        pty_id: &str,
+        baseline_activity: &str,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
+    fn terminal_resume_command_delivered(&self, pty_id: &str);
+    fn end_terminal_resume(&self, pty_id: &str);
 
     /// Embedded clients supply window context. Byte clients forward the
     /// authenticated project and Space paths, resolved together by the channel.
@@ -322,7 +330,191 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
     }
 }
 
-impl<T: AgentHost> AgentSessionsOperations for T {
+impl<T: AgentHost + crate::terminal::TerminalPlacement> AgentSessionsOperations for T {
+    async fn agent_sessions_reenter(
+        &self,
+        project_path: String,
+        session_id: String,
+    ) -> Result<super::AgentSessionReentryResult, AppError> {
+        use super::reentry::{self, ReentryDecision};
+        use crate::terminal::operations::{blocking, project};
+        use std::ffi::OsStr;
+        let origin = project(self, &project_path).await?;
+        if !self.terminal_project_current(origin.project_id()) {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        let manager = self.terminal_manager().clone();
+        let _admission = manager.lock_reentry().await;
+        let root = origin.root().to_path_buf();
+        self.repair_catalog_scope(&root).await;
+        let catalog = self.session_catalog();
+        let selected = manager.clone();
+        let search_path = svode_agents::environment::ProcessPath::session()
+            .get()
+            .await
+            .map(OsStr::to_os_string);
+        // Re-read the same host catalog (including native rebind) before selecting a live or resumable session.
+        let current = catalog
+            .list(
+                root.clone(),
+                self.sessions(),
+                self.setup(),
+                self.catalog_terminals(),
+            )
+            .await?;
+        self.observe_session_rows(&current.sessions);
+        let decision = blocking(move || {
+            let surfaces = match selected.list_agent_surfaces() {
+                Ok(surfaces) => surfaces,
+                Err(error) => {
+                    return Ok(ReentryDecision::Complete(
+                        reentry::terminal_unavailable_result(
+                            session_id,
+                            format!("Failed to read managed terminal surfaces: {error}"),
+                        ),
+                    ));
+                }
+            };
+            let home = catalog.home_dir().to_path_buf();
+            reentry::select_reentry(
+                &catalog,
+                project_path,
+                session_id,
+                surfaces,
+                selected.writers(),
+                |session, scope| {
+                    reentry::resolve_agent_cli_binary(
+                        &session.source,
+                        scope,
+                        &home,
+                        search_path.as_deref(),
+                    )
+                },
+            )
+        })
+        .await?;
+        let (spawn, claim, baseline_activity) = match decision {
+            ReentryDecision::Complete(result) => {
+                if let Some(id) = &result.pty_id {
+                    manager.require_panel(&origin, id)?;
+                }
+                return Ok(result);
+            }
+            ReentryDecision::Spawn {
+                spawn,
+                claim,
+                baseline_activity,
+            } => (spawn, claim, baseline_activity),
+        };
+        let result =
+            svode_core::git::version_context::scope_project(origin.root().to_path_buf(), async {
+                let cwd = PathBuf::from(&spawn.cwd);
+                self.prepare_turn(&cwd, None).await?;
+                if !self.terminal_project_current(origin.project_id()) {
+                    return Err(AppError::RuntimeCapabilityUnavailable);
+                }
+                let (project_hold, work) = self
+                    .terminal_hold(&spawn.mcp_project_path.as_ref().expect("resolved project"))
+                    .await?;
+                let host = self.terminal_host();
+                let spawn_on_host = spawn.clone();
+                let terminal_manager = manager.clone();
+                let session = blocking(move || {
+                    terminal_manager.spawn_agent_shell_session(
+                        host,
+                        origin,
+                        &spawn_on_host,
+                        claim,
+                        project_hold,
+                        work,
+                    )
+                })
+                .await?;
+                let id = session.pty_id.clone();
+                if let Err(error) = self
+                    .begin_terminal_resume(&cwd, &id, &baseline_activity)
+                    .await
+                {
+                    let manager = manager.clone();
+                    let id = id.clone();
+                    let _ = blocking(move || manager.kill(&id)).await;
+                    self.end_terminal_resume(&session.pty_id);
+                    return Err(error);
+                }
+                let terminal_manager = manager.clone();
+                let command = spawn.clone();
+                if let Err(error) =
+                    blocking(move || terminal_manager.start_agent_command(session, command)).await
+                {
+                    let manager = manager.clone();
+                    let stop = id.clone();
+                    let _ = blocking(move || manager.kill(&stop)).await;
+                    self.end_terminal_resume(&id);
+                    return Err(error);
+                }
+                self.terminal_resume_command_delivered(&id);
+                Ok(id)
+            })
+            .await;
+        // Keep structured authority refusal for the existing Git recovery UI.
+        if matches!(&result, Err(AppError::GitVersionAuthorConflict)) {
+            return Err(AppError::GitVersionAuthorConflict);
+        }
+        Ok(reentry::spawn_result(&spawn, result))
+    }
+
+    async fn terminal_register_agent_session(
+        &self,
+        project_path: String,
+        pty_id: String,
+        agent_session_id: String,
+    ) -> Result<(), AppError> {
+        use crate::terminal::operations::{blocking, project};
+        let origin = project(self, &project_path).await?;
+        if !self.terminal_project_current(origin.project_id()) {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        let manager = self.terminal_manager().clone();
+        let _admission = manager.lock_reentry().await;
+        manager.require_panel(&origin, &pty_id)?;
+        let catalog = self.session_catalog();
+        let current = catalog
+            .list(
+                origin.root().to_path_buf(),
+                self.sessions(),
+                self.setup(),
+                self.catalog_terminals(),
+            )
+            .await?;
+        let session = current
+            .sessions
+            .iter()
+            .find(|session| session.is_addressed_by(&agent_session_id))
+            .ok_or_else(|| AppError::General("Session is not in the addressed project".into()))?;
+        if session.runtime.as_ref().is_some_and(|runtime| {
+            runtime.pty_id.as_deref() == Some(pty_id.as_str()) && runtime.live
+        }) {
+            return Ok(());
+        }
+        let (pending, listed) = manager.terminal_for_registration(&origin, &pty_id)?;
+        // Preserve the existing pending-session recognition rule, but verify the
+        // candidate against host times, physical cwd and the actual pending PTY.
+        let matching = super::reentry::match_pending_session(
+            &pending,
+            listed,
+            origin.root(),
+            &current.sessions,
+        );
+        if matching.is_none_or(|matched| matched.id != session.id) {
+            return Err(AppError::General(
+                "Session does not match the pending terminal".into(),
+            ));
+        }
+        let session = session.clone();
+        let manager = manager.clone();
+        blocking(move || manager.register_addressed_session(&origin, &pty_id, &session)).await
+    }
+
     async fn agent_sessions_list(
         &self,
         project_path: String,
@@ -336,6 +528,12 @@ impl<T: AgentHost> AgentSessionsOperations for T {
             .list(root, agents, setup, self.catalog_terminals())
             .await?;
         result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
+        let terminal_project =
+            crate::terminal::operations::project(self, &result.project_path).await?;
+        result.pending_terminals = self
+            .terminal_manager()
+            .pending_sessions(&terminal_project)?;
+        result.terminal_instance_id = Some(self.identity_host().identity().instance_id);
         self.observe_session_rows(&result.sessions);
         Ok(result)
     }
@@ -352,6 +550,12 @@ impl<T: AgentHost> AgentSessionsOperations for T {
             .list_saved(root, agents, self.catalog_terminals())
             .await?;
         result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
+        let terminal_project =
+            crate::terminal::operations::project(self, &result.project_path).await?;
+        result.pending_terminals = self
+            .terminal_manager()
+            .pending_sessions(&terminal_project)?;
+        result.terminal_instance_id = Some(self.identity_host().identity().instance_id);
         Ok(result)
     }
 
@@ -368,6 +572,12 @@ impl<T: AgentHost> AgentSessionsOperations for T {
             .refresh(root, agents, setup, self.catalog_terminals())
             .await?;
         result.owner = Some(project_owner(self.identity_host(), &mut result.sessions));
+        let terminal_project =
+            crate::terminal::operations::project(self, &result.project_path).await?;
+        result.pending_terminals = self
+            .terminal_manager()
+            .pending_sessions(&terminal_project)?;
+        result.terminal_instance_id = Some(self.identity_host().identity().instance_id);
         self.observe_session_rows(&result.sessions);
         Ok(result)
     }

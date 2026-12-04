@@ -5161,3 +5161,176 @@ async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen()
         server.kill().await.unwrap();
     }).await.expect("managed cover local/owner transport fixture");
 }
+
+/// A real host-owned session PTY runs only an isolated synthetic native CLI.
+/// Its accepted resume work survives route loss, deduplicates across devices,
+/// and late registration uses the same owner instead of a Desktop process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_session_terminals_reenter_and_restore_exact_host_work() {
+    use svode_agents::host::AgentSetupHost;
+    use svode_core::agent_adapters::AgentAdapterKind;
+    use svode_core::git::policy::{GitUserPolicy, write_user_policy};
+    use svode_runtime::agent_sessions::test_support::{
+        hermes_execute, hermes_session, hermes_store,
+    };
+    timeout(Duration::from_secs(75), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let a = fixture.path().join("managed-a");
+        let b = fixture.path().join("managed-b");
+        make_project(&a, "A", None);
+        make_project(&b, "B", None);
+        let git = |args: &[&str]| {
+            let value = Command::new("git").arg("-C").arg(&a).args(args).output().unwrap();
+            assert!(value.status.success(), "git {args:?}: {value:?}");
+            String::from_utf8(value.stdout).unwrap().trim().to_owned()
+        };
+        git(&["config", "user.name", "Host config"]);
+        git(&["config", "user.email", "host@example.test"]);
+        svode_core::git::ops::ensure_svode_gitignore(&a).unwrap();
+        svode_core::storage::local_rules::repair_local_rules(&svode_core::git::cli::GitCli::detect().unwrap(), &a).await.unwrap();
+        write_user_policy(&a, &GitUserPolicy { auto_commit_content: true, auto_commit_system: true, auto_commit_structural: true, auto_sync: false }).unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "-qm", "Baseline"]);
+        let home = fixture.path().join("home");
+        let hermes_home = home.join(".hermes");
+        let db = hermes_home.join("state.db");
+        let bin = fixture.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("hermes");
+        let launches = fixture.path().join("launches");
+        let script = format!(r#"#!/bin/sh
+case "$*" in
+  *--version*) printf 'Hermes Agent (2026.9.24)\n'; exit 0 ;;
+  *--resume*) ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "$*" >> '{}'
+printf 'MANAGED_READY %s %s\n' "$$" "$PWD"
+case "$*" in *resume-original*) printf 'Original accepted work\n' > managed.md;; esac
+IFS= read -r line
+printf 'MANAGED_DONE\n'
+"#, launches.display());
+        svode_testkit::write_executable(&fake, &script).unwrap();
+        let shell = fixture.path().join("shell");
+        svode_testkit::write_executable(&shell, &format!("#!/bin/sh\nexport HOME='{}'\nexport HERMES_HOME='{}'\nexport PATH='{}':\"$PATH\"\ncase \"$*\" in *SVODE_ENV*) printf '\\0SVODE_ENV\\0'; /usr/bin/env -0; exit ;; esac\nexec /bin/sh \"$@\"\n", home.display(), hermes_home.display(), bin.display())).unwrap();
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let old = now() - 600;
+        let a_cwd = a.canonicalize().unwrap().to_string_lossy().into_owned();
+        let sql = ["resume-original", "resume-other"].map(|id| hermes_session(id, "cli", Some(&a_cwd), &format!("started_at={old}, last_activity_at={old}"))).join("");
+        let initial_db = db.clone();
+        tokio::task::spawn_blocking(move || hermes_store(&initial_db, &sql)).await.unwrap();
+        let setup = AgentSetupHost::new(&installation.data, installation.config().to_owned());
+        for adapter in AgentAdapterKind::ALL { setup.set_choice(adapter.as_str(), adapter == AgentAdapterKind::Hermes).unwrap(); }
+        let runtime = RuntimeHost::open(installation.config()).unwrap();
+        let a_address = register(&installation, &a, "managed-a", &runtime);
+        let b_address = register(&installation, &b, "managed-b", &runtime);
+        let a_scope = project_scope(&a_address);
+        let b_scope = project_scope(&b_address);
+        let env_path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let mut process = installation.command(&[&a,&b]).env("SHELL",&shell).env("HERMES_HOME",&hermes_home).env("PATH",env_path).stdout(Stdio::null()).spawn().unwrap();
+        let local = connect(&installation,&mut process).await;
+        let install = tempfile::tempdir().unwrap();
+        let device_host = RuntimeHost::open(install.path()).unwrap();
+        let device = DeviceIdentity { id: device_host.identity().owner().device_id, name: "Session test device".into() };
+        let (owner, mut bridge) = open_owner_bridge(&installation,&device,Some(&local.hello().machine),SUPPORTED_GENERATIONS).await;
+        let owner = owner.unwrap();
+        owner.confirm_owner_profile(&ParticipantProfile { name: "Original participant".into(), email: "original@example.test".into() }).await.unwrap();
+        let (original, other) = timeout(Duration::from_secs(12),async {
+            loop {
+                let list=call(&owner,a_scope.clone(),"agent_sessions_list",json!({})).await;
+                let rows=list["sessions"].as_array().unwrap();
+                let one=rows.iter().find(|row| row["sourceSessionId"]=="resume-original");
+                let two=rows.iter().find(|row| row["sourceSessionId"]=="resume-other");
+                if let (Some(one),Some(two))=(one,two) { break (one["id"].as_str().unwrap().to_owned(),two["id"].as_str().unwrap().to_owned()); }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("host native catalog fixture");
+        // Host startup/standard repairs must be separated from the accepted
+        // participant version. Do not annex unrelated local dirty files.
+        call(&local,space_scope(&a_address,None),"git_close_version_groups",json!({"left":null})).await;
+        timeout(Duration::from_secs(12),async {
+            while !git(&["status","--porcelain"]).is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap_or_else(|error| panic!("host baseline did not settle: {error:?}; status: {}",git(&["status","--porcelain"])));
+        let args=object(json!({"sessionId":original}));
+        let key=owner.operation_key();
+        let spawned=owner.call_keyed(a_scope.clone(),"agent_sessions_reenter",args.clone(),key).await.unwrap_or_else(|error| panic!("admitted resume: {error:?}; status: {}; log: {}",git(&["status","--porcelain"]),git(&["log","-3","--format=%an|%s"])));
+        assert_eq!(spawned["mode"],"spawned-resume-pty", "{spawned:?}");
+        let id=spawned["ptyId"].as_str().unwrap();
+        let mut view=owner.follow(a_scope.clone(),Capability::Terminals,id.into(),None).await.unwrap();
+        let first_snapshot=terminal_snapshot(&mut view).await;
+        let first_grant=first_snapshot["writer"]["grant"].clone();
+        let replayed = first_snapshot["chunks"].as_array().unwrap().iter().map(|chunk| chunk["data"].as_str().unwrap()).collect::<String>();
+        if !replayed.contains("MANAGED_READY") { terminal_until(&mut view,|output|output.contains("MANAGED_READY")).await; }
+        assert_eq!(owner.call_keyed(a_scope.clone(),"agent_sessions_reenter",args.clone(),key).await.unwrap(),spawned);
+        let existing=local.call_keyed(a_scope.clone(),"agent_sessions_reenter",args.clone(),local.operation_key()).await.unwrap();
+        assert_eq!(existing["mode"],"focused-managed-pty");
+        assert_eq!(existing["ptyId"],id);
+        assert_eq!(fs::read_to_string(&launches).unwrap().lines().count(),1);
+        let conflicting=local.call_keyed(a_scope.clone(),"agent_sessions_reenter",object(json!({"sessionId":other})),local.operation_key()).await;
+        assert!(matches!(&conflicting, Err(ChannelError::Operation(RuntimeError::Operation{code,..})) if code=="git_version_author_conflict"),"{conflicting:?}");
+        assert_eq!(fs::read_to_string(&launches).unwrap().lines().count(),1);
+        assert_eq!(call(&owner,a_scope.clone(),"terminal_list",json!({})).await,json!([]));
+        assert!(local.follow(b_scope.clone(),Capability::Terminals,id.into(),None).await.is_err());
+        assert!(local.call(b_scope.clone(),"terminal_register_agent_session",object(json!({"ptyId":id,"agentSessionId":original}))).await.is_err());
+        let mut second=local.follow(a_scope.clone(),Capability::Terminals,id.into(),None).await.unwrap();
+        let read_only=terminal_snapshot(&mut second).await;
+        assert!(read_only["writer"]["grant"].is_null());
+        call(&local,a_scope.clone(),"terminal_takeover",json!({"ptyId":id,"attachment":read_only["attachmentId"]})).await;
+        let taken=terminal_writer(&mut second).await;
+        let grant=taken["grant"].clone();
+        assert!(!grant.is_null());
+        assert!(owner.call(a_scope.clone(),"terminal_write",object(json!({"ptyId":id,"grant":first_grant,"data":"stale\r"}))).await.is_err());
+        drop(view);drop(owner);assert!(bridge.wait().await.unwrap().success());
+        let again=local.call_keyed(a_scope.clone(),"agent_sessions_reenter",args,local.operation_key()).await.unwrap();
+        assert_eq!(again["ptyId"],id);
+        assert_eq!(fs::read_to_string(&launches).unwrap().lines().count(),1);
+        call(&local,a_scope.clone(),"terminal_write",json!({"ptyId":id,"grant":grant,"data":"done\r"})).await;
+        terminal_until(&mut second,|output|output.contains("MANAGED_DONE")).await;
+        drop(second);
+        call(&local,a_scope.clone(),"terminal_kill",json!({"ptyId":id})).await;
+        timeout(Duration::from_secs(10),async { loop {
+            if git(&["log","-1","--format=%an|%ae|%cn|%ce"])=="Original participant|original@example.test|Svode|runtime@svode.invalid" { break; }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }}).await.expect("original accepted resume work retains its author after client loss");
+
+        // A new managed shell is visible in the host catalog, not the generic
+        // panel. Its late-native registration is verified against the host row.
+        let pending_key=local.operation_key();
+        let pending_args=object(json!({"title":"Pending fixture","attemptId":pending_key.key,"cols":80,"rows":24}));
+        let pending=local.call_keyed(space_scope(&a_address,None),"terminal_spawn_session",pending_args.clone(),pending_key).await.unwrap();
+        let repeated=local.call_keyed(space_scope(&a_address,None),"terminal_spawn_session",pending_args,local.operation_key()).await.unwrap();
+        assert_eq!(pending["ptyId"],repeated["ptyId"]);
+        let pending_id=pending["ptyId"].as_str().unwrap();
+        let catalog=call(&local,a_scope.clone(),"agent_sessions_list",json!({})).await;
+        assert_eq!(catalog["pendingTerminals"][0]["ptyId"],pending_id);
+        assert_eq!(call(&local,b_scope.clone(),"agent_sessions_list",json!({})).await["pendingTerminals"],json!([]));
+        assert_eq!(call(&local,a_scope.clone(),"terminal_list",json!({})).await,json!([]));
+        assert!(local.call(a_scope.clone(),"terminal_register_agent_session",object(json!({"ptyId":pending_id,"agentSessionId":"not-a-session"}))).await.is_err());
+        let mut pending_view=local.follow(a_scope.clone(),Capability::Terminals,pending_id.into(),None).await.unwrap();
+        let pending_snapshot=terminal_snapshot(&mut pending_view).await;
+        let pending_grant=pending_snapshot["writer"]["grant"].clone();
+        let active=now();
+        let update=hermes_session("native-pending","cli",Some(&a_cwd),&format!("started_at={active}, last_activity_at={active}"));
+        let update_db=db.clone();
+        tokio::task::spawn_blocking(move || hermes_execute(&update_db,&update)).await.unwrap();
+        call(&local,a_scope.clone(),"terminal_write",json!({"ptyId":pending_id,"grant":pending_grant,"data":format!("'{}' --resume native-pending\r",fake.display())})).await;
+        terminal_until(&mut pending_view,|output|output.contains("MANAGED_READY")).await;
+        let native_id=timeout(Duration::from_secs(10),async { loop {
+            let list=call(&local,a_scope.clone(),"agent_sessions_list",json!({})).await;
+            if let Some(row)=list["sessions"].as_array().unwrap().iter().find(|row|row["sourceSessionId"]=="native-pending") { break row["id"].as_str().unwrap().to_owned(); }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }}).await.unwrap();
+        call(&local,a_scope.clone(),"terminal_register_agent_session",json!({"ptyId":pending_id,"agentSessionId":native_id})).await;
+        let bound=call(&local,a_scope.clone(),"agent_sessions_list",json!({})).await;
+        assert_eq!(bound["pendingTerminals"][0]["attemptId"], json!(pending_key.key));
+        assert_eq!(bound["sessions"].as_array().unwrap().iter().find(|row|row["id"]==native_id).unwrap()["runtime"]["ptyId"],pending_id);
+        let existing=local.call_keyed(a_scope.clone(),"agent_sessions_reenter",object(json!({"sessionId":native_id})),local.operation_key()).await.unwrap();
+        assert_eq!(existing["ptyId"],pending_id);
+        drop(pending_view);
+        call(&local,a_scope,"terminal_kill",json!({"ptyId":pending_id})).await;
+        process.kill().await.unwrap();
+    }).await.expect("bounded managed host PTY scenario");
+}

@@ -19,6 +19,8 @@ import { useAgentSessionCatalog } from "./use-agent-session-catalog";
 export interface AgentSessionView {
   /** Catalog id the target resolves to after identity handoffs. */
   sessionId: string;
+  projectPath: string | null;
+  terminalsSupported: boolean;
   session: AgentSession | null;
   ptyId: string | null;
   reentryResult: AgentSessionReentryResult | null;
@@ -64,6 +66,7 @@ export function useAgentSessionView(
   { focusTerminal: focusOnOpen = false }: AgentSessionOpenOptions = {},
 ): AgentSessionView {
   const runtime = useSessionRuntime();
+  const projectPath = useAgentSessionCatalog((state) => state.projectPath);
   const catalog = useAgentSessionCatalog((state) => state.result);
   const catalogError = useAgentSessionCatalog((state) => state.error);
   const sessions = useAgentSessionCatalog((state) => state.sessions);
@@ -108,12 +111,14 @@ export function useAgentSessionView(
   }, [loadTarget, targetKey, targetLaunchId, targetSessionId]);
   const unresolved = !session && !ptyId;
   const checking = unresolved && (checkedKey !== targetKey || runtime.pending);
-  const remoteAbsenceUnconfirmed = runtime.remote && (
-    !runtime.available ||
-    catalogError !== null ||
-    !catalog ||
-    confirmedMissingAgentSessionKeys(catalog, [{ kind: "session", sessionId }]).length === 0
-  );
+  const remoteAbsenceUnconfirmed =
+    runtime.remote &&
+    (!runtime.available ||
+      catalogError !== null ||
+      !catalog ||
+      confirmedMissingAgentSessionKeys(catalog, [
+        { kind: "session", sessionId },
+      ]).length === 0);
   const unavailable = unresolved && !checking && remoteAbsenceUnconfirmed;
 
   const listed = session !== null;
@@ -128,11 +133,17 @@ export function useAgentSessionView(
   const [focusTerminal, setFocusTerminal] = useState(focusOnOpen);
 
   const continueInTerminal = useCallback(() => {
-    if (!session || isRemoteCopyKey(session.projectPath)) return;
+    if (!session || !runtime.available || !runtime.terminalsSupported) return;
     setAttachedPtyId(null);
     setFocusTerminal(true);
-    void reenter(session);
-  }, [reenter, session]);
+    if (projectPath) void reenter(session, projectPath);
+  }, [
+    reenter,
+    session,
+    projectPath,
+    runtime.available,
+    runtime.terminalsSupported,
+  ]);
 
   const closeTerminal = useCallback(async () => {
     if (!ptyId) return;
@@ -140,12 +151,12 @@ export function useAgentSessionView(
   }, [closeCatalogTerminal, ptyId, sessionId]);
 
   const externalTerminalCwd = isRemoteCopyKey(session?.projectPath)
-    ? null :
-    reentryResult?.cwd ??
-    reentryResult?.command?.cwd ??
-    session?.resumeCommand?.cwd ??
-    session?.cwd ??
-    null;
+    ? null
+    : (reentryResult?.cwd ??
+      reentryResult?.command?.cwd ??
+      session?.resumeCommand?.cwd ??
+      session?.cwd ??
+      null);
   const openExternalTerminal = useCallback(async () => {
     if (!externalTerminalCwd) return;
     await openSessionCwdInExternalTerminal(externalTerminalCwd);
@@ -153,6 +164,8 @@ export function useAgentSessionView(
 
   return {
     sessionId,
+    projectPath,
+    terminalsSupported: runtime.terminalsSupported,
     session,
     ptyId,
     reentryResult,

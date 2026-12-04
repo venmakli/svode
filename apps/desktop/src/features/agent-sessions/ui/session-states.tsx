@@ -72,7 +72,9 @@ export function SessionMetadataPopover({
             <dd>{agents.label(session.source)}</dd>
             {session.machineName && (
               <>
-                <dt className="text-muted-foreground">{m.settings_machines_host()}</dt>
+                <dt className="text-muted-foreground">
+                  {m.settings_machines_host()}
+                </dt>
                 <dd>{session.machineName}</dd>
               </>
             )}
@@ -96,7 +98,10 @@ export function SessionMetadataPopover({
               {m.sessions_metadata_cwd()}
             </dt>
             <dd className="break-all">
-              {session.cwdLabel ?? session.cwd ?? session.resumeCommand?.cwd ?? "—"}
+              {session.cwdLabel ??
+                session.cwd ??
+                session.resumeCommand?.cwd ??
+                "—"}
             </dd>
             <dt className="text-muted-foreground">
               {m.sessions_metadata_session_id()}
@@ -146,7 +151,7 @@ export function ReentryErrorState({
 }: {
   result: AgentSessionReentryResult;
   onCopyCommand: () => void;
-  onOpenExternalTerminal: () => void;
+  onOpenExternalTerminal: (() => void) | null;
   onRetry?: () => void;
 }) {
   const command = result.command?.display;
@@ -179,14 +184,16 @@ export function ReentryErrorState({
                   <Copy data-icon="inline-start" />
                   {m.sessions_action_copy_resume_command()}
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={onOpenExternalTerminal}
-                >
-                  <ExternalTerminalIcon data-icon="inline-start" />
-                  {m.sessions_action_open_external_terminal()}
-                </Button>
+                {onOpenExternalTerminal && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={onOpenExternalTerminal}
+                  >
+                    <ExternalTerminalIcon data-icon="inline-start" />
+                    {m.sessions_action_open_external_terminal()}
+                  </Button>
+                )}
               </>
             )}
           </div>

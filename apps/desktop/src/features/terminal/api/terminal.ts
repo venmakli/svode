@@ -2,7 +2,6 @@ import {
   killTerminal as killTerminalCommand,
   openTerminalAttachment,
   takeoverTerminal,
-  supportsLocalTerminalBinding,
   detachPanelRoute,
   listTerminals as listTerminalSessions,
   onTerminalError as listenTerminalErrors,
@@ -27,12 +26,7 @@ import type {
   TerminalResourcePathDto,
 } from "@/platform/terminal";
 
-export {
-  openTerminalAttachment,
-  takeoverTerminal,
-  detachPanelRoute,
-  supportsLocalTerminalBinding,
-};
+export { openTerminalAttachment, takeoverTerminal, detachPanelRoute };
 
 export type {
   TerminalErrorEvent,
@@ -58,9 +52,18 @@ export function spawnManagedTerminal(
   cwd: string,
   cols: number,
   rows: number,
-  mcpProjectPath?: string | null,
+  projectPath: string,
+  title: string,
+  attemptId: string,
 ) {
-  return spawnManagedTerminalSession(cwd, cols, rows, mcpProjectPath);
+  return spawnManagedTerminalSession(
+    cwd,
+    cols,
+    rows,
+    projectPath,
+    title,
+    attemptId,
+  );
 }
 
 export function writeTerminal(ptyId: string, data: string): Promise<void> {

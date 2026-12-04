@@ -1,4 +1,5 @@
 import type { AgentSession } from "./types";
+import { NEW_SESSION_ID_PREFIX } from "./pending";
 
 /**
  * Whether a catalog id names the session: its own id or that of another
@@ -47,6 +48,13 @@ export function resolveAgentSessionId(
   const listed = sessions.find((session) =>
     agentSessionHasId(session, handedOff),
   );
+  if (!listed && handedOff.startsWith(NEW_SESSION_ID_PREFIX)) {
+    const ptyId = handedOff.slice(NEW_SESSION_ID_PREFIX.length);
+    const bound = sessions.find(
+      (session) => session.runtime?.live && session.runtime.ptyId === ptyId,
+    );
+    if (bound) return bound.id;
+  }
   const sessionId = listed?.id ?? handedOff;
   if (!target.launchId || listed) return sessionId;
   const canonical = sessions.find(

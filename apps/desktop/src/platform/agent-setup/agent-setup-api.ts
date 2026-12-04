@@ -1,3 +1,4 @@
+import { bindPrivateSignInTerminal } from "@/platform/terminal";
 import type {
   AgentCheckDto,
   AgentInfoDto,
@@ -118,7 +119,12 @@ export function removeAgentAdapter(agent: string): Promise<AgentSetupDto> {
 
 /** Opens a terminal that runs the agent's own sign-in command. */
 export function signInAgent(agent: string): Promise<TerminalSession> {
-  return invokeCommand<TerminalSession>("agent_setup_sign_in", { agent });
+  return invokeCommand<TerminalSession>("agent_setup_sign_in", { agent }).then(
+    (session) => {
+      bindPrivateSignInTerminal(session.ptyId);
+      return session;
+    },
+  );
 }
 
 /** What the user enters for a custom ACP agent. */

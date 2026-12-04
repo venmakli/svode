@@ -26,6 +26,7 @@ export class RuntimeCreationNeedsCheck extends Error {
   constructor(
     private readonly readOutcome: () => Promise<unknown>,
     cause: unknown,
+    readonly runtimeInstanceId?: string,
   ) {
     super(m.runtime_error_outcome_unknown(), { cause });
   }
@@ -159,7 +160,9 @@ async function invokeRuntimeRequest<T>(
   }
   // An accepted import has an original owner independent of the current
   // renderer selection. Its caller handles the scoped UI handoff.
-  const preserveImportOutcome = request.type === "managed_attachment_import";
+  const preserveImportOutcome =
+    request.type === "managed_attachment_import" ||
+    request.operation === "terminal_spawn_session";
   try {
     const result = await (send
       ? send()
@@ -193,10 +196,37 @@ async function invokeRuntimeRequest<T>(
             { cause: error },
           );
         case "creation_outcome_unknown":
+          if (
+            "key" in error &&
+            request.operation === "terminal_spawn_session"
+          ) {
+            return Promise.reject(
+              new RuntimeCreationNeedsCheck(
+                () =>
+                  invokeRuntimeRequest(
+                    {
+                      type: "check_terminal_creation",
+                      params: request.params,
+                      key: error.key,
+                    },
+                    {},
+                    getActiveCopySession(),
+                  ),
+                error,
+                (error.key as { instanceId?: string }).instanceId,
+              ),
+            );
+          }
           // Terminal creation recovery reads the host registry. No page or
           // collection creation checker can resolve a PTY, and spawn is never
           // retried automatically.
-          if (request.operation === "terminal_spawn") {
+          if (
+            [
+              "terminal_spawn",
+              "terminal_spawn_session",
+              "agent_sessions_reenter",
+            ].includes(String(request.operation))
+          ) {
             throw new RuntimeOutcomeUnknownError(
               m.runtime_error_outcome_unknown(),
               { cause: error },
@@ -274,7 +304,7 @@ async function invokeRuntimeRequest<T>(
       }
     }
     if (
-      preserveImportOutcome &&
+      request.type === "managed_attachment_import" &&
       !(error && typeof error === "object" && "class" in error)
     ) {
       const params = request.params as {
@@ -290,6 +320,18 @@ async function invokeRuntimeRequest<T>(
           }),
         error,
       );
+    }
+    if (
+      request.operation === "terminal_spawn_session" &&
+      !(
+        error &&
+        typeof error === "object" &&
+        ("class" in error || "kind" in error)
+      )
+    ) {
+      throw new RuntimeOutcomeUnknownError(m.runtime_error_outcome_unknown(), {
+        cause: error,
+      });
     }
     throw error;
   }

@@ -38,6 +38,9 @@ export function useSessionRuntime() {
     connected,
     supported,
     deviceAgentsSupported,
+    terminalsSupported:
+      !remote ||
+      (connected && status?.capabilities?.includes("terminals") === true),
     pending,
     phase: status?.phase,
     epoch,

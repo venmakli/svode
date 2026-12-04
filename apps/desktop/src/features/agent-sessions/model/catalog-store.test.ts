@@ -510,3 +510,170 @@ test("an unlisted terminal that exits leaves its last session", async () => {
   expect(store.getState().sessions[0]?.runtime).toBe(undefined);
   expect(store.getState().unlistedTerminalPtyIds.size).toBe(0);
 });
+
+test("accepted managed spawn detaches on project change and restores host pending identity", async () => {
+  const api = fakeCatalogApi();
+  const restored = {
+    ptyId: "pty-host-a",
+    name: "New session",
+    cwd: "/project",
+    shell: "sh",
+    rows: 30,
+    cols: 120,
+    projectAddress: { machineId: "a", projectId: "a" },
+    instanceId: "runtime-a",
+    spaceId: null,
+    createdAt: "2026-09-29T10:00:00Z",
+    live: true,
+  };
+  let release!: (value: typeof restored) => void;
+  api.spawnTerminal = () =>
+    new Promise((resolve) => {
+      release = resolve;
+    });
+  api.list = async (projectPath) => ({
+    ...listResult([]),
+    projectPath,
+    pendingTerminals: projectPath === "/project" ? [restored] : [],
+  });
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+  const accepted = store
+    .getState()
+    .openNewSessionTerminal(rootScope, "New session");
+  store.getState().setProject("/other");
+  release(restored);
+  expect(await accepted).toBeNull();
+  expect(api.calls.some((call) => call.startsWith("close:"))).toBe(false);
+  await store.getState().load();
+  expect(store.getState().pendingTerminals).toEqual([]);
+  store.getState().setProject("/project");
+  await store.getState().load();
+  expect(
+    store.getState().pendingTerminals.map((pending) => pending.id),
+  ).toEqual(["new-session:pty-host-a"]);
+  const bound = listedSession({
+    id: "cli:actual",
+    runtime: { ptyId: "pty-host-a", live: true },
+  });
+  api.list = async () => ({ ...listResult([bound]), pendingTerminals: [] });
+  await store.getState().load();
+  expect(store.getState().pendingHandoffs).toEqual({
+    "new-session:pty-host-a": "cli:actual",
+  });
+  expect(store.getState().sessions.map((row) => row.id)).toEqual([
+    "cli:actual",
+  ]);
+});
+
+test("unknown pending spawn checks the original host attempt and never spawns twice", async () => {
+  const { RuntimeOutcomeUnknownError } =
+    await import("@/platform/runtime/client");
+  const api = fakeCatalogApi();
+  let accepted: import("@/platform/terminal").PanelTerminal | undefined;
+  let spawns = 0;
+  api.spawnTerminal = async (cwd, _project, title, attemptId) => {
+    spawns++;
+    accepted = {
+      ptyId: "lost-reply",
+      cwd,
+      shell: "sh",
+      cols: 80,
+      rows: 24,
+      name: title,
+      spaceId: null,
+      createdAt: "2026-10-31T00:00:00Z",
+      live: true,
+      attemptId,
+      instanceId: "host",
+      projectAddress: { machineId: "m", projectId: "p" },
+    };
+    throw new RuntimeOutcomeUnknownError("unknown");
+  };
+  api.refresh = async () => ({
+    ...listResult([]),
+    pendingTerminals: accepted ? [accepted] : [],
+  });
+  api.list = api.refresh;
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+  await expect(
+    store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).rejects.toThrow("unknown");
+  expect(
+    await store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).toBe("new-session:lost-reply");
+  expect(spawns).toBe(1);
+  expect(store.getState().pendingTerminals).toHaveLength(1);
+  accepted = undefined;
+  await store.getState().load({ force: true });
+  expect(store.getState().pendingTerminals).toEqual([]);
+});
+
+test("a changed runtime instance resolves an unknown old spawn without replay", async () => {
+  const { RuntimeOutcomeUnknownError } =
+    await import("@/platform/runtime/client");
+  const api = fakeCatalogApi();
+  let instance = "original";
+  api.list = api.refresh = async () => ({
+    ...listResult([]),
+    terminalInstanceId: instance,
+    pendingTerminals: [],
+  });
+  let spawns = 0;
+  api.spawnTerminal = async () => {
+    spawns++;
+    throw new RuntimeOutcomeUnknownError("unknown");
+  };
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+  await store.getState().load();
+  await expect(
+    store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).rejects.toThrow("unknown");
+  await expect(
+    store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).rejects.toThrow("unknown");
+  expect(spawns).toBe(1);
+  instance = "restarted";
+  expect(
+    await store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).toBeNull();
+  expect(spawns).toBe(1);
+  await expect(
+    store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).rejects.toThrow("unknown");
+  expect(spawns).toBe(2);
+});
+
+test("a pending attempt in Space A is not the start result of Space B", async () => {
+  const { RuntimeOutcomeUnknownError } =
+    await import("@/platform/runtime/client");
+  const api = fakeCatalogApi();
+  const scopes: string[] = [];
+  api.spawnTerminal = async (cwd) => {
+    scopes.push(cwd);
+    if (cwd === rootScope.path)
+      throw new RuntimeOutcomeUnknownError("unknown A");
+    return { ptyId: "other-space", cwd };
+  };
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+  await expect(
+    store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).rejects.toThrow("unknown A");
+  const child = {
+    ...rootScope,
+    id: "child",
+    scopeId: "child",
+    kind: "space" as const,
+    path: "/project/child",
+  };
+  expect(
+    await store.getState().openNewSessionTerminal(child, "New session"),
+  ).toBe("new-session:other-space");
+  await expect(
+    store.getState().openNewSessionTerminal(rootScope, "New session"),
+  ).rejects.toThrow("unknown A");
+  expect(scopes).toEqual([rootScope.path, child.path]);
+});

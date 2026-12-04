@@ -54,13 +54,13 @@ if (!isolatedProcess) {
   const { mock } = bunTest;
   installDomGlobals(createDom());
   mock.module("@/features/terminal/session-surface", () => ({
-    ManagedTerminalSurface: ({ ptyId }: { ptyId: string }) => (
+    PrivateSignInTerminalSurface: ({ ptyId }: { ptyId: string }) => (
       <div data-terminal={ptyId} />
     ),
-    closeManagedTerminalSurface: async (ptyId: string) => {
+    closePrivateSignInTerminalSurface: async (ptyId: string) => {
       signInTerminals.closed.push(ptyId);
     },
-    subscribeManagedTerminalExit: (listener: (ptyId: string) => void) => {
+    subscribePrivateSignInTerminalExit: (listener: (ptyId: string) => void) => {
       signInTerminals.exit = listener;
       return () => {
         if (signInTerminals.exit === listener) signInTerminals.exit = null;

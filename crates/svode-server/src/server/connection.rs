@@ -566,7 +566,7 @@ impl AgentHost for ClientPlacement {
     }
 
     fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
-        None
+        Some(Arc::new(self.placement.terminals().clone()))
     }
 
     fn agent_client(&self) -> AgentClientId {
@@ -652,7 +652,31 @@ impl AgentHost for ClientPlacement {
             .await;
     }
 
-    fn observe_session_rows(&self, _sessions: &[AgentSession]) {}
+    fn observe_session_rows(&self, sessions: &[AgentSession]) {
+        self.placement
+            .git_service()
+            .observe_terminal_sessions(self.placement.terminals(), sessions);
+    }
+    async fn begin_terminal_resume(
+        &self,
+        cwd: &Path,
+        pty_id: &str,
+        baseline_activity: &str,
+    ) -> Result<(), AppError> {
+        Ok(self
+            .placement
+            .git_service()
+            .begin_terminal_resume(cwd, pty_id, baseline_activity)
+            .await?)
+    }
+    fn terminal_resume_command_delivered(&self, pty_id: &str) {
+        self.placement
+            .git_service()
+            .terminal_resume_command_delivered(pty_id);
+    }
+    fn end_terminal_resume(&self, pty_id: &str) {
+        self.placement.git_service().observe_terminal(pty_id, None);
+    }
 
     async fn session_project(
         &self,

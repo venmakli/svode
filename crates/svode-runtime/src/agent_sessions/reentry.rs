@@ -2,35 +2,48 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::types::{
+use super::reentry_types::{
     AgentSessionReentryError, AgentSessionReentryErrorCode, AgentSessionReentryMode,
     AgentSessionReentryResult,
 };
+use crate::agent_sessions::catalog::{
+    AgentSession, AgentSessionResumeCommand, AgentSessionScopeKind,
+};
+use crate::agent_sessions::terminal_evidence::AgentTerminalSurface;
+use crate::agent_sessions::{
+    AgentSessionCatalog, external_liveness, native_writer_key, resolve_safe_cwd,
+};
 use crate::error::AppError;
+use crate::terminal::{AgentTerminalSpawn, quote_agent_shell_command};
 use svode_agents::writer::{UnknownLiveness, Writer, WriterClaim, WriterRefusal, WriterRegistry};
 use svode_core::agent_adapters::{AgentId, resolve_space_executable};
 use svode_core::system_path;
-use svode_runtime::agent_sessions::catalog::{
-    AgentSession, AgentSessionResumeCommand, AgentSessionScopeKind,
-};
-use svode_runtime::agent_sessions::terminal_evidence::AgentTerminalSurface;
-use svode_runtime::agent_sessions::{
-    AgentSessionCatalog, external_liveness, native_writer_key, resolve_safe_cwd,
-};
-use svode_runtime::terminal::{AgentTerminalSpawn, quote_agent_shell_command};
 
-pub(crate) fn reenter_session<ResolveCli, SpawnShell>(
+pub(crate) enum ReentryDecision {
+    Complete(AgentSessionReentryResult),
+    Spawn {
+        spawn: AgentTerminalSpawn,
+        claim: WriterClaim,
+        baseline_activity: String,
+    },
+}
+
+impl From<AgentSessionReentryResult> for ReentryDecision {
+    fn from(result: AgentSessionReentryResult) -> Self {
+        Self::Complete(result)
+    }
+}
+
+pub(crate) fn select_reentry<ResolveCli>(
     state: &AgentSessionCatalog,
     project_path: String,
     session_id: String,
     terminal_surfaces: Vec<AgentTerminalSurface>,
     writers: &WriterRegistry,
     resolve_cli: ResolveCli,
-    spawn_shell: SpawnShell,
-) -> Result<AgentSessionReentryResult, AppError>
+) -> Result<ReentryDecision, AppError>
 where
     ResolveCli: FnMut(&AgentSession, &Path) -> Option<String>,
-    SpawnShell: FnMut(AgentTerminalSpawn, WriterClaim) -> Result<String, AppError>,
 {
     let list = match state.list_for_reentry(project_path, terminal_surfaces) {
         Ok(list) => list,
@@ -41,7 +54,8 @@ where
                 format!("Project path is not accessible: {path}"),
                 None,
                 Some(path),
-            ));
+            )
+            .into());
         }
         Err(error) => return Err(error),
     };
@@ -57,10 +71,11 @@ where
             format!("Agent session is not scoped to current project: {session_id}"),
             None,
             None,
-        ));
+        )
+        .into());
     };
 
-    reenter_scoped_session(session, &project, writers, resolve_cli, spawn_shell)
+    select_scoped_session(session, &project, writers, resolve_cli)
 }
 
 pub(crate) fn terminal_unavailable_result(
@@ -87,16 +102,14 @@ pub(crate) fn resolve_agent_cli_binary(
     Some(system_path::user_facing_path(&canonical))
 }
 
-fn reenter_scoped_session<ResolveCli, SpawnShell>(
+fn select_scoped_session<ResolveCli>(
     session: &AgentSession,
     project: &Path,
     writers: &WriterRegistry,
     mut resolve_cli: ResolveCli,
-    mut spawn_shell: SpawnShell,
-) -> Result<AgentSessionReentryResult, AppError>
+) -> Result<ReentryDecision, AppError>
 where
     ResolveCli: FnMut(&AgentSession, &Path) -> Option<String>,
-    SpawnShell: FnMut(AgentTerminalSpawn, WriterClaim) -> Result<String, AppError>,
 {
     if let Some(pty_id) = live_managed_pty_id(session) {
         return Ok(AgentSessionReentryResult {
@@ -106,7 +119,8 @@ where
             command: None,
             cwd: None,
             error: None,
-        });
+        }
+        .into());
     }
 
     // The record's command continues the session where its agent does: the
@@ -124,7 +138,8 @@ where
             "Agent session cannot be resumed by its source CLI",
             None,
             None,
-        ));
+        )
+        .into());
     };
 
     let cwd = match resolve_safe_cwd(session, project) {
@@ -137,7 +152,8 @@ where
                 "Agent session cwd is not accessible",
                 Some(command),
                 raw_cwd,
-            ));
+            )
+            .into());
         }
     };
     let scope_dir = scope_config_dir(session, project);
@@ -149,7 +165,8 @@ where
             format!("{resume_program} CLI binary was not found"),
             Some(command),
             Some(cwd),
-        ));
+        )
+        .into());
     };
     let command = resume_command(&program, resume_args, Some(cwd.clone()));
     // Terminal resume under unknown liveness keeps today's behaviour: it is
@@ -163,13 +180,9 @@ where
         Ok(claim) => claim,
         Err(refusal) => {
             let (code, message) = writer_refusal(refusal);
-            return Ok(error_result(
-                session.id.clone(),
-                code,
-                message,
-                Some(command),
-                Some(cwd),
-            ));
+            return Ok(
+                error_result(session.id.clone(), code, message, Some(command), Some(cwd)).into(),
+            );
         }
     };
 
@@ -182,30 +195,76 @@ where
         cwd: cwd.clone(),
         mcp_project_path: Some(system_path::user_facing_path(project)),
     };
-    match spawn_shell(spawn, claim) {
-        Ok(pty_id) => Ok(AgentSessionReentryResult {
+    Ok(ReentryDecision::Spawn {
+        spawn,
+        claim,
+        baseline_activity: session.last_activity_at.clone(),
+    })
+}
+
+pub(crate) fn spawn_result(
+    spawn: &AgentTerminalSpawn,
+    result: Result<String, AppError>,
+) -> AgentSessionReentryResult {
+    let session_id = spawn.agent_session_id.clone();
+    let cwd = spawn.cwd.clone();
+    let command = spawn.command.clone();
+    match result {
+        Ok(pty_id) => AgentSessionReentryResult {
             mode: AgentSessionReentryMode::SpawnedResumePty,
-            session_id: session.id.clone(),
+            session_id,
             pty_id: Some(pty_id),
             command: Some(command),
             cwd: Some(cwd),
             error: None,
-        }),
-        Err(AppError::PathNotAccessible(path)) => Ok(error_result(
-            session.id.clone(),
+        },
+        Err(AppError::PathNotAccessible(path)) => error_result(
+            session_id,
             AgentSessionReentryErrorCode::CwdNotAccessible,
             format!("Agent session cwd is not accessible: {path}"),
             Some(command),
             Some(path),
-        )),
-        Err(error) => Ok(error_result(
-            session.id.clone(),
+        ),
+        Err(error) => error_result(
+            session_id,
             AgentSessionReentryErrorCode::TerminalUnavailable,
             format!("Failed to open managed terminal: {error}"),
             Some(command),
             Some(cwd),
-        )),
+        ),
     }
+}
+
+#[cfg(test)]
+fn reenter_session<ResolveCli, SpawnShell>(
+    state: &AgentSessionCatalog,
+    project_path: String,
+    session_id: String,
+    surfaces: Vec<AgentTerminalSurface>,
+    writers: &WriterRegistry,
+    resolve_cli: ResolveCli,
+    mut spawn_shell: SpawnShell,
+) -> Result<AgentSessionReentryResult, AppError>
+where
+    ResolveCli: FnMut(&AgentSession, &Path) -> Option<String>,
+    SpawnShell: FnMut(AgentTerminalSpawn, WriterClaim) -> Result<String, AppError>,
+{
+    Ok(
+        match select_reentry(
+            state,
+            project_path,
+            session_id,
+            surfaces,
+            writers,
+            resolve_cli,
+        )? {
+            ReentryDecision::Complete(result) => result,
+            ReentryDecision::Spawn { spawn, claim, .. } => {
+                let result = spawn_shell(spawn.clone(), claim);
+                spawn_result(&spawn, result)
+            }
+        },
+    )
 }
 
 /// Why the session cannot take a terminal writer; the resume command stays
@@ -285,10 +344,72 @@ fn scope_config_dir(session: &AgentSession, project: &Path) -> PathBuf {
     project.to_path_buf()
 }
 
+/// The existing late native registration rule is advisory until the host
+/// verifies its current catalogue, pending descriptor and physical scope.
+/// It does not establish an accepted managed caller/VersionWork.
+pub(crate) fn match_pending_session<'a>(
+    pending: &crate::terminal::PanelTerminal,
+    listed: bool,
+    project: &Path,
+    sessions: &'a [AgentSession],
+) -> Option<&'a AgentSession> {
+    let opened = chrono::DateTime::parse_from_rfc3339(&pending.created_at).ok()?;
+    let same = |a: &str, b: &str| {
+        Path::new(a)
+            .canonicalize()
+            .ok()
+            .zip(Path::new(b).canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+    };
+    sessions
+        .iter()
+        .filter(|session| {
+            if session.source.as_str() == "unknown"
+                || session.runtime.as_ref().is_some_and(|rt| {
+                    rt.acp_session.is_some()
+                        || rt
+                            .pty_id
+                            .as_ref()
+                            .is_some_and(|id| id != &pending.session.pty_id)
+                })
+            {
+                return false;
+            }
+            let scope_matches = match session
+                .resume_command
+                .as_ref()
+                .and_then(|cmd| cmd.cwd.as_deref())
+                .or(session.cwd.as_deref())
+            {
+                Some(cwd) => same(cwd, &pending.session.cwd),
+                None => match &pending.space_id {
+                    Some(id) => session.space_id.as_ref() == Some(id),
+                    None => session
+                        .project_path
+                        .as_deref()
+                        .is_some_and(|path| same(path, &system_path::user_facing_path(project))),
+                },
+            };
+            let activity = if listed {
+                session
+                    .started_at
+                    .as_deref()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            } else {
+                None
+            }
+            .or_else(|| chrono::DateTime::parse_from_rfc3339(&session.last_activity_at).ok());
+            scope_matches
+                && activity
+                    .is_some_and(|activity| activity >= opened - chrono::Duration::seconds(5))
+        })
+        .max_by_key(|session| chrono::DateTime::parse_from_rfc3339(&session.last_activity_at).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use svode_runtime::agent_sessions::test_support::{
+    use crate::agent_sessions::test_support::{
         hermes_session as session, hermes_store as store, local_catalog, refresh_hermes, seed_acp,
     };
 

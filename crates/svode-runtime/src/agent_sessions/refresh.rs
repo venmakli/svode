@@ -52,7 +52,7 @@ struct RefreshFlightKey {
 #[derive(Clone)]
 enum RefreshFlightState {
     Pending,
-    Finished(SharedRefreshResult),
+    Finished(Arc<SharedRefreshResult>),
 }
 
 struct RefreshFlight {
@@ -169,7 +169,7 @@ impl AgentSessionsReadCoordinator {
             match state {
                 RefreshFlightState::Pending => {}
                 RefreshFlightState::Finished(result) => {
-                    return result.map_err(AppError::General);
+                    return (*result).clone().map_err(AppError::General);
                 }
             }
 
@@ -281,9 +281,9 @@ impl AgentSessionsReadCoordinator {
                 ))),
             };
 
-            sender.send_replace(RefreshFlightState::Finished(
+            sender.send_replace(RefreshFlightState::Finished(Arc::new(
                 result.map_err(|error| error.to_string()),
-            ));
+            )));
 
             let mut flights = coordinator.inner.flights.lock().await;
             if flights
@@ -375,6 +375,8 @@ mod tests {
                 mode: AgentSessionsCacheMode::Current,
             },
             agent_terminals_without_session: Vec::new(),
+            pending_terminals: Vec::new(),
+            terminal_instance_id: None,
         }
     }
 
@@ -472,7 +474,9 @@ mod tests {
                     .await
             })
         };
-        tokio::task::yield_now().await;
+        // Yielding once does not prove the second task was admitted to the
+        // active flight. Observe the coordinator's actual join before release.
+        wait_until(|| coordinator.inner.coalesced_reads.load(Ordering::Relaxed) == 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         release(&gate);

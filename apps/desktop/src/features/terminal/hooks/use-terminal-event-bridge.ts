@@ -1,3 +1,4 @@
+// Native events remain only for the private local sign-in compatibility PTY.
 import { useEffect } from "react";
 import { onTerminalOutput } from "@/features/terminal/api/terminal";
 import { publishTerminalOutput } from "@/features/terminal/lib/output-bus";

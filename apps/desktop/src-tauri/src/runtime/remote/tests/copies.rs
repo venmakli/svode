@@ -21,6 +21,7 @@ struct ServedCopy {
     instance: Mutex<String>,
     participant: Mutex<String>,
     agent_caps: AtomicBool,
+    terminal_caps: AtomicBool,
     collection_caps: AtomicBool,
     import_caps: AtomicBool,
     uploaded: Mutex<Vec<u8>>,
@@ -29,6 +30,7 @@ struct ServedCopy {
     navigation_caps: AtomicBool,
     routine_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
+    pending_terminal_created: Mutex<Option<(Value, Value)>>,
     file: Mutex<(String, usize)>,
     tree: &'static str,
     reading: Notify,
@@ -48,6 +50,7 @@ impl ServedCopy {
             instance: Mutex::new(test_id()),
             participant: Mutex::new(test_id()),
             agent_caps: AtomicBool::new(false),
+            terminal_caps: AtomicBool::new(false),
             collection_caps: AtomicBool::new(false),
             import_caps: AtomicBool::new(false),
             uploaded: Mutex::new(Vec::new()),
@@ -56,6 +59,7 @@ impl ServedCopy {
             navigation_caps: AtomicBool::new(false),
             routine_caps: AtomicBool::new(false),
             created: Mutex::new(None),
+            pending_terminal_created: Mutex::new(None),
             file: Mutex::new((body.into(), 1)),
             tree,
             reading: Notify::new(),
@@ -118,6 +122,9 @@ impl ServedCopy {
         }
         if self.agent_caps.load(Ordering::Relaxed) {
             capabilities.push(Capability::AgentSessions);
+        }
+        if self.terminal_caps.load(Ordering::Relaxed) {
+            capabilities.push(Capability::Terminals);
         }
         let participant = self.participant.lock().unwrap().clone();
         let welcome = json!({
@@ -198,6 +205,33 @@ impl ServedCopy {
                 ));
                 return;
             }
+            if operation == "agent_sessions_reenter" && request["type"] == "request" {
+                assert_eq!(params["sessionId"], "fixture:acp:same");
+                assert!(request.get("key").is_some());
+                let mut created = self.created.lock().unwrap();
+                assert!(created.is_none(), "resume was replayed");
+                *created = Some((
+                    request["key"].clone(),
+                    json!({"mode":"focused-managed-pty","sessionId":"fixture:acp:same","ptyId":"same-pty"}),
+                ));
+                return;
+            }
+            if operation == "terminal_spawn_session" && request["type"] == "request" {
+                assert_eq!(address["spaceId"], "same/child:space");
+                assert_eq!(params["title"], "Pending");
+                assert_eq!(request["key"]["key"], params["attemptId"]);
+                let mut created = self.pending_terminal_created.lock().unwrap();
+                assert!(created.is_none(), "pending terminal creation was replayed");
+                *created = Some((
+                    request["key"].clone(),
+                    json!({
+                        "attemptId":params["attemptId"],"ptyId":"pending-same","cwd":self.root.join("host-child"),
+                        "shell":"sh","cols":80,"rows":24,"projectAddress":self.address,"instanceId":instance_id,
+                        "spaceId":"same/child:space","name":"Pending","createdAt":"2026-12-04T00:00:00Z","live":true,
+                    }),
+                ));
+                return;
+            }
             if (operation == "create_page" || operation == "create_template")
                 && request["type"] == "request"
             {
@@ -215,7 +249,10 @@ impl ServedCopy {
                 return;
             }
             let value = match operation.as_str().unwrap() {
-                "create_page" | "create_template" | "attachments_import_file"
+                "create_page"
+                | "create_template"
+                | "attachments_import_file"
+                | "agent_sessions_reenter"
                     if request["type"] == "operation_outcome" =>
                 {
                     let created = self.created.lock().unwrap();
@@ -333,7 +370,7 @@ impl ServedCopy {
                     if operation == "agent_sessions_hot_status" {
                         assert_eq!(params["sessionIds"], json!(["fixture:acp:same"]));
                     }
-                    json!({"projectPath": self.root, "owner": {"machineId": self.address.machine_id, "participantId": participant},
+                    let mut value = json!({"projectPath": self.root, "owner": {"machineId": self.address.machine_id, "participantId": participant},
                         "sessions": [{
                             "id": "fixture:acp:same", "aliasIds": ["fixture:acp:alias"], "launchId": "same-launch",
                             "source": "fixture", "sourceSessionId": "same",
@@ -343,7 +380,28 @@ impl ServedCopy {
                             "status": {"state": "running", "source": "svode_runtime", "confidence": "exact"},
                             "capabilities": {"canResume": true, "canOpenInChat": true},
                             "resumeCommand": {"cwd": self.root, "display": "fixture resume same"}
-                    }]})
+                    }]});
+                    if self.terminal_caps.load(Ordering::Relaxed) {
+                        value["sessions"][0]["runtime"] = json!({"ptyId":"same-pty","live":true});
+                        value["pendingTerminals"] = json!([{"ptyId":"pending-same","cwd":self.root.join("host-child"),"shell":"sh","cols":80,"rows":24,"projectAddress":self.address,"instanceId":instance_id,"spaceId":"same/child:space","name":"Pending","createdAt":"2026-12-04T00:00:00Z","live":true}]);
+                    }
+                    value
+                }
+                "terminal_spawn_session" if request["type"] == "operation_outcome" => {
+                    assert_eq!(address["spaceId"], "same/child:space");
+                    let created = self.pending_terminal_created.lock().unwrap();
+                    let (key, value) = created.as_ref().expect("an accepted pending terminal");
+                    assert_eq!(&request["key"], key);
+                    json!({"status":"completed", "value":value})
+                }
+                "terminal_register_agent_session" => {
+                    assert_eq!(params["ptyId"], "pending-same");
+                    assert_eq!(params["agentSessionId"], "fixture:acp:same");
+                    Value::Null
+                }
+                "terminal_kill" => {
+                    assert_eq!(params["ptyId"], "same-pty");
+                    Value::Null
                 }
                 "agent_runtime_hold_draft" => {
                     assert_eq!(address["spaceId"], "same/child:space");
@@ -2226,4 +2284,90 @@ async fn managed_import_uses_native_bytes_exact_copy_and_recovers_only_key() {
     assert!(b.uploaded.lock().unwrap().is_empty());
     assert!(a.created.lock().unwrap().is_some());
     assert!(b.created.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn managed_terminal_copy_projection_and_lost_resume_outcome_are_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(&dir.path().join("host-one"), "left", "left");
+    let right = ServedCopy::new(&dir.path().join("host-two"), "right", "right");
+    for copy in [&left, &right] {
+        copy.agent_caps.store(true, Ordering::Relaxed);
+        copy.terminal_caps.store(true, Ordering::Relaxed);
+    }
+    let routes = RemoteRoutes::default();
+    let left_key = routes.prepare_copy(left.address.clone(), left.connector());
+    let right_key = routes.prepare_copy(right.address.clone(), right.connector());
+    let left_route = choose(&routes, &left_key).await;
+    let left_child = child_key(&routes, &left_key).await;
+    let right_route = routes.project_copy(&right_key).unwrap();
+    right_route.config().await.unwrap();
+    routes.bind("other-window", right_route.clone());
+    let l = call(
+        &left_route,
+        "agent_sessions_list",
+        json!({"projectPath":left_key}),
+    )
+    .await;
+    let r = call(
+        &right_route,
+        "agent_sessions_list",
+        json!({"projectPath":right_key}),
+    )
+    .await;
+    let l_session = &l["sessions"][0];
+    let r_session = &r["sessions"][0];
+    let l_pty = &l_session["runtime"]["ptyId"];
+    let r_pty = &r_session["runtime"]["ptyId"];
+    assert_ne!(l_pty, r_pty);
+    assert_eq!(l_session["capabilities"]["canResume"], true);
+    assert_eq!(l["pendingTerminals"][0]["spaceId"], left_child);
+    let resume = call(
+        &left_route,
+        "agent_sessions_reenter",
+        json!({"projectPath":left_key,"sessionId":l_session["id"]}),
+    )
+    .await;
+    assert_eq!(resume["ptyId"], *l_pty);
+    assert_eq!(resume["sessionId"], l_session["id"]);
+    let attempt_id = uuid::Uuid::new_v4();
+    let spawned=call(&left_route,"terminal_spawn_session",json!({"projectPath":left_key,"spacePath":left_child,"title":"Pending","attemptId":attempt_id,"cols":80,"rows":24})).await;
+    assert_eq!(spawned["attemptId"], json!(attempt_id));
+    assert!(right.pending_terminal_created.lock().unwrap().is_none());
+    assert_eq!(spawned["ptyId"], l["pendingTerminals"][0]["ptyId"]);
+    assert_eq!(spawned["cwd"], left_child);
+    call(
+        &left_route,
+        "terminal_register_agent_session",
+        json!({"projectPath":left_key,"ptyId":spawned["ptyId"],"agentSessionId":l_session["id"]}),
+    )
+    .await;
+    assert!(matches!(
+        right_route
+            .call(
+                "terminal_kill",
+                json!({"projectPath":right_key,"ptyId":l_pty}),
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(
+        right_route
+            .call(
+                "agent_sessions_reenter",
+                json!({"projectPath":right_key,"sessionId":l_session["id"]}),
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    call(
+        &left_route,
+        "terminal_kill",
+        json!({"projectPath":left_key,"ptyId":l_pty}),
+    )
+    .await;
+    left_route.close();
+    right_route.close();
 }

@@ -1266,6 +1266,15 @@ impl RemoteProject {
             return Err(RuntimeError::CapabilityUnavailable);
         }
 
+        if declaration.capability == Capability::Terminals
+            && let Some(pty) = params.get_mut("ptyId")
+        {
+            *pty =
+                json!(self.un_scope_terminal_id(
+                    &client,
+                    pty.as_str().ok_or(RuntimeError::AddressDenied)?
+                )?);
+        }
         if declaration.capability == Capability::AgentSessions {
             self.un_scope_agent_call(&client, operation, params)?;
         }
@@ -1487,7 +1496,17 @@ impl RemoteProject {
         } else {
             None
         };
-        let key = (declaration.kind == Kind::Create).then(|| client.operation_key());
+        let mut key = (declaration.kind == Kind::Create).then(|| client.operation_key());
+        if operation == "terminal_spawn_session" {
+            let attempt = params
+                .get("attemptId")
+                .and_then(Value::as_str)
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .ok_or(RuntimeError::AddressDenied)?;
+            if let Some(key) = &mut key {
+                key.key = attempt;
+            }
+        }
         let request = std::mem::take(params);
         let attachment_space = (operation == "attachments_list")
             .then(|| {
@@ -1537,6 +1556,17 @@ impl RemoteProject {
         };
         let mut value = match reply {
             Ok(mut value) => {
+                // An accepted pending shell belongs to the original copy even
+                // if the window has detached since the reply. Its projection
+                // only needs the original immutable host/instance evidence.
+                if operation == "terminal_spawn_session" {
+                    let key = key.ok_or(RuntimeError::OperationOutcomeUnknown)?;
+                    if value["attemptId"] != json!(key.key) {
+                        return Err(RuntimeError::CreationOutcomeUnknown { key });
+                    }
+                    self.scope_terminal_result(&client, operation, &mut value)?;
+                    return Ok(value);
+                }
                 let mut state = self.state.lock().await;
                 self.require_client(&state, &client)?;
                 if declaration.capability == Capability::AgentSessions {
@@ -1548,6 +1578,7 @@ impl RemoteProject {
                         opened_id.as_deref(),
                     )?;
                 }
+                self.scope_terminal_result(&client, operation, &mut value)?;
                 self.scope_structure_index_result(operation, &mut value)?;
                 self.scope_collection_result(operation, &mut value);
                 self.scope_phase_36e_result(operation, &mut value, standalone_space.as_deref())?;
@@ -1623,8 +1654,10 @@ impl RemoteProject {
                 value
             }
             Err(ChannelError::Operation(mut error)) => {
-                let state = self.state.lock().await;
-                self.require_client(&state, &client)?;
+                if operation != "terminal_spawn_session" {
+                    let state = self.state.lock().await;
+                    self.require_client(&state, &client)?;
+                }
                 if declaration.capability != Capability::Git
                     && self.is_external()
                     && let RuntimeError::Operation { code, evidence } = &mut error
@@ -1652,7 +1685,32 @@ impl RemoteProject {
                         return Err(RuntimeError::CreationOutcomeUnknown { key });
                     }
                     (Some(key), _, _) => {
-                        let mut result = self.recover_key(target.clone(), operation, key).await?;
+                        let mut result = match self
+                            .recover_key(target.clone(), operation, key)
+                            .await
+                        {
+                            Err(
+                                RuntimeError::OperationOutcomeUnknown
+                                | RuntimeError::RuntimeUnavailable,
+                            ) if operation == "terminal_spawn_session" && self.is_external() => {
+                                return Err(RuntimeError::CreationOutcomeUnknown { key });
+                            }
+                            result => result?,
+                        };
+                        if declaration.capability == Capability::Terminals {
+                            if operation == "terminal_spawn_session" {
+                                // recover_key proved the original instance; no
+                                // second current-route connection is required.
+                                self.scope_terminal_result(&client, operation, &mut result)?;
+                            } else {
+                                let recovered_client = self.connect(None).await?;
+                                self.scope_terminal_result(
+                                    &recovered_client,
+                                    operation,
+                                    &mut result,
+                                )?;
+                            }
+                        }
                         self.scope_structure_index_result(operation, &mut result)?;
                         self.scope_storage_result(operation, &mut result);
                         if declaration.capability == Capability::AgentSessions {
@@ -1683,6 +1741,11 @@ impl RemoteProject {
             }
             Err(error) => return Err(channel_error(error)),
         };
+        if operation == "terminal_spawn_session"
+            && key.is_none_or(|key| value["attemptId"] != json!(key.key))
+        {
+            return Err(RuntimeError::OperationOutcomeUnknown);
+        }
         if declaration.capability == Capability::Git {
             self.scope_git_evidence(&mut value)?;
         }
@@ -1694,6 +1757,31 @@ impl RemoteProject {
         let result = self.connect(None).await.map(|_| ());
         self.reconnect_wake.notify_one();
         result
+    }
+
+    pub(in crate::runtime) async fn check_terminal_creation(
+        &self,
+        params: Value,
+        key: OperationKey,
+    ) -> Result<Value, RuntimeError> {
+        let attempt = params
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .and_then(|value| uuid::Uuid::parse_str(value).ok());
+        if attempt != Some(key.key) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let operation = "terminal_spawn_session";
+        let target = svode_runtime::inspect_operation(operation, &params, |address, routing| {
+            self.target(address, routing.scope)
+        })??;
+        let mut result = self.recover_key(target, operation, key).await?;
+        if result["attemptId"] != json!(key.key) {
+            return Err(RuntimeError::OperationOutcomeUnknown);
+        }
+        let client = self.connect(None).await?;
+        self.scope_terminal_result(&client, operation, &mut result)?;
+        Ok(result)
     }
 
     pub(in crate::runtime) async fn check_page_creation(

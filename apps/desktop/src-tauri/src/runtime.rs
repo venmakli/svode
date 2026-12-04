@@ -567,9 +567,10 @@ pub(crate) async fn runtime_request(
                     }
                     return Err(RuntimeError::AddressDenied);
                 }
-                if !app
-                    .state::<remote::RemoteRoutes>()
-                    .current(window_label, &remote)
+                if operation != "terminal_spawn_session"
+                    && !app
+                        .state::<remote::RemoteRoutes>()
+                        .current(window_label, &remote)
                 {
                     return Err(RuntimeError::RuntimeRestarted);
                 }

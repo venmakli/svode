@@ -58,14 +58,16 @@ impl TerminalPlacement for LocalRuntime<'_> {
     fn terminal_stream(&self) -> Option<svode_runtime::stream::Stream> {
         self.stream.clone()
     }
+    fn terminal_project_current(&self, project_id: &str) -> bool {
+        self.app
+            .state::<crate::app_windows::AppWindowState>()
+            .bound_project_id(self.window_label)
+            .as_deref()
+            == Some(project_id)
+    }
+
     fn terminal_attachment_current(&self, project_id: &str) -> bool {
-        self.has_active_signal_connection()
-            && self
-                .app
-                .state::<crate::app_windows::AppWindowState>()
-                .bound_project_id(self.window_label)
-                .as_deref()
-                == Some(project_id)
+        self.has_active_signal_connection() && self.terminal_project_current(project_id)
     }
 
     async fn terminal_hold(

@@ -210,7 +210,10 @@ export function AgentSessionContent({
         })
       : null;
     if (reasons) {
-      setConfirmation({ open: true, action: { kind: "open_in_chat", reasons } });
+      setConfirmation({
+        open: true,
+        action: { kind: "open_in_chat", reasons },
+      });
     } else {
       closeTerminalForChat();
     }
@@ -245,7 +248,7 @@ export function AgentSessionContent({
 
   const inChat = surface?.kind === "chat";
   const terminalAction = openInTerminalAvailability(
-    Boolean(session?.capabilities.canResume),
+    Boolean(session?.capabilities.canResume && view.terminalsSupported),
     chatState ? chatState.turnActive : view.agentBusy,
   );
 
@@ -265,7 +268,9 @@ export function AgentSessionContent({
     resumeCommand: view.resumeCommand,
     onOpenInChat: openInChat,
     onOpenInSvodeTerminal: () =>
-      openInTerminal(chatState?.session ?? session?.runtime?.acpSession ?? null),
+      openInTerminal(
+        chatState?.session ?? session?.runtime?.acpSession ?? null,
+      ),
     onCopyResumeCommand: copyResumeCommand,
   });
 
@@ -320,7 +325,12 @@ export function AgentSessionContent({
           className="min-h-0 flex-1 overflow-hidden"
         >
           <SessionCwdContext.Provider
-            value={view.session?.cwd ?? view.session?.spacePath ?? view.session?.projectPath ?? null}
+            value={
+              view.session?.cwd ??
+              view.session?.spacePath ??
+              view.session?.projectPath ??
+              null
+            }
           >
             <SessionBody
               view={view}
@@ -445,7 +455,9 @@ function SessionBody({
       <Empty className="h-full border-0">
         <EmptyHeader>
           <EmptyTitle>{m.sessions_chat_unavailable()}</EmptyTitle>
-          <EmptyDescription>{m.runtime_error_connection_unavailable()}</EmptyDescription>
+          <EmptyDescription>
+            {m.runtime_error_connection_unavailable()}
+          </EmptyDescription>
         </EmptyHeader>
       </Empty>
     );
@@ -471,7 +483,9 @@ function SessionBody({
       </Empty>
     );
   }
-  const canResume = Boolean(session?.capabilities.canResume);
+  const canResume = Boolean(
+    session?.capabilities.canResume && view.terminalsSupported,
+  );
   // The chat follows a session the Svode runtime drives; any other session
   // it opens (`04`, opening and continuing). A live Svode terminal keeps the
   // session.
@@ -505,7 +519,7 @@ function SessionBody({
       />
     );
   }
-  if (view.ptyId) {
+  if (view.ptyId && view.projectPath) {
     // A Routine's terminal says why it is not the chat while it runs.
     const terminalChoice =
       routineLaunch?.transport === "terminal" && routineLaunch.reason
@@ -521,6 +535,7 @@ function SessionBody({
         <div className="min-h-0 flex-1">
           <ManagedTerminalSurface
             ptyId={view.ptyId}
+            projectPath={view.projectPath}
             title={session?.title ?? m.sessions_title()}
             autoFocus={view.focusTerminal}
             containerClassName="pb-0"
@@ -538,7 +553,9 @@ function SessionBody({
       <ReentryErrorState
         result={view.reentryResult}
         onCopyCommand={onCopyCommand}
-        onOpenExternalTerminal={onOpenExternalTerminal}
+        onOpenExternalTerminal={
+          view.externalTerminalCwd ? onOpenExternalTerminal : null
+        }
         onRetry={view.continueInTerminal}
       />
     );
@@ -564,14 +581,14 @@ function SessionBody({
             <SquareTerminal />
           </EmptyMedia>
           <EmptyTitle>
-            {isRemoteCopyKey(session?.projectPath)
+            {isRemoteCopyKey(session?.projectPath) && !view.terminalsSupported
               ? m.sessions_chat_unavailable()
               : view.terminalFinished
                 ? m.sessions_terminal_finished_title()
                 : m.sessions_terminal_closed_title()}
           </EmptyTitle>
           <EmptyDescription>
-            {isRemoteCopyKey(session?.projectPath)
+            {isRemoteCopyKey(session?.projectPath) && !view.terminalsSupported
               ? m.runtime_error_remote_surface_unavailable()
               : canContinue
                 ? m.sessions_continue_description()
