@@ -102,8 +102,25 @@ pub(crate) async fn authorize(
     space: &str,
     mut paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, MutationError> {
+    // Standalone CLI/MCP has no accepted version context and keeps its
+    // established source/permission behavior.
+    if svode_core::git::version_context::VersionWork::current().is_none() {
+        paths.push(PathBuf::from(space));
+        return authorize_checked(host, paths).await;
+    }
+    // The Space itself is a permission/checking boundary, not an
+    // additional touched path when the operation supplied exact sources.
+    let actual = if paths.is_empty() {
+        vec![PathBuf::from(space)]
+    } else {
+        paths.clone()
+    };
+    svode_core::git::version_context::admit_mutation_paths(&actual)
+        .await
+        .map_err(ToolError::from)?;
     paths.push(PathBuf::from(space));
-    authorize_paths(host, paths).await
+    authorize_checked(host, paths).await?;
+    Ok(actual)
 }
 
 /// Authorizes exactly the planned touched-set, without adding its Space,
@@ -111,6 +128,16 @@ pub(crate) async fn authorize(
 /// repository is checked before the refusal, which names all refusing
 /// repositories; any other failure stops the check.
 pub(crate) async fn authorize_paths(
+    host: &impl ToolHost,
+    paths: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, MutationError> {
+    svode_core::git::version_context::admit_mutation_paths(&paths)
+        .await
+        .map_err(ToolError::from)?;
+    authorize_checked(host, paths).await
+}
+
+async fn authorize_checked(
     host: &impl ToolHost,
     paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, MutationError> {
@@ -122,7 +149,11 @@ pub(crate) async fn authorize_paths(
         if !repositories.insert(repository.clone()) {
             continue;
         }
-        if let Err(error) = host.require_mutation_access(&repository).await {
+        if let Err(error) = svode_core::git::version_context::VersionWork::unscoped(
+            host.require_mutation_access(&repository),
+        )
+        .await
+        {
             let Some(blocker) = access_blocker(&error, &repository) else {
                 return Err(error.into());
             };

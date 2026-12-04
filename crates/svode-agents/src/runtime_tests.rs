@@ -6062,7 +6062,11 @@ impl RecordingTurns {
 }
 
 impl TurnObserver for RecordingTurns {
-    fn began(&self, turn: &TurnBoundary) -> crate::turns::TurnFuture {
+    fn began(
+        &self,
+        turn: &TurnBoundary,
+        _work: Option<svode_core::git::version_context::VersionWork>,
+    ) -> crate::turns::TurnFuture {
         self.events
             .lock()
             .unwrap()
@@ -6168,6 +6172,7 @@ async fn a_live_turn_holds_host_resources_after_the_caller_leaves() {
             None,
             Some(&origin),
             Some(hold),
+            None,
         )
         .unwrap();
     turns.until(1).await;

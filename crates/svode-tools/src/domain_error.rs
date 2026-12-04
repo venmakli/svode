@@ -210,6 +210,7 @@ impl From<GitError> for ToolError {
             GitError::Conflict(_) | GitError::ConflictMarkers { .. } => "GIT_CONFLICT",
             GitError::AuthRequired(_) => "GIT_AUTH_REQUIRED",
             GitError::NoRemote => "GIT_NO_REMOTE",
+            GitError::VersionAuthorConflict => "GIT_VERSION_AUTHOR_CONFLICT",
             _ => SVODE_ERROR,
         };
         // Git error wording already matches the public messages.

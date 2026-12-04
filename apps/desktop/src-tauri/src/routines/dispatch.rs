@@ -318,8 +318,8 @@ pub(super) async fn dispatch_routine(
 ) -> Result<RoutineDispatchResult, AppError> {
     let claim = crate::project_runtime::claim_project(app, &owner.project_path).await?;
     let repository = host::mutation_repository(git_state, &owner).await?;
-    let turn = crate::git::turns::routine_began(app, &repository).await;
-    let result = dispatch_in_turn(
+    let (turn, work) = crate::git::turns::routine_began(app, &repository).await?;
+    let dispatch = dispatch_in_turn(
         app,
         owner,
         routine_id,
@@ -331,8 +331,11 @@ pub(super) async fn dispatch_routine(
         terminal_manager,
         &turn,
         claim.clone(),
-    )
-    .await;
+    );
+    let result = match work {
+        Some(work) => work.scope(dispatch).await,
+        None => dispatch.await,
+    };
     // A started run ends its turn with its recorded outcome.
     if !matches!(result, Ok(RoutineDispatchResult::Started { .. })) {
         crate::git::delivery::service(app)

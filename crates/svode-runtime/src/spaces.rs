@@ -182,8 +182,7 @@ impl<T: SpaceHost> SpaceOperations for T {
         let git_state = self.space_git_runtime();
 
         let parent = Path::new(&parent_path);
-        self.authorize_mutation(parent).await?;
-        git.repair_scope_best_effort(parent, parent).await;
+        let delete_files = delete_files.unwrap_or(false);
 
         // Look up folder name + detect git type before deletion so we know which
         // commit message to use in the root repo.
@@ -196,7 +195,21 @@ impl<T: SpaceHost> SpaceOperations for T {
                 .map(|s| s.path.clone());
             let Some(folder) = folder else {
                 // Nothing to delete — still call through to remove the registry entry.
-                space_create::delete(parent, &space_id, delete_files.unwrap_or(false))?;
+                let paths = vec![parent.join(".svode/config.json")];
+                svode_core::git::version_context::admit_mutation_paths(&paths).await?;
+                self.authorize_mutation(parent).await?;
+                git.repair_scope_best_effort(parent, parent).await;
+                svode_core::git::access::scope_authorized_mutation_paths(
+                    paths.clone(),
+                    async {
+                        Ok::<_, AppError>(space_create::delete(parent, &space_id, delete_files)?)
+                    },
+                    AppError::from,
+                )
+                .await?;
+                self.page_autocommit()
+                    .commit_structural_paths_now(parent, paths, "Remove space reference")
+                    .await?;
                 return Ok(());
             };
             let folder = normalize_space_folder(&folder)?;
@@ -212,11 +225,25 @@ impl<T: SpaceHost> SpaceOperations for T {
             (folder, gt)
         };
 
-        if delete_files.unwrap_or(false) && !matches!(git_type, SpaceGitType::Inline) {
+        let mut paths = vec![parent.join(".svode/config.json"), parent.join(".gitignore")];
+        if delete_files {
+            // Include the removed folder's physical repository before it
+            // disappears; its parent pointer is a derived claim.
+            paths.push(parent.join(&folder_name));
+        }
+        svode_core::git::version_context::admit_mutation_paths(&paths).await?;
+        self.authorize_mutation(parent).await?;
+        git.repair_scope_best_effort(parent, parent).await;
+        if delete_files && !matches!(git_type, SpaceGitType::Inline) {
             self.authorize_mutation(&parent.join(&folder_name)).await?;
         }
 
-        space_create::delete(parent, &space_id, delete_files.unwrap_or(false))?;
+        svode_core::git::access::scope_authorized_mutation_paths(
+            paths.clone(),
+            async { Ok::<_, AppError>(space_create::delete(parent, &space_id, delete_files)?) },
+            AppError::from,
+        )
+        .await?;
 
         let type_label = match git_type {
             SpaceGitType::Inline => "inline",
@@ -225,14 +252,9 @@ impl<T: SpaceHost> SpaceOperations for T {
         };
         let message = format!("Remove {} space {}", type_label, folder_name);
 
-        if svode_core::git::policy::effective_user_policy(parent).auto_commit_structural {
-            if let Some(cli) = git_state.detected() {
-                let lock = git_state.get_lock(parent).await;
-                let _guard = lock.lock().await;
-                ops::add_all(cli, parent).await?;
-                let _ = ops::commit(cli, parent, &message).await?;
-            }
-        }
+        self.page_autocommit()
+            .commit_structural_paths_now(parent, paths, &message)
+            .await?;
 
         reconcile_spaces(&host, parent).await;
 

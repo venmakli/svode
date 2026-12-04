@@ -466,3 +466,333 @@ async fn incoming_changes_are_fetched_during_a_turn_and_integrated_after_it() {
         git(&cli, &local, &["rev-parse", "origin/main"]).await
     );
 }
+
+fn participant(name: &str) -> crate::git::version_context::AuthorSource {
+    use crate::runtime::identity::{ParticipantProfile, ProfileSnapshot};
+    crate::git::version_context::AuthorSource::Participant(ProfileSnapshot {
+        participant_id: uuid::Uuid::new_v4(),
+        revision: uuid::Uuid::new_v4(),
+        profile: Some(ParticipantProfile {
+            name: name.into(),
+            email: format!("{}@example.test", name.to_lowercase()),
+        }),
+    })
+}
+
+async fn managed_begin(
+    fixture: &Fixture,
+    root: &Path,
+    key: &str,
+    wrap: TurnWrap,
+    work: crate::git::version_context::VersionWork,
+) -> Result<TurnBegin, crate::git::GitError> {
+    work.scope(turns::prepare(
+        &fixture.runtime,
+        &fixture.host,
+        root,
+        &work,
+        wrap,
+        MessageLanguage::En,
+    ))
+    .await?;
+    Ok(turns::begin_bound(
+        &fixture.runtime,
+        &fixture.host,
+        root,
+        key,
+        wrap,
+        MessageLanguage::En,
+        Some(work),
+        false,
+    )
+    .await)
+}
+
+async fn version_author(root: &Path) -> String {
+    git(&cli(), root, &["log", "-1", "--format=%an|%ae|%cn|%ce"])
+        .await
+        .trim()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn accepted_turn_snapshot_survives_profile_change_and_compatible_join() {
+    let tmp = pages().await;
+    let separate = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let a = fixture.runtime.version_work(participant("Alice"));
+    let same = fixture.runtime.version_work(participant("Alice"));
+    let updated = fixture.runtime.version_work(participant("Updated"));
+    assert!(matches!(
+        managed_begin(&fixture, root, "authority-a", TurnWrap::Version, a)
+            .await
+            .unwrap(),
+        TurnBegin::First { .. }
+    ));
+    write(root, "a.md", "Alice's turn");
+    assert!(matches!(
+        managed_begin(
+            &fixture,
+            root,
+            "authority-updated",
+            TurnWrap::Version,
+            updated.clone()
+        )
+        .await,
+        Err(crate::git::GitError::VersionAuthorConflict)
+    ));
+    // Separate copies don't share a physical claim.
+    let independent = fixture.runtime.version_work(participant("Updated"));
+    managed_begin(
+        &fixture,
+        separate.path(),
+        "authority-separate",
+        TurnWrap::Version,
+        independent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ended(fixture.end("authority-separate").await).0, 0);
+    assert!(matches!(
+        managed_begin(&fixture, root, "authority-same", TurnWrap::Version, same)
+            .await
+            .unwrap(),
+        TurnBegin::Joined
+    ));
+    write(root, "b.md", "Same author");
+    assert!(matches!(
+        fixture.end("authority-a").await,
+        TurnEnd::Continuing { .. }
+    ));
+    assert_eq!(ended(fixture.end("authority-same").await).0, 1);
+    assert_eq!(
+        version_author(root).await,
+        "Alice|alice@example.test|Svode|runtime@svode.invalid"
+    );
+    managed_begin(
+        &fixture,
+        root,
+        "authority-updated",
+        TurnWrap::Version,
+        updated,
+    )
+    .await
+    .unwrap();
+    write(root, "c.md", "Updated author");
+    assert_eq!(ended(fixture.end("authority-updated").await).0, 1);
+    assert_eq!(
+        version_author(root).await,
+        "Updated|updated@example.test|Svode|runtime@svode.invalid"
+    );
+}
+
+#[tokio::test]
+async fn agent_commits_intent_leaves_registered_work_for_ordinary_groups() {
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let a = fixture.runtime.version_work(participant("Alice"));
+    managed_begin(
+        &fixture,
+        root,
+        "authority-agent-commits",
+        TurnWrap::AgentCommits,
+        a,
+    )
+    .await
+    .unwrap();
+    write(root, "a.md", "Not committed by the agent");
+    assert_eq!(ended(fixture.end("authority-agent-commits").await).0, 0);
+    assert_eq!(dirty(root).await, vec!["a.md"]);
+    assert!(matches!(
+        fixture.close_all(root).await,
+        AutoVersions::Done { commits: 1, .. }
+    ));
+    assert_eq!(
+        version_author(root).await,
+        "Alice|alice@example.test|Svode|runtime@svode.invalid"
+    );
+    assert!(dirty(root).await.is_empty());
+}
+
+#[tokio::test]
+async fn incompatible_late_terminal_leaves_bytes_for_explicit_review_without_stopping_turns() {
+    use crate::git::version_context::AuthorSource;
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let a = fixture.runtime.version_work(participant("Alice"));
+    managed_begin(&fixture, root, "authority-acp", TurnWrap::Version, a)
+        .await
+        .unwrap();
+    write(root, "a.md", "Mixed bytes");
+    let terminal = fixture.runtime.version_work(AuthorSource::GitConfig);
+    assert!(matches!(
+        turns::begin_bound(
+            &fixture.runtime,
+            &fixture.host,
+            root,
+            "authority-terminal",
+            TurnWrap::Version,
+            MessageLanguage::En,
+            Some(terminal),
+            true,
+        )
+        .await,
+        TurnBegin::Mixed
+    ));
+    assert!(turns::running().contains("authority-terminal"));
+    assert!(matches!(
+        fixture.end("authority-acp").await,
+        TurnEnd::Continuing { .. }
+    ));
+    write(root, "b.md", "Late terminal still writes");
+    assert!(matches!(
+        fixture.end("authority-terminal").await,
+        TurnEnd::Ended {
+            version: Err(crate::git::GitError::VersionAuthorConflict),
+            ..
+        }
+    ));
+    assert_eq!(dirty(root).await, vec!["a.md", "b.md"]);
+    assert!(matches!(
+        close(
+            &fixture.runtime,
+            &fixture.host,
+            root,
+            &Closing::all(PAUSE),
+            MessageLanguage::En
+        )
+        .await,
+        Err(crate::git::GitError::VersionAuthorConflict)
+    ));
+    let review = fixture.runtime.version_work(participant("Reviewed"));
+    review
+        .scope(crate::git::save::save(
+            &fixture.runtime,
+            &fixture.host,
+            None,
+            root,
+            None,
+            MessageLanguage::En,
+        ))
+        .await
+        .unwrap();
+    assert!(dirty(root).await.is_empty());
+    assert_eq!(
+        version_author(root).await,
+        "Reviewed|reviewed@example.test|Svode|runtime@svode.invalid"
+    );
+    assert!(!root.join(".git/svode-version-author-period").exists());
+}
+
+#[tokio::test]
+async fn interrupted_period_is_not_reconstructed_from_the_new_caller_or_watcher() {
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    write(root, "a.md", "Interrupted before runtime exit");
+    write(root, "b.md", "Another unreviewed interrupted path");
+    std::fs::write(
+        root.join(".git/svode-version-author-period"),
+        b"unclosed version authority\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        close(
+            &fixture.runtime,
+            &fixture.host,
+            root,
+            &Closing::all(PAUSE),
+            MessageLanguage::En
+        )
+        .await,
+        Err(crate::git::GitError::VersionAuthorConflict)
+    ));
+    let fresh = fixture.runtime.version_work(participant("New"));
+    assert!(matches!(
+        managed_begin(
+            &fixture,
+            root,
+            "authority-interrupted",
+            TurnWrap::Version,
+            fresh
+        )
+        .await,
+        Err(crate::git::GitError::VersionAuthorConflict)
+    ));
+    let review = fixture.runtime.version_work(participant("Reviewed"));
+    review
+        .scope(crate::git::save::save(
+            &fixture.runtime,
+            &fixture.host,
+            None,
+            root,
+            Some(vec!["a.md".into()]),
+            MessageLanguage::En,
+        ))
+        .await
+        .unwrap();
+    // Partial review lands only the selected path. The remaining dirty
+    // evidence must keep the stop across a retry, not be given a new author.
+    assert!(root.join(".git/svode-version-author-period").exists());
+    assert!(dirty(root).await.contains(&"b.md".to_owned()));
+    let rest = fixture.runtime.version_work(participant("Reviewed"));
+    rest.scope(crate::git::save::save(
+        &fixture.runtime,
+        &fixture.host,
+        None,
+        root,
+        None,
+        MessageLanguage::En,
+    ))
+    .await
+    .unwrap();
+    assert!(dirty(root).await.is_empty());
+    assert!(!root.join(".git/svode-version-author-period").exists());
+}
+
+#[tokio::test]
+async fn refused_turn_commit_retries_the_original_snapshot_without_rerunning_the_turn() {
+    let tmp = pages().await;
+    let root = tmp.path();
+    let fixture = Fixture::new();
+    let a = fixture.runtime.version_work(participant("Alice"));
+    managed_begin(&fixture, root, "authority-hook", TurnWrap::Version, a)
+        .await
+        .unwrap();
+    write(root, "a.md", "Already accepted work");
+    let hook = root.join(".git/hooks/pre-commit");
+    svode_testkit::write_executable(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(matches!(
+        fixture.end("authority-hook").await,
+        TurnEnd::Ended {
+            version: Err(_),
+            ..
+        }
+    ));
+    assert!(!turns::running().contains("authority-hook"));
+    let updated = fixture.runtime.version_work(participant("Updated"));
+    assert!(matches!(
+        managed_begin(
+            &fixture,
+            root,
+            "authority-rejected",
+            TurnWrap::Version,
+            updated
+        )
+        .await,
+        Err(crate::git::GitError::VersionAuthorConflict)
+    ));
+    std::fs::remove_file(hook).unwrap();
+    assert!(matches!(
+        fixture.close_all(root).await,
+        AutoVersions::Done { commits: 1, .. }
+    ));
+    assert_eq!(
+        version_author(root).await,
+        "Alice|alice@example.test|Svode|runtime@svode.invalid"
+    );
+    assert!(dirty(root).await.is_empty());
+}

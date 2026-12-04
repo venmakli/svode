@@ -35,15 +35,33 @@ pub(crate) fn observe_sessions(app: &AppHandle, sessions: &[AgentSession]) {
     }
 }
 
-pub(crate) async fn routine_began(app: &AppHandle, repository: &Path) -> String {
+pub(crate) async fn routine_began(
+    app: &AppHandle,
+    repository: &Path,
+) -> Result<
+    (
+        String,
+        Option<svode_core::git::version_context::VersionWork>,
+    ),
+    crate::error::AppError,
+> {
     let key = format!(
         "routine:{}",
         ulid::Ulid::new().to_string().to_ascii_lowercase()
     );
-    service(app)
-        .begin_turn(repository, &key, TurnWrap::Version)
-        .await;
-    key
+    let git = service(app);
+    let work =
+        svode_core::git::version_context::VersionWork::current().or_else(|| git.local_turn_work());
+    let begin = async {
+        git.prepare_turn(repository, None).await?;
+        git.begin_turn(repository, &key, TurnWrap::Version).await;
+        Ok::<_, crate::error::AppError>(())
+    };
+    match &work {
+        Some(work) => work.scope(begin).await?,
+        None => begin.await?,
+    }
+    Ok((key, work))
 }
 
 #[cfg(test)]

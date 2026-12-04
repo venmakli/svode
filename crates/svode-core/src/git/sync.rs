@@ -373,6 +373,9 @@ pub async fn integration_step(
     if super::versions::turns::defer_integration(&repository) {
         return Ok(Integration::Stopped(SyncResult::IntegrationAfterTurn));
     }
+    if super::versions::turns::author_stop(cli, &repository).await? {
+        return Err(GitError::VersionAuthorConflict);
+    }
     let _guard =
         super::write_guard::acquire(&std::collections::BTreeSet::from([repository.clone()]), &[])
             .await?;

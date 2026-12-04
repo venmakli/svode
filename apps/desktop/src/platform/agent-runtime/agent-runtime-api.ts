@@ -1,3 +1,4 @@
+import { isGitVersionAuthorConflict } from "@/platform/git/version-errors";
 import { invokeRuntime, openRuntimeStream } from "@/platform/runtime/client";
 
 /** Canonical session identity: the agent's namespace plus its session id. */
@@ -385,6 +386,7 @@ export type AgentRuntimeErrorCode =
   | "writer_required"
   | "list_unsupported"
   | "file_unavailable"
+  | "git_version_author_conflict"
   | "turn_active"
   | "invalid_answer"
   | "auth_required"
@@ -398,6 +400,7 @@ export type AgentRuntimeErrorCode =
 export function agentRuntimeErrorCode(
   error: unknown,
 ): AgentRuntimeErrorCode | null {
+  if (isGitVersionAuthorConflict(error)) return "git_version_author_conflict";
   if (
     error &&
     typeof error === "object" &&

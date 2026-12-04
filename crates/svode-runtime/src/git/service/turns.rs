@@ -6,6 +6,10 @@ use svode_agents::turns::{TurnBoundary, TurnFuture, TurnHold, TurnMark, TurnObse
 use svode_core::git::host::GitHost;
 use svode_core::git::versions::auto::AutoVersions;
 use svode_core::git::versions::turns::{self, TurnBegin, TurnEnd, TurnWrap};
+use svode_core::git::{
+    GitError,
+    version_context::{AuthorSource, VERSION_AUTHORITY_ACTIVE, VersionWork},
+};
 
 use tokio::task::JoinHandle;
 
@@ -35,12 +39,16 @@ fn wrap_of(mark: Option<TurnMark>) -> TurnWrap {
 }
 
 impl TurnObserver for GitService {
-    fn began(&self, turn: &TurnBoundary) -> TurnFuture {
+    fn began(&self, turn: &TurnBoundary, work: Option<VersionWork>) -> TurnFuture {
         let service = self.clone();
         let key = acp_key(turn);
         let cwd = turn.cwd.clone();
         let wrap = wrap_of(turn.mark);
-        Box::pin(async move { service.begin_turn(&cwd, &key, wrap).await })
+        Box::pin(async move {
+            service
+                .begin_bound_turn(&cwd, &key, wrap, work, false)
+                .await
+        })
     }
 
     fn ended(&self, turn: &TurnBoundary) {
@@ -53,24 +61,64 @@ impl TurnObserver for GitService {
 }
 
 impl GitService {
+    /// Reserve the accepted work before any prompt is promoted or dispatched.
+    pub async fn prepare_turn(&self, cwd: &Path, mark: Option<TurnMark>) -> Result<(), GitError> {
+        if let (Some(repo), Some(work)) = (repository_of(cwd), VersionWork::current()) {
+            if let Some(closed) = turns::prepare(
+                &self.state.runtime,
+                self,
+                &repo,
+                &work,
+                wrap_of(mark),
+                self.state.effects.message_language(),
+            )
+            .await?
+            {
+                self.settle_version(repo, closed);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn local_turn_work(&self) -> Option<VersionWork> {
+        VERSION_AUTHORITY_ACTIVE.then(|| self.state.runtime.version_work(AuthorSource::GitConfig))
+    }
+
     pub async fn begin_turn(&self, cwd: &Path, key: &str, wrap: TurnWrap) {
+        self.begin_bound_turn(cwd, key, wrap, VersionWork::current(), false)
+            .await;
+    }
+
+    async fn begin_bound_turn(
+        &self,
+        cwd: &Path,
+        key: &str,
+        wrap: TurnWrap,
+        work: Option<VersionWork>,
+        late: bool,
+    ) {
         let Some(repo) = repository_of(cwd) else {
             return;
         };
-        let result = turns::begin(
+        let late = late || work.is_none();
+        let work = work.or_else(|| self.local_turn_work());
+        let result = turns::begin_bound(
             &self.state.runtime,
             self,
             &repo,
             key,
             wrap,
             self.state.effects.message_language(),
+            work,
+            late,
         )
         .await;
-        if let TurnBegin::First {
-            closed: Some(closed),
-        } = result
-        {
-            self.settle_version(repo, closed);
+        match result {
+            TurnBegin::First {
+                closed: Some(closed),
+            } => self.settle_version(repo, closed),
+            TurnBegin::Mixed => self.settle_version(repo, Err(GitError::VersionAuthorConflict)),
+            _ => {}
         }
     }
 
@@ -206,7 +254,14 @@ impl GitService {
             };
             match report {
                 Some(cwd) if !turns::running().contains(&key) => {
-                    self.begin_turn(&cwd, &key, TurnWrap::Version).await;
+                    self.begin_bound_turn(
+                        &cwd,
+                        &key,
+                        TurnWrap::Version,
+                        self.local_turn_work(),
+                        true,
+                    )
+                    .await;
                 }
                 None => self.end_turn(&key, held_project).await,
                 Some(_) => {}

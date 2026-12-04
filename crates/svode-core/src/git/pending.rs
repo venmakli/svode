@@ -333,6 +333,71 @@ impl PendingPaths {
         }
     }
 
+    /// When a late writer makes the period inseparable, no previous
+    /// participant owns those ambiguous bytes. Keep the structural
+    /// registration and paths for review; release only its author claims.
+    pub(crate) fn mark_mixed(&self, repo: &Path, paths: &[String], work: Option<&VersionWork>) {
+        let Ok(root) = repo.canonicalize() else {
+            return;
+        };
+        let paths = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
+        let mut affected = work.cloned().into_iter().collect::<Vec<_>>();
+        let mut pending = self.pending.lock().unwrap();
+        for (space, batch) in pending.iter_mut() {
+            if super::access::local_repository_root(space).as_ref().ok() != Some(&root) {
+                continue;
+            }
+            let mut chosen = batch
+                .items
+                .iter()
+                .map(|item| {
+                    let same_period = item
+                        .work
+                        .as_ref()
+                        .zip(work)
+                        .is_some_and(|(item, work)| item.same_work(work));
+                    same_period
+                        || item.paths.iter().chain(item.endpoints()).any(|path| {
+                            super::version_context::physical_path(path).is_ok_and(|candidate| {
+                                paths.iter().any(|path| {
+                                    path.starts_with(&candidate) || candidate.starts_with(path)
+                                })
+                            })
+                        })
+                })
+                .collect::<Vec<_>>();
+            grow_lineage(&batch.items, &mut chosen);
+            for (item, mixed) in batch.items.iter_mut().zip(chosen) {
+                if mixed && let Some(work) = item.work.take() {
+                    affected.push(work);
+                }
+            }
+        }
+        // A retained Work can own the SpaceRef and its creation companions
+        // in separate registrations. Once one is ambiguous, the original
+        // operation context cannot silently survive via the creation map
+        // or another companion holding the same inseparable claim.
+        for (space, batch) in pending.iter_mut() {
+            if super::access::local_repository_root(space).as_ref().ok() != Some(&root) {
+                continue;
+            }
+            for item in &mut batch.items {
+                if item
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| affected.iter().any(|mixed| mixed.same_work(work)))
+                {
+                    item.work = None;
+                }
+            }
+        }
+        drop(pending);
+        let mut creations = self.creations.lock().unwrap();
+        if let Some(entries) = creations.get_mut(&root) {
+            entries.retain(|_, entry| !affected.iter().any(|mixed| mixed.same_work(entry)));
+        }
+    }
+
     /// The original work of an exact manual recovery path. A manual
     /// close is not permission to substitute the current caller's author.
     pub(crate) async fn work_for_paths(

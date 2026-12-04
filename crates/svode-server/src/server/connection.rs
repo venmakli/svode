@@ -571,6 +571,14 @@ impl AgentHost for ClientPlacement {
         Ok(Some(Arc::new((project_lease, work))))
     }
 
+    async fn prepare_turn(
+        &self,
+        cwd: &Path,
+        mark: Option<svode_agents::turns::TurnMark>,
+    ) -> Result<(), AppError> {
+        Ok(self.placement.git_service().prepare_turn(cwd, mark).await?)
+    }
+
     async fn repair_catalog_scope(&self, root: &Path) {
         svode_runtime::project_runtime::ProjectHost::repair_scope(&self.placement, root, root)
             .await;

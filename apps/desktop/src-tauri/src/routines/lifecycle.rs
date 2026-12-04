@@ -105,6 +105,14 @@ impl RoutineRunLifecycleSink {
         }
     }
 
+    pub(crate) fn version_work(&self) -> Option<svode_core::git::version_context::VersionWork> {
+        self.turn
+            .lock()
+            .ok()?
+            .as_ref()
+            .and_then(|(key, _)| svode_core::git::versions::turns::work_for_turn(key))
+    }
+
     /// The run ended: so does its turn, once.
     fn end_turn(&self) {
         let turn = self.turn.lock().ok().and_then(|mut turn| turn.take());

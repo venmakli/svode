@@ -6,7 +6,7 @@ use std::sync::Arc;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::host::sessions::{AgentClientId, AgentSessionHost};
 use svode_agents::identity::SessionKey;
-use svode_agents::turns::TurnHold;
+use svode_agents::turns::{TurnHold, TurnMark};
 use svode_runtime::agent_sessions::catalog::AgentSession;
 use svode_runtime::agent_sessions::operations_host::AgentHost;
 use svode_runtime::agent_sessions::{AgentSessionCatalog, CatalogTerminals};
@@ -71,6 +71,12 @@ impl AgentHost for LocalRuntime<'_> {
     ) -> Result<Option<TurnHold>, AppError> {
         let claim = crate::project_runtime::claim_workdir(self.app, cwd).await?;
         Ok(crate::project_runtime::turn_hold(claim))
+    }
+
+    async fn prepare_turn(&self, cwd: &Path, mark: Option<TurnMark>) -> Result<(), AppError> {
+        Ok(crate::git::delivery::service(self.app)
+            .prepare_turn(cwd, mark)
+            .await?)
     }
 
     async fn repair_catalog_scope(&self, root: &Path) {

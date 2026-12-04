@@ -2605,6 +2605,8 @@
   "git_branch_incompatible_branch": "The local branch or upstream is incompatible with the expected working branch.",
   "git_branch_checkout_failed": "Git could not safely check out the working branch.",
   "git_branch_recovery": "Preserve your local work and restore the working branch/upstream using Git or a terminal, then retry.",
+  "git_version_author_conflict_prompt": "A version with a different author is still being completed in this repository. Retry after it closes.",
+  "git_version_author_conflict_recovery": "These changes could not be versioned with one verified author. Preserve your work, review the changes and commit them explicitly after any active work ends.",
   "git_publication_partial": "Space published; project version not updated.",
   "git_publication_held_summary": "Space published. Project version saved locally.",
   "git_publication_held": "The project has unpublished changes. Commits: {count}",

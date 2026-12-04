@@ -523,9 +523,17 @@ impl AgentSessionHost {
         let runtime = self.runtime.clone();
         let session = session.clone();
         let prompt = prompt.to_vec();
+        let version_work = svode_core::git::version_context::VersionWork::current();
         self.executor
             .spawn_blocking(move || {
-                runtime.prompt_with_origin(&session, &prompt, mark, Some(&origin), turn_hold)
+                runtime.prompt_with_origin(
+                    &session,
+                    &prompt,
+                    mark,
+                    Some(&origin),
+                    turn_hold,
+                    version_work,
+                )
             })
             .await
             .map_err(crate::runtime::origin_error)?

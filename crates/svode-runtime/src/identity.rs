@@ -300,17 +300,16 @@ mod tests {
             ]
         );
 
-        // Until group and turn writers use the same context, production
-        // requests keep the established Git behavior in both placements.
+        // Explicit, group and turn writers are now activated together.
         assert!(
             host.request_version_work(&git, &second, Kind::Change)
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         assert!(
             host.request_version_work(&git, &host.embedded_connection(), Kind::Change)
                 .unwrap()
-                .is_none()
+                .is_some()
         );
     }
 }

@@ -244,7 +244,9 @@ async fn an_acp_launch_records_its_run_and_its_writer_and_token_live_with_the_co
 
     let project = fixture.temp.path();
     assert_eq!(
-        fixture.launches.resolve_caller("token-one", project),
+        fixture
+            .launches
+            .resolve_caller_identity("token-one", project),
         Some(svode_tools::host::RoutineCaller::Launch {
             routine_run_id: "run-one".into(),
             launch_id: "launch-one".into(),
@@ -254,10 +256,15 @@ async fn an_acp_launch_records_its_run_and_its_writer_and_token_live_with_the_co
     assert_eq!(
         fixture
             .launches
-            .resolve_caller("token-one", other_project.path()),
+            .resolve_caller_identity("token-one", other_project.path()),
         None
     );
-    assert_eq!(fixture.launches.resolve_caller("token-two", project), None);
+    assert_eq!(
+        fixture
+            .launches
+            .resolve_caller_identity("token-two", project),
+        None
+    );
     // The launch's provenance is its own: the agent's plan without it gets
     // another connection.
     let plain = fixture
@@ -276,7 +283,12 @@ async fn an_acp_launch_records_its_run_and_its_writer_and_token_live_with_the_co
         .unwrap();
     let run = fixture.run_until(|run| run.terminal_status.is_some()).await;
     assert_eq!(run.terminal_status, Some(RoutineRunTerminalStatus::Stopped));
-    assert_eq!(fixture.launches.resolve_caller("token-one", project), None);
+    assert_eq!(
+        fixture
+            .launches
+            .resolve_caller_identity("token-one", project),
+        None
+    );
     assert!(fixture.launches.live_run_ids().is_empty());
     assert!(!run.blocks_relaunch(&RoutineLiveEvidence::default()));
 }
@@ -326,7 +338,7 @@ async fn a_refused_mode_fails_before_the_prompt_and_frees_the_launch() {
     assert_eq!(
         fixture
             .launches
-            .resolve_caller("token-one", fixture.temp.path()),
+            .resolve_caller_identity("token-one", fixture.temp.path()),
         None
     );
 }

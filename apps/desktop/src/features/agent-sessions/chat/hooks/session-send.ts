@@ -1,3 +1,4 @@
+import * as m from "@/paraglide/messages.js";
 import { getActiveCopySession } from "@/platform/runtime/copy-address";
 import { signalSessionMessage } from "@/features/navigation";
 import {
@@ -263,6 +264,7 @@ function readSnapshot(activity: SessionActivity): Promise<AgentSessionSnapshotDt
 }
 
 export function errorMessage(error: unknown): string {
+  if (agentRuntimeErrorCode(error) === "git_version_author_conflict") return m.git_version_author_conflict_prompt();
   if (error && typeof error === "object" && "message" in error) {
     return String(error.message);
   }

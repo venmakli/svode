@@ -384,6 +384,62 @@ impl AutocommitService {
         outcome
     }
 
+    /// Persist a structural deletion's own paths, not the entire dirty
+    /// repository. Missing paths are included only if recorded by Git.
+    /// If policy or an existing creation holds the paths, they retain the
+    /// accepted work for an explicit save or the usual group closing.
+    pub async fn commit_structural_paths_now(
+        &self,
+        space: &Path,
+        paths: Vec<PathBuf>,
+        message: &str,
+    ) -> Result<(), GitError> {
+        let cli = self.runtime.require_cli()?;
+        let repo = super::access::resolve_repository(&cli, space).await?;
+        let paths = paths
+            .iter()
+            .map(|path| {
+                let path = super::version_context::physical_path(path)?;
+                super::path::repo_relative_from_base(&repo, &path, super::path::RootMode::Reject)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let lock = self.runtime.get_lock(&repo).await;
+        let _guard = lock.lock().await;
+        let _writes =
+            super::write_guard::acquire(&std::collections::BTreeSet::from([repo.clone()]), &[])
+                .await?;
+        self.runtime.record_pending_system(space, &repo, &paths);
+        let before = self.pending.watermark();
+        let result = commit_prepared_paths(
+            &self.runtime,
+            &cli,
+            self.host.as_ref(),
+            &repo,
+            &paths,
+            message,
+            CommitIntent::StructuralLifecycle,
+            true,
+        )
+        .await;
+        if let Ok(status) = ops::full_status(&cli, &repo).await {
+            self.pending.settle_clean(
+                &repo,
+                &status
+                    .files
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect::<Vec<_>>(),
+                before,
+            );
+        }
+        let immediate = result?;
+        if immediate.created {
+            self.host.publish_commit(space, &repo);
+            schedule_auto_sync(self.host.as_ref(), &repo);
+        }
+        immediate.refusal()
+    }
+
     /// Register an explicit touched-path set of a schema or `unique_id`
     /// mutation (`schema.yaml`, its `next` and the items it rewrote) as
     /// content changes. Schemas and items are content: the set stays

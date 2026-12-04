@@ -27,6 +27,33 @@ pub async fn save(
         Some(project) => ops::resolve_target_repo(&cli, project, space).await?,
         None => (SpaceGitType::Independent, space.to_path_buf()),
     };
+    let review = super::versions::turns::author_stop(&cli, &repo).await?;
+    let root = super::access::local_repository_root(&repo)?;
+    if review {
+        super::versions::turns::review_allowed(&repo)?;
+    }
+    let save = Box::pin(save_resolved(
+        runtime, host, project, space, requested, language, cli, kind, repo,
+    ));
+    if review {
+        super::version_context::VersionWork::reviewing(&root, save).await
+    } else {
+        save.await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_resolved(
+    runtime: &GitRuntime,
+    host: &dyn GitHost,
+    project: Option<&Path>,
+    space: &Path,
+    requested: Option<Vec<String>>,
+    language: MessageLanguage,
+    cli: super::cli::GitCli,
+    kind: SpaceGitType,
+    repo: std::path::PathBuf,
+) -> Result<super::flow::SaveReport, GitError> {
     let requested = requested
         .map(|paths| {
             paths
@@ -179,6 +206,7 @@ pub async fn save(
     } else {
         None
     };
+    super::versions::turns::settle_review(&cli, &repo).await?;
     Ok(super::flow::SaveReport {
         status: ops::status(&cli, space).await?,
         parent,

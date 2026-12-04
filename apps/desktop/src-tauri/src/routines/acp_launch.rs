@@ -105,18 +105,34 @@ impl RoutineAcpLaunches {
         &self,
         token: &str,
         frozen_project_path: &Path,
-    ) -> Option<svode_tools::host::RoutineCaller> {
+    ) -> Option<(
+        svode_tools::host::RoutineCaller,
+        Option<svode_core::git::version_context::VersionWork>,
+    )> {
         let frozen = std::fs::canonicalize(frozen_project_path).ok()?;
         let mut live = self.live.lock().unwrap();
         live.retain(|_, launch| self.connection_open(launch.connection));
         live.iter()
             .find(|(_, launch)| launch.token == token && launch.project_path == frozen)
-            .map(
-                |(routine_run_id, launch)| svode_tools::host::RoutineCaller::Launch {
-                    routine_run_id: routine_run_id.clone(),
-                    launch_id: launch.launch_id.clone(),
-                },
-            )
+            .map(|(routine_run_id, launch)| {
+                (
+                    svode_tools::host::RoutineCaller::Launch {
+                        routine_run_id: routine_run_id.clone(),
+                        launch_id: launch.launch_id.clone(),
+                    },
+                    launch.sink.version_work(),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    fn resolve_caller_identity(
+        &self,
+        token: &str,
+        project: &Path,
+    ) -> Option<svode_tools::host::RoutineCaller> {
+        self.resolve_caller(token, project)
+            .map(|(caller, _)| caller)
     }
 
     fn connection_open(&self, connection: ConnectionId) -> bool {

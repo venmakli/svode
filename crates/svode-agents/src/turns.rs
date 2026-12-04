@@ -1,9 +1,8 @@
 //! Turn boundaries of the sessions this runtime drives, for hosts that bind
 //! them to effects of their own (Stage 11 1.E «Ходы агентов»): Desktop
 //! wraps the turns of a working directory inside a repository in versions
-//! of its content. The runtime only reports when a turn starts and ends and
-//! what the prompt asked of it; it knows nothing of repositories or
-//! versions.
+//! of its content. The runtime reports turn boundaries and carries the accepted host work
+//! context without interpreting its repository authority.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -44,7 +43,11 @@ pub type TurnHold = Arc<dyn Send + Sync>;
 pub trait TurnObserver: Send + Sync {
     /// The turn is accepted; its prompt goes to the agent once the returned
     /// future resolves, so what the host does before a turn happens first.
-    fn began(&self, turn: &TurnBoundary) -> TurnFuture;
+    fn began(
+        &self,
+        turn: &TurnBoundary,
+        work: Option<svode_core::git::version_context::VersionWork>,
+    ) -> TurnFuture;
 
     /// The turn ended, exactly once per started turn: the agent answered,
     /// the turn was cancelled or failed, or its connection or process was

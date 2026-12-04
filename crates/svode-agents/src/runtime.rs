@@ -1849,7 +1849,14 @@ impl AgentRuntime {
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
     ) -> Result<String, AgentRuntimeError> {
-        self.prompt_with_origin(key, parts, mark, None, hold)
+        self.prompt_with_origin(
+            key,
+            parts,
+            mark,
+            None,
+            hold,
+            svode_core::git::version_context::VersionWork::current(),
+        )
     }
 
     pub(crate) fn prompt_with_origin(
@@ -1859,6 +1866,7 @@ impl AgentRuntime {
         mark: Option<TurnMark>,
         origin: Option<&PendingSessionOrigin>,
         hold: Option<TurnHold>,
+        version_work: Option<svode_core::git::version_context::VersionWork>,
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
@@ -1913,7 +1921,7 @@ impl AgentRuntime {
             });
             let _hold = hold;
             if let Some(observer) = &observer {
-                observer.began(&boundary).await;
+                observer.began(&boundary, version_work).await;
             }
             let cancelled = session.projection.lock().unwrap().cancel_requested();
             let (reason, error) = if cancelled {

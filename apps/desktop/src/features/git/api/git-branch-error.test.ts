@@ -88,3 +88,25 @@ test("branch recovery survives remote-status refresh and remains scoped to its r
   git.clear(path);
   expect(useGitStore.getState().branchError[path] === undefined).toBe(true);
 });
+
+test("version author conflict retains a typed stop and review recovery at the save boundary", async () => {
+  const original = getLocale();
+  try {
+    for (const locale of ["en", "ru"] as const) {
+      await setLocale(locale, { reload: false });
+      let safe: unknown;
+      try {
+        rethrowGitSaveError({ kind: "git_version_author_conflict", message: "raw author information" });
+      } catch (error) {
+        safe = error;
+      }
+      expect(safe).toEqual({ kind: "git_version_author_conflict" });
+      const error = gitSaveErrorFromError(safe);
+      expect(error.outcome).toBe("failed");
+      expect(gitSaveErrorDescription(error)).toContain(locale === "en" ? "review the changes" : "проверьте изменения");
+      expect(gitSaveErrorDescription(error)).not.toContain("raw author");
+    }
+  } finally {
+    await setLocale(original, { reload: false });
+  }
+});

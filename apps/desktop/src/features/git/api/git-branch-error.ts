@@ -1,7 +1,9 @@
 import * as m from "@/paraglide/messages.js";
 import { toGitBranchBlockDto } from "@/platform/git/branch-errors";
+import { isGitVersionAuthorConflict } from "@/platform/git/version-errors";
 
 export function gitBranchErrorMessage(error: unknown): string | null {
+  if (isGitVersionAuthorConflict(error)) return m.git_version_author_conflict_recovery();
   const block = toGitBranchBlockDto(error);
   if (!block) return null;
   const reason = {

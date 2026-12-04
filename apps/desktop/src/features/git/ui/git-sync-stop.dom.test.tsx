@@ -583,6 +583,42 @@ if (process.env.SVODE_SYNC_STOP_DOM !== "1") {
       await dom.dispose();
     }
   });
+  test("an inseparable author period stays stopped with explicit review guidance", async () => {
+    const dom = await createTestDom();
+    mockGit();
+    preflight = null;
+    const { useGitStore } = await import("../model/git-store");
+    const { GitSyncStatusWidget } = await import("./git-sync-status-widget");
+    const { TooltipProvider } = await import("@/components/ui/tooltip");
+    const { recordAutoVersionOutcome } = await import("../api/git-auto-version-actions");
+    const m = await import("@/paraglide/messages.js");
+    try {
+      recordAutoVersionOutcome({
+        repository: path,
+        error: { kind: "git_version_author_conflict" },
+      });
+      await dom.render(
+        <TooltipProvider>
+          <GitSyncStatusWidget repositoryPath={path} onOpenPage={() => {}} />
+        </TooltipProvider>,
+      );
+      await settle();
+      const control = dom.document.querySelector<HTMLButtonElement>("[data-repository-control]")!;
+      expect(!!control.querySelector("[data-git-sync-stopped]")).toBe(true);
+      await act(async () => control.click());
+      await settle();
+      const slot = dom.document.querySelector<HTMLElement>("[data-git-sync-stop=commit]")!;
+      expect(slot.textContent).toContain(m.git_version_author_conflict_recovery());
+      expect(useGitStore.getState().syncStop[path]?.kind).toBe("commit");
+      recordAutoVersionOutcome({ repository: path, error: null });
+      expect(path in useGitStore.getState().syncStop).toBe(false);
+    } finally {
+      useGitStore.getState().clear(path);
+      await dom.render(null);
+      clearNativeMocks();
+      await dom.dispose();
+    }
+  });
   test("a refused automatic commit stops with its cause until the next version", async () => {
     const dom = await createTestDom();
     mockGit();

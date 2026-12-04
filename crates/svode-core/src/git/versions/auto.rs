@@ -156,21 +156,37 @@ pub async fn close(
     closing: &Closing,
     language: MessageLanguage,
 ) -> Result<AutoVersions, GitError> {
-    let Some(lifecycle) = lifecycle(repo) else {
-        return Ok(AutoVersions::Off);
-    };
     if super::turns::holds(repo) {
         return Ok(AutoVersions::Held(Held::Turn));
     }
-    version(
+    let cli = match runtime.require_cli() {
+        Ok(cli) => cli,
+        Err(_) if lifecycle(repo).is_none() => return Ok(AutoVersions::Off),
+        Err(error) => return Err(error),
+    };
+    if super::turns::author_stop(&cli, repo).await? {
+        return Err(GitError::VersionAuthorConflict);
+    }
+    if let Some(result) = Box::pin(super::turns::retry_closed(runtime, host, repo, language)).await
+    {
+        return result;
+    }
+    let Some(lifecycle) = lifecycle(repo) else {
+        return Ok(AutoVersions::Off);
+    };
+    let result = Box::pin(version(
         runtime,
         host,
         repo,
         language,
         lifecycle,
         Select::Closing(closing),
-    )
-    .await
+    ))
+    .await;
+    if result.is_ok() {
+        super::turns::settle_review(&cli, repo).await?;
+    }
+    result
 }
 
 /// Which changed paths of a repository become versions now, and in what
@@ -365,15 +381,29 @@ pub(super) async fn version(
         }
         // One version: its registrations land together or return to their
         // Spaces together.
-        Select::Turn(_) => match commit_single(&cli, repo, &paths, language).await {
-            Ok(committed) => {
-                for save in &mut taken {
-                    save.complete();
+        Select::Turn(_) => {
+            let work = super::super::version_context::VersionWork::current();
+            if let Some(work) = &work {
+                for candidate in taken_operations
+                    .iter()
+                    .filter_map(|registration| registration.work.as_ref())
+                {
+                    candidate.recover_for_closing(repo).await?;
+                    if !work.compatible(candidate, repo).await? {
+                        return Err(GitError::VersionAuthorConflict);
+                    }
                 }
-                (usize::from(committed), None, Vec::new())
             }
-            Err(error) => (0, Some(error), Vec::new()),
-        },
+            match commit_single(&cli, repo, &paths, language).await {
+                Ok(committed) => {
+                    for save in &mut taken {
+                        save.complete();
+                    }
+                    (usize::from(committed), None, Vec::new())
+                }
+                Err(error) => (0, Some(error), Vec::new()),
+            }
+        }
     };
     drop(taken);
     drop(writes);

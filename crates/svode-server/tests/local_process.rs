@@ -4391,3 +4391,103 @@ async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect(
         external.kill().await.unwrap();
     }).await.expect("App process host lifecycle integration");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incompatible_next_author_is_refused_before_a_managed_prompt() {
+    use svode_core::git::policy::{GitUserPolicy, write_user_policy};
+    use svode_core::runtime::identity::ProfileMutation;
+
+    timeout(Duration::from_secs(50), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("authority");
+        make_project(&project, "Authority", None);
+        let git = |args: &[&str]| {
+            let output = Command::new("git").arg("-C").arg(&project).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["config", "user.name", "Fixture host"]);
+        git(&["config", "user.email", "host@example.test"]);
+        svode_core::git::ops::ensure_svode_gitignore(&project).unwrap();
+        write_user_policy(&project, &GitUserPolicy {
+            auto_commit_content: true,
+            auto_commit_system: true,
+            auto_commit_structural: true,
+            auto_sync: false,
+        }).unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "-qm", "Base"]);
+        assert_eq!(git(&["ls-files", "--", ".svode/local.json"]), "");
+        let release = fixture.path().join("finish-authority-turn");
+        let agent = acp::install(&installation.data, installation.config(), fixture.path(), &release);
+        let runtime = RuntimeHost::open(installation.config()).unwrap();
+        let registered = register(&installation, &project, "authority", &runtime);
+        let mut process = installation.command(&[&project]).stdout(Stdio::null()).spawn().unwrap();
+        let local = connect(&installation, &mut process).await;
+        let machine = local.hello().machine.clone();
+        let devices = ["First", "Second"].map(|name| DeviceIdentity {
+            id: RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,
+            name: name.into(),
+        });
+        let (first, _first_bridge) = open_owner_bridge(&installation, &devices[0], Some(&machine), SUPPORTED_GENERATIONS).await;
+        let first = first.unwrap();
+        let old = ParticipantProfile { name: "Old author".into(), email: "old@example.test".into() };
+        first.confirm_owner_profile(&old).await.unwrap();
+        let git_config = fs::read(project.join(".git/config")).unwrap();
+        let local_policy = fs::read(project.join(".svode/local.json")).unwrap();
+        let target = space_scope(&registered, None);
+        let start = |text| object(json!({
+            "agent": agent, "settings": [], "prompt": [{"type": "text", "text": text}],
+        }));
+        let accepted = first.call_keyed(target.clone(), "agent_runtime_start_session", start("Original prompt"), first.operation_key()).await.unwrap();
+        assert_eq!(accepted["outcome"], "started");
+        wait_for_file(&release.with_extension("entered")).await;
+        fs::write(project.join("original.md"), "Original turn work").unwrap();
+        drop(first);
+        let (second, _second_bridge) = open_owner_bridge(&installation, &devices[1], Some(&machine), SUPPORTED_GENERATIONS).await;
+        let second = second.unwrap();
+        assert_eq!(second.hello().instance_id, local.hello().instance_id);
+        let snapshot = second.read_owner_profile().await.unwrap();
+        let updated = ParticipantProfile { name: "Updated author".into(), email: "updated@example.test".into() };
+        assert!(matches!(second.update_owner_profile(snapshot.revision, &updated).await.unwrap(), ProfileMutation::Saved { .. }));
+        for client in [&second, &local] {
+            let rejected = client.call_keyed(
+                target.clone(), "agent_runtime_start_session", start("Must not reach the provider"), client.operation_key(),
+            ).await;
+            assert!(matches!(&rejected, Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "git_version_author_conflict"), "{rejected:?}");
+        }
+        assert_eq!(fs::read_to_string(release.with_extension("entered")).unwrap(), "Original prompt");
+        let catalog = call(&second, project_scope(&registered), "agent_sessions_list", json!({})).await;
+        assert_eq!(catalog["sessions"].as_array().unwrap().len(), 1);
+        fs::write(&release, []).unwrap();
+        timeout(Duration::from_secs(8), async {
+            loop {
+                if git(&["log", "-1", "--format=%an|%ae|%cn|%ce"]) == "Old author|old@example.test|Svode|runtime@svode.invalid" { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("original work keeps its admitted author");
+        fs::remove_file(&release).unwrap();
+        fs::remove_file(release.with_extension("entered")).unwrap();
+        second.call_keyed(project_scope(&registered), "agent_runtime_prompt", object(json!({
+            "session": accepted["session"], "prompt": [{"type": "text", "text": "Explicit retry"}],
+        })), second.operation_key()).await.unwrap();
+        wait_for_file(&release.with_extension("entered")).await;
+        assert_eq!(fs::read_to_string(release.with_extension("entered")).unwrap(), "Explicit retry");
+        fs::write(project.join("updated.md"), "Explicit retry work").unwrap();
+        fs::write(&release, []).unwrap();
+        timeout(Duration::from_secs(8), async {
+            loop {
+                if git(&["log", "-1", "--format=%an|%ae|%cn|%ce"]) == "Updated author|updated@example.test|Svode|runtime@svode.invalid" { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("explicit retry uses the new snapshot");
+        assert_eq!(git(&["status", "--porcelain"]), "");
+        assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
+        assert_eq!(git(&["ls-files", "--", ".svode/local.json"]), "");
+        assert_eq!(fs::read(project.join(".git/config")).unwrap(), git_config);
+        assert_eq!(fs::read(project.join(".svode/local.json")).unwrap(), local_policy);
+        assert_eq!(git(&["show", "--format=", "--name-only", "HEAD"]), "updated.md");
+        process.kill().await.unwrap();
+    }).await.expect("authority process fixture");
+}

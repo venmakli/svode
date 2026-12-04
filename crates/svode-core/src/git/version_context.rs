@@ -118,7 +118,7 @@ impl AuthorSource {
 // A snapshot uses the final identity (not profile revision, device or session).
 // Admission owns either the whole repository or the proven touched path/group
 // boundaries. The write guard still serializes physical source writes.
-pub const VERSION_AUTHORITY_ACTIVE: bool = false;
+pub const VERSION_AUTHORITY_ACTIVE: bool = true;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Claim {
@@ -252,6 +252,7 @@ impl VersionAuthority {
 
 tokio::task_local! {
     static WORK: Option<VersionWork>;
+    static REVIEW_REPOSITORY: PathBuf;
 }
 
 impl VersionWork {
@@ -265,8 +266,56 @@ impl VersionWork {
 
     /// A closing may check repository permission before choosing the actual
     /// group owner; that check is not itself admission of the closing caller.
-    pub(crate) async fn unscoped<F: Future>(future: F) -> F::Output {
+    pub async fn unscoped<F: Future>(future: F) -> F::Output {
         WORK.scope(None, future).await
+    }
+
+    pub(crate) async fn reviewing<F: Future>(repo: &Path, future: F) -> F::Output {
+        REVIEW_REPOSITORY.scope(repo.to_owned(), future).await
+    }
+
+    pub(crate) fn participant_source(&self) -> bool {
+        matches!(self.0.source, AuthorSource::Participant(_))
+    }
+
+    pub(crate) fn same_work(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// A turn may affect any path in its physical repository, including
+    /// a derived parent pointer. Its admission is deliberately broad.
+    pub(crate) async fn admit_turn(&self, repo: &Path) -> Result<(), GitError> {
+        self.admit_paths(&[repo.to_owned()]).await
+    }
+
+    /// Once the last writer has ended, the permit no longer represents an
+    /// arbitrary-repository turn. Keep its accepted snapshots for the exact
+    /// remaining registered groups, without excluding unrelated groups.
+    pub(crate) async fn narrow_turn(&self, repo: &Path, paths: &[PathBuf]) -> Result<(), GitError> {
+        let Some(cli) = &self.0.cli else {
+            return Ok(());
+        };
+        let repo = super::access::local_repository_root(repo)?;
+        // A submodule's derived pointer remains a shared owner boundary.
+        if paths.is_empty() || super::branch::parent(cli, &repo).await?.is_some() {
+            return Ok(());
+        }
+        let mut claim = Claim::default();
+        for path in paths {
+            claim.extend(path_claim(&repo, path)?);
+        }
+        let mut admitted = self.0.admitted.lock().await;
+        if let Some(current) = admitted.get_mut(&repo) {
+            let mut active = self.0.authority.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = active
+                .get_mut(&repo)
+                .and_then(|entries| entries.get_mut(&self.0.id))
+            {
+                current.claim = claim.clone();
+                entry.claim = claim;
+            }
+        }
+        Ok(())
     }
 
     /// Admission without a proven narrower boundary. An existing admission
@@ -370,6 +419,12 @@ impl VersionWork {
                     }
                 }
             } else {
+                let reviewed = REVIEW_REPOSITORY
+                    .try_with(|root| root == &repository)
+                    .unwrap_or(false);
+                if !reviewed && super::versions::turns::author_stop(cli, &repository).await? {
+                    return Err(GitError::VersionAuthorConflict);
+                }
                 let snapshot = self.0.source.resolve(cli, &repository).await?;
                 pending.insert(repository, Admission { snapshot, claim });
             }
@@ -464,6 +519,24 @@ impl VersionWork {
         Ok(())
     }
 
+    pub(crate) async fn compatible_host(&self, repository: &Path) -> Result<bool, GitError> {
+        let Some(cli) = &self.0.cli else {
+            return Ok(true);
+        };
+        let repository = super::access::local_repository_root(repository)?;
+        let current = {
+            let admitted = self.0.admitted.lock().await;
+            admitted
+                .get(&repository)
+                .map(|admission| admission.snapshot.clone())
+        };
+        let current = match current {
+            Some(snapshot) => snapshot,
+            None => self.0.source.resolve(cli, &repository).await?,
+        };
+        Ok(current == AuthorSource::GitConfig.resolve(cli, &repository).await?)
+    }
+
     pub(crate) async fn compatible(
         &self,
         other: &Self,
@@ -528,6 +601,12 @@ pub(crate) async fn commit_author(
         return Ok(None);
     };
     let repository = super::access::local_repository_root(repository)?;
+    let reviewed = REVIEW_REPOSITORY
+        .try_with(|root| root == &repository)
+        .unwrap_or(false);
+    if !reviewed && let Some(cli) = &work.0.cli {
+        super::versions::turns::commit_allowed(cli, &repository).await?;
+    }
     match work.snapshot(&repository).await? {
         Snapshot::Ready(author) => Ok(Some(author)),
         Snapshot::Unavailable { failure, exit_code } => Err(staging::failure_with(
@@ -1394,5 +1473,47 @@ mod tests {
             "old@example.test|runtime@svode.invalid"
         );
         assert!(runtime.pending().peek_under(root).is_empty());
+    }
+    #[tokio::test]
+    async fn structural_deletion_versions_only_its_owned_paths() {
+        let cli = cli();
+        let runtime = Arc::new(GitRuntime::with_cli(cli.clone()));
+        let project = repo(&cli, true).await;
+        let root = project.path();
+        write(root, "Space/removed.md", "Removed");
+        write(root, "unrelated.md", "Before");
+        git(&cli, root, &["add", "--all"]).await;
+        git(&cli, root, &["commit", "-m", "Base"]).await;
+        crate::git::policy::write_user_policy(
+            root,
+            &crate::git::policy::GitUserPolicy {
+                auto_commit_structural: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write(root, "unrelated.md", "Keep staged");
+        git(&cli, root, &["add", "unrelated.md"]).await;
+        let work = runtime.version_work(profile("Participant", "participant@example.test"));
+        let paths = vec![root.join("Space")];
+        work.admit_paths(&paths).await.unwrap();
+        std::fs::remove_dir_all(root.join("Space")).unwrap();
+        let service = AutocommitService::new(runtime.clone(), Arc::new(TestHost::default()));
+        work.scope(service.commit_structural_paths_now(root, paths, "Remove inline space"))
+            .await
+            .unwrap();
+        assert_eq!(author(&cli, root).await, PROFILE_AUTHOR);
+        assert_eq!(
+            git(&cli, root, &["show", "--format=", "--name-only", "HEAD"])
+                .await
+                .trim(),
+            "Space/removed.md"
+        );
+        assert_eq!(
+            git(&cli, root, &["diff", "--cached", "--name-only"])
+                .await
+                .trim(),
+            "unrelated.md"
+        );
     }
 }

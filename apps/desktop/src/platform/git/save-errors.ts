@@ -1,4 +1,5 @@
 import { toGitBranchBlockDto } from "./branch-errors";
+import { isGitVersionAuthorConflict } from "./version-errors";
 import {
   toGitFailureCause,
   toGitFailureRepository,
@@ -44,6 +45,7 @@ export function rethrowGitSaveError(error: unknown): never {
 }
 
 function safeCause(error: unknown) {
+  if (isGitVersionAuthorConflict(error)) return { kind: "git_version_author_conflict" };
   const branch = toGitBranchBlockDto(error);
   if (branch) return branch;
   const failure = toGitSaveFailureDto(error);

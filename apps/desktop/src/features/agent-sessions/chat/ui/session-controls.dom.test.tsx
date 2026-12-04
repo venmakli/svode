@@ -87,6 +87,13 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   let draftSession: typeof key | null = draftKey;
   /** How the next prompt ends. */
   let promptAnswer: () => unknown = () => "turn-2";
+  const defaultStartAnswer = () => ({
+    outcome: "started",
+    session: draftSession ?? key,
+    sessionId: "codex:d1",
+    turnId: "turn-1",
+  });
+  let startAnswer: () => unknown = defaultStartAnswer;
   let recognition: () => unknown = () => null;
   /** How the next opening in the chat ends. */
   /** `attach`: an opening other than reading; `intent` says which. */
@@ -149,14 +156,7 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     if (command === "agent_runtime_last_declarations") {
       return declarationsAnswer();
     }
-    if (command === "agent_runtime_start_session") {
-      return {
-        outcome: "started",
-        session: draftSession ?? key,
-        sessionId: "codex:d1",
-        turnId: "turn-1",
-      };
-    }
+    if (command === "agent_runtime_start_session") return startAnswer();
     if (command === "agent_setup_chat_agents") {
       return {
         agents: chatAgents.map(({ id, name }) => ({
@@ -235,6 +235,7 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
         session: draftSession,
       });
       promptAnswer = () => "turn-2";
+      startAnswer = defaultStartAnswer;
       recognition = () => null;
       openAnswer = () => ({ outcome: "opened", session: key, liveness: "free" });
       messages.length = 0;
@@ -543,6 +544,44 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     expect(lastCall("agent_runtime_prompt")?.prompt).toEqual([
       { type: "text", text: "Edited now" },
     ]);
+  });
+
+  controlsTest("an incompatible author refuses a continuation without consuming the draft or resending it", async () => {
+    writeDraft("Continue");
+    await mount(existingChat());
+    promptAnswer = () => {
+      throw { kind: "git_version_author_conflict", message: "another author" };
+    };
+    await click(buttonByLabel(m.sessions_chat_send()));
+    expect(sent()).toEqual(["prompt"]);
+    expect(messages).toEqual([]);
+    expect(field().textContent).toBe("Continue");
+    expect(document.body.textContent).toContain(m.git_version_author_conflict_prompt());
+    promptAnswer = () => "turn-2";
+    await click(buttonByLabel(m.sessions_chat_send()));
+    expect(sent()).toEqual(["prompt", "prompt"]);
+    expect(draftText()).toBeUndefined();
+  });
+
+  controlsTest("an incompatible author refuses the first send without promoting the draft", async () => {
+    defaultAgentAnswer = () => ({ agent: "codex", settings: [] });
+    writeComposerDraft(newSessionDraftKey("/project"), {
+      parts: [{ type: "text", text: "Keep the first prompt" }],
+    });
+    const started: string[] = [];
+    await mount(<NewSessionDraft spacePath="/project" onStarted={(result) => started.push(result.sessionId)} onOpenAgentSettings={() => {}} />);
+    startAnswer = () => {
+      throw { kind: "git_version_author_conflict", message: "another author" };
+    };
+    await click(buttonByLabel(m.sessions_chat_send()));
+    expect(calls.filter(({ command }) => command === "agent_runtime_start_session")).toHaveLength(1);
+    expect(started).toEqual([]);
+    expect(field().textContent).toBe("Keep the first prompt");
+    expect(document.body.textContent).toContain(m.git_version_author_conflict_prompt());
+    startAnswer = defaultStartAnswer;
+    await click(buttonByLabel(m.sessions_chat_send()));
+    expect(calls.filter(({ command }) => command === "agent_runtime_start_session")).toHaveLength(2);
+    expect(started).toEqual(["codex:d1"]);
   });
 
   for (const accepted of [true, false]) {

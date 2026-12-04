@@ -43,6 +43,11 @@ pub trait AgentHost: Sync {
         agent: &str,
         session: Option<&SessionKey>,
     ) -> impl Future<Output = Result<Option<TurnHold>, AppError>> + Send;
+    fn prepare_turn(
+        &self,
+        cwd: &Path,
+        mark: Option<TurnMark>,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
     fn repair_catalog_scope(&self, root: &Path) -> impl Future<Output = ()> + Send;
     fn observe_session_rows(&self, sessions: &[AgentSession]);
 
@@ -141,6 +146,7 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
                 Some(&session),
             )
             .await?;
+        self.prepare_turn(&cwd, mark).await?;
         Ok(state
             .runtime()
             .prompt_holding(&session, &prompt, mark, claim)?)
@@ -250,6 +256,7 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         let claim = self
             .claim_turn(&cwd, project.as_deref(), &agent, None)
             .await?;
+        self.prepare_turn(&cwd, mark).await?;
         let origin = begin_session_origin(self.identity_host(), project, cwd.clone()).await?;
         match connections
             .start_session_holding(

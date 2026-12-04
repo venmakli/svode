@@ -34,7 +34,7 @@ pub async fn call_tool_with_context(
     let request_context =
         freeze_request_context(resolved_context, &app.state::<ActiveProjectState>());
 
-    let routine_caller =
+    let (routine_caller, routine_work) =
         match resolve_routine_caller(&app, context_override.as_ref(), request_context.as_ref()) {
             Ok(provenance) => provenance,
             Err(error) => return ToolCallResult::business_error(error),
@@ -55,6 +55,7 @@ pub async fn call_tool_with_context(
     } else {
         None
     };
+    let work = routine_work.or_else(|| crate::git::delivery::service(&app).local_turn_work());
     let host = DesktopMcpHost::for_caller(app, context_override);
     if let Some(target) = &target {
         host.session
@@ -65,7 +66,11 @@ pub async fn call_tool_with_context(
             )
             .await;
     }
-    svode_tools::dispatch::call_tool(&host, target.as_ref(), name, args).await
+    let call = svode_tools::dispatch::call_tool(&host, target.as_ref(), name, args);
+    match work {
+        Some(work) => work.scope(call).await,
+        None => call.await,
+    }
 }
 
 /// Desktop host of the shared MCP mapping: active-context resolution happens
@@ -433,13 +438,19 @@ fn resolve_routine_caller(
     app: &AppHandle,
     context_override: Option<&IpcContextOverride>,
     request_context: Option<&ActiveProjectContext>,
-) -> Result<Option<RoutineCaller>, ToolError> {
+) -> Result<
+    (
+        Option<RoutineCaller>,
+        Option<svode_core::git::version_context::VersionWork>,
+    ),
+    ToolError,
+> {
     let Some(token) = context_override
         .and_then(|context| context.routine_caller_token.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let context = request_context.ok_or_else(|| {
         ToolError::new(
@@ -456,7 +467,7 @@ fn resolve_routine_caller(
                 "routine caller provenance is not attached to a live managed Routine launch in this project",
             )
         })
-        .map(Some)
+        .map(|(caller, work)| (Some(caller), work))
 }
 
 fn freeze_request_context(

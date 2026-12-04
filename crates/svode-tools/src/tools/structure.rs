@@ -412,7 +412,12 @@ pub(crate) async fn reorder_content(
     let space = resolve_space(target, args.space_id.as_deref())?;
     let parent_path = validate_public_rel_path(&args.parent_path, true)?;
     ensure_inside(Path::new(&space), &parent_path)?;
-    let authorized = authorize(host, &space, Vec::new()).await?;
+    let authorized = authorize(
+        host,
+        &space,
+        vec![Path::new(&space).join(".svode/order.json")],
+    )
+    .await?;
     let result = within_authorized(authorized, async {
         Ok(svode_core::content_tree::reorder_content(
             &space,
@@ -449,7 +454,12 @@ pub(crate) async fn reorder_spaces(
             "the root space is pinned and must not be included",
         ));
     }
-    let authorized = authorize(host, &target.project_path, Vec::new()).await?;
+    let authorized = authorize(
+        host,
+        &target.project_path,
+        vec![Path::new(&target.project_path).join(".svode/config.json")],
+    )
+    .await?;
     let outcome = within_authorized(authorized, async {
         Ok(structure::reorder_child_spaces(
             Path::new(&target.project_path),
