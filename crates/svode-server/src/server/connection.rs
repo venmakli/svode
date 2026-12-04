@@ -969,14 +969,27 @@ impl ChannelStreamProvider for ClientPlacement {
             }
 
             if capability == Capability::ContentSource {
-                let (ResolvedAddress::Project(project), StreamQuery::Bytes { object }) =
-                    (target, query)
-                else {
+                let ResolvedAddress::Project(project) = target else {
                     return Err(RuntimeError::AddressDenied);
                 };
-                let file = self
-                    .sources
-                    .open(&self.terminal_connection, project, object)?;
+                let file = match query {
+                    StreamQuery::Bytes { object } => {
+                        self.sources
+                            .open(&self.terminal_connection, project, object)?
+                    }
+                    StreamQuery::ByteRange {
+                        object,
+                        offset,
+                        length,
+                    } => self.sources.open_range(
+                        &self.terminal_connection,
+                        project,
+                        object,
+                        *offset,
+                        *length,
+                    )?,
+                    _ => return Err(RuntimeError::AddressDenied),
+                };
                 let length = file.length();
                 let cancelled = file.cancelled();
                 return Ok(StreamSource::bytes(file, Some(length)).with_cancellation(cancelled));

@@ -54,6 +54,43 @@ pub enum MediaFormat {
 }
 
 impl MediaFormat {
+    const ALL: [Self; 26] = [
+        Self::Png,
+        Self::Jpeg,
+        Self::Webp,
+        Self::Gif,
+        Self::Svg,
+        Self::Avif,
+        Self::Ico,
+        Self::Mp3,
+        Self::Wav,
+        Self::M4a,
+        Self::Aac,
+        Self::Flac,
+        Self::Ogg,
+        Self::Opus,
+        Self::Mp4,
+        Self::M4v,
+        Self::Mov,
+        Self::Webm,
+        Self::Mkv,
+        Self::Avi,
+        Self::Wmv,
+        Self::Mpg,
+        Self::Mpeg,
+        Self::ThreeGp,
+        Self::Wma,
+        Self::Aiff,
+    ];
+
+    /// The client bridge may emit only a MIME already defined by this media
+    /// inventory, and only for the requested source intent.
+    pub fn supports_mime(mime: &str, playback: bool) -> bool {
+        Self::ALL.iter().any(|format| {
+            format.mime_type() == mime && (format.family() != MediaFamily::Image) == playback
+        })
+    }
+
     pub fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         match extension.as_str() {
@@ -378,6 +415,9 @@ fn describe_media_source(
     if prefix.starts_with(GIT_LFS_POINTER_PREFIX) {
         return Err(MediaSourceError::SourceUnavailable);
     }
+    if format.family() != MediaFamily::Image && !has_media_signature(format, &prefix) {
+        return Err(MediaSourceError::UnsupportedFormat);
+    }
     if format.is_baseline_image() {
         let image = inspect_image(format, path, &prefix)?;
         descriptor.width = image.width;
@@ -417,26 +457,6 @@ pub fn resolve_local_media_for_external(path: &Path) -> Result<PathBuf, MediaSou
     }
     let (path, _, _) = resolve_local_media_path(path)?;
     Ok(path)
-}
-
-pub fn validate_media_source_generation(
-    project_path: &Path,
-    space_id: Option<&str>,
-    target_path: &str,
-    expected_generation: &str,
-) -> Result<(), MediaSourceError> {
-    let (path, _, format, metadata) = resolve_media_path(project_path, space_id, target_path)?;
-    if source_generation(format, &metadata)? != expected_generation {
-        return Err(MediaSourceError::SourceChanged);
-    }
-    let prefix = read_prefix(
-        &path,
-        metadata.len().min(GIT_LFS_POINTER_PREFIX.len() as u64),
-    )?;
-    if prefix.starts_with(GIT_LFS_POINTER_PREFIX) {
-        return Err(MediaSourceError::SourceUnavailable);
-    }
-    Ok(())
 }
 
 pub fn resolve_capability_source(
@@ -1021,12 +1041,7 @@ mod tests {
 
         fs::write(temp.path().join("photo.png"), b"changed").unwrap();
         assert!(matches!(
-            validate_media_source_generation(
-                temp.path(),
-                None,
-                "photo.png",
-                &resolved.descriptor.generation
-            ),
+            resolve_capability_source(&resolved.target, &resolved.descriptor),
             Err(MediaSourceError::SourceChanged)
         ));
     }
@@ -1224,10 +1239,9 @@ mod tests {
         assert!(!short.descriptor.requires_range_requests);
 
         let large_path = temp.path().join("large.mp4");
-        File::create(&large_path)
-            .unwrap()
-            .set_len(FULL_RESPONSE_LIMIT + 1)
-            .unwrap();
+        let mut large_file = File::create(&large_path).unwrap();
+        std::io::Write::write_all(&mut large_file, b"\x00\x00\x00\x18ftypisom").unwrap();
+        large_file.set_len(FULL_RESPONSE_LIMIT + 1).unwrap();
         let large = inspect_media_source(temp.path(), None, "large.mp4").unwrap();
         assert_eq!(large.descriptor.family, MediaFamily::Video);
         assert!(large.descriptor.requires_range_requests);

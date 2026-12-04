@@ -12,9 +12,10 @@ use tauri::{AppHandle, Manager, Runtime, UriSchemeResponder};
 use ulid::Ulid;
 
 use svode_runtime::content_source::media::{
-    FULL_RESPONSE_LIMIT, MediaSourceDescriptor, MediaSourceError, MediaSourceTarget,
-    RANGE_RESPONSE_LIMIT, ResolvedMediaSource, resolve_capability_source,
+    MediaSourceDescriptor, MediaSourceError, MediaSourceTarget, ResolvedMediaSource,
+    resolve_capability_source,
 };
+use svode_runtime::content_source::range::{self, RangeFailure};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaSourceCapability {
@@ -33,7 +34,12 @@ impl MediaSourceState {
         }
     }
 
-    pub(crate) fn issue(&self, source: &ResolvedMediaSource) -> String {
+    /// Compatibility for local absolute session media only. Project and
+    /// Skill playback are issued exclusively by ContentSourceState.
+    pub(crate) fn issue(&self, source: &ResolvedMediaSource) -> Result<String, MediaSourceError> {
+        if !matches!(source.target, MediaSourceTarget::Local { .. }) {
+            return Err(MediaSourceError::SourceUnavailable);
+        }
         let mut hasher = sha2::Sha256::new();
         use sha2::Digest;
         hasher.update(Ulid::new().to_bytes());
@@ -53,7 +59,7 @@ impl MediaSourceState {
                     descriptor: source.descriptor.clone(),
                 },
             );
-        token
+        Ok(token)
     }
 
     pub(crate) fn revoke(&self, token: &str) {
@@ -134,19 +140,26 @@ fn serve_capability(
     let path = resolve_capability_source(&capability.target, &capability.descriptor)
         .map_err(ProtocolFailure::Source)?;
     let len = capability.descriptor.size_bytes;
-    let range = request
+    let value = request
         .headers()
         .get("range")
-        .map(|value| {
-            value
-                .to_str()
-                .map_err(|_| ProtocolFailure::RangeNotSatisfiable(len))
-        })
-        .transpose()?
-        .map(|value| parse_single_range(value, len))
-        .transpose()?;
-    let (status, start, end) = response_window(request.method() == Method::HEAD, range, len)?;
-    let content_length = if len == 0 { 0 } else { end + 1 - start };
+        .map(|value| value.to_str().unwrap_or(""));
+    let window = range::response_window(len, request.method() == Method::HEAD, value, true)
+        .map_err(|error| match error {
+            RangeFailure::Unsatisfiable(total) => ProtocolFailure::RangeNotSatisfiable(total),
+            RangeFailure::FullResponseTooLarge(_) => ProtocolFailure::FullResponseTooLarge,
+        })?;
+    let status = if window.partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let start = window.offset;
+    let end = window
+        .offset
+        .saturating_add(window.length)
+        .saturating_sub(1);
+    let content_length = window.length;
     let mut response = base_response(capability.descriptor.mime_type)
         .status(status)
         .header(CONTENT_LENGTH, content_length.to_string());
@@ -172,20 +185,6 @@ fn serve_capability(
     response.body(bytes).map_err(|_| ProtocolFailure::Io)
 }
 
-fn response_window(
-    head_only: bool,
-    range: Option<(u64, u64)>,
-    len: u64,
-) -> Result<(StatusCode, u64, u64), ProtocolFailure> {
-    match range {
-        Some((start, end)) => Ok((StatusCode::PARTIAL_CONTENT, start, end)),
-        None if head_only || len <= FULL_RESPONSE_LIMIT => {
-            Ok((StatusCode::OK, 0, len.saturating_sub(1)))
-        }
-        None => Err(ProtocolFailure::FullResponseTooLarge),
-    }
-}
-
 fn base_response(mime_type: &'static str) -> tauri::http::response::Builder {
     Response::builder()
         .header(CONTENT_TYPE, mime_type)
@@ -197,47 +196,6 @@ fn base_response(mime_type: &'static str) -> tauri::http::response::Builder {
             CONTENT_SECURITY_POLICY,
             "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         )
-}
-
-fn parse_single_range(value: &str, len: u64) -> Result<(u64, u64), ProtocolFailure> {
-    if len == 0 {
-        return Err(ProtocolFailure::RangeNotSatisfiable(len));
-    }
-    let value = value
-        .strip_prefix("bytes=")
-        .filter(|value| !value.contains(','))
-        .ok_or(ProtocolFailure::RangeNotSatisfiable(len))?;
-    let (start, end) = value
-        .split_once('-')
-        .ok_or(ProtocolFailure::RangeNotSatisfiable(len))?;
-    let (start, requested_end) = if start.is_empty() {
-        let suffix = end
-            .parse::<u64>()
-            .ok()
-            .filter(|suffix| *suffix > 0)
-            .ok_or(ProtocolFailure::RangeNotSatisfiable(len))?;
-        (len.saturating_sub(suffix.min(len)), len - 1)
-    } else {
-        let start = start
-            .parse::<u64>()
-            .map_err(|_| ProtocolFailure::RangeNotSatisfiable(len))?;
-        if start >= len {
-            return Err(ProtocolFailure::RangeNotSatisfiable(len));
-        }
-        let end = if end.is_empty() {
-            len - 1
-        } else {
-            end.parse::<u64>()
-                .map_err(|_| ProtocolFailure::RangeNotSatisfiable(len))?
-                .min(len - 1)
-        };
-        if end < start {
-            return Err(ProtocolFailure::RangeNotSatisfiable(len));
-        }
-        (start, end)
-    };
-    let end = requested_end.min(start + RANGE_RESPONSE_LIMIT - 1);
-    Ok((start, end))
 }
 
 fn protocol_error_response(error: ProtocolFailure) -> Response<Vec<u8>> {
@@ -268,6 +226,10 @@ fn protocol_error_response(error: ProtocolFailure) -> Response<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use svode_runtime::content_source::{
+        media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT},
+        range::parse_single_range,
+    };
 
     #[test]
     fn byte_ranges_are_single_and_bounded() {
@@ -286,12 +248,14 @@ mod tests {
             parse_single_range(&format!("bytes={}-", large_len - 4096), large_len).unwrap();
         assert_eq!(near_end, (large_len - 4096, large_len - 1));
         assert!(matches!(
-            response_window(false, None, large_len),
-            Err(ProtocolFailure::FullResponseTooLarge)
+            range::response_window(large_len, false, None, true),
+            Err(RangeFailure::FullResponseTooLarge(_))
         ));
         assert_eq!(
-            response_window(true, None, large_len).unwrap(),
-            (StatusCode::OK, 0, large_len - 1)
+            range::response_window(large_len, true, None, true)
+                .unwrap()
+                .length,
+            large_len
         );
     }
 
@@ -314,10 +278,8 @@ mod tests {
     fn capability_tokens_are_revocable() {
         let state = MediaSourceState::new();
         let source = ResolvedMediaSource {
-            target: MediaSourceTarget::Project {
-                project_path: "project".into(),
-                space_id: None,
-                target_path: "photo.png".into(),
+            target: MediaSourceTarget::Local {
+                path: "/fixture/photo.png".into(),
             },
             descriptor: MediaSourceDescriptor {
                 animated: false,
@@ -333,7 +295,7 @@ mod tests {
                 width: Some(1),
             },
         };
-        let token = state.issue(&source);
+        let token = state.issue(&source).unwrap();
         assert!(state.contains(&token));
         assert_eq!(token.len(), 64);
         assert!(!token.contains("photo"));

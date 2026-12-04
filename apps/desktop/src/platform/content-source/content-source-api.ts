@@ -1,5 +1,10 @@
 import { convertFileSrc, invokeCommand } from "@/platform/native/invoke";
-import { invokeRuntime } from "@/platform/runtime/client";
+import {
+  invokeRuntime,
+  RuntimeCapabilityUnavailableError,
+  RemoteRuntimeActionError,
+} from "@/platform/runtime/client";
+import * as m from "@/paraglide/messages.js";
 
 export interface ContentSourceAddress {
   projectPath: string;
@@ -17,7 +22,10 @@ export type ContentSourceKind =
   | "image"
   | "asset"
   | "skill_document"
-  | "skill_image";
+  | "skill_image"
+  | "playback"
+  | "playback_asset"
+  | "skill_playback";
 
 function sourceError(error: unknown): unknown {
   if (typeof error !== "object" || error === null) return error;
@@ -63,6 +71,31 @@ export async function issueContentSource<T>(
       sourceSpacePath,
     };
   } catch (error) {
+    // Prior peers support ordinary ContentSource, but cannot issue the new
+    // playback intent. No range query or native fallback is attempted.
+    if (["playback", "playback_asset", "skill_playback"].includes(kind)) {
+      const cause =
+        error instanceof RemoteRuntimeActionError ? error.cause : error;
+      const category =
+        typeof cause === "object" && cause !== null && "class" in cause
+          ? cause.class
+          : undefined;
+      if (
+        error instanceof RuntimeCapabilityUnavailableError ||
+        category === "invalid_parameters" ||
+        category === "capability_unavailable" ||
+        category === "remote_capability_unavailable" ||
+        category === "incompatible_runtime"
+      ) {
+        throw {
+          kind: "capability_unavailable",
+          message:
+            error instanceof Error
+              ? error.message
+              : m.runtime_error_remote_surface_update_host(),
+        };
+      }
+    }
     throw sourceError(error);
   }
 }

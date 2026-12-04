@@ -464,6 +464,8 @@ struct ContentBinding {
     client: Arc<ChannelClient>,
     length: u64,
     mime: String,
+    playback: bool,
+    retired: watch::Sender<bool>,
 }
 
 pub(crate) struct RemoteProject {
@@ -480,6 +482,7 @@ pub(crate) struct RemoteProject {
     connection_state: Mutex<ConnectionState>,
     reconnect_wake: tokio::sync::Notify,
     content_sources: Mutex<HashMap<String, ContentBinding>>,
+    playback_reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl RemoteProject {
@@ -508,6 +511,7 @@ impl RemoteProject {
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
             content_sources: Mutex::default(),
+            playback_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -528,6 +532,7 @@ impl RemoteProject {
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
             content_sources: Mutex::default(),
+            playback_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -564,6 +569,7 @@ impl RemoteProject {
     }
 
     fn revoke_released_content(&self, token: String, binding: ContentBinding) {
+        binding.retired.send_replace(true);
         let target = self.project_target();
         tauri::async_runtime::spawn(async move {
             let _ = binding
@@ -601,7 +607,16 @@ impl RemoteProject {
         &self,
         token: &str,
         head: bool,
-    ) -> Result<(String, u64, Vec<u8>), RuntimeError> {
+        range: Option<&str>,
+    ) -> Result<
+        (
+            String,
+            svode_runtime::content_source::range::ReadWindow,
+            Vec<u8>,
+        ),
+        RuntimeError,
+    > {
+        use svode_runtime::content_source::range::{RangeFailure, response_window};
         let binding = self
             .content_sources
             .lock()
@@ -610,61 +625,106 @@ impl RemoteProject {
             .cloned()
             .ok_or(RuntimeError::AddressDenied)?;
         self.require_client(&*self.state.lock().await, &binding.client)?;
-        if head {
-            binding
-                .client
-                .call(
-                    self.project_target(),
-                    "content_source_validate",
-                    serde_json::Map::from_iter([(
-                        "capabilityToken".into(),
-                        serde_json::json!(token),
-                    )]),
+        let mut retired = binding.retired.subscribe();
+        let read = async {
+            let window = response_window(binding.length, head, range, binding.playback);
+            // HEAD and range refusals must check the issued generation, not
+            // publish stale metadata from the client's binding.
+            if head || window.is_err() {
+                binding
+                    .client
+                    .call(
+                        self.project_target(),
+                        "content_source_validate",
+                        serde_json::Map::from_iter([("capabilityToken".into(), json!(token))]),
+                    )
+                    .await
+                    .map_err(channel_error)?;
+                self.ensure_content_binding_current(token, &binding.client)
+                    .await?;
+            }
+            let window = window.map_err(RangeFailure::runtime_error)?;
+            if head {
+                return Ok((binding.mime.clone(), window, Vec::new()));
+            }
+            // A browser seek may have multiple outstanding requests, but it
+            // cannot fill every shared activity/terminal/Git stream slot
+            // with reads from distinct issued playback sources.
+            let _permit = if binding.playback {
+                Some(
+                    self.playback_reads
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| RuntimeError::TransportBusy)?,
                 )
-                .await
-                .map_err(channel_error)?;
-            self.ensure_content_binding_current(token, &binding.client)
-                .await?;
-            return Ok((binding.mime, binding.length, Vec::new()));
-        }
-        let mut stream = binding
-            .client
-            .open_bytes(
-                self.project_target(),
-                Capability::ContentSource,
-                token.into(),
-            )
-            .await
+            } else {
+                None
+            };
+            let client = &binding.client;
+            let mut stream = if window.partial {
+                client
+                    .open_range_bytes(
+                        self.project_target(),
+                        Capability::ContentSource,
+                        token.into(),
+                        window.offset,
+                        window.length,
+                    )
+                    .await
+            } else {
+                client
+                    .open_bytes(
+                        self.project_target(),
+                        Capability::ContentSource,
+                        token.into(),
+                    )
+                    .await
+            }
             .map_err(channel_error)?;
-        if stream.length() != Some(binding.length) || binding.length > 64 * 1024 * 1024 {
-            return Err(RuntimeError::AddressDenied);
-        }
-        let mut bytes = Vec::with_capacity(binding.length as usize);
-        while let Some(chunk) = stream.read().await.map_err(|error| match error {
-            ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed) => {
-                svode_runtime::content_source::source_changed_error()
-            }
-            ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::Cancelled) => {
-                RuntimeError::AddressDenied
-            }
-            error => channel_error(error),
-        })? {
-            bytes.extend(chunk);
-            if bytes.len() as u64 > binding.length {
+            if stream.length() != Some(window.length)
+                || window.length > svode_runtime::content_source::media::FULL_RESPONSE_LIMIT
+            {
                 return Err(RuntimeError::AddressDenied);
             }
-        }
+            let mut bytes = Vec::with_capacity(window.length as usize);
+            while let Some(chunk) = stream.read().await.map_err(|error| match error {
+                ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed) => {
+                    svode_runtime::content_source::source_changed_error()
+                }
+                ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::Cancelled) => {
+                    RuntimeError::AddressDenied
+                }
+                error => channel_error(error),
+            })? {
+                bytes.extend(chunk);
+                if bytes.len() as u64 > window.length {
+                    return Err(RuntimeError::AddressDenied);
+                }
+            }
+            self.ensure_content_binding_current(token, client).await?;
+            if bytes.len() as u64 != window.length {
+                return Err(RuntimeError::AddressDenied);
+            }
+            Ok((binding.mime.clone(), window, bytes))
+        };
+        // Dropping the byte stream immediately sends Stop even when its host
+        // reader is waiting on credit. Do not depend on a delayed revoke RPC.
+        let result = tokio::select! {
+            biased;
+            _ = retired.wait_for(|value| *value) => Err(RuntimeError::AddressDenied),
+            result = read => result,
+        };
         self.ensure_content_binding_current(token, &binding.client)
             .await?;
-        if bytes.len() as u64 != binding.length {
-            return Err(RuntimeError::AddressDenied);
-        }
-        Ok((binding.mime, binding.length, bytes))
+        result
     }
 
     pub(super) fn close(self: &Arc<Self>) {
         self.stopped.send_replace(true);
-        self.content_sources.lock().unwrap().clear();
+        let sources = std::mem::take(&mut *self.content_sources.lock().unwrap());
+        for binding in sources.into_values() {
+            binding.retired.send_replace(true);
+        }
         if let Ok(state) = self.state.try_lock() {
             if let Some(client) = &state.client {
                 client.disconnect();

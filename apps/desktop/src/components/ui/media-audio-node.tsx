@@ -10,14 +10,14 @@ import { PlateElement, withHOC } from "platejs/react";
 import { useNearViewport } from "@/shared/hooks/use-near-viewport";
 
 import { Caption, CaptionTextarea } from "./caption";
-import { useResolvedMediaUrl } from "./media-adapter";
+import { useResolvedMediaPlayback } from "./media-adapter";
 
 export const AudioElement = withHOC(
   ResizableProvider,
   function AudioElement(props: PlateElementProps<TAudioElement>) {
     const { align = "center", readOnly, unsafeUrl } = useMediaState();
     const [frameRef, shouldResolve] = useNearViewport<HTMLDivElement>();
-    const resolvedUrl = useResolvedMediaUrl(
+    const source = useResolvedMediaPlayback(
       shouldResolve ? unsafeUrl : undefined,
     );
 
@@ -28,12 +28,24 @@ export const AudioElement = withHOC(
           contentEditable={false}
         >
           <div ref={frameRef} className="h-16">
-            <audio
-              className="size-full"
-              src={resolvedUrl}
-              preload="none"
-              controls
-            />
+            {source.failure ? (
+              <p role="alert" className="text-muted-foreground text-sm">
+                {source.failure}
+              </p>
+            ) : (
+              <audio
+                className="size-full"
+                src={source.url}
+                preload="none"
+                controls
+                onError={(event) =>
+                  source.onError?.(
+                    event.currentTarget.error?.code,
+                    event.currentTarget.readyState >= 1,
+                  )
+                }
+              />
+            )}
           </div>
 
           <Caption style={{ width: "100%" }} align={align}>

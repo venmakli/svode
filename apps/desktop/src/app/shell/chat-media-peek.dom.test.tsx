@@ -233,7 +233,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
       expect(identity()).toBe(name);
       expect(commands("media_create_local_source")).toEqual([{ path }]);
       expect(commands("plugin:shell|open")).toEqual([]);
-      expect(commands("media_create_source")).toEqual([]);
+      expect(commands("content_source_issue")).toEqual([]);
       expect(
         mediaPeek()!.querySelector(`[aria-label="${m.peek_expand()}"]`),
       ).toBeNull();

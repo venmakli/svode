@@ -46,10 +46,7 @@ if (process.env.SVODE_PEEK_ESCAPE_DOM !== "1") {
           capabilityToken: "document-token",
           modifiedAt: "2026-01-02T03:04:05Z",
         };
-      if (
-        command === "media_create_source" ||
-        command === "content_source_issue"
-      )
+      if (command === "content_source_issue")
         throw { kind: "unsupported_format", message: "Not previewable" };
       if (
         command === "document_list_external_apps" ||

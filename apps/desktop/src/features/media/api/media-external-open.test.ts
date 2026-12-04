@@ -116,7 +116,7 @@ test("a file outside the Space loads and opens through its owner", async () => {
   };
 
   const { source, release } = await loadMediaSource(target);
-  await checkMediaSource(target, source.generation, source);
+  await checkMediaSource(target, source);
   const unlisten = await subscribeMediaInvalidated(target, () => undefined);
   unlisten();
   const open = mediaExternalOpenTarget(target, {
@@ -146,4 +146,112 @@ test("a file outside the Space loads and opens through its owner", async () => {
     configurable: true,
     value: previousWindow,
   });
+});
+
+test("ordinary and Skill playback use only the issued owner; prior peer refuses without fallback", async () => {
+  const previousWindow = globalThis.window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: new JSDOM("", { url: "http://localhost/" }).window,
+  });
+  const calls: { operation: string; args: unknown }[] = [];
+  let supported = true;
+  mockNativeIpc((operation, args) => {
+    calls.push({ operation, args });
+    if (operation === "content_source_issue") {
+      if (!supported)
+        throw {
+          class: "invalid_parameters",
+          message: "unknown playback intent",
+        };
+      return {
+        family: "audio",
+        format: "wav",
+        mimeType: "audio/wav",
+        capabilityToken: "playback",
+        generation: "g",
+        sizeBytes: 80_000_000,
+        width: null,
+        height: null,
+        animated: false,
+        inlinePreview: true,
+        intrinsicOversized: false,
+        requiresRangeRequests: true,
+      };
+    }
+    if (
+      operation === "content_source_validate" ||
+      operation === "content_source_revoke"
+    )
+      return null;
+    throw new Error("unexpected native command " + operation);
+  });
+  (
+    window as unknown as {
+      __TAURI_INTERNALS__: {
+        convertFileSrc(path: string, protocol: string): string;
+      };
+    }
+  ).__TAURI_INTERNALS__.convertFileSrc = (path, protocol) =>
+    `${protocol}://localhost/${path}`;
+  try {
+    const { loadMediaSource, checkMediaSource } = await import("./media-api");
+    const projectPath = 'svode-remote:["host","copy"]';
+    const target = {
+      projectPath,
+      spacePath: projectPath,
+      spaceId: null,
+      path: "clip.wav",
+    };
+    const ordinary = await loadMediaSource(target);
+    expect(ordinary.source.sourceUrl).toBe(
+      "svode-content://localhost/playback",
+    );
+    await checkMediaSource(target, ordinary.source);
+    await ordinary.release();
+    const skill = await createAgentContextSkillMediaSource(
+      projectPath,
+      null,
+      "issued-skill",
+      "clip.wav",
+    );
+    expect(skill.contentProjectPath).toBe(projectPath);
+    const { withMediaSourceUrl, revokeMediaSource } =
+      await import("@/platform/media/media-api");
+    expect(withMediaSourceUrl(skill).sourceUrl).toBe(
+      "svode-content://localhost/playback",
+    );
+    await revokeMediaSource(skill.capabilityToken, skill.contentProjectPath);
+    supported = false;
+    await expect(loadMediaSource(target)).rejects.toMatchObject({
+      kind: "capability_unavailable",
+    });
+    expect(calls.map(({ operation }) => operation)).toEqual([
+      "content_source_issue",
+      "content_source_validate",
+      "content_source_revoke",
+      "content_source_issue",
+      "content_source_revoke",
+      "content_source_issue",
+    ]);
+    expect(calls[0]?.args).toEqual({
+      projectPath,
+      spaceId: null,
+      targetPath: "clip.wav",
+      kind: "playback",
+    });
+    expect(calls[3]?.args).toEqual({
+      projectPath,
+      spaceId: null,
+      targetPath: "clip.wav",
+      kind: "skill_playback",
+      itemId: "issued-skill",
+    });
+  } finally {
+    clearNativeMocks();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: previousWindow,
+    });
+  }
 });

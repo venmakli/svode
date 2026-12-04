@@ -20,6 +20,7 @@ import {
 import {
   EditorAssetResolveProvider,
   useResolvedAssetUrl,
+  useResolvedAssetPlayback,
   useResolvedEditorDocumentContext,
 } from "../hooks/use-resolved-asset-url";
 import type { EditorAssetResolveContext } from "../lib/editor-asset-context";
@@ -31,6 +32,7 @@ const editorMediaAdapter: MediaAdapter = {
   openUrl: (url) => openEditorMediaUrl(url),
   pickFiles: async () => [],
   useResolvedUrl: useResolvedAssetUrl,
+  useResolvedPlayback: useResolvedAssetPlayback,
   useUploadFile,
 };
 

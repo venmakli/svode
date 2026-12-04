@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 
-import { DEFAULT_MEDIA_VIEW_STATE } from "./types";
+import {
+  DEFAULT_MEDIA_VIEW_STATE,
+  mediaTargetKey,
+  normalizeRuntimePath,
+} from "./types";
 import { MediaRuntimeSession, mediaSessionCoordinator } from "./session";
 
 test("activating a Media target destroys the previous renderer before source", async () => {
@@ -100,4 +104,25 @@ test("repeated open and close destroys every Media session", async () => {
     await mediaSessionCoordinator.release(session);
   }
   expect(sessions.every((session) => session.signal.aborted)).toBe(true);
+});
+
+test("handoff keys keep exact copy and Space identity, not path spelling aliases", () => {
+  const projectPath = 'svode-remote:["machine","copy"]';
+  const target = (childId: string) => ({
+    projectPath,
+    spacePath:
+      "svode-remote:" + JSON.stringify(["machine", "copy", "space", childId]),
+    spaceId: childId,
+    path: "track.wav",
+  });
+  const slash = target("team/media");
+  const escaped = target("team\\media");
+  expect(normalizeRuntimePath(escaped.spacePath)).toBe(escaped.spacePath);
+  expect(mediaTargetKey(slash)).not.toBe(mediaTargetKey(escaped));
+  expect(mediaTargetKey(slash)).not.toBe(
+    mediaTargetKey({
+      ...slash,
+      projectPath: 'svode-remote:["machine","other-copy"]',
+    }),
+  );
 });

@@ -1234,6 +1234,9 @@ impl RemoteProject {
                     Err(RuntimeError::AddressDenied)
                 };
             };
+            if operation == "content_source_revoke" {
+                binding.retired.send_replace(true);
+            }
             if binding.client.is_closed() {
                 return if operation == "content_source_revoke" {
                     Ok(Value::Null)
@@ -1508,6 +1511,11 @@ impl RemoteProject {
             }
         }
         let request = std::mem::take(params);
+        let playback_source = operation == "content_source_issue"
+            && matches!(
+                request.get("kind").and_then(Value::as_str),
+                Some("playback" | "playback_asset" | "skill_playback")
+            );
         let attachment_space = (operation == "attachments_list")
             .then(|| {
                 request
@@ -1605,17 +1613,20 @@ impl RemoteProject {
                         .as_str()
                         .unwrap_or("application/octet-stream")
                         .to_owned();
-                    if !matches!(
-                        mime.as_str(),
-                        "application/octet-stream"
-                            | "image/png"
-                            | "image/jpeg"
-                            | "image/webp"
-                            | "image/gif"
-                            | "image/svg+xml"
-                            | "image/avif"
-                            | "image/x-icon"
-                    ) {
+                    let family = value["family"].as_str();
+                    if playback_source {
+                        if !matches!(family, Some("audio" | "video"))
+                            || !svode_runtime::content_source::media::MediaFormat::supports_mime(
+                                &mime, true,
+                            )
+                        {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                    } else if mime != "application/octet-stream"
+                        && !svode_runtime::content_source::media::MediaFormat::supports_mime(
+                            &mime, false,
+                        )
+                    {
                         return Err(RuntimeError::AddressDenied);
                     }
                     self.content_sources.lock().unwrap().insert(
@@ -1624,6 +1635,8 @@ impl RemoteProject {
                             client: client.clone(),
                             length,
                             mime,
+                            playback: playback_source,
+                            retired: tokio::sync::watch::channel(false).0,
                         },
                     );
                 }

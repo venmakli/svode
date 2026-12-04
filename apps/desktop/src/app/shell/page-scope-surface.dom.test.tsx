@@ -104,6 +104,9 @@ if (process.env.SVODE_PAGE_SCOPE_TEST !== "1") {
     mediaFormatFromPath: () => null,
     probeMediaTarget: () => ({ status: "no_match" }),
     useAssetSourceUrl: () => undefined,
+    useAssetSource: () => ({}),
+    mediaFailureTitle: () => "",
+    mediaFailureDescription: () => "",
   }));
   mock.module("@/features/page/ui/page-property-panel", () => ({
     PagePropertyPanel: (props: Props) => {

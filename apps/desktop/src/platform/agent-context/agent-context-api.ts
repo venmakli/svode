@@ -4,10 +4,8 @@ import {
   type ContentSourceHandle,
 } from "@/platform/content-source/content-source-api";
 import { isImageSourcePath } from "@/platform/media/media-api";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { DocumentSourceDescriptorDto } from "@/platform/document/document-api";
 import type { MediaSourceSessionDto } from "@/platform/media/media-api";
-import { invokeCommand } from "@/platform/native/invoke";
 import { invokeRuntime } from "@/platform/runtime/client";
 import {
   listenScopedSignal,
@@ -265,20 +263,10 @@ export function createAgentContextSkillMediaSource(
   itemId: string,
   path: string,
 ) {
-  if (isImageSourcePath(path))
-    return issueContentSource<MediaSourceSessionDto>(
-      { projectPath, spaceId, targetPath: path },
-      "skill_image",
-      { itemId },
-    );
-  if (isRemoteCopyKey(projectPath))
-    return Promise.reject({
-      kind: "source_unavailable",
-      message: "Remote playback unavailable",
-    });
-  return invokeCommand<MediaSourceSessionDto>(
-    "agent_context_create_skill_media_source",
-    { itemId, path },
+  return issueContentSource<MediaSourceSessionDto>(
+    { projectPath, spaceId, targetPath: path },
+    isImageSourcePath(path) ? "skill_image" : "skill_playback",
+    { itemId },
   );
 }
 

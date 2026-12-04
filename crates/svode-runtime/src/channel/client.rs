@@ -414,6 +414,28 @@ impl ChannelClient {
             .await
     }
 
+    /// A bounded seek within an already issued playback source. Old peers
+    /// cannot issue a playback handle, so the new query is never sent to them.
+    pub async fn open_range_bytes(
+        &self,
+        address: RequestAddress,
+        capability: Capability,
+        object: String,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteStream, ChannelError> {
+        self.open_stream(
+            address,
+            capability,
+            StreamQuery::ByteRange {
+                object,
+                offset,
+                length,
+            },
+        )
+        .await
+    }
+
     /// A position already rendered by this consumer, scoped to the current
     /// runtime instance and exact source. The new attachment gets a snapshot
     /// from that boundary (including a gap if history is no longer retained).

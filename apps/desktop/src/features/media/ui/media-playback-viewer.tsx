@@ -17,6 +17,8 @@ import type {
   MediaViewState,
 } from "../model/types";
 
+import { classifyPlaybackFailure } from "../model/playback-failure";
+
 const VIDEO_SIDE_LIMIT = 16_384;
 const VIDEO_PIXEL_LIMIT = 40_000_000;
 
@@ -223,19 +225,6 @@ export function MediaPlaybackViewer({
       ) : null}
     </div>
   );
-}
-
-export function classifyPlaybackFailure(
-  mediaErrorCode: number,
-  metadataLoaded: boolean,
-  requiresRangeRequests: boolean,
-): MediaFailure {
-  if (mediaErrorCode === 4) return { kind: "unsupported_codec" };
-  if (!metadataLoaded && mediaErrorCode === 3) return { kind: "malformed" };
-  if (!metadataLoaded && mediaErrorCode === 2 && requiresRangeRequests) {
-    return { kind: "unusable_range" };
-  }
-  return { kind: "playback_error" };
 }
 
 export function videoDimensionsWithinLimits(width: number, height: number) {

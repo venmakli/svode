@@ -7,9 +7,8 @@ use super::MediaSourceState;
 use crate::external_apps::{self, ExternalAppDto};
 use svode_core::system_path;
 use svode_runtime::content_source::media::{
-    MediaSourceDescriptor, MediaSourceError, inspect_local_media_source, inspect_media_source,
+    MediaSourceDescriptor, MediaSourceError, inspect_local_media_source,
     resolve_local_media_for_external, resolve_media_source_for_external,
-    validate_media_source_generation,
 };
 
 #[derive(Debug, Serialize)]
@@ -18,55 +17,6 @@ pub(crate) struct MediaSourceSessionDescriptor {
     #[serde(flatten)]
     source: MediaSourceDescriptor,
     capability_token: String,
-}
-
-#[tauri::command]
-pub(crate) fn media_create_source(
-    state: State<'_, MediaSourceState>,
-    project_path: String,
-    space_id: Option<String>,
-    target_path: String,
-) -> Result<MediaSourceSessionDescriptor, MediaSourceError> {
-    let source = inspect_media_source(Path::new(&project_path), space_id.as_deref(), &target_path)?;
-    if source.descriptor.family == svode_runtime::content_source::media::MediaFamily::Image {
-        return Err(MediaSourceError::UnsupportedFormat);
-    }
-    let capability_token = state.issue(&source);
-    Ok(MediaSourceSessionDescriptor {
-        source: source.descriptor,
-        capability_token,
-    })
-}
-
-/// Existing local playback for embedded audio/video; the same asset owner
-/// resolution is shared with images. Remote range delivery is 3.9b.
-#[tauri::command]
-pub(crate) async fn create_asset_playback_source(
-    state: State<'_, MediaSourceState>,
-    index: State<'_, crate::index::IndexState>,
-    project_path: String,
-    space_id: Option<String>,
-    target_path: String,
-    document_path: Option<String>,
-) -> Result<MediaSourceSessionDescriptor, MediaSourceError> {
-    let (space_id, path) = svode_runtime::content_source::resolve_asset(
-        &index.core,
-        &project_path,
-        space_id,
-        document_path.as_deref(),
-        &target_path,
-    )
-    .await
-    .map_err(|_| MediaSourceError::SourceUnavailable)?;
-    let source = inspect_media_source(Path::new(&project_path), space_id.as_deref(), &path)?;
-    if source.descriptor.family == svode_runtime::content_source::media::MediaFamily::Image {
-        return Err(MediaSourceError::UnsupportedFormat);
-    }
-    let capability_token = state.issue(&source);
-    Ok(MediaSourceSessionDescriptor {
-        source: source.descriptor,
-        capability_token,
-    })
 }
 
 /// A local file by its absolute path, in or outside the project: media an
@@ -86,33 +36,11 @@ pub(crate) fn issue_local_media_source(
     path: &Path,
 ) -> Result<MediaSourceSessionDescriptor, MediaSourceError> {
     let source = inspect_local_media_source(path)?;
-    let capability_token = state.issue(&source);
+    let capability_token = state.issue(&source)?;
     Ok(MediaSourceSessionDescriptor {
         source: source.descriptor,
         capability_token,
     })
-}
-
-#[tauri::command]
-pub(crate) fn media_validate_source(
-    project_path: String,
-    space_id: Option<String>,
-    target_path: String,
-    expected_generation: String,
-) -> Result<(), MediaSourceError> {
-    if svode_runtime::content_source::media::MediaFormat::from_path(Path::new(&target_path))
-        .is_some_and(|format| {
-            format.family() == svode_runtime::content_source::media::MediaFamily::Image
-        })
-    {
-        return Err(MediaSourceError::UnsupportedFormat);
-    }
-    validate_media_source_generation(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-        &expected_generation,
-    )
 }
 
 #[tauri::command]

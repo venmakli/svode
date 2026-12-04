@@ -35,6 +35,10 @@ struct ServedCopy {
     tree: &'static str,
     reading: Notify,
     gate_content_validate: AtomicBool,
+    playback_supported: AtomicBool,
+    gate_playback_range: AtomicBool,
+    playback_ranges: std::sync::atomic::AtomicUsize,
+    playback_stopped: AtomicBool,
     respond: Notify,
 }
 
@@ -64,6 +68,10 @@ impl ServedCopy {
             tree,
             reading: Notify::new(),
             gate_content_validate: AtomicBool::new(false),
+            playback_supported: AtomicBool::new(false),
+            gate_playback_range: AtomicBool::new(false),
+            playback_ranges: std::sync::atomic::AtomicUsize::new(0),
+            playback_stopped: AtomicBool::new(false),
             respond: Notify::new(),
         })
     }
@@ -136,8 +144,63 @@ impl ServedCopy {
             "caller": {"participantId": participant, "deviceId": test_id()}
         });
         assert!(send(&mut channel, welcome).await);
+        let mut next_stream = 2u32;
         while let Ok(Some(Frame::Json(request))) = read_frame(&mut channel).await {
-            if request["type"] == "cancel" {
+            if matches!(
+                request["type"].as_str(),
+                Some("cancel" | "stream_credit" | "stream_released")
+            ) {
+                continue;
+            }
+            if request["type"] == "open_stream" {
+                assert_eq!(request["address"]["project"], json!(self.address));
+                assert_eq!(request["capability"], "content_source");
+                assert_eq!(request["query"]["kind"], "byte_range");
+                assert_eq!(request["query"]["object"], "playback-token");
+                assert_eq!(request["query"]["offset"], 67_108_870);
+                assert_eq!(request["query"]["length"], 4);
+                self.playback_ranges.fetch_add(1, Ordering::Relaxed);
+                let stream = next_stream;
+                next_stream += 2;
+                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"stream","stream_id":stream,"length":4}})).await);
+                let credit = read_frame(&mut channel).await.unwrap().unwrap();
+                assert!(
+                    matches!(credit,Frame::Json(ref credit) if credit["type"]=="stream_credit" && credit["stream_id"]==stream && credit["consumed"]==0)
+                );
+                if self.gate_playback_range.load(Ordering::Relaxed) {
+                    self.reading.notify_one();
+                    loop {
+                        let Frame::Json(message) = read_frame(&mut channel).await.unwrap().unwrap()
+                        else {
+                            panic!("Unexpected playback control")
+                        };
+                        match message["type"].as_str() {
+                            Some("stream_stop") => {
+                                assert_eq!(message["stream_id"], stream);
+                                self.playback_stopped.store(true, Ordering::Relaxed);
+                                assert!(send(&mut channel,json!({"type":"stream_end","stream_id":stream,"offset":0,"reason":"cancelled"})).await);
+                                break;
+                            }
+                            Some("request") if message["operation"] == "content_source_revoke" => {
+                                assert_eq!(message["params"]["capabilityToken"], "playback-token");
+                                assert!(send(&mut channel,json!({"type":"reply","id":message["id"],"instance_id":instance_id,"outcome":{"status":"ok","value":null}})).await);
+                            }
+                            _ => panic!("unexpected playback control {message:?}"),
+                        }
+                    }
+                } else {
+                    write_frame(
+                        &mut channel,
+                        &Frame::Binary {
+                            stream_id: stream,
+                            offset: 0,
+                            payload: b"tail".to_vec(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert!(send(&mut channel,json!({"type":"stream_end","stream_id":stream,"offset":4,"reason":"complete"})).await);
+                }
                 continue;
             }
             let address = &request["address"];
@@ -247,6 +310,16 @@ impl ServedCopy {
                 ));
                 // Accept the create and lose the response before the client reads it.
                 return;
+            }
+            if operation == "content_source_issue"
+                && matches!(
+                    params["kind"].as_str(),
+                    Some("playback" | "playback_asset" | "skill_playback")
+                )
+                && !self.playback_supported.load(Ordering::Relaxed)
+            {
+                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"invalid_parameters","message":"unknown source kind"}}})).await);
+                continue;
             }
             let value = match operation.as_str().unwrap() {
                 "create_page"
@@ -533,13 +606,26 @@ impl ServedCopy {
                     json!({"uploadToken":"fixture-import-token"})
                 }
                 "attachments_import_cancel" => Value::Null,
+                "content_source_issue"
+                    if matches!(
+                        params["kind"].as_str(),
+                        Some("playback" | "playback_asset" | "skill_playback")
+                    ) =>
+                {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert_eq!(params["targetPath"], "track.wav");
+                    json!({"capabilityToken":"playback-token","sizeBytes":67_112_960,"mimeType":"audio/wav","family":"audio","format":"wav","generation":"g","requiresRangeRequests":true,"sourceSpaceRelative":"host-child","sourcePath":"track.wav"})
+                }
                 "content_source_issue" => {
                     assert_eq!(params["spaceId"], "same/child:space");
                     assert_eq!(params["targetPath"], "../.assets/cover.png");
                     json!({"capabilityToken":"test-content-token","sizeBytes":4,"mimeType":"image/png","sourceSpaceRelative":".","sourcePath":".assets/cover.png"})
                 }
                 "content_source_validate" | "content_source_revoke" => {
-                    assert_eq!(params["capabilityToken"], "test-content-token");
+                    assert!(matches!(
+                        params["capabilityToken"].as_str(),
+                        Some("test-content-token" | "playback-token")
+                    ));
                     if operation == "content_source_validate"
                         && self.gate_content_validate.load(Ordering::Relaxed)
                     {
@@ -1233,14 +1319,14 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
     routes.bind("other-window", other.clone());
     assert!(
         other
-            .read_content("test-content-token", true)
+            .read_content("test-content-token", true, None)
             .await
             .is_err()
     );
     a.gate_content_validate.store(true, Ordering::Relaxed);
     let late = tokio::spawn({
         let route = route.clone();
-        async move { route.read_content("test-content-token", true).await }
+        async move { route.read_content("test-content-token", true, None).await }
     });
     tokio::time::timeout(Duration::from_secs(5), a.reading.notified())
         .await
@@ -1294,7 +1380,7 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
         .unwrap();
     assert!(
         route
-            .read_content("test-content-token", true)
+            .read_content("test-content-token", true, None)
             .await
             .is_err()
     );
@@ -2370,4 +2456,124 @@ async fn managed_terminal_copy_projection_and_lost_resume_outcome_are_exact() {
     .await;
     left_route.close();
     right_route.close();
+}
+
+#[tokio::test]
+async fn playback_bridge_seeks_on_real_channel_and_retires_stalled_copy() {
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(&fixture.path().join("host-a"), "a", "a");
+    let b = ServedCopy::new(&fixture.path().join("host-b"), "b", "b");
+    for copy in [&a, &b] {
+        copy.collection_caps.store(true, Ordering::Relaxed);
+    }
+    a.playback_supported.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key = routes.prepare_copy(a.address.clone(), a.connector());
+    let other_key = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key).await;
+    let space = child_key(&routes, &key).await;
+    let other = routes.project_copy(&other_key).unwrap();
+    other.config().await.unwrap();
+    routes.bind("other-window", other.clone());
+    let issue =
+        json!({"projectPath":key,"spaceId":space,"kind":"playback","targetPath":"track.wav"});
+    route
+        .call("content_source_issue", issue.clone(), None)
+        .await
+        .unwrap();
+    let head = route
+        .read_content("playback-token", true, None)
+        .await
+        .unwrap();
+    assert_eq!(head.0, "audio/wav");
+    assert_eq!(head.1.length, 67_112_960);
+    assert!(head.2.is_empty());
+    assert_eq!(a.playback_ranges.load(Ordering::Relaxed), 0);
+    assert!(
+        route
+            .read_content("playback-token", false, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        route
+            .read_content("playback-token", false, Some("bytes=90000000-"))
+            .await
+            .is_err()
+    );
+    assert!(
+        other
+            .read_content("playback-token", false, Some("bytes=67108870-67108873"))
+            .await
+            .is_err()
+    );
+    let reply = route
+        .read_content("playback-token", false, Some("bytes=67108870-67108873"))
+        .await
+        .unwrap();
+    assert_eq!(reply.1.offset, 67_108_870);
+    assert_eq!(reply.1.length, 4);
+    assert_eq!(reply.2, b"tail");
+    a.gate_playback_range.store(true, Ordering::Relaxed);
+    let reading = tokio::spawn({
+        let route = route.clone();
+        async move {
+            route
+                .read_content("playback-token", false, Some("bytes=67108870-67108873"))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), a.reading.notified())
+        .await
+        .unwrap();
+    route.release_content();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), reading)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !a.playback_stopped.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("local retirement stops byte stream, not only delayed revoke");
+    // A size-bearing error is a source response too: retiring its binding
+    // during remote validation must suppress the stale 416 metadata.
+    route
+        .call("content_source_issue", issue.clone(), None)
+        .await
+        .unwrap();
+    a.gate_content_validate.store(true, Ordering::Relaxed);
+    let refused = tokio::spawn({
+        let route = route.clone();
+        async move {
+            route
+                .read_content("playback-token", false, Some("bytes=90000000-"))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), a.reading.notified())
+        .await
+        .unwrap();
+    route.release_content();
+    a.respond.notify_one();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), refused)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(RuntimeError::AddressDenied | RuntimeError::RuntimeRestarted),
+    ));
+    a.gate_content_validate.store(false, Ordering::Relaxed);
+    a.playback_supported.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        route.call("content_source_issue", issue, None).await,
+        Err(RuntimeError::InvalidParameters { .. })
+    ));
+    assert_eq!(a.playback_ranges.load(Ordering::Relaxed), 2);
+    assert_eq!(b.playback_ranges.load(Ordering::Relaxed), 0);
 }

@@ -146,8 +146,8 @@ fn context_skill_and_actor_review_keys_cannot_cross_copies_or_native_disk_bounda
     assert!(un_related_key(&two, "context-item", &skill).is_err());
     assert!(un_related_key(&one, "repository", &skill).is_err());
     assert!(reject_native_call(
-        "agent_context_create_skill_media_source",
-        &serde_json::json!({"itemId":skill,"path":"Guide.pdf"})
+        "media_create_local_source",
+        &serde_json::json!({"path":skill})
     ));
     assert!(!reject_native_call(
         "runtime_request",

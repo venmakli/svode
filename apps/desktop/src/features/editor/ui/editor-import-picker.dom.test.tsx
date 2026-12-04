@@ -77,6 +77,7 @@ if (isolated) {
     EditorAssetResolveProvider: ({ children }: { children: React.ReactNode }) =>
       children,
     useResolvedAssetUrl: () => undefined,
+    useResolvedAssetPlayback: () => ({}),
     useEditorDocumentContext: () => null,
     useResolvedEditorDocumentContext: resolveEditorAssetContext,
   }));

@@ -5,12 +5,15 @@ import {
   revokeContentSource,
   validateContentSource,
 } from "@/platform/content-source/content-source-api";
-import {
-  createAssetPlaybackSource,
-  revokeMediaSource,
-} from "@/platform/media/media-api";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { listenScopedSignal } from "@/platform/runtime/signals";
+import { mediaFailureFromNative } from "../api/media-api";
+import { classifyPlaybackFailure } from "../model/playback-failure";
+import {
+  mediaFamilyFromFormat,
+  mediaFormatFromPath,
+  type MediaFailure,
+} from "../model/types";
 
 export interface AssetSourceInput {
   projectPath: string | null;
@@ -18,27 +21,37 @@ export interface AssetSourceInput {
   spaceId: string | null;
   assetPath: string | undefined;
   documentPath?: string | null;
-  allowLocalPlayback?: boolean;
+  allowPlayback?: boolean;
 }
 const external = /^(https?:|data:|blob:)/i;
+interface AssetSourceResolution {
+  url?: string;
+  failure?: MediaFailure;
+  onError?: (code?: number, metadataLoaded?: boolean) => void;
+}
+export function useAssetSourceUrl(input: AssetSourceInput): string | undefined {
+  return useAssetSource(input).url;
+}
+
 /** A capability lives only while this exact consumer/asset is mounted. */
-export function useAssetSourceUrl({
+export function useAssetSource({
   projectPath,
   spacePath,
   spaceId,
   assetPath,
   documentPath,
-  allowLocalPlayback = false,
-}: AssetSourceInput): string | undefined {
-  const [source, setSource] = useState<{ key: string; url: string } | null>(
-    null,
-  );
+  allowPlayback = false,
+}: AssetSourceInput): AssetSourceResolution {
+  const [source, setSource] = useState<
+    ({ key: string } & AssetSourceResolution) | null
+  >(null);
   const key = JSON.stringify([
     projectPath,
     spacePath,
     spaceId,
     assetPath,
     documentPath,
+    allowPlayback,
   ]);
   useEffect(() => {
     if (
@@ -74,50 +87,42 @@ export function useAssetSourceUrl({
       const ticket = ++revision;
       try {
         const doc = portableDocumentPath(documentPath, spacePath);
-        if (documentPath && !doc) return;
+        if (documentPath && !doc) {
+          setSource({ key, failure: { kind: "source_missing" } });
+          return;
+        }
         const target = portableAssetPath(
           assetPath,
           projectPath,
           spacePath,
           doc,
         );
-        if (!target) return;
+        if (!target) {
+          setSource({ key, failure: { kind: "source_missing" } });
+          return;
+        }
         const address = {
           projectPath,
           spaceId: projectPath === spacePath ? null : spaceId,
           targetPath: target,
         };
         const options = doc ? { documentPath: doc } : {};
-        let handle: NonNullable<typeof current>;
-        if (
-          allowLocalPlayback &&
-          !isRemoteCopyKey(projectPath) &&
-          playback.test(target)
-        ) {
-          const playbackSource = await createAssetPlaybackSource({
-            ...address,
-            ...options,
-          });
-          handle = {
-            url: playbackSource.sourceUrl,
-            spacePath,
-            settle: () => {},
-            release: () => revokeMediaSource(playbackSource.capabilityToken),
-            validate: async () => {
-              throw new Error("Playback source invalidated");
-            },
-          };
-        } else {
-          const source = await issueContentSource(address, "asset", options);
-          handle = {
-            url: contentSourceUrl(source),
-            spacePath: source.sourceSpacePath ?? spacePath,
-            sourcePath: source.sourcePath,
-            settle: () => {},
-            release: () => revokeContentSource(source),
-            validate: () => validateContentSource(source),
-          };
-        }
+        const format = mediaFormatFromPath(target);
+        const isPlayback =
+          allowPlayback &&
+          format !== null &&
+          mediaFamilyFromFormat(format) !== "image";
+        const source = await issueContentSource<{
+          requiresRangeRequests?: boolean;
+        }>(address, isPlayback ? "playback_asset" : "asset", options);
+        const handle: NonNullable<typeof current> = {
+          url: contentSourceUrl(source),
+          spacePath: source.sourceSpacePath ?? spacePath,
+          sourcePath: source.sourcePath,
+          settle: () => {},
+          release: () => revokeContentSource(source),
+          validate: () => validateContentSource(source),
+        };
         if (closed || ticket !== revision) {
           await handle.release().catch(() => undefined);
           return;
@@ -135,9 +140,40 @@ export function useAssetSourceUrl({
           }
           handle.settle = stop;
         }
-        setSource({ key, url: handle.url });
-      } catch {
-        if (!closed && ticket === revision) setSource(null);
+        setSource({
+          key,
+          url: handle.url,
+          onError: allowPlayback
+            ? (code = 0, metadataLoaded = false) => {
+                // The native player reports either a decoder error or a
+                // failed read. Recheck the issued source first, and never
+                // let an old player's event settle a later asset.
+                if (closed || current !== handle) return;
+                void handle
+                  .validate()
+                  .then(
+                    () =>
+                      classifyPlaybackFailure(
+                        code,
+                        metadataLoaded,
+                        source.requiresRangeRequests ?? false,
+                      ),
+                    mediaFailureFromNative,
+                  )
+                  .then((failure) => {
+                    if (!closed && current === handle) {
+                      release();
+                      setSource({ key, failure });
+                    }
+                  });
+              }
+            : undefined,
+        });
+      } catch (error) {
+        if (!closed && ticket === revision) {
+          release();
+          setSource({ key, failure: mediaFailureFromNative(error) });
+        }
       }
     };
     const onInvalidate = (
@@ -146,6 +182,11 @@ export function useAssetSourceUrl({
       const targetSpace = current?.spacePath ?? spacePath;
       if (signal.name === "runtime:refresh") {
         if (signal.payload.projectPath !== projectPath) return;
+        // An old token is never revived on reattachment.
+        release();
+        setSource(null);
+        void load();
+        return;
       } else if (signal.name === "attachments:invalidated") {
         if (
           signal.payload.projectPath !== projectPath ||
@@ -196,8 +237,8 @@ export function useAssetSourceUrl({
       }
       unlisten = stop;
       await load();
-    })().catch(() => {
-      if (!closed) setSource(null);
+    })().catch((error) => {
+      if (!closed) setSource({ key, failure: mediaFailureFromNative(error) });
     });
     return () => {
       closed = true;
@@ -210,15 +251,13 @@ export function useAssetSourceUrl({
     spaceId,
     assetPath,
     documentPath,
-    allowLocalPlayback,
+    allowPlayback,
     key,
   ]);
-  if (assetPath && external.test(assetPath)) return assetPath;
-  return source?.key === key ? source.url : undefined;
+  if (assetPath && external.test(assetPath)) return { url: assetPath };
+  return source?.key === key ? source : {};
 }
 
-const playback =
-  /\.(mp3|wav|m4a|aac|flac|ogg|opus|mp4|m4v|mov|webm|mkv|avi|wmv|mpg|mpeg|3gp|wma|aiff)$/i;
 function portableDocumentPath(
   path: string | null | undefined,
   space: string,

@@ -23,6 +23,12 @@ export interface MediaUploadState {
   uploadingFile?: File;
 }
 
+export interface MediaPlaybackResolution {
+  url?: string;
+  failure?: React.ReactNode;
+  onError?: (code?: number, metadataLoaded?: boolean) => void;
+}
+
 export interface MediaAdapter {
   filesToFileList: (files: File[]) => FileList;
   getErrorMessage: (error: unknown) => string;
@@ -30,6 +36,7 @@ export interface MediaAdapter {
   /** A picker continuation may have outlived the initiating node or view. */
   pickFiles: (kind: MediaKind, stillCurrent?: () => boolean) => Promise<File[]>;
   useResolvedUrl: (url: string | undefined) => string | undefined;
+  useResolvedPlayback: (url: string | undefined) => MediaPlaybackResolution;
   useUploadFile: (props?: UseMediaUploadProps) => MediaUploadState;
 }
 
@@ -76,6 +83,7 @@ export const defaultMediaAdapter: MediaAdapter = {
   },
   pickFiles: async () => [],
   useResolvedUrl: useDefaultResolvedUrl,
+  useResolvedPlayback: (url) => ({ url }),
   useUploadFile: useDefaultUploadFile,
 };
 
@@ -108,4 +116,10 @@ export function useResolvedMediaUrl(
 
 export function useMediaUpload(props?: UseMediaUploadProps): MediaUploadState {
   return useMediaAdapter().useUploadFile(props);
+}
+
+export function useResolvedMediaPlayback(
+  url: string | undefined,
+): MediaPlaybackResolution {
+  return useMediaAdapter().useResolvedPlayback(url);
 }

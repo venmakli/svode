@@ -3,6 +3,7 @@
 pub mod document;
 pub mod html_encoding;
 pub mod media;
+pub mod range;
 
 use crate::agent_context::{
     host::ContextHost,
@@ -23,7 +24,7 @@ use media::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -60,25 +61,31 @@ pub enum SourceKind {
     Asset,
     SkillDocument,
     SkillImage,
+    Playback,
+    PlaybackAsset,
+    SkillPlayback,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum SourceFacts {
     Document(DocumentSourceDescriptor),
-    Image(MediaSourceDescriptor),
+    Media(MediaSourceDescriptor),
 }
 
 impl SourceFacts {
     pub fn size(&self) -> u64 {
         match self {
             Self::Document(d) => d.size_bytes,
-            Self::Image(d) => d.size_bytes,
+            Self::Media(d) => d.size_bytes,
         }
+    }
+    pub fn playback(&self) -> bool {
+        matches!(self, Self::Media(d) if d.family != MediaFamily::Image)
     }
     pub fn mime(&self) -> &'static str {
         match self {
-            Self::Image(d) => d.mime_type,
+            Self::Media(d) => d.mime_type,
             // Documents are handled by the existing typed renderer, not navigated.
             Self::Document(_) => "application/octet-stream",
         }
@@ -128,6 +135,8 @@ pub struct ContentSourceState {
     sources: Mutex<HashMap<String, Arc<Source>>>,
     epochs: Mutex<HashMap<String, u64>>,
     issued_skills: Mutex<IssuedSkillHandles>,
+    // Leave the remaining shared stream slots available for live operations.
+    playback_reads: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 type SkillScope = (String, PathBuf, PathBuf);
 type IssuedSkillHandles = HashMap<SkillScope, HashMap<String, SkillReadAdmission>>;
@@ -294,20 +303,78 @@ impl ContentSourceState {
             .ok_or(RuntimeError::AddressDenied)?;
         self.open(consumer, &project, token)
     }
+    pub fn metadata(
+        &self,
+        consumer: &str,
+        project: &Path,
+        token: &str,
+    ) -> Result<SourceFacts, RuntimeError> {
+        let source = self.get(consumer, project, token)?;
+        source.require_readable()?;
+        source
+            .resolve_target()
+            .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
+        Ok(source.facts.clone())
+    }
+
     pub fn open(
         &self,
         consumer: &str,
         project: &Path,
         token: &str,
     ) -> Result<GuardedFile, RuntimeError> {
+        self.open_window(consumer, project, token, None)
+    }
+
+    pub fn open_range(
+        &self,
+        consumer: &str,
+        project: &Path,
+        token: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<GuardedFile, RuntimeError> {
+        self.open_window(consumer, project, token, Some((offset, length)))
+    }
+
+    fn open_window(
+        &self,
+        consumer: &str,
+        project: &Path,
+        token: &str,
+        requested: Option<(u64, u64)>,
+    ) -> Result<GuardedFile, RuntimeError> {
         let source = self.get(consumer, project, token)?;
-        if matches!(&source.facts,SourceFacts::Document(d) if d.format.source_limit().is_none()) {
-            return Err(document_error(DocumentSourceError::UnsupportedFormat));
-        }
+        source.require_readable()?;
         let path = source
             .resolve_target()
             .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
-        let file = File::open(&path)
+        let total = source.facts.size();
+        let window = match requested {
+            Some((offset, length)) if source.facts.playback() => {
+                range::admit_range(total, offset, length)
+            }
+            Some(_) => Err(range::RangeFailure::Unsatisfiable(total)),
+            None => range::response_window(total, false, None, source.facts.playback()),
+        }
+        .map_err(range::RangeFailure::runtime_error)?;
+        let permit = if source.facts.playback() {
+            let budget = self
+                .playback_reads
+                .lock()
+                .unwrap()
+                .entry(consumer.into())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+                .clone();
+            Some(
+                budget
+                    .try_acquire_owned()
+                    .map_err(|_| RuntimeError::TransportBusy)?,
+            )
+        } else {
+            None
+        };
+        let mut file = File::open(&path)
             .map_err(|_| unavailable())
             .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
         if file
@@ -320,11 +387,17 @@ impl ContentSourceState {
             source.terminate(StreamEnd::SourceFailed);
             return Err(source_changed_error());
         }
-        let len = source.facts.size();
+        file.seek(SeekFrom::Start(window.offset))
+            .map_err(|_| unavailable())
+            .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
+        source.require_live()?;
+        let len = window.length;
         Ok(GuardedFile {
             file: tokio::fs::File::from_std(file).take(len),
             source,
             path,
+            length: len,
+            _permit: permit,
             remaining: len,
             checked_end: false,
         })
@@ -332,6 +405,12 @@ impl ContentSourceState {
 }
 
 impl Source {
+    fn require_readable(&self) -> Result<(), RuntimeError> {
+        if matches!(&self.facts,SourceFacts::Document(d) if d.format.source_limit().is_none()) {
+            return Err(document_error(DocumentSourceError::UnsupportedFormat));
+        }
+        Ok(())
+    }
     fn is_alive(&self) -> bool {
         self.terminal.borrow().is_none()
     }
@@ -389,7 +468,7 @@ impl Source {
                 }
                 source.path
             }
-            (Target::Project { space_id, path, .. }, SourceFacts::Image(d)) => {
+            (Target::Project { space_id, path, .. }, SourceFacts::Media(d)) => {
                 let target = media::MediaSourceTarget::Project {
                     project_path: self.project.clone(),
                     space_id: space_id.clone(),
@@ -416,7 +495,7 @@ impl Source {
                             return Err(source_changed_error());
                         }
                     }
-                    SourceFacts::Image(d) => {
+                    SourceFacts::Media(d) => {
                         resolve_capability_source(
                             &media::MediaSourceTarget::Local { path: path.clone() },
                             d,
@@ -445,12 +524,14 @@ pub struct GuardedFile {
     file: tokio::io::Take<tokio::fs::File>,
     source: Arc<Source>,
     path: PathBuf,
+    length: u64,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     remaining: u64,
     checked_end: bool,
 }
 impl GuardedFile {
     pub fn length(&self) -> u64 {
-        self.source.facts.size()
+        self.length
     }
     pub fn mime(&self) -> &'static str {
         self.source.facts.mime()
@@ -554,7 +635,7 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
             return Err(RuntimeError::AddressDenied);
         }
         let (target, facts, path) = match kind {
-            SourceKind::SkillDocument | SourceKind::SkillImage => {
+            SourceKind::SkillDocument | SourceKind::SkillImage | SourceKind::SkillPlayback => {
                 let item_id = item_id.ok_or(RuntimeError::AddressDenied)?;
                 let scope = resolve_registered_owner(&project, space_id.as_deref())
                     .map_err(|_| RuntimeError::AddressDenied)?;
@@ -576,11 +657,10 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
                             .descriptor,
                     )
                 } else {
-                    image_facts(
-                        inspect_local_media_source(&path)
-                            .map_err(media_error)?
-                            .descriptor,
-                    )?
+                    let descriptor = inspect_local_media_source(&path)
+                        .map_err(media_error)?
+                        .descriptor;
+                    media_facts(descriptor, kind == SourceKind::SkillPlayback)?
                 };
                 (
                     Target::Skill {
@@ -594,23 +674,28 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
                     path,
                 )
             }
-            SourceKind::Asset | SourceKind::Image | SourceKind::Document => {
-                let (space_id, path) = if kind == SourceKind::Asset {
-                    resolve_asset(
-                        self.index_project_runtime().index(),
-                        &project_path,
-                        space_id,
-                        document_path.as_deref(),
-                        &target_path,
-                    )
-                    .await?
-                } else {
-                    (
-                        space_id,
-                        normalize_repo_relative(&target_path, RootMode::Reject)
-                            .map_err(|_| unavailable())?,
-                    )
-                };
+            SourceKind::Asset
+            | SourceKind::Image
+            | SourceKind::Document
+            | SourceKind::Playback
+            | SourceKind::PlaybackAsset => {
+                let (space_id, path) =
+                    if matches!(kind, SourceKind::Asset | SourceKind::PlaybackAsset) {
+                        resolve_asset(
+                            self.index_project_runtime().index(),
+                            &project_path,
+                            space_id,
+                            document_path.as_deref(),
+                            &target_path,
+                        )
+                        .await?
+                    } else {
+                        (
+                            space_id,
+                            normalize_repo_relative(&target_path, RootMode::Reject)
+                                .map_err(|_| unavailable())?,
+                        )
+                    };
                 let scope = resolve_registered_owner(&project, space_id.as_deref())
                     .map_err(|_| unavailable())?;
                 let target = Target::Project {
@@ -627,7 +712,14 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
                         .map_err(media_error)?;
                     let resolved =
                         resolve_capability_source(&s.target, &s.descriptor).map_err(media_error)?;
-                    (target, image_facts(s.descriptor)?, resolved)
+                    (
+                        target,
+                        media_facts(
+                            s.descriptor,
+                            matches!(kind, SourceKind::Playback | SourceKind::PlaybackAsset),
+                        )?,
+                        resolved,
+                    )
                 }
             }
         };
@@ -733,16 +825,16 @@ pub async fn resolve_asset(
     Ok((id, relative))
 }
 
-fn image_facts(d: MediaSourceDescriptor) -> Result<SourceFacts, RuntimeError> {
-    if d.family != MediaFamily::Image {
+fn media_facts(d: MediaSourceDescriptor, playback: bool) -> Result<SourceFacts, RuntimeError> {
+    if playback != (d.family != MediaFamily::Image) {
         Err(media_error(MediaSourceError::UnsupportedFormat))
-    } else if d.size_bytes > media::FULL_RESPONSE_LIMIT {
+    } else if !playback && d.size_bytes > media::FULL_RESPONSE_LIMIT {
         Err(media_error(MediaSourceError::ResourceLimit {
             limit_bytes: Some(media::FULL_RESPONSE_LIMIT),
             actual_bytes: Some(d.size_bytes),
         }))
     } else {
-        Ok(SourceFacts::Image(d))
+        Ok(SourceFacts::Media(d))
     }
 }
 fn document_error(error: DocumentSourceError) -> RuntimeError {
@@ -771,6 +863,90 @@ impl Drop for ContentSourceState {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+    #[tokio::test]
+    async fn playback_seek_is_bounded_with_exact_generation_and_retarget() {
+        use std::io::Write;
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().canonicalize().unwrap();
+        svode_core::space_config::write(
+            &project,
+            &svode_core::space_config::SpaceConfig {
+                name: "Project".into(),
+                description: String::new(),
+                icon: "folder".into(),
+                spaces: None,
+                agent: None,
+                defaults: None,
+                git: None,
+                assets: None,
+                tree: None,
+                extensions: Default::default(),
+            },
+        )
+        .unwrap();
+        let path = project.join("track.wav");
+        let total = media::FULL_RESPONSE_LIMIT + 5;
+        let mut raw = File::create(&path).unwrap();
+        raw.write_all(b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        raw.set_len(total).unwrap();
+        raw.seek(SeekFrom::Start(total - 5)).unwrap();
+        raw.write_all(b"exact").unwrap();
+        drop(raw);
+        let make = || Source {
+            project: project.clone(),
+            consumer: "w".into(),
+            target: Target::Project {
+                space_id: None,
+                space_path: project.clone(),
+                path: "track.wav".into(),
+            },
+            facts: media_facts(
+                inspect_media_source(&project, None, "track.wav")
+                    .unwrap()
+                    .descriptor,
+                true,
+            )
+            .unwrap(),
+            file_identity: same_file::Handle::from_path(&path).unwrap(),
+            terminal: watch::channel(None).0,
+        };
+        let state = ContentSourceState::default();
+        let epoch = state.epoch("w");
+        let descriptor = state.issue(make(), epoch).unwrap();
+        let token = &descriptor.capability_token;
+        assert_eq!(state.metadata("w", &project, token).unwrap().size(), total);
+        assert!(state.open("w", &project, token).is_err());
+        assert!(
+            state
+                .open_range("other", &project, token, total - 5, 5)
+                .is_err()
+        );
+        assert!(state.open_range("w", &project, token, total, 1).is_err());
+        let mut reader = state
+            .open_range("w", &project, token, total - 5, 5)
+            .unwrap();
+        let distinct = state.issue(make(), epoch).unwrap();
+        for other in [token, &distinct.capability_token] {
+            assert!(matches!(
+                state.open_range("w", &project, other, 0, 1),
+                Err(RuntimeError::TransportBusy)
+            ));
+        }
+        let mut bytes = vec![];
+        reader.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"exact");
+        drop(reader);
+        let mut second = state
+            .open_range("w", &project, &distinct.capability_token, 0, 8)
+            .unwrap();
+        let cancelled = second.cancelled();
+        state.revoke_consumer("w");
+        assert_eq!(cancelled.await, StreamEnd::Cancelled);
+        assert!(second.read_to_end(&mut vec![]).await.is_err());
+        assert!(state.issue(make(), epoch).is_err());
+        assert!(state.open_range("w", &project, token, 0, 1).is_err());
+    }
+
     #[tokio::test]
     async fn embedded_consumer_retarget_revokes_open_bytes_and_late_issue() {
         let fixture = tempfile::tempdir().unwrap();

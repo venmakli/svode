@@ -1,4 +1,5 @@
 import type { ExternalOpenTarget } from "@/features/external-open";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type {
   MediaFormatDto,
   MediaSourceSessionDto,
@@ -105,6 +106,7 @@ export type MediaFailureKind =
   | "source_unavailable"
   | "source_changed"
   | "source_missing"
+  | "capability_unavailable"
   | "runtime_error"
   | "external_only"
   | "unsupported_codec"
@@ -158,10 +160,12 @@ export function mediaTargetKey(target: MediaTarget) {
   if (target.kind === "held") return `held\0${target.key}`;
   return target.kind === "local"
     ? `local\0${target.sourceScope?.projectPath ?? ""}\0${target.sourceScope?.spacePath ?? ""}\0${normalizeRuntimePath(target.path)}`
-    : `${normalizeRuntimePath(target.spacePath)}\0${target.path}`;
+    : `${normalizeRuntimePath(target.projectPath)}\0${target.spaceId ?? ""}\0${normalizeRuntimePath(target.spacePath)}\0${target.path}`;
 }
 
 export function normalizeRuntimePath(value: string) {
+  // Opaque route keys are not OS paths (including backslashes in JSON).
+  if (isRemoteCopyKey(value)) return value;
   const normalized = value.replaceAll("\\", "/").replace(/\/+$/u, "");
   return /^[A-Za-z]:\//u.test(normalized)
     ? normalized.toLowerCase()

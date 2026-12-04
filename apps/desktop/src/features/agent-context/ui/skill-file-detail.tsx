@@ -1,4 +1,3 @@
-import { isImageSourcePath } from "@/platform/media/media-api";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { lazy, Suspense } from "react";
 import { AlertTriangle, FileText } from "lucide-react";
@@ -70,11 +69,9 @@ export function createSkillFileScreen({
       ),
     };
   }
-  if (
-    remote &&
-    ((file.kind === "media" && !isImageSourcePath(file.path)) ||
-      /\.html?$/i.test(file.path))
-  )
+  // Remote HTML keeps its separate 3.9d.1 gate. Media now uses the
+  // same issued Skill source as documents/images.
+  if (remote && /\.html?$/i.test(file.path))
     return {
       content: (
         <Alert>

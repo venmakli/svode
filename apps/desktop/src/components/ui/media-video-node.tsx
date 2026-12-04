@@ -15,7 +15,7 @@ import { cn } from "@/shared/lib/utils";
 import { useNearViewport } from "@/shared/hooks/use-near-viewport";
 
 import { Caption, CaptionTextarea } from "./caption";
-import { useResolvedMediaUrl } from "./media-adapter";
+import { useResolvedMediaPlayback } from "./media-adapter";
 import { Skeleton } from "./skeleton";
 import {
   mediaResizeHandleVariants,
@@ -39,7 +39,7 @@ export const VideoElement = withHOC(
       urlParsers: [parseTwitterUrl, parseVideoUrl],
     });
     const [frameRef, shouldResolve] = useNearViewport<HTMLDivElement>();
-    const resolvedUrl = useResolvedMediaUrl(
+    const source = useResolvedMediaPlayback(
       shouldResolve ? unsafeUrl : undefined,
     );
     const width = useResizableValue("width");
@@ -103,11 +103,25 @@ export const VideoElement = withHOC(
 
               {isUpload && isEditorMounted && (
                 <div ref={frameRef}>
-                  {resolvedUrl ? (
+                  {source.failure ? (
+                    <p role="alert" className="text-muted-foreground text-sm">
+                      {source.failure}
+                    </p>
+                  ) : source.url ? (
                     <div ref={handleRef}>
                       <ReactPlayer
                         height="100%"
-                        src={resolvedUrl}
+                        src={source.url}
+                        onError={(event) => {
+                          const target = event?.currentTarget;
+                          source.onError?.(
+                            target instanceof HTMLMediaElement
+                              ? target.error?.code
+                              : undefined,
+                            target instanceof HTMLMediaElement &&
+                              target.readyState >= 1,
+                          );
+                        }}
                         width="100%"
                         controls
                       />

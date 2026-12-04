@@ -5335,3 +5335,182 @@ printf 'MANAGED_DONE\n'
         process.kill().await.unwrap();
     }).await.expect("bounded managed host PTY scenario");
 }
+
+async fn read_content_range(
+    client: &ChannelClient,
+    scope: RequestAddress,
+    token: &str,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, ChannelError> {
+    let mut stream = client
+        .open_range_bytes(
+            scope,
+            Capability::ContentSource,
+            token.into(),
+            offset,
+            length,
+        )
+        .await?;
+    assert_eq!(stream.length(), Some(length));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.read().await? {
+        bytes.extend(chunk);
+    }
+    Ok(bytes)
+}
+
+/// Real host delivery against sparse media larger than a full response. All
+/// simultaneous activity remains on the same R2 channel; only the media
+/// receiver withholds credit. The fixture uses an isolated synthetic ACP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playback_ranges_share_content_owner_without_blocking_live_channel() {
+    use std::io::{Seek, SeekFrom, Write};
+    use svode_runtime::content_source::media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
+    timeout(Duration::from_secs(65), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("host-source");
+        let other = fixture.path().join("other");
+        let child_id = make_project(&project, "Media source", Some("notes")).unwrap();
+        make_project(&other, "Other", None);
+        let notes = project.join("notes");
+        fs::write(notes.join("Page.md"), "---\ntitle: Media fixture\n---\nOriginal").unwrap();
+        let total = FULL_RESPONSE_LIMIT + 4096;
+        let tail = b"exact seek at EOF";
+        let large = |path: &Path| {
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+            file.set_len(total).unwrap();
+            file.seek(SeekFrom::Start(total - tail.len() as u64)).unwrap();
+            file.write_all(tail).unwrap();
+        };
+        let track = notes.join("track.wav");
+        large(&track);
+        large(&project.join("shared.wav"));
+        fs::write(notes.join("bad.wav"), b"<html>not audio</html>").unwrap();
+        let skill = project.join(".agents/skills/demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: demo\ndescription: Host playback fixture\n---\nSkill\n").unwrap();
+        large(&skill.join("track.wav"));
+        let release_turn = fixture.path().join("release-turn");
+        let agent = acp::install(&installation.data, installation.config(), fixture.path(), &release_turn);
+        let shell = fixture.path().join("shell");
+        svode_testkit::write_executable(&shell, "#!/bin/sh\nexec /bin/sh\n").unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let address = register(&installation, &project, "media", &host);
+        let foreign = register(&installation, &other, "other", &host);
+        let scope = project_scope(&address);
+        let child = space_scope(&address, Some(child_id.clone()));
+        let mut server = installation.command(&[&project, &other]).env("SHELL", &shell).stdout(Stdio::null()).spawn().unwrap();
+        let first = connect(&installation, &mut server).await;
+        let second = connect(&installation, &mut server).await;
+        let issue = json!({"kind":"playback","spaceId":child_id,"targetPath":"track.wav"});
+        let source = call(&first, scope.clone(), "content_source_issue", issue.clone()).await;
+        assert_eq!(source["sizeBytes"], total);
+        assert_eq!(source["mimeType"], "audio/wav");
+        assert_eq!(source["requiresRangeRequests"], true);
+        assert!(!source.to_string().contains(fixture.path().to_str().unwrap()));
+        let token = source["capabilityToken"].as_str().unwrap();
+        call(&first,scope.clone(),"content_source_validate",json!({"capabilityToken":token})).await;
+        assert_eq!(read_content_range(&first,scope.clone(),token,0,12).await.unwrap(), b"RIFF\x24\x00\x00\x00WAVE");
+        assert_eq!(read_content_range(&first,scope.clone(),token,total-tail.len() as u64,tail.len() as u64).await.unwrap(), tail);
+        for (offset,length) in [(0, RANGE_RESPONSE_LIMIT+1), (total,1), (u64::MAX,2), (1,0)] {
+            assert!(matches!(first.open_range_bytes(scope.clone(),Capability::ContentSource,token.into(),offset,length).await,
+                Err(ChannelError::Operation(RuntimeError::Operation{code,evidence})) if code=="content_source" && evidence["reason"]=="range_not_satisfiable"));
+        }
+        assert!(matches!(first.open_bytes(scope.clone(),Capability::ContentSource,token.into()).await,
+            Err(ChannelError::Operation(RuntimeError::Operation{code,evidence})) if code=="content_source" && evidence["reason"]=="full_response_too_large"));
+        assert!(second.open_range_bytes(scope.clone(),Capability::ContentSource,token.into(),0,1).await.is_err());
+        assert!(first.open_range_bytes(project_scope(&foreign),Capability::ContentSource,token.into(),0,1).await.is_err());
+        for bad in [json!({"kind":"asset","spaceId":child_id,"targetPath":"track.wav"}),
+            json!({"kind":"playback","spaceId":child_id,"targetPath":"bad.wav"}),
+            json!({"kind":"playback","spaceId":child_id,"targetPath":project.join("shared.wav")})] {
+            let result = first.call(scope.clone(),"content_source_issue",object(bad.clone())).await;
+            assert!(result.is_err(), "{bad:?} admitted: {result:?}");
+        }
+        let embedded=call(&first,scope.clone(),"content_source_issue",json!({"kind":"playback_asset","spaceId":child_id,"documentPath":"Page.md","targetPath":"../shared.wav"})).await;
+        assert_eq!(embedded["sourceSpaceRelative"],".");
+        assert_eq!(embedded["sourcePath"],"shared.wav");
+        assert_eq!(read_content_range(&first,scope.clone(),embedded["capabilityToken"].as_str().unwrap(),total-tail.len() as u64,tail.len() as u64).await.unwrap(),tail);
+        // Skill media requires the exact issued catalogue handle and caller,
+        // not a global item id or an absolute path.
+        let catalog = call(&first,child.clone(),"agent_context_get_items",json!({})).await;
+        let handle=catalog["items"].as_array().unwrap().iter().find(|item|item["kind"]=="skill" && item["name"]=="demo").unwrap()["id"].clone();
+        let skill_request=json!({"kind":"skill_playback","spaceId":child_id,"itemId":handle,"targetPath":"track.wav"});
+        assert!(second.call(scope.clone(),"content_source_issue",object(skill_request.clone())).await.is_err());
+        let skill_source=call(&first,scope.clone(),"content_source_issue",skill_request.clone()).await;
+        let skill_token=skill_source["capabilityToken"].as_str().unwrap();
+        assert_eq!(read_content_range(&first,scope.clone(),skill_token,total-tail.len() as u64,tail.len() as u64).await.unwrap(),tail);
+        let mut wrong=skill_request.clone();wrong["targetPath"]=json!("../../../shared.wav");
+        assert!(first.call(scope.clone(),"content_source_issue",object(wrong)).await.is_err());
+        let mut wrong=skill_request;wrong["spaceId"]=Value::Null;
+        assert!(first.call(scope.clone(),"content_source_issue",object(wrong)).await.is_err());
+        // Unrelated stream consumers remain live while a playback range has
+        // no initial credit. Bound playback across distinct tokens, leaving
+        // the three remaining stream slots for terminals, Git, and activity.
+        let mut stalled=first.open_range_bytes(scope.clone(),Capability::ContentSource,token.into(),0,RANGE_RESPONSE_LIMIT).await.unwrap();
+        for other in [token, embedded["capabilityToken"].as_str().unwrap()] {
+            assert!(first.open_range_bytes(scope.clone(),Capability::ContentSource,other.into(),RANGE_RESPONSE_LIMIT,1).await.is_err());
+        }
+        let term = first.call_keyed(child.clone(),"terminal_spawn",object(json!({"cols":80,"rows":24})),first.operation_key()).await.unwrap();
+        let pty=term["ptyId"].as_str().unwrap();
+        let mut terminal=first.follow(scope.clone(),Capability::Terminals,pty.into(),None).await.unwrap();
+        let term_snapshot=terminal_snapshot(&mut terminal).await;
+        let grant=term_snapshot["writer"]["grant"].clone();
+        let mut git=first.follow(scope.clone(),Capability::Git,"git-transfers".into(),None).await.unwrap();
+        assert!(matches!(git.next().await.unwrap(),Some(PositionedItem::Snapshot{..})));
+        let started=first.call_keyed(child.clone(),"agent_runtime_start_session",
+            object(json!({"agent":agent,"settings":[],"prompt":[{"type":"text","text":"Range concurrency"}]})),first.operation_key()).await.unwrap();
+        assert_eq!(started["outcome"],"started");
+        let session: SessionKey=serde_json::from_value(started["session"].clone()).unwrap();
+        let mut activity=first.follow(scope.clone(),Capability::AgentSessions,session.origin_storage_key(),None).await.unwrap();
+        assert_eq!(snapshot(activity.next().await.unwrap().unwrap()).session,session);
+        wait_for_file(&release_turn.with_extension("entered")).await;
+        let page=call(&first,child.clone(),"read_page",json!({"path":"Page.md"})).await;
+        call(&first,child.clone(),"write_page_body",json!({"path":"Page.md","content":"Saved while range stalled","sourceVersion":page["source_version"]})).await;
+        assert_eq!(call(&first,child.clone(),"read_page",json!({"path":"Page.md"})).await["body"],"Saved while range stalled");
+        call(&first,scope.clone(),"terminal_write",json!({"ptyId":pty,"grant":grant,"data":"printf 'RANGE_CONCURRENT\\n'\r"})).await;
+        terminal_until(&mut terminal,|text|text.contains("RANGE_CONCURRENT")).await;
+        fs::write(&release_turn,[]).unwrap();
+        timeout(Duration::from_secs(8),async {
+            loop {
+                let item=activity.next().await.unwrap().unwrap();
+                let value=match item {PositionedItem::Snapshot{value,..}|PositionedItem::Delta{value,..}=>value,PositionedItem::Gap=>continue};
+                if value.to_string().contains("After disconnect.") {break;}
+            }
+        }).await.expect("chat activity progresses while media has no byte credit");
+        call(&first,scope.clone(),"content_source_revoke",json!({"capabilityToken":token})).await;
+        timeout(Duration::from_secs(2),async { loop { match stalled.read().await {
+            Err(_)=>break,Ok(Some(_))=>{},Ok(None)=>panic!("revoked range completed"),
+        }}}).await.expect("range revoke interrupts even with no prior credit");
+        drop(stalled);drop(activity);drop(git);drop(terminal);
+        call(&first,scope.clone(),"terminal_kill",json!({"ptyId":pty})).await;
+        assert!(first.open_range_bytes(scope.clone(),Capability::ContentSource,token.into(),0,1).await.is_err());
+        // Registration loss revokes an inherited Skill source even with
+        // identical file and generation; restoring membership never revives it.
+        let config=svode_core::space_config::read(&project).unwrap();
+        let mut skill_stalled=first.open_range_bytes(scope.clone(),Capability::ContentSource,skill_token.into(),0,RANGE_RESPONSE_LIMIT).await.unwrap();
+        let mut removed=config.clone();removed.spaces=Some(vec![]);
+        svode_core::space_config::write(&project,&removed).unwrap();
+        assert!(first.call(scope.clone(),"content_source_validate",object(json!({"capabilityToken":skill_token}))).await.is_err());
+        timeout(Duration::from_secs(2),async { loop { match skill_stalled.read().await {
+            Err(ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed))=>break,
+            Ok(Some(_))=>{}, result=>panic!("invalidated range finished: {result:?}"),
+        }}}).await.expect("registered Skill scope loss interrupts a stalled playback stream");
+        drop(skill_stalled);
+        assert!(first.open_range_bytes(scope.clone(),Capability::ContentSource,skill_token.into(),0,1).await.is_err());
+        svode_core::space_config::write(&project,&config).unwrap();
+        assert!(first.open_range_bytes(scope.clone(),Capability::ContentSource,skill_token.into(),0,1).await.is_err());
+        let changed=call(&first,scope.clone(),"content_source_issue",issue.clone()).await;
+        let replacement=notes.join("replacement.wav");large(&replacement);fs::rename(&replacement,&track).unwrap();
+        let old=changed["capabilityToken"].as_str().unwrap();
+        assert!(first.call(scope.clone(),"content_source_validate",object(json!({"capabilityToken":old}))).await.is_err());
+        assert!(first.open_range_bytes(scope.clone(),Capability::ContentSource,old.into(),0,1).await.is_err());
+        let fresh=call(&first,scope.clone(),"content_source_issue",issue).await;
+        drop(first);
+        let returned=connect(&installation,&mut server).await;
+        assert!(returned.open_range_bytes(scope,Capability::ContentSource,fresh["capabilityToken"].as_str().unwrap().into(),0,1).await.is_err());
+        server.kill().await.unwrap();
+    }).await.expect("bounded exact playback and live channel fixture");
+}

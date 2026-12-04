@@ -19,8 +19,18 @@ use super::{ChannelClient, ChannelError, RequestAddress, ResolvedAddress};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StreamQuery {
-    Bytes { object: String },
-    Positioned { object: String, after: Option<u64> },
+    Bytes {
+        object: String,
+    },
+    ByteRange {
+        object: String,
+        offset: u64,
+        length: u64,
+    },
+    Positioned {
+        object: String,
+        after: Option<u64>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]

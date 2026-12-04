@@ -4,7 +4,6 @@ import {
   revokeContentSource,
   type ContentSourceHandle,
 } from "@/platform/content-source/content-source-api";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { convertFileSrc, invokeCommand } from "@/platform/native/invoke";
 import type { ExternalAppDto } from "@/platform/project-openers";
 
@@ -61,19 +60,11 @@ export interface MediaSourceSessionDto {
 export async function createMediaSource(
   input: MediaSourceInputDto,
 ): Promise<MediaSourceSessionDto & { sourceUrl: string }> {
-  if (isImageSourcePath(input.targetPath))
-    return withMediaSourceUrl(
-      await issueContentSource<MediaSourceSessionDto>(input, "image"),
-    );
-  if (isRemoteCopyKey(input.projectPath))
-    throw {
-      kind: "source_unavailable",
-      message: "Playback is not available for this source",
-    };
   return withMediaSourceUrl(
-    await invokeCommand<MediaSourceSessionDto>("media_create_source", {
-      ...input,
-    }),
+    await issueContentSource<MediaSourceSessionDto>(
+      input,
+      isImageSourcePath(input.targetPath) ? "image" : "playback",
+    ),
   );
 }
 
@@ -101,12 +92,6 @@ export async function createLocalMediaSource(
     ...source,
     sourceUrl: convertFileSrc(source.capabilityToken, "svode-media"),
   };
-}
-
-export function validateMediaSource(
-  input: MediaSourceInputDto & { expectedGeneration: string },
-): Promise<void> {
-  return invokeCommand("media_validate_source", { ...input });
 }
 
 export function revokeMediaSource(
@@ -161,14 +146,4 @@ export function revealLocalMediaExternal(path: string): Promise<void> {
 
 export function isImageSourcePath(path: string): boolean {
   return /\.(png|jpe?g|webp|gif|svg|avif|ico)$/i.test(path);
-}
-
-export async function createAssetPlaybackSource(
-  input: MediaSourceInputDto & { documentPath?: string },
-) {
-  return withMediaSourceUrl(
-    await invokeCommand<MediaSourceSessionDto>("create_asset_playback_source", {
-      ...input,
-    }),
-  );
 }

@@ -11,7 +11,6 @@ import {
   openMediaExternal,
   revealMediaExternal,
   revokeMediaSource,
-  validateMediaSource,
   withMediaSourceUrl,
 } from "@/platform/media/media-api";
 
@@ -86,7 +85,6 @@ async function loadHeldMedia(target: HeldMedia): Promise<LoadedMediaSource> {
 
 export async function checkMediaSource(
   target: MediaTarget,
-  expectedGeneration: string,
   source?: MediaSourceDescriptor,
 ) {
   if (source?.contentProjectPath) {
@@ -100,17 +98,10 @@ export async function checkMediaSource(
       throw mediaFailureFromNative(error);
     }
   }
-  // A local file has no Space to validate it in, held media no file: its
-  // failure stays as seen.
+  // The absolute local carve-out has no registered Space; held media no
+  // file. Every ordinary project/Skill source must carry its issued handle.
   if (target.kind === "local" || target.kind === "held") return;
-  try {
-    await validateMediaSource({
-      ...toSourceInput(target),
-      expectedGeneration,
-    });
-  } catch (error) {
-    throw mediaFailureFromNative(error);
-  }
+  throw { kind: "source_unavailable" } satisfies MediaFailure;
 }
 
 /**
@@ -246,12 +237,16 @@ export function mediaFailureFromNative(error: unknown): MediaFailure {
           kind: "resource_limit",
           limitBytes: error.limitBytes,
         };
+      case "unusable_range":
+        return { detail: error.message, kind: "unusable_range" };
       case "malformed":
         return { detail: error.message, kind: "malformed" };
       case "source_changed":
         return { kind: "source_changed" };
       case "source_missing":
         return { kind: "source_missing" };
+      case "capability_unavailable":
+        return { detail: error.message, kind: "capability_unavailable" };
       case "source_unavailable":
         return { detail: error.message, kind: "source_unavailable" };
       case "unsupported_format":
@@ -281,12 +276,14 @@ function normalizeRelativePath(value: string) {
 function isNativeMediaError(value: unknown): value is {
   kind:
     | "source_missing"
+    | "capability_unavailable"
     | "source_unavailable"
     | "unsupported_format"
     | "resource_limit"
     | "malformed"
     | "source_changed"
-    | "external_open_failed";
+    | "external_open_failed"
+    | "unusable_range";
   message: string;
   limitBytes?: number;
   actualBytes?: number;

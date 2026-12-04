@@ -48,15 +48,16 @@ if (process.env.SVODE_MEDIA_SESSION_DOM !== "1") {
       mimeType: "video/mp4",
       requiresRangeRequests: true,
       sizeBytes: 1024,
-      sourceUrl: `svode-media://localhost/${token}`,
+      sourceUrl: `svode-content://localhost/${token}`,
+      contentProjectPath: "/project",
       width: 1280,
     };
   }
 
   mock.module("../api/media-api", () => ({
-    checkMediaSource: (_target: MediaTarget, generation: string) =>
+    checkMediaSource: (_target: MediaTarget, source: MediaSourceDescriptor) =>
       new Promise<void>((resolve, reject) => {
-        checks.push({ generation, reject, resolve });
+        checks.push({ generation: source.generation, reject, resolve });
       }),
     loadMediaSource: async () => {
       await sourceGate;

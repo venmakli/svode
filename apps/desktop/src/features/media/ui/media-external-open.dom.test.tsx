@@ -115,10 +115,7 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
   test("media entries open through the shared control", async () => {
     const { mockNativeIpc } = await import("@/platform/native/testing");
     mockNativeIpc(async (command, args) => {
-      if (
-        command === "content_source_issue" ||
-        command === "media_create_source"
-      ) {
+      if (command === "content_source_issue") {
         throw { kind: "unsupported_format", message: "Not previewable" };
       }
       if (command === "media_list_external_apps") return [PREVIEW, PIXELMATOR];
@@ -207,6 +204,57 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
     await act(async () => {
       root?.unmount();
     });
+  });
+
+  test("playback on a prior peer explains capability refusal without offering a local fallback", async () => {
+    const { mockNativeIpc, clearNativeMocks } =
+      await import("@/platform/native/testing");
+    const { setActiveCopySession } =
+      await import("@/platform/runtime/copy-address");
+    const { TooltipProvider } = await import("@/components/ui/tooltip");
+    const { MediaSurface } = await import("@/features/media/app-shell");
+    const m = await import("@/paraglide/messages.js");
+    const calls: string[] = [];
+    setActiveCopySession(23);
+    mockNativeIpc((command) => {
+      calls.push(command);
+      if (command === "content_source_issue")
+        throw { class: "invalid_parameters" };
+      throw new Error(`unexpected fallback: ${command}`);
+    });
+    const root = createRoot(doc.getElementById("app")!);
+    const projectPath = 'svode-remote:["host","copy"]';
+    try {
+      await act(async () => {
+        root.render(
+          <TooltipProvider>
+            <MediaSurface
+              path="track.wav"
+              spaceId={null}
+              projectPath={projectPath}
+              spacePath={projectPath}
+              onClose={() => undefined}
+            />
+          </TooltipProvider>,
+        );
+        await settle();
+      });
+      await act(settle);
+      expect(doc.body.textContent).toContain(
+        m.runtime_error_remote_surface_update_host(),
+      );
+      expect(doc.body.textContent).not.toContain(
+        m.media_source_unavailable_description(),
+      );
+      expect(doc.querySelector("audio")).toBeNull();
+      expect(calls).toEqual(["content_source_issue"]);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      setActiveCopySession(undefined);
+      clearNativeMocks();
+    }
   });
 
   function precede(elements: Element[]) {

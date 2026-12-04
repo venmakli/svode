@@ -4,7 +4,12 @@ import {
   useContext,
   type ReactNode,
 } from "react";
-import { useAssetSourceUrl } from "@/features/media";
+import {
+  useAssetSourceUrl,
+  useAssetSource,
+  mediaFailureTitle,
+  mediaFailureDescription,
+} from "@/features/media";
 
 import {
   useActiveContentPath,
@@ -74,18 +79,36 @@ export function useResolvedEditorDocumentContext(
 export function useResolvedAssetUrl(
   url: string | undefined,
 ): string | undefined {
+  return useAssetSourceUrl(useEditorAssetInput(url));
+}
+
+export function useResolvedAssetPlayback(url: string | undefined) {
+  const source = useAssetSource(useEditorAssetInput(url, true));
+  const failure = source.failure;
+  return {
+    url: source.url,
+    failure: failure
+      ? failure.kind === "capability_unavailable"
+        ? mediaFailureDescription(failure)
+        : mediaFailureTitle(failure)
+      : undefined,
+    onError: source.onError,
+  };
+}
+
+function useEditorAssetInput(url: string | undefined, allowPlayback = false) {
   const context = useEditorDocumentContext();
   const active = useSpace((state) => ({
     projectPath: state.activeRootPath,
     spacePath: selectActiveSpacePath(state),
     spaceId: state.activeSpaceId,
   }));
-  return useAssetSourceUrl({
+  return {
     assetPath: url,
-    allowLocalPlayback: true,
+    allowPlayback,
     projectPath: context?.projectPath ?? active.projectPath,
     spacePath: context?.spacePath ?? active.spacePath,
     spaceId: context?.sourceSpaceId ?? active.spaceId,
     documentPath: context?.documentPath,
-  });
+  };
 }

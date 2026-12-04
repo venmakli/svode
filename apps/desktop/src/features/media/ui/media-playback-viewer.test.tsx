@@ -1,3 +1,4 @@
+import { classifyPlaybackFailure } from "../model/playback-failure";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -8,7 +9,6 @@ import {
   type MediaSourceDescriptor,
 } from "../model/types";
 import {
-  classifyPlaybackFailure,
   MediaPlaybackViewer,
   videoDimensionsWithinLimits,
 } from "./media-playback-viewer";
