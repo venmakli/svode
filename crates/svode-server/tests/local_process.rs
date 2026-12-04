@@ -5036,3 +5036,128 @@ async fn remote_owner_import_retains_registered_git_author_and_one_outcome() {
         server.kill().await.unwrap();
     }).await.expect("bounded remote owner import author fixture");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen() {
+    use svode_core::git::policy::{GitUserPolicy, write_user_policy};
+    use svode_runtime::channel::OperationOutcome;
+    timeout(Duration::from_secs(40), async {
+        let home = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        let child = make_project(&project, "Cover fixture", Some("notes")).unwrap();
+        let notes = project.join("notes");
+        let independent = project.join("own");
+        make_project(&independent, "Own repository", None);
+        let own = scaffold::connect_child(&project, "own", "Own", "", None).unwrap().id;
+        let bytes = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99\x3d\x1d\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        fs::create_dir_all(project.join(".assets")).unwrap();
+        fs::write(project.join(".assets/old.png"), bytes).unwrap();
+        for repository in [&project, &independent] {
+            let config_path = repository.join(".svode/config.json");
+            let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+            config["assets"] = json!({"strategy":"in-git"});
+            fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        }
+        let original = |legacy:&str| format!("---\ntitle: Plan\ncover:\n  type: image\n  path: {legacy}\n  position: 67\n---\n\nRetain body\n");
+        fs::write(project.join("Plan.md"), original(".assets/old.png")).unwrap();
+        fs::write(notes.join("Plan.md"), original("../.assets/old.png")).unwrap();
+        fs::create_dir_all(independent.join("Plan")).unwrap();
+        fs::create_dir_all(independent.join(".assets")).unwrap();
+        fs::write(independent.join(".assets/old.png"), bytes).unwrap();
+        fs::write(independent.join("Plan/README.md"), original(".assets/old.png")).unwrap();
+        let git = |repository:&Path,args:&[&str]| {
+            let output=Command::new("git").arg("-C").arg(repository).args(args).output().unwrap();
+            assert!(output.status.success(),"{repository:?} {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        for repository in [&independent,&project] {
+            git(repository,&["config","user.name","Cover fixture host"]);
+            git(repository,&["config","user.email","cover-host@example.test"]);
+            svode_core::git::ops::ensure_svode_gitignore(repository).unwrap();
+            if *repository == project {
+                svode_core::git::ops::ensure_inline_gitignore(repository).unwrap();
+                svode_core::git::ops::add_independent_gitignore(repository,"own").unwrap();
+            }
+            write_user_policy(repository,&GitUserPolicy{auto_commit_content:true,auto_commit_system:true,auto_commit_structural:true,auto_sync:false}).unwrap();
+            git(repository,&["add","--all"]);git(repository,&["commit","-qm","baseline"]);
+        }
+        let host = RuntimeHost::open(home.config()).unwrap();
+        let address = register(&home, &project, "cover", &host);
+        let target = project_scope(&address);
+        let mut server = home.command(&[&project]).stdout(Stdio::null()).spawn().unwrap();
+        let first = connect(&home, &mut server).await;
+        // Use the ordinary local route and the real owner transport, never
+        // a host path passed as a parameter of the remote import operation.
+        let (external, _bridge) = open_owner_bridge(&home, &DeviceIdentity {
+            id: RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,
+            name: "Cover fixture device".into(),
+        }, Some(&first.hello().machine), SUPPORTED_GENERATIONS).await;
+        let external = external.unwrap();
+        external.confirm_owner_profile(&ParticipantProfile{name:"Cover fixture".into(),email:"cover@example.test".into()}).await.unwrap();
+        for client in [&first,&external] {
+            client.set_signal_interest(target.clone(),Capability::Git,true).await.unwrap();
+        }
+        for (client, space, directory, original_path, legacy) in [
+            (&first, None, &project, "Plan.md", ".assets/old.png"),
+            (&external, Some(child.clone()), &notes, "Plan.md", "../.assets/old.png"),
+            (&external, Some(own.clone()), &independent, "Plan/README.md", ".assets/old.png"),
+        ] {
+            let address_scope = space_scope(&address, space.clone());
+            let read = |path| json!({"path":path});
+            let old = call(client, target.clone(), "content_source_issue", json!({"kind":"asset","spaceId":space,"targetPath":legacy})).await;
+            assert_eq!(read_content_bytes(client,target.clone(),old["capabilityToken"].as_str().unwrap()).await.unwrap(),bytes);
+            let prepared = call(client,target.clone(),"attachments_import_prepare",json!({"spaceId":space,"contentPath":original_path,"fileName":"cover.png","sizeBytes":bytes.len()})).await;
+            let token = prepared["uploadToken"].as_str().unwrap();
+            client.upload_bytes(target.clone(),Capability::AttachmentImport,token.into(),std::io::Cursor::new(bytes),bytes.len() as u64,std::future::pending()).await.unwrap();
+            let key = client.operation_key();
+            let publish = object(json!({"spaceId":space,"contentPath":original_path,"uploadToken":token}));
+            let imported = client.call_keyed(target.clone(),"attachments_import_file",publish.clone(),key).await.unwrap();
+            assert_eq!(imported["contentPath"],"Plan/README.md");
+            assert_eq!(imported["coverPath"],"Plan/cover.png");
+            assert_eq!(fs::read_to_string(directory.join("Plan/README.md")).unwrap(),original(legacy));
+            assert_eq!(client.call_keyed(target.clone(),"attachments_import_file",publish,key).await.unwrap(),imported);
+            assert!(matches!(client.operation_outcome(target.clone(),"attachments_import_file",key).await.unwrap(),OperationOutcome::Completed{value} if value==imported));
+            // Publication is not metadata acceptance. The canonical path is
+            // used by the existing Page operation only after that result.
+            let cover = json!({"type":"image","path":imported["coverPath"],"position":50});
+            let updated = call(client,address_scope.clone(),"update_page_field",json!({"filePath":imported["contentPath"],"field":"cover","value":cover})).await;
+            assert_eq!(updated["meta"]["cover"], cover);
+            let reopened = call(client,address_scope.clone(),"read_page", read("Plan/README.md")).await;
+            assert_eq!(reopened["meta"]["cover"],cover);
+            assert!(reopened["body"].as_str().unwrap().contains("Retain body"));
+            let source = call(client,target.clone(),"content_source_issue",json!({"kind":"asset","spaceId":space,"targetPath":imported["coverPath"]})).await;
+            assert_eq!(read_content_bytes(client,target.clone(),source["capabilityToken"].as_str().unwrap()).await.unwrap(),bytes);
+            let listing = call(client,target.clone(),"attachments_list",json!({"spaceId":space,"ownerPath":"Plan"})).await;
+            assert!(listing["items"].as_array().unwrap().iter().any(|row|row["path"]=="Plan/cover.png"));
+            assert_eq!(fs::read_dir(directory.join("Plan")).unwrap().count(),2);
+            assert_eq!(fs::read(directory.join("Plan/cover.png")).unwrap(),bytes);
+            let repository = if *directory==independent { &independent } else { &project };
+            // The inline import uses the same repository as the local root.
+            // Wait for its accepted author group before changing participants.
+            // Metadata is a content edit, which normally closes on leaving
+            // the Page (not on the binary import's immediate operation timer).
+            call(client,address_scope.clone(),"git_close_version_groups",json!({"left":"Plan/README.md"})).await;
+            timeout(Duration::from_secs(12),async {
+                while !git(repository,&["status","--porcelain"]).is_empty() {
+                    tokio::select! {
+                        _=tokio::time::sleep(Duration::from_millis(50))=>{},
+                        signal=client.next_signal()=>{
+                            if let SignalNotification::Changed {name,evidence,..}=signal.unwrap()
+                                && name=="git:auto-version" && !evidence["error"].is_null()
+                            { panic!("cover author group refused at {directory:?}: {evidence:?}"); }
+                        }
+                    }
+                }
+            }).await.unwrap_or_else(|error| panic!("completed cover author group {directory:?}: {error:?}; git status: {}; log: {}",git(repository,&["status","--porcelain"]),git(repository,&["log","-4","--format=%an|%ae %s"])));
+            let metadata_path = directory.join("Plan/README.md");
+            let relative = metadata_path.strip_prefix(repository).unwrap().to_str().unwrap();
+            let author = if space.is_some() { "Cover fixture|cover@example.test" } else { "Cover fixture host|cover-host@example.test" };
+            assert_eq!(git(repository,&["log","-1","--format=%an|%ae","--",relative]),author);
+
+        }
+        assert_eq!(fs::read_dir(project.join(".assets")).unwrap().count(),1);
+        assert_eq!(fs::read_dir(independent.join(".assets")).unwrap().count(),1);
+        server.kill().await.unwrap();
+    }).await.expect("managed cover local/owner transport fixture");
+}

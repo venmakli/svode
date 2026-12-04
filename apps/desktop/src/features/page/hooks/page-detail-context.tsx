@@ -14,10 +14,15 @@ import { toast } from "sonner";
 import { normalizeSchema, type PageSchemaResult } from "@/features/properties";
 import { getPageSchema } from "@/features/properties/api";
 import { useSignalUserEdit } from "@/features/navigation";
-import { useSpaceNames, useSpaceTreeSync } from "@/features/space";
+import {
+  getSpaceSnapshot,
+  useSpaceNames,
+  useSpaceTreeSync,
+} from "@/features/space";
 import { repositoryAccessDenialFromError } from "@/features/git";
 import * as m from "@/paraglide/messages.js";
 import { createPage, readPage, restorePageFile } from "../page-api";
+
 import {
   isPageTreeMetaField,
   usePageFieldSave,
@@ -39,6 +44,8 @@ import { useReadmeWrites } from "./use-readme-writes";
 import { useOptionalPageSurfaceSession } from "./page-surface-context";
 import { usePageDetailRefresh } from "./use-page-detail-refresh";
 import { usePageName } from "./use-page-name";
+import { useCoverUpload } from "./use-cover-upload";
+import { completeDetachedCoverMetadata } from "../api/cover-api";
 
 export type ReadmeStatus = "loading" | "ready" | "missing" | "error";
 
@@ -86,6 +93,9 @@ export interface PageDetailContextValue {
   /** Focuses the header title with its text selected, to rename the Page. */
   requestTitleFocus: () => void;
   updateCover: (cover: PageCover | null) => Promise<void>;
+  uploadCover: () => Promise<void>;
+  coverUploadAvailable: boolean;
+  coverUploadBusy: boolean;
   spacePath: string;
   projectPath: string | null;
   spaceId: string;
@@ -137,6 +147,10 @@ export function PageDetailProvider({
   const resolvedFallbackTitle =
     fallbackTitle?.trim() || humanizeOwnerPath(ownerPath);
   const [page, setPage] = useState<Page | null>(null);
+  // A ready Page may remain rendered for one commit while a new owner
+  // starts loading. Its old bytes never authorize a new cover destination.
+  const pageScope = JSON.stringify([projectPath, spacePath, spaceId]);
+  const [loadedPageScope, setLoadedPageScope] = useState<string | null>(null);
   const [schemaResult, setSchemaResult] = useState<PageSchemaResult | null>(
     null,
   );
@@ -174,6 +188,7 @@ export function PageDetailProvider({
     discard: discardFields,
     flush: flushMetadata,
     save: saveField,
+    currentPath: currentFieldPath,
   } = usePageFieldSave({
     spacePath,
     projectPath,
@@ -211,12 +226,7 @@ export function PageDetailProvider({
         current ? applyPageTitleOutcome(current, titleOutcome.page) : current,
       );
       if (titleOutcome.previousPath === titleOutcome.page.path) return;
-      adoptedReadmePathRef.current = titleOutcome.page.path;
-      setPathHandoff({
-        previousPath: titleOutcome.previousPath,
-        path: titleOutcome.page.path,
-      });
-      retargetPage(titleOutcome.previousPath, titleOutcome.page.path, spaceId);
+      adoptPath(titleOutcome.page.path);
     },
   });
 
@@ -227,20 +237,11 @@ export function PageDetailProvider({
         previousPath: page?.path ?? readmePath,
         path: nextPage.path,
       });
+      setLoadedPageScope(pageScope);
       setPage(nextPage);
       setStatus("ready");
     },
-    [page?.path, readmePath],
-  );
-  const adoptPath = useCallback(
-    (path: string) => {
-      const previousPath = page?.path ?? readmePath;
-      adoptedReadmePathRef.current = path;
-      setPathHandoff({ previousPath, path });
-      setPage((current) => (current ? { ...current, path } : current));
-      retargetPage(previousPath, path, spaceId);
-    },
-    [page?.path, readmePath, retargetPage, spaceId],
+    [page?.path, pageScope, readmePath],
   );
 
   const loadSchema = useCallback(async () => {
@@ -264,6 +265,7 @@ export function PageDetailProvider({
       const nextPage = await readPage({ spacePath, path: readmePath });
       const nextSchema = await loadSchema();
       if (sequence !== reloadSequenceRef.current) return;
+      setLoadedPageScope(pageScope);
       setPage(nextPage);
       setSchemaResult(nextSchema);
       setStatus("ready");
@@ -276,7 +278,7 @@ export function PageDetailProvider({
         setStatus("error");
       }
     }
-  }, [loadSchema, readmePath, spacePath, target]);
+  }, [loadSchema, pageScope, readmePath, spacePath, target]);
 
   useEffect(() => {
     if (adoptedReadmePathRef.current === readmePath) {
@@ -316,6 +318,7 @@ export function PageDetailProvider({
     }
     if (sequence !== reloadSequenceRef.current)
       throw new Error("Page target changed");
+    setLoadedPageScope(pageScope);
     setPage(nextPage);
     setError(null);
     setStatus("ready");
@@ -331,6 +334,7 @@ export function PageDetailProvider({
   }, [
     loadSchema,
     ownerPath,
+    pageScope,
     projectPath,
     readmePath,
     resolvedFallbackTitle,
@@ -373,6 +377,7 @@ export function PageDetailProvider({
   });
   const {
     createReadme: ensureReadme,
+    adoptPath: adoptWritePath,
     updateField: writeField,
     flush,
     retry,
@@ -382,6 +387,23 @@ export function PageDetailProvider({
     holdsError,
     writeError: failedWrite,
   } = writes;
+  const adoptedCoverRefreshRef = useRef<string | null>(null);
+  const adoptPath = useCallback(
+    (path: string) => {
+      const previousPath = page?.path ?? readmePath;
+      if (previousPath === path) return;
+      // A conversion/rename retains the same metadata owner; a target change
+      // that was not admitted by this owner still creates a new session.
+      adoptWritePath(previousPath, path, `${spacePath}:${path}`);
+      if (page?.meta.cover?.type === "image")
+        adoptedCoverRefreshRef.current = path;
+      adoptedReadmePathRef.current = path;
+      setPathHandoff({ previousPath, path });
+      setPage((current) => (current ? { ...current, path } : current));
+      retargetPage(previousPath, path, spaceId);
+    },
+    [page, readmePath, retargetPage, spaceId, spacePath, adoptWritePath],
+  );
   // Restores the last read Page with its unsaved metadata applied and `body`
   // as its text; the core writes what a save of it would leave.
   const restoreFile = useCallback(
@@ -516,6 +538,12 @@ export function PageDetailProvider({
       home: target === "readme",
     },
   });
+  useEffect(() => {
+    if (page?.path && adoptedCoverRefreshRef.current === page.path) {
+      adoptedCoverRefreshRef.current = null;
+      recheck();
+    }
+  }, [page?.path, recheck]);
   const ownerGoneActionRef = useRef(() => {});
   useLayoutEffect(() => {
     ownerGoneActionRef.current = () => {
@@ -591,6 +619,60 @@ export function PageDetailProvider({
     },
     [markLocalWrite, pageSurface, retry, writeField],
   );
+  const coverImport = useCoverUpload({
+    owner:
+      projectPath &&
+      page &&
+      loadedPageScope === pageScope &&
+      (page.path === readmePath ||
+        (pathHandoff?.previousPath === readmePath &&
+          pathHandoff.path === page.path)) &&
+      status === "ready" &&
+      !pageSurface?.readOnly
+        ? {
+            projectPath,
+            spacePath,
+            spaceId: projectPath === spacePath ? null : spaceId,
+            page,
+          }
+        : null,
+    prepare: async () =>
+      pageSurface ? pageSurface.prepareForNavigation() : (await flush(), true),
+    currentFieldPath: () => (page ? currentFieldPath(page.path) : undefined),
+    apply: async (result) => {
+      if (!page) throw new Error("Page target changed");
+      if (result.contentPath !== page.path) {
+        if (
+          !adoptWritePath(
+            page.path,
+            result.contentPath,
+            `${spacePath}:${result.contentPath}`,
+          )
+        )
+          throw new Error("Page target changed");
+        adoptPath(result.contentPath);
+      }
+      await updateField(
+        "cover",
+        {
+          type: "image",
+          path: result.coverPath,
+          position: 50,
+        } satisfies PageCover,
+        { flush: true },
+      );
+    },
+    applyDetached: (origin, result, copySession, explicitRetry) =>
+      completeDetachedCoverMetadata({
+        ...origin,
+        result,
+        copySession,
+        explicitRetry,
+        isOriginalProjectAvailable: () =>
+          getSpaceSnapshot().activeRootPath === origin.projectPath,
+      }),
+    writeFailureShown,
+  });
   const { acceptTitle, handleSaveError } = pageName;
   const updateTitle = useCallback(
     async (title: string) => {
@@ -676,6 +758,9 @@ export function PageDetailProvider({
       titleFocusRequest,
       requestTitleFocus,
       updateCover: (cover) => updateField("cover", cover),
+      uploadCover: coverImport.upload,
+      coverUploadAvailable: coverImport.available,
+      coverUploadBusy: coverImport.busy,
       spacePath,
       projectPath,
       spaceId,
@@ -685,6 +770,9 @@ export function PageDetailProvider({
     }),
     [
       createReadme,
+      coverImport.upload,
+      coverImport.available,
+      coverImport.busy,
       adoptPage,
       adoptPath,
       page,

@@ -21,7 +21,8 @@ export interface ReadmeWriteOptions {
 }
 
 export class ReadmeWriteSession {
-  constructor(readonly targetKey = "") {}
+  constructor(private targetKey = "") {}
+  private handoffPath: string | null = null;
   private active = true;
   private options: ReadmeWriteOptions | null = null;
   private page: Page | null = null;
@@ -38,8 +39,31 @@ export class ReadmeWriteSession {
 
   configure(options: ReadmeWriteOptions) {
     this.options = options;
+    // A committed path handoff may precede the renderer's next options.
+    // Never let a stale render put a later field write back on the leaf.
+    if (this.handoffPath && options.page?.path !== this.handoffPath) return;
+    this.handoffPath = null;
     this.page = options.page;
   }
+
+  matchesTarget(targetKey: string) {
+    return this.targetKey === targetKey;
+  }
+
+  /** Keeps the same metadata owner (including retained failed drafts) after
+   * a confirmed structural handoff of this Page. */
+  adoptPath = (previousPath: string, path: string, targetKey: string) => {
+    if (
+      !this.active ||
+      !this.page ||
+      (this.page.path !== previousPath && this.page.path !== path)
+    )
+      return false;
+    this.page = { ...this.page, path };
+    this.targetKey = targetKey;
+    this.handoffPath = path;
+    return true;
+  };
   activate() {
     this.active = true;
   }

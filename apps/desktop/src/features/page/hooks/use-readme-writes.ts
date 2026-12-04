@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useState, useLayoutEffect, useSyncExternalStore } from "react";
 import {
   ReadmeWriteSession,
   type ReadmeWriteOptions,
@@ -8,11 +8,22 @@ export function useReadmeWrites({
   targetKey,
   ...options
 }: ReadmeWriteOptions & { targetKey: string }) {
-  const session = useMemo(() => new ReadmeWriteSession(targetKey), [targetKey]);
-  useEffect(() => {
+  const [holder, setHolder] = useState(() => ({
+    key: targetKey,
+    session: new ReadmeWriteSession(targetKey),
+  }));
+  let session = holder.session;
+  if (holder.key !== targetKey) {
+    // Only the previous owner can explicitly adopt a canonical handoff.
+    // An unrelated Page key retires its metadata session as before.
+    if (!session.matchesTarget(targetKey))
+      session = new ReadmeWriteSession(targetKey);
+    setHolder({ key: targetKey, session });
+  }
+  useLayoutEffect(() => {
     session.configure(options);
   });
-  useEffect(() => {
+  useLayoutEffect(() => {
     session.activate();
     return () => session.dispose();
   }, [session]);
@@ -24,6 +35,7 @@ export function useReadmeWrites({
   return {
     ...snapshot,
     createReadme: session.createReadme,
+    adoptPath: session.adoptPath,
     updateField: session.updateField,
     flush: session.flush,
     retry: session.retry,

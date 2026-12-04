@@ -81,7 +81,11 @@ async fn combined_failure_restores_all_source_bytes_paths_and_prior_edits() {
             let path = if directory { "Old/README.md" } else { "Old.md" };
             fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
             fs::create_dir_all(root.join(".svode")).unwrap();
-            let original = "---\ntitle: Old\n---\nPrior completed edit\n";
+            let original = if directory {
+                "---\ntitle: Old\ncover:\n  type: image\n  path: Old/asset.bin\n  position: 73\n---\nPrior completed edit\n"
+            } else {
+                "---\ntitle: Old\n---\nPrior completed edit\n"
+            };
             fs::write(root.join(path), original).unwrap();
             let source = format!("[Old]({path})\n");
             fs::write(root.join("Link.md"), &source).unwrap();
@@ -1079,5 +1083,59 @@ async fn df_251_title_rename_rewrites_sources_that_link_only_by_definition() {
     assert_eq!(
         fs::read_to_string(root.join("spaces/a/Link.md")).unwrap(),
         "[Old](../../Roadmap.md)\n"
+    );
+}
+
+#[tokio::test]
+async fn folder_title_rename_rebases_own_and_descendant_covers_without_migrating_legacy() {
+    use crate::page::Cover;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("Plan/Sub")).unwrap();
+    fs::create_dir_all(root.join(".assets")).unwrap();
+    for (file, title, cover) in [
+        ("Plan/README.md", "Plan", "Plan/cover.png"),
+        ("Plan/Sub/README.md", "Sub", "Plan/Sub/photo.png"),
+        ("Plan/Legacy.md", "Legacy", ".assets/old.png"),
+    ] {
+        fs::write(root.join(file), format!("---\ntitle: {title}\ncover:\n  type: image\n  path: {cover}\n  position: 73\ncustom: retain\n---\n\nBody {title}\n")).unwrap();
+    }
+    for asset in ["Plan/cover.png", "Plan/Sub/photo.png", ".assets/old.png"] {
+        fs::write(root.join(asset), b"image fixture").unwrap();
+    }
+    let state = IndexState::default();
+    let nonces = WriteNonceRegistry::new();
+    let outcome = save(
+        root,
+        "Plan/README.md",
+        "Body Plan\n",
+        Some("Roadmap"),
+        &state,
+        &nonces,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.result.new_path.as_deref(),
+        Some("Roadmap/README.md")
+    );
+    assert!(!root.join("Plan").exists());
+    for (file, cover, title) in [
+        ("Roadmap/README.md", "Roadmap/cover.png", "Plan"),
+        ("Roadmap/Sub/README.md", "Roadmap/Sub/photo.png", "Sub"),
+        ("Roadmap/Legacy.md", ".assets/old.png", "Legacy"),
+    ] {
+        let page = store::read(root.to_str().unwrap(), file).unwrap();
+        assert!(
+            matches!(page.meta.cover, Some(Cover::Image { ref path, position }) if path == cover && position == Some(73))
+        );
+        assert!(page.body.contains(&format!("Body {title}")));
+        assert_eq!(fs::read(root.join(cover)).unwrap(), b"image fixture");
+    }
+    assert!(
+        outcome
+            .changed_paths
+            .contains(&root.join("Roadmap/Sub/README.md"))
     );
 }

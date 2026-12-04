@@ -2,7 +2,6 @@ import { toast } from "sonner";
 
 import { inspectManagedImportSource } from "@/platform/attachments/attachments-api";
 import { openDialog } from "@/platform/native/dialog";
-import { invokeCommand } from "@/platform/native/invoke";
 import {
   AUDIO_EXTS,
   IMAGE_EXTS,
@@ -10,12 +9,6 @@ import {
   type MediaKind,
   VIDEO_EXTS,
 } from "@/platform/upload/media-types";
-
-interface LocalFileDataDto {
-  name: string;
-  bytes: number[];
-  mimeType: string;
-}
 
 const stripDot = (ext: string) => ext.replace(/^\./, "");
 
@@ -28,44 +21,6 @@ const FILTERS: Record<MediaKind, { name: string; extensions: string[] }> = {
     extensions: MANAGED_ATTACHMENT_EXTS.map(stripDot),
   },
 };
-
-export async function pickMediaFiles(
-  kind: MediaKind,
-  multiple = true,
-): Promise<File[]> {
-  const filter = FILTERS[kind];
-
-  const selection = await openDialog({
-    multiple,
-    directory: false,
-    filters: [filter],
-  });
-
-  if (!selection) return [];
-
-  const paths = Array.isArray(selection) ? selection : [selection];
-  const files: File[] = [];
-
-  for (const path of paths) {
-    try {
-      const data = await invokeCommand<LocalFileDataDto>(
-        "read_file_for_upload",
-        {
-          path,
-        },
-      );
-      const bytes = new Uint8Array(data.bytes);
-      files.push(new File([bytes], data.name, { type: data.mimeType }));
-    } catch (err) {
-      const name = path.split("/").pop() ?? path;
-      toast.error(
-        `Failed to read ${name}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  return files;
-}
 
 export async function pickMediaFilePaths(
   kind: MediaKind,

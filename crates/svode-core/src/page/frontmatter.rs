@@ -192,6 +192,8 @@ pub enum ParseStatus {
 }
 
 struct FrontmatterParts {
+    yaml_start: usize,
+    closing_start: usize,
     body_start: usize,
 }
 
@@ -227,6 +229,66 @@ pub fn parse_status(content: &str) -> ParseStatus {
     }
 }
 
+/// A cover path is relative to the selected Space, not to the Markdown
+/// file. When its owner tree moves, only targets in that tree follow it.
+/// This is part of the existing structural transaction over moved sources.
+pub(crate) fn rebase_cover_in_moved_tree(
+    content: &str,
+    space: &Path,
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<String, FrontmatterError> {
+    use crate::git::path::{RootMode, normalize_repo_relative, path_to_repo_path};
+    use serde_norway::Value;
+    let Ok((meta, _)) = parse(content) else {
+        // A Markdown document without valid Page metadata has no cover.
+        return Ok(content.to_owned());
+    };
+    let Some(Cover::Image { path, .. }) = meta.cover.as_ref() else {
+        return Ok(content.to_owned());
+    };
+    let Ok(relative) = normalize_repo_relative(path, RootMode::Reject) else {
+        // External and inherited legacy covers remain as authored.
+        return Ok(content.to_owned());
+    };
+    let target = space.join(relative);
+    let Ok(tail) = target.strip_prefix(old_root) else {
+        return Ok(content.to_owned());
+    };
+    let moved = new_root.join(tail);
+    let Ok(moved) = moved.strip_prefix(space) else {
+        return Ok(content.to_owned());
+    };
+    let Ok(moved) = path_to_repo_path(moved, RootMode::Reject) else {
+        return Ok(content.to_owned());
+    };
+    if moved == *path {
+        return Ok(content.to_owned());
+    }
+    // Only this typed path changes. Keep every other raw YAML value (even
+    // explicit nulls and unknown cover-map keys) and the exact Markdown body.
+    let parts = split_frontmatter(content)?;
+    let mut yaml: serde_norway::Mapping =
+        serde_norway::from_str(&content[parts.yaml_start..parts.closing_start])
+            .map_err(|error| FrontmatterError::Parse(error.to_string()))?;
+    let Some(Value::Mapping(cover)) = yaml.get_mut(&Value::String("cover".into())) else {
+        return Err(FrontmatterError::Parse(
+            "invalid image cover mapping".into(),
+        ));
+    };
+    cover.insert(Value::String("path".into()), Value::String(moved));
+    let mut yaml = serde_norway::to_string(&yaml)
+        .map_err(|error| FrontmatterError::Parse(error.to_string()))?;
+    if content[..parts.yaml_start].ends_with("\r\n") {
+        yaml = yaml.replace('\n', "\r\n");
+    }
+    Ok(format!(
+        "{}{yaml}{}",
+        &content[..parts.yaml_start],
+        &content[parts.closing_start..]
+    ))
+}
+
 pub fn replace_body_preserving_frontmatter(
     content: &str,
     body: &str,
@@ -258,14 +320,15 @@ fn split_frontmatter(content: &str) -> Result<FrontmatterParts, FrontmatterError
     }
 
     let after_first = &trimmed[FRONTMATTER_DELIMITER.len()..];
-    let skipped_newline = after_first.starts_with('\n');
-    let after_first = if skipped_newline {
-        &after_first[1..]
+    let skip = if after_first.starts_with("\r\n") {
+        2
+    } else if after_first.starts_with('\n') {
+        1
     } else {
-        after_first
+        0
     };
-    let yaml_start =
-        leading_len + FRONTMATTER_DELIMITER.len() + if skipped_newline { 1 } else { 0 };
+    let after_first = &after_first[skip..];
+    let yaml_start = leading_len + FRONTMATTER_DELIMITER.len() + skip;
 
     let end_pos = after_first
         .find(&format!("\n{FRONTMATTER_DELIMITER}"))
@@ -283,7 +346,11 @@ fn split_frontmatter(content: &str) -> Result<FrontmatterParts, FrontmatterError
         closing_end
     };
 
-    Ok(FrontmatterParts { body_start })
+    Ok(FrontmatterParts {
+        yaml_start,
+        closing_start,
+        body_start,
+    })
 }
 
 /// Serialize frontmatter + body into a full markdown string.

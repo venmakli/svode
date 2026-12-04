@@ -214,3 +214,43 @@ test("a value the file rejects is dropped instead of blocking the session", asyn
   expect(session.getSnapshot().drafts.has("icon")).toBe(true);
   assert.match(session.getSnapshot().writeError ?? "", /disk full/);
 });
+
+test("a confirmed leaf conversion retains the canonical metadata draft and retries only that write", async () => {
+  const leaf = { ...page, path: "Plan.md" };
+  const canonical = { ...leaf, path: "Plan/README.md" };
+  const cover = { type: "image", path: "Plan/cover.png", position: 50 };
+  const saved: unknown[] = [];
+  let fail = true;
+  const session = new ReadmeWriteSession("space:Plan.md");
+  const options = {
+    page: leaf,
+    canWrite: true,
+    create: async () => {
+      throw new Error("no creation");
+    },
+    save: async (target: Page, field: string, value: unknown) => {
+      saved.push([target.path, field, value]);
+      if (fail) throw new Error("metadata failed");
+    },
+    flushFields: async () => {},
+  };
+  session.configure(options);
+  expect(
+    session.adoptPath(leaf.path, canonical.path, "space:Plan/README.md"),
+  ).toBe(true);
+  expect(session.matchesTarget("space:Plan/README.md")).toBe(true);
+  session.configure(options); // A stale committed render still carries the leaf.
+  await assert.rejects(
+    session.updateField("cover", cover, { flush: true }),
+    /metadata failed/,
+  );
+  expect(session.getSnapshot().drafts.get("cover")?.value).toEqual(cover);
+  session.configure({ ...options, page: canonical });
+  fail = false;
+  await session.retry();
+  expect(saved).toEqual([
+    [canonical.path, "cover", cover],
+    [canonical.path, "cover", cover],
+  ]);
+  expect(session.getSnapshot().drafts.size).toBe(0);
+});

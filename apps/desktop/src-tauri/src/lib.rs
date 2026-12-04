@@ -281,7 +281,6 @@ pub fn run() {
             commands::project_openers::open_artifact_in_tool,
             agent_sessions::commands::agent_sessions_reenter,
             agent_setup::commands::agent_setup_sign_in,
-            storage::commands::upload_asset,
             storage::commands::read_file_for_upload,
             storage::commands::open_asset_external,
             terminal::commands::managed_terminal_spawn,

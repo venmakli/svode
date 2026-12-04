@@ -436,6 +436,12 @@ fn apply_sources(request: PageWrite<'_>, plan: WritePlan) -> Result<PageWriteOut
                         let updated = rebase_source_links_between_moved_tree(
                             &content, old, &new, old_root, new_root,
                         );
+                        let updated = super::frontmatter::rebase_cover_in_moved_tree(
+                            &updated,
+                            Path::new(request.space),
+                            old_root,
+                            new_root,
+                        )?;
                         if updated != content {
                             fs::write(new, updated)?;
                         }

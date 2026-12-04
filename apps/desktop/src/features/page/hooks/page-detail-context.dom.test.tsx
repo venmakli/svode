@@ -51,6 +51,15 @@ async function harness(
   let createDelay: Promise<void> | null = null;
   let createFailure = false;
   let fieldFailure = false;
+  let selectedCover: string | null = null;
+  let coverImport:
+    | ((input: Record<string, unknown>) => Promise<unknown>)
+    | null = null;
+  let coverCheck:
+    | ((input: Record<string, unknown>) => Promise<unknown>)
+    | null = null;
+  const fieldInputs: Record<string, unknown>[] = [];
+  const sourceInputs: Record<string, unknown>[] = [];
   let partial = false;
   let fieldDelay: Promise<void> | null = null;
   let readDelay: Promise<void> | null = null;
@@ -68,6 +77,28 @@ async function harness(
     async (command, args) => {
       calls.push(command);
       const input = args as Record<string, unknown>;
+      if (command === "plugin:dialog|open") return selectedCover;
+      if (command === "content_source_issue") {
+        sourceInputs.push(input);
+        return {
+          capabilityToken: `cover-source-${sourceInputs.length}`,
+          sourceSpacePath: spacePath,
+          sourcePath: input.targetPath,
+        };
+      }
+      if (
+        command === "content_source_revoke" ||
+        command === "content_source_validate"
+      )
+        return null;
+      if (command === "managed_attachment_import") {
+        if (!coverImport) throw new Error("Unexpected cover import");
+        return coverImport(input);
+      }
+      if (command === "check_attachment_import") {
+        if (!coverCheck) throw new Error("Unexpected outcome check");
+        return coverCheck(input);
+      }
       if (command === "repository_access_get")
         return {
           checkedAt: null,
@@ -108,6 +139,7 @@ async function harness(
         return structuredClone(page);
       }
       if (command === "update_page_field") {
+        fieldInputs.push(input);
         if (fieldDelay) await fieldDelay;
         if (fieldFailure) throw options.fieldError ?? new Error("Save failed");
         const field = String(input.field);
@@ -162,6 +194,14 @@ async function harness(
     },
     { shouldMockEvents: true },
   );
+  (
+    window as unknown as {
+      __TAURI_INTERNALS__: {
+        convertFileSrc: (path: string, scheme: string) => string;
+      };
+    }
+  ).__TAURI_INTERNALS__.convertFileSrc = (path, scheme) =>
+    `${scheme}://localhost/${path}`;
   const { PageDetailProvider, usePageDetailContext } =
     await import("./page-detail-context");
   const { PageSurfaceSessionProvider, usePageSurfaceSession } =
@@ -185,22 +225,28 @@ async function harness(
     );
   }
   // The shell keys the session by its opening, which a moved owner keeps.
-  async function render(ownerPath = "app-only", sessionKey = ownerPath) {
+  async function render(
+    ownerPath = "app-only",
+    sessionKey = ownerPath,
+    documentPath = `${ownerPath}/README.md`,
+    remountKey?: string,
+  ) {
     await act(async () => {
       root.render(
         <ThemeProvider theme="light" setTheme={() => {}}>
           <TooltipProvider>
             <PageSurfaceSessionProvider
               displayName={ownerPath}
-              displayPath={`${ownerPath}/README.md`}
+              displayPath={documentPath}
               spacePath={spacePath}
               targetKey={sessionKey}
             >
               <PageDetailProvider
+                key={remountKey}
                 spacePath={spacePath}
                 projectPath={spacePath}
                 spaceId="root"
-                readmePath={`${ownerPath}/README.md`}
+                readmePath={documentPath}
                 ownerPath={ownerPath}
                 target={options.target}
                 onOpenPath={() => {}}
@@ -222,6 +268,21 @@ async function harness(
     dom,
     pages,
     calls,
+    fieldInputs,
+    sourceInputs,
+    selectCover: (path: string | null) => {
+      selectedCover = path;
+    },
+    onCoverImport: (
+      handler: (input: Record<string, unknown>) => Promise<unknown>,
+    ) => {
+      coverImport = handler;
+    },
+    onCoverCheck: (
+      handler: (input: Record<string, unknown>) => Promise<unknown>,
+    ) => {
+      coverCheck = handler;
+    },
     restores,
     spacePath,
     render,
@@ -267,7 +328,8 @@ async function harness(
       event = "file:changed",
       space: string = spacePath,
     ) => {
-      const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
+      const { emitNativeTestEvent: emit } =
+        await import("@/platform/native/testing");
       await act(async () => {
         await emit(event, { space, path });
         await turn();
@@ -1886,3 +1948,400 @@ function setInputValue(input: HTMLTextAreaElement, value: string) {
   Object.defineProperty(propertyChange, "propertyName", { value: "value" });
   input.dispatchEvent(propertyChange);
 }
+
+test("cover leaf handoff flushes writes, saves canonical metadata, and retries metadata only", async () => {
+  const view = await harness({ target: "page" });
+  try {
+    const leaf = "Plan.md";
+    const canonical = "Plan/README.md";
+    const oldCover = {
+      type: "image",
+      path: ".assets/old.png",
+      position: 72,
+    } as const;
+    const newCover = {
+      type: "image",
+      path: "Plan/cover.png",
+      position: 50,
+    } as const;
+    view.pages.set(leaf, {
+      path: leaf,
+      body: "Retained body",
+      meta: {
+        title: "Plan",
+        icon: null,
+        cover: oldCover,
+        created: "",
+        updated: "",
+        extra: {},
+      },
+    });
+    await view.render("Plan", "Plan", leaf);
+    expect(view.context().status).toBe("ready");
+    let bodyFlushed = false;
+    const removeBody = view.session().registerPersistence("body", {
+      flush: async () => {
+        bodyFlushed = true;
+      },
+      discard: async () => {},
+    });
+    await act(async () => {
+      void view.context().updateField("description", "Pending metadata");
+      await turn();
+    });
+    view.selectCover("/device/cover.png");
+    view.onCoverImport(async (input) => {
+      expect(input).toMatchObject({
+        projectPath: view.spacePath,
+        spaceId: null,
+        contentPath: leaf,
+        sourcePath: "/device/cover.png",
+      });
+      expect(bodyFlushed).toBe(true);
+      expect(view.pages.get(leaf)?.meta.description).toBe("Pending metadata");
+      const page = view.pages.get(leaf)!;
+      view.pages.delete(leaf);
+      view.pages.set(canonical, { ...page, path: canonical });
+      expect(view.pages.get(canonical)?.meta.cover).toEqual(oldCover);
+      expect(view.context().page?.meta.cover).toEqual(oldCover);
+
+      view.failField(true); // Only the separately subsequent cover metadata fails.
+      return {
+        contentPath: canonical,
+        attachmentPath: "Plan/cover.png",
+        markdownUrl: "cover.png",
+        coverPath: "Plan/cover.png",
+        fileName: "cover.png",
+        mime: "image/png",
+        sizeBytes: 20,
+        changedPaths: [canonical, "Plan/cover.png"],
+      };
+    });
+    await act(async () => {
+      await view.context().uploadCover();
+      await turn();
+    });
+    expect(view.context().page?.path).toBe(canonical);
+    expect(view.context().pathHandoff).toEqual({
+      previousPath: leaf,
+      path: canonical,
+    });
+    expect(view.pages.get(canonical)?.meta.cover).toEqual(oldCover);
+    expect(view.context().page?.meta.cover).toEqual(oldCover);
+    expect(view.context().metadataDrafts.get("cover")?.value).toEqual(newCover);
+    expect(view.context().writeError).not.toBeNull();
+    expect(
+      view.fieldInputs
+        .filter((input) => input.field === "cover")
+        .map((input) => input.filePath),
+    ).toEqual([canonical]);
+    // The app shell accepts the canonical handoff by changing props on the
+    // existing opening. Failed metadata is still owned by that same session.
+    await view.render("Plan", "Plan", canonical);
+    expect(view.context().metadataDrafts.get("cover")?.value).toEqual(newCover);
+    view.failField(false);
+    await act(async () => {
+      await view.context().retryWrites();
+      await turn();
+    });
+    expect(view.pages.get(canonical)?.meta.cover).toEqual(newCover);
+    expect(view.context().page?.meta.cover).toEqual(newCover);
+    const source = view.sourceInputs.at(-1);
+    expect(source).toMatchObject({
+      projectPath: view.spacePath,
+      spaceId: null,
+      targetPath: newCover.path,
+      kind: "asset",
+    });
+    expect(source).not.toHaveProperty("documentPath");
+    expect(
+      view.dom.window.document
+        .querySelector('img[src^="svode-content://"]')
+        ?.getAttribute("src"),
+    ).toBe(
+      `svode-content://localhost/cover-source-${view.sourceInputs.length}`,
+    );
+    expect(view.context().metadataDrafts.size).toBe(0);
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(1);
+    expect(
+      view.fieldInputs
+        .filter((input) => input.field === "cover")
+        .map((input) => input.filePath),
+    ).toEqual([canonical, canonical]);
+    removeBody();
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test("cover cancellation and definite import refusal do not change existing metadata", async () => {
+  const view = await harness({ target: "page" });
+  try {
+    const path = "Plan/README.md";
+    const oldCover = { type: "color", value: "green" } as const;
+    view.pages.set(path, {
+      path,
+      body: "Body",
+      meta: {
+        title: "Plan",
+        icon: null,
+        cover: oldCover,
+        created: "",
+        updated: "",
+        extra: {},
+      },
+    });
+    await view.render("Plan");
+    view.selectCover(null);
+    await act(async () => {
+      await view.context().uploadCover();
+    });
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(0);
+    view.selectCover("/device/cover.png");
+    view.onCoverImport(async () => {
+      throw {
+        class: "operation",
+        evidence: { kind: "attachment_import_cancelled" },
+      };
+    });
+    await act(async () => {
+      await view.context().uploadCover();
+    });
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(1);
+    expect(
+      view.fieldInputs.filter((input) => input.field === "cover"),
+    ).toHaveLength(0);
+    expect(view.context().page?.meta.cover).toEqual(oldCover);
+    view.onCoverImport(async () => {
+      throw {
+        class: "operation",
+        evidence: { kind: "lfs_not_ready", reason: "lfs_tooling_unavailable" },
+      };
+    });
+    await act(async () => {
+      await view.context().uploadCover();
+    });
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(2);
+    expect(
+      view.fieldInputs.filter((input) => input.field === "cover"),
+    ).toHaveLength(0);
+    expect(view.context().page?.meta.cover).toEqual(oldCover);
+    expect(view.context().coverUploadBusy).toBe(false);
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test("a lost cover publication response checks the key before updating metadata", async () => {
+  const view = await harness({ target: "page" });
+  try {
+    const path = "Plan/README.md";
+    const key = { instanceId: "fixture-instance", key: "fixture-operation" };
+    view.pages.set(path, {
+      path,
+      body: "Body",
+      meta: {
+        title: "Plan",
+        icon: null,
+        cover: { type: "color", value: "green" },
+        created: "",
+        updated: "",
+        extra: {},
+      },
+    });
+    await view.render("Plan");
+    view.selectCover("/device/cover.png");
+    view.onCoverImport(async () => {
+      throw { class: "creation_outcome_unknown", key };
+    });
+    view.onCoverCheck(async (input) => {
+      expect(input).toMatchObject({ projectPath: view.spacePath, key });
+      return {
+        contentPath: path,
+        attachmentPath: "Plan/cover.png",
+        markdownUrl: "cover.png",
+        coverPath: "Plan/cover.png",
+        fileName: "cover.png",
+        mime: "image/png",
+        sizeBytes: 20,
+        changedPaths: ["Plan/cover.png"],
+      };
+    });
+    await act(async () => {
+      await view.context().uploadCover();
+      await turn();
+    });
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(1);
+    expect(
+      view.calls.filter((c) => c === "check_attachment_import"),
+    ).toHaveLength(1);
+    expect(
+      view.fieldInputs.filter((input) => input.field === "cover"),
+    ).toHaveLength(1);
+    expect(view.pages.get(path)?.meta.cover).toEqual({
+      type: "image",
+      path: "Plan/cover.png",
+      position: 50,
+    });
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test("an unresolved cover import gates the canonical owner through handoff and a reopened surface", async () => {
+  const view = await harness({ target: "page" });
+  const originalWarning = toast.warning;
+  let checkAgain: (() => void) | undefined;
+  toast.warning = ((
+    message: unknown,
+    data?: {
+      action?: {
+        label: string;
+        onClick: (event: { preventDefault(): void }) => void;
+      };
+    },
+  ) => {
+    if (String(message) === m.runtime_error_outcome_unknown() && data?.action)
+      checkAgain = () => data.action!.onClick({ preventDefault() {} });
+    return 1;
+  }) as typeof toast.warning;
+  try {
+    const leaf = "Plan.md",
+      canonical = "Plan/README.md";
+    const result = {
+      contentPath: canonical,
+      attachmentPath: "Plan/cover.png",
+      markdownUrl: "cover.png",
+      coverPath: "Plan/cover.png",
+      fileName: "cover.png",
+      mime: "image/png",
+      sizeBytes: 20,
+      changedPaths: [canonical, "Plan/cover.png"],
+    };
+    const original: Page = {
+      path: leaf,
+      body: "Body",
+      meta: {
+        title: "Plan",
+        icon: null,
+        cover: { type: "color", value: "green" },
+        created: "",
+        updated: "",
+        extra: {},
+      },
+    };
+    view.pages.set(leaf, original);
+    await view.render("Plan", "Plan", leaf);
+    view.selectCover("/device/cover.png");
+    view.onCoverImport(async () => {
+      view.pages.delete(leaf);
+      view.pages.set(canonical, { ...original, path: canonical });
+      throw {
+        class: "creation_outcome_unknown",
+        key: { instanceId: "test", key: "accepted" },
+      };
+    });
+    let serverReady = false;
+    view.onCoverCheck(async () => {
+      if (!serverReady) throw { class: "runtime_unavailable" };
+      return result;
+    });
+    await act(async () => {
+      await view.context().uploadCover();
+      await turn();
+    });
+    expect(checkAgain).toBeDefined();
+    expect(view.context().coverUploadBusy).toBe(true);
+    // The runtime's relocation report can precede the keyed response.
+    await act(async () => {
+      view.context().adoptPath(canonical);
+      await turn();
+    });
+    await view.render("Plan", "Plan", canonical);
+    expect(view.context().page?.path).toBe(canonical);
+    expect(view.context().coverUploadBusy).toBe(true);
+    await act(async () => {
+      await view.context().uploadCover();
+    });
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(1);
+    // A reopened renderer has the same logical owner but no old hook state.
+    await view.render("Plan", "reopened", canonical, "reopened");
+    expect(view.context().coverUploadBusy).toBe(true);
+    await act(async () => {
+      await view.context().uploadCover();
+    });
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(1);
+    serverReady = true;
+    await act(async () => {
+      checkAgain!();
+      await turn();
+      await turn();
+    });
+    // The old renderer no longer applies active state. The fake shell has
+    // no admitted original project, so it keeps a metadata-only retry.
+    expect(view.context().coverUploadBusy).toBe(false);
+    expect(
+      view.fieldInputs.filter((input) => input.field === "cover"),
+    ).toHaveLength(0);
+    expect(view.pages.get(canonical)?.meta.cover).toEqual(original.meta.cover);
+  } finally {
+    toast.warning = originalWarning;
+    await view.cleanup();
+  }
+});
+
+test("a title rename completed during cover preflight never opens a picker for the retired owner path", async () => {
+  const view = await harness({ target: "page", renameOnTitle: true });
+  try {
+    const path = "Plan/README.md";
+    view.pages.set(path, {
+      path,
+      body: "Body",
+      meta: { title: "Plan", icon: null, created: "", updated: "", extra: {} },
+    });
+    await view.render("Plan");
+    view.selectCover("/device/cover.png");
+    const release = deferred<void>();
+    view.delayFields(release.promise);
+    let title!: Promise<void>, upload!: Promise<void>;
+    await act(async () => {
+      title = view.context().updateTitle("Renamed");
+      await turn();
+      upload = view.context().uploadCover();
+      await turn();
+    });
+    expect(view.calls.filter((c) => c === "plugin:dialog|open")).toHaveLength(
+      0,
+    );
+    await act(async () => {
+      release.resolve();
+      await title;
+      await upload;
+      await turn();
+    });
+    expect(view.context().page?.path).toBe("Renamed/README.md");
+    expect(view.calls.filter((c) => c === "plugin:dialog|open")).toHaveLength(
+      0,
+    );
+    expect(
+      view.calls.filter((c) => c === "managed_attachment_import"),
+    ).toHaveLength(0);
+    expect(view.context().coverUploadBusy).toBe(false);
+  } finally {
+    await view.cleanup();
+  }
+});

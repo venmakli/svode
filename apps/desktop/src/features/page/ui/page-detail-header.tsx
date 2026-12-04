@@ -103,6 +103,10 @@ export function PageDetailHeader({
         onCoverChange={(value) =>
           void context.updateCover(value).catch(saveHeaderField("cover"))
         }
+        onUploadCover={
+          context.coverUploadAvailable ? context.uploadCover : undefined
+        }
+        coverUploading={context.coverUploadBusy}
         onBodyFocus={() => undefined}
         actions={actions}
         metadata={

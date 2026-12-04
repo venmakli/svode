@@ -69,6 +69,7 @@ impl IndexState {
 
     /// Resolve an absolute path into the owning `IndexKey` and rel-path.
     /// Caller must already know the project root.
+    #[cfg(test)]
     pub async fn resolve(
         &self,
         project: &Path,

@@ -69,10 +69,6 @@ impl Default for AppSettings {
 // The portable config model and its write rule are owned by `svode-core`.
 pub use svode_core::space_config::{AgentConfig, SpaceConfig, SpaceDefaults, Unreadable};
 
-// Assets configuration is owned by the storage policy in `svode-core`; the
-// Space config only embeds it.
-pub use svode_core::storage::config::AssetsStrategy;
-
 pub use svode_core::index::resolver::SpaceStatus;
 
 #[cfg(test)]

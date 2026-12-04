@@ -18,6 +18,8 @@ interface PageIdentityHeaderProps {
   onIconChange: (icon: string) => void;
   onDescriptionChange: (description: string) => void;
   onCoverChange: (cover: PageCover | null) => void;
+  onUploadCover?: () => Promise<void>;
+  coverUploading?: boolean;
   onBodyFocus: () => void;
   titleClassName?: string;
   titleReadOnly?: boolean;
@@ -45,6 +47,8 @@ export function PageIdentityHeader({
   onIconChange,
   onDescriptionChange,
   onCoverChange,
+  onUploadCover,
+  coverUploading,
   onBodyFocus,
   titleClassName,
   titleReadOnly,
@@ -105,10 +109,9 @@ export function PageIdentityHeader({
               {!readOnly && !hideCover ? (
                 <CoverPicker
                   cover={cover}
-                  projectPath={projectPath}
-                  spacePath={spacePath}
-                  pagePath={pagePath}
                   onCoverChange={onCoverChange}
+                  onUpload={onUploadCover}
+                  uploading={coverUploading}
                   iconOnly
                 />
               ) : null}

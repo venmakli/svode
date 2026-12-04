@@ -1,4 +1,3 @@
-pub mod assets;
 pub mod commands;
 pub mod lfs;
 

@@ -19,6 +19,8 @@ export function mockNativeIpc(
     const input = args as {
       request:
         | { type: "call"; operation: string; params: Record<string, unknown> }
+        | { type: "managed_attachment_import"; params: Record<string, unknown> }
+        | { type: "check_attachment_import"; projectPath: string; key: unknown }
         | { type: "connect_signals" }
         | { type: "set_signal_interest" };
       channel?: { onmessage: (signal: RuntimeSignal) => void };
@@ -29,6 +31,10 @@ export function mockNativeIpc(
       return 1;
     }
     if (input.request.type === "set_signal_interest") return null;
+    if (input.request.type === "managed_attachment_import")
+      return handler(input.request.type, input.request.params);
+    if (input.request.type === "check_attachment_import")
+      return handler(input.request.type, input.request);
     if (
       input.request.operation === "watch_space" ||
       input.request.operation === "unwatch_space"

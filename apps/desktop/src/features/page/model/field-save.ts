@@ -1,4 +1,5 @@
 import type { Page } from "./types";
+import { relocatedCover } from "./title-outcome";
 
 export const PAGE_FIELD_TEXT_SAVE_DELAY_MS = 500;
 
@@ -75,7 +76,14 @@ export function mergeSavedPageField(
   };
 
   if (field === "title") {
-    return { ...current, meta: { ...nextMeta, title: saved.meta.title } };
+    return {
+      ...current,
+      meta: {
+        ...nextMeta,
+        title: saved.meta.title,
+        cover: relocatedCover(current, saved),
+      },
+    };
   }
   if (field === "icon") {
     return { ...current, meta: { ...nextMeta, icon: saved.meta.icon } };

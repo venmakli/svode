@@ -34,3 +34,42 @@ test("title outcome changes identity without replacing live body and metadata", 
   expect(result.meta.extra).toEqual({ status: "draft" });
   expect(result.body).toBe(current.body);
 });
+
+test("a folder title outcome adopts the relocated cover, preserving newer metadata", () => {
+  const current: Page = {
+    path: "Plan/README.md",
+    body: "Live body",
+    meta: {
+      title: "Plan",
+      icon: null,
+      created: "",
+      updated: "",
+      extra: {},
+      cover: { type: "image", path: "Plan/cover.png", position: 73 },
+    },
+  };
+  const saved: Page = {
+    ...current,
+    path: "Roadmap/README.md",
+    meta: {
+      ...current.meta,
+      title: "Roadmap",
+      cover: { type: "image", path: "Roadmap/cover.png", position: 50 },
+    },
+  };
+  expect(applyPageTitleOutcome(current, saved).meta.cover).toEqual({
+    type: "image",
+    path: "Roadmap/cover.png",
+    position: 73,
+  });
+  const changed: Page = {
+    ...current,
+    meta: {
+      ...current.meta,
+      cover: { type: "image", path: "Plan/another.png" },
+    },
+  };
+  expect(applyPageTitleOutcome(changed, saved).meta.cover).toEqual(
+    changed.meta.cover,
+  );
+});

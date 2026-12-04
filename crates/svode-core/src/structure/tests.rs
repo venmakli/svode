@@ -2993,3 +2993,148 @@ async fn df_380_renames_into_names_with_spaces_keep_a_threshold_attachment_in_lf
         );
     }
 }
+
+#[tokio::test]
+async fn move_cover_owner_updates_collection_index_and_rolls_back_as_one_tree() {
+    use crate::page::Cover;
+    use crate::page::store;
+    for failure in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let space = root.to_str().unwrap();
+        crate::page::test_support::scaffold_space(root, "Root");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("Archive")).unwrap();
+        write_tree(
+            root,
+            &[
+                ("Tasks/schema.yaml", "columns: []\n"),
+                (
+                    "Tasks/README.md",
+                    "---\ntitle: Tasks\ncover:\n  type: image\n  path: Tasks/cover.png\n---\n",
+                ),
+                (
+                    "Tasks/Item/README.md",
+                    "---\r\ntitle: Item\r\nicon: null\r\ndescription: null\r\ncover:\r\n  type: image\r\n  path: Tasks/Item/photo.png\r\n  position: 75\r\n  future_key: preserve\r\n---\r\n\r\nItem body\r\n",
+                ),
+                (
+                    "Tasks/Legacy.md",
+                    "---\ntitle: Legacy\ncover:\n  type: image\n  path: .assets/old.png\n---\n",
+                ),
+                (
+                    "Tasks/Extra.MD",
+                    "---\ntitle: Extra\ncover:\n  type: image\n  path: Tasks/cover.png\n---\n",
+                ),
+                ("Tasks/cover.png", "cover"),
+                ("Tasks/Item/photo.png", "image"),
+                (".assets/old.png", "legacy"),
+            ],
+        );
+        let state = IndexRuntimeState::default();
+        let pool = state
+            .get_or_create(&IndexKey::Root(root.to_path_buf()))
+            .await
+            .unwrap();
+        crate::index::reindex::full_reindex(None::<&SystemGitDateExecutor>, &pool, root, &[])
+            .await
+            .unwrap();
+        let before = source_snapshot(root);
+        if failure {
+            crate::page::write::inject_failure(Some("move_sources"), None);
+        }
+        let result =
+            super::move_page(space, "Tasks", "Archive", Some(space), runtime(&state)).await;
+        crate::page::write::inject_failure(None, None);
+        if failure {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected move_sources failure")
+            );
+            assert_eq!(source_snapshot(root), before);
+            assert!(!root.join("Archive/Tasks").exists());
+            continue;
+        }
+        result.unwrap();
+        assert!(!root.join("Tasks").exists());
+        for (path, cover) in [
+            ("Archive/Tasks/README.md", "Archive/Tasks/cover.png"),
+            (
+                "Archive/Tasks/Item/README.md",
+                "Archive/Tasks/Item/photo.png",
+            ),
+            ("Archive/Tasks/Legacy.md", ".assets/old.png"),
+            ("Archive/Tasks/Extra.MD", "Archive/Tasks/cover.png"),
+        ] {
+            let page = store::read(space, path).unwrap();
+            assert!(
+                matches!(page.meta.cover, Some(Cover::Image {path: ref actual,..}) if actual == cover)
+            );
+            assert!(root.join(cover).is_file());
+        }
+        let item = store::read(space, "Archive/Tasks/Item/README.md").unwrap();
+        assert_eq!(item.body, "\r\nItem body\r\n");
+        let source = fs::read_to_string(root.join("Archive/Tasks/Item/README.md")).unwrap();
+        assert!(source.contains("icon: null\r\n"));
+        assert!(source.contains("description: null\r\n"));
+        assert!(source.contains("future_key: preserve\r\n"));
+
+        for reindex in [false, true] {
+            if reindex {
+                crate::index::reindex::full_reindex(
+                    None::<&SystemGitDateExecutor>,
+                    &pool,
+                    root,
+                    &[],
+                )
+                .await
+                .unwrap();
+            }
+            let cover: String = sqlx::query_scalar("SELECT cover FROM pages WHERE file_path = ?")
+                .bind("Archive/Tasks/Item/README.md")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let cover: Cover = serde_json::from_str(&cover).unwrap();
+            assert!(
+                matches!(cover, Cover::Image {path,position:Some(75)} if path == "Archive/Tasks/Item/photo.png")
+            );
+            assert!(
+                !indexed_paths(&pool)
+                    .await
+                    .contains(&"Tasks/Item/README.md".into())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn moving_a_plain_tree_rolls_back_uppercase_cover_source_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    crate::page::test_support::scaffold_space(root, "Root");
+    fs::create_dir_all(root.join("Archive")).unwrap();
+    write_tree(
+        root,
+        &[
+            (
+                "Folder/Sub.MD",
+                "---\ntitle: Sub\ncover:\n  type: image\n  path: Folder/photo.png\n---\n",
+            ),
+            ("Folder/photo.png", "image"),
+        ],
+    );
+    let state = IndexRuntimeState::default();
+    let space = root.to_str().unwrap();
+    let before = fs::read(root.join("Folder/Sub.MD")).unwrap();
+    crate::page::write::inject_failure(Some("move_sources"), None);
+    let error = super::move_page(space, "Folder", "Archive", Some(space), runtime(&state))
+        .await
+        .unwrap_err();
+    crate::page::write::inject_failure(None, None);
+    assert!(error.to_string().contains("injected move_sources failure"));
+    assert_eq!(fs::read(root.join("Folder/Sub.MD")).unwrap(), before);
+    assert_eq!(fs::read(root.join("Folder/photo.png")).unwrap(), b"image");
+    assert!(!root.join("Archive/Folder").exists());
+}

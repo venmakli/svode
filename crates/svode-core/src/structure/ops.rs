@@ -283,6 +283,12 @@ pub(crate) async fn rebase_project_source_tree_after_move<E: GitDateExecutor>(
             &old_root_abs,
             &new_root_abs,
         );
+        let rebased = crate::page::frontmatter::rebase_cover_in_moved_tree(
+            &rebased,
+            root,
+            &old_root_abs,
+            &new_root_abs,
+        )?;
         if rebased != content {
             fs::write(&new_abs, rebased)?;
             modified.push(ModifiedLinkSource {
@@ -374,6 +380,12 @@ pub(crate) fn rebase_legacy_source_tree_after_move(
             &old_root_abs,
             &new_root_abs,
         );
+        let updated = crate::page::frontmatter::rebase_cover_in_moved_tree(
+            &updated,
+            root,
+            &old_root_abs,
+            &new_root_abs,
+        )?;
         if updated != content {
             fs::write(&new_abs, updated)?;
         }
@@ -1769,7 +1781,9 @@ fn moved_tree_sources(path: &Path) -> Result<Vec<PathBuf>, PageError> {
             if kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_file()
-                && (path.extension().is_some_and(|extension| extension == "md")
+                && (path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
                     || child.file_name() == "schema.yaml")
             {
                 files.push(path);
@@ -2060,7 +2074,10 @@ async fn apply_move<E: GitDateExecutor>(
         .remove(Path::new(space))
         .unwrap_or_default()
         .iter()
-        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        })
         .map(|path| rel_changed_path(space, path))
         .collect::<Vec<_>>();
     modified_paths.sort();
@@ -2209,7 +2226,10 @@ pub(crate) async fn republish_after_rollback<E: GitDateExecutor>(
         .into_iter()
         .filter(|(owner, _)| owner != Path::new(space))
         .flat_map(|(_, paths)| paths)
-        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        })
         .collect::<Vec<_>>();
     if !others.is_empty() {
         update::publish_paths_or_repair(

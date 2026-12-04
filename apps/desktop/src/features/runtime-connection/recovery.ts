@@ -20,6 +20,8 @@ export async function confirmRuntimeCreation<T>(
     confirmed: string;
     refused(error: unknown): string;
     afterLateConfirmation?(value: T): Promise<void>;
+    /** Releases the originating action only after its late outcome is known. */
+    onLateSettled?(): void;
   },
 ): Promise<T> {
   try {
@@ -50,9 +52,11 @@ export async function confirmRuntimeCreation<T>(
     const checkAgain = async () => {
       if (checking) return;
       checking = true;
+      let settled = false;
       toast.loading(copy.checking, { id: notice });
       try {
         const value = await error.check<T>();
+        settled = true;
         try {
           await copy.afterLateConfirmation?.(value);
         } catch (continuationError) {
@@ -75,14 +79,17 @@ export async function confirmRuntimeCreation<T>(
           issue instanceof RuntimeCopySupersededError ||
           issue instanceof RuntimeCreationUnconfirmed
         ) {
+          settled = true;
           toast.dismiss(notice);
         } else if (isDefiniteRefusal(issue)) {
+          settled = true;
           toast.error(copy.refused(issue), { id: notice });
         } else {
           showUnknown();
         }
       } finally {
         checking = false;
+        if (settled) copy.onLateSettled?.();
       }
     };
     const showUnknown = () => {

@@ -16,7 +16,6 @@ import { cn } from "@/shared/lib/utils";
 import type { CoverColorName, PageCover } from "../model/types";
 import * as m from "@/paraglide/messages.js";
 import { useAssetSourceUrl } from "@/features/media";
-import { useCoverUpload } from "../hooks/use-cover-upload";
 
 const COVER_COLORS: { name: CoverColorName; label: string }[] = [
   { name: "neutral", label: "Neutral" },
@@ -58,9 +57,11 @@ interface CoverBannerProps {
 
 interface CoverPickerProps extends Pick<
   CoverBannerProps,
-  "cover" | "projectPath" | "spacePath" | "pagePath" | "onCoverChange"
+  "cover" | "onCoverChange"
 > {
   iconOnly?: boolean;
+  onUpload?: () => Promise<void>;
+  uploading?: boolean;
 }
 
 function clampPosition(value: number): number {
@@ -73,19 +74,11 @@ function colorStyle(name: CoverColorName) {
 
 export function CoverPicker({
   cover,
-  projectPath,
-  spacePath,
-  pagePath,
   onCoverChange,
+  onUpload,
+  uploading = false,
   iconOnly = false,
 }: CoverPickerProps) {
-  const uploadImageCover = useCoverUpload({
-    projectPath,
-    spacePath,
-    pagePath,
-    onCoverChange,
-  });
-
   const label = cover ? m.editor_change_cover() : m.editor_add_cover();
 
   return (
@@ -95,6 +88,7 @@ export function CoverPicker({
           type="button"
           variant={cover ? "secondary" : "ghost"}
           size={iconOnly ? "icon-sm" : "sm"}
+          disabled={uploading}
         >
           <ImagePlus
             data-icon={iconOnly ? undefined : "inline-start"}
@@ -135,7 +129,10 @@ export function CoverPicker({
           })}
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => void uploadImageCover()}>
+        <DropdownMenuItem
+          disabled={!onUpload || uploading}
+          onSelect={() => void onUpload?.()}
+        >
           <Upload data-icon="inline-start" />
           {m.editor_upload_cover_image()}
         </DropdownMenuItem>

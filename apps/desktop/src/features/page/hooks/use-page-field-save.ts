@@ -43,6 +43,7 @@ export interface PageFieldSaveController {
     options?: SavePageFieldOptions,
   ) => Promise<Page | null>;
   flush: () => Promise<void>;
+  currentPath: (path: string) => string;
   /** Drops pending saves and ignores results of saves still in flight. */
   discard: () => Promise<void>;
 }
@@ -350,8 +351,12 @@ export function usePageFieldSave({
     ],
   );
 
+  const currentPath = useCallback(
+    (path: string) => resolvePageFieldSavePath(pathAliasesRef.current, path),
+    [],
+  );
   return useMemo(
-    () => ({ discard, flush, save: saveField }),
-    [discard, flush, saveField],
+    () => ({ discard, flush, save: saveField, currentPath }),
+    [discard, flush, saveField, currentPath],
   );
 }
