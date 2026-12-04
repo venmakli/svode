@@ -45,6 +45,7 @@ struct Fixture {
     signals: SignalSubscriptions,
     progressed: Arc<AtomicUsize>,
     source_dropped: Arc<AtomicUsize>,
+    cancel_source: Arc<Notify>,
     finished_file: Arc<AtomicBool>,
     read_snapshot: Notify,
     return_snapshot: Notify,
@@ -74,6 +75,7 @@ impl Fixture {
             signals: SignalSubscriptions::default(),
             progressed: Arc::default(),
             source_dropped: Arc::default(),
+            cancel_source: Arc::default(),
             finished_file: Arc::default(),
             read_snapshot: Notify::new(),
             return_snapshot: Notify::new(),
@@ -884,11 +886,11 @@ impl ChannelStreamProvider for Fixture {
             match query {
                 StreamQuery::Bytes { object } => {
                     let length = match object.as_str() {
-                        "file" | "paced-file" => FILE_LEN,
+                        "file" | "paced-file" | "cancelled-file" => FILE_LEN,
                         "short" => 4096,
                         _ => return Err(RuntimeError::AddressDenied),
                     };
-                    Ok(StreamSource::bytes(
+                    let source = StreamSource::bytes(
                         FileFixture {
                             offset: 0,
                             length,
@@ -898,7 +900,16 @@ impl ChannelStreamProvider for Fixture {
                                 .then(|| Box::pin(sleep(Duration::ZERO))),
                         },
                         Some(length as u64),
-                    ))
+                    );
+                    if object == "cancelled-file" {
+                        let cancellation = self.cancel_source.clone();
+                        Ok(source.with_cancellation(async move {
+                            cancellation.notified().await;
+                            StreamEnd::Cancelled
+                        }))
+                    } else {
+                        Ok(source)
+                    }
                 }
                 StreamQuery::Positioned { object, after } => match object.as_str() {
                     "activity" => {
@@ -1330,6 +1341,41 @@ async fn cancel_reports_the_request_outcome_and_retires_stream_and_interest_owne
         Ok(()) | Err(ChannelError::Frame(FrameError::Truncated))
     ));
     assert_eq!(fixture.signals.connection_count(), 0);
+}
+
+#[tokio::test]
+async fn source_cancel_releases_reader_without_first_byte_credit() {
+    let fixture = Fixture::new();
+    let connection = fixture.runtime.embedded_connection();
+    let (server, io) = duplex(211);
+    let (served, ()) = tokio::join!(fixture.serve(server, &connection), async {
+        let client = ChannelClient::connect(io, hello(SUPPORTED_GENERATIONS))
+            .await
+            .unwrap();
+        let address = fixture.target("served");
+        let mut stream = client
+            .open_bytes(address.clone(), ATTACHMENTS, "cancelled-file".into())
+            .await
+            .unwrap();
+        fixture.cancel_source.notify_one();
+        // No read has granted the sender credit. The reader itself must be
+        // dropped now, not after a future read or after disconnect.
+        wait_until(|| fixture.source_dropped.load(Ordering::Relaxed) == 1).await;
+        assert_eq!(fixture.progressed.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            stream.read().await,
+            Err(ChannelError::StreamClosed(StreamEnd::Cancelled))
+        ));
+        drop(stream);
+        assert_eq!(
+            short_call(&client, &address, "still-connected")
+                .await
+                .unwrap()["generation"],
+            "still-connected"
+        );
+        client.close().await.unwrap();
+    });
+    served.unwrap();
 }
 
 #[tokio::test]
