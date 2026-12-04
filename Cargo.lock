@@ -5360,6 +5360,8 @@ dependencies = [
  "notify",
  "portable-pty",
  "regex",
+ "reqwest",
+ "same-file",
  "serde",
  "serde_json",
  "serde_norway",

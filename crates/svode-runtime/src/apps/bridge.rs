@@ -7,7 +7,6 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use serde::Serialize;
 use svode_core::apps::manifest::AppProcessRuntime;
 use svode_tools::host::{
     AppControlOutcome, AppMissingVariable, AppProcessAction as AgentAction,
@@ -15,31 +14,21 @@ use svode_tools::host::{
 };
 use tokio::time::{Instant, sleep};
 
-use super::AppProcessState;
-use super::launch::{LaunchOutcome, LaunchRequest, VariablesBlock, launch};
-use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
-use crate::AppError;
-use svode_runtime::apps::{AppProcessLogs, AppProcessPhase};
-use svode_runtime::variables::catalog::AppEnvironment;
-
-/// Event of a process change made through the bridge; the open App surface
-/// of `ownerDirectory` inspects its App again.
-pub(crate) const APP_PROCESS_CHANGED_EVENT: &str = "app-process:changed";
+use super::launch::{LaunchAuthority, LaunchOutcome, LaunchRequest, VariablesBlock, launch};
+use super::process::AppProcessState;
+use super::process::{AppProcessAction, AppProcessSnapshot};
+use crate::apps::{AppProcessLogs, AppProcessPhase};
+use crate::error::AppError;
+use crate::variables::catalog::AppEnvironment;
 
 /// Upper bound of waiting for a launch to settle before `control_app`
 /// returns the launching state; below the default tool timeout of clients.
-pub(crate) const CONTROL_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const CONTROL_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SETTLE_POLL: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppProcessChanged {
-    pub owner_directory: String,
-}
-
 /// Current process state of the App, read without launching it.
-pub(crate) async fn status(state: &AppProcessState, target: &AppProcessTarget) -> AppProcessReport {
+pub async fn status(state: &AppProcessState, target: &AppProcessTarget) -> AppProcessReport {
     let snapshot =
         state.inspect_existing(&target.project_path, &target.owner_path, &target.runtime);
     report(state, &target.runtime.url, snapshot).await
@@ -48,9 +37,10 @@ pub(crate) async fn status(state: &AppProcessState, target: &AppProcessTarget) -
 /// Applies `action` like the App surface does and waits up to `settle` for
 /// a launch to leave its launching phases. `resolve_environment` runs only
 /// when the action launches; `changed` runs once the process state changed.
-pub(crate) async fn control<Resolve, Resolved>(
+pub async fn control<Resolve, Resolved>(
     state: &AppProcessState,
     target: AppProcessTarget,
+    authority: LaunchAuthority,
     action: AgentAction,
     resolve_environment: Resolve,
     settle: Duration,
@@ -69,7 +59,7 @@ where
     let url = runtime.url.clone();
     let request = match action {
         AgentAction::Stop => {
-            let snapshot = state.stop_managed(&project_path, &owner_path);
+            let snapshot = authority.stop(state, &runtime)?;
             if matches!(snapshot, Some(AppProcessSnapshot::Stopped { .. })) {
                 changed();
             }
@@ -94,12 +84,11 @@ where
     let environment = resolve_environment(&runtime).await?;
     let outcome = launch(
         state,
-        &project_path,
-        &owner_path,
+        authority,
         runtime.clone(),
         environment,
         LaunchRequest::Control(request),
-    );
+    )?;
     changed();
     Ok(match outcome {
         LaunchOutcome::Blocked(VariablesBlock::Missing(missing)) => {
@@ -202,7 +191,7 @@ mod tests {
     use svode_core::apps::manifest::AppCommandRecipe;
 
     use super::*;
-    use svode_runtime::apps::MissingAppVariable;
+    use crate::apps::MissingAppVariable;
 
     const SETTLE: Duration = Duration::from_secs(10);
 
@@ -310,6 +299,10 @@ mod tests {
         let outcome = control(
             state,
             target.clone(),
+            LaunchAuthority::Fixture {
+                project: target.project_path.clone(),
+                owner: target.owner_path.clone(),
+            },
             action,
             ready_environment(calls),
             SETTLE,
@@ -359,6 +352,10 @@ mod tests {
         let outcome = control(
             &state,
             target.clone(),
+            LaunchAuthority::Fixture {
+                project: target.project_path.clone(),
+                owner: target.owner_path.clone(),
+            },
             AgentAction::Start,
             untouched_environment,
             SETTLE,
@@ -486,6 +483,10 @@ mod tests {
         let outcome = control(
             &state,
             target.clone(),
+            LaunchAuthority::Fixture {
+                project: target.project_path.clone(),
+                owner: target.owner_path.clone(),
+            },
             AgentAction::Restart,
             |_| {
                 std::future::ready(Ok(AppEnvironment::Missing(vec![MissingAppVariable {

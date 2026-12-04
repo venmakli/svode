@@ -594,6 +594,9 @@ pub enum AppError {
     #[error("Path not accessible: {0}")]
     PathNotAccessible(String),
 
+    #[error("App process requires an open project or its retained App owner")]
+    AppProjectNotOpen,
+
     #[error("The project still has live work")]
     ProjectLiveWork {
         work: Vec<crate::lifecycle::ActiveWork>,
@@ -785,6 +788,7 @@ impl AppError {
             AppError::Watcher(_) => "watcher",
             AppError::SpaceNotFound(_) => "space_not_found",
             AppError::PathNotAccessible(_) => "path_not_accessible",
+            AppError::AppProjectNotOpen => "app_project_not_open",
             AppError::ProjectLiveWork { .. } => "project_live_work",
             AppError::ProjectAlreadyExists(_) => "project_already_exists",
             AppError::ProjectNested { .. } => "project_nested",

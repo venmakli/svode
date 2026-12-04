@@ -5,20 +5,24 @@ use serde::Deserialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
-use super::launch::{
-    LaunchOutcome, LaunchRequest, VariablesBlock, launch, resolve_runtime_environment,
-};
-use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
-use super::{AppProcessState, AppSourceState};
+use super::AppSourceState;
+use super::launch::resolve_runtime_environment;
 use crate::AppError;
+use crate::project_runtime::ProjectRuntimeState;
 use crate::runtime::LocalRuntime;
 use crate::space::app_variables::publish_variables_changed;
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::{
-    APP_MANIFEST_NAME, AppManifestDiagnostic, AppProcessRuntime, AppRuntimeType, ResolvedAppOwner,
-    ValidatedRuntime, read_and_validate_manifest, resolve_app_owner,
+    APP_MANIFEST_NAME, AppManifestDiagnostic, AppProcessRuntime, AppRuntimeType, ValidatedRuntime,
+    read_and_validate_manifest, resolve_app_owner,
 };
 use svode_core::system_path;
+use svode_runtime::apps::launch::{
+    LaunchAuthority, LaunchOutcome, LaunchRequest, VariablesBlock, launch,
+};
+use svode_runtime::apps::process::{
+    AppProcessAction, AppProcessAdmission, AppProcessSnapshot, AppProcessState,
+};
 use svode_runtime::apps::{
     AppManifestInspection, AppOperations, AppProcessDetails, AppProcessLogs,
 };
@@ -45,18 +49,19 @@ impl AppOperations for LocalRuntime<'_> {
         let app = self.app;
         let settings_state = app.state::<AppSettingsState>();
         let source_state = app.state::<AppSourceState>();
-        let process_state = app.state::<AppProcessState>();
+        let projects = app.state::<ProjectRuntimeState>();
+        let process_state = projects.runtime().apps();
         let owner = resolve_app_owner(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
         let owner_directory = system_path::user_facing_path(&owner.owner_path);
         let Some(manifest) = read_and_validate_manifest(&owner.owner_path)? else {
-            process_state.remove_owner(&owner.project_path, &owner.owner_path);
+            process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
             clear_variable_usage(app, &settings_state, &owner.owner_path).await;
             return Ok(AppManifestInspection::Missing { owner_directory });
         };
         let runtime = match manifest {
             Ok(runtime) => runtime,
             Err(diagnostics) => {
-                process_state.remove_owner(&owner.project_path, &owner.owner_path);
+                process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
                 clear_variable_usage(app, &settings_state, &owner.owner_path).await;
                 return Ok(AppManifestInspection::Invalid {
                     owner_directory,
@@ -67,7 +72,7 @@ impl AppOperations for LocalRuntime<'_> {
 
         match runtime {
             ValidatedRuntime::Url { url } => {
-                process_state.remove_owner(&owner.project_path, &owner.owner_path);
+                process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
                 clear_variable_usage(app, &settings_state, &owner.owner_path).await;
                 Ok(AppManifestInspection::Ready {
                     owner_directory,
@@ -78,6 +83,17 @@ impl AppOperations for LocalRuntime<'_> {
                 })
             }
             ValidatedRuntime::Process(runtime) => {
+                let admission = projects
+                    .runtime()
+                    .admit_app_process(
+                        &owner.project_path,
+                        space_id.as_deref(),
+                        &owner.owner_path,
+                        || crate::app_windows::is_project_window_open(app, &owner.project_path),
+                        None,
+                        super::process_notifier(app),
+                    )
+                    .await?;
                 if let Some(snapshot) =
                     process_state.inspect_existing(&owner.project_path, &owner.owner_path, &runtime)
                 {
@@ -91,17 +107,17 @@ impl AppOperations for LocalRuntime<'_> {
                     &runtime,
                 )
                 .await?;
-                Ok(launch_inspection(
-                    &process_state,
-                    &owner,
+                launch_inspection(
+                    process_state,
+                    admission,
                     owner_directory,
                     runtime,
                     environment,
                     LaunchRequest::InspectOrLaunch,
-                ))
+                )
             }
             ValidatedRuntime::Static { public_root, entry } => {
-                process_state.remove_owner(&owner.project_path, &owner.owner_path);
+                process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
                 clear_variable_usage(app, &settings_state, &owner.owner_path).await;
                 let declared_root = owner.owner_path.join(&public_root);
                 let root_metadata = fs::symlink_metadata(&declared_root);
@@ -176,18 +192,33 @@ impl AppOperations for LocalRuntime<'_> {
 #[tauri::command]
 pub(crate) async fn app_process_control(
     app: AppHandle,
-    process_state: State<'_, AppProcessState>,
     project_path: String,
     space_id: Option<String>,
     owner_path: String,
     action: AppProcessControlAction,
 ) -> Result<AppManifestInspection, AppError> {
+    crate::project_runtime::require_embedded_project(&app, Path::new(&project_path))?;
     let owner = resolve_app_owner(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
     let owner_directory = system_path::user_facing_path(&owner.owner_path);
 
+    let projects = app.state::<ProjectRuntimeState>();
+    let process_state = projects.runtime().apps();
+    let admission = projects
+        .runtime()
+        .admit_app_process(
+            &owner.project_path,
+            space_id.as_deref(),
+            &owner.owner_path,
+            || crate::app_windows::is_project_window_open(&app, &owner.project_path),
+            None,
+            super::process_notifier(&app),
+        )
+        .await?;
+    let runtime = current_process_runtime(&owner.owner_path)?;
+
     if matches!(action, AppProcessControlAction::Stop) {
         let snapshot = process_state
-            .stop_managed(&owner.project_path, &owner.owner_path)
+            .stop_admitted(&admission, &runtime)?
             .ok_or_else(|| AppError::General("App process is not running".to_string()))?;
         let url = match &snapshot {
             AppProcessSnapshot::Launching { .. } => unreachable!("stopped snapshot is terminal"),
@@ -198,7 +229,6 @@ pub(crate) async fn app_process_control(
         return Ok(process_inspection(owner_directory, url, snapshot));
     }
 
-    let runtime = current_process_runtime(&owner.owner_path)?;
     let environment = resolve_runtime_environment(
         &app,
         &owner.project_path,
@@ -213,40 +243,41 @@ pub(crate) async fn app_process_control(
         AppProcessControlAction::RerunSetup => AppProcessAction::RerunSetup,
         AppProcessControlAction::Stop => unreachable!(),
     };
-    Ok(launch_inspection(
-        &process_state,
-        &owner,
+    launch_inspection(
+        process_state,
+        admission,
         owner_directory,
         runtime,
         environment,
         LaunchRequest::Control(action),
-    ))
+    )
 }
 
 /// Surface inspection of a launch with the shared launch steps.
 fn launch_inspection(
     process_state: &AppProcessState,
-    owner: &ResolvedAppOwner,
+    admission: AppProcessAdmission,
     owner_directory: String,
     runtime: AppProcessRuntime,
     environment: AppEnvironment,
     request: LaunchRequest,
-) -> AppManifestInspection {
+) -> Result<AppManifestInspection, AppError> {
     let url = runtime.url.clone();
     let has_setup = runtime.setup.is_some();
-    match launch(
-        process_state,
-        &owner.project_path,
-        &owner.owner_path,
-        runtime,
-        environment,
-        request,
-    ) {
-        LaunchOutcome::Process(snapshot) => process_inspection(owner_directory, url, snapshot),
-        LaunchOutcome::Blocked(blocked) => {
-            blocked_inspection(owner_directory, url, has_setup, blocked)
-        }
-    }
+    Ok(
+        match launch(
+            process_state,
+            LaunchAuthority::Admitted(admission),
+            runtime,
+            environment,
+            request,
+        )? {
+            LaunchOutcome::Process(snapshot) => process_inspection(owner_directory, url, snapshot),
+            LaunchOutcome::Blocked(blocked) => {
+                blocked_inspection(owner_directory, url, has_setup, blocked)
+            }
+        },
+    )
 }
 
 fn current_process_runtime(owner_path: &Path) -> Result<AppProcessRuntime, AppError> {
@@ -424,10 +455,10 @@ pub(crate) fn app_open_browser(app: AppHandle, url: String) -> Result<(), AppErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::launch::apply_environment;
     use std::collections::BTreeMap;
     use svode_core::apps::manifest::AppCommandRecipe;
     use svode_core::variables::{Error, Failure, SourceOwner};
+    use svode_runtime::apps::launch::apply_environment;
 
     fn runtime() -> AppProcessRuntime {
         AppProcessRuntime {

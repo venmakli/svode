@@ -179,6 +179,30 @@ impl ProcessTree {
         }
     }
 
+    /// Non-blocking counterpart of `wait` for owners which poll process
+    /// readiness. On Unix keep the root waitable until its group is killed,
+    /// so a reused pid cannot be signalled.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        {
+            if let Some(pid) = self.child.id() {
+                if !unix::has_exited(pid) {
+                    return Ok(None);
+                }
+                self.kill_descendants();
+            }
+            self.child.try_wait()
+        }
+        #[cfg(windows)]
+        {
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                self.kill_descendants();
+            }
+            Ok(status)
+        }
+    }
+
     /// Kills every process of the tree and waits for the root.
     pub async fn kill(mut self) {
         self.kill_descendants();
@@ -245,7 +269,7 @@ mod unix {
 
     /// Whether child `pid` has exited, leaving it a zombie to be collected.
     /// A pid that is no longer a child was collected already.
-    fn has_exited(pid: u32) -> bool {
+    pub(super) fn has_exited(pid: u32) -> bool {
         loop {
             // SAFETY: a zeroed `siginfo_t` is valid, and `waitid` only writes
             // it; `WNOWAIT` leaves the child waitable.
@@ -652,6 +676,26 @@ mod tests {
         for pid in descendants {
             assert!(ends(pid).await, "process {pid} of the tree still runs");
         }
+    }
+
+    #[tokio::test]
+    async fn polling_an_exited_root_reaps_it_and_ends_its_descendants() {
+        let (mut tree, descendants) = exited_root_with_descendant().await;
+        let root = tree.child().id().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = tree.try_wait().unwrap() {
+                break status;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "root did not exit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(status.success());
+        assert!(!exists(root));
+        for pid in descendants {
+            assert!(ends(pid).await, "descendant still runs");
+        }
+        assert!(tree.try_wait().unwrap().unwrap().success());
     }
 
     #[tokio::test]

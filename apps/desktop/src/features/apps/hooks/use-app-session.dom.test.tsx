@@ -37,7 +37,10 @@ mock.module("../api/app-api", () => ({
       inspections.push({ owner, resolve });
     }),
   listenAppManifestChanges: () => Promise.resolve(() => undefined),
-  listenAppProcessChanges: (onChange: (ownerDirectory: string) => void) => {
+  listenAppProcessChanges: (
+    _projectPath: string,
+    onChange: (ownerDirectory: string) => void,
+  ) => {
     processListeners.add(onChange);
     return Promise.resolve(() => processListeners.delete(onChange));
   },

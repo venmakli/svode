@@ -675,7 +675,6 @@ impl svode_runtime::project_removal::ProjectRemovalOperations for LocalRuntime<'
         }
         let app = self.app.clone();
         let project_runtime = self.app.state::<ProjectRuntimeState>();
-        let app_process_state = self.app.state::<crate::apps::AppProcessState>();
         let config_dir = app
             .path()
             .app_config_dir()
@@ -707,7 +706,6 @@ impl svode_runtime::project_removal::ProjectRemovalOperations for LocalRuntime<'
             None
         };
         if let Some(sp_ref) = project_ref {
-            app_process_state.stop_project(Path::new(&sp_ref.path));
             project_runtime
                 .close_project(&app, Path::new(&sp_ref.path))
                 .await;

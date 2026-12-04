@@ -36,6 +36,7 @@ const PROCESS_APP: &str = "runtime:\n  type: process\n  setup:\n    argv: [bun, 
 /// and answers with the configured outcome.
 struct FakeApps {
     open: bool,
+    retained: Option<(PathBuf, PathBuf)>,
     report: AppProcessReport,
     outcome: Mutex<Option<AppControlOutcome>>,
     statuses: Mutex<Vec<AppProcessTarget>>,
@@ -46,6 +47,7 @@ impl FakeApps {
     fn new(open: bool) -> Self {
         Self {
             open,
+            retained: None,
             report: report(AppProcessPhase::Ready, None),
             outcome: Mutex::new(None),
             statuses: Mutex::new(Vec::new()),
@@ -85,6 +87,18 @@ impl AppProcessHost for FakeApps {
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         let open = self.open;
         Box::pin(async move { open })
+    }
+
+    fn retained_app<'a>(
+        &'a self,
+        project: &'a Path,
+        owner: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.retained
+                .as_ref()
+                .is_some_and(|(p, o)| p == project && o == owner)
+        })
     }
 
     fn status(
@@ -463,6 +477,62 @@ async fn a_project_without_a_window_has_no_app_processes() {
         );
     }
     assert_eq!(host.apps().calls(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_closed_project_admits_only_its_exact_retained_app() {
+    let fixture = fixture();
+    let mut apps = FakeApps::new(false);
+    apps.retained = Some((fixture.project.clone(), fixture.project.join("apps/dev")));
+    let host = Host::new(Some(apps));
+
+    let status = call(
+        &host,
+        &fixture,
+        "get_app_status",
+        json!({ "ownerPath": "apps/dev" }),
+    )
+    .await;
+    assert!(!status.is_error);
+    let control = call(
+        &host,
+        &fixture,
+        "control_app",
+        json!({ "ownerPath": "apps/dev", "action": "stop" }),
+    )
+    .await;
+    assert!(!control.is_error);
+    assert_eq!(host.apps().calls(), (1, 1));
+    for owner in [".", "apps/site", "apps/broken", "apps/unknown"] {
+        let denied = call(
+            &host,
+            &fixture,
+            "control_app",
+            json!({ "ownerPath": owner, "action": "start" }),
+        )
+        .await;
+        assert_eq!(error(&denied)["code"], "APP_PROJECT_NOT_OPEN");
+    }
+    let denied = call(
+        &host,
+        &fixture,
+        "control_app",
+        json!({ "spaceId": "child", "ownerPath": "tool", "action": "start" }),
+    )
+    .await;
+    assert_eq!(error(&denied)["code"], "APP_PROJECT_NOT_OPEN");
+    assert_eq!(host.apps().calls(), (1, 1));
+    // The same relative App path on another project is not the retained App.
+    let other = crate::fixture();
+    let denied = call(
+        &host,
+        &other,
+        "get_app_status",
+        json!({ "ownerPath": "apps/dev" }),
+    )
+    .await;
+    assert_eq!(error(&denied)["code"], "APP_PROJECT_NOT_OPEN");
+    assert_eq!(host.apps().calls(), (1, 1));
 }
 
 #[tokio::test]

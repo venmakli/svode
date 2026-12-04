@@ -1,3 +1,7 @@
+pub mod bridge;
+pub mod launch;
+pub mod process;
+
 use serde::Serialize;
 use svode_core::apps::manifest::{AppManifestDiagnostic, AppRuntimeType};
 

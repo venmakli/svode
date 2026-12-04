@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::future::Future;
 use std::pin::Pin;
 
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use svode_core::attachments::import::{LfsReadiness, ManagedImportDelivery};
 use svode_core::routines::model::{ResolvedRoutineOwner, RoutineDispatchResult};
@@ -294,13 +294,35 @@ fn emit_content_relocation(
     );
 }
 
-/// Process Apps go through the `AppProcessState` of the App surface.
+/// Process Apps go through the shared project runtime's owner.
 impl AppProcessHost for DesktopMcpHost {
     fn project_open<'a>(
         &'a self,
         project: &'a Path,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        Box::pin(self.desktop_index().is_project_open(project))
+        Box::pin(async move {
+            crate::app_windows::is_project_window_open(&self.app, project)
+                && self
+                    .app
+                    .state::<ProjectRuntimeState>()
+                    .runtime()
+                    .app_project_open(project)
+                    .await
+        })
+    }
+
+    fn retained_app<'a>(
+        &'a self,
+        project: &'a Path,
+        owner: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.app
+                .state::<ProjectRuntimeState>()
+                .runtime()
+                .apps()
+                .retained_app(project, owner)
+        })
     }
 
     fn status(
@@ -308,11 +330,19 @@ impl AppProcessHost for DesktopMcpHost {
         target: AppProcessTarget,
     ) -> Pin<Box<dyn Future<Output = Result<AppProcessReport, ToolError>> + Send + '_>> {
         Box::pin(async move {
-            Ok(crate::apps::bridge::status(
-                &self.app.state::<crate::apps::AppProcessState>(),
-                &target,
-            )
-            .await)
+            let state = self.app.state::<ProjectRuntimeState>();
+            let projects = state.runtime();
+            let _admission = projects
+                .admit_app_process(
+                    &target.project_path,
+                    target.space_id.as_deref(),
+                    &target.owner_path,
+                    || crate::app_windows::is_project_window_open(&self.app, &target.project_path),
+                    None,
+                    crate::apps::process_notifier(&self.app),
+                )
+                .await?;
+            Ok(svode_runtime::apps::bridge::status(projects.apps(), &target).await)
         })
     }
 
@@ -322,17 +352,30 @@ impl AppProcessHost for DesktopMcpHost {
         action: AppProcessAction,
     ) -> Pin<Box<dyn Future<Output = Result<AppControlOutcome, ToolError>> + Send + '_>> {
         Box::pin(async move {
-            let changed = crate::apps::bridge::AppProcessChanged {
-                owner_directory: svode_core::system_path::user_facing_path(&target.owner_path),
-            };
+            let notify = crate::apps::process_notifier(&self.app);
+            let state = self.app.state::<ProjectRuntimeState>();
+            let projects = state.runtime();
+            let admission = projects
+                .admit_app_process(
+                    &target.project_path,
+                    target.space_id.as_deref(),
+                    &target.owner_path,
+                    || crate::app_windows::is_project_window_open(&self.app, &target.project_path),
+                    None,
+                    notify.clone(),
+                )
+                .await?;
+            let changed_project = target.project_path.clone();
+            let changed_owner = target.owner_path.clone();
             let (project_path, space_id, owner_path) = (
                 target.project_path.clone(),
                 target.space_id.clone(),
                 target.owner_path.clone(),
             );
-            crate::apps::bridge::control(
-                &self.app.state::<crate::apps::AppProcessState>(),
+            svode_runtime::apps::bridge::control(
+                projects.apps(),
                 target,
+                svode_runtime::apps::launch::LaunchAuthority::Admitted(admission),
                 action,
                 |runtime| {
                     let runtime = runtime.clone();
@@ -347,15 +390,8 @@ impl AppProcessHost for DesktopMcpHost {
                         .await
                     }
                 },
-                crate::apps::bridge::CONTROL_SETTLE_TIMEOUT,
-                || {
-                    if let Err(error) = self
-                        .app
-                        .emit(crate::apps::bridge::APP_PROCESS_CHANGED_EVENT, changed)
-                    {
-                        tracing::warn!("failed to emit App process change: {error}");
-                    }
-                },
+                svode_runtime::apps::bridge::CONTROL_SETTLE_TIMEOUT,
+                || notify(&changed_project, &changed_owner),
             )
             .await
             .map_err(Into::into)

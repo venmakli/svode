@@ -179,12 +179,21 @@ pub enum AppControlOutcome {
 /// App surface shows. A host without it serves neither `get_app_status`
 /// nor `control_app`.
 pub trait AppProcessHost: Sync {
-    /// Whether a window of the host has `project` open; processes exist
-    /// only for such Projects.
+    /// Whether the host serves all its App owners through an open Project.
     fn project_open<'a>(
         &'a self,
         project: &'a Path,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+    /// The exact already admitted live App owner, not a different App of a
+    /// project whose window has closed. Does not grant new project access.
+    fn retained_app<'a>(
+        &'a self,
+        _project: &'a Path,
+        _owner: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { false })
+    }
 
     /// Current process state, read without launching, resolving Variables
     /// or reading Secrets.

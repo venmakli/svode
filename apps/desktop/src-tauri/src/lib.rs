@@ -79,7 +79,6 @@ pub fn run() {
         .manage(actors::ActorCatalogState::new())
         .manage(media::MediaSourceState::new())
         .manage(apps::AppSourceState::new())
-        .manage(apps::AppProcessState::new())
         .register_asynchronous_uri_scheme_protocol("svode-media", |context, request, responder| {
             media::protocol::handle_media_protocol(
                 context.app_handle().clone(),
@@ -340,7 +339,11 @@ fn run_event_loop<T>(event_loop: impl FnOnce() -> T, emergency_stop: impl FnOnce
 /// speech recognizer exits by itself once its stdin closes.
 fn emergency_stop(app_handle: &tauri::AppHandle) {
     app_handle.state::<ssh::inspection::Attempts>().cancel_all();
-    app_handle.state::<apps::AppProcessState>().kill_all();
+    app_handle
+        .state::<project_runtime::ProjectRuntimeState>()
+        .runtime()
+        .apps()
+        .kill_all();
     force_stop_managed_processes(app_handle);
 }
 
@@ -369,7 +372,11 @@ fn stop_before_exit_waits(app_handle: &tauri::AppHandle) {
     app_handle
         .state::<routines::RoutineSchedulerState>()
         .stop_all();
-    app_handle.state::<apps::AppProcessState>().kill_all();
+    app_handle
+        .state::<project_runtime::ProjectRuntimeState>()
+        .runtime()
+        .apps()
+        .kill_all();
 }
 
 /// The waiting steps of the exit in their order, each with its own timeouts

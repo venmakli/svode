@@ -115,7 +115,7 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
     if (isRemoteCopyKey(projectPath)) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listenAppProcessChanges((changed) => {
+    void listenAppProcessChanges(projectPath, (changed) => {
       if (ownerDirectory === null || changed === ownerDirectory) {
         refresh(false);
       }

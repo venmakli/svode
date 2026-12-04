@@ -1,6 +1,6 @@
 //! State and control of a process App through the host execution owner.
 //! Bridge-only: a host serves them only with an App process runtime, the
-//! one the App surface uses, and only for a Project open in its window.
+//! one the App surface uses, and only for an open Project or its exact retained App owner.
 
 use std::path::{Path, PathBuf};
 
@@ -78,8 +78,8 @@ pub(crate) async fn get_app_status(
     args: GetAppStatusArgs,
 ) -> Result<ToolCallResult, ToolError> {
     let apps = app_process_host(host, "get_app_status")?;
-    require_open_project(apps, target).await?;
-    let app = resolve_app(target, args.space_id.as_deref(), &args.owner_path)?;
+    let app =
+        resolve_accessible_app(apps, target, args.space_id.as_deref(), &args.owner_path).await?;
     let status = match &app.manifest {
         Ok(ValidatedRuntime::Process(runtime)) => {
             let report = apps.status(app.process_target(runtime)).await?;
@@ -98,8 +98,8 @@ pub(crate) async fn control_app(
     args: ControlAppArgs,
 ) -> Result<ToolCallResult, ToolError> {
     let apps = app_process_host(host, "control_app")?;
-    require_open_project(apps, target).await?;
-    let app = resolve_app(target, args.space_id.as_deref(), &args.owner_path)?;
+    let app =
+        resolve_accessible_app(apps, target, args.space_id.as_deref(), &args.owner_path).await?;
     let runtime = match &app.manifest {
         Ok(ValidatedRuntime::Process(runtime)) => runtime,
         Ok(runtime) => {
@@ -184,18 +184,32 @@ fn app_process_host<'a>(
         .ok_or_else(|| ToolError::new("UNKNOWN_TOOL", format!("unknown Svode MCP tool: {name}")))
 }
 
-async fn require_open_project(
+async fn resolve_accessible_app(
     apps: &dyn AppProcessHost,
     target: &RequestTarget,
-) -> Result<(), ToolError> {
+    space_id: Option<&str>,
+    owner_path: &str,
+) -> Result<ResolvedApp, ToolError> {
     if apps.project_open(Path::new(&target.project_path)).await {
-        return Ok(());
+        return resolve_app(target, space_id, owner_path);
     }
-    Err(ToolError::new(
+    // Preserve the old refusal for all owners of a closed Project except the
+    // exact retained process. A malformed or disappeared path grants no access.
+    let app = resolve_app(target, space_id, owner_path).map_err(|_| project_not_open())?;
+    if matches!(&app.manifest, Ok(ValidatedRuntime::Process(_)))
+        && apps.retained_app(&app.project_path, &app.owner_path).await
+    {
+        return Ok(app);
+    }
+    Err(project_not_open())
+}
+
+fn project_not_open() -> ToolError {
+    ToolError::new(
         APP_PROJECT_NOT_OPEN,
-        "App processes exist only for a project open in a Svode window",
+        "App processes require an open Svode project or its exact retained App owner",
     )
-    .with_evidence("hint", PROJECT_HINT.into()))
+    .with_evidence("hint", PROJECT_HINT.into())
 }
 
 fn resolve_app(

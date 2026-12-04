@@ -1,87 +1,16 @@
-//! Launch steps of a process App shared by the App surface commands and the
-//! agent bridge: Variables give the process its environment or block it, and
-//! the one `AppProcessState` launches it with setup reuse and URL readiness.
+//! Desktop settings adapter for the shared App process owner.
 
-use std::path::Path;
-
-use tauri::{AppHandle, Manager};
-
-use super::AppProcessState;
-use super::process_runtime::{AppProcessAction, AppProcessSnapshot};
 use crate::AppError;
 use crate::space::app_variables::publish_variables_changed;
 use crate::space::settings::AppSettingsState;
+use std::path::Path;
 use svode_core::apps::manifest::AppProcessRuntime;
 use svode_core::system_path;
-use svode_runtime::apps::MissingAppVariable;
-use svode_runtime::error::VariablesProblem;
 use svode_runtime::variables::VariableScope;
 use svode_runtime::variables::catalog::{
     AppEnvironment, AppVariableOwnerContext, resolve_environment,
 };
-
-/// Why Variables keep a process App from launching.
-#[derive(Debug)]
-pub(crate) enum VariablesBlock {
-    Missing(Vec<MissingAppVariable>),
-    Unreadable(VariablesProblem),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaunchRequest {
-    /// Opening the App: the current process if its declaration is
-    /// unchanged, else a launch.
-    InspectOrLaunch,
-    Control(AppProcessAction),
-}
-
-#[derive(Debug)]
-pub(crate) enum LaunchOutcome {
-    Process(AppProcessSnapshot),
-    Blocked(VariablesBlock),
-}
-
-/// Gives the process its environment, or reports what Variables block.
-pub(crate) fn apply_environment(
-    mut runtime: AppProcessRuntime,
-    environment: AppEnvironment,
-) -> Result<AppProcessRuntime, VariablesBlock> {
-    match environment {
-        AppEnvironment::Ready(environment) => {
-            runtime.environment = environment;
-            Ok(runtime)
-        }
-        AppEnvironment::Missing(missing) => Err(VariablesBlock::Missing(missing)),
-        AppEnvironment::Unreadable(problem) => Err(VariablesBlock::Unreadable(problem)),
-    }
-}
-
-/// Launches `runtime` with its resolved `environment`. A blocked App keeps
-/// no process or stale snapshot, so the next check resolves Variables anew.
-pub(crate) fn launch(
-    process_state: &AppProcessState,
-    project_path: &Path,
-    owner_path: &Path,
-    runtime: AppProcessRuntime,
-    environment: AppEnvironment,
-    request: LaunchRequest,
-) -> LaunchOutcome {
-    let runtime = match apply_environment(runtime, environment) {
-        Ok(runtime) => runtime,
-        Err(blocked) => {
-            process_state.remove_owner(project_path, owner_path);
-            return LaunchOutcome::Blocked(blocked);
-        }
-    };
-    LaunchOutcome::Process(match request {
-        LaunchRequest::InspectOrLaunch => {
-            process_state.inspect_or_launch(project_path, owner_path, runtime)
-        }
-        LaunchRequest::Control(action) => {
-            process_state.control(project_path, owner_path, runtime, action)
-        }
-    })
-}
+use tauri::{AppHandle, Manager};
 
 /// Environment of a process App from Variables, recording its usage.
 pub(crate) async fn resolve_runtime_environment(

@@ -7,15 +7,3 @@ pub fn hide_window(command: &mut std::process::Command) {
 
     command.creation_flags(CREATE_NO_WINDOW);
 }
-
-pub fn hide_tokio_window(command: &mut tokio::process::Command) {
-    #[cfg(windows)]
-    {
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = command;
-    }
-}

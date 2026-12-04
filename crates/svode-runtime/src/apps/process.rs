@@ -9,18 +9,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::time::{Instant, sleep};
 
-use crate::process::hide_tokio_window;
+use super::{AppProcessLogs, AppProcessPhase};
+use crate::error::AppError;
+use crate::lifecycle::WorkLease;
 use svode_agents::environment::ProcessPath;
-use svode_core::apps::manifest::{AppCommandRecipe, AppProcessRuntime};
-use svode_runtime::apps::{AppProcessLogs, AppProcessPhase};
+use svode_core::apps::manifest::{
+    AppCommandRecipe, AppProcessRuntime, ValidatedRuntime, read_and_validate_manifest,
+    resolve_owner_in_space,
+};
+use svode_core::page::resolve_space_target;
+use svode_core::process::ProcessTree;
 
 const MAX_LOG_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AppProcessSnapshot {
+pub enum AppProcessSnapshot {
     Launching {
         phase: AppProcessPhase,
         has_setup: bool,
@@ -46,7 +52,7 @@ pub(crate) enum AppProcessSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppProcessAction {
+pub enum AppProcessAction {
     Retry,
     Restart,
     RerunSetup,
@@ -69,7 +75,111 @@ impl AppProcessKey {
     }
 }
 
-type SharedChild = Arc<Mutex<Child>>;
+/// Ownership of the physical project and its admitted runtime work. It is
+/// kept by a live App, independently of the window/index interest.
+#[derive(Clone)]
+pub struct AppProjectHold {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) claim: crate::local::ProjectLease,
+    pub(crate) _work: Option<Arc<WorkLease>>,
+}
+
+impl AppProjectHold {
+    fn validates(&self, _project: &Path) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.claim.validate(_project).is_ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            true
+        }
+    }
+}
+
+pub type AppProcessNotification = Arc<dyn Fn(&Path, &Path) + Send + Sync>;
+
+/// The owner is resolved once, including its registered Space and filesystem
+/// identity. Replacements at the old path are not the same owner.
+struct OwnerProof {
+    space_id: Option<String>,
+    owner_relative: String,
+    directory: same_file::Handle,
+}
+
+impl OwnerProof {
+    fn resolve(key: &AppProcessKey, space_id: Option<&str>) -> Result<Self, AppError> {
+        let scope = resolve_space_target(&key.project_path, space_id)?;
+        let relative = key
+            .owner_path
+            .strip_prefix(&scope.space_path)
+            .map_err(|_| AppError::PathNotAccessible(key.owner_path.display().to_string()))?;
+        let owner_relative = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let resolved = resolve_owner_in_space(&scope.space_path, &owner_relative)?;
+        if resolved != key.owner_path {
+            return Err(AppError::PathNotAccessible(
+                key.owner_path.display().to_string(),
+            ));
+        }
+        Ok(Self {
+            space_id: space_id.map(str::to_owned),
+            owner_relative,
+            directory: same_file::Handle::from_path(&key.owner_path)?,
+        })
+    }
+
+    fn valid(&self, key: &AppProcessKey, fingerprint: &str) -> bool {
+        let Ok(scope) = resolve_space_target(&key.project_path, self.space_id.as_deref()) else {
+            return false;
+        };
+        let Ok(owner) = resolve_owner_in_space(&scope.space_path, &self.owner_relative) else {
+            return false;
+        };
+        if owner != key.owner_path
+            || same_file::Handle::from_path(&owner)
+                .ok()
+                .is_none_or(|directory| directory != self.directory)
+        {
+            return false;
+        }
+        matches!(read_and_validate_manifest(&owner),
+            Ok(Some(Ok(ValidatedRuntime::Process(runtime))))
+                if declaration_fingerprint(&runtime) == fingerprint)
+    }
+}
+
+/// Admission fixes the source, ownership and project retirement generation
+/// before environment resolution or launch. A hidden owner may be restarted
+/// only while its exact previously admitted process is still alive.
+#[derive(Clone)]
+pub struct AppProcessAdmission {
+    key: AppProcessKey,
+    proof: Arc<OwnerProof>,
+    hold: AppProjectHold,
+    epoch: u64,
+    retained_generation: Option<u64>,
+    notify: AppProcessNotification,
+}
+
+impl AppProcessAdmission {
+    fn valid(&self, fingerprint: &str) -> bool {
+        self.hold.validates(&self.key.project_path) && self.proof.valid(&self.key, fingerprint)
+    }
+
+    fn publish(&self) {
+        (self.notify)(&self.key.project_path, &self.key.owner_path);
+    }
+}
+
+pub fn app_project_not_open() -> AppError {
+    AppError::AppProjectNotOpen
+}
+
+type SharedChild = Arc<Mutex<ProcessTree>>;
 
 struct ProcessEntry {
     declaration_fingerprint: String,
@@ -78,6 +188,8 @@ struct ProcessEntry {
     phase: ProcessPhase,
     logs: ProcessLogBuffers,
     child: Option<SharedChild>,
+    admission: Option<AppProcessAdmission>,
+    owner_proof: Option<Arc<OwnerProof>>,
 }
 
 enum ProcessPhase {
@@ -113,10 +225,19 @@ impl ProcessLogBuffers {
     }
 }
 
+#[derive(Default)]
+struct SetupCache {
+    owner: Option<Arc<OwnerProof>>,
+    completed: HashSet<String>,
+}
+
 struct ProcessStateInner {
     entries: HashMap<AppProcessKey, ProcessEntry>,
-    setup_cache: HashSet<String>,
+    setup_cache: HashMap<AppProcessKey, SetupCache>,
     next_generation: u64,
+    project_epochs: HashMap<PathBuf, u64>,
+    retired_projects: HashSet<PathBuf>,
+    shutting_down: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +259,7 @@ impl Default for ProcessRuntimeConfig {
     }
 }
 
-pub(crate) struct AppProcessState {
+pub struct AppProcessState {
     inner: Arc<Mutex<ProcessStateInner>>,
     readiness_probe: Arc<dyn UrlReadinessProbe>,
     config: ProcessRuntimeConfig,
@@ -159,8 +280,14 @@ impl UrlReadinessProbe for HttpUrlReadinessProbe {
     }
 }
 
+impl Default for AppProcessState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AppProcessState {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_config(ProcessRuntimeConfig::default())
     }
 
@@ -187,8 +314,11 @@ impl AppProcessState {
         Self {
             inner: Arc::new(Mutex::new(ProcessStateInner {
                 entries: HashMap::new(),
-                setup_cache: HashSet::new(),
+                setup_cache: HashMap::new(),
                 next_generation: 0,
+                project_epochs: HashMap::new(),
+                retired_projects: HashSet::new(),
+                shutting_down: false,
             })),
             readiness_probe,
             config,
@@ -196,7 +326,147 @@ impl AppProcessState {
         }
     }
 
-    pub(crate) fn inspect_existing(
+    /// A new project opening admits new work again; mere window release
+    /// does not retire a process.
+    pub(crate) fn activate_project(&self, project: &Path) {
+        let project = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retired_projects
+            .remove(&project);
+    }
+
+    pub fn retained_app(&self, project: &Path, owner: &Path) -> bool {
+        let key = AppProcessKey::new(project, owner);
+        let retained = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if inner.shutting_down || inner.retired_projects.contains(&key.project_path) {
+                return false;
+            }
+            inner.entries.get(&key).and_then(|entry| {
+                entry
+                    .admission
+                    .clone()
+                    .map(|admission| (admission, entry.declaration_fingerprint.clone()))
+            })
+        };
+        retained.is_some_and(|(admission, fingerprint)| admission.valid(&fingerprint))
+    }
+
+    pub(crate) fn admit(
+        &self,
+        project: &Path,
+        space_id: Option<&str>,
+        owner: &Path,
+        open_hold: Option<AppProjectHold>,
+        notify: AppProcessNotification,
+    ) -> Result<AppProcessAdmission, AppError> {
+        let key = AppProcessKey::new(project, owner);
+        let proof = Arc::new(OwnerProof::resolve(&key, space_id)?);
+        let (epoch, retained) = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if inner.shutting_down || inner.retired_projects.contains(&key.project_path) {
+                return Err(app_project_not_open());
+            }
+            let epoch = inner
+                .project_epochs
+                .get(&key.project_path)
+                .copied()
+                .unwrap_or_default();
+            let retained = inner.entries.get(&key).and_then(|entry| {
+                entry.admission.clone().map(|admission| {
+                    (
+                        admission,
+                        entry.declaration_fingerprint.clone(),
+                        entry.generation,
+                    )
+                })
+            });
+            (epoch, retained)
+        };
+        let (hold, retained_generation) = match open_hold {
+            Some(hold) => (hold, None),
+            None => {
+                let (retained, _fingerprint, generation) = retained
+                    .filter(|(admission, fingerprint, _)| admission.valid(fingerprint))
+                    .ok_or_else(app_project_not_open)?;
+                (retained.hold, Some(generation))
+            }
+        };
+        Ok(AppProcessAdmission {
+            key,
+            proof,
+            hold,
+            epoch,
+            retained_generation,
+            notify,
+        })
+    }
+
+    /// Recheck the asynchronous admission after the caller resolved its
+    /// Variables: a retired/replaced owner or ended hidden process cannot be
+    /// relaunched by a delayed result.
+    fn authorized(inner: &ProcessStateInner, admission: &AppProcessAdmission) -> bool {
+        !inner.shutting_down
+            && !inner.retired_projects.contains(&admission.key.project_path)
+            && inner
+                .project_epochs
+                .get(&admission.key.project_path)
+                .copied()
+                .unwrap_or_default()
+                == admission.epoch
+            && admission.retained_generation.is_none_or(|generation| {
+                inner.entries.get(&admission.key).is_some_and(|entry| {
+                    entry.generation == generation && entry.admission.is_some()
+                })
+            })
+    }
+
+    pub fn launch_admitted(
+        &self,
+        admission: AppProcessAdmission,
+        runtime: AppProcessRuntime,
+        request: super::launch::LaunchRequest,
+    ) -> Result<AppProcessSnapshot, AppError> {
+        let key = admission.key.clone();
+        self.launch(key, runtime, request, Some(admission))
+    }
+
+    pub fn remove_admitted(
+        &self,
+        admission: &AppProcessAdmission,
+        runtime: &AppProcessRuntime,
+    ) -> Result<(), AppError> {
+        if !admission.valid(&declaration_fingerprint(runtime)) {
+            return Err(app_project_not_open());
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if !Self::authorized(&inner, admission) {
+            return Err(app_project_not_open());
+        }
+        if let Some(entry) = inner.entries.remove(&admission.key) {
+            stop_child(entry.child);
+        }
+        Ok(())
+    }
+
+    pub fn stop_admitted(
+        &self,
+        admission: &AppProcessAdmission,
+        runtime: &AppProcessRuntime,
+    ) -> Result<Option<AppProcessSnapshot>, AppError> {
+        if !admission.valid(&declaration_fingerprint(runtime)) {
+            return Err(app_project_not_open());
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if !Self::authorized(&inner, admission) {
+            return Err(app_project_not_open());
+        }
+        Ok(Self::stop_entry(&mut inner, &admission.key))
+    }
+
+    pub fn inspect_existing(
         &self,
         project_path: &Path,
         owner_path: &Path,
@@ -204,112 +474,120 @@ impl AppProcessState {
     ) -> Option<AppProcessSnapshot> {
         let key = AppProcessKey::new(project_path, owner_path);
         let fingerprint = declaration_fingerprint(runtime);
+        let generation = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let entry = inner
+                .entries
+                .get(&key)
+                .filter(|entry| entry.declaration_fingerprint == fingerprint)?;
+            entry.generation
+        };
+        if !generation_valid(&self.inner, &key, generation) {
+            return None;
+        }
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         inner
             .entries
             .get(&key)
-            .filter(|entry| entry.declaration_fingerprint == fingerprint)
+            .filter(|entry| entry.generation == generation)
             .map(snapshot)
     }
 
-    pub(crate) fn inspect_or_launch(
+    #[cfg(test)]
+    pub fn inspect_or_launch(
         &self,
         project_path: &Path,
         owner_path: &Path,
         runtime: AppProcessRuntime,
     ) -> AppProcessSnapshot {
-        let key = AppProcessKey::new(project_path, owner_path);
-        let fingerprint = declaration_fingerprint(&runtime);
-        {
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(entry) = inner.entries.get(&key)
-                && entry.declaration_fingerprint == fingerprint
-            {
-                return snapshot(entry);
-            }
-        }
-        self.launch(key, runtime, false)
+        self.launch(
+            AppProcessKey::new(project_path, owner_path),
+            runtime,
+            super::launch::LaunchRequest::InspectOrLaunch,
+            None,
+        )
+        .unwrap()
     }
 
-    pub(crate) fn control(
+    #[cfg(test)]
+    pub fn control(
         &self,
         project_path: &Path,
         owner_path: &Path,
         runtime: AppProcessRuntime,
         action: AppProcessAction,
     ) -> AppProcessSnapshot {
-        let key = AppProcessKey::new(project_path, owner_path);
-        if action == AppProcessAction::Retry {
-            let fingerprint = declaration_fingerprint(&runtime);
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(entry) = inner.entries.get(&key)
-                && entry.declaration_fingerprint == fingerprint
-                && matches!(
-                    entry.phase,
-                    ProcessPhase::Launching(_) | ProcessPhase::Ready { .. }
-                )
-            {
-                return snapshot(entry);
-            }
-        }
-        self.launch(key, runtime, action == AppProcessAction::RerunSetup)
+        self.launch(
+            AppProcessKey::new(project_path, owner_path),
+            runtime,
+            super::launch::LaunchRequest::Control(action),
+            None,
+        )
+        .unwrap()
     }
 
-    pub(crate) fn stop(
+    #[cfg(test)]
+    pub(super) fn stop(
         &self,
         project_path: &Path,
         owner_path: &Path,
     ) -> Option<AppProcessSnapshot> {
-        let key = AppProcessKey::new(project_path, owner_path);
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        let generation = next_generation(&mut inner);
-        let entry = inner.entries.get_mut(&key)?;
+        Self::stop_entry(&mut inner, &AppProcessKey::new(project_path, owner_path))
+    }
+
+    fn stop_entry(
+        inner: &mut ProcessStateInner,
+        key: &AppProcessKey,
+    ) -> Option<AppProcessSnapshot> {
+        let generation = next_generation(inner);
+        let entry = inner.entries.get_mut(key)?;
+        if matches!(entry.phase, ProcessPhase::Ready { managed: false }) {
+            return Some(snapshot(entry));
+        }
         stop_child(entry.child.take());
+        entry.admission = None;
         entry.generation = generation;
         entry.phase = ProcessPhase::Stopped;
         Some(snapshot(entry))
     }
 
-    /// Stops the managed process of an owner. An external service is no
-    /// process of Svode: its snapshot is returned unchanged.
-    pub(crate) fn stop_managed(
-        &self,
-        project_path: &Path,
-        owner_path: &Path,
-    ) -> Option<AppProcessSnapshot> {
-        let key = AppProcessKey::new(project_path, owner_path);
-        {
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            let entry = inner.entries.get(&key)?;
-            if matches!(entry.phase, ProcessPhase::Ready { managed: false }) {
-                return Some(snapshot(entry));
-            }
-        }
-        self.stop(project_path, owner_path)
-    }
-
     /// Whether the declared URL of an App answers now, by the readiness
     /// probe of launches.
-    pub(crate) async fn url_reachable(&self, url: &str) -> bool {
+    pub async fn url_reachable(&self, url: &str) -> bool {
         self.readiness_probe.is_reachable(url).await
     }
 
-    pub(crate) fn remove_owner(&self, project_path: &Path, owner_path: &Path) {
-        let key = AppProcessKey::new(project_path, owner_path);
-        let entry = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entries
-            .remove(&key);
-        if let Some(entry) = entry {
+    pub fn invalidate_owner(&self, project: &Path, owner: &Path) {
+        let key = AppProcessKey::new(project, owner);
+        let generation = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            inner.entries.get(&key).map(|entry| entry.generation)
+        };
+        if let Some(generation) = generation {
+            let _ = entry_is_active(&self.inner, &key, generation);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove_owner(&self, project: &Path, owner: &Path) {
+        let key = AppProcessKey::new(project, owner);
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner.setup_cache.remove(&key);
+        if let Some(entry) = inner.entries.remove(&key) {
             stop_child(entry.child);
         }
     }
 
-    pub(crate) fn stop_project(&self, project_path: &Path) {
+    pub fn stop_project(&self, project_path: &Path) {
         let canonical = std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.into());
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner.retired_projects.insert(canonical.clone());
+        let epoch = inner.project_epochs.entry(canonical.clone()).or_default();
+        *epoch = epoch.wrapping_add(1);
+        inner
+            .setup_cache
+            .retain(|key, _| key.project_path != canonical);
         let keys = inner
             .entries
             .keys()
@@ -323,14 +601,13 @@ impl AppProcessState {
         }
     }
 
-    pub(crate) fn kill_all(&self) {
-        let entries = std::mem::take(
-            &mut self
-                .inner
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .entries,
-        );
+    pub fn kill_all(&self) {
+        let entries = {
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            inner.shutting_down = true;
+            inner.setup_cache.clear();
+            std::mem::take(&mut inner.entries)
+        };
         for (_, entry) in entries {
             stop_child(entry.child);
         }
@@ -340,18 +617,60 @@ impl AppProcessState {
         &self,
         key: AppProcessKey,
         runtime: AppProcessRuntime,
-        force_setup: bool,
-    ) -> AppProcessSnapshot {
+        request: super::launch::LaunchRequest,
+        admission: Option<AppProcessAdmission>,
+    ) -> Result<AppProcessSnapshot, AppError> {
+        use super::launch::LaunchRequest;
+        let force_setup = request == LaunchRequest::Control(AppProcessAction::RerunSetup);
         let declaration_fingerprint = declaration_fingerprint(&runtime);
         let setup_key = setup_cache_key(&runtime, &key.owner_path);
-        let (generation, run_setup) = {
+        // Retire stale same-path proof before considering reuse (including a
+        // directory that was removed and recreated with the same declaration).
+        self.invalidate_owner(&key.project_path, &key.owner_path);
+        if admission
+            .as_ref()
+            .is_some_and(|admission| !admission.valid(&declaration_fingerprint))
+        {
+            return Err(app_project_not_open());
+        }
+        let owner_proof = admission
+            .as_ref()
+            .map(|admission| Arc::clone(&admission.proof));
+        let (generation, run_setup, initial) = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if inner.shutting_down
+                || admission
+                    .as_ref()
+                    .is_some_and(|admission| !Self::authorized(&inner, admission))
+            {
+                return Err(app_project_not_open());
+            }
+            // Reuse and insertion share the same lock: simultaneous inspections
+            // cannot create two generations of the same process.
+            if let Some(entry) = inner.entries.get(&key)
+                && entry.declaration_fingerprint == declaration_fingerprint
+                && (request == LaunchRequest::InspectOrLaunch
+                    || request == LaunchRequest::Control(AppProcessAction::Retry)
+                        && matches!(
+                            entry.phase,
+                            ProcessPhase::Launching(_) | ProcessPhase::Ready { .. }
+                        ))
+            {
+                return Ok(snapshot(entry));
+            }
             if let Some(previous) = inner.entries.remove(&key) {
                 stop_child(previous.child);
             }
             let generation = next_generation(&mut inner);
-            let run_setup =
-                runtime.setup.is_some() && (force_setup || !inner.setup_cache.contains(&setup_key));
+            let setup_cache = inner.setup_cache.entry(key.clone()).or_default();
+            if let (Some(previous), Some(current)) = (&setup_cache.owner, &owner_proof)
+                && previous.directory != current.directory
+            {
+                setup_cache.completed.clear();
+            }
+            setup_cache.owner = owner_proof.clone();
+            let run_setup = runtime.setup.is_some()
+                && (force_setup || !setup_cache.completed.contains(&setup_key));
             inner.entries.insert(
                 key.clone(),
                 ProcessEntry {
@@ -365,9 +684,15 @@ impl AppProcessState {
                     }),
                     logs: ProcessLogBuffers::default(),
                     child: None,
+                    admission,
+                    owner_proof,
                 },
             );
-            (generation, run_setup)
+            (
+                generation,
+                run_setup,
+                snapshot(inner.entries.get(&key).expect("inserted entry")),
+            )
         };
 
         let inner = Arc::clone(&self.inner);
@@ -375,7 +700,7 @@ impl AppProcessState {
         let config = self.config;
         let task_key = key.clone();
         let search_path = Arc::clone(&self.search_path);
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             let path = if runtime.environment.keys().any(|name| {
                 if cfg!(windows) {
                     name.eq_ignore_ascii_case("PATH")
@@ -403,8 +728,7 @@ impl AppProcessState {
             .await;
         });
 
-        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        snapshot(inner.entries.get(&key).expect("process entry inserted"))
+        Ok(initial)
     }
 }
 
@@ -427,10 +751,10 @@ impl UrlReadinessProbe for FixedProbe {
 impl AppProcessState {
     /// Runtime with short timeouts whose declared URLs answer as `reachable`
     /// says, for tests of its hosts.
-    pub(crate) fn for_tests(reachable: bool) -> Self {
+    pub fn for_tests(reachable: bool) -> Self {
         Self::with_probe(
             ProcessRuntimeConfig {
-                setup_timeout: Duration::from_secs(2),
+                setup_timeout: Duration::from_secs(10),
                 readiness_timeout: Duration::from_secs(2),
                 probe_timeout: Duration::from_millis(200),
                 poll_interval: Duration::from_millis(20),
@@ -510,7 +834,12 @@ async fn launch_process_flow(
                 if !is_active(&state, &key, generation) {
                     return;
                 }
-                state.setup_cache.insert(current_setup_key);
+                state
+                    .setup_cache
+                    .entry(key.clone())
+                    .or_default()
+                    .completed
+                    .insert(current_setup_key);
             }
             CommandOutcome::Failed(reason) => {
                 set_failed(&inner, &key, generation, reason);
@@ -755,7 +1084,6 @@ fn start_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    hide_tokio_window(&mut command);
     command
 }
 
@@ -773,6 +1101,12 @@ fn spawn_command(
         .as_deref()
         .map_or_else(|| owner_path.to_path_buf(), |cwd| owner_path.join(cwd));
     let mut command = start_command(recipe, &cwd, environment, search_path);
+    if !entry_is_active(&inner, key, generation) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "App owner changed",
+        ));
+    }
     let mut state = inner.lock().unwrap_or_else(|error| error.into_inner());
     let Some(entry) = state.entries.get_mut(key) else {
         return Err(std::io::Error::new(
@@ -786,7 +1120,7 @@ fn spawn_command(
             "App process launch was superseded",
         ));
     }
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = ProcessTree::spawn_without_terminal(&mut command).map_err(|error| {
         let hint = if !cwd.is_dir() {
             "The working directory does not exist or is not a directory."
         } else if error.kind() == std::io::ErrorKind::NotFound {
@@ -803,8 +1137,8 @@ fn spawn_command(
             ),
         )
     })?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child.child().stdout.take();
+    let stderr = child.child().stderr.take();
     let child = Arc::new(Mutex::new(child));
     entry.child = Some(Arc::clone(&child));
     drop(state);
@@ -839,7 +1173,7 @@ fn spawn_log_reader<R>(
 ) where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         drain_log(reader, inner, key, generation, stream).await;
     });
 }
@@ -881,10 +1215,11 @@ fn try_wait(child: &SharedChild) -> std::io::Result<Option<ExitStatus>> {
 
 fn stop_child(child: Option<SharedChild>) {
     if let Some(child) = child {
-        let _ = child
+        child
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .start_kill();
+            .stop()
+            .kill();
     }
 }
 
@@ -908,13 +1243,57 @@ fn clear_child(
     }
 }
 
+fn generation_valid(
+    inner: &Arc<Mutex<ProcessStateInner>>,
+    key: &AppProcessKey,
+    generation: u64,
+) -> bool {
+    let (proof, fingerprint, admission) = {
+        let state = inner.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = state
+            .entries
+            .get(key)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return false;
+        };
+        (
+            entry.owner_proof.clone(),
+            entry.declaration_fingerprint.clone(),
+            entry.admission.clone(),
+        )
+    };
+    admission
+        .as_ref()
+        .is_none_or(|admission| admission.hold.validates(&key.project_path))
+        && proof
+            .as_ref()
+            .is_none_or(|proof| proof.valid(key, &fingerprint))
+}
+
 fn entry_is_active(
     inner: &Arc<Mutex<ProcessStateInner>>,
     key: &AppProcessKey,
     generation: u64,
 ) -> bool {
-    let state = inner.lock().unwrap_or_else(|error| error.into_inner());
-    is_active(&state, key, generation)
+    let valid = generation_valid(inner, key, generation);
+    let removed = {
+        let mut state = inner.lock().unwrap_or_else(|error| error.into_inner());
+        if !is_active(&state, key, generation) {
+            return false;
+        }
+        if valid {
+            return true;
+        }
+        let entry = state.entries.remove(key).expect("checked entry");
+        state.setup_cache.remove(key);
+        stop_child(entry.child);
+        entry.admission
+    };
+    if let Some(admission) = removed {
+        admission.publish();
+    }
+    false
 }
 
 fn is_active(state: &ProcessStateInner, key: &AppProcessKey, generation: u64) -> bool {
@@ -955,6 +1334,15 @@ fn set_ready(
         return false;
     }
     entry.phase = ProcessPhase::Ready { managed };
+    let completed = if managed {
+        None
+    } else {
+        entry.admission.take()
+    };
+    drop(state);
+    if let Some(admission) = completed {
+        admission.publish();
+    }
     true
 }
 
@@ -971,8 +1359,13 @@ fn set_failed(
     if entry.generation != generation {
         return;
     }
-    entry.child = None;
+    stop_child(entry.child.take());
     entry.phase = ProcessPhase::Failed { reason };
+    let completed = entry.admission.take();
+    drop(state);
+    if let Some(admission) = completed {
+        admission.publish();
+    }
 }
 
 fn append_system_error(
@@ -1164,7 +1557,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "apps::process_runtime::tests::an_app_does_not_inherit_secret_overrides",
+                "apps::process::tests::an_app_does_not_inherit_secret_overrides",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1207,7 +1600,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn runs_setup_reuses_it_and_manages_only_the_direct_start_child() {
+    async fn runs_setup_reuses_it_and_can_stop_its_managed_start_tree() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().to_path_buf();
         let owner = project.join("app");
@@ -1617,6 +2010,8 @@ mod tests {
                     },
                     logs: ProcessLogBuffers::default(),
                     child: None,
+                    admission: None,
+                    owner_proof: None,
                 },
             );
             let child = spawn_command(
@@ -1716,7 +2111,34 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn project_close_stops_its_managed_child() {
+    async fn an_independent_external_process_is_not_adopted_or_killed() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("app");
+        std::fs::create_dir(&owner).unwrap();
+        // A fixture service is owned elsewhere, not a descendant of our
+        // start command. The probe represents its answering endpoint.
+        let mut external_command = Command::new("/bin/sh");
+        external_command.args(["-c", "exec sleep 60"]);
+        let mut external = ProcessTree::spawn_without_terminal(&mut external_command).unwrap();
+        let runtime = runtime("http://127.0.0.1:3210".into(), None, shell("exit 0"));
+        let state = AppProcessState::for_tests(true);
+        wait_for_snapshot(&state, temp.path(), &owner, &runtime, |snapshot| {
+            matches!(snapshot, AppProcessSnapshot::Ready { managed: false, .. })
+        })
+        .await;
+        let stopped = state.stop(temp.path(), &owner).unwrap();
+        assert!(matches!(
+            stopped,
+            AppProcessSnapshot::Ready { managed: false, .. }
+        ));
+        state.kill_all();
+        assert!(external.try_wait().unwrap().is_none());
+        external.kill().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_retirement_stops_its_managed_child() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().to_path_buf();
         let owner = project.join("app");

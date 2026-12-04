@@ -6,6 +6,7 @@ import {
 } from "@/platform/filesystem/file-events-api";
 import { invokeCommand } from "@/platform/native/invoke";
 import { listen } from "@/platform/native/events";
+import { listenCurrentAppWindowEvent } from "@/platform/native/window";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import { invokeRuntime } from "@/platform/runtime/client";
@@ -193,14 +194,19 @@ export function listenAppSourceChanges(
 }
 
 interface AppProcessChangedDto {
+  projectPath: string;
   ownerDirectory: string;
 }
 
 // A process change made outside this surface, such as by an agent through MCP.
 export function listenAppProcessChanges(
+  projectPath: string,
   onChange: (ownerDirectory: string) => void,
 ): Promise<() => void> {
-  return listen<AppProcessChangedDto>("app-process:changed", (event) =>
-    onChange(event.payload.ownerDirectory),
+  return listenCurrentAppWindowEvent<AppProcessChangedDto>(
+    "app-process:changed",
+    (event) => {
+      if (event.projectPath === projectPath) onChange(event.ownerDirectory);
+    },
   );
 }

@@ -19,6 +19,9 @@ use svode_core::system_path;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::apps::process::{
+    AppProcessAdmission, AppProcessNotification, AppProcessState, AppProjectHold,
+};
 use crate::git::service::GitService;
 use crate::project_sessions::{ProjectSessions, RequestSession};
 use crate::signals::{ActorSignal, ProjectSignal, Signal};
@@ -51,6 +54,7 @@ pub trait ProjectHost {
 pub struct ProjectRuntime {
     index: IndexRuntimeState,
     storage: crate::storage::lfs::StorageRuntime,
+    apps: AppProcessState,
     routines: Arc<RoutineStoreState>,
     updates: IndexUpdateState,
     sessions: ProjectSessions,
@@ -74,6 +78,7 @@ impl Default for ProjectRuntime {
         Self {
             index: IndexRuntimeState::default(),
             storage: Default::default(),
+            apps: AppProcessState::default(),
             updates: IndexUpdateState::new(routines.clone()),
             routines,
             sessions: ProjectSessions::new(),
@@ -90,6 +95,61 @@ impl Default for ProjectRuntime {
 impl ProjectRuntime {
     pub fn index(&self) -> &IndexRuntimeState {
         &self.index
+    }
+
+    pub fn apps(&self) -> &AppProcessState {
+        &self.apps
+    }
+
+    // The registry and index can use a display path, while an App owner is
+    // always canonical. Use the existing project's lifecycle gate and claim.
+    fn app_project_key(&self, project: &Path) -> PathBuf {
+        let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        self.served_roots
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|root| std::fs::canonicalize(root).is_ok_and(|path| path == canonical))
+            .cloned()
+            .unwrap_or_else(|| project.to_path_buf())
+    }
+
+    pub async fn app_project_open(&self, project: &Path) -> bool {
+        self.index
+            .is_project_open(&self.app_project_key(project))
+            .await
+    }
+
+    pub async fn admit_app_process(
+        &self,
+        project: &Path,
+        space_id: Option<&str>,
+        owner: &Path,
+        open_owner: impl FnOnce() -> bool + Send,
+        work: Option<Arc<crate::lifecycle::WorkLease>>,
+        notify: AppProcessNotification,
+    ) -> Result<AppProcessAdmission, crate::error::AppError> {
+        let project = self.app_project_key(project);
+        let gate = self.lifecycle_gate(&project);
+        let _lifecycle = gate.lock().await;
+        let open_hold = if self.index.is_project_open(&project).await && open_owner() {
+            let hold = AppProjectHold {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                claim: self
+                    .claims
+                    .lock()
+                    .unwrap()
+                    .get(&project)
+                    .cloned()
+                    .ok_or_else(crate::apps::process::app_project_not_open)?,
+                _work: work,
+            };
+            Some(hold)
+        } else {
+            None
+        };
+        self.apps
+            .admit(&project, space_id, owner, open_hold, notify)
     }
 
     pub fn storage(&self) -> &crate::storage::lfs::StorageRuntime {
@@ -248,6 +308,7 @@ impl ProjectRuntime {
         // requests see the prepared project after the cache is published.
         self.sessions.close(project).await;
         let (keys, closed) = prepared?;
+        self.apps.activate_project(project);
         host.release_index_keys(closed.into_iter().collect()).await;
         for key in &keys {
             let result = match self.index.dir_for_key(key).await {
@@ -277,10 +338,11 @@ impl ProjectRuntime {
         project: &Path,
         keep_routine_stores: bool,
     ) {
-        self.close_project_if(host, project, keep_routine_stores, || true)
+        self.close_project_resources(host, project, keep_routine_stores, true, || true)
             .await;
     }
 
+    /// Release the window's project resources without ending retained Apps.
     pub async fn close_project_if(
         &self,
         host: &impl ProjectHost,
@@ -288,10 +350,25 @@ impl ProjectRuntime {
         keep_routine_stores: bool,
         should_close: impl FnOnce() -> bool + Send,
     ) {
+        self.close_project_resources(host, project, keep_routine_stores, false, should_close)
+            .await;
+    }
+
+    async fn close_project_resources(
+        &self,
+        host: &impl ProjectHost,
+        project: &Path,
+        keep_routine_stores: bool,
+        stop_apps: bool,
+        should_close: impl FnOnce() -> bool + Send,
+    ) {
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
         if !should_close() {
             return;
+        }
+        if stop_apps {
+            self.apps.stop_project(project);
         }
         let dirs = self
             .observed_dirs(self.index.keys_for_project(project).await)
@@ -337,6 +414,7 @@ impl ProjectRuntime {
     /// Called once the host has stopped accepting work and its scheduler has
     /// released its stores. Include caches opened without a served project.
     pub async fn close_all(&self, host: &impl ProjectHost) {
+        self.apps.kill_all();
         self.watchers.clear();
         let mut projects = self.served_roots.lock().unwrap().clone();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -790,3 +868,7 @@ mod tests {
 #[cfg(test)]
 #[path = "project_runtime_spaces_tests.rs"]
 mod spaces_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "project_runtime_app_tests.rs"]
+mod app_tests;

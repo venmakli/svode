@@ -20,6 +20,10 @@ impl From<AppError> for ToolError {
             }
             .into();
         }
+        if matches!(error, AppError::AppProjectNotOpen) {
+            return Self::new("APP_PROJECT_NOT_OPEN", error.to_string())
+                .with_evidence("hint", "Open the project in Svode, then retry.".into());
+        }
         let code = match &error {
             AppError::FileNotFound(_) => "FILE_NOT_FOUND",
             AppError::FileAlreadyExists(_) => "FILE_ALREADY_EXISTS",

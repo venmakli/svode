@@ -36,9 +36,10 @@ export function listenAppManifestChanges(
 }
 
 export function listenAppProcessChanges(
+  projectPath: string,
   onChange: (ownerDirectory: string) => void,
 ): Promise<() => void> {
-  return listenAppProcessChangesDto(onChange);
+  return listenAppProcessChangesDto(projectPath, onChange);
 }
 
 export function listenAppSourceChanges(
