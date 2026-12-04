@@ -5513,6 +5513,7 @@ async fn playback_ranges_share_content_owner_without_blocking_live_channel() {
         assert!(returned.open_range_bytes(scope,Capability::ContentSource,fresh["capabilityToken"].as_str().unwrap().into(),0,1).await.is_err());
         server.kill().await.unwrap();
     }).await.expect("bounded exact playback and live channel fixture");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn linking_reads_registered_copies_without_opening_or_writing_either_host() {
