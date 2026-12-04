@@ -3,11 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { emit as emitNativeEvent } from "@/platform/native/events";
-import {
-  clearNativeMocks,
-  mockNativeIpc,
-  mockNativeWindow,
-} from "@/platform/native/testing";
+import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import { APP_SOURCE_RELOAD_DELAY_MS } from "../hooks/use-app-source-reload";
 
 test("a series of changes in the static App source reloads its iframe once without loading", async () => {
@@ -16,7 +12,6 @@ test("a series of changes in the static App source reloads its iframe once witho
     { pretendToBeVisual: true, url: "http://localhost/" },
   );
   const restoreGlobals = installDomGlobals(dom);
-  mockNativeWindow();
   const commands: string[] = [];
   const inspectedOwners: unknown[] = [];
   mockNativeIpc(
@@ -26,9 +21,11 @@ test("a series of changes in the static App source reloads its iframe once witho
         const { request } = args as {
           request:
             | { type: "connect_signals" }
+            | { type: "set_signal_interest"; enabled: boolean }
             | { type: "call"; operation: string; params: unknown };
         };
         if (request.type === "connect_signals") return 1;
+        if (request.type === "set_signal_interest") return null;
         if (
           request.operation === "watch_space" ||
           request.operation === "unwatch_space"
