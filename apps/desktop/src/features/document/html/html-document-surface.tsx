@@ -1,3 +1,4 @@
+import { SaveCopyControl } from "@/features/file-export";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { FileText, FileWarning, RefreshCw } from "lucide-react";
@@ -90,6 +91,20 @@ export function HtmlDocumentSurface({
       path={target.path}
     />
   ) : undefined;
+  const copySource = page.source;
+  const objectActions = info ? (
+    <>
+      {info}
+      {copySource?.contentProjectPath &&
+      copySource.capabilityToken &&
+      ["pdf", "docx", "xlsx", "pptx", "html"].includes(copySource.format) ? (
+        <SaveCopyControl
+          capabilityToken={copySource.capabilityToken}
+          filename={title}
+        />
+      ) : null}
+    </>
+  ) : undefined;
   const viewTools = canView ? (
     <>
       <ToggleGroup
@@ -131,7 +146,7 @@ export function HtmlDocumentSurface({
   const topBar = onClose ? (
     <PeekTopBar
       identity={<PeekIdentity icon={<FileText />} name={title} />}
-      info={info}
+      info={objectActions}
       viewTools={viewTools}
       changes={changes}
       openWith={remote ? undefined : <OpenWithControl groups={[openWith]} />}
@@ -140,7 +155,7 @@ export function HtmlDocumentSurface({
     />
   ) : (
     renderMainHeader?.({
-      objectActions: info,
+      objectActions,
       viewTools,
       openWith: remote ? undefined : openWith,
     })

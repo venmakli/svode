@@ -200,6 +200,29 @@ impl AppWindowState {
         self.bound_content_project(host, label).as_deref() == Some(project)
     }
 
+    /// Keep the exact window project binding through a synchronous local
+    /// publication. The ordinary binding transition takes this same lock.
+    pub(crate) fn with_content_project<T>(
+        &self,
+        host: &svode_runtime::identity::RuntimeHost,
+        label: &str,
+        project: &std::path::Path,
+        action: impl FnOnce() -> Result<T, svode_runtime::RuntimeError>,
+    ) -> Result<T, svode_runtime::RuntimeError> {
+        let state = self.lock();
+        let id = state
+            .window_projects
+            .get(label)
+            .ok_or(svode_runtime::RuntimeError::AddressDenied)?;
+        let entry = host
+            .resolve_project(&host.local_project_address(id.clone()))
+            .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
+        if std::fs::canonicalize(entry.path).ok().as_deref() != Some(project) {
+            return Err(svode_runtime::RuntimeError::AddressDenied);
+        }
+        action()
+    }
+
     fn project_window_label(&self, project_id: &str) -> Option<String> {
         self.lock().project_windows.get(project_id).cloned()
     }

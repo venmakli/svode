@@ -77,6 +77,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     inspectGate: Promise<void> | null;
     sourceToken: string;
     invalidBeforeSubscribe: boolean;
+    saveGate?: Promise<"saved" | "cancelled">;
     /** The file as it is on disk, and the encoding Rust names for it. */
     sourceBytes: Uint8Array;
     encoding: string | undefined;
@@ -139,7 +140,10 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
             };
           }
           case "content_source_revoke":
+          case "cancel_content_copy":
             return null;
+          case "save_content_copy":
+            return fixture.saveGate ?? "saved";
           case "document_list_external_apps":
             return [];
           case "validate_web_viewport":
@@ -532,8 +536,122 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     const unsupported = await render({ project });
     expect(frame()).toBeNull();
     expect(doc.body.textContent).toContain("Update Svode on the host.");
+    expect(button("Save a copy")).toBeUndefined();
     expect(doc.querySelector("[data-external-open-primary]")).toBeNull();
     await unsupported.unmount();
+  });
+
+  test("Save a copy uses the raw HTML descriptor, not the viewport, and cancels exact pending work", async () => {
+    const project = 'svode-remote:["host","copy"]';
+    for (const main of [false, true]) {
+      let finish!: (outcome: "saved" | "cancelled") => void;
+      reset({
+        saveGate: new Promise((resolve) => {
+          finish = resolve;
+        }),
+      });
+      const view = await render({ project, main });
+      const control = button("Save a copy")!;
+      expect(
+        control.closest(main ? "[data-main-header]" : "[data-peek-top-bar]"),
+      ).not.toBeNull();
+      await act(async () => {
+        control.click();
+        await settle();
+      });
+      const args = commands("save_content_copy")[0].args;
+      expect(args).toMatchObject({
+        capabilityToken: fixture.sourceToken,
+        filename: "report.html",
+      });
+      expect(args.capabilityToken).not.toBe(`token-${served}`);
+      expect(Object.keys(args).sort()).toEqual([
+        "attemptId",
+        "capabilityToken",
+        "filename",
+        "locale",
+      ]);
+      expect(commands("save_content_copy")).toHaveLength(1);
+      await act(async () => {
+        button("Cancel saving copy")!.click();
+        await settle();
+      });
+      expect(commands("cancel_content_copy")[0].args).toEqual({
+        attemptId: args.attemptId,
+      });
+      await act(async () => {
+        finish("cancelled");
+        await settle();
+      });
+      expect(button("Save a copy")).toBeDefined();
+      await view.unmount();
+    }
+  });
+
+  test("closing a pending Save a copy cancels it without a new request", async () => {
+    let finish!: (outcome: "saved" | "cancelled") => void;
+    reset({
+      saveGate: new Promise((resolve) => {
+        finish = resolve;
+      }),
+    });
+    const view = await render();
+    await act(async () => {
+      button("Save a copy")!.click();
+      await settle();
+    });
+    const id = commands("save_content_copy")[0].args.attemptId;
+    await view.unmount();
+    expect(commands("cancel_content_copy").at(-1)?.args).toEqual({
+      attemptId: id,
+    });
+    await act(async () => {
+      finish("cancelled");
+      await settle();
+    });
+    expect(commands("save_content_copy")).toHaveLength(1);
+  });
+
+  test("a refreshed source retires its old save and never retries automatically", async () => {
+    let finish!: (outcome: "saved" | "cancelled") => void;
+    reset({
+      saveGate: new Promise((resolve) => {
+        finish = resolve;
+      }),
+    });
+    const view = await render();
+    await act(async () => {
+      button("Save a copy")!.click();
+      await settle();
+    });
+    const first = commands("save_content_copy")[0].args;
+    fixture.sourceToken = "new-raw-source";
+    fixture.generation = "g2";
+    await act(async () => {
+      await view.emit("content:web-changed", {
+        capabilityToken: `token-${served}`,
+      });
+      await settle();
+    });
+    expect(commands("cancel_content_copy").at(-1)?.args).toEqual({
+      attemptId: first.attemptId,
+    });
+    expect(button("Save a copy")).toBeDefined();
+    await act(async () => {
+      finish("cancelled");
+      await settle();
+    });
+    expect(commands("save_content_copy")).toHaveLength(1);
+    fixture.saveGate = undefined;
+    await act(async () => {
+      button("Save a copy")!.click();
+      await settle();
+    });
+    expect(commands("save_content_copy")).toHaveLength(2);
+    expect(commands("save_content_copy")[1].args.capabilityToken).toBe(
+      "new-raw-source",
+    );
+    await view.unmount();
   });
 
   test("names every refusal and keeps Open with", async () => {

@@ -44,6 +44,7 @@ struct ServedCopy {
     web_invalidated_at_issue: AtomicBool,
     web_streams: std::sync::atomic::AtomicUsize,
     gate_playback_range: AtomicBool,
+    export_playback: AtomicBool,
     playback_ranges: std::sync::atomic::AtomicUsize,
     playback_stopped: AtomicBool,
     respond: Notify,
@@ -84,6 +85,7 @@ impl ServedCopy {
             web_invalidated_at_issue: AtomicBool::new(false),
             web_streams: std::sync::atomic::AtomicUsize::new(0),
             gate_playback_range: AtomicBool::new(false),
+            export_playback: AtomicBool::new(false),
             playback_ranges: std::sync::atomic::AtomicUsize::new(0),
             playback_stopped: AtomicBool::new(false),
             respond: Notify::new(),
@@ -212,12 +214,21 @@ impl ServedCopy {
                 }
                 assert_eq!(request["query"]["kind"], "byte_range");
                 assert_eq!(request["query"]["object"], "playback-token");
-                assert_eq!(request["query"]["offset"], 67_108_870);
-                assert_eq!(request["query"]["length"], 4);
+                let export = self.export_playback.load(Ordering::Relaxed);
+                let offset = request["query"]["offset"].as_u64().unwrap();
+                let length = request["query"]["length"].as_u64().unwrap();
+                if export {
+                    let limit = svode_runtime::content_source::media::RANGE_RESPONSE_LIMIT;
+                    assert_eq!(offset % limit, 0);
+                    assert_eq!(length, (67_112_960 - offset).min(limit));
+                } else {
+                    assert_eq!(offset, 67_108_870);
+                    assert_eq!(length, 4);
+                }
                 self.playback_ranges.fetch_add(1, Ordering::Relaxed);
                 let stream = next_stream;
                 next_stream += 2;
-                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"stream","stream_id":stream,"length":4}})).await);
+                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"stream","stream_id":stream,"length":length}})).await);
                 let credit = read_frame(&mut channel).await.unwrap().unwrap();
                 assert!(
                     matches!(credit,Frame::Json(ref credit) if credit["type"]=="stream_credit" && credit["stream_id"]==stream && credit["consumed"]==0)
@@ -243,6 +254,32 @@ impl ServedCopy {
                             _ => panic!("unexpected playback control {message:?}"),
                         }
                     }
+                } else if export {
+                    let mut sent = 0;
+                    let value =
+                        (offset / svode_runtime::content_source::media::RANGE_RESPONSE_LIMIT) as u8;
+                    while sent < length {
+                        let count = (length - sent).min(16 * 1024);
+                        write_frame(
+                            &mut channel,
+                            &Frame::Binary {
+                                stream_id: stream,
+                                offset: sent,
+                                payload: vec![value; count as usize],
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        sent += count;
+                        let Frame::Json(credit) = read_frame(&mut channel).await.unwrap().unwrap()
+                        else {
+                            panic!("expected export credit")
+                        };
+                        assert_eq!(credit["type"], "stream_credit");
+                        assert_eq!(credit["stream_id"], stream);
+                        assert_eq!(credit["consumed"], sent);
+                    }
+                    assert!(send(&mut channel,json!({"type":"stream_end","stream_id":stream,"offset":length,"reason":"complete"})).await);
                 } else {
                     write_frame(
                         &mut channel,
@@ -2885,4 +2922,105 @@ async fn web_resource_bridge_uses_exact_route_and_stalled_terminal_failure() {
         Err(RuntimeError::CapabilityUnavailable)
     ));
     assert_eq!(host.web_streams.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn file_export_streams_whole_original_and_retires_while_waiting() {
+    use svode_runtime::content_source::media::RANGE_RESPONSE_LIMIT;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(&fixture.path().join("host-a"), "a", "a");
+    let b = ServedCopy::new(&fixture.path().join("host-b"), "b", "b");
+    for copy in [&a, &b] {
+        copy.collection_caps.store(true, Ordering::Relaxed);
+        copy.playback_supported.store(true, Ordering::Relaxed);
+        copy.export_playback.store(true, Ordering::Relaxed);
+    }
+    let routes = RemoteRoutes::default();
+    let key = routes.prepare_copy(a.address.clone(), a.connector());
+    let other_key = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key).await;
+    let space = child_key(&routes, &key).await;
+    let other = routes.project_copy(&other_key).unwrap();
+    other.config().await.unwrap();
+    routes.bind("other-window", other.clone());
+    let issue =
+        json!({"projectPath":key,"spaceId":space,"kind":"playback","targetPath":"track.wav"});
+    route
+        .call("content_source_issue", issue.clone(), None)
+        .await
+        .unwrap();
+    let extent = route.export_extent("playback-token").await.unwrap();
+    assert_eq!(extent.length, 67_112_960);
+    assert!(other.export_extent("playback-token").await.is_err());
+    assert!(
+        routes
+            .publish_content_export::<()>("other-window", Some(&route), || panic!(
+                "foreign window publication"
+            ))
+            .is_err()
+    );
+
+    let path = fixture.path().join("original.wav");
+    let mut output = tokio::fs::File::create(&path).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        route.write_export("playback-token", extent, &mut output),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    output.flush().await.unwrap();
+    drop(output);
+    let mut output = tokio::fs::File::open(&path).await.unwrap();
+    assert_eq!(output.metadata().await.unwrap().len(), extent.length);
+    for (index, offset) in (0..extent.length)
+        .step_by(RANGE_RESPONSE_LIMIT as usize)
+        .enumerate()
+    {
+        output.seek(std::io::SeekFrom::Start(offset)).await.unwrap();
+        assert_eq!(output.read_u8().await.unwrap(), index as u8);
+        output
+            .seek(std::io::SeekFrom::Start(
+                (offset + RANGE_RESPONSE_LIMIT).min(extent.length) - 1,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(output.read_u8().await.unwrap(), index as u8);
+    }
+    assert_eq!(a.playback_ranges.load(Ordering::Relaxed), 9);
+    assert_eq!(b.playback_ranges.load(Ordering::Relaxed), 0);
+    a.gate_playback_range.store(true, Ordering::Relaxed);
+    let pending = tokio::spawn({
+        let route = route.clone();
+        async move {
+            let mut discard = tokio::io::sink();
+            route
+                .write_export("playback-token", extent, &mut discard)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), a.reading.notified())
+        .await
+        .unwrap();
+    route.release_content();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !a.playback_stopped.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        route
+            .publish_export::<()>("playback-token", || panic!("retired export cannot publish"))
+            .is_err()
+    );
 }

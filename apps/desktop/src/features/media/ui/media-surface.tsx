@@ -1,3 +1,4 @@
+import { SaveCopyControl } from "@/features/file-export";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useMemo, type ReactNode } from "react";
 import { ExternalLink, FileWarning, Globe, RefreshCw } from "lucide-react";
@@ -152,6 +153,17 @@ export function MediaSurface({
   const info = loadedSource ? (
     <MediaMetadataPopover source={loadedSource} />
   ) : undefined;
+  const objectActions = info ? (
+    <>
+      {info}
+      {loadedSource?.contentProjectPath && loadedSource.capabilityToken ? (
+        <SaveCopyControl
+          capabilityToken={loadedSource.capabilityToken}
+          filename={title}
+        />
+      ) : null}
+    </>
+  ) : undefined;
   const renderTopBar = (viewTools?: ReactNode) =>
     onClose ? (
       <PeekTopBar
@@ -170,7 +182,7 @@ export function MediaSurface({
             name={title}
           />
         }
-        info={info}
+        info={objectActions}
         viewTools={viewTools}
         changes={changes}
         openWith={renderExternalOpen("icon")}
@@ -179,7 +191,7 @@ export function MediaSurface({
       />
     ) : (
       renderMainHeader?.({
-        objectActions: info,
+        objectActions,
         viewTools,
         openWith: remote ? undefined : openWith,
       })

@@ -348,6 +348,49 @@ impl ContentSourceState {
         Ok(source.facts.clone())
     }
 
+    /// A synchronous device action must still belong to the same consumer
+    /// opening. Page reload/retarget takes this lock before retiring sources.
+    pub fn with_current_epoch<T>(
+        &self,
+        consumer: &str,
+        epoch: u64,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let epochs = self.epochs.lock().unwrap();
+        if epochs.get(consumer).copied().unwrap_or_default() != epoch {
+            return Err(RuntimeError::AddressDenied);
+        }
+        action()
+    }
+
+    /// Final device-side publication from an already verified, complete file.
+    /// Hold the existing consumer epoch and issued-file map against revoke
+    /// during the synchronous action; lock order matches issue/revoke_consumer.
+    /// This admits no new path or source and performs no transport/host effect.
+    pub fn with_current_file<T>(
+        &self,
+        consumer: &str,
+        project: &Path,
+        token: &str,
+        epoch: u64,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let project = fs::canonicalize(project).map_err(|_| RuntimeError::AddressDenied)?;
+        self.with_current_epoch(consumer, epoch, || {
+            let sources = self.sources.lock().unwrap();
+            let source = sources
+                .get(token)
+                .filter(|source| source.consumer == consumer && source.project == project)
+                .ok_or(RuntimeError::AddressDenied)?;
+            source.require_readable()?;
+            source
+                .resolve_target()
+                .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
+            source.require_live()?;
+            action()
+        })
+    }
+
     pub fn open(
         &self,
         consumer: &str,
@@ -1082,6 +1125,53 @@ mod scope_tests {
         let descriptor = state.issue(make(), epoch).unwrap();
         let token = &descriptor.capability_token;
         assert!(state.open_for_consumer("window-b", token).is_err());
+        assert!(
+            state
+                .with_current_file(
+                    "window-b",
+                    &project,
+                    token,
+                    epoch,
+                    || -> Result<(), RuntimeError> { panic!("foreign file publication") }
+                )
+                .is_err()
+        );
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            state
+                .with_current_file("window-a", &project, token, epoch, || {
+                    let state = &state;
+                    scope.spawn(move || {
+                        started_tx.send(()).unwrap();
+                        state.revoke_consumer("window-a");
+                        done_tx.send(()).unwrap();
+                    });
+                    started_rx.recv().unwrap();
+                    assert!(
+                        done_rx.try_recv().is_err(),
+                        "revoke waits for publication fence"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            done_rx.recv().unwrap();
+        });
+        assert!(
+            state
+                .with_current_file(
+                    "window-a",
+                    &project,
+                    token,
+                    epoch,
+                    || -> Result<(), RuntimeError> { panic!("retired file publication") }
+                )
+                .is_err()
+        );
+        // New exact source in new epoch is independent of the retired token.
+        let epoch = state.epoch("window-a");
+        let descriptor = state.issue(make(), epoch).unwrap();
+        let token = &descriptor.capability_token;
         let mut file = state.open_for_consumer("window-a", token).unwrap();
         let mut bytes = vec![];
         file.read_to_end(&mut bytes).await.unwrap();

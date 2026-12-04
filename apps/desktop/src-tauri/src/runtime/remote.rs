@@ -39,6 +39,7 @@ use copy::CopySource;
 mod activity;
 mod agent_projection;
 mod client;
+mod content_export;
 pub(crate) mod copy;
 mod git_projection;
 mod git_transfers;
@@ -305,6 +306,23 @@ impl RemoteRoutes {
         windows
             .get(label)
             .is_some_and(|route| std::ptr::eq(route.as_ref(), remote))
+    }
+
+    pub(crate) fn publish_content_export<T>(
+        &self,
+        label: &str,
+        remote: Option<&RemoteProject>,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let windows = self.windows.lock().unwrap();
+        match (windows.get(label), remote) {
+            (Some(current), Some(expected)) if std::ptr::eq(current.as_ref(), expected) => {
+                expected.live()?
+            }
+            (None, None) => {}
+            _ => return Err(RuntimeError::AddressDenied),
+        }
+        action()
     }
 
     fn with_current(&self, label: &str, remote: &RemoteProject, action: impl FnOnce()) {

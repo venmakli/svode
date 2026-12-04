@@ -6002,3 +6002,198 @@ async fn web_roots_deliver_exact_resources_without_host_listener_and_observe_ign
         server.kill().await.unwrap();
     }).await.expect("isolated R2 web resource owner fixture");
 }
+
+/// The export consumer requests the viewer's original content capability,
+/// not the HTML viewport or a single capped playback range. Compare the
+/// complete bounded transfer to the synthetic host bytes, without buffering
+/// the file in the fixture either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_export_exact_original_bytes_through_real_host() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use svode_runtime::content_source::media::{FULL_RESPONSE_LIMIT, RANGE_RESPONSE_LIMIT};
+    timeout(Duration::from_secs(50), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("source");
+        let other = fixture.path().join("other");
+        let child_id = make_project(&project, "Export source", Some("notes")).unwrap();
+        make_project(&other, "Other", None);
+        let notes = project.join("notes");
+        let total = FULL_RESPONSE_LIMIT + 2048;
+        let track = notes.join("track.wav");
+        let mut disk = fs::File::create(&track).unwrap();
+        disk.write_all(b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        disk.set_len(total).unwrap();
+        for (index, offset) in (RANGE_RESPONSE_LIMIT..total)
+            .step_by(RANGE_RESPONSE_LIMIT as usize)
+            .enumerate()
+        {
+            disk.seek(SeekFrom::Start(offset)).unwrap();
+            disk.write_all(&[(index + 1) as u8]).unwrap();
+        }
+        disk.seek(SeekFrom::Start(total - 4)).unwrap();
+        disk.write_all(b"tail").unwrap();
+        drop(disk);
+        let html = b"<meta charset=windows-1252><a href='image.png'>original \xe9</a>";
+        let pdf = b"%PDF exact original export fixture";
+        let office = b"PK\x03\x04 synthetic Office source bytes";
+        let mut image = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        image.extend_from_slice(&64u32.to_be_bytes());
+        image.extend_from_slice(&48u32.to_be_bytes());
+        image.extend_from_slice(&[8, 6, 0, 0, 0]);
+        fs::write(notes.join("entry.html"), html).unwrap();
+        fs::write(notes.join("document.pdf"), pdf).unwrap();
+        fs::write(notes.join("report.docx"), office).unwrap();
+        fs::write(notes.join("photo.png"), &image).unwrap();
+        fs::write(
+            notes.join("missing.pdf"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 42\n",
+        )
+        .unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let address = register(&installation, &project, "export", &host);
+        let other_address = register(&installation, &other, "other", &host);
+        let scope = project_scope(&address);
+        let mut server = installation
+            .command(&[&project, &other])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let first = connect(&installation, &mut server).await;
+        let second = connect(&installation, &mut server).await;
+        let issue =
+            |kind: &str, path: &str| json!({"kind":kind,"spaceId":child_id,"targetPath":path});
+        for (kind, name, expected) in [
+            ("document", "entry.html", html.as_slice()),
+            ("document", "document.pdf", pdf.as_slice()),
+            ("document", "report.docx", office.as_slice()),
+            ("image", "photo.png", image.as_slice()),
+        ] {
+            let descriptor = call(
+                &first,
+                scope.clone(),
+                "content_source_issue",
+                issue(kind, name),
+            )
+            .await;
+            assert_eq!(
+                read_content_bytes(
+                    &first,
+                    scope.clone(),
+                    descriptor["capabilityToken"].as_str().unwrap()
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            first
+                .call(
+                    scope.clone(),
+                    "content_source_issue",
+                    object(issue("document", "missing.pdf"))
+                )
+                .await
+                .is_err()
+        );
+        let descriptor = call(
+            &first,
+            scope.clone(),
+            "content_source_issue",
+            issue("playback", "track.wav"),
+        )
+        .await;
+        assert_eq!(descriptor["sizeBytes"], total);
+        let token = descriptor["capabilityToken"].as_str().unwrap();
+        assert!(
+            second
+                .open_range_bytes(scope.clone(), Capability::ContentSource, token.into(), 0, 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            first
+                .open_range_bytes(
+                    project_scope(&other_address),
+                    Capability::ContentSource,
+                    token.into(),
+                    0,
+                    1
+                )
+                .await
+                .is_err()
+        );
+        let mut disk = fs::File::open(&track).unwrap();
+        let mut offset = 0;
+        while offset < total {
+            let len = (total - offset).min(RANGE_RESPONSE_LIMIT);
+            let mut stream = first
+                .open_range_bytes(
+                    scope.clone(),
+                    Capability::ContentSource,
+                    token.into(),
+                    offset,
+                    len,
+                )
+                .await
+                .unwrap();
+            assert_eq!(stream.length(), Some(len));
+            let mut received = 0;
+            while let Some((bytes, confirmation)) = stream.read_unconfirmed().await.unwrap() {
+                let mut exact = vec![0; bytes.len()];
+                disk.read_exact(&mut exact).unwrap();
+                assert_eq!(bytes, exact);
+                received += bytes.len() as u64;
+                confirmation.confirm();
+            }
+            assert_eq!(received, len);
+            offset += received;
+        }
+        assert_eq!(offset, total);
+        assert_eq!(disk.read(&mut [0u8; 1]).unwrap(), 0);
+        call(
+            &first,
+            scope.clone(),
+            "content_source_validate",
+            json!({"capabilityToken":token}),
+        )
+        .await;
+        // A later copy cannot silently combine ranges of two generations.
+        let replacement = notes.join("replacement.wav");
+        fs::copy(&track, &replacement).unwrap();
+        let mut changed = fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap();
+        changed.seek(SeekFrom::Start(total - 4)).unwrap();
+        changed.write_all(b"next").unwrap();
+        drop(changed);
+        fs::rename(replacement, &track).unwrap();
+        assert!(
+            first
+                .open_range_bytes(
+                    scope.clone(),
+                    Capability::ContentSource,
+                    token.into(),
+                    RANGE_RESPONSE_LIMIT,
+                    1
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            first
+                .call(
+                    scope,
+                    "content_source_validate",
+                    object(json!({"capabilityToken":token}))
+                )
+                .await
+                .is_err()
+        );
+        server.kill().await.unwrap();
+    })
+    .await
+    .expect("bounded full original export fixture");
+}

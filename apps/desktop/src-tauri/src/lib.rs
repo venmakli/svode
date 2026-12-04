@@ -8,6 +8,7 @@ mod apps;
 mod attachments;
 mod commands;
 mod content_bridge;
+mod content_export;
 mod document;
 mod exit_sequence;
 mod external_apps;
@@ -77,6 +78,7 @@ pub fn run() {
         .manage(actors::ActorCatalogState::new())
         .manage(media::MediaSourceState::new())
         .manage(svode_runtime::content_source::ContentSourceState::default())
+        .manage(content_export::ExportAttempts::default())
         .manage(svode_runtime::attachment_import::AttachmentImports::default())
         .manage(attachments::managed_import::DeviceImportAttempts::default())
         .register_asynchronous_uri_scheme_protocol(
@@ -223,6 +225,8 @@ pub fn run() {
         })
         .invoke_handler(commands::ordered::ordered_handler![
             runtime::runtime_request,
+            content_export::save_content_copy,
+            content_export::cancel_content_copy,
             ssh::inspection::ssh_inspect_start,
             ssh::catalog::ssh_saved_machines,
             ssh::catalog::copies::linked_project_copies,

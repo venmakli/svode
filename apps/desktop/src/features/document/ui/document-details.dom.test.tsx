@@ -81,12 +81,17 @@ if (process.env.SVODE_DOCUMENT_DETAILS_DOM !== "1") {
     await new Promise((resolve) => setTimeout(resolve, 30));
   }
 
+  const exports: unknown[] = [];
   async function setup() {
     const { mockNativeIpc } = await import("@/platform/native/testing");
-    mockNativeIpc(async (command) => {
+    mockNativeIpc(async (command, args) => {
       if (command === "content_source_issue")
         return { ...inspect(), capabilityToken: "document-token" };
       if (command === "document_list_external_apps") return [];
+      if (command === "save_content_copy") {
+        exports.push(args);
+        return "saved";
+      }
       if (command === "content_source_revoke") return null;
       if (command.startsWith("plugin:event|")) return 1;
       throw new Error(`Unexpected command: ${command}`);
@@ -238,5 +243,77 @@ if (process.env.SVODE_DOCUMENT_DETAILS_DOM !== "1") {
     await act(async () => {
       root?.unmount();
     });
+  });
+  test("main and Peek expose Save a copy from the admitted document source", async () => {
+    inspect = () => ({
+      format: "pdf",
+      sizeBytes: 12,
+      generation: "g2",
+      capabilityToken: "document-token",
+      modifiedAt: MODIFIED_AT,
+    });
+    const { TooltipProvider, DocumentSurface } = await setup();
+    (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          convertFileSrc: (path: string, protocol: string) => string;
+        };
+      }
+    ).__TAURI_INTERNALS__.convertFileSrc = (path, protocol) =>
+      `${protocol}://localhost/${path}`;
+    const originalFetch = globalThis.fetch;
+    // Keep the renderer loading; the exact issued raw source is available
+    // independently of its decoded preview.
+    globalThis.fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) =>
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new Error("aborted")),
+          { once: true },
+        ),
+      )) as typeof fetch;
+    try {
+      for (const peek of [false, true]) {
+        await render(
+          <TooltipProvider>
+            <DocumentSurface
+              path="docs/report.pdf"
+              projectPath="/work/project"
+              spaceId={null}
+              spacePath="/work/project"
+              {...(peek
+                ? { onClose: () => undefined }
+                : {
+                    renderMainHeader: (header) => (
+                      <header data-main-header>{header.objectActions}</header>
+                    ),
+                  })}
+            />
+          </TooltipProvider>,
+        );
+        const rootHeader = doc.querySelector(
+          peek ? "[data-peek-top-bar]" : "[data-main-header]",
+        )!;
+        const save = rootHeader.querySelector<HTMLButtonElement>(
+          '[aria-label="Save a copy"]',
+        )!;
+        expect(save).not.toBeNull();
+        await act(async () => {
+          save.click();
+          await settle();
+        });
+        expect(exports.at(-1)).toMatchObject({
+          capabilityToken: "document-token",
+          filename: "report.pdf",
+        });
+      }
+    } finally {
+      await act(async () => {
+        root?.unmount();
+        root = null;
+        await settle();
+      });
+      globalThis.fetch = originalFetch;
+    }
   });
 }

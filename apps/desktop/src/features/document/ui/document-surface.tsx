@@ -1,3 +1,4 @@
+import { SaveCopyControl } from "@/features/file-export";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { FileText, FileWarning, KeyRound, RefreshCw } from "lucide-react";
@@ -138,11 +139,25 @@ function PreviewDocumentSurface({
       parts={documentPartCount(session.state)}
     />
   ) : undefined;
+  const copySource = session.state.phase === "failed" ? null : session.source;
+  const objectActions = info ? (
+    <>
+      {info}
+      {copySource?.contentProjectPath &&
+      copySource.capabilityToken &&
+      ["pdf", "docx", "xlsx", "pptx", "html"].includes(copySource.format) ? (
+        <SaveCopyControl
+          capabilityToken={copySource.capabilityToken}
+          filename={title}
+        />
+      ) : null}
+    </>
+  ) : undefined;
   const renderTopBar = (viewTools?: ReactNode) =>
     onClose ? (
       <PeekTopBar
         identity={<PeekIdentity icon={<FileText />} name={title} />}
-        info={info}
+        info={objectActions}
         viewTools={viewTools}
         changes={changes}
         openWith={remote ? undefined : <OpenWithControl groups={[openWith]} />}
@@ -151,7 +166,7 @@ function PreviewDocumentSurface({
       />
     ) : (
       renderMainHeader?.({
-        objectActions: info,
+        objectActions,
         viewTools,
         openWith: remote ? undefined : openWith,
       })

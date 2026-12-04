@@ -1,4 +1,13 @@
 {
+  "file_export_save_copy": "Save a copy",
+  "file_export_cancel": "Cancel saving copy",
+  "file_export_saved": "Copy saved",
+  "file_export_failed": "Could not save the copy. Try again.",
+  "file_export_capability_unavailable": "This source cannot be saved by the current runtime.",
+  "file_export_source_changed": "The source changed or is no longer available. Reopen it to save a copy.",
+  "file_export_source_missing": "The original file is not available on its machine.",
+  "file_export_destination_changed": "The chosen destination changed. Its existing file was not replaced.",
+  "file_export_destination_unavailable": "Could not write the chosen destination.",
   "scope_surface_readme": "Readme",
   "scope_surface_app": "App",
   "scope_surface_pages": "Pages",

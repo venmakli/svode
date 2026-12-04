@@ -269,8 +269,9 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
   }
 
   test("an image puts ⓘ after the name and its tools before Open with, in main and peek", async () => {
+    const exports: unknown[] = [];
     const { mockNativeIpc } = await import("@/platform/native/testing");
-    mockNativeIpc(async (command) => {
+    mockNativeIpc(async (command, args) => {
       if (command === "content_source_issue") {
         return {
           animated: false,
@@ -298,6 +299,10 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
             icon: null,
           },
         ];
+      }
+      if (command === "save_content_copy") {
+        exports.push(args);
+        return "saved";
       }
       if (command === "content_source_revoke") return null;
       if (command.startsWith("plugin:event|")) return 1;
@@ -360,6 +365,15 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
     // Main: ⓘ, the image tools and Open with go to the header; the surface
     // keeps no row of its own and no Pin.
     await mount(false);
+    const save = doc.querySelector<HTMLButtonElement>(
+      '[aria-label="Save a copy"]',
+    )!;
+    expect(save).not.toBeNull();
+    await act(async () => {
+      save.click();
+      await settle();
+    });
+    expect(exports[0]).toMatchObject({ capabilityToken: "token" });
     const header = doc.querySelector("[data-main-header]")!;
     expect(
       precede([
@@ -379,6 +393,9 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
 
     // Peek: identity · ⓘ · tools · Changes · Open with · Expand · ×, one row.
     await mount(true);
+    expect(
+      doc.querySelector('[data-peek-top-bar] [aria-label="Save a copy"]'),
+    ).not.toBeNull();
     expect(doc.querySelectorAll("[data-peek-top-bar]").length).toBe(1);
     const bar = doc.querySelector("[data-peek-top-bar]")!;
     const tools = bar.querySelector("[data-view-tools]")!;

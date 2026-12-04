@@ -1,4 +1,13 @@
 {
+  "file_export_save_copy": "Сохранить копию",
+  "file_export_cancel": "Отменить сохранение копии",
+  "file_export_saved": "Копия сохранена",
+  "file_export_failed": "Не удалось сохранить копию. Попробуйте снова.",
+  "file_export_capability_unavailable": "Текущий runtime не может сохранить копию этого источника.",
+  "file_export_source_changed": "Источник изменился или недоступен. Откройте его снова, чтобы сохранить копию.",
+  "file_export_source_missing": "Исходный файл недоступен на его машине.",
+  "file_export_destination_changed": "Выбранное место изменилось. Существующий файл не заменён.",
+  "file_export_destination_unavailable": "Не удалось записать файл в выбранное место.",
   "scope_surface_readme": "Описание",
   "scope_surface_app": "Приложение",
   "scope_surface_pages": "Страницы",
