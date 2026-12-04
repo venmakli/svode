@@ -127,8 +127,15 @@ if (process.env.SVODE_LETTER_DOM !== "1") {
     useScopeSurfaceStore: (selector: (state: unknown) => unknown) =>
       selector({ surfaceByOwnerKey: {} }),
   }));
+  const shellState = {
+    mainSurface: "content",
+    mainSessionTarget: null,
+    mainSessionDraft: null,
+    openAppSettings() {},
+  };
   mock.module("../model", () => ({
-    useShellStore: () => ({ openAppSettings() {} }),
+    useShellStore: (selector?: (state: typeof shellState) => unknown) =>
+      selector ? selector(shellState) : shellState,
   }));
   mock.module("../agent-session-peek-host", () => ({
     useStartSessionInMainArea: () => async () => {},
