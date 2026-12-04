@@ -4726,7 +4726,7 @@ async fn killing_the_process_trees_ends_the_agents_with_their_descendants_withou
 #[cfg(unix)]
 fn tree_agent_then(pids: &Path, then: &str) -> AcpLaunch {
     let script = format!(
-        r#"sleep 600 </dev/null >/dev/null 2>&1 & echo "$$ $!" > "$SVODE_TREE"
+        r#"/bin/sh -c ': > "$SVODE_TREE.descendant-ready"; exec sleep 600' </dev/null >/dev/null 2>&1 & echo "$$ $!" > "$SVODE_TREE"
 IFS= read -r line; id=${{line#'{{"id":'}}; id=${{id%%,*}}
 printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"list":{{}}}}}},"agentInfo":{{"name":"sh","version":"1"}}}}}}\n' "$id"
 {then}"#
@@ -4786,15 +4786,22 @@ async fn an_agent_that_stops_reading_is_ended_with_its_descendants() {
         .unwrap();
     let id = lease.connection();
     let tree = tree_pids(&pids).await;
-    // A request written before the agent closes its input would only wait.
+    // The parent's close marker alone is not sufficient: a newly forked
+    // descendant can still hold an inherited input pipe until it has installed
+    // its redirections and executed. Wait for both before writing the request.
     let input_closed = dir.path().join("pids.closed");
+    let descendant_ready = dir.path().join("pids.descendant-ready");
     for _ in 0..250 {
-        if input_closed.exists() {
+        if input_closed.exists() && descendant_ready.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(input_closed.exists(), "the agent closes its input");
+    assert!(
+        descendant_ready.exists(),
+        "the descendant redirects its pipes"
+    );
     // Its output stays open; the write into its closed input fails, and the
     // next request finds the connection gone.
     assert_eq!(

@@ -5067,7 +5067,8 @@ async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen()
         fs::write(independent.join(".assets/old.png"), bytes).unwrap();
         fs::write(independent.join("Plan/README.md"), original(".assets/old.png")).unwrap();
         let git = |repository:&Path,args:&[&str]| {
-            let output=Command::new("git").arg("-C").arg(repository).args(args).output().unwrap();
+            // The fixture is an external observer, not a concurrent index writer.
+            let output=Command::new("git").env("GIT_OPTIONAL_LOCKS","0").arg("-C").arg(repository).args(args).output().unwrap();
             assert!(output.status.success(),"{repository:?} {args:?}: {output:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };
