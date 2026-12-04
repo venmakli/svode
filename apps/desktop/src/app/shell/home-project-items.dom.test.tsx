@@ -111,6 +111,8 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
       commands.push([command, args]);
       const path = args.projectPath as string;
       switch (command) {
+        case "linked_project_copies":
+          return { localMachineId: "fixture-machine", groups: [] };
         case "navigation_read":
           if (failReads) throw new Error("unreadable");
           return stateOf(path);
@@ -182,6 +184,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     lfsState: "n/a" as const,
   });
   const spaceState = {
+    rootSpaces: [project("active")],
     activeRootId: "active" as string | null,
     activeRootPath: "/projects/active" as string | null,
     activeSpaceId: null,
@@ -262,6 +265,8 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     status: "ready" | "missing" = "ready",
   ) {
     await act(async () => root.render(null));
+    // The fixture is an independent project, not a linked-copy group.
+    spaceState.rootSpaces = [project("active"), project(id, status)];
     await act(async () =>
       root.render(
         <TooltipProvider delayDuration={0}>

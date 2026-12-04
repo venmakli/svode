@@ -106,6 +106,7 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
     }),
     RepositoryAccessInlineRecovery: () => null,
     RepositoryAccessPrimaryButton: () => null,
+    GitRemoteAuthDialog: () => null,
   }));
   mock.module("../hooks/use-space-settings-health", () => ({
     useSpaceSettingsHealth: () => ({}),
