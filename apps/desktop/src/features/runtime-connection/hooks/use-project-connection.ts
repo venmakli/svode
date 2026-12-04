@@ -15,6 +15,7 @@ export function useProjectConnection(projectPath: string | null) {
   const copySession = useSyncExternalStore(
     subscribeActiveCopySession,
     getActiveCopySession,
+    () => undefined,
   );
   const [retrying, setRetrying] = useState(false);
   const [recovery, setRecovery] = useState<{
