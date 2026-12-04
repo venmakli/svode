@@ -20,16 +20,20 @@ export type ContentSourceKind =
   | "skill_image";
 
 function sourceError(error: unknown): unknown {
+  if (typeof error !== "object" || error === null) return error;
+  // Direct URI delivery returns the Rust wire envelope; runtime IPC has
+  // already decoded it. Both carry the same content-source evidence.
+  const category =
+    "class" in error ? error.class : "kind" in error ? error.kind : undefined;
   if (
-    typeof error === "object" &&
-    error !== null &&
-    "kind" in error &&
-    error.kind === "operation" &&
+    category === "operation" &&
     "code" in error &&
     error.code === "content_source" &&
     "evidence" in error
   )
     return error.evidence;
+  if (category === "address_denied" || category === "runtime_restarted")
+    return { kind: "source_changed", message: "Source no longer available" };
   return error;
 }
 export async function issueContentSource<T>(

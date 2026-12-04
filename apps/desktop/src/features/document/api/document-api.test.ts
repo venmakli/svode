@@ -70,6 +70,29 @@ test("Skill document reads a scoped capability and releases that exact source", 
     expect(
       documentExternalOpenTarget(target, () => undefined).reveal,
     ).toBeUndefined();
+    globalThis.fetch = (async (_url: Parameters<typeof fetch>[0]) =>
+      Response.json(
+        {
+          class: "operation",
+          code: "content_source",
+          evidence: { kind: "source_changed", message: "Source changed" },
+        },
+        { status: 404 },
+      )) as typeof fetch;
+    await expect(loadDocumentBytes(target, descriptor)).rejects.toMatchObject({
+      kind: "source_changed",
+    });
+    globalThis.fetch = (async (_url: Parameters<typeof fetch>[0]) =>
+      Response.json(
+        {
+          class: "address_denied",
+        },
+        { status: 404 },
+      )) as typeof fetch;
+    await expect(loadDocumentBytes(target, descriptor)).rejects.toMatchObject({
+      kind: "source_changed",
+    });
+
     await releaseDocumentSource(descriptor);
     expect(calls).toEqual([
       {
