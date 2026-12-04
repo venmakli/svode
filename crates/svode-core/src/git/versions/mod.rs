@@ -33,14 +33,15 @@ use std::path::Path;
 
 pub use changes::{ChangeStatus, PathChange};
 pub use facts::{ChangeFact, General, GroupFacts, Place, PlacedFact, Sensitive};
-pub(crate) use group::is_page;
 pub use group::{GroupKind, PendingOperation, VersionGroup, is_system_path};
+pub(crate) use group::{admission_owners, is_page};
 pub use message::{MessageLanguage, VersionMessage, compose};
 pub use uncommitted::{HiddenFiles, UncommittedGroup, UncommittedGroups, uncommitted};
 
 use super::GitError;
 use super::cli::{GitCli, literal_pathspec_input};
 use super::diagnostics::{GitStage, HookTrace};
+use super::version_context::VersionWork;
 use super::{branch, ops, staging};
 use changes::Sources;
 
@@ -55,10 +56,12 @@ pub struct PlannedVersion {
 /// What a grouped commit did: the commits it created and the pending
 /// registrations it settled (all of whose groups landed or had nothing to
 /// commit), as indices of the given operations.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct CommitReport {
     pub commits: usize,
     pub settled: Vec<usize>,
+    // Keep the admitted authors until the derived parent pointer lands.
+    pub(crate) works: Vec<VersionWork>,
 }
 
 /// A grouped commit that stopped at a group; the groups before it landed.
@@ -101,6 +104,7 @@ pub async fn commit_grouped(
     paths: &[String],
     operations: &[PendingOperation],
     language: MessageLanguage,
+    fallback: Option<VersionWork>,
 ) -> Result<CommitReport, CommitFailure> {
     let fail = |error, report| CommitFailure { error, report };
     let prepared = match prepare(cli, repo, paths).await {
@@ -109,6 +113,7 @@ pub async fn commit_grouped(
             return Ok(CommitReport {
                 commits: 0,
                 settled: (0..operations.len()).collect(),
+                works: Vec::new(),
             });
         }
         Err(error) => return Err(fail(error, CommitReport::default())),
@@ -138,7 +143,9 @@ pub async fn commit_grouped(
         .collect::<Vec<_>>();
     let mut landed = Vec::new();
     let mut commits = 0;
-    let report = |landed: &[usize], commits| CommitReport {
+    let mut works = Vec::new();
+    let report = |landed: &[usize], commits, works| CommitReport {
+        works,
         commits,
         settled: membership
             .iter()
@@ -149,23 +156,85 @@ pub async fn commit_grouped(
     };
     for (index, version) in planned.iter().enumerate() {
         let group_paths = version.group.paths();
-        match commit_prepared(
-            cli,
-            repo,
-            &group_paths,
-            &prepared.present,
-            &version.message.text(),
-        )
-        .await
-        {
+        let work = match group_work(repo, &version.group, operations, fallback.as_ref()).await {
+            Ok(work) => work,
+            Err(error) => return Err(fail(error, report(&landed, commits, works))),
+        };
+        let message = version.message.text();
+        let commit = commit_prepared(cli, repo, &group_paths, &prepared.present, &message);
+        let result = match work.as_ref() {
+            Some(work) => work.scope(commit).await,
+            None => commit.await,
+        };
+        match result {
             Ok(committed) => {
                 commits += usize::from(committed);
                 landed.push(index);
+                if committed && let Some(work) = work {
+                    works.push(work);
+                }
             }
-            Err(error) => return Err(fail(error, report(&landed, commits))),
+            Err(error) => return Err(fail(error, report(&landed, commits, works))),
         }
     }
-    Ok(report(&landed, commits))
+    Ok(report(&landed, commits, works))
+}
+
+// Use the existing group membership and path claims, never filesystem
+// notifications, to pick the work that owns this version. If a group would
+// combine incompatible authors there is no safe commit for that group.
+async fn group_work(
+    repo: &Path,
+    group: &VersionGroup,
+    operations: &[PendingOperation],
+    fallback: Option<&VersionWork>,
+) -> Result<Option<VersionWork>, GitError> {
+    let paths = group.paths();
+    let mut work: Option<VersionWork> = None;
+    let mut unknown = Vec::new();
+    for path in &paths {
+        let mut known = false;
+        for registration in operations.iter().filter(|registration| {
+            registration
+                .paths
+                .iter()
+                .any(|root| group::at_or_under(path, root))
+        }) {
+            let Some(candidate) = registration.work.as_ref() else {
+                continue;
+            };
+            known = true;
+            candidate.recover_for_closing(repo).await?;
+            if let Some(first) = work.as_ref() {
+                if !first.compatible(candidate, repo).await? {
+                    return Err(GitError::VersionAuthorConflict);
+                }
+            } else {
+                work = Some(candidate.clone());
+            }
+        }
+        if !known {
+            unknown.push(path.clone());
+        }
+    }
+    if !unknown.is_empty()
+        && let Some(fallback) = fallback
+    {
+        fallback.admit_repository_paths(repo, &unknown).await?;
+        if let Some(first) = work.as_ref() {
+            if !first.compatible(fallback, repo).await? {
+                return Err(GitError::VersionAuthorConflict);
+            }
+        } else {
+            work = Some(fallback.clone());
+        }
+    }
+    if let Some(work) = &work {
+        // Include the complete selected group, e.g. a path recognized by
+        // Git as a rename endpoint, before creating its commit.
+        work.admit_repository_paths(repo, &paths).await?;
+    }
+    Ok(work)
 }
 
 /// Commit `paths` (a scope Git expands) as one version whose message
@@ -176,6 +245,7 @@ pub async fn commit_single(
     paths: &[String],
     language: MessageLanguage,
 ) -> Result<bool, GitError> {
+    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     let Some(prepared) = prepare(cli, repo, paths).await? else {
         return Ok(false);
     };
@@ -202,6 +272,7 @@ pub(crate) async fn commit_exact(
     paths: &[String],
     message: &str,
 ) -> Result<bool, GitError> {
+    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     let Some(prepared) = prepare(cli, repo, paths).await? else {
         return Ok(false);
     };
@@ -258,7 +329,6 @@ async fn prepare(
     if paths.is_empty() {
         return Ok(None);
     }
-    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     branch::prepare_existing(cli, repo).await?;
     let paths = staging::resolve(cli, repo, paths).await?;
     if paths.is_empty() {

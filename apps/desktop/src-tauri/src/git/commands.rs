@@ -448,7 +448,6 @@ impl GitOperations for crate::runtime::LocalRuntime<'_> {
         if file_path == ".svode/AGENTS.md"
             && let Some(project) = &project
         {
-            super::access::require_repository_mutation(&app, &path).await?;
             autocommit
                 .commit_system_manual_now(
                     project.clone(),

@@ -65,6 +65,8 @@ pub struct GitRuntime {
     operations: Arc<Operations>,
     repository: GitRepositoryState,
     versions: VersionAuthority,
+    #[cfg(test)]
+    test_version_authority: bool,
 }
 
 impl GitRuntime {
@@ -78,6 +80,8 @@ impl GitRuntime {
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
             versions: VersionAuthority::default(),
+            #[cfg(test)]
+            test_version_authority: false,
         }
     }
 
@@ -89,6 +93,8 @@ impl GitRuntime {
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
             versions: VersionAuthority::default(),
+            #[cfg(test)]
+            test_version_authority: false,
         }
     }
 
@@ -99,6 +105,8 @@ impl GitRuntime {
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
             versions: VersionAuthority::default(),
+            #[cfg(test)]
+            test_version_authority: false,
         }
     }
 
@@ -139,6 +147,55 @@ impl GitRuntime {
 
     pub fn pending(&self) -> Arc<PendingPaths> {
         self.repository.pending()
+    }
+
+    pub fn record_space_creation(
+        &self,
+        project: &Path,
+        id: &str,
+        git_type: crate::storage::config::SpaceGitType,
+        folder: &str,
+    ) {
+        if super::version_context::VersionWork::current().is_none() {
+            return;
+        }
+        self.pending().record_creation(project, id);
+        self.record_pending_system(
+            project,
+            project,
+            &super::space_creation::creation_paths(git_type, folder),
+        );
+    }
+
+    /// A known immediate system/exact writer can leave its changes for
+    /// later explicit or automatic persistence. Preserve the same admitted
+    /// work rather than making it an unknown filesystem notification.
+    pub fn record_pending_system(&self, space: &Path, repo: &Path, paths: &[String]) {
+        if super::version_context::VersionWork::current().is_none() || paths.is_empty() {
+            return;
+        }
+        let owner = if super::access::local_repository_root(space).ok()
+            == super::access::local_repository_root(repo).ok()
+        {
+            space
+        } else {
+            repo
+        };
+        self.pending()
+            .record_system(owner, paths.iter().map(|path| repo.join(path)).collect());
+    }
+
+    pub(crate) fn version_authority_active(&self) -> bool {
+        #[cfg(test)]
+        if self.test_version_authority {
+            return true;
+        }
+        super::version_context::VERSION_AUTHORITY_ACTIVE
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activate_version_authority_for_tests(&mut self) {
+        self.test_version_authority = true;
     }
 
     pub fn version_work(&self, source: AuthorSource) -> VersionWork {

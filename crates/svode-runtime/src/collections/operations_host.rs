@@ -112,6 +112,7 @@ async fn require_planned_mutation_paths(
     space: &str,
     mut paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, AppError> {
+    svode_core::git::version_context::admit_mutation_paths(&paths).await?;
     paths.push(PathBuf::from(space));
     crate::git::access::require_each_repository(paths.clone(), |repository| async move {
         host.authorize_mutation(&repository).await

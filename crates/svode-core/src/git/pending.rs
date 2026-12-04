@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::version_context::VersionWork;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StructuralOp {
@@ -122,6 +124,9 @@ impl StructuralChange {
 
 #[derive(Clone)]
 struct PendingItem {
+    sequence: u64,
+    work: Option<VersionWork>,
+    content: bool,
     change: Option<StructuralChange>,
     paths: Vec<PathBuf>,
 }
@@ -139,11 +144,22 @@ impl PendingItem {
     /// file saved inside a relocated or created folder belongs to that
     /// operation.
     fn touches(&self, anchors: &[PathBuf]) -> bool {
+        let managed = self.work.is_some();
+        let physical = |path: &Path| {
+            super::version_context::physical_path(path).unwrap_or_else(|_| path.to_owned())
+        };
         anchors.iter().any(|anchor| {
-            self.paths.iter().any(|path| path == anchor)
-                || self
-                    .endpoints()
-                    .any(|endpoint| anchor.starts_with(endpoint))
+            self.paths.iter().any(|path| {
+                path == anchor
+                    || managed && {
+                        let anchor = physical(anchor);
+                        let path = physical(path);
+                        anchor.starts_with(&path) || path.starts_with(&anchor)
+                    }
+            }) || self.endpoints().any(|endpoint| {
+                anchor.starts_with(endpoint)
+                    || managed && physical(anchor).starts_with(physical(endpoint))
+            })
         })
     }
 }
@@ -165,10 +181,16 @@ impl PendingSave {
 
     /// The taken registrations in order: the operation, when one was
     /// described, and its paths.
-    pub fn registrations(&self) -> impl Iterator<Item = (Option<&StructuralChange>, &[PathBuf])> {
-        self.items
-            .iter()
-            .map(|item| (item.change.as_ref(), item.paths.as_slice()))
+    pub fn registrations(
+        &self,
+    ) -> impl Iterator<Item = (Option<&StructuralChange>, &[PathBuf], Option<&VersionWork>)> {
+        self.items.iter().map(|item| {
+            (
+                item.change.as_ref(),
+                item.paths.as_slice(),
+                item.work.as_ref(),
+            )
+        })
     }
 
     pub fn complete(&mut self) {
@@ -203,6 +225,8 @@ impl Drop for PendingSave {
 #[derive(Default)]
 pub struct PendingPaths {
     pending: Arc<Mutex<HashMap<PathBuf, PendingBatch>>>,
+    creations: Mutex<HashMap<PathBuf, HashMap<String, VersionWork>>>,
+    registrations: AtomicU64,
 }
 
 impl PendingPaths {
@@ -235,11 +259,28 @@ impl PendingPaths {
     }
 
     pub fn record(&self, space: &Path, change: Option<StructuralChange>, paths: Vec<PathBuf>) {
+        self.record_with_intent(space, change, paths, true);
+    }
+
+    pub(crate) fn record_system(&self, space: &Path, paths: Vec<PathBuf>) {
+        self.record_with_intent(space, None, paths, false);
+    }
+
+    fn record_with_intent(
+        &self,
+        space: &Path,
+        change: Option<StructuralChange>,
+        paths: Vec<PathBuf>,
+        content: bool,
+    ) {
         let mut map = self.pending.lock().unwrap();
         let entry = map
             .entry(space.to_path_buf())
             .or_insert_with(|| PendingBatch { items: Vec::new() });
         entry.items.push(PendingItem {
+            sequence: self.registrations.fetch_add(1, Ordering::SeqCst),
+            work: VersionWork::current(),
+            content,
             change,
             paths: paths
                 .into_iter()
@@ -256,20 +297,135 @@ impl PendingPaths {
 
     pub fn clear(&self) {
         self.pending.lock().unwrap().clear();
+        self.creations.lock().unwrap().clear();
+    }
+
+    /// A SpaceRef may be committed later by a different caller/placement
+    /// timer. The successful creation retains its original work by identity.
+    pub(crate) fn record_creation(&self, project: &Path, id: &str) {
+        if let Some(work) = VersionWork::current() {
+            self.creations
+                .lock()
+                .unwrap()
+                .entry(canonical(project))
+                .or_default()
+                .insert(id.to_owned(), work);
+        }
+    }
+
+    pub(crate) fn creation_work(&self, project: &Path, id: &str) -> Option<VersionWork> {
+        self.creations
+            .lock()
+            .unwrap()
+            .get(&canonical(project))?
+            .get(id)
+            .cloned()
+    }
+
+    pub(crate) fn retain_creations(&self, project: &Path, ids: &HashSet<String>) {
+        let mut creations = self.creations.lock().unwrap();
+        let project = canonical(project);
+        if let Some(entries) = creations.get_mut(&project) {
+            entries.retain(|id, _| ids.contains(id));
+            if entries.is_empty() {
+                creations.remove(&project);
+            }
+        }
+    }
+
+    /// The original work of an exact manual recovery path. A manual
+    /// close is not permission to substitute the current caller's author.
+    pub(crate) async fn work_for_paths(
+        &self,
+        repo: &Path,
+        paths: &[String],
+    ) -> Result<Option<VersionWork>, super::GitError> {
+        let root = super::access::local_repository_root(repo)?;
+        let selected = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
+        let works = self
+            .peek_under(repo)
+            .into_iter()
+            .filter(|registration| {
+                super::access::local_repository_root(&registration.space)
+                    .as_ref()
+                    .ok()
+                    == Some(&root)
+                    && registration.paths.iter().any(|path| {
+                        super::version_context::physical_path(path).is_ok_and(|path| {
+                            selected
+                                .iter()
+                                .any(|candidate| candidate.starts_with(&path))
+                        })
+                    })
+            })
+            .filter_map(|registration| registration.work)
+            .collect::<Vec<_>>();
+        for work in &works {
+            work.recover_for_closing(repo).await?;
+        }
+        let work = super::version_context::delivery_work(&works, repo).await?;
+        if let Some(work) = &work {
+            work.admit_repository_paths(repo, paths).await?;
+        }
+        Ok(work)
+    }
+
+    /// Capture before reading Git status so a later recorded work is never
+    /// mistaken for an older clean registration.
+    pub(crate) fn watermark(&self) -> u64 {
+        self.registrations.load(Ordering::SeqCst)
+    }
+
+    /// A reverted/no-op managed group has no version to land. Retire only
+    /// clean registrations, keeping any connected relocation/operation with
+    /// real dirty paths. A registration after the status sample survives.
+    pub(crate) fn settle_clean(&self, repository: &Path, dirty: &[String], before: u64) {
+        let Ok(repository) = repository.canonicalize() else {
+            return;
+        };
+        let dirty_paths = dirty
+            .iter()
+            .map(|path| repository.join(path))
+            .collect::<Vec<_>>();
+        let mut pending = self.pending.lock().unwrap();
+        for (space, batch) in pending.iter_mut() {
+            if super::access::local_repository_root(space).as_ref().ok() != Some(&repository) {
+                continue;
+            }
+            let mut chosen = batch
+                .items
+                .iter()
+                .map(|item| {
+                    item.paths.iter().chain(item.endpoints()).any(|path| {
+                        let path = super::version_context::physical_path(path)
+                            .unwrap_or_else(|_| canonical(path));
+                        dirty_paths.iter().any(|dirty| dirty.starts_with(&path))
+                    })
+                })
+                .collect::<Vec<_>>();
+            grow_lineage(&batch.items, &mut chosen);
+            let mut chosen = chosen.into_iter();
+            batch.items.retain(|item| {
+                chosen.next().unwrap_or(false) || item.work.is_none() || item.sequence >= before
+            });
+        }
     }
 
     /// The Spaces at or under `root` with registrations waiting for a
     /// commit, and those registrations in order, without taking them.
     pub fn peek_under(&self, root: &Path) -> Vec<PeekedRegistration> {
         let map = self.pending.lock().unwrap();
+        let physical_root = canonical(root);
         let mut peeked = Vec::new();
         for (space, batch) in map.iter() {
-            if !space.starts_with(root) && !canonical(space).starts_with(root) {
+            if !space.starts_with(root) && !canonical(space).starts_with(&physical_root) {
                 continue;
             }
             for item in &batch.items {
                 peeked.push(PeekedRegistration {
                     space: space.clone(),
+                    work: item.work.clone(),
+                    content: item.content,
                     change: item.change.clone(),
                     paths: item.paths.clone(),
                 });
@@ -283,6 +439,8 @@ impl PendingPaths {
 /// waits in.
 #[derive(Debug, Clone)]
 pub struct PeekedRegistration {
+    pub work: Option<VersionWork>,
+    pub content: bool,
     pub space: PathBuf,
     pub change: Option<StructuralChange>,
     pub paths: Vec<PathBuf>,
@@ -300,10 +458,19 @@ fn lineage(items: &[PendingItem], anchors: &[PathBuf]) -> Vec<bool> {
         .iter()
         .map(|item| item.touches(anchors))
         .collect::<Vec<_>>();
+    grow_lineage(items, &mut chosen);
+    chosen
+}
+
+fn grow_lineage(items: &[PendingItem], chosen: &mut [bool]) {
     loop {
         let mut ids = HashSet::new();
         let mut endpoints = HashSet::new();
-        for (item, _) in items.iter().zip(&chosen).filter(|(_, chosen)| **chosen) {
+        for (item, _) in items
+            .iter()
+            .zip(chosen.iter())
+            .filter(|(_, chosen)| **chosen)
+        {
             ids.extend(item.id());
             endpoints.extend(item.endpoints().cloned());
         }
@@ -319,7 +486,7 @@ fn lineage(items: &[PendingItem], anchors: &[PathBuf]) -> Vec<bool> {
             }
         }
         if !grew {
-            return chosen;
+            return;
         }
     }
 }

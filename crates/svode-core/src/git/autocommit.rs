@@ -151,10 +151,12 @@ impl AutocommitService {
         let git_type = ops::detect_space_git_type(&cli, &project_path, &space_path).await?;
         let policy_path = policy_path_for_git_type(&project_path, &space_path, git_type);
         if !background_commit_allowed(policy_path, CommitIntent::SystemConfig) {
+            self.retain_system_scope(&cli, &project_path, &space_path, git_type, kind)
+                .await;
             return Ok(());
         }
 
-        do_commit_system(
+        let result = do_commit_system(
             &self.runtime,
             self.host.as_ref(),
             &project_path,
@@ -163,7 +165,10 @@ impl AutocommitService {
             kind,
             CommitIntent::SystemConfig,
         )
-        .await
+        .await;
+        self.retain_system_scope(&cli, &project_path, &space_path, git_type, kind)
+            .await;
+        result
     }
 
     /// Commit a system-level change from an explicit user save path. Manual
@@ -185,16 +190,85 @@ impl AutocommitService {
             return Ok(());
         }
 
-        do_commit_system(
-            &self.runtime,
-            self.host.as_ref(),
-            &project_path,
-            &space_path,
-            git_type,
-            kind,
-            CommitIntent::ManualExplicit,
-        )
-        .await
+        let repo = policy_path_for_git_type(&project_path, &space_path, git_type);
+        let paths = kind
+            .paths()
+            .iter()
+            .map(|path| {
+                super::path::repo_relative_from_base(
+                    repo,
+                    &space_path.join(path),
+                    super::path::RootMode::Reject,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let work = self.pending.work_for_paths(repo, &paths).await?;
+        let commit = async {
+            self.host.authorize_repository(repo).await?;
+            do_commit_system(
+                &self.runtime,
+                self.host.as_ref(),
+                &project_path,
+                &space_path,
+                git_type,
+                kind,
+                CommitIntent::ManualExplicit,
+            )
+            .await
+        };
+        let result = match work {
+            Some(work) => work.scope(commit).await,
+            None => commit.await,
+        };
+        let before = self.pending.watermark();
+        if let Ok(status) = ops::full_status(&cli, repo).await {
+            self.pending.settle_clean(
+                repo,
+                &status
+                    .files
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect::<Vec<_>>(),
+                before,
+            );
+        }
+        result
+    }
+
+    async fn retain_system_scope(
+        &self,
+        cli: &GitCli,
+        project: &Path,
+        space: &Path,
+        git_type: SpaceGitType,
+        kind: SystemCommitKind,
+    ) {
+        if super::version_context::VersionWork::current().is_none() {
+            return;
+        }
+        let repo = policy_path_for_git_type(project, space, git_type);
+        let requested = kind
+            .paths()
+            .iter()
+            .filter_map(|path| {
+                super::path::repo_relative_from_base(
+                    repo,
+                    &space.join(path),
+                    super::path::RootMode::Reject,
+                )
+                .ok()
+            })
+            .collect::<Vec<_>>();
+        let dirty = ops::full_status(cli, repo).await.ok();
+        let paths = requested
+            .into_iter()
+            .filter(|path| {
+                dirty
+                    .as_ref()
+                    .is_none_or(|status| status.files.iter().any(|file| file.path == *path))
+            })
+            .collect::<Vec<_>>();
+        self.runtime.record_pending_system(space, repo, &paths);
     }
 
     /// Capture background exact-path eligibility before the owning mutation.
@@ -244,6 +318,9 @@ impl AutocommitService {
         if outcome == ExactPathPersistenceOutcome::Committed {
             self.host.publish_commit(space_path, repo);
             schedule_auto_sync(self.host.as_ref(), repo);
+        } else if target_matches_expected && outcome != ExactPathPersistenceOutcome::Clean {
+            self.runtime
+                .record_pending_system(space_path, repo, &[path.to_owned()]);
         }
         outcome
     }
@@ -258,8 +335,36 @@ impl AutocommitService {
         path: &str,
         message: &str,
     ) -> ExactPathPersistenceOutcome {
-        self.commit_exact_path_with_effects(cli, space_path, repo, path, message)
-            .await
+        let work = match self.pending.work_for_paths(repo, &[path.to_owned()]).await {
+            Ok(work) => work,
+            Err(error) => {
+                return ExactPathPersistenceOutcome::Failed {
+                    message: error.to_string(),
+                };
+            }
+        };
+        let commit = self.commit_exact_path_with_effects(cli, space_path, repo, path, message);
+        let outcome = match work {
+            Some(work) => work.scope(commit).await,
+            None => commit.await,
+        };
+        let before = self.pending.watermark();
+        if matches!(
+            outcome,
+            ExactPathPersistenceOutcome::Committed | ExactPathPersistenceOutcome::Clean
+        ) && let Ok(status) = ops::full_status(cli, repo).await
+        {
+            self.pending.settle_clean(
+                repo,
+                &status
+                    .files
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect::<Vec<_>>(),
+                before,
+            );
+        }
+        outcome
     }
 
     async fn commit_exact_path_with_effects(
@@ -299,6 +404,20 @@ impl AutocommitService {
         self.pending.record(&space_path, None, paths);
         self.host.content_recorded(&space_path);
         Ok(())
+    }
+
+    /// A successful ordinary Page write is already a known managed edit.
+    /// Retain its authority without adding a structural operation or
+    /// changing the existing Page/Fields group classification.
+    pub fn record_managed_paths(&self, project: Option<&str>, space: &str, paths: &[PathBuf]) {
+        if super::version_context::VersionWork::current().is_none() || paths.is_empty() {
+            return;
+        }
+        for (owner, paths) in crate::structure::grouped_abs_paths_by_space(project, space, paths) {
+            self.pending.record(&owner, None, paths);
+            // The existing watcher schedules the pause; this only records
+            // provenance, not an operation that must close immediately.
+        }
     }
 
     /// Make the pending creation commits of the Spaces of `project_path`
@@ -544,6 +663,7 @@ impl Immediate {
 }
 
 async fn commit_prepared_paths(
+    runtime: &GitRuntime,
     cli: &GitCli,
     host: &dyn GitHost,
     repo: &Path,
@@ -582,7 +702,7 @@ async fn commit_prepared_paths(
     } else {
         scopes.extend_from_slice(paths);
     }
-    let (scopes, creation) = after_pending_creations(cli, host, repo, scopes).await?;
+    let (scopes, creation) = after_pending_creations(runtime, cli, host, repo, scopes).await?;
     // Only the operation's own paths: other staged changes stay staged.
     let created = super::versions::commit_exact(cli, repo, &scopes, message).await?;
     Ok(Immediate { created, creation })
@@ -597,6 +717,7 @@ async fn commit_prepared_paths(
 /// wait for the creation commit or a manual one. The caller holds the
 /// repository lock.
 async fn after_pending_creations(
+    runtime: &GitRuntime,
     cli: &GitCli,
     host: &dyn GitHost,
     repo: &Path,
@@ -613,7 +734,7 @@ async fn after_pending_creations(
     if !files.iter().any(|path| held(&creations, path)) {
         return Ok((scopes, None));
     }
-    let creation = match commit_creations_first(cli, host, repo).await {
+    let creation = match commit_creations_first(runtime, cli, host, repo).await {
         Ok(_) => None,
         // The creator still writing gets its creation commit at the next
         // closing of groups, pickup or opening.
@@ -637,6 +758,7 @@ async fn after_pending_creations(
 /// The pending creation commits of `repo` under its write guard; nothing
 /// where structural commits are off.
 async fn commit_creations_first(
+    runtime: &GitRuntime,
     cli: &GitCli,
     host: &dyn GitHost,
     repo: &Path,
@@ -646,7 +768,7 @@ async fn commit_creations_first(
     }
     let repository = super::access::local_repository_root(repo)?;
     let _writes = super::write_guard::acquire(&BTreeSet::from([repository]), &[]).await?;
-    space_creation::commit_pending_locked(cli, host, repo).await
+    space_creation::commit_pending_locked(runtime, cli, host, repo).await
 }
 
 async fn commit_parent_pointer(
@@ -698,6 +820,7 @@ async fn do_commit_paths(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let immediate = commit_prepared_paths(
+        runtime,
         &cli,
         host,
         repo,
@@ -754,6 +877,7 @@ async fn do_commit_system(
     let lock = runtime.get_lock(&target_repo).await;
     let guard = lock.lock().await;
     let immediate = commit_prepared_paths(
+        runtime,
         &cli,
         host,
         &target_repo,
@@ -834,6 +958,7 @@ async fn do_commit_scaffold(
                 }
             }
             let immediate = commit_prepared_paths(
+                runtime,
                 &cli,
                 host,
                 project_path,
@@ -868,6 +993,7 @@ async fn do_commit_scaffold(
                 paths.push("README.md".into());
             }
             let immediate = commit_prepared_paths(
+                runtime,
                 &cli,
                 host,
                 space_path,
@@ -902,6 +1028,7 @@ async fn do_commit_scaffold(
                 paths.push("README.md".into());
             }
             let immediate = commit_prepared_paths(
+                runtime,
                 &cli,
                 host,
                 space_path,
@@ -1408,9 +1535,18 @@ mod tests {
         optional: bool,
     ) -> Result<bool, GitError> {
         let host = TestHost::default();
-        commit_prepared_paths(cli, &host, repo, paths, message, intent, optional)
-            .await
-            .map(|immediate| immediate.created)
+        commit_prepared_paths(
+            &GitRuntime::with_cli(cli.clone()),
+            cli,
+            &host,
+            repo,
+            paths,
+            message,
+            intent,
+            optional,
+        )
+        .await
+        .map(|immediate| immediate.created)
     }
 
     #[tokio::test]

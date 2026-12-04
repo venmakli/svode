@@ -110,12 +110,16 @@ pub async fn uncommitted(
         .pending()
         .peek_under(&repo)
         .into_iter()
-        .filter(|registration| repository_of(&registration.space).as_deref() == Some(&*repo))
+        .filter(|registration| {
+            super::super::access::local_repository_root(&registration.space).ok()
+                == super::super::access::local_repository_root(&repo).ok()
+        })
         .map(|registration| {
             PendingOperation::registered(
                 &repo,
                 registration.change.as_ref(),
                 registration.paths.as_slice(),
+                registration.work.as_ref(),
             )
         })
         .collect::<Vec<_>>();

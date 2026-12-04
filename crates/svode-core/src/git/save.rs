@@ -27,11 +27,6 @@ pub async fn save(
         Some(project) => ops::resolve_target_repo(&cli, project, space).await?,
         None => (SpaceGitType::Independent, space.to_path_buf()),
     };
-    let mut repositories = vec![repo.clone()];
-    if let Some(project) = project.filter(|_| kind == SpaceGitType::Submodule) {
-        repositories.push(project.to_path_buf());
-    }
-    super::version_context::admit_repositories(repositories).await?;
     let requested = requested
         .map(|paths| {
             paths
@@ -44,7 +39,7 @@ pub async fn save(
         .await;
     let lock = runtime.get_lock(&repo).await;
     let _guard = lock.lock().await;
-    host.authorize_repository(&repo).await?;
+    super::version_context::VersionWork::unscoped(host.authorize_repository(&repo)).await?;
     super::branch::prepare_existing(&cli, &repo).await?;
 
     let anchors = requested.as_ref().map(|paths| {
@@ -82,33 +77,105 @@ pub async fn save(
         contained_file(&repo, path)?;
     }
     let affected = paths.iter().map(|path| repo.join(path)).collect::<Vec<_>>();
-    host.authorize_paths(affected).await?;
-    let operations = pending
+    super::version_context::VersionWork::unscoped(host.authorize_paths(affected)).await?;
+    let mut operations = pending
         .registrations()
-        .map(|(change, paths)| PendingOperation::registered(&repo, change, paths))
+        .map(|(change, paths, work)| PendingOperation::registered(&repo, change, paths, work))
         .collect::<Vec<_>>();
-    match versions::commit_grouped(&cli, &repo, &paths, &operations, language).await {
+    if runtime.version_authority_active()
+        || super::version_context::VersionWork::current().is_some()
+    {
+        // An Inline Space shares the physical repository. Even an explicit
+        // save from its root must honor retained registrations in the
+        // other Space whose paths this selection takes.
+        let root = super::access::local_repository_root(&repo)?;
+        operations.extend(
+            runtime
+                .pending()
+                .peek_under(&repo)
+                .into_iter()
+                .filter(|registration| {
+                    registration.work.is_some()
+                        && super::access::local_repository_root(&registration.space)
+                            .as_ref()
+                            .ok()
+                            == Some(&root)
+                })
+                .map(|registration| {
+                    PendingOperation::registered(
+                        &repo,
+                        registration.change.as_ref(),
+                        &registration.paths,
+                        registration.work.as_ref(),
+                    )
+                }),
+        );
+        operations.extend(super::space_creation::manual_registrations(runtime, &cli, &repo).await?);
+    }
+    let committed = match versions::commit_grouped(
+        &cli,
+        &repo,
+        &paths,
+        &operations,
+        language,
+        super::version_context::VersionWork::current(),
+    )
+    .await
+    {
         Ok(report) => {
             pending.complete();
             if report.commits > 0 {
                 host.publish_commit(space, &repo);
             }
+            report.works
         }
         Err(failure) => {
             // Groups that landed keep their commits; the rest stays pending.
             pending.settle(&failure.report.settled);
             if failure.report.commits > 0 {
                 host.publish_commit(space, &repo);
+                let before = runtime.pending().watermark();
+                if let Ok(status) = ops::full_status(&cli, &repo).await {
+                    runtime.pending().settle_clean(
+                        &repo,
+                        &status
+                            .files
+                            .into_iter()
+                            .map(|file| file.path)
+                            .collect::<Vec<_>>(),
+                        before,
+                    );
+                }
             }
             return Err(failure.error);
+        }
+    };
+    if runtime.version_authority_active()
+        || super::version_context::VersionWork::current().is_some()
+    {
+        super::space_creation::settle_manual(runtime, &cli, &repo).await?;
+        let before = runtime.pending().watermark();
+        if let Ok(status) = ops::full_status(&cli, &repo).await {
+            runtime.pending().settle_clean(
+                &repo,
+                &status
+                    .files
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect::<Vec<_>>(),
+                before,
+            );
         }
     }
     let parent = if let Some(project) = project.filter(|_| kind == SpaceGitType::Submodule) {
         let expected = ops::repository_head_oid(&cli, &repo).await?;
-        Some(
-            super::flow::parent_step(runtime, host, &cli, &repo, project, &expected, false, false)
-                .await,
-        )
+        let work = super::version_context::delivery_work(&committed, project).await?;
+        let step =
+            super::flow::parent_step(runtime, host, &cli, &repo, project, &expected, false, false);
+        Some(match work {
+            Some(work) => work.scope(step).await,
+            None => step.await,
+        })
     } else {
         None
     };

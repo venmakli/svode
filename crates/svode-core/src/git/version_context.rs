@@ -116,32 +116,120 @@ impl AuthorSource {
 }
 
 // A snapshot uses the final identity (not profile revision, device or session).
-// This state is held by GitRuntime, not by a window or a connection.
-struct Active {
-    snapshot: Snapshot,
-    owners: usize,
+// Admission owns either the whole repository or the proven touched path/group
+// boundaries. The write guard still serializes physical source writes.
+pub const VERSION_AUTHORITY_ACTIVE: bool = false;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Claim {
+    // An empty relative path means the entire physical repository.
+    paths: BTreeSet<PathBuf>,
+    owners: BTreeSet<(super::versions::GroupKind, String)>,
 }
 
+impl Claim {
+    fn whole() -> Self {
+        Self {
+            paths: BTreeSet::from([PathBuf::new()]),
+            owners: BTreeSet::new(),
+        }
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        !self.owners.is_disjoint(&other.owners)
+            || self.paths.iter().any(|a| {
+                other
+                    .paths
+                    .iter()
+                    .any(|b| a.starts_with(b) || b.starts_with(a))
+            })
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.paths.extend(other.paths);
+        self.owners.extend(other.owners);
+    }
+}
+
+// Resolve aliases even for a target that is yet to be created or was moved.
+pub(crate) fn physical_path(path: &Path) -> Result<PathBuf, GitError> {
+    // Git owns the symlink entry, not its final referent. Canonicalize its
+    // parent like another path, but don't follow that entry outside the repo.
+    if path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+    {
+        return Ok(parent.canonicalize()?.join(name));
+    }
+    if let Ok(path) = path.canonicalize() {
+        return Ok(path);
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| GitError::PathNotAccessible(path.display().to_string()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| GitError::PathNotAccessible(path.display().to_string()))?;
+    Ok(physical_path(parent)?.join(name))
+}
+
+fn path_claim(repository: &Path, path: &Path) -> Result<Claim, GitError> {
+    let path = if path.canonicalize().as_ref().ok() == Some(&repository.to_path_buf()) {
+        repository.to_path_buf()
+    } else {
+        physical_path(path)?
+    };
+    let relative = path
+        .strip_prefix(repository)
+        .map_err(|_| GitError::PathNotAccessible(path.display().to_string()))?;
+    let relative_string = relative.to_string_lossy().replace('\\', "/");
+    Ok(Claim {
+        paths: BTreeSet::from([relative.to_owned()]),
+        owners: super::versions::admission_owners(repository, &relative_string, path.is_dir())
+            .into_iter()
+            .collect(),
+    })
+}
+
+#[derive(Clone)]
+struct Admission {
+    snapshot: Snapshot,
+    claim: Claim,
+}
+
+type WorkId = u64;
+type Active = BTreeMap<PathBuf, BTreeMap<WorkId, Admission>>;
+
 #[derive(Clone, Default)]
-pub(crate) struct VersionAuthority(Arc<Mutex<BTreeMap<PathBuf, Active>>>);
+pub(crate) struct VersionAuthority(Arc<Mutex<Active>>);
 
 #[derive(Clone)]
 pub struct VersionWork(Arc<Work>);
 
+impl std::fmt::Debug for VersionWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VersionWork")
+            .field("id", &self.0.id)
+            .finish()
+    }
+}
+
 struct Work {
+    id: WorkId,
     authority: VersionAuthority,
     source: AuthorSource,
     cli: Option<GitCli>,
-    admitted: tokio::sync::Mutex<BTreeMap<PathBuf, Snapshot>>,
+    admitted: tokio::sync::Mutex<BTreeMap<PathBuf, Admission>>,
 }
 
 impl Drop for Work {
     fn drop(&mut self) {
         let mut active = self.authority.0.lock().unwrap_or_else(|e| e.into_inner());
         for repository in self.admitted.get_mut().keys() {
-            if let Some(entry) = active.get_mut(repository) {
-                entry.owners -= 1;
-                if entry.owners == 0 {
+            if let Some(entries) = active.get_mut(repository) {
+                entries.remove(&self.id);
+                if entries.is_empty() {
                     active.remove(repository);
                 }
             }
@@ -151,7 +239,9 @@ impl Drop for Work {
 
 impl VersionAuthority {
     pub(crate) fn work(&self, source: AuthorSource, cli: Option<GitCli>) -> VersionWork {
+        static NEXT_WORK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         VersionWork(Arc::new(Work {
+            id: NEXT_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             authority: self.clone(),
             source,
             cli,
@@ -161,69 +251,242 @@ impl VersionAuthority {
 }
 
 tokio::task_local! {
-    static WORK: VersionWork;
+    static WORK: Option<VersionWork>;
 }
 
 impl VersionWork {
-    /// The owner can retain this context across its deferred work and re-enter
-    /// it explicitly in another task. Tokio task locals do not propagate to
-    /// spawned tasks. The transport never sends these values.
     pub fn current() -> Option<Self> {
-        WORK.try_with(Clone::clone).ok()
+        WORK.try_with(Clone::clone).ok().flatten()
     }
 
     pub async fn scope<F: Future>(&self, future: F) -> F::Output {
-        WORK.scope(self.clone(), future).await
+        WORK.scope(Some(self.clone()), future).await
     }
 
-    /// The caller supplies the actual repositories of its planned mutation.
-    /// Resolve their effective identities before admission and admit the
-    /// complete set atomically, before changing sources. A failed admission
-    /// reserves none of the new repositories.
+    /// A closing may check repository permission before choosing the actual
+    /// group owner; that check is not itself admission of the closing caller.
+    pub(crate) async fn unscoped<F: Future>(future: F) -> F::Output {
+        WORK.scope(None, future).await
+    }
+
+    /// Admission without a proven narrower boundary. An existing admission
+    /// for this work is kept, rather than widened by a repository-only access
+    /// check or a later commit of its registered paths.
     pub async fn admit(
         &self,
         repositories: impl IntoIterator<Item = PathBuf>,
     ) -> Result<(), GitError> {
+        if self.0.cli.is_none() {
+            return Ok(());
+        }
+        let repositories = repositories
+            .into_iter()
+            .map(|repository| {
+                super::access::local_repository_root(&repository).map(|repo| (repo, Claim::whole()))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        self.admit_claims(repositories, true).await
+    }
+
+    /// The owner supplies the complete planned physical touched-set before
+    /// any source changes. Independent groups in the same repository can
+    /// coexist only when both their paths and conservative owner boundaries
+    /// are disjoint. Every repository is admitted together.
+    pub async fn admit_paths(&self, paths: &[PathBuf]) -> Result<(), GitError> {
+        if self.0.cli.is_none() {
+            return Ok(());
+        }
+        let mut claims = BTreeMap::<PathBuf, Claim>::new();
+        for path in paths {
+            let repo = super::access::local_repository_root(path)?;
+            let claim = path_claim(&repo, path)?;
+            claims.entry(repo).or_default().extend(claim);
+        }
+        self.add_parent_claims(&mut claims).await?;
+        self.admit_claims(claims, false).await
+    }
+
+    pub(crate) async fn admit_repository_paths(
+        &self,
+        repository: &Path,
+        paths: &[String],
+    ) -> Result<(), GitError> {
+        if paths.is_empty() || self.0.cli.is_none() {
+            return Ok(());
+        }
+        let repo = super::access::local_repository_root(repository)?;
+        let mut claim = Claim::default();
+        for path in paths {
+            claim.extend(path_claim(&repo, &repo.join(path))?);
+        }
+        let mut claims = BTreeMap::from([(repo, claim)]);
+        self.add_parent_claims(&mut claims).await?;
+        self.admit_claims(claims, false).await
+    }
+
+    async fn add_parent_claims(
+        &self,
+        claims: &mut BTreeMap<PathBuf, Claim>,
+    ) -> Result<(), GitError> {
         let Some(cli) = &self.0.cli else {
-            // Data operations may still work with Git unavailable.
+            return Ok(());
+        };
+        let repositories = claims.keys().cloned().collect::<Vec<_>>();
+        for repo in repositories {
+            if let Some(parent) = super::branch::parent(cli, &repo).await? {
+                // The child closure produces one derived pointer in its
+                // parent. These paths cannot be separated within one child
+                // if the resulting pointer would combine incompatible work.
+                claims.insert(repo.clone(), Claim::whole());
+                let pointer = repo
+                    .strip_prefix(&parent)
+                    .map_err(|_| GitError::PathNotAccessible(repo.display().to_string()))?;
+                claims.entry(parent).or_default().extend(Claim {
+                    paths: BTreeSet::from([pointer.to_path_buf()]),
+                    owners: BTreeSet::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn admit_claims(
+        &self,
+        claims: BTreeMap<PathBuf, Claim>,
+        keep_existing: bool,
+    ) -> Result<(), GitError> {
+        let Some(cli) = &self.0.cli else {
             return Ok(());
         };
         let mut admitted = self.0.admitted.lock().await;
-        let repositories = repositories
-            .into_iter()
-            .map(|repository| super::access::local_repository_root(&repository))
-            .collect::<Result<BTreeSet<_>, _>>()?;
         let mut pending = BTreeMap::new();
-        for repository in repositories {
-            if !admitted.contains_key(&repository) {
+        for (repository, claim) in claims {
+            if let Some(current) = admitted.get(&repository) {
+                if !keep_existing {
+                    let mut expanded = current.clone();
+                    expanded.claim.extend(claim);
+                    if expanded.claim != current.claim {
+                        pending.insert(repository, expanded);
+                    }
+                }
+            } else {
                 let snapshot = self.0.source.resolve(cli, &repository).await?;
-                pending.insert(repository, snapshot);
+                pending.insert(repository, Admission { snapshot, claim });
             }
         }
 
         let mut active = self.0.authority.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (repository, snapshot) in &pending {
-            if active
+        for (repository, admission) in &mut pending {
+            if let Some(known) = active
                 .get(repository)
-                .is_some_and(|entry| entry.snapshot != *snapshot)
+                .and_then(|entries| entries.get(&self.0.id))
             {
+                admission.snapshot = known.snapshot.clone();
+            }
+        }
+        for (repository, admission) in &pending {
+            if has_conflict(&active, repository, self.0.id, admission) {
                 return Err(GitError::VersionAuthorConflict);
             }
         }
-        for (repository, snapshot) in pending {
-            let entry = active.entry(repository.clone()).or_insert_with(|| Active {
-                snapshot: snapshot.clone(),
-                owners: 0,
-            });
-            entry.owners += 1;
-            admitted.insert(repository, snapshot);
+        for (repository, admission) in pending {
+            active
+                .entry(repository.clone())
+                .or_default()
+                .insert(self.0.id, admission.clone());
+            admitted.insert(repository, admission);
         }
         Ok(())
     }
+
+    async fn snapshot(&self, repository: &Path) -> Result<Snapshot, GitError> {
+        self.admit([repository.to_owned()]).await?;
+        let mut admitted = self.0.admitted.lock().await;
+        let current = admitted.get_mut(repository).ok_or(GitError::GitNotFound)?;
+        if let Some(known) = self
+            .0
+            .authority
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(repository)
+            .and_then(|entries| entries.get(&self.0.id))
+        {
+            current.snapshot = known.snapshot.clone();
+        }
+        Ok(current.snapshot.clone())
+    }
+
+    // Only a subsequent close/retry can recover a missing identity, and
+    // only from the original source. An in-flight immediate writer must
+    // still fail with its accepted (unavailable) snapshot.
+    pub(crate) async fn recover_for_closing(&self, repository: &Path) -> Result<(), GitError> {
+        if Self::current().is_some_and(|current| Arc::ptr_eq(&current.0, &self.0)) {
+            return Ok(());
+        }
+        let repository = super::access::local_repository_root(repository)?;
+        let previous = self.snapshot(&repository).await?;
+        let Some(cli) = &self.0.cli else {
+            return Ok(());
+        };
+        if !matches!(previous, Snapshot::Unavailable { .. }) {
+            return Ok(());
+        }
+        let snapshot = self.0.source.resolve(cli, &repository).await?;
+        if matches!(snapshot, Snapshot::Ready(_)) {
+            let mut admitted = self.0.admitted.lock().await;
+            let current = admitted.get_mut(&repository).ok_or(GitError::GitNotFound)?;
+            let mut active = self.0.authority.0.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = active.entry(repository.to_owned()).or_default();
+            if let Some(known) = entries.get(&self.0.id)
+                && matches!(known.snapshot, Snapshot::Ready(_))
+            {
+                current.snapshot = known.snapshot.clone();
+                return Ok(());
+            }
+            let conflict = entries.iter().any(|(other, entry)| {
+                *other != self.0.id
+                    && entry.claim.intersects(&current.claim)
+                    && entry.snapshot != snapshot
+                    && entry.snapshot != previous
+            });
+            if conflict {
+                return Err(GitError::VersionAuthorConflict);
+            }
+            for entry in entries
+                .values_mut()
+                .filter(|entry| entry.snapshot == previous)
+            {
+                entry.snapshot = snapshot.clone();
+            }
+            current.snapshot = snapshot;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn compatible(
+        &self,
+        other: &Self,
+        repository: &Path,
+    ) -> Result<bool, GitError> {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return Ok(true);
+        }
+        let repository = super::access::local_repository_root(repository)?;
+        Ok(self.snapshot(&repository).await? == other.snapshot(&repository).await?)
+    }
 }
 
-/// Existing unmanaged paths never enter a work scope. For immediate manual
-/// and system writers this helper is also the preflight before staging.
+fn has_conflict(active: &Active, repository: &Path, id: WorkId, admission: &Admission) -> bool {
+    active.get(repository).is_some_and(|entries| {
+        entries.iter().any(|(other, entry)| {
+            *other != id
+                && entry.snapshot != admission.snapshot
+                && entry.claim.intersects(&admission.claim)
+        })
+    })
+}
+
 pub async fn admit_repositories(
     repositories: impl IntoIterator<Item = PathBuf>,
 ) -> Result<(), GitError> {
@@ -231,6 +494,30 @@ pub async fn admit_repositories(
         work.admit(repositories).await?;
     }
     Ok(())
+}
+
+pub async fn admit_mutation_paths(paths: &[PathBuf]) -> Result<(), GitError> {
+    if let Some(work) = VersionWork::current() {
+        work.admit_paths(paths).await?;
+    }
+    Ok(())
+}
+
+/// A derived parent version must come from the same compatible work as
+/// the child versions it publishes. Do not choose the closing caller.
+pub(crate) async fn delivery_work(
+    works: &[VersionWork],
+    repo: &Path,
+) -> Result<Option<VersionWork>, GitError> {
+    let Some(first) = works.first() else {
+        return Ok(VersionWork::current());
+    };
+    for work in &works[1..] {
+        if !first.compatible(work, repo).await? {
+            return Err(GitError::VersionAuthorConflict);
+        }
+    }
+    Ok(Some(first.clone()))
 }
 
 pub(crate) async fn commit_author(
@@ -241,17 +528,14 @@ pub(crate) async fn commit_author(
         return Ok(None);
     };
     let repository = super::access::local_repository_root(repository)?;
-    work.admit([repository.clone()]).await?;
-    let admitted = work.0.admitted.lock().await;
-    match admitted.get(&repository) {
-        Some(Snapshot::Ready(author)) => Ok(Some(author.clone())),
-        Some(Snapshot::Unavailable { failure, exit_code }) => Err(staging::failure_with(
-            failure.clone(),
+    match work.snapshot(&repository).await? {
+        Snapshot::Ready(author) => Ok(Some(author)),
+        Snapshot::Unavailable { failure, exit_code } => Err(staging::failure_with(
+            failure,
             "command_failed",
-            Some(*exit_code),
+            Some(exit_code),
             paths,
         )),
-        None => Err(GitError::GitNotFound),
     }
 }
 
@@ -685,5 +969,430 @@ mod tests {
             assert_eq!(author(&cli, path).await, PROFILE_AUTHOR);
         })
         .await;
+    }
+
+    fn content_on(repo: &Path) {
+        crate::git::policy::write_user_policy(
+            repo,
+            &crate::git::policy::GitUserPolicy {
+                auto_commit_content: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    async fn close(
+        runtime: &GitRuntime,
+        repo: &Path,
+    ) -> Result<versions::auto::AutoVersions, GitError> {
+        versions::auto::close(
+            runtime,
+            &TestHost::default(),
+            repo,
+            &versions::auto::Closing::all(std::time::Duration::ZERO),
+            MessageLanguage::En,
+        )
+        .await
+    }
+
+    async fn path_author(cli: &GitCli, repo: &Path, path: &str) -> String {
+        git(cli, repo, &["log", "-1", "--format=%ae|%ce", "--", path])
+            .await
+            .trim()
+            .to_owned()
+    }
+
+    async fn registered_edit(
+        runtime: &GitRuntime,
+        work: &VersionWork,
+        repo: &Path,
+        path: &str,
+        text: &str,
+    ) {
+        work.scope(async {
+            work.admit_paths(&[repo.join(path)]).await.unwrap();
+            write(repo, path, text);
+            runtime.pending().record(repo, None, vec![repo.join(path)]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn independent_groups_keep_their_accepted_profiles_and_watcher_uses_host_config() {
+        let cli = cli();
+        let mut runtime = GitRuntime::with_cli(cli.clone());
+        runtime.activate_version_authority_for_tests();
+        let repo = repo(&cli, true).await;
+        let root = repo.path();
+        content_on(root);
+        let first = runtime.version_work(profile("Old", "old@example.test"));
+        registered_edit(&runtime, &first, root, "a.md", "A").await;
+        drop(first); // only retained pending work holds the admission
+        let next = runtime.version_work(profile("New", "new@example.test"));
+        registered_edit(&runtime, &next, root, "b.md", "B").await;
+        drop(next);
+        write(root, "z.md", "external");
+        let closing = runtime.version_work(profile("Closing", "closing@example.test"));
+        closing.scope(close(&runtime, root)).await.unwrap();
+        assert_eq!(
+            path_author(&cli, root, "a.md").await,
+            "old@example.test|runtime@svode.invalid"
+        );
+        assert_eq!(
+            path_author(&cli, root, "b.md").await,
+            "new@example.test|runtime@svode.invalid"
+        );
+        assert_eq!(
+            path_author(&cli, root, "z.md").await,
+            "test@example.test|test@example.test"
+        );
+        assert!(runtime.pending().peek_under(root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn admission_compares_shared_owner_paths_and_denies_incompatible_work_before_mutation() {
+        let cli = cli();
+        let runtime = GitRuntime::with_cli(cli.clone());
+        let repo = repo(&cli, true).await;
+        let root = repo.path();
+        write(root, "Tasks/schema.yaml", "columns: []");
+        write(root, "Tasks/a.md", "A");
+        write(root, "Tasks/b.md", "B");
+        let first = runtime.version_work(profile("Old", "old@example.test"));
+        first
+            .admit_paths(&[
+                root.join("Tasks/a.md"),
+                root.join("Notes/old.md"),
+                root.join(".svode/order.json"),
+            ])
+            .await
+            .unwrap();
+        let next = runtime.version_work(profile("New", "new@example.test"));
+        for path in ["Tasks/b.md", "Notes", "Notes/old.md", ".svode/order.json"] {
+            assert!(
+                matches!(
+                    next.admit_paths(&[root.join(path)]).await,
+                    Err(GitError::VersionAuthorConflict)
+                ),
+                "{path}"
+            );
+        }
+        next.admit_paths(&[root.join("Other.md")]).await.unwrap();
+        let matching = runtime.version_work(profile("Old", "old@example.test"));
+        matching
+            .admit_paths(&[root.join("Tasks/b.md"), root.join(".svode/order.json")])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_close_uses_registered_work_not_new_caller() {
+        let cli = cli();
+        let runtime = GitRuntime::with_cli(cli.clone());
+        let repo = repo(&cli, true).await;
+        let root = repo.path();
+        let first = runtime.version_work(profile("Old", "old@example.test"));
+        registered_edit(&runtime, &first, root, "a.md", "A").await;
+        drop(first);
+        write(root, "b.md", "B");
+        let closing = runtime.version_work(profile("New", "new@example.test"));
+        closing
+            .scope(save::save(
+                &runtime,
+                &TestHost::default(),
+                None,
+                root,
+                None,
+                MessageLanguage::En,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            path_author(&cli, root, "a.md").await,
+            "old@example.test|runtime@svode.invalid"
+        );
+        assert_eq!(
+            path_author(&cli, root, "b.md").await,
+            "new@example.test|runtime@svode.invalid"
+        );
+        assert!(runtime.pending().peek_under(root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn retained_creation_rename_and_import_close_with_original_author() {
+        use crate::git::pending::{Relocation, StructuralChange, StructuralOp};
+        let cli = cli();
+        let runtime = GitRuntime::with_cli(cli.clone());
+        let repo = repo(&cli, true).await;
+        let root = repo.path();
+        content_on(root);
+        let old = runtime.version_work(profile("Old", "old@example.test"));
+        old.scope(async {
+            let draft = root.join("Draft.md");
+            let final_path = root.join("Final.md");
+            old.admit_paths(&[
+                draft.clone(),
+                final_path.clone(),
+                root.join(".svode/order.json"),
+                root.join("asset.bin"),
+            ])
+            .await
+            .unwrap();
+            write(root, "Draft.md", "content");
+            write(root, ".svode/order.json", "{}");
+            runtime.pending().record(
+                root,
+                Some(
+                    StructuralChange::new(StructuralOp::Create("Draft".into()))
+                        .creating(draft.clone()),
+                ),
+                vec![draft.clone(), root.join(".svode/order.json")],
+            );
+            std::fs::rename(&draft, &final_path).unwrap();
+            runtime.pending().record(
+                root,
+                Some(
+                    StructuralChange::new(StructuralOp::Rename {
+                        old: "Draft".into(),
+                        new: "Final".into(),
+                    })
+                    .relocating(Relocation {
+                        source: draft.clone(),
+                        target: final_path.clone(),
+                    }),
+                ),
+                vec![draft, final_path, root.join(".svode/order.json")],
+            );
+            write(root, "asset.bin", "Attachment");
+            runtime.pending().record(
+                root,
+                Some(StructuralChange::new(StructuralOp::Create(
+                    "Attachment".into(),
+                ))),
+                vec![root.join("asset.bin")],
+            );
+        })
+        .await;
+        drop(old);
+        close(&runtime, root).await.unwrap();
+        assert_eq!(
+            path_author(&cli, root, "Final.md").await,
+            "old@example.test|runtime@svode.invalid"
+        );
+        assert_eq!(
+            path_author(&cli, root, "asset.bin").await,
+            "old@example.test|runtime@svode.invalid"
+        );
+        assert!(runtime.pending().peek_under(root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn watcher_without_host_config_stops_and_recovers_as_host_not_participant() {
+        let cli = cli();
+        let mut runtime = GitRuntime::with_cli(cli.clone());
+        runtime.activate_version_authority_for_tests();
+        let repo = repo(&cli, true).await;
+        let root = repo.path();
+        content_on(root);
+        configure(&cli, root, "", "").await;
+        git(
+            &cli,
+            root,
+            &["config", "--local", "user.useConfigOnly", "true"],
+        )
+        .await;
+        let participant = runtime.version_work(profile("Participant", "participant@example.test"));
+        registered_edit(&runtime, &participant, root, "a.md", "A").await;
+        drop(participant);
+        write(root, "z.md", "external");
+        let error = close(&runtime, root).await.unwrap_err();
+        assert_eq!(
+            error.failure().unwrap().cause,
+            Some(GitFailureCause::Identity)
+        );
+        assert_eq!(
+            path_author(&cli, root, "a.md").await,
+            "participant@example.test|runtime@svode.invalid"
+        );
+        assert!(root.join("z.md").exists());
+        assert_eq!(path_author(&cli, root, "z.md").await, "");
+        configure(&cli, root, "Host", "host@example.test").await;
+        close(&runtime, root).await.unwrap();
+        assert_eq!(
+            path_author(&cli, root, "z.md").await,
+            "host@example.test|host@example.test"
+        );
+    }
+
+    #[tokio::test]
+    async fn system_only_uses_registered_system_context_and_leaves_content_pending() {
+        let cli = cli();
+        let runtime = GitRuntime::with_cli(cli.clone());
+        let repo = repo(&cli, true).await;
+        let root = repo.path();
+        crate::git::policy::write_user_policy(
+            root,
+            &crate::git::policy::GitUserPolicy {
+                auto_commit_system: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let content = runtime.version_work(profile("Content", "content@example.test"));
+        registered_edit(&runtime, &content, root, "a.md", "A").await;
+        drop(content);
+        let system = runtime.version_work(profile("System", "system@example.test"));
+        system
+            .scope(async {
+                system
+                    .admit_paths(&[root.join(".gitignore")])
+                    .await
+                    .unwrap();
+                write(root, ".gitignore", "example.tmp\n");
+                runtime.record_pending_system(root, root, &[".gitignore".into()]);
+            })
+            .await;
+        drop(system);
+        close(&runtime, root).await.unwrap();
+        assert_eq!(
+            path_author(&cli, root, ".gitignore").await,
+            "system@example.test|runtime@svode.invalid"
+        );
+        assert_eq!(path_author(&cli, root, "a.md").await, "");
+        assert_eq!(runtime.pending().peek_under(root).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reverted_registered_group_releases_only_clean_work() {
+        let cli = cli();
+        let runtime = GitRuntime::with_cli(cli.clone());
+        let repo = repo(&cli, true).await;
+        let root = repo.path();
+        content_on(root);
+        let old = runtime.version_work(profile("Old", "old@example.test"));
+        registered_edit(&runtime, &old, root, "baseline.md", "changed").await;
+        drop(old);
+        write(root, "baseline.md", "baseline\n");
+        close(&runtime, root).await.unwrap();
+        assert!(runtime.pending().peek_under(root).is_empty());
+        let next = runtime.version_work(profile("New", "new@example.test"));
+        next.admit_paths(&[root.join("baseline.md")]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_group_retries_original_snapshot_and_releases_only_committed_work() {
+        let cli = cli();
+        let runtime = GitRuntime::with_cli(cli.clone());
+        let temp = repo(&cli, true).await;
+        let root = temp.path();
+        content_on(root);
+        let old = runtime.version_work(profile("Old", "old@example.test"));
+        registered_edit(&runtime, &old, root, "a.md", "A").await;
+        drop(old);
+        let hook = root.join(".git/hooks/pre-commit");
+        svode_testkit::write_executable(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(
+            close(&runtime, root)
+                .await
+                .unwrap_err()
+                .failure()
+                .unwrap()
+                .cause,
+            Some(GitFailureCause::Hook)
+        );
+        let newer = runtime.version_work(profile("New", "new@example.test"));
+        assert!(matches!(
+            newer.admit_paths(&[root.join("a.md")]).await,
+            Err(GitError::VersionAuthorConflict)
+        ));
+        std::fs::remove_file(&hook).unwrap();
+        newer.scope(close(&runtime, root)).await.unwrap();
+        assert_eq!(
+            path_author(&cli, root, "a.md").await,
+            "old@example.test|runtime@svode.invalid"
+        );
+        newer.admit_paths(&[root.join("a.md")]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_space_creation_commit_retains_its_original_context() {
+        use crate::project::space::{SpaceCreate, create};
+        use crate::storage::config::SpaceGitType;
+        let cli = cli();
+        let runtime = GitRuntime::with_cli(cli.clone());
+        let temp = repo(&cli, true).await;
+        let root = temp.path();
+        crate::project::scaffold::scaffold(
+            root,
+            "Project",
+            "",
+            "",
+            crate::project::scaffold::Storage::Own,
+        )
+        .unwrap();
+        git(&cli, root, &["add", "--all"]).await;
+        git(&cli, root, &["commit", "-m", "Scaffold"]).await;
+        content_on(root);
+        let old = runtime.version_work(profile("Old", "old@example.test"));
+        let host = TestHost::default();
+        old.scope(create(
+            &runtime,
+            &host,
+            SpaceCreate {
+                project: root.to_owned(),
+                name: "Child".into(),
+                folder: "child".into(),
+                git_type: SpaceGitType::Inline,
+                icon: None,
+                description: None,
+            },
+        ))
+        .await
+        .unwrap();
+        drop(old);
+        let closing = runtime.version_work(profile("New", "new@example.test"));
+        closing
+            .scope(crate::git::space_creation::commit_pending(
+                &runtime, &host, root,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            path_author(&cli, root, "child/README.md").await,
+            "old@example.test|runtime@svode.invalid"
+        );
+        assert!(runtime.pending().peek_under(root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn exact_system_retry_does_not_substitute_the_closing_profile() {
+        let cli = cli();
+        let runtime = Arc::new(GitRuntime::with_cli(cli.clone()));
+        let temp = repo(&cli, true).await;
+        let root = temp.path();
+        let service = AutocommitService::new(runtime.clone(), Arc::new(TestHost::default()));
+        let old = runtime.version_work(profile("Old", "old@example.test"));
+        old.scope(async {
+            old.admit_paths(&[root.join(".gitignore")]).await.unwrap();
+            write(root, ".gitignore", "abc\n");
+            runtime.record_pending_system(root, root, &[".gitignore".into()]);
+        })
+        .await;
+        drop(old);
+        let current = runtime.version_work(profile("New", "new@example.test"));
+        current
+            .scope(service.commit_system_manual_now(
+                root.to_owned(),
+                root.to_owned(),
+                SystemCommitKind::Gitignore,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            path_author(&cli, root, ".gitignore").await,
+            "old@example.test|runtime@svode.invalid"
+        );
+        assert!(runtime.pending().peek_under(root).is_empty());
     }
 }

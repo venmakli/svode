@@ -147,6 +147,7 @@ async fn require_planned_mutation_paths(
     space: &str,
     mut paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, AppError> {
+    svode_core::git::version_context::admit_mutation_paths(&paths).await?;
     paths.push(PathBuf::from(space));
     require_repository_mutation_paths(host, paths.clone()).await?;
     Ok(paths)
@@ -190,6 +191,7 @@ async fn require_page_backlink_mutation_plan(
     let paths =
         structural::backlink_mutation_paths(index_state, space, project_path, from, folder_rename)
             .await?;
+    svode_core::git::version_context::admit_mutation_paths(&paths).await?;
     require_repository_mutation_paths(host, paths.clone()).await?;
     Ok(paths)
 }
@@ -350,6 +352,7 @@ pub async fn write_page_body_shared<F, Fut>(
     index_state: &IndexState,
     index_updates: &IndexUpdateState,
     nonces: &WriteNonceRegistry,
+    autocommit: Option<&AutocommitService>,
     authorize: F,
 ) -> Result<WriteResult, AppError>
 where
@@ -375,6 +378,13 @@ where
         .map(|outcome| {
             // An editor edit during an agent turn keeps its own group (1.E).
             svode_core::git::versions::turns::editor_wrote(&outcome.changed_paths);
+            if let Some(autocommit) = autocommit {
+                autocommit.record_managed_paths(
+                    project_path.as_deref(),
+                    &space,
+                    &outcome.changed_paths,
+                );
+            }
             outcome.result
         })
 }
@@ -387,6 +397,7 @@ pub async fn restore_page_file_shared<F, Fut>(
     index_state: &IndexState,
     index_updates: &IndexUpdateState,
     nonces: &WriteNonceRegistry,
+    autocommit: Option<&AutocommitService>,
     authorize: F,
 ) -> Result<WriteResult, AppError>
 where
@@ -408,6 +419,9 @@ where
     .await?;
     // An editor edit during an agent turn keeps its own group (1.E).
     svode_core::git::versions::turns::editor_wrote(&outcome.changed_paths);
+    if let Some(autocommit) = autocommit {
+        autocommit.record_managed_paths(project_path.as_deref(), &space, &outcome.changed_paths);
+    }
     Ok(outcome.result)
 }
 
@@ -498,7 +512,6 @@ impl<T: PageHost> PageOperations for T {
         let index_state = self.page_index();
         let index_updates = self.page_updates();
         let autocommit = self.page_autocommit();
-        self.authorize_mutation(Path::new(&space)).await?;
         let authorization_space = space.clone();
         let outcome = structural::create_page(
             svode_core::page::create::PageCreate {
@@ -625,6 +638,13 @@ impl<T: PageHost> PageOperations for T {
         .await?;
         // An editor edit during an agent turn keeps its own group (1.E).
         svode_core::git::versions::turns::editor_wrote(&outcome.changed_paths);
+        if outcome.page.path == outcome.source_path {
+            autocommit.record_managed_paths(
+                project_path.as_deref(),
+                &space,
+                &outcome.changed_paths,
+            );
+        }
         if outcome.page.path != outcome.source_path {
             changing.moved(&outcome.source_path, &outcome.page.path, false);
         }
@@ -652,6 +672,7 @@ impl<T: PageHost> PageOperations for T {
             index_state,
             index_updates,
             nonces,
+            Some(self.page_autocommit()),
             |paths| require_planned_mutation_paths(self, &space_for_authorization, paths),
         )
         .await
@@ -708,6 +729,7 @@ impl<T: PageHost> PageOperations for T {
             index_state,
             index_updates,
             nonces,
+            Some(self.page_autocommit()),
             |paths| require_planned_mutation_paths(self, &authorization_space, paths),
         )
         .await

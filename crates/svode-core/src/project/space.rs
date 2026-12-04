@@ -161,6 +161,14 @@ pub async fn create(
                     if prepared && !created.changed_paths.contains(&gitignore) {
                         created.changed_paths.push(gitignore);
                     }
+                    if project_repository {
+                        runtime.record_space_creation(
+                            &project,
+                            &created.id,
+                            created.git_type,
+                            &created.folder,
+                        );
+                    }
                     Ok(created)
                 }
                 Err(error) => Err(journal.rollback(cli.as_ref(), error).await),

@@ -250,6 +250,7 @@ async fn a_registered_reorder_names_its_folder_and_an_untitled_page_its_file() {
     write(root, "README.md", &page("\"\"", "Home 2\n"));
     git(&cli, root, &["add", "--all"]).await;
     let reorder = |path: &str| PendingOperation {
+        work: None,
         id: Some(OperationId::next()),
         op: Some(StructuralOp::Reorder),
         relocation: None,

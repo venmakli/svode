@@ -582,6 +582,7 @@ async fn a_failed_group_keeps_the_landed_ones_and_returns_the_rest_to_pending() 
     .unwrap();
     let operations = vec![
         PendingOperation {
+            work: None,
             id: None,
             op: None,
             relocation: None,
@@ -589,6 +590,7 @@ async fn a_failed_group_keeps_the_landed_ones_and_returns_the_rest_to_pending() 
             paths: vec!["A.md".into()],
         },
         PendingOperation {
+            work: None,
             id: None,
             op: None,
             relocation: None,
@@ -596,7 +598,7 @@ async fn a_failed_group_keeps_the_landed_ones_and_returns_the_rest_to_pending() 
             paths: vec!["B.md".into()],
         },
     ];
-    let failure = super::commit_grouped(&cli, root, &[".".into()], &operations, EN)
+    let failure = super::commit_grouped(&cli, root, &[".".into()], &operations, EN, None)
         .await
         .expect_err("second group refused");
     assert_eq!(failure.report.commits, 1);

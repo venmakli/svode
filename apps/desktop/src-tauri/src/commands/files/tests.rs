@@ -1603,6 +1603,7 @@ async fn write_page_keeps_the_path_of_a_page_with_a_deferred_filename() {
         &index_state.core,
         updates().core(),
         &nonces,
+        None,
         |mut paths| async {
             paths.push(PathBuf::from(space));
             Ok(paths)
@@ -1640,6 +1641,7 @@ async fn write_page_passes_the_source_version_and_returns_the_version_of_its_res
             &index_state.core,
             updates().core(),
             &nonces,
+            None,
             |mut paths| async {
                 paths.push(PathBuf::from(space));
                 Ok(paths)
@@ -1698,6 +1700,7 @@ async fn restore_page_file_is_refused_by_repository_access_before_writing() {
             &index_state.core,
             updates().core(),
             &nonces,
+            None,
             move |paths: Vec<PathBuf>| async move {
                 assert_eq!(paths, vec![expected]);
                 authorize.map(|()| paths)

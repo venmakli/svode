@@ -132,7 +132,11 @@ pub(crate) async fn apply(
             return Ok(Mutation { change, effect });
         }
     };
-    svode_core::git::version_context::admit_repositories([target.repo.clone()]).await?;
+    svode_core::git::version_context::admit_repositories(
+        std::iter::once(target.repo.clone())
+            .chain(target.pointer.as_ref().map(|_| target.root.clone())),
+    )
+    .await?;
     let lock = git.get_lock(&target.repo).await;
     let _guard = lock.lock().await;
     let root_lock = if target.pointer.is_some() {
@@ -190,6 +194,18 @@ pub(crate) async fn apply(
         }
         Err(_) => failed().into(),
     };
+    if matches
+        && !matches!(
+            receipt.outcome,
+            ExactPathPersistenceOutcome::Committed | ExactPathPersistenceOutcome::Clean
+        )
+    {
+        git.record_pending_system(
+            &target.owner,
+            &target.repo,
+            std::slice::from_ref(&target.config),
+        );
+    }
     let mut root_pointer = None;
     if receipt.outcome == ExactPathPersistenceOutcome::Committed {
         committed(&cli, &target.owner, &target.repo);
@@ -234,6 +250,14 @@ pub(crate) async fn apply(
                     }
                 }
             });
+        }
+    }
+    if let (Some(pointer), Some(outcome)) = (&target.pointer, &root_pointer) {
+        if !matches!(
+            outcome,
+            ExactPathPersistenceOutcome::Committed | ExactPathPersistenceOutcome::Clean
+        ) {
+            git.record_pending_system(&target.root, &target.root, std::slice::from_ref(pointer));
         }
     }
     Ok(Mutation {

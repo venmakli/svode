@@ -78,10 +78,11 @@ pub async fn upload_asset(
     file_name: String,
     bytes: Vec<u8>,
     document_id: Option<String>,
-    _git_state: State<'_, GitState>,
+    git_state: State<'_, GitState>,
     autocommit: State<'_, Arc<AutocommitService>>,
     index_state: State<'_, IndexState>,
 ) -> Result<UploadResponse, AppError> {
+    use svode_core::git::version_context::{AuthorSource, VERSION_AUTHORITY_ACTIVE};
     let project = PathBuf::from(&project_path);
     let doc_abs = PathBuf::from(&document_abs_path);
 
@@ -90,40 +91,49 @@ pub async fn upload_asset(
     let (key, _rel_doc) = index_state.resolve(&project, &doc_abs).await?;
     let scope = resolve_effective_storage_scope_for_key(&index_state.core, &project, key).await?;
     svode_core::storage::policy::supported_strategy(&scope.config.strategy)?;
-    require_repository_mutation(&app, &scope.repo_dir).await?;
-    let pool = index_state.get_or_create(&scope.pool_key).await?;
-    let scoped_document_id =
-        document_id_for_scope(&doc_abs, &scope.pool_dir, document_id.as_deref());
+    let work = (VERSION_AUTHORITY_ACTIVE
+        && !matches!(scope.config.strategy, AssetsStrategy::Local))
+    .then(|| git_state.runtime().version_work(AuthorSource::GitConfig));
+    let upload = async {
+        require_repository_mutation(&app, &scope.repo_dir).await?;
+        let pool = index_state.get_or_create(&scope.pool_key).await?;
+        let scoped_document_id =
+            document_id_for_scope(&doc_abs, &scope.pool_dir, document_id.as_deref());
 
-    let result = assets::upload(
-        &pool,
-        &scope.pool_dir,
-        &bytes,
-        &file_name,
-        scoped_document_id.as_deref(),
-    )
-    .await?;
+        let result = assets::upload(
+            &pool,
+            &scope.pool_dir,
+            &bytes,
+            &file_name,
+            scoped_document_id.as_deref(),
+        )
+        .await?;
 
-    // Stage via autocommit unless the active strategy keeps assets out of git
-    // entirely (Local strategy). All other strategies need the file tracked
-    // so it shows up in `Changes` and ends up in the next commit.
-    if !matches!(scope.config.strategy, AssetsStrategy::Local) {
-        autocommit.schedule_structural_paths(
-            project.clone(),
-            scope.repo_dir.clone(),
-            StructuralChange::new(StructuralOp::Create(result.rel_path.clone())),
-            vec![scope.pool_dir.join(&result.rel_path)],
-        );
+        // Stage via autocommit unless the active strategy keeps assets out of git
+        // entirely (Local strategy). All other strategies need the file tracked
+        // so it shows up in `Changes` and ends up in the next commit.
+        if !matches!(scope.config.strategy, AssetsStrategy::Local) {
+            autocommit.schedule_structural_paths(
+                project.clone(),
+                scope.repo_dir.clone(),
+                StructuralChange::new(StructuralOp::Create(result.rel_path.clone())),
+                vec![scope.pool_dir.join(&result.rel_path)],
+            );
+        }
+
+        let space_id = IndexState::space_id_for_key(&scope.pool_key);
+        Ok(UploadResponse {
+            space_id,
+            rel_path: result.rel_path,
+            file_name: result.file_name,
+            size_bytes: result.size_bytes,
+            mime: result.mime,
+        })
+    };
+    match work {
+        Some(work) => work.scope(upload).await,
+        None => upload.await,
     }
-
-    let space_id = IndexState::space_id_for_key(&scope.pool_key);
-    Ok(UploadResponse {
-        space_id,
-        rel_path: result.rel_path,
-        file_name: result.file_name,
-        size_bytes: result.size_bytes,
-        mime: result.mime,
-    })
 }
 
 fn document_id_for_scope(

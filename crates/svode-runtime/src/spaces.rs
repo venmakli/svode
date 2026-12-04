@@ -266,8 +266,29 @@ impl<T: SpaceHost> SpaceOperations for T {
         let svode_existed_before = space_dir.join(".svode").join("config.json").exists();
         let readme_existed_before = space_dir.join("README.md").exists();
 
+        if space_dir.join(".git").symlink_metadata().is_ok() {
+            svode_core::git::version_context::admit_repositories([space_dir.clone()]).await?;
+        }
+        let already_registered = space_config::read(path)?
+            .spaces
+            .iter()
+            .flatten()
+            .any(|space| space.path == folder_name);
         let connected =
             scaffold::connect_child(path, &folder_name, &fallback_name, &fallback_icon, repo)?;
+        let creation_kind = if git_type == "independent" {
+            SpaceGitType::Independent
+        } else {
+            SpaceGitType::Submodule
+        };
+        if !already_registered {
+            self.space_git_runtime().record_space_creation(
+                path,
+                &connected.id,
+                creation_kind,
+                &folder_name,
+            );
+        }
         let info = ready_space_info(
             connected.id,
             connected.opened.config,
@@ -430,6 +451,7 @@ impl<T: SpaceHost> SpaceOperations for T {
                 && git.repair_scope(&parent, &parent).await? != local_repair::RepairOutcome::Skipped
             {
                 ops::add_independent_gitignore(&parent, &space_ref.path)?;
+                git_state.record_pending_system(&parent, &parent, &[".gitignore".into()]);
             } else {
                 tracing::warn!(
                     "clone_missing_space: skipped root .gitignore update because repository access is not writable"
@@ -559,6 +581,11 @@ impl<T: SpaceHost> SpaceOperations for T {
                 &space_folder,
             )
             .await?;
+            state.record_pending_system(
+                &project_dir,
+                &project_dir,
+                &[".gitmodules".into(), space_folder.clone()],
+            );
             svode_core::git::version_context::admit_repositories([target.clone()]).await?;
             // Scaffold .svode/ and README.md if not present
             let svode_dir = target.join(".svode");
@@ -593,6 +620,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             let _guard = lock.lock().await;
             crate::git::clone::clone_with_progress(&cli, progress.as_ref(), &url, &target).await?;
             ops::add_independent_gitignore(&project_dir, &space_folder)?;
+            state.record_pending_system(&project_dir, &project_dir, &[".gitignore".into()]);
             drop(_guard);
             git.repair_scope_best_effort(&project_dir, &target).await;
         }

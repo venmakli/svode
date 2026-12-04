@@ -35,7 +35,7 @@ pub enum ProjectAddressError {
 // The group and turn owners must acquire and retain this same context before
 // any placement activates participant identity. Stage 12 3.7a.2c flips the
 // boundary only after .2a/.2b/.2c writers share admission.
-const VERSION_AUTHORITY_ACTIVE: bool = false;
+use svode_core::git::version_context::VERSION_AUTHORITY_ACTIVE;
 
 pub async fn scope_version_work<F: std::future::Future>(
     work: Option<VersionWork>,

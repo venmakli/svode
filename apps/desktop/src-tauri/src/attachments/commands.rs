@@ -33,29 +33,39 @@ pub(crate) async fn attachments_import_file(
     autocommit: State<'_, Arc<AutocommitService>>,
     git_state: State<'_, GitState>,
 ) -> Result<ManagedImportResult, AppError> {
-    let plan = plan_managed_import(
-        &index_state,
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &content_path,
-        Path::new(&source_path),
-        file_name.as_deref(),
-    )
-    .await?;
-    let authorized_paths = plan.affected_paths().to_vec();
-    require_repository_mutation_paths(&app, authorized_paths.clone()).await?;
-    scope_authorized_mutation_paths::<_, _, AppError>(authorized_paths, async {
-        let result = execute_managed_import(
-            &git_state,
+    use svode_core::git::version_context::{AuthorSource, VERSION_AUTHORITY_ACTIVE};
+    let work =
+        VERSION_AUTHORITY_ACTIVE.then(|| git_state.runtime().version_work(AuthorSource::GitConfig));
+    let import = async {
+        let plan = plan_managed_import(
             &index_state,
-            &index_updates,
-            Some(&autocommit),
-            MutationOrigin::Desktop,
-            plan,
+            Path::new(&project_path),
+            space_id.as_deref(),
+            &content_path,
+            Path::new(&source_path),
+            file_name.as_deref(),
         )
         .await?;
-        super::delivery::emit_managed_import_invalidations(&app, &result.delivery);
-        Ok(result)
-    })
-    .await
+        let authorized_paths = plan.affected_paths().to_vec();
+        svode_core::git::version_context::admit_mutation_paths(&authorized_paths).await?;
+        require_repository_mutation_paths(&app, authorized_paths.clone()).await?;
+        scope_authorized_mutation_paths::<_, _, AppError>(authorized_paths, async {
+            let result = execute_managed_import(
+                &git_state,
+                &index_state,
+                &index_updates,
+                Some(&autocommit),
+                MutationOrigin::Desktop,
+                plan,
+            )
+            .await?;
+            super::delivery::emit_managed_import_invalidations(&app, &result.delivery);
+            Ok(result)
+        })
+        .await
+    };
+    match work {
+        Some(work) => work.scope(import).await,
+        None => import.await,
+    }
 }

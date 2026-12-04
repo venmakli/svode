@@ -205,6 +205,8 @@ pub(super) async fn version(
     if branch::operation_in_progress(&cli, repo).await?.is_some() {
         return Ok(AutoVersions::Held(Held::Operation));
     }
+    let pending = runtime.pending();
+    let mut before = pending.watermark();
     let mut status = ops::full_status(&cli, repo).await?;
     if status.has_conflicts {
         return Ok(AutoVersions::Held(Held::Conflicts));
@@ -214,17 +216,29 @@ pub(super) async fn version(
     }
     // The creation commits come first; a refused one stops the closing and
     // the next closing repeats it first.
-    if space_creation::commit_pending_locked(&cli, host, repo).await? > 0 {
+    if space_creation::commit_pending_locked(runtime, &cli, host, repo).await? > 0 {
+        before = pending.watermark();
         status = ops::full_status(&cli, repo).await?;
     }
     let creations = space_creation::pending(&cli, repo).await?;
     let created = |path: &str| creations.iter().any(|creation| creation.holds(path));
 
-    let pending = runtime.pending();
+    pending.settle_clean(
+        repo,
+        &status
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>(),
+        before,
+    );
     let mut peeked = pending
         .peek_under(repo)
         .into_iter()
-        .filter(|registration| repository_of(&registration.space).as_deref() == Some(repo))
+        .filter(|registration| {
+            super::super::access::local_repository_root(&registration.space).ok()
+                == super::super::access::local_repository_root(repo).ok()
+        })
         .collect::<Vec<_>>();
     let mut operations = peeked
         .iter()
@@ -233,6 +247,7 @@ pub(super) async fn version(
                 repo,
                 registration.change.as_ref(),
                 registration.paths.as_slice(),
+                registration.work.as_ref(),
             )
         })
         .collect::<Vec<_>>();
@@ -241,11 +256,18 @@ pub(super) async fn version(
     let registered = match lifecycle {
         Lifecycle::Content => Vec::new(),
         Lifecycle::System => {
-            peeked.clear();
-            std::mem::take(&mut operations)
-                .into_iter()
-                .flat_map(|operation| operation.paths)
-                .collect()
+            let mut excluded = Vec::new();
+            let mut allowed = Vec::new();
+            for (registration, operation) in peeked.iter().zip(std::mem::take(&mut operations)) {
+                if registration.content {
+                    excluded.extend(operation.paths);
+                } else {
+                    allowed.push(operation);
+                }
+            }
+            peeked.retain(|registration| !registration.content);
+            operations = allowed;
+            excluded
         }
     };
     let changes = status
@@ -284,7 +306,7 @@ pub(super) async fn version(
         return Ok(AutoVersions::Done { commits: 0, next });
     }
 
-    host.authorize_repository(repo).await?;
+    super::super::version_context::VersionWork::unscoped(host.authorize_repository(repo)).await?;
     let anchors = due.iter().map(|path| repo.join(path)).collect::<Vec<_>>();
     let mut spaces = Vec::<PathBuf>::new();
     for registration in &peeked {
@@ -313,24 +335,31 @@ pub(super) async fn version(
     let mut owners = Vec::new();
     let mut taken_operations = Vec::new();
     for (index, save) in taken.iter().enumerate() {
-        for (local, (change, paths)) in save.registrations().enumerate() {
+        for (local, (change, paths, work)) in save.registrations().enumerate() {
             owners.push((index, local));
-            taken_operations.push(PendingOperation::registered(repo, change, paths));
+            taken_operations.push(PendingOperation::registered(repo, change, paths, work));
         }
     }
 
-    let (commits, failure) = match select {
+    let (commits, failure, works) = match select {
         Select::Closing(_) => {
-            match commit_grouped(&cli, repo, &paths, &taken_operations, language).await {
+            let fallback = (runtime.version_authority_active()
+                || taken_operations.iter().any(|op| op.work.is_some()))
+            .then(|| runtime.version_work(super::super::version_context::AuthorSource::GitConfig));
+            match commit_grouped(&cli, repo, &paths, &taken_operations, language, fallback).await {
                 Ok(report) => {
                     for save in &mut taken {
                         save.complete();
                     }
-                    (report.commits, None)
+                    (report.commits, None, report.works)
                 }
                 Err(failure) => {
                     settle(&mut taken, &owners, &failure.report.settled);
-                    (failure.report.commits, Some(failure.error))
+                    (
+                        failure.report.commits,
+                        Some(failure.error),
+                        failure.report.works,
+                    )
                 }
             }
         }
@@ -341,16 +370,28 @@ pub(super) async fn version(
                 for save in &mut taken {
                     save.complete();
                 }
-                (usize::from(committed), None)
+                (usize::from(committed), None, Vec::new())
             }
-            Err(error) => (0, Some(error)),
+            Err(error) => (0, Some(error), Vec::new()),
         },
     };
     drop(taken);
     drop(writes);
     drop(guard);
     if commits > 0 {
-        super::super::autocommit::finish_content_version(runtime, host, &cli, repo).await;
+        let delivery = super::super::autocommit::finish_content_version(runtime, host, &cli, repo);
+        let parent_work = match if works.is_empty() {
+            None
+        } else {
+            super::super::branch::parent(&cli, repo).await?
+        } {
+            Some(parent) => super::super::version_context::delivery_work(&works, &parent).await?,
+            None => None,
+        };
+        match parent_work {
+            Some(work) => work.scope(delivery).await,
+            None => delivery.await,
+        }
     }
     match failure {
         Some(error) => Err(error),

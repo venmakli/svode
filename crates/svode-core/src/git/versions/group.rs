@@ -60,6 +60,7 @@ impl GroupKind {
 /// waiting for a commit, with repository-relative paths.
 #[derive(Debug, Clone)]
 pub struct PendingOperation {
+    pub work: Option<super::super::version_context::VersionWork>,
     pub id: Option<OperationId>,
     pub op: Option<StructuralOp>,
     /// Where the operation moved its entity: source and target.
@@ -75,9 +76,19 @@ impl PendingOperation {
         repo: &Path,
         change: Option<&StructuralChange>,
         paths: &[PathBuf],
+        work: Option<&super::super::version_context::VersionWork>,
     ) -> Self {
-        let relative = |path: &Path| repo_relative_from_base(repo, path, RootMode::Reject).ok();
+        let relative = |path: &Path| {
+            repo_relative_from_base(repo, path, RootMode::Reject)
+                .ok()
+                .or_else(|| {
+                    let root = repo.canonicalize().ok()?;
+                    let path = super::super::version_context::physical_path(path).ok()?;
+                    repo_relative_from_base(&root, &path, RootMode::Reject).ok()
+                })
+        };
         Self {
+            work: work.cloned(),
             id: change.map(StructuralChange::id),
             op: change.map(|change| change.op.clone()),
             relocation: change
@@ -289,6 +300,39 @@ fn push(groups: &mut Vec<VersionGroup>, kind: GroupKind, owner: String, change: 
     }
 }
 
+/// Every existing owner group a path could join before its contents are
+/// changed. Admission must not split potentially shared Field, Schema,
+/// System, Folder or Attachment groups based on distinct leaf paths.
+pub(crate) fn admission_owners(
+    repo: &Path,
+    path: &str,
+    directory: bool,
+) -> Vec<(GroupKind, String)> {
+    if directory || path.is_empty() {
+        return Vec::new();
+    }
+    if path == ".gitmodules" {
+        return vec![(GroupKind::Structural, String::new())];
+    }
+    if let Some(owner) = system_owner(path) {
+        return vec![(GroupKind::System, owner)];
+    }
+    if is_page(path) {
+        let mut owners = Vec::new();
+        if let Some(collection) = crate::collections::schema::find_collection_root(repo, path) {
+            owners.push((
+                GroupKind::Fields,
+                collection.to_string_lossy().replace('\\', "/"),
+            ));
+        }
+        if let Some((collection, _)) = path.split_once("/.templates/") {
+            owners.push((GroupKind::Schema, collection.to_string()));
+        }
+        return owners;
+    }
+    vec![static_owner(path)]
+}
+
 /// The owner of a change no operation claimed (Stage 11 1.G: changes Svode
 /// cannot attribute group by their Page, Collection or folder).
 fn owner_of(repo: &Path, change: &PathChange, sources: &Sources) -> (GroupKind, String) {
@@ -305,6 +349,10 @@ fn owner_of(repo: &Path, change: &PathChange, sources: &Sources) -> (GroupKind, 
         }
         return (GroupKind::Page, path.to_string());
     }
+    static_owner(path)
+}
+
+fn static_owner(path: &str) -> (GroupKind, String) {
     if is_schema(path) {
         return (GroupKind::Schema, parent(path).to_string());
     }
