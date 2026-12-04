@@ -31,6 +31,17 @@ impl SyncReport {
     pub fn synced(&self) -> bool {
         matches!(self.child, SyncResult::Success { .. })
     }
+    pub fn retry_same_context(&self) -> bool {
+        matches!(
+            self.child,
+            SyncResult::IntegrationAfterTurn | SyncResult::AuthRequired { .. }
+        ) || self.parent.as_ref().is_some_and(|parent| {
+            matches!(
+                parent.result,
+                Some(SyncResult::IntegrationAfterTurn | SyncResult::AuthRequired { .. })
+            ) || parent.error.is_some()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -351,12 +362,19 @@ pub(crate) async fn request(
     let cli = runtime.require_cli()?;
     let owned_runtime = runtime.clone();
     let owned_host = host.clone();
-    runtime
-        .operations()
-        .run(cli, repo, intent, move |request| async move {
-            execute(&owned_runtime, &owned_host, request).await
-        })
-        .await
+    let operation = Box::pin(runtime.operations().run(cli, repo, intent, move |request| {
+        Box::pin(async move { execute(&owned_runtime, &owned_host, request).await })
+    }));
+    if runtime.version_authority_active()
+        && super::version_context::VersionWork::current().is_none()
+    {
+        runtime
+            .version_work(super::version_context::AuthorSource::GitConfig)
+            .scope(operation)
+            .await
+    } else {
+        operation.await
+    }
 }
 
 pub async fn push(
@@ -455,7 +473,7 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
             read_sync = super::readers::covered_sync(request.previous.as_ref(), &before).cloned();
         }
         let mut result = match &request.intent {
-            Intent::Sync { background } => sync_locked(
+            Intent::Sync { background } => Box::pin(sync_locked(
                 runtime,
                 host,
                 &cli,
@@ -465,10 +483,10 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
                 true,
                 &request,
                 &mut parent_evidence,
-            )
+            ))
             .await
             .map(Output::Sync),
-            Intent::SyncObserved => sync_locked(
+            Intent::SyncObserved => Box::pin(sync_locked(
                 runtime,
                 host,
                 &cli,
@@ -478,10 +496,10 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
                 true,
                 &request,
                 &mut parent_evidence,
-            )
+            ))
             .await
             .map(Output::Sync),
-            Intent::PublishSpace { background } => sync_locked(
+            Intent::PublishSpace { background } => Box::pin(sync_locked(
                 runtime,
                 host,
                 &cli,
@@ -491,10 +509,10 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
                 false,
                 &request,
                 &mut parent_evidence,
-            )
+            ))
             .await
             .map(Output::Sync),
-            Intent::Resolve { paths } => sync_locked(
+            Intent::Resolve { paths } => Box::pin(sync_locked(
                 runtime,
                 host,
                 &cli,
@@ -504,10 +522,10 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
                 true,
                 &request,
                 &mut parent_evidence,
-            )
+            ))
             .await
             .map(Output::Sync),
-            Intent::MergeServiceFiles { paths } => sync_locked(
+            Intent::MergeServiceFiles { paths } => Box::pin(sync_locked(
                 runtime,
                 host,
                 &cli,
@@ -517,10 +535,10 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
                 true,
                 &request,
                 &mut parent_evidence,
-            )
+            ))
             .await
             .map(Output::Sync),
-            Intent::ResolveFile { path, resolution } => sync_locked(
+            Intent::ResolveFile { path, resolution } => Box::pin(sync_locked(
                 runtime,
                 host,
                 &cli,
@@ -530,7 +548,7 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
                 true,
                 &request,
                 &mut parent_evidence,
-            )
+            ))
             .await
             .map(Output::Sync),
             Intent::Push | Intent::Publish => {
@@ -538,7 +556,15 @@ async fn execute(runtime: &GitRuntime, host: &Arc<dyn GitHost>, request: Request
                     .await
                     .map(Output::Status)
             }
-            Intent::AbortMerge => abort_merge_locked(host, &cli, repo)
+            Intent::AbortMerge => runtime
+                .merges
+                .run(
+                    runtime,
+                    &cli,
+                    repo,
+                    super::merge_work::MergeAction::Abort,
+                    Box::pin(abort_merge_locked(host, &cli, repo)),
+                )
                 .await
                 .map(Output::Status),
             Intent::AbortOperation { expected_head } => {
@@ -677,7 +703,12 @@ async fn send_ahead(
         let queued = unsent(&cli, repository).await.is_some();
         let remote = super::publication::lfs_content_ahead(&cli, repository).await;
         if (!queued && remote.is_none())
-            || (background && host.authorize_repository(repository).await.is_err())
+            || (background
+                && super::version_context::VersionWork::unscoped(
+                    host.authorize_repository(repository),
+                )
+                .await
+                .is_err())
         {
             return None;
         }
@@ -735,7 +766,8 @@ async fn abort_merge_locked(
     cli: &GitCli,
     repo: &Path,
 ) -> Result<ops::GitStatus, GitError> {
-    host.authorize_repository(repo).await?;
+    super::version_context::VersionWork::unscoped(host.authorize_repository(repo)).await?;
+    let _guard = super::write_guard::acquire(&BTreeSet::from([repo.to_path_buf()]), &[]).await?;
     super::sync::merge_abort(cli, repo).await?;
     ops::status(cli, repo).await
 }
@@ -776,9 +808,9 @@ async fn sync_locked(
         });
     }
     if background {
-        host.authorize_repository(repo).await?;
+        super::version_context::VersionWork::unscoped(host.authorize_repository(repo)).await?;
     }
-    let child = run_repository(host, cli, repo, step, mode).await?;
+    let child = run_repository(runtime, host, cli, repo, step, mode).await?;
     if !matches!(child, SyncResult::Success { .. }) {
         return Ok(SyncReport {
             child,
@@ -789,7 +821,10 @@ async fn sync_locked(
     let remote_status = super::readers::sync_status(cli, repo, &child).await;
     // These effects belong to child success even if the parent later fails.
     host.refresh_synced_repository(cli, repo).await;
-    let parent = match branch::parent(cli, repo).await {
+    let parent = match branch::parent(cli, repo)
+        .await
+        .map(|parent| parent.filter(|parent| super::version_context::project_contains(parent)))
+    {
         Ok(Some(root)) => root,
         Ok(None) => {
             return Ok(SyncReport {
@@ -824,7 +859,7 @@ async fn sync_locked(
         .filter(|(path, _)| path == &parent)
         .and_then(|(_, snapshot)| snapshot.as_ref());
     let (outcome, evidence) = if expected_target.is_some() {
-        parent_step_recorded(
+        Box::pin(parent_step_recorded(
             runtime,
             host,
             cli,
@@ -835,7 +870,7 @@ async fn sync_locked(
             publish_parent,
             expected_target,
             None,
-        )
+        ))
         .await
     } else {
         (
@@ -891,9 +926,9 @@ pub(crate) async fn parent_step(
     background: bool,
     publish: bool,
 ) -> ParentPublication {
-    parent_step_recorded(
+    Box::pin(parent_step_recorded(
         runtime, host, cli, repo, parent, expected, background, publish, None, None,
-    )
+    ))
     .await
     .0
 }
@@ -919,7 +954,7 @@ async fn parent_step_recorded(
     let before = Snapshot::read(cli, parent).await;
     let mut permission = match &before {
         Ok(before) if expected_target.is_none_or(|expected| before.target == expected.target) => {
-            host.authorize_repository(parent).await
+            super::version_context::VersionWork::unscoped(host.authorize_repository(parent)).await
         }
         _ => Err(super::operations::target_changed(parent)),
     };
@@ -930,9 +965,17 @@ async fn parent_step_recorded(
     }
     // A retry is addressed to the project; only a Space sync holds its unrelated commits.
     let space_sync = publish && !background && retry_target.is_none();
-    let outcome = parent_step_locked(
-        cli, repo, parent, expected, background, publish, permission, space_sync,
-    )
+    let outcome = Box::pin(parent_step_locked_runtime(
+        Some(runtime),
+        cli,
+        repo,
+        parent,
+        expected,
+        background,
+        publish,
+        permission,
+        space_sync,
+    ))
     .await;
     if matches!(outcome.result, Some(SyncResult::Success { .. })) {
         host.refresh_synced_repository(cli, parent).await;
@@ -1001,6 +1044,24 @@ pub async fn parent_step_locked(
     permission: Result<(), GitError>,
     space_sync: bool,
 ) -> ParentPublication {
+    Box::pin(parent_step_locked_runtime(
+        None, cli, repo, parent, expected, background, publish, permission, space_sync,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn parent_step_locked_runtime(
+    runtime: Option<&GitRuntime>,
+    cli: &GitCli,
+    repo: &Path,
+    parent: &Path,
+    expected: &str,
+    background: bool,
+    publish: bool,
+    permission: Result<(), GitError>,
+    space_sync: bool,
+) -> ParentPublication {
     let target = publication_target(cli, repo, parent).await;
     let transport = super::operations::read_transport(cli, parent).await;
     let mut outcome = ParentPublication {
@@ -1041,7 +1102,7 @@ pub async fn parent_step_locked(
         outcome.policy_skipped = Some(true);
         return outcome;
     }
-    let result = async {
+    let result = Box::pin(async {
         permission?;
         target?;
         if ops::current_branch(cli, parent).await? == "HEAD" {
@@ -1055,15 +1116,53 @@ pub async fn parent_step_locked(
                 reason: super::publication::PublicationBlockReason::TargetChanged,
             });
         }
-        if !background || policy.auto_commit_structural {
-            super::published_pointer::commit(&cli, &parent, repo, &expected).await?;
-        }
-        // A pre-existing local pointer is allowed even when structural auto-commit is off.
         let path = crate::git::path::repo_relative_from_base(
             &parent,
             repo,
             crate::git::path::RootMode::Reject,
         )?;
+        let pointer_pending = !matches!(outcome.pointer, PointerState::Local);
+        let work = if pointer_pending && let Some(runtime) = runtime {
+            runtime
+                .pending()
+                .work_for_paths(parent, std::slice::from_ref(&path))
+                .await?
+        } else {
+            super::version_context::VersionWork::current()
+        };
+        if pointer_pending {
+            let write = Box::pin(async {
+                if let Some(runtime) = runtime {
+                    runtime.record_pending_system(parent, parent, std::slice::from_ref(&path));
+                }
+                if !background || policy.auto_commit_structural {
+                    super::published_pointer::commit(cli, parent, repo, expected).await?;
+                }
+                if let Some(runtime) = runtime {
+                    let before = runtime.pending().watermark();
+                    if let Ok(status) = ops::full_status(cli, parent).await {
+                        runtime.pending().settle_clean(
+                            parent,
+                            &status
+                                .files
+                                .into_iter()
+                                .map(|file| file.path)
+                                .collect::<Vec<_>>(),
+                            before,
+                        );
+                    }
+                }
+                Ok::<(), GitError>(())
+            });
+            match &work {
+                Some(work) => work.scope(write).await?,
+                None => write.await?,
+            }
+        }
+        // Release the settled pointer owner before admitting a distinct
+        // root integration. Any still-pending registrations keep their claim.
+        drop(work);
+        // A pre-existing local pointer is allowed even when structural auto-commit is off.
         let pointer = cli
             .exec(&parent, &["rev-parse", &format!("HEAD:{path}")])
             .await?;
@@ -1080,7 +1179,34 @@ pub async fn parent_step_locked(
             }
         }
         super::sync::validate_transport(cli, parent, &transport?).await?;
-        let root_result = super::sync::sync_with(cli, parent, SyncMode::of(background)).await?;
+        let integrate = Box::pin(async {
+            if let Some(runtime) = runtime {
+                runtime
+                    .merges
+                    .run(
+                        runtime,
+                        cli,
+                        parent,
+                        super::merge_work::MergeAction::Sync,
+                        Box::pin(super::sync::sync_with(
+                            cli,
+                            parent,
+                            SyncMode::of(background),
+                        )),
+                    )
+                    .await
+            } else {
+                Box::pin(super::sync::sync_with(
+                    cli,
+                    parent,
+                    SyncMode::of(background),
+                ))
+                .await
+            }
+        });
+        // The older derived pointer may belong to another accepted Work.
+        // A new root integration is a separate step of the current sync.
+        let root_result = integrate.await?;
         let root_result = with_unsent(cli, parent, root_result).await;
         if let SyncResult::Success { published_head, .. } = &root_result {
             let pointer = cli
@@ -1094,7 +1220,7 @@ pub async fn parent_step_locked(
         }
         outcome.result = Some(root_result);
         Ok::<_, GitError>(())
-    }
+    })
     .await;
     if let Err(error) = result {
         outcome.error = Some(error.into());
@@ -1188,7 +1314,10 @@ async fn inspect_reader(
     previous: Option<&Completion>,
     current: &Snapshot,
 ) -> Result<super::readers::PublicationRead, GitError> {
-    let Some(parent) = branch::parent(cli, repo).await? else {
+    let Some(parent) = branch::parent(cli, repo)
+        .await?
+        .filter(|parent| super::version_context::project_contains(parent))
+    else {
         return Ok(super::readers::PublicationRead {
             status: None,
             parent: None,
@@ -1196,7 +1325,8 @@ async fn inspect_reader(
     };
     let lock = runtime.get_lock(&parent).await;
     let _guard = lock.lock().await;
-    let permission = host.authorize_repository(&parent).await;
+    let permission =
+        super::version_context::VersionWork::unscoped(host.authorize_repository(&parent)).await;
     super::readers::inspect(cli, repo, &parent, previous, current, permission).await
 }
 
@@ -1253,7 +1383,7 @@ async fn retry_parent_locked(
             },
         });
     }
-    let (outcome, evidence) = parent_step_recorded(
+    let (outcome, evidence) = Box::pin(parent_step_recorded(
         runtime,
         host,
         cli,
@@ -1264,7 +1394,7 @@ async fn retry_parent_locked(
         true,
         None,
         Some(expected_target),
-    )
+    ))
     .await;
     *parent_evidence = evidence;
     Ok(PublicationStatus {
@@ -1297,20 +1427,44 @@ async fn with_unsent(cli: &GitCli, repo: &Path, mut result: SyncResult) -> SyncR
 }
 
 async fn run_repository(
+    runtime: &GitRuntime,
     host: &dyn GitHost,
     cli: &GitCli,
     repo: &Path,
     step: Step<'_>,
     mode: SyncMode,
 ) -> Result<SyncResult, GitError> {
-    let result = match step {
-        Step::Resolve(paths) => super::sync::resolve_and_continue(cli, repo, paths).await,
-        Step::MergeServiceFiles(only) => super::sync::merge_service_files(cli, repo, only).await,
-        Step::ResolveFile(path, resolution) => {
-            super::conflict_file::resolve(cli, repo, path, resolution).await
-        }
-        Step::Sync => super::sync::sync_with(cli, repo, mode).await,
+    let action = if matches!(step, Step::Sync) {
+        super::merge_work::MergeAction::Sync
+    } else {
+        super::merge_work::MergeAction::Resolve
     };
+    if action == super::merge_work::MergeAction::Resolve {
+        super::version_context::VersionWork::unscoped(host.authorize_repository(repo)).await?;
+    }
+    let result = runtime
+        .merges
+        .run(
+            runtime,
+            cli,
+            repo,
+            action,
+            Box::pin(async {
+                match step {
+                    Step::Resolve(paths) => {
+                        super::sync::resolve_and_continue(cli, repo, paths).await
+                    }
+                    Step::MergeServiceFiles(only) => {
+                        super::sync::merge_service_files(cli, repo, only).await
+                    }
+                    Step::ResolveFile(path, resolution) => {
+                        super::conflict_file::resolve(cli, repo, path, resolution).await
+                    }
+                    Step::Sync => Box::pin(super::sync::sync_with(cli, repo, mode)).await,
+                }
+            }),
+        )
+        .await;
     let result = match result {
         Ok(result) => Ok(with_unsent(cli, repo, result).await),
         error => error,

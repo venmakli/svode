@@ -628,4 +628,45 @@ if (process.env.SVODE_PUBLICATION_TEST === "1") {
       useGitStore.getState().clear(path);
     }
   });
+  test("unknown sync outcome reads back host state without repeating sync", async () => {
+    const path = "/unknown-sync";
+    const status = {
+      repository: path,
+      branch: "main",
+      ahead: 0,
+      behind: 0,
+      hasStaged: false,
+      hasUnstaged: false,
+      hasConflicts: false,
+      tracking: "origin/main",
+      files: [],
+    };
+    const calls: string[] = [];
+    mockNativeIpc(async (command) => {
+      calls.push(command);
+      if (command === "git_sync") throw { class: "operation_outcome_unknown" };
+      if (command === "git_status") return { ...status, repository: path };
+      if (
+        command === "git_sync_preflight" ||
+        command === "git_publication_status"
+      )
+        return null;
+      throw new Error(command);
+    });
+    try {
+      const outcome = await syncSpace(path);
+      expect(outcome.type).toBe("Unknown");
+      expect(calls.filter((name) => name === "git_sync")).toHaveLength(1);
+      expect(calls).toContain("git_status");
+      expect(calls).toContain("git_sync_preflight");
+      expect(calls).toContain("git_publication_status");
+      expect(calls).not.toContain("git_fetch_status");
+      expect(useGitStore.getState().syncError[path]).toBe(
+        m.runtime_error_outcome_unknown(),
+      );
+    } finally {
+      clearNativeMocks();
+      useGitStore.getState().clear(path);
+    }
+  });
 }

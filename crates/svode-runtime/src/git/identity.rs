@@ -433,6 +433,177 @@ pub async fn apply_identity_to_project(
     Ok(())
 }
 
+use super::operations_host::GitOperationHost;
+use super::{FanoutPreviewEntry, GitIdentityOperations, GitSignal, GlobalIdentityMutationResult};
+use std::path::PathBuf;
+use svode_core::git::ops;
+use svode_core::storage::config::SpaceGitType;
+impl<T: GitOperationHost + Sync> GitIdentityOperations for T {
+    async fn get_git_identity(&self) -> Result<GlobalIdentityResult, AppError> {
+        self.require_local_git_config()?;
+        let state = self.git_service().runtime();
+        let cli = state.require_cli()?;
+        get_global_identity_result(&cli).await
+    }
+
+    async fn set_git_identity(
+        &self,
+        name: String,
+        email: String,
+        expected_fingerprint: String,
+    ) -> Result<GlobalIdentityMutationResult, AppError> {
+        self.require_local_git_config()?;
+        let identity_state = self.git_service().identity_state();
+        let cli = self.git_service().runtime().require_cli()?;
+        let _guard = identity_state.lock().await;
+        let current = get_global_identity_result(&cli).await?;
+        let target = GitIdentity {
+            name: validate_name(&name)?,
+            email: validate_email(&email)?,
+        };
+
+        match plan_global_identity_mutation(&current, &expected_fingerprint, &target) {
+            GlobalIdentityMutationPlan::Conflict => Ok(GlobalIdentityMutationResult {
+                status: "conflict",
+                canonical: current,
+            }),
+            GlobalIdentityMutationPlan::Unchanged => Ok(GlobalIdentityMutationResult {
+                status: "unchanged",
+                canonical: current,
+            }),
+            GlobalIdentityMutationPlan::Update => {
+                set_global_identity(&cli, &target.name, &target.email).await?;
+                let canonical = get_global_identity_result(&cli).await?;
+                if canonical.global.as_ref() != Some(&target) {
+                    return Err(AppError::General(
+                        "global Git identity did not match the requested value after save"
+                            .to_string(),
+                    ));
+                }
+                self.git_service()
+                    .signal(GitSignal::GlobalIdentityChanged(()));
+                Ok(GlobalIdentityMutationResult {
+                    status: "updated",
+                    canonical,
+                })
+            }
+        }
+    }
+
+    async fn get_repo_identity(&self, repo_path: String) -> Result<RepoIdentityResult, AppError> {
+        self.require_local_git_config()?;
+        let state = self.git_service().runtime();
+        let cli = state.require_cli()?;
+        let path = PathBuf::from(&repo_path);
+        get_effective_identity(&cli, &path).await
+    }
+
+    async fn set_repo_identity(
+        &self,
+        repo_path: String,
+        name: Option<String>,
+        email: Option<String>,
+    ) -> Result<(), AppError> {
+        self.require_local_git_config()?;
+        let state = self.git_service().runtime();
+        let cli = state.require_cli()?;
+        let path = PathBuf::from(&repo_path);
+        set_local_identity(&cli, &path, name.as_deref(), email.as_deref()).await
+    }
+
+    async fn get_project_fanout_preview(
+        &self,
+        root_path: String,
+    ) -> Result<Vec<FanoutPreviewEntry>, AppError> {
+        self.require_local_git_config()?;
+        let state = self.git_service().runtime();
+        let cli = state.require_cli()?;
+        let root = PathBuf::from(&root_path);
+        let cfg = svode_core::space_config::read(&root)?;
+
+        let mut out: Vec<FanoutPreviewEntry> = Vec::new();
+        if let Some(spaces) = cfg.spaces.as_ref() {
+            for sp in spaces {
+                let space_dir = root.join(&sp.path);
+                // Skip non-existent (ghost / missing) spaces — nothing to write to.
+                if !space_dir.exists() {
+                    continue;
+                }
+                // Only non-inline spaces have their own repo to receive identity.
+                let git_type = match ops::detect_space_git_type(&cli, &root, &space_dir).await {
+                    Ok(gt) => gt,
+                    Err(_) => continue,
+                };
+                if matches!(git_type, SpaceGitType::Inline) {
+                    continue;
+                }
+
+                let space_name = svode_core::space_config::read(&space_dir)
+                    .map(|c| c.name)
+                    .unwrap_or_else(|_| {
+                        space_dir
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| sp.path.clone())
+                    });
+
+                let identity = match get_effective_identity(&cli, &space_dir).await {
+                    Ok(identity) => identity,
+                    Err(_) => continue,
+                };
+                let will_replace = identity.local.is_some() || identity.source == "partial";
+
+                out.push(FanoutPreviewEntry {
+                    space_path: space_dir.to_string_lossy().to_string(),
+                    space_name,
+                    current_local: identity.local,
+                    current_effective: identity.effective,
+                    source: identity.source,
+                    field_sources: identity.field_sources,
+                    will_replace,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_project_identity(
+        &self,
+        root_path: String,
+        name: Option<String>,
+        email: Option<String>,
+        target_spaces: Vec<String>,
+    ) -> Result<(), AppError> {
+        self.require_local_git_config()?;
+        let state = self.git_service().runtime();
+        let cli = state.require_cli()?;
+        let root: &Path = Path::new(&root_path);
+        let config = svode_core::space_config::read(root)?;
+        for target in &target_spaces {
+            let target = Path::new(target).canonicalize()?;
+            let registered =
+                config.spaces.iter().flatten().any(|space| {
+                    root.join(&space.path).canonicalize().ok().as_ref() == Some(&target)
+                });
+            if !registered
+                || ops::detect_space_git_type(&cli, root, &target).await? == SpaceGitType::Inline
+            {
+                return Err(AppError::PathNotAccessible(
+                    "Git identity target is not a registered repository".into(),
+                ));
+            }
+        }
+        apply_identity_to_project(
+            &cli,
+            root,
+            name.as_deref(),
+            email.as_deref(),
+            &target_spaces,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

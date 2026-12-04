@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use svode_agents::host::AgentSetupHost;
@@ -452,7 +452,9 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
     }
 
     fn client_visible(&self, _client: &str) -> bool {
-        false
+        // Channel observers enter the common rhythm on open/focus and leave
+        // on blur/connection close; there is no local WebView to query.
+        true
     }
 
     fn project_runtime(&self) -> &ProjectRuntime {
@@ -473,6 +475,10 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
         placement.admit_runtime_work(&project, operation)
     }
 
+    fn background_project_boundary(&self, repo: &Path) -> Option<PathBuf> {
+        self.projects.project_for_path(repo)
+    }
+
     fn signal(&self, signal: GitSignal) {
         if let Some(placement) = self.placement() {
             placement.publish_signal(&Signal::Git(signal));
@@ -487,6 +493,11 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
             let placement = self
                 .placement()
                 .ok_or_else(|| GitError::General("Runtime closed".into()))?;
+            if self.projects.claimed_project_for_path(repository).is_none() {
+                return Err(GitError::PathNotAccessible(
+                    "Repository is outside this runtime's served project".into(),
+                ));
+            }
             placement.authorize_repository(repository).await.map(|_| ())
         })
     }
@@ -550,6 +561,9 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
             self.record_write_evidence(cli, repository).await;
             let projects = placement.projects();
             if let Some(key) = projects.index().key_for_space_dir(repository).await {
+                let changed = svode_core::git::ops::diff_after_pull(cli, repository)
+                    .await
+                    .unwrap_or_default();
                 if let IndexKey::Root(project) = &key
                     && let Err(error) = projects.refresh_after_root_pull(&placement, project).await
                 {
@@ -562,6 +576,12 @@ impl svode_runtime::git::service::GitEffects for GitPlacement {
                     .index()
                     .invalidate_project_backlinks(key.project())
                     .await;
+                for signal in
+                    svode_runtime::git::post_sync::signals(projects, &key, repository, &changed)
+                        .await
+                {
+                    placement.publish_signal(&signal);
+                }
                 if !cli.file_server_unreachable(repository) {
                     placement.download_lfs(key);
                 }

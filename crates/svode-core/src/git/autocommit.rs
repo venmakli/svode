@@ -610,7 +610,10 @@ async fn exact_commit_parent(
         return Ok(None);
     }
     let repo = super::access::local_repository_root(repo)?;
-    let Some(parent) = super::branch::parent(cli, &repo).await? else {
+    let Some(parent) = super::branch::parent(cli, &repo)
+        .await?
+        .filter(|parent| super::version_context::project_contains(parent))
+    else {
         return Ok(None);
     };
     let path = super::path::repo_relative_from_base(&parent, &repo, super::path::RootMode::Reject)?;
@@ -1179,7 +1182,9 @@ async fn finish_commit(
     pointer_intent: Option<CommitIntent>,
 ) -> Result<(), GitError> {
     host.publish_commit(space, repo);
-    let pointer = if let Some(intent) = pointer_intent {
+    let pointer = if let Some(intent) = pointer_intent
+        && super::version_context::project_contains(project)
+    {
         let child_lock = runtime.get_lock(repo).await;
         let _child_guard = child_lock.lock().await;
         let lock = runtime.get_lock(project).await;
@@ -1221,6 +1226,7 @@ pub(crate) async fn finish_content_version(
         .await
         .ok()
         .flatten()
+        .filter(|root| super::version_context::project_contains(root))
         .and_then(|root| {
             repo.ancestors()
                 .skip(1)

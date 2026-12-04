@@ -403,7 +403,7 @@ export async function listenGitTransfer(
     active = false;
     void invokeRuntime(
       "unsubscribe_git_transfer",
-      { subscriptionId },
+      { subscriptionId, projectPath },
       connectionId,
     ).catch((error: unknown) =>
       console.warn("Failed to release Git transfer subscription:", error),

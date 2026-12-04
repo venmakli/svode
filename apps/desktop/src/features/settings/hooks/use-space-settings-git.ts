@@ -4,6 +4,8 @@ import * as m from "@/paraglide/messages.js";
 import { coalesceByKey } from "@/shared/lib/coalesce-by-key";
 import type { GitUserPolicy } from "@/features/git";
 import type { SpaceGitType, SpaceInfo } from "@/features/space";
+import { RuntimeOutcomeUnknownError } from "@/platform/runtime/client";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   getGitSubmoduleUrl,
   getSettingsGitUserPolicy,
@@ -27,7 +29,7 @@ interface UseSpaceSettingsGitOptions {
   spacePath: string;
   activeRootPath: string | null;
   isRoot: boolean;
-  spaces: Pick<SpaceInfo, "id" | "path">[];
+  spaces: Pick<SpaceInfo, "id" | "path" | "relativePath">[];
 }
 
 export type GitPolicyField = keyof GitUserPolicy;
@@ -67,6 +69,14 @@ export function useSpaceSettingsGit({
     autoCommitContent: false,
   });
   const gitInfoGenerationRef = useRef(0);
+  const remoteNeedsReadback = useRef(false);
+  const policyNeedsReadback = useRef(false);
+  const registeredFolder = spaces.find(
+    (space) => space.path === spacePath,
+  )?.relativePath;
+  const spaceFolder =
+    registeredFolder ??
+    (isRemoteCopyKey(spacePath) ? undefined : spacePath.split("/").pop());
 
   const applyGitPolicyState = useCallback((policy: GitUserPolicy) => {
     gitPolicyRef.current = policy;
@@ -109,11 +119,10 @@ export function useSpaceSettingsGit({
           projectPath: activeRootPath,
           spacePath,
         });
-        if (nextGitType === "submodule") {
-          const folder = spacePath.split("/").pop() ?? "";
+        if (nextGitType === "submodule" && spaceFolder) {
           nextSubmoduleUrl = await getGitSubmoduleUrl({
             projectPath: activeRootPath,
-            spaceFolder: folder,
+            spaceFolder,
           });
         }
       } catch {
@@ -131,7 +140,7 @@ export function useSpaceSettingsGit({
     setBranch(
       status?.branch && status.branch !== "HEAD" ? status.branch : null,
     );
-  }, [spacePath, isRoot, activeRootPath]);
+  }, [spacePath, isRoot, activeRootPath, spaceFolder]);
 
   useEffect(() => {
     if (!open || !spacePath) return;
@@ -165,9 +174,27 @@ export function useSpaceSettingsGit({
     };
   }, [open, spacePath, loadGitConfig, loadGitInfo]);
 
+  // A missing reply is not proof of a failed write. Read the exact host
+  // configuration first, keeping a differing draft for explicit review.
+  async function readRemoteBack(draft: string) {
+    try {
+      const actual = (await getSettingsGitRemote(spacePath)) ?? "";
+      setSavedRemoteUrl(actual);
+      setRemoteUrl(draft === actual ? actual : draft);
+      setRemoteUpdateResult(null);
+      remoteNeedsReadback.current = false;
+    } catch {
+      remoteNeedsReadback.current = true;
+    }
+  }
+
   async function applyRemote(newUrl: string) {
     setApplyingRemote(true);
     try {
+      if (remoteNeedsReadback.current) {
+        await readRemoteBack(newUrl);
+        return;
+      }
       const space = spaces.find((candidate) => candidate.path === spacePath);
       const result = await setGitRemote({
         spacePath,
@@ -181,8 +208,14 @@ export function useSpaceSettingsGit({
       toast.success(m.toast_settings_saved());
     } catch (err) {
       console.error("Failed to set remote:", err);
-      toast.error(m.toast_error());
-      setRemoteUrl(savedRemoteUrl);
+      if (err instanceof RuntimeOutcomeUnknownError) {
+        remoteNeedsReadback.current = true;
+        await readRemoteBack(newUrl);
+        toast.error(m.runtime_error_outcome_unknown());
+      } else {
+        toast.error(m.toast_error());
+        setRemoteUrl(savedRemoteUrl);
+      }
     } finally {
       setApplyingRemote(false);
     }
@@ -204,10 +237,29 @@ export function useSpaceSettingsGit({
     setRemoteUrl(value);
   }
 
+  async function readPolicyBack(expected: GitUserPolicy) {
+    try {
+      const actual = effectiveGitPolicy(
+        await getSettingsGitUserPolicy({
+          spacePath,
+          projectPath: activeRootPath,
+        }),
+      );
+      if (gitPolicyRef.current === expected) applyGitPolicyState(actual);
+      policyNeedsReadback.current = false;
+    } catch {
+      policyNeedsReadback.current = true;
+    }
+  }
+
   // Every write stores the effective policy: turning content commits on
   // turns structural and system commits on with them.
   async function writePolicy(requested: GitUserPolicy, label: string) {
     const previous = gitPolicyRef.current;
+    if (policyNeedsReadback.current) {
+      await readPolicyBack(previous);
+      return;
+    }
     const next = effectiveGitPolicy(requested);
     applyGitPolicyState(next);
     try {
@@ -218,10 +270,14 @@ export function useSpaceSettingsGit({
       });
     } catch (err) {
       console.error(`Failed to save git ${label} policy:`, err);
-      if (gitPolicyRef.current === next) {
-        applyGitPolicyState(previous);
+      if (err instanceof RuntimeOutcomeUnknownError) {
+        policyNeedsReadback.current = true;
+        await readPolicyBack(next);
+        toast.error(m.runtime_error_outcome_unknown());
+      } else {
+        if (gitPolicyRef.current === next) applyGitPolicyState(previous);
+        toast.error(m.toast_error());
       }
-      toast.error(m.toast_error());
     }
   }
 

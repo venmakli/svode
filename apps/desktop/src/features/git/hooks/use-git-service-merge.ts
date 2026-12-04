@@ -77,7 +77,7 @@ export function useGitServiceMerge(
           path,
         );
         if (project) return projectFailure(project);
-        return space.type === "Failed"
+        return space.type === "Failed" || space.type === "Unknown"
           ? space.message
           : m.git_sync_service_space_not_synced();
       });
@@ -90,6 +90,7 @@ export function useGitServiceMerge(
 
 /** The message of a failed project step; other outcomes are announced. */
 function projectFailure(outcome: GitSyncOutcome): string | null {
+  if (outcome.type === "Unknown") return outcome.message;
   if (outcome.type === "Failed" && !outcome.block && !outcome.stop)
     return outcome.message;
   notifyGitSyncOutcome(outcome);

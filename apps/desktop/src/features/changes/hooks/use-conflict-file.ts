@@ -74,7 +74,7 @@ export function useConflictFile(spacePath: string, path: string) {
         if (outcome.type === "Unresolved") {
           setProblem({ kind: "finding", finding: outcome.finding });
           if (outcome.finding.type === "changed") setReload((n) => n + 1);
-        } else if (outcome.type === "Failed") {
+        } else if (outcome.type === "Failed" || outcome.type === "Unknown") {
           setProblem({ kind: "failed", message: outcome.message });
         }
       } catch (error) {

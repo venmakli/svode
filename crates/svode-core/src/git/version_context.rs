@@ -24,6 +24,9 @@ use crate::runtime::identity::ProfileSnapshot;
 pub enum AuthorSource {
     GitConfig,
     Participant(ProfileSnapshot),
+    /// Several independently accepted commits began one automatic sync.
+    /// Read/publish existing history is safe, a new ambiguous version is not.
+    UnresolvedMixed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +72,9 @@ enum Snapshot {
 
 impl AuthorSource {
     async fn resolve(&self, cli: &GitCli, repository: &Path) -> Result<Snapshot, GitError> {
+        if matches!(self, Self::UnresolvedMixed) {
+            return Err(GitError::VersionAuthorConflict);
+        }
         if let Self::Participant(profile) = self
             && let Some(profile) = &profile.profile
         {
@@ -219,6 +225,9 @@ struct Work {
     id: WorkId,
     authority: VersionAuthority,
     source: AuthorSource,
+    durable: std::sync::atomic::AtomicBool,
+    presets: BTreeMap<PathBuf, Snapshot>,
+    project: Mutex<Option<PathBuf>>,
     cli: Option<GitCli>,
     admitted: tokio::sync::Mutex<BTreeMap<PathBuf, Admission>>,
 }
@@ -227,7 +236,7 @@ impl Drop for Work {
     fn drop(&mut self) {
         let mut active = self.authority.0.lock().unwrap_or_else(|e| e.into_inner());
         for repository in self.admitted.get_mut().keys() {
-            if matches!(self.source, AuthorSource::Participant(_)) {
+            if *self.durable.get_mut() {
                 super::versions::turns::release_durable_admission(repository, self.id);
             }
             if let Some(entries) = active.get_mut(repository) {
@@ -242,12 +251,27 @@ impl Drop for Work {
 
 impl VersionAuthority {
     pub(crate) fn work(&self, source: AuthorSource, cli: Option<GitCli>) -> VersionWork {
+        self.work_with_presets(source, cli, BTreeMap::new())
+    }
+
+    fn work_with_presets(
+        &self,
+        source: AuthorSource,
+        cli: Option<GitCli>,
+        presets: BTreeMap<PathBuf, Snapshot>,
+    ) -> VersionWork {
         static NEXT_WORK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         VersionWork(Arc::new(Work {
             id: NEXT_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             authority: self.clone(),
+            durable: std::sync::atomic::AtomicBool::new(matches!(
+                source,
+                AuthorSource::Participant(_)
+            )),
             source,
             cli,
+            presets,
+            project: Mutex::new(project_boundary()),
             admitted: Default::default(),
         }))
     }
@@ -256,6 +280,23 @@ impl VersionAuthority {
 tokio::task_local! {
     static WORK: Option<VersionWork>;
     static REVIEW_REPOSITORY: PathBuf;
+    static PROJECT_BOUNDARY: PathBuf;
+}
+
+pub async fn scope_project<F: Future>(project: PathBuf, future: F) -> F::Output {
+    PROJECT_BOUNDARY.scope(project, future).await
+}
+
+pub(crate) fn project_boundary() -> Option<PathBuf> {
+    PROJECT_BOUNDARY.try_with(Clone::clone).ok()
+}
+
+pub(crate) fn project_contains(path: &Path) -> bool {
+    project_boundary().is_none_or(|root| {
+        let root = root.canonicalize().unwrap_or(root);
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        path.starts_with(root)
+    })
 }
 
 impl VersionWork {
@@ -264,7 +305,26 @@ impl VersionWork {
     }
 
     pub async fn scope<F: Future>(&self, future: F) -> F::Output {
-        WORK.scope(Some(self.clone()), future).await
+        let bound = self
+            .0
+            .project
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // Git flows and managed turns can have large async state. The
+        // optional project scope must not duplicate that state on the stack.
+        let scope = Box::pin(WORK.scope(Some(self.clone()), Box::pin(future)));
+        if let Some(project) = bound {
+            let narrower = project_boundary().is_none_or(|current| {
+                let bound = project.canonicalize().unwrap_or_else(|_| project.clone());
+                let current = current.canonicalize().unwrap_or(current);
+                bound.starts_with(current)
+            });
+            if narrower {
+                return scope_project(project, scope).await;
+            }
+        }
+        scope.await
     }
 
     /// A closing may check repository permission before choosing the actual
@@ -283,6 +343,125 @@ impl VersionWork {
 
     pub(crate) fn participant_work_id(&self) -> Option<u64> {
         self.participant_source().then_some(self.0.id)
+    }
+
+    pub(crate) fn durable_work_id(&self) -> Option<u64> {
+        self.0
+            .durable
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(self.0.id)
+    }
+
+    /// A stopped merge is known accepted work even when GitConfig supplied
+    /// its original identity. Persist evidence, never the identity itself.
+    /// Preserve effective snapshots for a later automatic operation,
+    /// without keeping the landed version's active claim during a timer.
+    pub fn continuation(&self) -> Self {
+        let mut snapshots = self.0.presets.clone();
+        let active = self
+            .0
+            .authority
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (repo, entries) in active.iter() {
+            if let Some(entry) = entries.get(&self.0.id) {
+                snapshots.insert(repo.clone(), entry.snapshot.clone());
+            }
+        }
+        drop(active);
+        let work = self.0.authority.work_with_presets(
+            self.0.source.clone(),
+            self.0.cli.clone(),
+            snapshots,
+        );
+        let project = self
+            .0
+            .project
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if project.is_some() {
+            *work.0.project.lock().unwrap() = project;
+        }
+        work
+    }
+
+    async fn source_snapshot(&self, cli: &GitCli, repository: &Path) -> Result<Snapshot, GitError> {
+        if let Some(snapshot @ Snapshot::Ready(_)) = self.0.presets.get(repository) {
+            return Ok(snapshot.clone());
+        }
+        // Missing identity is a stopped source, not an accepted alternative
+        // author. A retry may recover the same source after config repair.
+
+        self.0.source.resolve(cli, repository).await
+    }
+
+    /// Compare the prospective author/committer of a delayed operation; no
+    /// repository claim is acquired by this read.
+    pub async fn compatible_source(
+        &self,
+        other: &Self,
+        repository: &Path,
+    ) -> Result<bool, GitError> {
+        let Some(cli) = &self.0.cli else {
+            return Ok(true);
+        };
+        let repository = super::access::local_repository_root(repository)?;
+        Ok(self.source_snapshot(cli, &repository).await?
+            == other.source_snapshot(cli, &repository).await?)
+    }
+
+    pub(crate) async fn admit_merge(&self, repo: &Path) -> Result<(), GitError> {
+        self.0
+            .durable
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.admit_turn(repo).await?;
+        self.persist_admitted().await
+    }
+
+    /// A fast-forward creates no authored child commit, but it may produce a
+    /// derived Gitlink. Admit that exact parent work before HEAD advances.
+    pub(crate) async fn admit_derived_pointer(&self, repo: &Path) -> Result<(), GitError> {
+        let Some(cli) = &self.0.cli else {
+            return Ok(());
+        };
+        let Some(parent) = super::branch::parent(cli, repo)
+            .await?
+            .filter(|parent| project_contains(parent))
+        else {
+            return Ok(());
+        };
+        let path =
+            super::path::repo_relative_from_base(&parent, repo, super::path::RootMode::Reject)?;
+        self.0
+            .durable
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.admit_repository_paths(&parent, &[path]).await?;
+        self.persist_admitted().await
+    }
+
+    async fn persist_admitted(&self) -> Result<(), GitError> {
+        let admitted = self.0.admitted.lock().await;
+        let mut marked = Vec::new();
+        for (repository, admission) in admitted.iter() {
+            match super::versions::turns::record_durable_admission(
+                repository,
+                self.0.id,
+                &admission.claim.paths,
+            ) {
+                Ok(previous) => marked.push((repository, previous)),
+                Err(error) => {
+                    for (repository, previous) in marked {
+                        super::versions::turns::rollback_durable_admission(
+                            repository, self.0.id, previous,
+                        );
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn same_work(&self, other: &Self) -> bool {
@@ -304,7 +483,11 @@ impl VersionWork {
         };
         let repo = super::access::local_repository_root(repo)?;
         // A submodule's derived pointer remains a shared owner boundary.
-        if paths.is_empty() || super::branch::parent(cli, &repo).await?.is_some() {
+        if paths.is_empty()
+            || super::branch::parent(cli, &repo)
+                .await?
+                .is_some_and(|parent| project_contains(&parent))
+        {
             return Ok(());
         }
         let mut claim = Claim::default();
@@ -389,7 +572,10 @@ impl VersionWork {
         };
         let repositories = claims.keys().cloned().collect::<Vec<_>>();
         for repo in repositories {
-            if let Some(parent) = super::branch::parent(cli, &repo).await? {
+            if let Some(parent) = super::branch::parent(cli, &repo)
+                .await?
+                .filter(|parent| project_contains(parent))
+            {
                 // The child closure produces one derived pointer in its
                 // parent. These paths cannot be separated within one child
                 // if the resulting pointer would combine incompatible work.
@@ -414,6 +600,12 @@ impl VersionWork {
         let Some(cli) = &self.0.cli else {
             return Ok(());
         };
+        if let Some(project) = project_boundary() {
+            let mut bound = self.0.project.lock().unwrap_or_else(|e| e.into_inner());
+            if bound.is_none() {
+                *bound = Some(project);
+            }
+        }
         let mut admitted = self.0.admitted.lock().await;
         let mut pending = BTreeMap::new();
         for (repository, claim) in claims {
@@ -432,7 +624,7 @@ impl VersionWork {
                 if !reviewed && super::versions::turns::author_stop(cli, &repository).await? {
                     return Err(GitError::VersionAuthorConflict);
                 }
-                let snapshot = self.0.source.resolve(cli, &repository).await?;
+                let snapshot = self.source_snapshot(cli, &repository).await?;
                 pending.insert(repository, Admission { snapshot, claim });
             }
         }
@@ -451,7 +643,7 @@ impl VersionWork {
                 return Err(GitError::VersionAuthorConflict);
             }
         }
-        if let Some(id) = self.participant_work_id() {
+        if let Some(id) = self.durable_work_id() {
             let mut marked = Vec::new();
             for (repository, admission) in &pending {
                 match super::versions::turns::record_durable_admission(

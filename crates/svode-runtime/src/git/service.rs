@@ -39,6 +39,11 @@ pub trait GitEffects: Send + Sync {
     ) -> Result<Option<crate::lifecycle::WorkLease>, crate::RuntimeError> {
         Ok(None)
     }
+    /// A served project must not publish a physical parent outside its
+    /// registered owner. Embedded operations retain their existing scope.
+    fn background_project_boundary(&self, _repo: &Path) -> Option<PathBuf> {
+        None
+    }
     fn signal(&self, signal: GitSignal);
 
     fn authorize_repository<'a>(
@@ -74,6 +79,7 @@ pub struct GitService {
 
 struct Inner {
     runtime: Arc<GitRuntime>,
+    identity: super::identity::IdentityState,
     effects: Box<dyn GitEffects>,
     executor: Handle,
     last_sync_store: PathBuf,
@@ -95,6 +101,7 @@ impl GitService {
         Self {
             state: Arc::new(Inner {
                 runtime,
+                identity: Default::default(),
                 effects: Box::new(effects),
                 executor,
                 last_sync_store: config_dir.join(svode_core::git::last_sync::LAST_SYNC_FILE),
@@ -107,6 +114,19 @@ impl GitService {
             }),
             publication_revision: None,
         }
+    }
+
+    pub(crate) fn runtime(&self) -> &Arc<GitRuntime> {
+        &self.state.runtime
+    }
+    pub(crate) fn identity_state(&self) -> &super::identity::IdentityState {
+        &self.state.identity
+    }
+    pub(crate) fn language(&self) -> MessageLanguage {
+        self.state.effects.message_language()
+    }
+    pub(crate) fn signal(&self, signal: GitSignal) {
+        self.state.effects.signal(signal)
     }
 
     pub fn transfers(&self) -> &GitTransfers {
@@ -124,7 +144,7 @@ impl GitService {
         }
     }
 
-    fn host_handle(&self) -> Arc<dyn GitHost> {
+    pub(crate) fn host_handle(&self) -> Arc<dyn GitHost> {
         Arc::new(self.clone())
     }
 

@@ -872,6 +872,7 @@ pub async fn resolve(
             && conflict.theirs.is_some()
             && (kind == ConflictKind::Binary
                 || conflict_kind::is_binary(cli, repo, &conflict).await?);
+        super::merge_work::verify_merge(cli, repo).await?;
         let finding = match resolution {
             FileResolution::Side { side } if without_markers(kind, binary) => {
                 Some(take_side(cli, repo, &path, &conflict, kind, *side, size).await?)
@@ -890,6 +891,7 @@ pub async fn resolve(
             None => {}
         }
     }
+    super::merge_work::verify_merge(cli, repo).await?;
     let result = match resolution {
         FileResolution::Places { version, choices } => {
             let Some(content) = read_working(&repo.join(&path))? else {
@@ -952,6 +954,7 @@ pub async fn resolve(
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&file, &result)?;
+    super::merge_work::record_paths(repo, vec![file.clone()]);
     let out = cli
         .exec_with_input(
             repo,
@@ -1123,6 +1126,7 @@ fn place(repo: &Path, version: &Version, path: &str) -> Result<(), GitError> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::rename(&version.file, &file)?;
+    super::merge_work::record_paths(repo, vec![file]);
     Ok(())
 }
 
@@ -1297,8 +1301,11 @@ async fn keep_both(
         let copy = crate::page::store::write_incoming_copy(&space, &within, &content, suffix)
             .map_err(|error| GitError::GitCommandFailed(error.to_string()))?;
         staged.push(repository_path(&prefix, &copy)?);
-        if !order_conflicted && std::fs::read(&order).ok() != before && order.exists() {
-            staged.push(order_path);
+        if std::fs::read(&order).ok() != before && order.exists() {
+            super::merge_work::record_paths(repo, vec![order]);
+            if !order_conflicted {
+                staged.push(order_path);
+            }
         }
     } else {
         let copy = copy_path(repo, path, suffix)?;
@@ -1356,6 +1363,7 @@ fn space_of(repo: &Path, path: &str) -> std::path::PathBuf {
 
 /// Stage the repository-relative `paths` as resolved.
 async fn add_paths(cli: &GitCli, repo: &Path, paths: &[String]) -> Result<(), GitError> {
+    super::merge_work::record_paths(repo, paths.iter().map(|path| repo.join(path)).collect());
     let out = cli
         .exec_with_input(
             repo,
@@ -1381,6 +1389,7 @@ async fn remove_paths(cli: &GitCli, repo: &Path, paths: &[String]) -> Result<(),
     if paths.is_empty() {
         return Ok(());
     }
+    super::merge_work::record_paths(repo, paths.iter().map(|path| repo.join(path)).collect());
     let out = cli
         .exec_with_input(
             repo,

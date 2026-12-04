@@ -462,4 +462,56 @@ if (process.env.SVODE_SYNC_DIALOG_DOM !== "1") {
       await dom.dispose();
     }
   });
+  test("remote authentication shows host-required state without collecting credentials", async () => {
+    const dom = await createTestDom();
+    const { GitRemoteAuthDialog } = await import("./git-remote-auth-dialog");
+    const m = await import("@/paraglide/messages.js");
+    try {
+      const challenge = {
+        operation: "sync" as const,
+        authMethod: "https" as const,
+        remoteUrl: "https://example.test/repo",
+        host: "example.test",
+        repository: "repo",
+        providerHint: null,
+        detail: null,
+      };
+      await dom.render(
+        <GitRemoteAuthDialog
+          open
+          remoteHost
+          challenge={challenge}
+          saving={false}
+          error={null}
+          onOpenChange={() => {}}
+          onSaveAndRetry={async () => {
+            throw new Error("must never save credentials");
+          }}
+        />,
+      );
+      expect(dom.document.body.textContent).toContain(
+        m.git_remote_auth_host_title({
+          machine: m.runtime_connection_remote_machine(),
+        }),
+      );
+      expect(dom.document.querySelector('input[name="password"]')).toBeNull();
+      expect(dom.document.querySelector('button[type="submit"]')).toBeNull();
+      await dom.render(
+        <GitRemoteAuthDialog
+          open
+          remoteHost={false}
+          challenge={challenge}
+          saving={false}
+          error={null}
+          onOpenChange={() => {}}
+          onSaveAndRetry={async () => {}}
+        />,
+      );
+      expect(
+        dom.document.querySelector('input[name="password"]'),
+      ).not.toBeNull();
+    } finally {
+      await dom.dispose();
+    }
+  });
 }

@@ -1,5 +1,8 @@
+import { getActiveCopySession } from "@/platform/runtime/copy-address";
+import { useProjectConnection } from "@/features/runtime-connection/connection";
+import { useSpace } from "@/features/space";
 import type { FormEvent } from "react";
-import { AlertTriangle, KeyRound, RefreshCw } from "lucide-react";
+import { AlertTriangle, KeyRound, LockKeyhole, RefreshCw } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,6 +20,7 @@ import * as m from "@/paraglide/messages.js";
 
 export interface GitRemoteAuthDialogProps {
   open: boolean;
+  remoteHost?: boolean;
   challenge: GitAuthChallenge | null;
   saving: boolean;
   error: string | null;
@@ -26,13 +30,19 @@ export interface GitRemoteAuthDialogProps {
 
 export function GitRemoteAuthDialog({
   open,
+  remoteHost = getActiveCopySession() !== undefined,
   challenge,
   saving,
   error,
   onOpenChange,
   onSaveAndRetry,
 }: GitRemoteAuthDialogProps) {
-  const isHttps = challenge?.authMethod === "https";
+  const projectPath = useSpace((state) => state.activeRootPath);
+  const { status } = useProjectConnection(
+    open && remoteHost ? projectPath : null,
+  );
+  const machine = status?.machineName ?? m.runtime_connection_remote_machine();
+  const isHttps = !remoteHost && challenge?.authMethod === "https";
   const remoteLabel = remoteDisplayLabel(challenge);
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -73,7 +83,18 @@ export function GitRemoteAuthDialog({
             </span>
           </div>
 
-          {challenge && !isHttps && (
+          {remoteHost && (
+            <Alert>
+              <LockKeyhole />
+              <AlertTitle>
+                {m.git_remote_auth_host_title({ machine })}
+              </AlertTitle>
+              <AlertDescription>
+                {m.git_remote_auth_host_description()}
+              </AlertDescription>
+            </Alert>
+          )}
+          {challenge && !isHttps && !remoteHost && (
             <Alert>
               <AlertTriangle />
               <AlertTitle>{m.git_remote_auth_ssh_title()}</AlertTitle>

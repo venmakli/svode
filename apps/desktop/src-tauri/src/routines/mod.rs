@@ -18,7 +18,7 @@ pub(crate) use store_state::RoutineStoreState;
 
 pub(crate) use svode_core::routines::model::CollectionEventOrigin;
 pub(crate) use svode_core::routines::model::ResolvedRoutineOwner;
-pub(crate) use svode_core::routines::model::{RoutineInvalidationPayload, RoutineOwnerKind};
+use svode_core::routines::model::RoutineInvalidationPayload;
 
 pub(crate) fn emit_invalidation<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,

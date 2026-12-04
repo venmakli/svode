@@ -14,6 +14,11 @@ use svode_core::git::autocommit::AutocommitService;
 use svode_core::git::state::GitRuntime;
 
 pub trait ActorHost: Sync {
+    /// Editing a contributor can also update a local Git identity. Remote
+    /// participants edit portable mailmap data, never the host's settings.
+    fn actor_local_git_config_allowed(&self) -> bool {
+        true
+    }
     fn actor_git(&self) -> &GitRuntime;
     fn actor_catalog(&self) -> &ActorCatalogState;
     fn actor_access(&self) -> &RepositoryAccessState;
@@ -87,6 +92,7 @@ impl<T: ActorHost + Sync> ActorOperations for T {
             &self.access_store_path()?,
             access_state,
             actor_catalog,
+            self.actor_local_git_config_allowed(),
         )
         .await
     }

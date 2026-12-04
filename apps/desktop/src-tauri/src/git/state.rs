@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use crate::AppError;
 use svode_core::git::cli::GitCli;
-use svode_core::git::ops::GitStatus;
 use svode_core::git::state::GitRuntime;
 
 /// Tauri-managed handle to the shared Git runtime.
@@ -18,25 +17,12 @@ impl GitState {
         Self(Arc::new(GitRuntime::new()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn without_cli() -> Self {
-        Self(Arc::new(GitRuntime::without_cli()))
-    }
-
     pub(crate) fn runtime(&self) -> &Arc<GitRuntime> {
         &self.0
     }
 
     pub(crate) fn detected(&self) -> Option<&GitCli> {
         self.0.detected()
-    }
-
-    pub(crate) fn installed(&self) -> Option<&GitCli> {
-        self.0.installed()
-    }
-
-    pub(crate) fn cli(&self) -> Result<&GitCli, AppError> {
-        Ok(self.0.cli()?)
     }
 
     pub(crate) fn require_cli(&self) -> Result<GitCli, AppError> {
@@ -49,14 +35,6 @@ impl GitState {
 
     pub(crate) fn repository(&self) -> &svode_core::git::state::GitRepositoryState {
         self.0.repository()
-    }
-
-    pub(crate) async fn status(
-        &self,
-        path: &Path,
-        remote_counts: bool,
-    ) -> Result<GitStatus, AppError> {
-        Ok(self.0.status(path, remote_counts).await?)
     }
 }
 

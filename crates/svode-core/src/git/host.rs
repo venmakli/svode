@@ -61,6 +61,15 @@ pub trait GitHost: TransferObserver + Send + Sync {
     /// joins the rhythm of the repository (1.E).
     fn schedule_auto_sync(&self, repository: &Path);
 
+    /// The accepted versions that initiate a delayed automatic sync. Hosts
+    /// retain only the source snapshot, not a completed mutation claim.
+    fn record_sync_context(
+        &self,
+        _repository: &Path,
+        _works: &[super::version_context::VersionWork],
+    ) {
+    }
+
     /// A managed operation registered content changes of `space` for the
     /// next commit; with automatic versions on, the host closes the groups
     /// that close right after their operation (Stage 11 1.E).

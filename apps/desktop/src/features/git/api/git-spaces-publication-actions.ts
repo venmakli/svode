@@ -24,6 +24,8 @@ import { toParentError, toSyncResult } from "./git-mappers";
 import { recordGitSyncResult } from "./git-operation-events";
 import { refreshGitPublication } from "./git-publication-actions";
 import { refreshGitRemoteStatus } from "./git-status-actions";
+import { RuntimeOutcomeUnknownError } from "@/platform/runtime/client";
+import { reconcileUnknownGitOutcome } from "./git-actions";
 import {
   gitSyncErrorMessage,
   toGitPublicationBlock,
@@ -92,8 +94,20 @@ export async function publishBlockedSpaces(
       spaces: spaces.map((space) => space.path),
     });
   } catch (error) {
-    // The proof of the project itself refused; nothing was published.
     update((run) => ({ ...run, running: false, steps: settled(run.steps) }));
+    if (error instanceof RuntimeOutcomeUnknownError) {
+      await Promise.allSettled(
+        [project, ...spaces.map((space) => space.spacePath)].map(
+          reconcileUnknownGitOutcome,
+        ),
+      );
+      return {
+        published: 0,
+        total: spaces.length,
+        project: { type: "Unknown", message: error.message },
+      };
+    }
+    // The proof of the project itself refused; nothing was published.
     recordProjectResult(project, undefined, error);
     return { published: 0, total: 0, project: failedOutcome(error) };
   } finally {
@@ -128,7 +142,10 @@ export async function publishBlockedSpaces(
     outcome,
     dto.spaces
       .filter((step) => step.status === "published")
-      .map((step) => blockedSpaceLocation(project, step.path)),
+      .map(
+        (step) => spaces.find((space) => space.path === step.path)?.spacePath,
+      )
+      .filter((path): path is string => path !== undefined),
   );
   if (isFullSyncSuccess(outcome))
     useSpacesPublicationStore.getState().setRun(project, null);

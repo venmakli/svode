@@ -602,7 +602,13 @@ async fn merge_failure(
 /// conflicted path, with the message of the merge and without the list of
 /// conflicts Git adds to it. Hooks and signing of the user apply.
 async fn commit_service_merge(cli: &GitCli, repo: &Path) -> Result<(), GitError> {
+    super::merge_work::verify_merge(cli, repo).await?;
     let trace = HookTrace::new();
+    let author = super::version_context::commit_author(repo, &[]).await?;
+    let mut env = trace.env(&[]);
+    if let Some(author) = &author {
+        author.append_env(&mut env);
+    }
     let out = cli
         .exec_with_env(
             repo,
@@ -613,7 +619,7 @@ async fn commit_service_merge(cli: &GitCli, repo: &Path) -> Result<(), GitError>
                 "--no-edit",
                 "--cleanup=strip",
             ],
-            &trace.env(&[]),
+            &env,
         )
         .await?;
     if out.exit_code != 0 {
@@ -624,6 +630,7 @@ async fn commit_service_merge(cli: &GitCli, repo: &Path) -> Result<(), GitError>
             trace.hook_failed(),
         ));
     }
+    super::merge_work::capture_landed_head(cli, repo).await?;
     Ok(())
 }
 
@@ -1152,6 +1159,11 @@ pub async fn resolve_and_continue(
         }
     }
     if !paths.is_empty() {
+        super::merge_work::verify_merge(cli, space_dir).await?;
+        super::merge_work::record_paths(
+            space_dir,
+            paths.iter().map(|path| space_dir.join(path)).collect(),
+        );
         let add_out = cli
             .exec_with_input(
                 space_dir,
@@ -1214,9 +1226,15 @@ pub(crate) async fn continue_merge(
     }
 
     // The index holds the merge result and the resolved paths only.
+    super::merge_work::verify_merge(cli, space_dir).await?;
     let trace = HookTrace::new();
+    let author = super::version_context::commit_author(space_dir, &[]).await?;
+    let mut env = trace.env(&[]);
+    if let Some(author) = &author {
+        author.append_env(&mut env);
+    }
     let commit_out = cli
-        .exec_with_env(space_dir, &["commit", "--no-edit"], &trace.env(&[]))
+        .exec_with_env(space_dir, &["commit", "--no-edit"], &env)
         .await?;
     if commit_out.exit_code != 0 {
         return Err(super::ops::sync_failure(
@@ -1227,6 +1245,7 @@ pub(crate) async fn continue_merge(
         ));
     }
 
+    super::merge_work::capture_landed_head(cli, space_dir).await?;
     // Push
     validate_transport(cli, space_dir, target).await?;
     let (push_out, published_head) =

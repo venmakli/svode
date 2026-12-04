@@ -81,6 +81,7 @@ pub async fn preview(
     access_store: &Path,
     access_state: &RepositoryAccessState,
     actor_catalog: &ActorCatalogState,
+    local_git_config_allowed: bool,
 ) -> Result<ActorMutationPreviewResult, AppError> {
     if let Some(blocked) = access_block(
         access_state
@@ -99,10 +100,11 @@ pub async fn preview(
         Err((reason, message)) => return Ok(blocked_preview_with_message(reason, message)),
     };
     let snapshot = load_snapshot(&cli, &repository, 0).await?;
-    let plan = match plan_mutation(&snapshot, action) {
+    let mut plan = match plan_mutation(&snapshot, action) {
         Ok(plan) => plan,
         Err(result) => return Ok(result),
     };
+    plan.affects_current_identity &= local_git_config_allowed;
     let current_identity_fingerprint = if plan.affects_current_identity {
         Some(current_identity_fingerprint(&cli, &repository).await?)
     } else {
@@ -168,10 +170,11 @@ pub async fn apply(
     }
 
     let snapshot = load_snapshot(&cli, &repository, 0).await?;
-    let plan = match plan_mutation(&snapshot, review.action.clone()) {
+    let mut plan = match plan_mutation(&snapshot, review.action.clone()) {
         Ok(plan) => plan,
         Err(result) => return Ok(preview_to_apply(result)),
     };
+    plan.affects_current_identity &= host.actor_local_git_config_allowed();
     let current_identity_fingerprint = if plan.affects_current_identity {
         Some(current_identity_fingerprint(&cli, &repository).await?)
     } else {

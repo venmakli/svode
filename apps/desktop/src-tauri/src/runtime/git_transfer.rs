@@ -25,7 +25,11 @@ impl GitTransferOperations for LocalRuntime<'_> {
             .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?
     }
 
-    async fn unsubscribe_git_transfer(&self, subscription_id: u64) -> Result<(), AppError> {
+    async fn unsubscribe_git_transfer(
+        &self,
+        subscription_id: u64,
+        _project_path: Option<String>,
+    ) -> Result<(), AppError> {
         if let Some(subscriber) = &self.subscriber {
             self.app
                 .state::<RuntimeSignals>()

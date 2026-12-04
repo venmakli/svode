@@ -1075,6 +1075,8 @@
   "git_operation_abort_sequence_more": "и ещё {count}",
   "git_operation_abort_success": "Операция Git отменена. Ветка вернулась к состоянию до неё",
   "git_operation_abort_failed": "Не удалось отменить операцию Git",
+  "git_remote_auth_host_title": "Требуется вход на машине {machine}",
+  "git_remote_auth_host_description": "Настройте доступ к Git remote на машине, которая запускает Git. Ввод учётных данных из этой копии пока недоступен.",
   "git_remote_auth_title": "Вход в remote",
   "git_remote_auth_description": "Svode нужен доступ к remote для операции: {operation}.",
   "git_remote_auth_remote_label": "Remote",

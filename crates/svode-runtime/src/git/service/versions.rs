@@ -274,6 +274,7 @@ impl GitService {
     }
 
     async fn run_version(&self, repo: PathBuf, closing: Closing) {
+        let boundary = self.state.effects.background_project_boundary(&repo);
         let Ok(_work) = self
             .state
             .effects
@@ -281,14 +282,17 @@ impl GitService {
         else {
             return;
         };
-        let result = auto::close(
+        let close = Box::pin(auto::close(
             &self.state.runtime,
             self,
             &repo,
             &closing,
             self.state.effects.message_language(),
-        )
-        .await;
+        ));
+        let result = match boundary {
+            Some(project) => svode_core::git::version_context::scope_project(project, close).await,
+            None => close.await,
+        };
         self.settle_version(repo, result);
     }
 

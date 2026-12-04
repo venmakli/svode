@@ -109,3 +109,18 @@ test("the block copy asks to publish while any Space version needs publishing", 
   }
   expect(publicationBlockCopy([])).toEqual(publish);
 });
+
+test("remote blockers use issued Space handles rather than fabricated host paths", () => {
+  const project = "svode-remote:project";
+  const space = "svode-remote:child";
+  const remote = { project, spaces: block.spaces.slice(0, 2) };
+  const context = {
+    projectPath: project,
+    spaces: [{ name: "Compliance", path: space, relativePath: "compliance" }],
+  };
+  const rows = publicationBlockedSpaces(remote, context, new Set());
+  expect(rows[0].spacePath).toBe(space);
+  expect(rows[0].publishable).toBe(true);
+  expect(rows[1].publishable).toBe(false);
+  expect(publicationBlockSpacePaths(remote, context)).toEqual([space]);
+});

@@ -115,6 +115,6 @@ function deletionConflict(
 
 // A stop of the publication after the merge is no refusal of the choice.
 function resolvedBy(outcome: GitSyncOutcome): boolean {
-  if (outcome.type === "Unresolved") return false;
+  if (outcome.type === "Unresolved" || outcome.type === "Unknown") return false;
   return !(outcome.type === "Failed" && !outcome.block && !outcome.stop);
 }

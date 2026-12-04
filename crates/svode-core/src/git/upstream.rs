@@ -349,6 +349,78 @@ pub async fn merge(
         args.extend(["-s", "ort"]);
     }
     args.push(revision);
+    if let Some(work) = super::version_context::VersionWork::current() {
+        let head = cli
+            .exec(repo, &["rev-parse", "-q", "--verify", "HEAD"])
+            .await?;
+        let advances = if head.exit_code == 1 {
+            // An unborn HEAD can adopt the incoming history unchanged.
+            true
+        } else {
+            if head.exit_code != 0 {
+                return Err(GitError::GitCommandFailed(
+                    "Cannot inspect current merge revision".into(),
+                ));
+            }
+            let before = cli
+                .exec(repo, &["merge-base", "--is-ancestor", "HEAD", revision])
+                .await?;
+            let after = cli
+                .exec(repo, &["merge-base", "--is-ancestor", revision, "HEAD"])
+                .await?;
+            if !matches!(before.exit_code, 0 | 1) || !matches!(after.exit_code, 0 | 1) {
+                return Err(GitError::GitCommandFailed(
+                    "Cannot establish merge ancestry".into(),
+                ));
+            }
+            if before.exit_code == 1 && after.exit_code == 1 {
+                work.admit_merge(repo).await?;
+                let author = super::version_context::commit_author(repo, &[]).await?;
+                let mut env = trace.env(&[("GIT_LFS_SKIP_SMUDGE", "1")]);
+                if let Some(author) = &author {
+                    author.append_env(&mut env);
+                }
+                super::merge_work::verify_merge(cli, repo).await?;
+                let result = cli.exec_with_env(repo, &args, &env).await?;
+                if result.exit_code != 0 {
+                    let started = [&result.stdout, &result.stderr].iter().any(|output| {
+                        output.contains("CONFLICT")
+                            || output.contains("Automatic merge failed")
+                            || output.contains("Not committing merge")
+                    }) || trace.hook_failed();
+                    super::merge_work::capture_started_merge(
+                        cli,
+                        repo,
+                        head.stdout.trim(),
+                        revision,
+                        started,
+                    )
+                    .await?;
+                } else {
+                    super::merge_work::capture_landed_head(cli, repo).await?;
+                }
+                return Ok(result);
+            }
+            before.exit_code == 0 && after.exit_code == 1
+        };
+        if advances {
+            work.admit_derived_pointer(repo).await?;
+        }
+        // Both fast-forward and already-integrated paths must refuse a new
+        // divergence discovered by Git after the ancestry check. Neither is
+        // admitted to create a merge commit or needs an identity.
+        if let Some(ff) = args.iter_mut().find(|arg| **arg == "--ff") {
+            *ff = "--ff-only";
+        }
+        super::merge_work::verify_merge(cli, repo).await?;
+        let result = cli
+            .exec_with_env(repo, &args, &trace.env(&[("GIT_LFS_SKIP_SMUDGE", "1")]))
+            .await?;
+        if advances && result.exit_code == 0 {
+            super::merge_work::capture_landed_head(cli, repo).await?;
+        }
+        return Ok(result);
+    }
     cli.exec_with_env(repo, &args, &trace.env(&[("GIT_LFS_SKIP_SMUDGE", "1")]))
         .await
 }

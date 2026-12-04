@@ -409,11 +409,16 @@ pub(super) async fn version(
     drop(writes);
     drop(guard);
     if commits > 0 {
+        if !works.is_empty() {
+            host.record_sync_context(repo, &works);
+        }
         let delivery = super::super::autocommit::finish_content_version(runtime, host, &cli, repo);
         let parent_work = match if works.is_empty() {
             None
         } else {
-            super::super::branch::parent(&cli, repo).await?
+            super::super::branch::parent(&cli, repo)
+                .await?
+                .filter(|parent| super::super::version_context::project_contains(parent))
         } {
             Some(parent) => super::super::version_context::delivery_work(&works, &parent).await?,
             None => None,

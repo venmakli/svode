@@ -1,3 +1,4 @@
+import { RuntimeOutcomeUnknownError } from "@/platform/runtime/client";
 import { coalesceByKey } from "@/shared/lib/coalesce-by-key";
 import {
   abortGitMerge,
@@ -14,7 +15,7 @@ import {
   type SyncResult,
 } from "../model";
 import { toGitStatus, toSyncResult } from "./git-mappers";
-import { refreshGitRemoteStatus } from "./git-status-actions";
+import { refreshGitRemoteStatus, refreshGitStatus } from "./git-status-actions";
 
 /**
  * Keep the repository's sync stop, the service files it names as merged,
@@ -80,7 +81,16 @@ function currentStop(path: string): GitSyncStop | undefined {
  * state before the merge, and the incoming changes show as incoming again.
  */
 export async function abortGitSyncMerge(path: string): Promise<void> {
-  applyAborted(path, toGitStatus(await abortGitMerge(path)));
+  try {
+    applyAborted(path, toGitStatus(await abortGitMerge(path)));
+  } catch (error) {
+    if (error instanceof RuntimeOutcomeUnknownError)
+      await Promise.allSettled([
+        refreshGitStatus(path),
+        refreshGitSyncStop(path),
+      ]);
+    throw error;
+  }
   await refreshGitRemoteStatus(path).catch(() => {});
 }
 
@@ -93,7 +103,19 @@ export async function abortGitOperationStop(
   path: string,
   expectedHead: string | null,
 ): Promise<void> {
-  applyAborted(path, toGitStatus(await abortGitOperation(path, expectedHead)));
+  try {
+    applyAborted(
+      path,
+      toGitStatus(await abortGitOperation(path, expectedHead)),
+    );
+  } catch (error) {
+    if (error instanceof RuntimeOutcomeUnknownError)
+      await Promise.allSettled([
+        refreshGitStatus(path),
+        refreshGitSyncStop(path),
+      ]);
+    throw error;
+  }
   await refreshGitRemoteStatus(path).catch(() => {});
 }
 

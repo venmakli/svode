@@ -2,10 +2,6 @@ pub mod access;
 pub mod commands;
 pub mod dates;
 pub mod delivery;
-pub mod inspection;
-pub mod inspection_stats;
-#[cfg(test)]
-mod inspection_tests;
 mod state;
 pub(crate) mod turns;
 

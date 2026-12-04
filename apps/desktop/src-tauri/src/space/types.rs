@@ -73,19 +73,12 @@ pub use svode_core::space_config::{AgentConfig, SpaceConfig, SpaceDefaults, Unre
 // Space config only embeds it.
 pub use svode_core::storage::config::AssetsStrategy;
 
-// --- Local Config (.svode/local.json) ---
-
-pub use svode_core::routines::local::GitUserPolicy;
-
-// --- Git type & status ---
-
-pub use svode_core::storage::config::SpaceGitType;
-
 pub use svode_core::index::resolver::SpaceStatus;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use svode_core::routines::local::GitUserPolicy;
     use svode_core::storage::lfs::LfsState;
     use svode_runtime::projects::SpaceInfo;
 

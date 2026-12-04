@@ -687,7 +687,7 @@ if (process.env.SVODE_SYNC_WIDGET_DOM !== "1") {
           return 11;
         }
         if (command === "unsubscribe_git_transfer") {
-          expect(args).toEqual({ subscriptionId: 11 });
+          expect(args).toEqual({ subscriptionId: 11, projectPath: path });
           return null;
         }
         if (command === "git_get_user_policy") return { autoSync: false };

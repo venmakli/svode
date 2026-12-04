@@ -295,6 +295,7 @@ async fn exercise_owner_devices() {
         Capability::ProjectDetails,
         Capability::Spaces,
         Capability::Index,
+        Capability::Git,
         Capability::RepositoryAccess,
         Capability::Collections,
         Capability::Attachments,
@@ -516,6 +517,7 @@ async fn exercise_process() {
             Capability::ProjectDetails,
             Capability::Spaces,
             Capability::Index,
+            Capability::Git,
             Capability::RepositoryAccess,
             Capability::Collections,
             Capability::Attachments,
@@ -4667,4 +4669,202 @@ async fn standalone_skill_source_requires_issued_scope_and_live_registration() {
         assert!(first.open_bytes(target,Capability::ContentSource,child_token.into()).await.is_err());
         runtime.kill().await.unwrap();
     }).await.expect("bounded Skill source integration");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_channel_keeps_merge_author_and_scoped_root_child_state() {
+    use svode_core::git::policy::{GitUserPolicy, write_user_policy};
+    use svode_core::runtime::identity::ProfileMutation;
+
+    timeout(Duration::from_secs(60), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        make_project(&root, "Project", None);
+        let git = |repo: &Path, args: &[&str]| {
+            let output = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let configure = |repo: &Path, name: &str, email: &str| {
+            git(repo, &["config", "--local", "user.name", name]);
+            git(repo, &["config", "--local", "user.email", email]);
+            git(repo, &["config", "--local", "commit.gpgsign", "false"]);
+        };
+        configure(&root, "Host", "host@example.test");
+        svode_core::git::ops::ensure_svode_gitignore(&root).unwrap();
+        write_user_policy(&root, &GitUserPolicy::default()).unwrap();
+        fs::write(root.join("Page.md"), "Base text\n").unwrap();
+        git(&root, &["add", "--all"]);
+        git(&root, &["commit", "-qm", "Base"]);
+        let child_source = fixture.path().join("child-source");
+        make_project(&child_source, "Child", None);
+        configure(&child_source, "Child seed", "seed@example.test");
+        svode_core::git::ops::ensure_svode_gitignore(&child_source).unwrap();
+        git(&child_source, &["add", "--all"]);
+        git(&child_source, &["commit", "-qm", "Child seed"]);
+        git(&root, &["-c","protocol.file.allow=always","submodule","add",child_source.to_str().unwrap(),"child"]);
+        let child = root.join("child");
+        configure(&child, "Child host", "child-host@example.test");
+        write_user_policy(&child, &GitUserPolicy::default()).unwrap();
+        let child_id = scaffold::connect_child(&root, "child", "Child", "", None).unwrap().id;
+        git(&root, &["add", "--all"]);
+        git(&root, &["commit", "-qm", "Register child"]);
+        let bare = fixture.path().join("origin.git");
+        fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-q"]);
+        git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&root, &["push", "-u", "origin", "HEAD"]);
+        let branch = git(&root, &["branch", "--show-current"]);
+        let peer = fixture.path().join("peer");
+        fs::create_dir(&peer).unwrap();
+        git(&peer, &["clone", "-q", "-b", &branch, bare.to_str().unwrap(), "."]);
+        configure(&peer, "Incoming", "incoming@example.test");
+        fs::write(root.join("Page.md"), "Host side\n").unwrap();
+        git(&root, &["add", "Page.md"]);
+        git(&root, &["commit", "-qm", "Host side"]);
+        fs::write(peer.join("Page.md"), "Incoming side\n").unwrap();
+        git(&peer, &["add", "Page.md"]);
+        git(&peer, &["commit", "-qm", "Incoming side"]);
+        git(&peer, &["push"]);
+        let incoming = git(&peer, &["rev-parse", "HEAD"]);
+
+        let runtime = RuntimeHost::open(installation.config()).unwrap();
+        let registered = register(&installation, &root, "git-authority", &runtime);
+        let root_scope = space_scope(&registered, None);
+        let child_scope = space_scope(&registered, Some(child_id));
+        let project_scope = project_scope(&registered);
+        let mut process = installation.command(&[&root]).stdout(Stdio::null()).spawn().unwrap();
+        let local = connect(&installation, &mut process).await;
+        let machine = local.hello().machine.clone();
+        let devices = ["First", "Second"].map(|name| DeviceIdentity {
+            id: RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,
+            name: name.into(),
+        });
+        let (first, mut first_bridge) = open_owner_bridge(&installation, &devices[0], Some(&machine), SUPPORTED_GENERATIONS).await;
+        let first = first.unwrap();
+        first.confirm_owner_profile(&ParticipantProfile { name: "Old profile".into(), email: "old@example.test".into() }).await.unwrap();
+        assert!(first.hello().capabilities.contains(&Capability::Git));
+        // The normal UI verifies repository access before a managed
+        // conflict resolution or source write. Exercise the real owner, not
+        // a hidden probe or a pre-populated access-store fixture.
+        for target in [root_scope.clone(), child_scope.clone()] {
+            let access = call(&first, target, "repository_access_activate", json!({})).await;
+            assert!(matches!(access["status"].as_str(), Some("writable" | "local")), "{access:?}");
+        }
+        assert_eq!(call(&first, root_scope.clone(), "git_status", json!({})).await["repository"], "./");
+        assert_eq!(call(&first, child_scope.clone(), "git_status", json!({})).await["repository"], "./child");
+        assert!(matches!(first.call(root_scope.clone(), "git_status", object(json!({"spacePath": child}))).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))));
+        let transfer = first.follow(project_scope.clone(), Capability::Git, "git-transfers".into(), None).await.unwrap();
+        let mut transfer = transfer;
+        assert!(matches!(transfer.next().await.unwrap(), Some(PositionedItem::Snapshot { value, .. }) if value["type"] == "snapshot"));
+        drop(transfer);
+
+        let host_config = fs::read(root.join(".git/config")).unwrap();
+        let local_policy = fs::read(root.join(".svode/local.json")).unwrap();
+        let child_config_path = git(&child, &["rev-parse", "--path-format=absolute", "--git-path", "config"]);
+        let child_config = fs::read(&child_config_path).unwrap();
+        let conflict = call(&first, root_scope.clone(), "git_sync", json!({"background":false})).await;
+        assert_eq!(conflict["type"], "conflict", "{conflict:?}");
+        assert!(root.join(".git/MERGE_HEAD").exists());
+        assert!(!call(&first, root_scope.clone(), "git_conflict_kinds", json!({})).await.as_array().unwrap().is_empty());
+        drop(first);
+        let _ = first_bridge.kill().await;
+        let (second, _second_bridge) = open_owner_bridge(&installation, &devices[1], Some(&machine), SUPPORTED_GENERATIONS).await;
+        let second = second.unwrap();
+        assert_eq!(second.hello().instance_id, local.hello().instance_id);
+        let profile = second.read_owner_profile().await.unwrap();
+        assert!(matches!(second.update_owner_profile(profile.revision, &ParticipantProfile {
+            name: "New profile".into(), email: "new@example.test".into()
+        }).await.unwrap(), ProfileMutation::Saved { .. }));
+        assert_eq!(call(&second, root_scope.clone(), "git_sync_preflight", json!({})).await["type"], "conflict");
+        second.set_signal_interest(project_scope.clone(), Capability::Git, true).await.unwrap();
+        fs::write(root.join("Page.md"), "Reviewed merge\n").unwrap();
+        let report = call(&second, root_scope.clone(), "git_resolve_continue", json!({"paths":["Page.md"]})).await;
+        assert_eq!(report["type"], "success", "{report:?}");
+        assert_eq!(git(&root, &["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"]), "Old profile|old@example.test|Svode|runtime@svode.invalid");
+        assert_eq!(git(&root, &["show", "-s", "--format=%ae|%ce", &incoming]), "incoming@example.test|incoming@example.test");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let SignalNotification::Changed { name, evidence, .. } = second.next_signal().await.unwrap() {
+                    if name == "space:synced" {
+                        assert_eq!(evidence["projectPath"], "./");
+                        break;
+                    }
+                }
+            }
+        }).await.expect("real synced signal");
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), host_config);
+        assert_eq!(fs::read(root.join(".svode/local.json")).unwrap(), local_policy);
+
+        // Fail a real background Git push with a synthetic authentication
+        // challenge (local bare remote; no provider or credentials).
+        let hook = root.join(".git/hooks/pre-push");
+        svode_testkit::write_executable(&hook, "#!/bin/sh
+cat >/dev/null
+echo 'fatal: Authentication failed for https://fixture.invalid/repo' >&2
+exit 1
+").unwrap();
+        write_user_policy(&root, &GitUserPolicy { auto_sync: true, ..Default::default() }).unwrap();
+        fs::write(root.join("Outgoing.md"), "Land before sending
+").unwrap();
+        git(&root, &["add", "Outgoing.md"]);
+        git(&root, &["commit", "-qm", "Outgoing"]);
+        let outgoing = git(&root, &["rev-parse", "HEAD"]);
+        let stopped = call(&second, root_scope.clone(), "git_sync", json!({"background":true})).await;
+        assert_eq!(stopped["type"], "authRequired", "{stopped:?}");
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), outgoing);
+        assert_ne!(git(&bare, &["rev-parse", &branch]), outgoing);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let SignalNotification::Changed { name, evidence, .. } = second.next_signal().await.unwrap() {
+                    if name == "git:sync-state" && evidence["active"] == false
+                        && evidence["background"] == true && evidence["report"]["type"] == "authRequired"
+                    {
+                        assert_eq!(evidence["repository"], "./");
+                        break;
+                    }
+                }
+            }
+        }).await.expect("background auth-required signal");
+        fs::remove_file(hook).unwrap();
+        write_user_policy(&root, &GitUserPolicy::default()).unwrap();
+        let recovered = call(&second, root_scope.clone(), "git_sync",json!({"background":false})).await;
+        assert_eq!(recovered["type"], "success", "{recovered:?}");
+        assert_eq!(git(&bare, &["rev-parse", &branch]), outgoing);
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), host_config);
+        assert_eq!(fs::read(root.join(".svode/local.json")).unwrap(), local_policy);
+
+        // A remote profile may not use the local Git identity editor or the
+        // credential writer; contributor review is portable mailmap work.
+        for (operation, target, args) in [
+            ("set_repo_identity", root_scope.clone(), json!({"name":"Forbidden","email":"forbidden@example.test"})),
+            ("git_save_http_credentials", RequestAddress::Host, json!({"remoteUrl":"https://invalid.test/repo","username":"fixture","password":"synthetic"}))
+        ] {
+            assert!(matches!(second.call(target, operation, object(args)).await,
+                Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))));
+        }
+        let preview = call(&second, root_scope.clone(), "actors_preview_mutation", json!({"action":{
+            "kind":"edit","sourceCanonicalEmail":"host@example.test","displayName":"Contributor","canonicalEmail":"contributor@example.test"
+        }})).await;
+        assert_eq!(preview["status"], "ready", "{preview:?}");
+        assert_eq!(preview["review"]["affectsCurrentIdentity"], false);
+        let result = call(&second, root_scope.clone(), "actors_apply_mutation", json!({"review":preview["review"]})).await;
+        assert_eq!(result["status"], "applied", "{result:?}");
+        assert_eq!(result["currentIdentityUpdated"], false);
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), host_config);
+
+        fs::write(child.join("New.md"), "New author work\n").unwrap();
+        fs::write(root.join("Staged.md"), "Unrelated staged edit\n").unwrap();
+        git(&root, &["add", "Staged.md"]);
+        let saved = call(&second, child_scope.clone(), "git_commit_paths", json!({"filePaths":["New.md"]})).await;
+        assert_eq!(saved["repository"], "./child");
+        assert_eq!(saved["parent"]["repository"], "./");
+        assert_eq!(git(&child, &["show", "-s", "--format=%ae|%ce", "HEAD"]), "new@example.test|runtime@svode.invalid");
+        assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "Staged.md");
+        assert_eq!(fs::read(child_config_path).unwrap(), child_config);
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), host_config);
+        process.kill().await.unwrap();
+    }).await.expect("Git root/child remote process fixture");
 }

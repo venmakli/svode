@@ -43,6 +43,7 @@ pub(super) struct ClientPlacement {
     placement: ProjectPlacement,
     client: AgentClientId,
     terminal_connection: String,
+    local_git_config: bool,
     subscriber: Option<Arc<SignalSubscriber>>,
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
@@ -67,6 +68,7 @@ impl ClientPlacement {
             terminal_connection: NEXT_TERMINAL_CLIENT
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 .to_string(),
+            local_git_config: removal_access.is_none(),
             subscriber,
             lifecycle: lifecycle.clone(),
             clone_progress: Default::default(),
@@ -83,6 +85,8 @@ impl ClientPlacement {
                 .expect("Spaces have a complete channel binding"),
             svode_runtime::index::Operation::bind_channel(host.clone())
                 .expect("Index has a complete channel binding"),
+            svode_runtime::git::channel_projection::bind_channel(host.clone())
+                .expect("Git has a complete channel binding"),
             svode_runtime::git::access::Operation::bind_channel(host.clone())
                 .expect("RepositoryAccess has a complete channel binding"),
             svode_runtime::collections::Operation::bind_channel(host.clone())
@@ -143,6 +147,9 @@ impl ClientPlacement {
 
 impl Drop for ClientPlacement {
     fn drop(&mut self) {
+        self.placement
+            .git_service()
+            .release_client(&self.terminal_connection);
         self.placement.agents().release_client(self.client);
         self.placement
             .terminals()
@@ -182,7 +189,9 @@ impl AddressResolver for ClientPlacement {
                             && self.placement.serves(&root)
                     })
             }
-            Address::SpaceSet(_) => false,
+            Address::SpaceSet(spaces) => matches!(spaces, [space] if self.placement
+                .projects().project_for_path(Path::new(space))
+                .is_some_and(|root| self.placement.serves(&root))),
         };
         if !served {
             return Err(AppError::PathNotAccessible(
@@ -190,6 +199,34 @@ impl AddressResolver for ClientPlacement {
             ));
         }
         Ok(())
+    }
+}
+
+impl svode_runtime::git::operations_host::GitOperationHost for ClientPlacement {
+    fn git_service(&self) -> &svode_runtime::git::service::GitService {
+        self.placement.git_service().as_ref()
+    }
+    fn git_client_id(&self) -> &str {
+        &self.terminal_connection
+    }
+    fn local_git_config_allowed(&self) -> bool {
+        self.local_git_config
+    }
+    fn channel_observer(&self) -> bool {
+        true
+    }
+}
+
+impl svode_runtime::git::GitTransferOperations for ClientPlacement {
+    async fn subscribe_git_transfer(&self, _project_path: String) -> Result<u64, AppError> {
+        Err(AppError::RuntimeCapabilityUnavailable)
+    }
+    async fn unsubscribe_git_transfer(
+        &self,
+        _subscription_id: u64,
+        _project_path: Option<String>,
+    ) -> Result<(), AppError> {
+        Err(AppError::RuntimeCapabilityUnavailable)
     }
 }
 
@@ -391,6 +428,9 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
 }
 
 impl svode_runtime::actors::host::ActorHost for ClientPlacement {
+    fn actor_local_git_config_allowed(&self) -> bool {
+        self.local_git_config
+    }
     fn actor_git(&self) -> &svode_core::git::state::GitRuntime {
         self.placement.git_runtime()
     }
@@ -831,6 +871,22 @@ impl ChannelStreamProvider for ClientPlacement {
         query: &'a StreamQuery,
     ) -> futures_util::future::BoxFuture<'a, Result<StreamSource, RuntimeError>> {
         Box::pin(async move {
+            if capability == Capability::Git {
+                let (ResolvedAddress::Project(project), StreamQuery::Positioned { object, .. }) =
+                    (target, query)
+                else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                if object != "git-transfers" {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                return self
+                    .placement
+                    .git_service()
+                    .transfers()
+                    .open_positioned(project);
+            }
+
             if capability == Capability::ContentSource {
                 let (ResolvedAddress::Project(project), StreamQuery::Bytes { object }) =
                     (target, query)

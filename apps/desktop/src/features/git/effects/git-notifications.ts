@@ -76,6 +76,9 @@ export function notifyGitSyncOutcome(outcome: GitSyncOutcome): void {
         });
       break;
     }
+    case "Unknown":
+      toast.warning(outcome.message);
+      break;
     case "Failed":
       // Spaces and the publication guard stop publication; not a failure.
       if (outcome.block)

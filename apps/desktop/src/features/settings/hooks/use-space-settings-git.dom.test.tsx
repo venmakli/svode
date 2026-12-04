@@ -196,3 +196,105 @@ test("Git automation switches write the effective policy", async () => {
     await dom.dispose();
   }
 });
+
+test("remote settings read the issued submodule folder and unknown edits before retry", async () => {
+  const dom = await createTestDom();
+  const { setActiveCopySession } =
+    await import("@/platform/runtime/copy-address");
+  setActiveCopySession(17);
+  const project = 'svode-remote:["machine","project"]';
+  const child = 'svode-remote:["machine","project","space","child-id"]';
+  const calls: string[] = [];
+  let remoteUrl = "https://example.test/old";
+  let readbackUnavailable = false;
+  let actualPolicy = {
+    autoSync: false,
+    autoCommitStructural: false,
+    autoCommitContent: false,
+    autoCommitSystem: false,
+  };
+  mockNativeIpc(
+    (command, args) => {
+      calls.push(command);
+      if (command === "get_space_git_type") return "submodule";
+      if (command === "git_get_submodule_url") {
+        expect((args as { spaceFolder: string }).spaceFolder).toBe(
+          "nested/child",
+        );
+        return "https://example.test/child";
+      }
+      if (command === "git_get_remote") {
+        if (readbackUnavailable) {
+          readbackUnavailable = false;
+          throw { class: "runtime_unavailable" };
+        }
+        return remoteUrl;
+      }
+      if (command === "git_status")
+        return { branch: "main", files: [], ahead: 0, behind: 0 };
+      if (command === "git_get_user_policy") return actualPolicy;
+      if (command === "git_set_remote") {
+        remoteUrl = (args as { url: string }).url;
+        readbackUnavailable = true;
+        throw { class: "operation_outcome_unknown" };
+      }
+      if (command === "git_set_user_policy") {
+        actualPolicy = (args as { policy: typeof actualPolicy }).policy;
+        throw { class: "operation_outcome_unknown" };
+      }
+      throw new Error(command);
+    },
+    { shouldMockEvents: true },
+  );
+  const { useSpaceSettingsGit } = await import("./use-space-settings-git");
+  let git: ReturnType<typeof useSpaceSettingsGit> | null = null;
+  function Harness() {
+    const value = useSpaceSettingsGit({
+      open: true,
+      spacePath: child,
+      activeRootPath: project,
+      isRoot: false,
+      spaces: [{ id: child, path: child, relativePath: "nested/child" }],
+    });
+    useLayoutEffect(() => {
+      git = value;
+    });
+    return null;
+  }
+  const settle = () =>
+    act(async () => {
+      for (let turn = 0; turn < 5; turn++)
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  try {
+    await dom.render(<Harness />);
+    await settle();
+    expect(git!.submoduleUrl).toBe("https://example.test/child");
+    calls.length = 0;
+    await act(async () => git!.setRemoteUrl("https://example.test/new"));
+    await act(async () => git!.handleRemoteBlur());
+    await act(async () => git!.confirmPendingRemote());
+    // First readback could not reconnect: keep draft and last known value.
+    expect(git!.remoteUrl).toBe("https://example.test/new");
+    expect(git!.savedRemoteUrl).toBe("https://example.test/old");
+    expect(calls.filter((name) => name === "git_set_remote")).toHaveLength(1);
+    expect(calls).toContain("git_get_remote");
+    // Repeating the UI action checks host state only, never sends another write.
+    await act(async () => git!.handleRemoteBlur());
+    await act(async () => git!.confirmPendingRemote());
+    expect(git!.savedRemoteUrl).toBe("https://example.test/new");
+    expect(calls.filter((name) => name === "git_set_remote")).toHaveLength(1);
+    calls.length = 0;
+    await act(async () => git!.handlePolicyChange("autoSync", true));
+    expect(git!.autoSync).toBe(true);
+    expect(calls.filter((name) => name === "git_set_user_policy")).toHaveLength(
+      1,
+    );
+    expect(calls).toContain("git_get_user_policy");
+  } finally {
+    await dom.render(null);
+    setActiveCopySession(undefined);
+    clearNativeMocks();
+    await dom.dispose();
+  }
+});

@@ -1,23 +1,16 @@
 use std::{collections::BTreeMap, io::Read, path::Path};
 
-use tauri::Manager;
-
+use crate::git::{GitInspectionStatsOperations, InspectionScope, InspectionStats, ItemStats};
 use svode_core::git::cli::{GitCli, read_bounded};
 use svode_core::git::ops;
 use svode_core::git::path::contained_file;
-use svode_runtime::git::{
-    GitInspectionStatsOperations, InspectionScope, InspectionStats, ItemStats,
-};
 
 use super::{
-    GitState,
     inspection::{is_binary_format, scope_contains},
-    require_cli,
+    operations_host::GitOperationHost,
 };
-use crate::{
-    AppError,
-    repo_path::{RootMode, normalize_repo_relative},
-};
+use crate::error::AppError;
+use svode_core::git::path::{RootMode, normalize_repo_relative};
 
 /// Paths of one statistics batch. It also bounds the path sets the Git calls
 /// below take as arguments: 50 paths of up to 590 characters each stay within
@@ -204,7 +197,7 @@ fn has_nested_repository(space: &Path, path: &str) -> bool {
     false
 }
 
-impl GitInspectionStatsOperations for crate::runtime::LocalRuntime<'_> {
+impl<T: GitOperationHost + Sync> GitInspectionStatsOperations for T {
     async fn git_inspection_stats(
         &self,
         space_path: String,
@@ -212,9 +205,9 @@ impl GitInspectionStatsOperations for crate::runtime::LocalRuntime<'_> {
         generation: String,
         scope: InspectionScope,
     ) -> Result<InspectionStats, AppError> {
-        let state = self.app.state::<GitState>();
+        let state = self.git_service().runtime();
         read_stats(
-            &require_cli(&state)?,
+            state.cli()?,
             Path::new(&space_path),
             paths,
             generation,

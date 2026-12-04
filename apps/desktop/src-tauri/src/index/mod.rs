@@ -181,13 +181,6 @@ impl IndexState {
         Ok(keys)
     }
 
-    /// Snapshot every `IndexKey` belonging to this project — the root key
-    /// plus any ready child-space keys cached for the project. Used by
-    /// fan-out IPCs (search/reindex) when scope = project.
-    pub async fn keys_for_project(&self, project: &PathBuf) -> Vec<IndexKey> {
-        self.core.keys_for_project(project).await
-    }
-
     /// Reverse lookup for callers that only know the absolute space directory
     /// (e.g. `git_sync` flow). Searches every loaded project for a child whose
     /// directory matches, falling back to `Root` when the dir IS the project.

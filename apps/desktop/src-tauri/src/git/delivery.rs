@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use svode_core::git::GitError;
 use svode_core::git::cli::GitCli;
-use svode_core::git::host::{GitHost, HostFuture};
+use svode_core::git::host::HostFuture;
 use svode_core::git::state::GitRuntime;
 use svode_core::git::versions::MessageLanguage;
 use svode_runtime::git::GitSignal;
@@ -20,10 +20,6 @@ use crate::runtime::RuntimeSignals;
 
 pub(crate) fn service(app: &AppHandle) -> State<'_, Arc<GitService>> {
     app.state()
-}
-
-pub(crate) fn host(app: &AppHandle) -> Arc<dyn GitHost> {
-    service(app).inner().clone()
 }
 
 pub(crate) fn runtime(app: &AppHandle) -> Arc<GitRuntime> {
@@ -178,14 +174,6 @@ pub(crate) async fn repair_scope_best_effort(app: &AppHandle, project: &Path, sp
     service(app).repair_scope_best_effort(project, space).await;
 }
 
-pub(crate) async fn require_scope_repair(
-    app: &AppHandle,
-    project: &Path,
-    space: &Path,
-) -> Result<(), crate::AppError> {
-    Ok(service(app).require_scope_repair(project, space).await?)
-}
-
 pub(crate) async fn repair_scope(
     app: &AppHandle,
     project: &Path,
@@ -281,5 +269,17 @@ mod tests {
         let other = lines.next().unwrap();
         assert!(other.contains("explicit sync failed"), "{logs}");
         assert!(other.contains("kind=\"git_no_remote\""), "{logs}");
+    }
+}
+
+impl svode_runtime::git::operations_host::GitOperationHost for crate::runtime::LocalRuntime<'_> {
+    fn git_service(&self) -> &GitService {
+        self.app.state::<Arc<GitService>>().inner().as_ref()
+    }
+    fn git_client_id(&self) -> &str {
+        self.window_label
+    }
+    fn local_git_config_allowed(&self) -> bool {
+        true
     }
 }

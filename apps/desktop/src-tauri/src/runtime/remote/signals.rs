@@ -39,6 +39,7 @@ impl RemoteProject {
         }
         let companions: &[Capability] = match capability {
             Capability::Pages => &[
+                Capability::Git,
                 Capability::Attachments,
                 Capability::Actors,
                 Capability::AgentContext,
@@ -47,6 +48,7 @@ impl RemoteProject {
                 Capability::PersonalViewQuery,
             ],
             Capability::ProjectDetails => &[
+                Capability::Git,
                 Capability::AppProcess,
                 Capability::Actors,
                 Capability::AgentContext,
@@ -402,6 +404,30 @@ impl RemoteProject {
             return Some(
                 json!({ "name": name, "payload": { "projectPath": self.root, "space": space } }),
             );
+        }
+        if matches!(
+            name.as_str(),
+            "git:committed"
+                | "git:auto-version"
+                | "git:sync-state"
+                | "git:publication"
+                | "space:dirty"
+                | "space:synced"
+        ) {
+            self.scope_git_evidence(&mut evidence).ok()?;
+            if name == "space:synced"
+                && self.is_external()
+                && let Some(id) = evidence["spaceId"].as_str()
+            {
+                evidence["spaceId"] = json!(super::space_key(&self.address, id));
+            }
+            return Some(json!({"name":name,"payload":evidence}));
+        }
+        if name == "git-identity:global-changed"
+            && address == RequestAddress::Host
+            && !self.is_external()
+        {
+            return Some(json!({"name":name,"payload":null}));
         }
         if address == RequestAddress::Host && name == "git:repository-access-changed" {
             evidence["repositoryId"].as_str()?;

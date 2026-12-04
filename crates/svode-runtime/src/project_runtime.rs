@@ -466,6 +466,21 @@ impl ProjectRuntime {
             .is_some_and(|claim| claim.validate(project).is_ok())
     }
 
+    /// Repository source permission follows the actual retained project
+    /// claim, including preparation before the index is published. A nested
+    /// independently claimed repository does not authorize its physical parent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn claimed_project_for_path(&self, path: &Path) -> Option<PathBuf> {
+        let path = path.canonicalize().ok()?;
+        self.claims
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(root, claim)| path.starts_with(root) && claim.validate(root).is_ok())
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(root, _)| root.clone())
+    }
+
     pub fn project_for_path(&self, path: &Path) -> Option<PathBuf> {
         let path = system_path::user_facing_path(path);
         let path = Path::new(&path);

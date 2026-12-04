@@ -215,6 +215,16 @@ function addressesActiveCopy(
   if (operation === "open_project" || operation === "agent_sessions_list_saved")
     return false;
   return (
+    [
+      "git_check_availability",
+      "git_agent_rules",
+      "git_save_http_credentials",
+    ].includes(operation) ||
+    (operation === "git_close_version_groups" &&
+      Array.isArray(params.spacePaths) &&
+      params.spacePaths.some(
+        (path) => typeof path === "string" && isRemoteCopyKey(path),
+      )) ||
     operation.startsWith("terminal_") ||
     operation.startsWith("agent_setup_") ||
     operation.startsWith("agent_default_") ||

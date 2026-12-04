@@ -213,7 +213,7 @@ pub(crate) fn release_durable_admission(repo: &Path, id: u64) {
     }
 }
 
-fn replace_durable_scope(repo: &Path, id: u64, paths: BTreeSet<PathBuf>) {
+pub(crate) fn replace_durable_scope(repo: &Path, id: u64, paths: BTreeSet<PathBuf>) {
     if let Some(claims) = turns().durable.lock().unwrap().get_mut(&canonical(repo)) {
         if let Some(scope) = claims.live.get_mut(&id) {
             *scope = paths;
@@ -417,13 +417,19 @@ pub(crate) async fn author_stop(cli: &GitCli, repo: &Path) -> Result<bool, GitEr
     {
         return Ok(false);
     }
-    let dirty = ops::full_status(cli, &repo)
+    let mut dirty = ops::full_status(cli, &repo)
         .await?
         .files
         .into_iter()
         .map(|file| file.path)
         .filter(|path| !super::super::policy::contains(path))
         .collect::<Vec<_>>();
+    if dirty.is_empty()
+        && super::super::branch::operation_in_progress(cli, &repo).await?
+            == Some(super::super::branch::GitOperation::Merge)
+    {
+        dirty.push(".".into());
+    }
     if dirty.is_empty() {
         unmark(&repo)?;
         return Ok(false);
@@ -524,7 +530,7 @@ pub(crate) async fn settle_review(cli: &GitCli, repo: &Path) -> Result<(), GitEr
         .collect::<Vec<_>>();
     // The current explicit save completed its own scope, not another
     // still-running participant's permit.
-    if let Some(id) = VersionWork::current().and_then(|work| work.participant_work_id()) {
+    if let Some(id) = VersionWork::current().and_then(|work| work.durable_work_id()) {
         let mut durable = turns().durable.lock().unwrap();
         if let Some(scope) = durable
             .get_mut(&repo)
@@ -876,8 +882,15 @@ pub async fn end(
         .expect("period of the last turn");
     period.active.remove(key);
     let deferred = period.deferred;
+    let source = period.work.clone();
     let version = finish_period(runtime, host, &repository, period, language).await;
     let deferred = deferred || _closing.deferred();
+    if deferred
+        && version.is_ok()
+        && let Some(source) = source
+    {
+        host.record_sync_context(&repository, std::slice::from_ref(&source));
+    }
     TurnEnd::Ended {
         repository,
         version,
@@ -1077,8 +1090,12 @@ pub(crate) async fn retry_closed(
         }
     }
     let deferred = period.deferred;
+    let source = period.work.clone();
     let result = finish_period(runtime, host, &repo, period, language).await;
     if result.is_ok() && (deferred || _closing.deferred()) {
+        if let Some(source) = source {
+            host.record_sync_context(&repo, std::slice::from_ref(&source));
+        }
         host.schedule_auto_sync(&repo);
     }
     Some(result.map(|commits| AutoVersions::Done {

@@ -3,7 +3,6 @@ use std::path::Path;
 use crate::error::AppError;
 use svode_core::project::scaffold::folder_name;
 
-use super::config;
 use super::types::{SpaceConfig, Unreadable};
 use svode_core::space_config::SpaceConfigError;
 
@@ -19,28 +18,9 @@ pub fn read_registered_config(path: &Path) -> Result<(SpaceConfig, Option<Unread
     }
 }
 
-/// Update the repo URL for a space in the parent config.
-pub fn reconcile_space_url(
-    parent_path: &Path,
-    space_id: &str,
-    actual_url: Option<&str>,
-) -> Result<(), AppError> {
-    let mut parent_config = config::read_space_config(parent_path)?;
-    if let Some(ref mut spaces) = parent_config.spaces {
-        if let Some(space_ref) = spaces.iter_mut().find(|s| s.id == space_id) {
-            let new_repo = actual_url.map(|u| u.to_string());
-            if space_ref.repo != new_repo {
-                space_ref.repo = new_repo;
-                config::write_space_config(parent_path, &parent_config)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{read_registered_config, reconcile_space_url};
+    use super::read_registered_config;
     use crate::space::types::{SpaceStatus, Unreadable};
     use std::path::Path;
     use svode_core::git::ops::SubmoduleConfig;
@@ -48,6 +28,7 @@ mod tests {
     use svode_core::project::space::{
         delete as delete_space, remove_missing as remove_missing_space,
     };
+    use svode_runtime::git::operations_host::reconcile_space_url;
     use svode_runtime::project_details::list_spaces;
     use svode_runtime::project_provisioning::has_schema_capability;
     use svode_runtime::project_provisioning::import_existing_submodule_spaces;

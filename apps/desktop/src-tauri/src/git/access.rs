@@ -196,10 +196,6 @@ pub(crate) fn access_store_path(app: &AppHandle) -> Result<PathBuf, AppError> {
     Ok(config_dir.join(svode_core::git::access::ACCESS_STORE_FILE))
 }
 
-pub async fn resolve_repository(cli: &GitCli, path: &Path) -> Result<PathBuf, AppError> {
-    Ok(svode_core::git::access::resolve_repository(cli, path).await?)
-}
-
 pub async fn scope_authorized_mutation_paths<F, T, E>(
     paths: Vec<PathBuf>,
     future: F,

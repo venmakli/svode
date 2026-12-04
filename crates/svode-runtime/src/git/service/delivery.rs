@@ -184,7 +184,18 @@ impl GitHost for GitService {
     }
 
     fn schedule_auto_sync(&self, repository: &Path) {
+        if let Some(work) = svode_core::git::version_context::VersionWork::current() {
+            self.record_sync_context(repository, std::slice::from_ref(&work));
+        }
         self.committed(repository);
+    }
+
+    fn record_sync_context(
+        &self,
+        repository: &Path,
+        works: &[svode_core::git::version_context::VersionWork],
+    ) {
+        self.retain_sync_sources(repository, works);
     }
 
     fn content_recorded(&self, space: &Path) {

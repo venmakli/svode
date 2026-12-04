@@ -1,3 +1,4 @@
+import { RuntimeOutcomeUnknownError } from "@/platform/runtime/client";
 import { coalesceByKey } from "@/shared/lib/coalesce-by-key";
 import {
   getGitPublicationStatus,
@@ -108,6 +109,10 @@ export async function retryParentPublication(
       expectedTarget: pending.parent.target,
     });
   } catch (error) {
+    if (error instanceof RuntimeOutcomeUnknownError) {
+      await refreshGitPublication(path).catch(() => {});
+      throw error;
+    }
     // Spaces that stop the project are the result of this retry, not a failure.
     if (!toGitPublicationBlock(error)) throw error;
     if (selectPublication(useGitStore.getState(), path) === pending)

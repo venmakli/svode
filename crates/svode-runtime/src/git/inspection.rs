@@ -1,15 +1,11 @@
 use std::{io::Read, path::Path};
 
-use tauri::Manager;
-
-use super::{GitState, require_cli};
-use crate::AppError;
+use super::operations_host::GitOperationHost;
+use crate::error::AppError;
+use crate::git::{GitWorkingTreeOperations, InspectionScope, InspectionScopeKind, WorkingTreeItem};
 use svode_core::git::cli::GitCli;
 use svode_core::git::path::{RootMode, contained_file, normalize_repo_relative};
 use svode_core::storage::policy::check_lfs_filters;
-use svode_runtime::git::{
-    GitWorkingTreeOperations, InspectionScope, InspectionScopeKind, WorkingTreeItem,
-};
 
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -72,7 +68,7 @@ pub(crate) async fn read_scoped_item(
             .map_err(|_| AppError::GitCommandFailed("Invalid repository path".into()))?
             .trim(),
     );
-    let relative = crate::repo_path::repo_relative_from_base(
+    let relative = svode_core::git::path::repo_relative_from_base(
         &root.canonicalize()?,
         &target,
         RootMode::Reject,
@@ -454,7 +450,7 @@ pub(crate) fn is_binary_format(path: &str) -> bool {
     )
 }
 
-impl GitWorkingTreeOperations for crate::runtime::LocalRuntime<'_> {
+impl<T: GitOperationHost + Sync> GitWorkingTreeOperations for T {
     async fn git_working_tree_item(
         &self,
         space_path: String,
@@ -462,9 +458,9 @@ impl GitWorkingTreeOperations for crate::runtime::LocalRuntime<'_> {
         generation: String,
         scope: Option<InspectionScope>,
     ) -> Result<WorkingTreeItem, AppError> {
-        let state = self.app.state::<GitState>();
+        let state = self.git_service().runtime();
         read_scoped_item(
-            &require_cli(&state)?,
+            state.cli()?,
             Path::new(&space_path),
             &path,
             generation,

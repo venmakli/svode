@@ -5210,6 +5210,7 @@ dependencies = [
  "markdown",
  "opendal",
  "regex",
+ "same-file",
  "saphyr-parser",
  "serde",
  "serde_json",

@@ -20,6 +20,53 @@ impl GitTransfers {
         self.state().subscribe(connection, project, stream)
     }
 
+    /// Positioned channel adapter over the same ordered snapshot and deltas.
+    /// A bounded receiver closes on overflow; the client resubscribes from
+    /// a fresh atomic snapshot rather than inventing missed progress.
+    pub fn open_positioned(
+        &self,
+        project: &std::path::Path,
+    ) -> Result<crate::channel::StreamSource, crate::RuntimeError> {
+        use crate::channel::PositionedItem;
+        let (sender, receiver) = tokio::sync::mpsc::channel(128);
+        let root = project.to_path_buf();
+        let stream = Stream::new(move |encoded| {
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&encoded) else {
+                return false;
+            };
+            if crate::git::channel_projection::project_paths(&root, &mut value).is_err() {
+                return false;
+            }
+            let Some(position) = value["position"].as_u64() else {
+                return false;
+            };
+            let item = if value["type"] == "snapshot" {
+                PositionedItem::Snapshot { position, value }
+            } else {
+                PositionedItem::Delta { position, value }
+            };
+            sender.try_send(item).is_ok()
+        });
+        // Channel subscriptions own their exact ID, independently of the
+        // embedded IPC signal connection IDs.
+        let connection = u64::MAX;
+        let id = self.subscribe(
+            connection,
+            svode_core::system_path::user_facing_path(project),
+            stream,
+        )?;
+        let guard = ChannelSubscription {
+            owner: self.clone(),
+            connection,
+            id,
+        };
+        let items =
+            futures_util::stream::unfold((receiver, guard), |(mut receiver, guard)| async move {
+                receiver.recv().await.map(|item| (item, (receiver, guard)))
+            });
+        Ok(crate::channel::StreamSource::positioned(items))
+    }
+
     pub fn release_connection(&self, connection: u64) {
         self.state().release_connection(connection);
     }
@@ -34,6 +81,17 @@ impl GitTransfers {
 
     fn state(&self) -> std::sync::MutexGuard<'_, Transfers> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+struct ChannelSubscription {
+    owner: GitTransfers,
+    connection: u64,
+    id: u64,
+}
+impl Drop for ChannelSubscription {
+    fn drop(&mut self) {
+        self.owner.unsubscribe(self.connection, self.id);
     }
 }
 
@@ -125,6 +183,7 @@ impl Transfers {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
@@ -142,6 +201,23 @@ mod tests {
             true
         });
         (stream, frames)
+    }
+
+    #[test]
+    fn positioned_transfer_subscription_releases_exact_source_on_drop() {
+        let transfers = GitTransfers::default();
+        let project = Path::new(if cfg!(windows) {
+            "C:/project"
+        } else {
+            "/project"
+        });
+        let first = transfers.open_positioned(project).unwrap();
+        let second = transfers.open_positioned(project).unwrap();
+        assert_eq!(transfers.state().subscriptions.len(), 2);
+        drop(first);
+        assert_eq!(transfers.state().subscriptions.len(), 1);
+        drop(second);
+        assert!(transfers.state().subscriptions.is_empty());
     }
 
     #[test]

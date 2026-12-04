@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { GitPublicationSpaceClass } from "@/platform/git/publication-errors";
 import * as m from "@/paraglide/messages.js";
 
@@ -58,7 +59,7 @@ export function publicationBlockCopy(
 
 export interface PublicationBlockContext {
   projectPath: string | null;
-  spaces: readonly { name: string; path: string }[];
+  spaces: readonly { name: string; path: string; relativePath?: string }[];
 }
 
 /** The location of each Space the block names, as the app knows it. */
@@ -66,11 +67,14 @@ export function publicationBlockSpacePaths(
   block: GitPublicationBlock,
   context: PublicationBlockContext,
 ): string[] {
-  return block.spaces.map(
-    (space) =>
-      knownSpace(block, space.path, context)?.path ??
-      joinPath(block.project, space.path),
-  );
+  return block.spaces.flatMap((space) => {
+    const known = knownSpace(block, space.path, context);
+    return known
+      ? [known.path]
+      : isRemoteCopyKey(block.project)
+        ? []
+        : [joinPath(block.project, space.path)];
+  });
 }
 
 /**
@@ -93,7 +97,10 @@ export function publicationBlockedSpaces(
       namedByPath: !space?.name,
       spacePath,
       readOnly,
-      publishable: entry.class === "local_commits" && !readOnly,
+      publishable:
+        entry.class === "local_commits" &&
+        !readOnly &&
+        (!isRemoteCopyKey(block.project) || !!space),
     };
   });
 }
@@ -103,6 +110,15 @@ function knownSpace(
   path: string,
   context: PublicationBlockContext,
 ) {
+  if (isRemoteCopyKey(block.project)) {
+    return context.projectPath === block.project
+      ? context.spaces.find(
+          (space) =>
+            repositoryLocationKey(space.relativePath ?? "") ===
+            repositoryLocationKey(path),
+        )
+      : undefined;
+  }
   const locations = new Set([joinPath(block.project, path)]);
   if (context.projectPath) locations.add(joinPath(context.projectPath, path));
   return context.spaces.find((space) =>

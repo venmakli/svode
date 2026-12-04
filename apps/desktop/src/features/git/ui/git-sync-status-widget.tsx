@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { GitPublicationBlockNotice } from "./git-publication-block";
 import { GitPublicationResult } from "./git-publication-result";
 import { publicationCopy } from "./git-publication-copy";
@@ -504,6 +505,7 @@ export function GitSyncStatusWidget({
 
       <GitRemoteAuthDialog
         open={sync.parent.authOpen}
+        remoteHost={isRemoteCopyKey(repositoryPath)}
         challenge={sync.parent.challenge}
         saving={sync.parent.busy}
         error={sync.parent.error}
@@ -512,6 +514,7 @@ export function GitSyncStatusWidget({
       />
       <GitRemoteAuthDialog
         open={sync.authOpen}
+        remoteHost={isRemoteCopyKey(repositoryPath)}
         challenge={sync.authChallenge}
         saving={sync.authSaving}
         error={sync.authError}

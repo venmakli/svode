@@ -400,6 +400,7 @@ pub async fn merge_in_index(
         return Ok(ServiceMerge::default());
     }
     let evaluated = evaluate(cli, repo, &conflicts, Objects::Fetch).await?;
+    super::merge_work::verify_merge(cli, repo).await?;
     let mut merge = ServiceMerge::default();
     let mut contents = Vec::new();
     for item in &evaluated {
@@ -411,6 +412,7 @@ pub async fn merge_in_index(
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::write(&target, bytes)?;
+                super::merge_work::record_paths(repo, vec![target]);
                 contents.push(path.clone());
             }
             RuleOutcome::Resolved(Resolution::Gitlink(oid)) => {
@@ -425,6 +427,7 @@ pub async fn merge_in_index(
                         out.stderr.trim()
                     )));
                 }
+                super::merge_work::record_paths(repo, vec![repo.join(path)]);
                 merge.merged.push(path.clone());
             }
             RuleOutcome::Unresolved(_) | RuleOutcome::Declined => {

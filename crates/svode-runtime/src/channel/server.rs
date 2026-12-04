@@ -25,10 +25,25 @@ use super::flow::{ByteStream, MAX_JSON_BYTES};
 use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::{
     ChannelError, ChannelStreamProvider, CloseLink, GENERATION, Link, OperationKey,
-    OperationOutcome, Rejection, RequestAddress, SUPPORTED_GENERATIONS, ServerHello, StreamQuery,
-    StreamSource, control_frame, decode, fits_control, read_control, reject, run_link,
-    write_control,
+    OperationOutcome, Rejection, RequestAddress, ResolvedAddress, SUPPORTED_GENERATIONS,
+    ServerHello, StreamQuery, StreamSource, control_frame, decode, fits_control, read_control,
+    reject, run_link, write_control,
 };
+
+/// The issued project stays with the accepted Work, including a keyed
+/// outcome or disconnected operation. Derived Gitlink ownership must never
+/// follow a physical parent outside that project.
+async fn scope_project_work<F: std::future::Future>(
+    project: Option<std::path::PathBuf>,
+    work: Option<svode_core::git::version_context::VersionWork>,
+    future: F,
+) -> F::Output {
+    let call = Box::pin(scope_version_work(work, future));
+    match project {
+        Some(project) => svode_core::git::version_context::scope_project(project, call).await,
+        None => call.await,
+    }
+}
 
 pub(super) const MAX_REQUESTS: usize = 32;
 
@@ -359,6 +374,12 @@ impl Server<'_> {
                 let resolved = address
                     .resolve(scope, self.runtime, self.caller, self.may_serve)
                     .await?;
+                let project = match &resolved {
+                    ResolvedAddress::Host => None,
+                    ResolvedAddress::Project(project) | ResolvedAddress::Space { project, .. } => {
+                        Some(project.clone())
+                    }
+                };
                 match (kind, key) {
                     (Kind::Create, None) => return Err(RuntimeError::OperationKeyRequired),
                     (Kind::Create, Some(key))
@@ -404,7 +425,7 @@ impl Server<'_> {
                             let version = self.request_version_work(kind)?;
                             Ok(Box::pin(async move {
                                 let _lease = lease;
-                                Ok(scope_version_work(version, call).await?.encoded)
+                                Ok(scope_project_work(project, version, call).await?.encoded)
                             }))
                         },
                     )?;
@@ -441,7 +462,7 @@ impl Server<'_> {
                         address: resolved,
                     },
                 );
-                let call = scope_version_work(self.request_version_work(kind)?, call);
+                let call = scope_project_work(project, self.request_version_work(kind)?, call);
                 let result = if lease.is_some() || group.capability == Capability::ProjectRemoval {
                     // Accepted project work can touch the index and host files
                     // even after the transport disappears. Its lease and owner

@@ -20,6 +20,7 @@ mod local_policy_tests;
 pub mod local_repair;
 pub mod markers;
 pub mod merge_preflight;
+mod merge_work;
 #[cfg(test)]
 mod operation_recognition_tests;
 pub mod operation_stop;

@@ -10,6 +10,7 @@ use svode_core::git::operations::SharedError;
 use svode_core::git::ops::GitStatus;
 use svode_core::git::policy::effective_user_policy;
 use svode_core::git::rhythm::{self, Rhythm, Step, Trigger, Wake, Work};
+use svode_core::git::version_context::{AuthorSource, VersionWork};
 use tokio::task::AbortHandle;
 
 use super::GitService;
@@ -17,6 +18,7 @@ use super::GitService;
 #[derive(Default)]
 pub(super) struct Schedule {
     rhythm: Rhythm,
+    sources: HashMap<PathBuf, Vec<VersionWork>>,
     clients: HashMap<String, HashSet<PathBuf>>,
     timers: HashMap<PathBuf, (u64, AbortHandle)>,
     retirements: HashMap<PathBuf, Retirement>,
@@ -46,6 +48,7 @@ impl Schedule {
         );
         self.stop_timer(repo);
         self.rhythm.retire(repo);
+        self.sources.remove(repo);
         for projects in self.clients.values_mut() {
             projects.remove(repo);
         }
@@ -155,6 +158,20 @@ impl GitService {
         })
     }
 
+    pub(super) fn retain_sync_sources(&self, repo: &Path, works: &[VersionWork]) {
+        if !effective_user_policy(repo).auto_sync || works.is_empty() || self.closing() {
+            return;
+        }
+        let Ok(repo) = svode_core::git::access::local_repository_root(repo) else {
+            return;
+        };
+        let sources = works
+            .iter()
+            .map(VersionWork::continuation)
+            .collect::<Vec<_>>();
+        self.plan_sync(|schedule| schedule.sources.entry(repo).or_default().extend(sources));
+    }
+
     pub(super) fn committed(&self, repo: &Path) {
         if self.closing() {
             return;
@@ -180,6 +197,34 @@ impl GitService {
             return flow::fetch_status(runtime, &self.host_handle(), path).await;
         }
         Ok(runtime.status(path, true).await?)
+    }
+
+    /// Detach only the queued intent this explicit sync supersedes; a new
+    /// commit arriving while it runs keeps its own source.
+    pub(crate) fn take_sync_sources(&self, path: &Path) -> Vec<VersionWork> {
+        let Ok(repo) = svode_core::git::access::local_repository_root(path) else {
+            return Vec::new();
+        };
+        self.plan_sync(|schedule| schedule.sources.remove(&repo).unwrap_or_default())
+    }
+
+    pub(crate) fn finish_explicit_sources(
+        &self,
+        path: &Path,
+        queued: Vec<VersionWork>,
+        result: &Result<flow::SyncReport, SharedError>,
+    ) {
+        match result {
+            Ok(report) if report.retry_same_context() => {
+                if let Some(work) = VersionWork::current() {
+                    self.retain_sync_sources(path, &[work]);
+                } else {
+                    self.retain_sync_sources(path, &queued);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => self.retain_sync_sources(path, &queued),
+        }
     }
 
     pub async fn explicit_sync_finished(&self, path: &Path) {
@@ -213,6 +258,7 @@ impl GitService {
                 timer.abort();
             }
             schedule.clients.clear();
+            schedule.sources.clear();
         });
     }
 
@@ -224,11 +270,12 @@ impl GitService {
             Step::Run(work @ (Work::Sync | Work::Integrate)) => {
                 schedule.stop_timer(repo);
                 let service = self.with_publication_revision(schedule.revision);
+                let sources = schedule.sources.remove(repo).unwrap_or_default();
                 let repo = repo.to_path_buf();
                 let hold = self.state.effects.project_runtime().hold_repository(&repo);
                 self.state.executor.spawn(async move {
                     let _hold = hold;
-                    service.run_sync(repo, work).await;
+                    service.run_sync(repo, work, sources).await;
                 });
             }
             Step::Arm(wake) => {
@@ -280,7 +327,8 @@ impl GitService {
         });
     }
 
-    async fn run_sync(&self, repo: PathBuf, work: Work) {
+    async fn run_sync(&self, repo: PathBuf, work: Work, mut sources: Vec<VersionWork>) {
+        let boundary = self.state.effects.background_project_boundary(&repo);
         let Ok(_work) = self
             .state
             .effects
@@ -295,11 +343,69 @@ impl GitService {
             None => None,
         };
         self.close_versions(std::slice::from_ref(&repo)).await;
-        let result = if work == Work::Integrate {
-            flow::sync_observed(runtime, &self.host_handle(), &repo).await
-        } else {
-            flow::sync(runtime, &self.host_handle(), &repo, true).await
+        // Closing content groups may itself have registered a source while the
+        // current sync was already scheduled. It is part of this operation.
+        self.plan_sync(|schedule| {
+            sources.extend(schedule.sources.remove(&repo).unwrap_or_default())
+        });
+        let parent = match &cli {
+            Some(cli) => svode_core::git::branch::parent(cli, &repo)
+                .await
+                .ok()
+                .flatten()
+                .filter(|parent| {
+                    boundary.as_ref().is_none_or(|root| {
+                        parent.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone()))
+                    })
+                }),
+            None => None,
         };
+        let source = if let Some(first) = sources.first() {
+            let mut compatible = true;
+            for other in &sources[1..] {
+                if !first.compatible_source(other, &repo).await.unwrap_or(false) {
+                    compatible = false;
+                    break;
+                }
+                if let Some(parent) = &parent
+                    && !first
+                        .compatible_source(other, parent)
+                        .await
+                        .unwrap_or(false)
+                {
+                    compatible = false;
+                    break;
+                }
+            }
+            if compatible {
+                first.clone()
+            } else {
+                runtime.version_work(AuthorSource::UnresolvedMixed)
+            }
+        } else {
+            runtime.version_work(AuthorSource::GitConfig)
+        };
+        let execute = source.scope(async {
+            if work == Work::Integrate {
+                flow::sync_observed(runtime, &self.host_handle(), &repo).await
+            } else {
+                flow::sync(runtime, &self.host_handle(), &repo, true).await
+            }
+        });
+        let result = match boundary {
+            Some(project) => {
+                svode_core::git::version_context::scope_project(project, execute).await
+            }
+            None => execute.await,
+        };
+        if result
+            .as_ref()
+            .map_or(true, |report| report.retry_same_context())
+        {
+            // Keep the admitted source on a network/auth/turn retry, not a
+            // guessed current participant. The continuations hold no old claim.
+            self.retain_sync_sources(&repo, &[source]);
+        }
         if let Err(error) = &result {
             warn_sync_failed("background", error);
         }

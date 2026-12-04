@@ -51,6 +51,9 @@ pub(crate) async fn renumber_repeated(
         .iter()
         .flat_map(|repeat| repeat.item_paths())
         .collect();
+    let mut touched = items.clone();
+    touched.extend(repeats.iter().map(|repeat| repeat.schema_path()));
+    super::version_context::admit_version_paths(repo, &touched).await?;
     let published = blobs_at(cli, repo, revision, &items, SOURCE_BYTES, SOURCE_TIMEOUT).await;
     let held = if landing == Landing::Merge {
         unmerged_paths(cli, repo).await?
@@ -68,6 +71,19 @@ pub(crate) async fn renumber_repeated(
         (index, changed_in_working_copy(cli, repo, &paths).await?)
     };
     let renumbered = unique_id_renumber::renumber(&repeats, &published, &held);
+    let changed_paths = renumbered
+        .iter()
+        .flat_map(|collection| {
+            std::iter::once(repo.join(&collection.schema_path)).chain(
+                collection
+                    .items
+                    .iter()
+                    .map(|item| repo.join(&item.item.path)),
+            )
+        })
+        .collect();
+    super::merge_work::record_paths(repo, changed_paths);
+
     if landing != Landing::WorkingCopy
         && stage_committed(cli, repo, &renumbered, &index, &changed).await?
         && landing == Landing::MergeCommit
@@ -205,6 +221,11 @@ async fn write_index_version(
 /// signing.
 async fn amend_merge_commit(cli: &GitCli, repo: &Path) -> Result<(), GitError> {
     let trace = HookTrace::new();
+    let author = super::version_context::commit_author(repo, &[]).await?;
+    let mut env = trace.env(&[]);
+    if let Some(author) = &author {
+        author.append_env(&mut env);
+    }
     let out = cli
         .exec_with_env(
             repo,
@@ -215,7 +236,7 @@ async fn amend_merge_commit(cli: &GitCli, repo: &Path) -> Result<(), GitError> {
                 "--amend",
                 "--no-edit",
             ],
-            &trace.env(&[]),
+            &env,
         )
         .await?;
     if out.exit_code != 0 {
@@ -226,6 +247,7 @@ async fn amend_merge_commit(cli: &GitCli, repo: &Path) -> Result<(), GitError> {
             trace.hook_failed(),
         ));
     }
+    super::merge_work::capture_landed_head(cli, repo).await?;
     Ok(())
 }
 

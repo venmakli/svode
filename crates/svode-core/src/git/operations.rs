@@ -358,6 +358,8 @@ pub struct Request {
     pub snapshot: Snapshot,
     pub parent: Option<(PathBuf, Option<Snapshot>)>,
     pub previous: Option<Completion>,
+    pub(crate) work: Option<super::version_context::VersionWork>,
+    project: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -557,6 +559,8 @@ impl Operations {
         F: FnOnce(Request) -> Fut + Send + 'static,
         Fut: Future<Output = Completion> + Send + 'static,
     {
+        let work = super::version_context::VersionWork::current();
+        let project = super::version_context::project_boundary();
         let repo = super::access::resolve_repository(&cli, path).await?;
         // The arrival, not the end of the reads below, orders the requests
         // of a repository. The reads take no lock shared with other
@@ -564,7 +568,10 @@ impl Operations {
         let turn = self.arrive(&repo);
         let original = Snapshot::read(&cli, &repo).await?;
         let parent = if intent.reserves_parent() {
-            match super::branch::parent(&cli, &repo).await? {
+            match super::branch::parent(&cli, &repo)
+                .await?
+                .filter(|parent| super::version_context::project_contains(parent))
+            {
                 Some(parent) => Some((parent.clone(), Snapshot::read(&cli, &parent).await.ok())),
                 None => None,
             }
@@ -605,6 +612,8 @@ impl Operations {
                             snapshot: snapshot.clone(),
                             parent: parent.clone(),
                             previous: previous.clone(),
+                            work: work.clone(),
+                            project: project.clone(),
                         },
                         result: sender,
                         settled: OnceCell::new(),
@@ -628,7 +637,25 @@ impl Operations {
                     tokio::spawn(async move {
                         let fallback = request.snapshot.clone();
                         let repo = request.repo.clone();
-                        let result = match tokio::spawn(execute(request)).await {
+                        let work = request.work.clone();
+                        let project = request.project.clone();
+                        let result = match tokio::spawn(async move {
+                            let operation = Box::pin(async {
+                                let operation = Box::pin(execute(request));
+                                match work {
+                                    Some(work) => work.scope(operation).await,
+                                    None => operation.await,
+                                }
+                            });
+                            match project {
+                                Some(project) => {
+                                    super::version_context::scope_project(project, operation).await
+                                }
+                                None => operation.await,
+                            }
+                        })
+                        .await
+                        {
                             Ok(result) => result,
                             Err(_) => Completion {
                                 result: Err(
@@ -694,6 +721,7 @@ impl Operations {
                     _ => true,
                 };
                 if inspection_current
+                    && flight.request.project == project
                     && flight.request.intent.covers(&intent)
                     && current == done.after
                     && (snapshot == done.before
@@ -706,6 +734,7 @@ impl Operations {
                     return done.result.clone();
                 }
                 if intent.reader()
+                    && flight.request.project == project
                     && (current == done.after
                         || (intent == Intent::FetchStatus
                             && current.same_remote_observation(&done.after)))

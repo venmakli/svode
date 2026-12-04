@@ -2034,3 +2034,48 @@ async fn participant_navigation_and_query_keys_follow_the_issued_copy() {
     assert!(right_route.call("personal_view_write",json!({"projectPath":right_key,"space":left_child,"collectionPath":"","viewName":"Cards","state":null}),None).await.is_err());
     right_route.close();
 }
+
+#[tokio::test]
+async fn git_evidence_binds_exact_registered_repository_to_current_copy() {
+    let local = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(local.path(), "A", "Source A");
+    let b = ServedCopy::new(local.path(), "B", "Source B");
+    let routes = RemoteRoutes::default();
+    let first = routes
+        .project_copy(&routes.prepare_copy(a.address.clone(), a.connector()))
+        .unwrap();
+    let second = routes
+        .project_copy(&routes.prepare_copy(b.address.clone(), b.connector()))
+        .unwrap();
+    for route in [&first, &second] {
+        route.space_folders.lock().unwrap().extend([
+            ("child-id".into(), "nested/child".into()),
+            ("parent-id".into(), "nested".into()),
+        ]);
+        let mut value = json!({
+            "repository": "./",
+            "parent": {"repository": "./nested/child"},
+            "files": [{"path":"Page.md"}],
+            "repositoryId": "host-repo-id"
+        });
+        route.scope_git_evidence(&mut value).unwrap();
+        assert_eq!(value["repository"], route.root_key());
+        assert_eq!(
+            value["parent"]["repository"],
+            space_key(&route.address, "child-id")
+        );
+        assert_eq!(value["files"][0]["path"], "Page.md");
+        assert_eq!(
+            value["repositoryId"],
+            related_key(&route.address, "repository", "host-repo-id")
+        );
+        assert!(matches!(
+            route.scope_git_evidence(&mut json!({"repository":"/physical/host"})),
+            Err(RuntimeError::AddressDenied)
+        ));
+    }
+    assert_ne!(
+        space_key(&first.address, "child-id"),
+        space_key(&second.address, "child-id")
+    );
+}

@@ -14,7 +14,6 @@ mod exit_sequence;
 mod external_apps;
 mod files;
 mod git;
-mod identity;
 mod index;
 mod installation;
 mod logging;
@@ -70,7 +69,6 @@ pub fn run() {
         .manage(agent_runtime::WebviewClients::default())
         .manage(Arc::new(svode_core::page::nonce::WriteNonceRegistry::new()))
         .manage(git::GitState::new())
-        .manage(svode_runtime::git::identity::IdentityState::new())
         .manage(routines::RoutineSchedulerState::new())
         .manage(project_list::ProjectListState::new())
         .manage(app_windows::AppWindowState::new())

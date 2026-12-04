@@ -302,6 +302,7 @@ export interface ParentPublication {
 
 export type GitSyncOutcome =
   | SyncResult
+  | { type: "Unknown"; message: string }
   | {
       type: "Failed";
       message: string;

@@ -40,6 +40,8 @@ mod activity;
 mod agent_projection;
 mod client;
 pub(crate) mod copy;
+mod git_projection;
+mod git_transfers;
 mod navigation_projection;
 mod signals;
 pub(crate) mod status;
@@ -236,8 +238,25 @@ impl RemoteRoutes {
         operation: &str,
         params: &Value,
     ) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
-        svode_runtime::inspect_operation(operation, params, |address, operation| {
-            self.for_call(window, &address, operation)
+        if matches!(operation, "get_git_identity" | "set_git_identity")
+            && self.window(window).is_some_and(|route| route.is_external())
+        {
+            return Ok(None);
+        }
+        svode_runtime::inspect_operation(operation, params, |address, routing| {
+            // Only release the embedded signal subscriber when a previous
+            // local view is retired during a remote opening. This cleanup
+            // cannot dispatch any source operation or address a new copy.
+            if operation == "unsubscribe_git_transfer"
+                && let Address::Project(path) = &address
+                && !is_remote_address(&address)
+                && !self
+                    .window(window)
+                    .is_some_and(|route| route.is_root(Path::new(path)))
+            {
+                return Ok(None);
+            }
+            self.for_call(window, &address, routing)
         })?
     }
 
@@ -417,6 +436,7 @@ struct Connected {
     catalogs: HashMap<u64, u64>,
     drafts: HashMap<u64, u64>,
     activities: HashMap<u64, JoinHandle<()>>,
+    git_transfers: HashMap<u64, JoinHandle<()>>,
     terminal_streams: HashMap<String, JoinHandle<()>>,
     sessions: HashMap<SessionKey, String>,
     agent_project_root: Option<String>,
@@ -911,6 +931,7 @@ impl RemoteProject {
                     | Capability::Actors
                     | Capability::Mcp
                     | Capability::Variables
+                    | Capability::Git
             ),
             Address::Project(project) => self.contains(Path::new(project)),
             Address::Space { space, project } | Address::SpaceConfig { space, project } => {

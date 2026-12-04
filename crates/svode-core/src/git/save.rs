@@ -177,6 +177,10 @@ async fn save_resolved(
             return Err(failure.error);
         }
     };
+    if !committed.is_empty() {
+        host.record_sync_context(&repo, &committed);
+        super::autocommit::schedule_auto_sync(host, &repo);
+    }
     if runtime.version_authority_active()
         || super::version_context::VersionWork::current().is_some()
     {
@@ -207,8 +211,11 @@ async fn save_resolved(
         None
     };
     super::versions::turns::settle_review(&cli, &repo).await?;
-    Ok(super::flow::SaveReport {
-        status: ops::status(&cli, space).await?,
-        parent,
-    })
+    let mut status = ops::status(&cli, space).await?;
+    status.repository = Some(
+        super::access::local_repository_root(&repo)?
+            .to_string_lossy()
+            .into_owned(),
+    );
+    Ok(super::flow::SaveReport { status, parent })
 }

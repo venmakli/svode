@@ -276,6 +276,10 @@ impl ResolvedAddress {
             .ok_or(RuntimeError::AddressDenied)
     }
 
+    pub(crate) fn space_set(&self) -> Result<Value, RuntimeError> {
+        Ok(Value::Array(vec![self.space_path()?]))
+    }
+
     pub(crate) fn space_path(&self) -> Result<Value, RuntimeError> {
         let Self::Space { space, .. } = self else {
             return Err(RuntimeError::AddressDenied);
@@ -355,6 +359,9 @@ impl ResolvedAddress {
                 Path::new(source).starts_with(expected) && Path::new(target).starts_with(expected)
             }
             (Self::Space { .. }, Address::ReleaseSpace(_)) => true,
+            (Self::Space { space, .. }, Address::SpaceSet(spaces)) => {
+                matches!(spaces, [actual] if Path::new(actual) == space)
+            }
             (Self::Space { space, .. }, Address::AgentWorkdir(cwd)) => space == cwd,
             (
                 Self::Space { project, space },

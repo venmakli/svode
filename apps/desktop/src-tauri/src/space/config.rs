@@ -11,6 +11,7 @@ pub fn read_space_config(path: &Path) -> Result<SpaceConfig, AppError> {
 
 /// Write space config to {space_path}/.svode/config.json, keeping the keys
 /// this version does not know as they are in the file.
+#[cfg(test)]
 pub fn write_space_config(path: &Path, config: &SpaceConfig) -> Result<(), AppError> {
     Ok(svode_core::space_config::write(path, config)?)
 }
@@ -18,8 +19,8 @@ pub fn write_space_config(path: &Path, config: &SpaceConfig) -> Result<(), AppEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::types::GitUserPolicy;
     use std::sync::Arc;
+    use svode_core::routines::local::GitUserPolicy;
     use svode_core::routines::local::RoutinesLocalConfig;
 
     #[test]

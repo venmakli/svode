@@ -102,7 +102,11 @@ impl<'a> Interests<'a> {
                 if interest.capability == signal.capability()
                     && matches_scope(&interest.resolved, &target)
                 {
-                    queue.push(notification(interest.issued.clone(), signal));
+                    queue.push(notification(
+                        interest.issued.clone(),
+                        &interest.resolved,
+                        signal,
+                    ));
                 }
             }
         });
@@ -220,7 +224,11 @@ fn matches_scope(scope: &SignalScope, target: &SignalTarget<'_>) -> bool {
     }
 }
 
-fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
+fn notification(
+    issued: RequestAddress,
+    resolved: &SignalScope,
+    signal: &Signal,
+) -> SignalNotification {
     let (name, evidence) = match signal {
         Signal::File { name, payload } => (
             serde_json::to_value(name)
@@ -273,6 +281,30 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
             Some("git:repository-access-changed".into()),
             json!({ "repositoryId": repository_id }),
         ),
+        Signal::Git(signal) => {
+            let Ok(mut wire) = serde_json::to_value(signal) else {
+                return SignalNotification::Refresh;
+            };
+            let project = match resolved {
+                SignalScope::Project { project } | SignalScope::Space { project, .. } => {
+                    Some(project)
+                }
+                _ => None,
+            };
+            if let Some(project) = project
+                && crate::git::channel_projection::project_paths(
+                    std::path::Path::new(project),
+                    &mut wire["payload"],
+                )
+                .is_err()
+            {
+                return SignalNotification::Refresh;
+            }
+            (
+                wire["name"].as_str().map(str::to_owned),
+                wire["payload"].take(),
+            )
+        }
         Signal::AppProcess { payload, .. } => (
             Some("app-process:changed".into()),
             json!({ "ownerPath": payload.relative_owner }),

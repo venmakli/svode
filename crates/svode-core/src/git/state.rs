@@ -65,6 +65,7 @@ pub struct GitRuntime {
     operations: Arc<Operations>,
     repository: GitRepositoryState,
     versions: VersionAuthority,
+    pub(crate) merges: super::merge_work::MergeWorkState,
     #[cfg(test)]
     test_version_authority: bool,
 }
@@ -80,6 +81,7 @@ impl GitRuntime {
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
             versions: VersionAuthority::default(),
+            merges: Default::default(),
             #[cfg(test)]
             test_version_authority: false,
         }
@@ -93,6 +95,7 @@ impl GitRuntime {
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
             versions: VersionAuthority::default(),
+            merges: Default::default(),
             #[cfg(test)]
             test_version_authority: false,
         }
@@ -105,6 +108,7 @@ impl GitRuntime {
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
             versions: VersionAuthority::default(),
+            merges: Default::default(),
             #[cfg(test)]
             test_version_authority: false,
         }
@@ -206,6 +210,7 @@ impl GitRuntime {
         let repository = super::access::resolve_repository(self.cli()?, path).await?;
         let lock = self.get_lock(&repository).await;
         let _guard = lock.lock().await;
+        self.merges.prune_replaced(self.cli()?, &repository).await;
         let mut status = if remote_counts {
             super::ops::status_with_remote_counts(self.cli()?, path).await?
         } else {
@@ -220,6 +225,7 @@ impl GitRuntime {
         let repository = super::access::resolve_repository(self.cli()?, path).await?;
         let lock = self.get_lock(&repository).await;
         let _guard = lock.lock().await;
+        self.merges.prune_replaced(self.cli()?, &repository).await;
         super::sync::preflight(self.cli()?, path).await
     }
 }

@@ -1,6 +1,7 @@
 import {
   recordSavedPublication,
   recordSyncPublication,
+  refreshGitPublication,
 } from "./git-publication-actions";
 import { gitBranchErrorMessage } from "./git-branch-error";
 import {
@@ -18,6 +19,7 @@ import {
   saveGitHttpCredentials,
   syncGit,
   triggerGitSync,
+  getGitStatus as getPlatformGitStatus,
 } from "@/platform/git/git-api";
 import {
   dirtyPathsForGitSaveScope,
@@ -27,8 +29,16 @@ import {
   type GitSyncOutcome,
 } from "../model";
 import { toGitStatus, toSyncResult } from "./git-mappers";
-import { recordPublicationStop, recordSyncStop } from "./git-sync-stop-actions";
+import {
+  recordPublicationStop,
+  recordSyncStop,
+  refreshGitSyncStop,
+} from "./git-sync-stop-actions";
 import { refreshGitRemoteStatus, refreshGitStatus } from "./git-status-actions";
+import { RuntimeOutcomeUnknownError } from "@/platform/runtime/client";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { listSpaces } from "@/platform/space/space-api";
+import * as m from "@/paraglide/messages.js";
 
 export interface GitCommitResult {
   status: GitStatus;
@@ -120,6 +130,11 @@ export async function runSync(
         return result;
     }
   } catch (err) {
+    if (err instanceof RuntimeOutcomeUnknownError) {
+      await reconcileUnknownGitOutcome(spacePath);
+      if (request.current()) git.setSyncError(spacePath, err.message);
+      return { type: "Unknown", message: err.message };
+    }
     console.error("git_sync failed:", err);
     const branchMessage = gitBranchErrorMessage(err);
     const message = gitSyncErrorMessage(err);
@@ -138,6 +153,19 @@ export async function runSync(
   } finally {
     request.finish();
   }
+}
+
+/** A lost reply is not proof of failure. Read host evidence only; never
+ * repeat sync, push, resolution or an accepted commit implicitly. */
+export async function reconcileUnknownGitOutcome(path: string) {
+  await Promise.allSettled([
+    refreshGitStatus(path),
+    refreshGitSyncStop(path),
+    refreshGitPublication(path),
+    getPlatformGitStatus(path, true).then((dto) =>
+      useGitStore.getState().applyRemoteStatus(path, toGitStatus(dto)),
+    ),
+  ]);
 }
 
 /**
@@ -170,7 +198,9 @@ export async function commitFileAndMaybeSync(
   } catch (err) {
     console.error("git_commit_file failed:", err);
     retainBranchError(err, spacePath);
-    await refreshGitStatus(spacePath);
+    if (err instanceof RuntimeOutcomeUnknownError)
+      await reconcileUnknownGitOutcome(spacePath);
+    else await refreshGitStatus(spacePath);
     throw err;
   }
   useGitStore.getState().setBranchError(spacePath, null);
@@ -213,7 +243,9 @@ export async function commitAllSpace(
   } catch (err) {
     console.error("git_commit_all failed:", err);
     retainBranchError(err, spacePath);
-    await refreshGitStatus(spacePath);
+    if (err instanceof RuntimeOutcomeUnknownError)
+      await reconcileUnknownGitOutcome(spacePath);
+    else await refreshGitStatus(spacePath);
     throw err;
   }
   useGitStore.getState().setBranchError(spacePath, null);
@@ -256,7 +288,9 @@ export async function commitPathsAndMaybeSync(
   } catch (err) {
     console.error("git_commit_paths failed:", err);
     retainBranchError(err, spacePath);
-    await refreshGitStatus(spacePath);
+    if (err instanceof RuntimeOutcomeUnknownError)
+      await reconcileUnknownGitOutcome(spacePath);
+    else await refreshGitStatus(spacePath);
     throw err;
   }
   useGitStore.getState().setBranchError(spacePath, null);
@@ -322,10 +356,17 @@ export async function syncGitPointerSpace(
   repositoryPath: string,
   pointerPath: string,
 ): Promise<{ space: GitSyncOutcome; project?: GitSyncOutcome }> {
-  const root = repositoryPath.replace(/[\\/]+$/, "");
-  const space = await syncSpace(
-    `${root}/${normalizeGitStatusPath(pointerPath)}`,
-  );
+  const relative = normalizeGitStatusPath(pointerPath);
+  const target = isRemoteCopyKey(repositoryPath)
+    ? (await listSpaces(repositoryPath)).find(
+        (item) => normalizeGitStatusPath(item.relativePath ?? "") === relative,
+      )?.path
+    : `${repositoryPath.replace(/[/\\]+$/, "")}/${relative}`;
+  if (!target)
+    return {
+      space: { type: "Failed", message: m.git_sync_service_space_not_synced() },
+    };
+  const space = await syncSpace(target);
   if (space.type !== "Success") return { space };
   return {
     space,

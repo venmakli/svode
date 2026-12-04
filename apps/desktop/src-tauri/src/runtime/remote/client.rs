@@ -289,6 +289,12 @@ impl RemoteProject {
                 .await
                 .map_err(channel_error)?;
         }
+        if !self.is_external() && hello.capabilities.contains(&Capability::Git) {
+            client
+                .set_signal_interest(RequestAddress::Host, Capability::Git, true)
+                .await
+                .map_err(channel_error)?;
+        }
         let mut spaces = client
             .call(project_target, "list_spaces", Map::new())
             .await
@@ -1087,6 +1093,9 @@ impl RemoteProject {
                 }
                 self.space_target(Path::new(space))
             }
+            Address::SpaceSet(spaces) if spaces.len() == 1 => {
+                self.space_target(Path::new(&spaces[0]))
+            }
             Address::AgentWorkdir(path) => self.space_target(path),
             Address::ReleaseSpace(Some(space)) => self.space_target(Path::new(space)),
             Address::DocumentPair { source, target } => {
@@ -1104,6 +1113,33 @@ impl RemoteProject {
         params: Value,
         stream: Option<Stream>,
     ) -> Result<Value, RuntimeError> {
+        if operation == "git_close_version_groups" {
+            let paths = params["spacePaths"]
+                .as_array()
+                .ok_or(RuntimeError::AddressDenied)?;
+            let targets = paths
+                .iter()
+                .map(|path| {
+                    self.space_target(Path::new(path.as_str().ok_or(RuntimeError::AddressDenied)?))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (declaration, _) =
+                svode_runtime::inspect_operation(operation, &params, |_, routing| (routing, ()))?;
+            let Value::Object(original) = params else {
+                return Err(RuntimeError::AddressDenied);
+            };
+            let mut stop = self.stopped.subscribe();
+            return tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+                result = async {
+                    for target in targets {
+                        self.dispatch(operation, declaration, target, &mut original.clone(), None).await?;
+                    }
+                    Ok(Value::Null)
+                } => result,
+            };
+        }
         if operation == "unwatch_space" {
             let space = params
                 .get("space")
@@ -1135,6 +1171,10 @@ impl RemoteProject {
                 {
                     self.scope_variable_owner(&mut evidence["problem"]["owner"]);
                 }
+                if declaration.capability == Capability::Git
+                    && let RuntimeError::Operation { evidence, .. } = &mut error
+                    && self.scope_git_evidence(evidence).is_err()
+                { return RuntimeError::AddressDenied; }
                 error
             }),
         }
@@ -1149,6 +1189,11 @@ impl RemoteProject {
         stream: Option<Stream>,
     ) -> Result<Value, RuntimeError> {
         if declaration.channel_stream {
+            if declaration.capability == Capability::Git {
+                return self
+                    .git_transfer_subscription(operation, target, params, stream)
+                    .await;
+            }
             if declaration.capability == Capability::Terminals {
                 return self
                     .terminal_subscription(operation, target, params, stream)
@@ -1228,6 +1273,30 @@ impl RemoteProject {
             self.un_scope_navigation_call(&client, params)?;
         }
         self.un_scope_storage_call(operation, params, declaration.capability)?;
+        if declaration.capability == Capability::Git {
+            if operation == "git_retry_parent"
+                && !params["expectedParent"]
+                    .as_str()
+                    .is_some_and(|path| self.is_root(Path::new(path)))
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
+            if operation == "git_set_remote"
+                && self.is_external()
+                && let Some(id) = params.get_mut("spaceId").filter(|value| !value.is_null())
+            {
+                let space =
+                    self.space_target(Path::new(id.as_str().ok_or(RuntimeError::AddressDenied)?))?;
+                if space != target {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                let RequestAddress::Space { space_id, .. } = space else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                *id = json!(space_id);
+            }
+        }
+
         let progress_path = match operation {
             "git_clone_space" => params.get("targetPath"),
             "clone_missing_space" if self.is_external() => params.get("spaceId"),
@@ -1466,7 +1535,7 @@ impl RemoteProject {
         } else {
             request_call.await
         };
-        let value = match reply {
+        let mut value = match reply {
             Ok(mut value) => {
                 let mut state = self.state.lock().await;
                 self.require_client(&state, &client)?;
@@ -1556,7 +1625,8 @@ impl RemoteProject {
             Err(ChannelError::Operation(mut error)) => {
                 let state = self.state.lock().await;
                 self.require_client(&state, &client)?;
-                if self.is_external()
+                if declaration.capability != Capability::Git
+                    && self.is_external()
                     && let RuntimeError::Operation { code, evidence } = &mut error
                     && code == "repository_access_denied"
                 {
@@ -1613,6 +1683,9 @@ impl RemoteProject {
             }
             Err(error) => return Err(channel_error(error)),
         };
+        if declaration.capability == Capability::Git {
+            self.scope_git_evidence(&mut value)?;
+        }
         Ok(value)
     }
 
