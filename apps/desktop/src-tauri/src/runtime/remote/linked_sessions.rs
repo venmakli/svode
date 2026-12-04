@@ -867,6 +867,249 @@ impl LinkedSessionRequest {
     }
 }
 
+/// One request-scoped permission to transport inert session references.
+/// This is a Desktop proof, never a renderer parameter or a session route.
+pub(in crate::runtime) struct NavigationAdmission {
+    origin: ProjectAddress,
+    operation: String,
+    request: Value,
+    references: Vec<NavigationReference>,
+    embedded: Option<Value>,
+    current: Box<dyn Fn() -> Result<(), RuntimeError> + Send + Sync>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NavigationReference {
+    kind: &'static str,
+    key: String,
+    address: ProjectAddress,
+    participant: Uuid,
+}
+
+type NavigationOwner = svode_runtime::agent_sessions::CatalogOwner;
+type MembershipProof = (Association, NavigationOwner);
+
+impl NavigationAdmission {
+    pub(super) fn require_request(
+        &self,
+        origin: &ProjectAddress,
+        operation: &str,
+        params: &Value,
+    ) -> Result<(), RuntimeError> {
+        if &self.origin != origin || self.operation != operation || &self.request != params {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.require_current()
+    }
+
+    pub(in crate::runtime) fn require_current(&self) -> Result<(), RuntimeError> {
+        (self.current)()
+    }
+
+    pub(super) fn permits_reference(
+        &self,
+        origin: &ProjectAddress,
+        operation: &str,
+        kind: &str,
+        key: &str,
+    ) -> bool {
+        &self.origin == origin
+            && self.operation == operation
+            && self
+                .references
+                .iter()
+                .any(|entry| entry.kind == kind && entry.key == key)
+    }
+
+    pub(in crate::runtime) fn embedded_params(
+        &self,
+        operation: &str,
+        params: &Value,
+    ) -> Result<Value, RuntimeError> {
+        if self.operation != operation || &self.request != params {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.require_current()?;
+        self.embedded.clone().ok_or(RuntimeError::AddressDenied)
+    }
+}
+
+fn visit_navigation_keys(
+    params: &mut Value,
+    mut visit: impl FnMut(&mut Value) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    if let Some(item) = params.get_mut("item") {
+        visit(&mut item["key"])?;
+    }
+    if let Some(before) = params.get_mut("before") {
+        visit(before)?;
+    }
+    if let Some(array) = params.get_mut("keys").and_then(Value::as_array_mut) {
+        for key in array {
+            visit(key)?;
+        }
+    }
+    Ok(())
+}
+
+fn navigation_kind(key: &Value) -> Option<(&'static str, &'static str)> {
+    match key["kind"].as_str() {
+        Some("session") => Some(("catalog-session", "sessionId")),
+        Some("sessionLaunch") => Some(("session-launch", "launchId")),
+        _ => None,
+    }
+}
+
+fn collect_navigation_references(
+    params: &Value,
+) -> Result<(Vec<NavigationReference>, Value), RuntimeError> {
+    let mut clean = params.clone();
+    let mut references = Vec::new();
+    visit_navigation_keys(&mut clean, |key| {
+        let Some((kind, field)) = navigation_kind(key) else {
+            return Ok(());
+        };
+        if let Some(id) = key[field]
+            .as_str()
+            .filter(|id| crate::runtime::copy_address::is_remote_key(id))
+        {
+            let (address, participant) =
+                crate::runtime::copy_address::navigation_session_ref(id, kind)
+                    .ok_or(RuntimeError::AddressDenied)?;
+            references.push(NavigationReference {
+                kind,
+                key: id.to_owned(),
+                address,
+                participant,
+            });
+            key[field] = json!("session-reference");
+        }
+        Ok(())
+    })?;
+    Ok((references, clean))
+}
+
+fn removal(operation: &str) -> bool {
+    matches!(
+        operation,
+        "navigation_unpin" | "navigation_unkeep" | "navigation_forget"
+    )
+}
+
+/// Capture exact member admissions from the explicit association. A
+/// removal of inert metadata is intentionally independent of membership.
+/// Own local references must match the authenticated participant.
+fn navigation_memberships(
+    origin: &ProjectAddress,
+    own_local: Option<Uuid>,
+    operation: &str,
+    references: &[NavigationReference],
+    group: Option<&crate::ssh::catalog::copies::CopyGroupView>,
+) -> Result<Vec<MembershipProof>, RuntimeError> {
+    let mut proofs = Vec::new();
+    for reference in references {
+        if &reference.address == origin {
+            if own_local.is_some_and(|owner| owner != reference.participant) {
+                return Err(RuntimeError::AddressDenied);
+            }
+            // The external route checks its own authenticated participant.
+            continue;
+        }
+        if removal(operation) {
+            continue;
+        }
+        let group = group
+            .filter(|group| {
+                group.members.contains(origin) && group.members.contains(&reference.address)
+            })
+            .ok_or(RuntimeError::AddressDenied)?;
+        proofs.push((
+            Association {
+                group_id: group.id,
+                origin: origin.clone(),
+                target: reference.address.clone(),
+                origin_admission: group.admission(origin),
+                target_admission: group.admission(&reference.address),
+            },
+            NavigationOwner {
+                machine_id: reference.address.machine_id,
+                participant_id: reference.participant,
+            },
+        ));
+    }
+    Ok(proofs)
+}
+
+fn navigation_owner_current(
+    app: &AppHandle,
+    host: &RuntimeHost,
+    window: &str,
+    association: &Association,
+    owner: NavigationOwner,
+) -> Result<(), RuntimeError> {
+    associate(app, host, association)?;
+    let routes = app.state::<RemoteRoutes>();
+    // Clone only candidates under the map lock. current() checks the map
+    // and all window/epoch/copy fences itself; never call it under that lock.
+    let candidates = routes
+        .linked
+        .0
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|lease| lease.window == window && &lease.association == association)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut live = false;
+    for lease in candidates {
+        if !routes.linked.current(app, host, &lease) {
+            continue;
+        }
+        if let Some(actual) = *lease.owner.lock().unwrap() {
+            if actual != owner {
+                return Err(RuntimeError::AddressDenied);
+            }
+            live = true;
+        }
+        // If the channel has already authenticated a different owner,
+        // neither earlier lease metadata nor snapshots renew that owner.
+        if let Some(route) = lease.remote()
+            && let Ok(state) = route.state.try_lock()
+            && let Some(client) = &state.client
+            && !client.is_closed()
+            && route.agent_owner(client) != owner
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+    }
+    let stored =
+        navigation_snapshot_owner(&app.state::<MachineCatalog>(), host, association, owner)?;
+    if live || stored {
+        Ok(())
+    } else {
+        Err(RuntimeError::AddressDenied)
+    }
+}
+
+fn navigation_snapshot_owner(
+    catalog: &MachineCatalog,
+    host: &RuntimeHost,
+    association: &Association,
+    owner: NavigationOwner,
+) -> Result<bool, RuntimeError> {
+    Ok(catalog
+        .session_snapshot(
+            host,
+            association.group_id,
+            &association.origin,
+            &association.target,
+            association.origin_admission,
+            association.target_admission,
+        )
+        .map_err(|_| RuntimeError::AddressDenied)?
+        .is_some_and(|snapshot| snapshot.owner == owner))
+}
+
 /// Navigation lives at the artifact copy, even when a reference points to
 /// a different machine. Only this narrow key field can carry a foreign
 /// address; neither the reference nor the group is authority to act on it.
@@ -875,7 +1118,7 @@ pub(in crate::runtime) async fn validate_navigation(
     window: &str,
     operation: &str,
     params: &Value,
-) -> Result<bool, RuntimeError> {
+) -> Result<Option<NavigationAdmission>, RuntimeError> {
     if !matches!(
         operation,
         "navigation_pin"
@@ -886,44 +1129,11 @@ pub(in crate::runtime) async fn validate_navigation(
             | "navigation_retitle"
             | "navigation_describe"
     ) {
-        return Ok(false);
+        return Ok(None);
     }
-    let mut clean = params.clone();
-    let mut keys = Vec::new();
-    fn collect(
-        key: &mut Value,
-        keys: &mut Vec<(ProjectAddress, Uuid)>,
-    ) -> Result<(), RuntimeError> {
-        let (kind, field) = match key["kind"].as_str() {
-            Some("session") => ("catalog-session", "sessionId"),
-            Some("sessionLaunch") => ("session-launch", "launchId"),
-            _ => return Ok(()),
-        };
-        if let Some(id) = key[field]
-            .as_str()
-            .filter(|id| crate::runtime::copy_address::is_remote_key(id))
-        {
-            keys.push(
-                crate::runtime::copy_address::navigation_session_ref(id, kind)
-                    .ok_or(RuntimeError::AddressDenied)?,
-            );
-            key[field] = json!("session-reference");
-        }
-        Ok(())
-    }
-    if let Some(item) = clean.get_mut("item") {
-        collect(&mut item["key"], &mut keys)?;
-    }
-    if let Some(before) = clean.get_mut("before") {
-        collect(before, &mut keys)?;
-    }
-    if let Some(array) = clean.get_mut("keys").and_then(Value::as_array_mut) {
-        for key in array {
-            collect(key, &mut keys)?;
-        }
-    }
-    if keys.is_empty() {
-        return Ok(false);
+    let (references, clean) = collect_navigation_references(params)?;
+    if references.is_empty() {
+        return Ok(None);
     }
     let host = app.state::<EmbeddedHost>().get().await?.clone();
     let catalog = app.state::<MachineCatalog>();
@@ -948,6 +1158,8 @@ pub(in crate::runtime) async fn validate_navigation(
             .ok_or(RuntimeError::AddressDenied)?;
         host.local_project_address(entry.id)
     };
+    let own_local = (origin.machine_id == host.identity().machine.id)
+        .then_some(host.identity().owner().participant_id);
     let copies = catalog
         .project_copies(&host)
         .map_err(|_| RuntimeError::AddressDenied)?;
@@ -955,53 +1167,124 @@ pub(in crate::runtime) async fn validate_navigation(
         .groups
         .iter()
         .find(|group| group.members.contains(&origin));
-    for (address, participant) in keys {
-        if address == origin {
-            continue;
-        } // The ordinary projection checks its own participant.
-        if matches!(
-            operation,
-            "navigation_unpin" | "navigation_unkeep" | "navigation_forget"
-        ) {
-            continue;
-        } // Removing a precise inert reference cannot operate on the source.
-        let group = group
-            .filter(|group| group.members.contains(&address))
-            .ok_or(RuntimeError::AddressDenied)?;
-        let owner = svode_runtime::agent_sessions::CatalogOwner {
-            machine_id: address.machine_id,
-            participant_id: participant,
+    let app = app.clone();
+    let window = window.to_owned();
+    admit_navigation(
+        origin,
+        own_local,
+        operation,
+        params,
+        references,
+        clean,
+        group,
+        move |association, owner| {
+            navigation_owner_current(&app, &host, &window, association, owner)
+        },
+    )
+    .map(Some)
+}
+
+fn admit_navigation(
+    origin: ProjectAddress,
+    own_local: Option<Uuid>,
+    operation: &str,
+    params: &Value,
+    references: Vec<NavigationReference>,
+    clean: Value,
+    group: Option<&crate::ssh::catalog::copies::CopyGroupView>,
+    verify: impl Fn(&Association, NavigationOwner) -> Result<(), RuntimeError> + Send + Sync + 'static,
+) -> Result<NavigationAdmission, RuntimeError> {
+    let proofs = navigation_memberships(&origin, own_local, operation, &references, group)?;
+    let embedded =
+        if own_local.is_some() && !crate::runtime::copy_address::has_remote_path_argument(&clean) {
+            // Preserve ordinary local key identity. A qualified reference to
+            // this very owner is normalized only after its participant proof.
+            let mut local = params.clone();
+            visit_navigation_keys(&mut local, |key| {
+                let Some((kind, field)) = navigation_kind(key) else {
+                    return Ok(());
+                };
+                if let Some(reference) = references.iter().find(|entry| {
+                    entry.kind == kind
+                        && entry.address == origin
+                        && key[field].as_str() == Some(entry.key.as_str())
+                }) {
+                    key[field] = json!(crate::runtime::copy_address::un_related_key(
+                        &origin,
+                        &format!("{kind}:{}", reference.participant),
+                        &reference.key
+                    )?);
+                }
+                Ok(())
+            })?;
+            Some(local)
+        } else {
+            None
         };
-        let routes = app.state::<RemoteRoutes>();
-        let live = routes.linked.0.lock().unwrap().values().any(|lease| {
-            lease.window == window
-                && lease.association.origin == origin
-                && lease.association.target == address
-                && lease.association.group_id == group.id
-                && lease.association.origin_admission == group.admission(&origin)
-                && lease.association.target_admission == group.admission(&address)
-                && *lease.owner.lock().unwrap() == Some(owner)
-        });
-        let stored = catalog
-            .session_snapshot(
-                &host,
-                group.id,
-                &origin,
-                &address,
-                group.admission(&origin),
-                group.admission(&address),
-            )
-            .map_err(|_| RuntimeError::AddressDenied)?
-            .is_some_and(|snapshot| snapshot.owner == owner);
-        if !live && !stored {
-            return Err(RuntimeError::AddressDenied);
+    let current = Box::new(move || {
+        for (association, owner) in &proofs {
+            verify(association, *owner)?;
         }
-    }
-    // Permit the local dispatch only if no other remote-shaped argument is
-    // hidden in the request. ProjectPath itself is still routed normally.
-    Ok(!crate::runtime::copy_address::has_remote_path_argument(
-        &clean,
-    ))
+        Ok(())
+    });
+    let admission = NavigationAdmission {
+        origin,
+        operation: operation.to_owned(),
+        request: params.clone(),
+        references,
+        embedded,
+        current,
+    };
+    admission.require_current()?;
+    Ok(admission)
+}
+
+/// Exercise the real membership and durable owner proof without a Desktop
+/// window. Only tests may construct an admission this way.
+#[cfg(test)]
+pub(super) fn admit_navigation_fixture(
+    catalog: Arc<MachineCatalog>,
+    host: Arc<RuntimeHost>,
+    origin: ProjectAddress,
+    operation: &str,
+    params: &Value,
+) -> Result<NavigationAdmission, RuntimeError> {
+    let (references, clean) = collect_navigation_references(params)?;
+    let own_local = (origin.machine_id == host.identity().machine.id)
+        .then_some(host.identity().owner().participant_id);
+    let copies = catalog
+        .project_copies(&host)
+        .map_err(|_| RuntimeError::AddressDenied)?;
+    let group = copies
+        .groups
+        .iter()
+        .find(|group| group.members.contains(&origin));
+    admit_navigation(
+        origin,
+        own_local,
+        operation,
+        params,
+        references,
+        clean,
+        group,
+        move |association, owner| {
+            catalog
+                .linked_member(
+                    &host,
+                    association.group_id,
+                    &association.origin,
+                    &association.target,
+                    association.origin_admission,
+                    association.target_admission,
+                )
+                .map_err(|_| RuntimeError::AddressDenied)?;
+            if navigation_snapshot_owner(&catalog, &host, association, owner)? {
+                Ok(())
+            } else {
+                Err(RuntimeError::AddressDenied)
+            }
+        },
+    )
 }
 
 /// Capture association at read admission, never re-associate an old reply.
@@ -1155,6 +1438,76 @@ pub(in crate::runtime) async fn capture_active_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn navigation_local_owner_is_checked_and_normalized_without_foreign_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+        let catalog = Arc::new(MachineCatalog::new(dir.path()));
+        let origin = host.local_project_address("local".into());
+        let owner = host.identity().owner().participant_id;
+        let own = crate::runtime::copy_address::related_key(
+            &origin,
+            &format!("catalog-session:{owner}"),
+            "native-session",
+        );
+        let request = json!({"projectPath":"/local","item":{"key":{"kind":"session","sessionId":own},"title":"Own"}});
+        let permit = admit_navigation_fixture(
+            catalog.clone(),
+            host.clone(),
+            origin.clone(),
+            "navigation_pin",
+            &request,
+        )
+        .unwrap();
+        let normalized = permit.embedded_params("navigation_pin", &request).unwrap();
+        assert_eq!(normalized["item"]["key"]["sessionId"], "native-session");
+        let mut wrong = request.clone();
+        wrong["item"]["key"]["sessionId"] = json!(crate::runtime::copy_address::related_key(
+            &origin,
+            &format!("catalog-session:{}", Uuid::new_v4()),
+            "native-session"
+        ));
+        assert!(
+            admit_navigation_fixture(
+                catalog.clone(),
+                host.clone(),
+                origin.clone(),
+                "navigation_pin",
+                &wrong
+            )
+            .is_err()
+        );
+        assert!(permit.embedded_params("navigation_pin", &wrong).is_err());
+
+        let foreign = ProjectAddress {
+            machine_id: Uuid::new_v4(),
+            project_id: "foreign".into(),
+        };
+        let launch = crate::runtime::copy_address::related_key(
+            &foreign,
+            &format!("session-launch:{owner}"),
+            "launch",
+        );
+        let unpin =
+            json!({"projectPath":"/local","keys":[{"kind":"sessionLaunch","launchId":launch}]});
+        let removal = admit_navigation_fixture(
+            catalog.clone(),
+            host.clone(),
+            origin.clone(),
+            "navigation_unpin",
+            &unpin,
+        )
+        .unwrap();
+        assert_eq!(
+            removal.embedded_params("navigation_unpin", &unpin).unwrap(),
+            unpin
+        );
+        assert!(removal.embedded_params("navigation_pin", &unpin).is_err());
+        let malformed = json!({"projectPath":"/local","item":{"key":{"kind":"session","sessionId":launch},"title":"Wrong kind"}});
+        assert!(
+            admit_navigation_fixture(catalog, host, origin, "navigation_pin", &malformed).is_err()
+        );
+    }
     #[test]
     fn linked_session_wire_tags_remain_distinct_from_generic_runtime_calls() {
         use crate::runtime::window_connection::DesktopRequest;

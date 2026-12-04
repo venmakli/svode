@@ -570,11 +570,11 @@ pub(crate) async fn runtime_request(
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
-            let foreign_nav = if operation.starts_with("navigation_") {
+            let navigation = if operation.starts_with("navigation_") {
                 remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
                     .await?
             } else {
-                false
+                None
             };
             // Home can show the passive catalogue of a saved remote copy
             // without assigning that copy to the window or starting agents.
@@ -592,7 +592,10 @@ pub(crate) async fn runtime_request(
             {
                 let host = app.state::<identity::EmbeddedHost>().get().await?.clone();
                 let route = remote::linked_sessions::saved_remote_route(app, &host, key)?;
-                let result = route.call(&operation, params, None).await;
+                let result = match &navigation {
+                    Some(admission) => route.call_navigation(&operation, params, admission).await,
+                    None => route.call(&operation, params, None).await,
+                };
                 let result = route
                     .describe_action_error(result, app.package_info())
                     .await;
@@ -640,7 +643,10 @@ pub(crate) async fn runtime_request(
                 {
                     return Err(RuntimeError::AddressDenied);
                 }
-                let result = remote.call(&operation, params, stream).await;
+                let result = match &navigation {
+                    Some(admission) => remote.call_navigation(&operation, params, admission).await,
+                    None => remote.call(&operation, params, stream).await,
+                };
                 let result = remote
                     .describe_action_error(result, app.package_info())
                     .await;
@@ -683,11 +689,19 @@ pub(crate) async fn runtime_request(
             if copy_session.is_some() {
                 return Err(RuntimeError::RuntimeRestarted);
             }
-            if copy_address::has_remote_path_argument(&params) && !foreign_nav {
-                return Err(RuntimeError::CapabilityUnavailable);
-            }
+            let params = if let Some(admission) = &navigation {
+                admission.embedded_params(&operation, &params)?
+            } else {
+                if copy_address::has_remote_path_argument(&params) {
+                    return Err(RuntimeError::CapabilityUnavailable);
+                }
+                params
+            };
             let embedded = app.state::<identity::EmbeddedHost>();
             let host = embedded.get().await?;
+            if let Some(admission) = &navigation {
+                admission.require_current()?;
+            }
             let connection = host.embedded_connection();
             let work = host.embedded_version_work(
                 &crate::git::delivery::runtime(app),

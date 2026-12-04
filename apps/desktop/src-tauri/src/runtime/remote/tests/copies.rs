@@ -32,6 +32,7 @@ struct ServedCopy {
     structure_caps: AtomicBool,
     storage_caps: AtomicBool,
     navigation_caps: AtomicBool,
+    admitted_navigation_fixture: Mutex<Option<String>>,
     routine_caps: AtomicBool,
     created: Mutex<Option<(Value, Value)>>,
     pending_terminal_created: Mutex<Option<(Value, Value)>>,
@@ -73,6 +74,7 @@ impl ServedCopy {
             structure_caps: AtomicBool::new(false),
             storage_caps: AtomicBool::new(false),
             navigation_caps: AtomicBool::new(false),
+            admitted_navigation_fixture: Mutex::new(None),
             routine_caps: AtomicBool::new(false),
             created: Mutex::new(None),
             pending_terminal_created: Mutex::new(None),
@@ -459,23 +461,47 @@ impl ServedCopy {
                     assert!(params.get("projectPath").is_none());
                     if let Some(item) = params.get("item") {
                         match item["key"]["kind"].as_str().unwrap() {
-                            "session" => assert_eq!(item["key"]["sessionId"], "fixture:acp:same"),
+                            "session" => {
+                                let id = item["key"]["sessionId"].as_str().unwrap();
+                                if id != "fixture:acp:same" {
+                                    assert_eq!(
+                                        self.admitted_navigation_fixture.lock().unwrap().as_deref(),
+                                        Some(id)
+                                    );
+                                }
+                            }
                             "contextItem" => assert_eq!(item["key"]["itemId"], "context-same"),
                             _ => assert_eq!(item["key"]["spaceId"], "same/child:space"),
                         }
                     }
                     if let Some(keys) = params.get("keys") {
-                        assert_eq!(keys[0]["launchId"], "same-launch");
+                        if keys[0]["kind"] == "session" {
+                            assert_eq!(
+                                self.admitted_navigation_fixture.lock().unwrap().as_deref(),
+                                keys[0]["sessionId"].as_str()
+                            );
+                            assert!(self.admitted_navigation_fixture.lock().unwrap().is_some());
+                        } else {
+                            assert_eq!(keys[0]["launchId"], "same-launch");
+                        }
                     }
                     if let Some(before) = params.get("before").filter(|v| !v.is_null()) {
                         assert_eq!(before["launchId"], "same-launch");
                     }
-                    json!({"pinned":[
+                    let mut result = json!({"pinned":[
                         {"key":{"kind":"page","spaceId":"same/child:space","path":"Plan.md"},"title":self.tree,"available":true,"openPath":"Plan.md"},
                         {"key":{"kind":"session","sessionId":"fixture:acp:same"},"title":"Same"},
                         {"key":{"kind":"contextItem","spaceId":"same/child:space","itemId":"context-same"},"title":"Context"}
                     ],"kept":[{"key":{"kind":"sessionLaunch","launchId":"same-launch"},"title":"Launch",
-                        "routine":{"spaceId":"same/child:space","ownerKind":"space","ownerPath":".","routineId":"daily"}}]})
+                        "routine":{"spaceId":"same/child:space","ownerKind":"space","ownerPath":".","routineId":"daily"}}]});
+                    if let Some(item) = params.get("item")
+                        && item["key"]["sessionId"].as_str().is_some_and(|id| {
+                            self.admitted_navigation_fixture.lock().unwrap().as_deref() == Some(id)
+                        })
+                    {
+                        result["pinned"].as_array_mut().unwrap().push(item.clone());
+                    }
+                    result
                 }
                 "routines_list" | "routines_refresh" | "routines_create" | "routines_update"
                 | "routines_delete" => {
@@ -2406,6 +2432,191 @@ async fn participant_navigation_and_query_keys_follow_the_issued_copy() {
     .await;
     assert_eq!(other_query["state"]["sort"][0]["field"], "right");
     assert!(right_route.call("personal_view_write",json!({"projectPath":right_key,"space":left_child,"collectionPath":"","viewName":"Cards","state":null}),None).await.is_err());
+    right_route.close();
+}
+
+#[tokio::test]
+async fn linked_navigation_admission_transports_only_the_exact_inert_reference() {
+    use crate::runtime::remote::linked_sessions::admit_navigation_fixture;
+    use crate::ssh::catalog::{MachineCatalog, copies::SessionSnapshot};
+    use svode_core::runtime::identity::MachineIdentity;
+    use svode_runtime::agent_sessions::CatalogOwner;
+    use svode_runtime::identity::RuntimeHost;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let catalog = Arc::new(MachineCatalog::new(dir.path()));
+    let left = ServedCopy::new(&dir.path().join("left"), "left", "left");
+    let right = ServedCopy::new(&dir.path().join("right"), "right", "right");
+    let info = |copy: &ServedCopy| -> SpaceInfo {
+        serde_json::from_value(json!({
+            "id":copy.address.project_id,"name":copy.tree,"icon":"","description":"",
+            "path":copy.root,"hasSpaces":false,"lastOpened":null,"status":"ready"
+        }))
+        .unwrap()
+    };
+    for copy in [&left, &right] {
+        copy.agent_caps.store(true, Ordering::Relaxed);
+        copy.navigation_caps.store(true, Ordering::Relaxed);
+        catalog
+            .save_machine(
+                MachineIdentity {
+                    id: copy.address.machine_id,
+                    name: copy.tree.into(),
+                },
+                "fixture".into(),
+            )
+            .unwrap();
+        catalog
+            .save_project(copy.address.clone(), info(copy))
+            .unwrap();
+    }
+    let routes = RemoteRoutes::default();
+    let left_key = routes.prepare_copy(left.address.clone(), left.connector());
+    let right_key = routes.prepare_copy(right.address.clone(), right.connector());
+    let left_route = choose(&routes, &left_key).await;
+    let list = call(
+        &left_route,
+        "agent_sessions_list",
+        json!({"projectPath":left_key}),
+    )
+    .await;
+    let owner: CatalogOwner = serde_json::from_value(list["owner"].clone()).unwrap();
+    let foreign = list["sessions"][0]["id"].as_str().unwrap().to_owned();
+    let pin = json!({"projectPath":right_key,"item":{"key":{"kind":"session","sessionId":foreign},"title":"Other machine"}});
+    let right_route = choose(&routes, &right_key).await;
+    let admit = |operation, request: &Value| {
+        admit_navigation_fixture(
+            catalog.clone(),
+            host.clone(),
+            right.address.clone(),
+            operation,
+            request,
+        )
+    };
+    assert!(admit("navigation_pin", &pin).is_err());
+    assert!(matches!(
+        right_route.call("navigation_pin", pin.clone(), None).await,
+        Err(RuntimeError::AddressDenied)
+    ));
+
+    let link = || {
+        catalog
+            .save_linked_project(
+                &host,
+                right.address.clone(),
+                left.address.clone(),
+                info(&left),
+                || Ok(()),
+            )
+            .unwrap()
+            .groups
+            .remove(0)
+    };
+    let store = |group: &crate::ssh::catalog::copies::CopyGroupView| {
+        catalog
+            .save_session_snapshot(
+                &host,
+                group.id,
+                &right.address,
+                SessionSnapshot {
+                    address: left.address.clone(),
+                    owner,
+                    result: list.clone(),
+                },
+                group.admission(&right.address),
+                group.admission(&left.address),
+            )
+            .unwrap();
+    };
+    let group = link();
+    assert!(
+        admit("navigation_pin", &pin).is_err(),
+        "membership alone does not prove the source owner"
+    );
+    store(&group);
+    let permit = admit("navigation_pin", &pin).unwrap();
+    *right.admitted_navigation_fixture.lock().unwrap() = Some(foreign.clone());
+    let result = right_route
+        .call_navigation("navigation_pin", pin.clone(), &permit)
+        .await
+        .unwrap();
+    assert!(
+        result["pinned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["key"]["sessionId"] == foreign)
+    );
+    assert!(matches!(
+        right_route
+            .call_navigation("navigation_keep", pin.clone(), &permit)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(
+        left_route
+            .call_navigation("navigation_pin", pin.clone(), &permit)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let mut changed = pin.clone();
+    changed["item"]["key"]["sessionId"] = json!(related_key(
+        &left.address,
+        &format!("catalog-session:{}", uuid::Uuid::new_v4()),
+        "fixture:acp:same"
+    ));
+    assert!(admit("navigation_pin", &changed).is_err());
+    assert!(matches!(
+        right_route
+            .call_navigation("navigation_pin", changed, &permit)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let mut different_id = pin.clone();
+    different_id["item"]["key"]["sessionId"] = json!(related_key(
+        &left.address,
+        &format!("catalog-session:{}", owner.participant_id),
+        "different"
+    ));
+    assert!(matches!(
+        right_route
+            .call_navigation("navigation_pin", different_id, &permit)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+
+    catalog.remove_project(&left.address).unwrap();
+    assert!(matches!(
+        right_route
+            .call_navigation("navigation_pin", pin.clone(), &permit)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(admit("navigation_pin", &pin).is_err());
+    let remove = json!({"projectPath":right_key,"keys":[pin["item"]["key"]]});
+    let removal = admit("navigation_unpin", &remove).unwrap();
+    right_route
+        .call_navigation("navigation_unpin", remove, &removal)
+        .await
+        .unwrap();
+    let relinked = link();
+    store(&relinked);
+    assert_ne!(
+        group.admission(&left.address),
+        relinked.admission(&left.address)
+    );
+    assert!(matches!(
+        right_route
+            .call_navigation("navigation_pin", pin.clone(), &permit)
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let admitted = admit("navigation_pin", &pin).unwrap();
+    right_route
+        .call_navigation("navigation_pin", pin, &admitted)
+        .await
+        .unwrap();
     right_route.close();
 }
 

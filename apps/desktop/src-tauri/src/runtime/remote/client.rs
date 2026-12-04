@@ -1114,6 +1114,28 @@ impl RemoteProject {
         params: Value,
         stream: Option<Stream>,
     ) -> Result<Value, RuntimeError> {
+        self.call_inner(operation, params, stream, None).await
+    }
+
+    /// Only the Desktop association owner may admit an inert foreign key.
+    pub(in crate::runtime) async fn call_navigation(
+        self: &Arc<Self>,
+        operation: &str,
+        params: Value,
+        admission: &super::linked_sessions::NavigationAdmission,
+    ) -> Result<Value, RuntimeError> {
+        admission.require_request(&self.address, operation, &params)?;
+        self.call_inner(operation, params, None, Some(admission))
+            .await
+    }
+
+    async fn call_inner(
+        self: &Arc<Self>,
+        operation: &str,
+        params: Value,
+        stream: Option<Stream>,
+        navigation: Option<&super::linked_sessions::NavigationAdmission>,
+    ) -> Result<Value, RuntimeError> {
         if operation == "git_close_version_groups" {
             let paths = params["spacePaths"]
                 .as_array()
@@ -1135,7 +1157,7 @@ impl RemoteProject {
                 _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
                 result = async {
                     for target in targets {
-                        self.dispatch(operation, declaration, target, &mut original.clone(), None).await?;
+                        self.dispatch(operation, declaration, target, &mut original.clone(), None, None).await?;
                     }
                     Ok(Value::Null)
                 } => result,
@@ -1166,7 +1188,7 @@ impl RemoteProject {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-            result = self.dispatch(operation, declaration, target, &mut params, stream) => result.map_err(|mut error| {
+            result = self.dispatch(operation, declaration, target, &mut params, stream, navigation) => result.map_err(|mut error| {
                 if self.is_external() && let RuntimeError::Operation { code, evidence } = &mut error
                     && code == "variables_problem"
                 {
@@ -1188,6 +1210,7 @@ impl RemoteProject {
         target: RequestAddress,
         params: &mut Map<String, Value>,
         stream: Option<Stream>,
+        navigation: Option<&super::linked_sessions::NavigationAdmission>,
     ) -> Result<Value, RuntimeError> {
         if declaration.channel_stream {
             if declaration.capability == Capability::Git {
@@ -1283,7 +1306,12 @@ impl RemoteProject {
             self.un_scope_agent_call(&client, operation, params)?;
         }
         if declaration.capability == Capability::Navigation {
-            self.un_scope_navigation_call(&client, params)?;
+            if let Some(admission) = navigation {
+                // The channel may have joined asynchronously. Recheck the
+                // exact association before the newly admitted write.
+                admission.require_current()?;
+            }
+            self.un_scope_navigation_call(&client, operation, params, navigation)?;
         }
         self.un_scope_storage_call(operation, params, declaration.capability)?;
         if declaration.capability == Capability::Git {

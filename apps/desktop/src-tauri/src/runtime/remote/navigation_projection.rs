@@ -1,6 +1,6 @@
 //! Navigation keys are portable inside the selected source project, and
 //! copy/participant-scoped in the Desktop. No host disk path is projected.
-use super::RemoteProject;
+use super::{RemoteProject, linked_sessions::NavigationAdmission};
 use crate::runtime::copy_address::{navigation_session_ref, related_key, space_key};
 use serde_json::{Map, Value, json};
 use svode_runtime::{RuntimeError, channel::ChannelClient};
@@ -9,9 +9,13 @@ impl RemoteProject {
     fn un_scope_navigation_key(
         &self,
         client: &ChannelClient,
+        operation: &str,
         key: &mut Value,
+        admission: Option<&NavigationAdmission>,
     ) -> Result<(), RuntimeError> {
-        if let Some(space) = key.get_mut("spaceId") {
+        if self.is_external()
+            && let Some(space) = key.get_mut("spaceId")
+        {
             self.un_scope_space_id(space)?;
         }
         match key["kind"].as_str() {
@@ -21,19 +25,31 @@ impl RemoteProject {
                 } else {
                     ("session-launch", "launchId")
                 };
-                // Foreign references are validated by the Desktop association
-                // owner before dispatch, then stored as inert metadata.
-                if key[field]
-                    .as_str()
-                    .and_then(|id| navigation_session_ref(id, kind))
-                    .is_some_and(|(address, _)| address != self.address)
-                {
-                    Ok(())
-                } else {
+                // Ordinary local-service keys stay raw. Any qualified
+                // foreign reference needs an exact, private admission.
+                let id = key[field].as_str().ok_or(RuntimeError::AddressDenied)?;
+                if let Some((address, _)) = navigation_session_ref(id, kind) {
+                    if address != self.address {
+                        return if admission.is_some_and(|permit| {
+                            permit.permits_reference(&self.address, operation, kind, id)
+                        }) {
+                            Ok(())
+                        } else {
+                            Err(RuntimeError::AddressDenied)
+                        };
+                    }
+                    // Same-source qualified identity still checks the
+                    // authenticated participant; local wire stays raw.
                     self.un_scope_agent_id(self.agent_owner(client), kind, &mut key[field])
+                } else if self.is_external() || crate::runtime::copy_address::is_remote_key(id) {
+                    Err(RuntimeError::AddressDenied)
+                } else {
+                    Ok(())
                 }
             }
-            Some("contextItem") => self.un_scope_related(&mut key["itemId"], "context-item"),
+            Some("contextItem") if self.is_external() => {
+                self.un_scope_related(&mut key["itemId"], "context-item")
+            }
             _ => Ok(()),
         }
     }
@@ -41,25 +57,26 @@ impl RemoteProject {
     pub(super) fn un_scope_navigation_call(
         &self,
         client: &ChannelClient,
+        operation: &str,
         params: &mut Map<String, Value>,
+        admission: Option<&NavigationAdmission>,
     ) -> Result<(), RuntimeError> {
-        if !self.is_external() {
-            return Ok(());
-        }
         if let Some(item) = params.get_mut("item") {
-            self.un_scope_navigation_key(client, &mut item["key"])?;
-            if let Some(routine) = item.get_mut("routine").filter(|r| !r.is_null()) {
+            self.un_scope_navigation_key(client, operation, &mut item["key"], admission)?;
+            if self.is_external()
+                && let Some(routine) = item.get_mut("routine").filter(|r| !r.is_null())
+            {
                 if let Some(space) = routine.get_mut("spaceId") {
                     self.un_scope_space_id(space)?;
                 }
             }
         }
         if let Some(before) = params.get_mut("before").filter(|before| !before.is_null()) {
-            self.un_scope_navigation_key(client, before)?;
+            self.un_scope_navigation_key(client, operation, before, admission)?;
         }
         if let Some(keys) = params.get_mut("keys").and_then(Value::as_array_mut) {
             for key in keys {
-                self.un_scope_navigation_key(client, key)?;
+                self.un_scope_navigation_key(client, operation, key, admission)?;
             }
         }
         Ok(())
