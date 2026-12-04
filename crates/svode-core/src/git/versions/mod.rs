@@ -245,7 +245,7 @@ pub async fn commit_single(
     paths: &[String],
     language: MessageLanguage,
 ) -> Result<bool, GitError> {
-    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
+    super::version_context::admit_version_paths(repo, paths).await?;
     let Some(prepared) = prepare(cli, repo, paths).await? else {
         return Ok(false);
     };
@@ -272,7 +272,7 @@ pub(crate) async fn commit_exact(
     paths: &[String],
     message: &str,
 ) -> Result<bool, GitError> {
-    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
+    super::version_context::admit_version_paths(repo, paths).await?;
     let Some(prepared) = prepare(cli, repo, paths).await? else {
         return Ok(false);
     };

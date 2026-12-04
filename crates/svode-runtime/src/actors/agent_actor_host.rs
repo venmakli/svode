@@ -241,10 +241,15 @@ impl<T: ActorHost + Sync> AgentActorOperations for T {
         } else {
             None
         };
-        access_state
-            .require_mutation(&cli, &repository, &self.access_store_path()?)
-            .await
-            .map_err(|error| crate::git::access::mutation_error(error, &repository))?;
+        // Saving is a close of the accepted catalog work. The exact save
+        // owner selects its retained authority, not this caller's identity.
+        svode_core::git::version_context::VersionWork::unscoped(access_state.require_mutation(
+            &cli,
+            &repository,
+            &self.access_store_path()?,
+        ))
+        .await
+        .map_err(|error| crate::git::access::mutation_error(error, &repository))?;
         let catalog_fingerprint = match read_catalog(&owner) {
             Ok((_, fingerprint)) => fingerprint,
             Err(error) => {
@@ -332,10 +337,27 @@ impl<T: ActorHost + Sync> AgentActorOperations for T {
         let lock = git_state.get_lock(&repository).await;
         let _guard = lock.lock().await;
 
-        access_state
-            .require_mutation(&cli, &repository, &self.access_store_path()?)
+        let catalog_target = catalog_relative_path(&repository, &owner)?;
+        let store = self.access_store_path()?;
+        if matches!(&mutation, AgentActorMutationInput::SetMode { .. }) {
+            // Local mode never writes the portable catalog.
+            svode_core::git::version_context::VersionWork::unscoped(access_state.require_mutation(
+                &cli,
+                &repository,
+                &store,
+            ))
             .await
-            .map_err(|error| crate::git::access::mutation_error(error, &repository))?;
+        } else {
+            svode_core::git::version_context::admit_version_paths(
+                &repository,
+                std::slice::from_ref(&catalog_target),
+            )
+            .await?;
+            access_state
+                .require_mutation(&cli, &repository, &store)
+                .await
+        }
+        .map_err(|error| crate::git::access::mutation_error(error, &repository))?;
         // A readable root catalog is part of the effective child domain. Reject a
         // new collision before any local/portable write; an unreadable root stays
         // diagnostic-only and must not block a child owner mutation.
@@ -388,7 +410,6 @@ impl<T: ActorHost + Sync> AgentActorOperations for T {
             }
             mutation => mutation,
         };
-        let catalog_target = catalog_relative_path(&repository, &owner)?;
         let plan = autocommit
             .plan_guarded_system_exact_path(&cli, &repository, &catalog_target)
             .await?;

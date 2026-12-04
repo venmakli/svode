@@ -353,10 +353,10 @@ pub async fn commit_exact_path_receipt(
     path: &str,
     message: &str,
 ) -> Result<Option<ExactPathCommitReceipt>, GitError> {
-    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
-    super::branch::prepare_existing(cli, repo).await?;
     let path = normalize_git_path(path)?;
     reject_local_variable_path(&path)?;
+    super::version_context::admit_version_paths(repo, std::slice::from_ref(&path)).await?;
+    super::branch::prepare_existing(cli, repo).await?;
     let literal = format!(":(literal){path}");
     let paths = std::slice::from_ref(&path);
     if !super::published_pointer::backward(cli, repo, paths)

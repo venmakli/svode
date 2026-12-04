@@ -596,6 +596,20 @@ pub async fn admit_repositories(
     Ok(())
 }
 
+/// Admit the owner's complete set of paths in an already resolved repository.
+/// Unlike resolving each path as a filesystem target, this also keeps Gitlink
+/// paths in the parent repository for pointer writers.
+pub async fn admit_version_paths(repository: &Path, paths: &[String]) -> Result<(), GitError> {
+    if let Some(work) = VersionWork::current() {
+        let normalized = paths
+            .iter()
+            .map(|path| super::path::normalize_repo_relative(path, super::path::RootMode::Allow))
+            .collect::<Result<Vec<_>, _>>()?;
+        work.admit_repository_paths(repository, &normalized).await?;
+    }
+    Ok(())
+}
+
 pub async fn admit_mutation_paths(paths: &[PathBuf]) -> Result<(), GitError> {
     if let Some(work) = VersionWork::current() {
         work.admit_paths(paths).await?;
@@ -1152,6 +1166,273 @@ mod tests {
         assert_eq!(
             path_author(&cli, root, "z.md").await,
             "test@example.test|test@example.test"
+        );
+        assert!(runtime.pending().peek_under(root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_mailmap_identity_rename_does_not_claim_independent_exact_writers() {
+        use crate::git::access::RepositoryAccessState;
+        use crate::git::autocommit::ExactPathPersistenceOutcome;
+
+        let cli = cli();
+        let runtime = Arc::new(GitRuntime::with_cli(cli.clone()));
+        let project = repo(&cli, true).await;
+        let root = project.path();
+        let store = tempfile::tempdir().unwrap();
+        let store_path = store.path().join("access.json");
+        let access = RepositoryAccessState::new();
+        let autocommit = AutocommitService::new(runtime.clone(), Arc::new(TestHost::default()));
+        crate::git::policy::write_user_policy(
+            root,
+            &crate::git::policy::GitUserPolicy {
+                auto_commit_system: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        configure(&cli, root, "Old host", "old@example.test").await;
+        let old = runtime.version_work(AuthorSource::GitConfig);
+        old.scope(async {
+            // The actor owner plans this exact path, then authorizes access
+            // and changes current Git identity plus the portable mailmap.
+            let plan = autocommit
+                .plan_guarded_system_exact_path(&cli, root, ".mailmap")
+                .await
+                .unwrap();
+            access
+                .require_mutation(&cli, root, &store_path)
+                .await
+                .unwrap();
+            configure(&cli, root, "New host", "new@example.test").await;
+            write(
+                root,
+                ".mailmap",
+                "New host <new@example.test> Old host <old@example.test>\n",
+            );
+            assert!(matches!(
+                autocommit
+                    .finish_guarded_exact_path_commit(
+                        &cli,
+                        root,
+                        root,
+                        ".mailmap",
+                        "Rename contributor",
+                        plan,
+                        true,
+                    )
+                    .await,
+                ExactPathPersistenceOutcome::Pending { .. }
+            ));
+        })
+        .await;
+        drop(old);
+
+        let catalog = ".svode/agent-actors.json";
+        let next = runtime.version_work(AuthorSource::GitConfig);
+        next.scope(async {
+            let plan = autocommit
+                .plan_guarded_system_exact_path(&cli, root, catalog)
+                .await
+                .unwrap();
+            access
+                .require_mutation(&cli, root, &store_path)
+                .await
+                .unwrap();
+            write(root, catalog, "{\"actors\":[]}\n");
+            assert!(matches!(
+                autocommit
+                    .finish_guarded_exact_path_commit(
+                        &cli,
+                        root,
+                        root,
+                        catalog,
+                        "Agent Actors",
+                        plan,
+                        true,
+                    )
+                    .await,
+                ExactPathPersistenceOutcome::Pending { .. }
+            ));
+        })
+        .await;
+        drop(next);
+
+        let routine = ".routines/Daily.md";
+        let routine_work = runtime.version_work(AuthorSource::GitConfig);
+        registered_edit(&runtime, &routine_work, root, routine, "Routine body").await;
+        drop(routine_work);
+
+        // Other system companions share the mailmap's conservative group.
+        let rejected = runtime.version_work(AuthorSource::GitConfig);
+        rejected
+            .scope(async {
+                assert!(matches!(
+                    autocommit
+                        .plan_guarded_system_exact_path(&cli, root, ".gitignore")
+                        .await,
+                    Err(GitError::VersionAuthorConflict)
+                ));
+            })
+            .await;
+        drop(rejected);
+
+        let closing = runtime.version_work(AuthorSource::GitConfig);
+        closing
+            .scope(async {
+                assert_eq!(
+                    autocommit
+                        .commit_exact_path_manual(&cli, root, root, catalog, "Save catalog")
+                        .await,
+                    ExactPathPersistenceOutcome::Committed
+                );
+                assert_eq!(
+                    path_author(&cli, root, catalog).await,
+                    "new@example.test|new@example.test"
+                );
+                assert_eq!(
+                    autocommit
+                        .commit_exact_path_manual(&cli, root, root, ".mailmap", "Save mailmap")
+                        .await,
+                    ExactPathPersistenceOutcome::Committed
+                );
+                assert_eq!(
+                    path_author(&cli, root, ".mailmap").await,
+                    "old@example.test|old@example.test"
+                );
+                assert_eq!(
+                    autocommit
+                        .commit_exact_path_manual(&cli, root, root, routine, "Save Routine")
+                        .await,
+                    ExactPathPersistenceOutcome::Committed
+                );
+                assert_eq!(
+                    path_author(&cli, root, routine).await,
+                    "new@example.test|new@example.test"
+                );
+            })
+            .await;
+        assert!(runtime.pending().peek_under(root).is_empty());
+        assert_eq!(
+            git(&cli, root, &["config", "--local", "user.email"])
+                .await
+                .trim(),
+            "new@example.test"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_exact_child_save_retains_accepted_author_for_deferred_pointer() {
+        use crate::git::autocommit::ExactPathPersistenceOutcome;
+
+        let cli = cli();
+        let runtime = Arc::new(GitRuntime::with_cli(cli.clone()));
+        let project = repo(&cli, true).await;
+        let source = repo(&cli, true).await;
+        let root = project.path();
+        git(
+            &cli,
+            root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                source.path().to_str().unwrap(),
+                "child",
+            ],
+        )
+        .await;
+        git(&cli, root, &["commit", "-m", "Register child"]).await;
+        let child = root.join("child");
+        configure(&cli, &child, "Child host", "child-host@example.test").await;
+        crate::git::policy::write_user_policy(
+            &child,
+            &crate::git::policy::GitUserPolicy {
+                auto_commit_system: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let autocommit = AutocommitService::new(runtime.clone(), Arc::new(TestHost::default()));
+        let original = runtime.version_work(profile("Original", "original@example.test"));
+        original
+            .scope(async {
+                let plan = autocommit
+                    .plan_guarded_system_exact_path(&cli, &child, ".mailmap")
+                    .await
+                    .unwrap();
+                write(
+                    &child,
+                    ".mailmap",
+                    "Contributor <contributor@example.test>\n",
+                );
+                assert!(matches!(
+                    autocommit
+                        .finish_guarded_exact_path_commit(
+                            &cli,
+                            &child,
+                            &child,
+                            ".mailmap",
+                            "Contributor",
+                            plan,
+                            true,
+                        )
+                        .await,
+                    ExactPathPersistenceOutcome::Pending { .. }
+                ));
+            })
+            .await;
+        drop(original);
+
+        let newer = runtime.version_work(profile("Newer", "newer@example.test"));
+        newer
+            .scope(async {
+                assert_eq!(
+                    autocommit
+                        .commit_exact_path_manual(&cli, &child, &child, ".mailmap", "Save child")
+                        .await,
+                    ExactPathPersistenceOutcome::Committed
+                );
+            })
+            .await;
+        drop(newer);
+        assert_eq!(
+            path_author(&cli, &child, ".mailmap").await,
+            "original@example.test|runtime@svode.invalid"
+        );
+        let pending = runtime.pending().peek_under(root);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].paths,
+            vec![root.canonicalize().unwrap().join("child")]
+        );
+        assert!(pending[0].work.is_some());
+        drop(pending);
+
+        write(root, "unrelated.md", "staged, not selected");
+        git(&cli, root, &["add", "--", "unrelated.md"]).await;
+        let closing = runtime.version_work(profile("Another", "another@example.test"));
+        closing
+            .scope(async {
+                assert_eq!(
+                    autocommit
+                        .commit_exact_path_manual(&cli, &child, root, "child", "Save pointer")
+                        .await,
+                    ExactPathPersistenceOutcome::Committed
+                );
+            })
+            .await;
+        assert_eq!(
+            author(&cli, root).await,
+            "Original|original@example.test|Svode|runtime@svode.invalid"
+        );
+        assert_eq!(
+            git(&cli, root, &["diff", "--cached", "--name-only"])
+                .await
+                .trim(),
+            "unrelated.md"
         );
         assert!(runtime.pending().peek_under(root).is_empty());
     }

@@ -311,17 +311,31 @@ impl AutocommitService {
         plan: GuardedExactPathPlan,
         target_matches_expected: bool,
     ) -> ExactPathPersistenceOutcome {
+        let parent = if plan == GuardedExactPathPlan::Eligible && target_matches_expected {
+            match exact_commit_parent(cli, repo).await {
+                Ok(parent) => parent,
+                Err(error) => {
+                    self.runtime
+                        .record_pending_system(space_path, repo, &[path.to_owned()]);
+                    return ExactPathPersistenceOutcome::Failed {
+                        message: error.to_string(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
         super::local_repair::repair_locked_best_effort(self.host.as_ref(), cli, repo).await;
         let outcome =
             finish_guarded_exact_path(cli, repo, path, message, plan, target_matches_expected)
                 .await;
         if outcome == ExactPathPersistenceOutcome::Committed {
-            self.host.publish_commit(space_path, repo);
-            schedule_auto_sync(self.host.as_ref(), repo);
+            self.publish_exact_commit(space_path, repo, parent);
         } else if target_matches_expected && outcome != ExactPathPersistenceOutcome::Clean {
             self.runtime
                 .record_pending_system(space_path, repo, &[path.to_owned()]);
         }
+        self.settle_exact_clean(cli, repo, &outcome).await;
         outcome
     }
 
@@ -348,6 +362,16 @@ impl AutocommitService {
             Some(work) => work.scope(commit).await,
             None => commit.await,
         };
+        self.settle_exact_clean(cli, repo, &outcome).await;
+        outcome
+    }
+
+    async fn settle_exact_clean(
+        &self,
+        cli: &GitCli,
+        repo: &Path,
+        outcome: &ExactPathPersistenceOutcome,
+    ) {
         let before = self.pending.watermark();
         if matches!(
             outcome,
@@ -364,7 +388,6 @@ impl AutocommitService {
                 before,
             );
         }
-        outcome
     }
 
     async fn commit_exact_path_with_effects(
@@ -375,13 +398,31 @@ impl AutocommitService {
         path: &str,
         message: &str,
     ) -> ExactPathPersistenceOutcome {
+        let parent = match exact_commit_parent(cli, repo).await {
+            Ok(parent) => parent,
+            Err(error) => {
+                return ExactPathPersistenceOutcome::Failed {
+                    message: error.to_string(),
+                };
+            }
+        };
         super::local_repair::repair_locked_best_effort(self.host.as_ref(), cli, repo).await;
         let outcome = exact_path_outcome(cli, repo, path, message).await;
         if outcome == ExactPathPersistenceOutcome::Committed {
-            self.host.publish_commit(space_path, repo);
-            schedule_auto_sync(self.host.as_ref(), repo);
+            self.publish_exact_commit(space_path, repo, parent);
         }
         outcome
+    }
+
+    fn publish_exact_commit(&self, space: &Path, repo: &Path, parent: Option<(PathBuf, String)>) {
+        // Transfer authority to the derived Gitlink before the child's clean
+        // registration is retired, even when the root follow-up is deferred.
+        if let Some((parent, path)) = parent {
+            self.runtime
+                .record_pending_system(&parent, &parent, &[path]);
+        }
+        self.host.publish_commit(space, repo);
+        schedule_auto_sync(self.host.as_ref(), repo);
     }
 
     /// Persist a structural deletion's own paths, not the entire dirty
@@ -561,15 +602,30 @@ impl AutocommitService {
     }
 }
 
+async fn exact_commit_parent(
+    cli: &GitCli,
+    repo: &Path,
+) -> Result<Option<(PathBuf, String)>, GitError> {
+    if super::version_context::VersionWork::current().is_none() {
+        return Ok(None);
+    }
+    let repo = super::access::local_repository_root(repo)?;
+    let Some(parent) = super::branch::parent(cli, &repo).await? else {
+        return Ok(None);
+    };
+    let path = super::path::repo_relative_from_base(&parent, &repo, super::path::RootMode::Reject)?;
+    Ok(Some((parent, path)))
+}
+
 pub async fn plan_guarded_system_exact_path(
     cli: &GitCli,
     repo: &Path,
     path: &str,
 ) -> Result<GuardedExactPathPlan, GitError> {
+    super::version_context::admit_version_paths(repo, &[path.to_owned()]).await?;
     if !background_commit_allowed(repo, CommitIntent::SystemConfig) {
         return Ok(classify_guarded_exact_path_preflight(false, false, false));
     }
-    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     if ops::exact_path_has_changes(cli, repo, path).await? {
         return Ok(classify_guarded_exact_path_preflight(true, true, false));
     }
@@ -585,10 +641,10 @@ pub async fn plan_guarded_structural_exact_path(
     path: &str,
     allow_registered_unborn_submodule: bool,
 ) -> Result<GuardedExactPathPlan, GitError> {
+    super::version_context::admit_version_paths(repo, &[path.to_owned()]).await?;
     if !background_commit_allowed(repo, CommitIntent::StructuralLifecycle) {
         return Ok(classify_guarded_exact_path_preflight(false, false, false));
     }
-    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     let mut target_dirty = ops::exact_path_has_changes(cli, repo, path).await?;
     if target_dirty
         && allow_registered_unborn_submodule

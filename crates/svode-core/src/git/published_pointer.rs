@@ -118,10 +118,10 @@ pub async fn commit(
     child: &Path,
     published: &str,
 ) -> Result<bool, GitError> {
-    super::version_context::admit_repositories([root.to_path_buf()]).await?;
-    super::branch::ensure_no_operation(cli, root).await?;
     let path =
         crate::git::path::repo_relative_from_base(root, child, crate::git::path::RootMode::Reject)?;
+    super::version_context::admit_version_paths(root, std::slice::from_ref(&path)).await?;
+    super::branch::ensure_no_operation(cli, root).await?;
     let old_head = super::ops::repository_head_oid(cli, root).await?;
     if super::ops::repository_head_oid(cli, child).await? != published {
         return Err(GitError::PublicationBlocked {

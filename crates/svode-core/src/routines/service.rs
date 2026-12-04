@@ -808,6 +808,9 @@ pub async fn create_managed<H: RoutineMutationHost>(
     let _guard = lock.lock().await;
     let _write_guard = source_write_guard(&repository, &owner).await?;
     let owner = revalidate_owner(host, &owner, &repository).await?;
+    crate::git::version_context::admit_mutation_paths(&[owner.routines_dir()])
+        .await
+        .map_err(RoutineServiceError::from)?;
     host.authorize_mutation(&repository).await?;
 
     let current = discover_owner(&owner).await?;
@@ -830,6 +833,7 @@ pub async fn create_managed<H: RoutineMutationHost>(
         .await
         .map_err(blocking_task_error)??;
     let changed_path = definition_path(&owner, &filename);
+    retain_definition_work(context, &owner, std::slice::from_ref(&changed_path));
     let (snapshot, mut warnings) = projection_after_write(
         context.routine_stores,
         context.index_state,
@@ -903,7 +907,8 @@ pub async fn update_managed<H: RoutineMutationHost>(
     let _guard = lock.lock().await;
     let _write_guard = source_write_guard(&repository, &owner).await?;
     let owner = revalidate_owner(host, &owner, &repository).await?;
-    host.authorize_mutation(&repository).await?;
+    crate::git::version_context::VersionWork::unscoped(host.authorize_mutation(&repository))
+        .await?;
 
     let current = discover_owner(&owner).await?;
     let Some(item) = current
@@ -939,6 +944,12 @@ pub async fn update_managed<H: RoutineMutationHost>(
     let (target_filename, filename_projection) =
         update_target_filename(&old_filename, &name, intent.naming);
     let directory = owner.routines_dir();
+    crate::git::version_context::admit_mutation_paths(&[
+        directory.join(&old_filename),
+        directory.join(&target_filename),
+    ])
+    .await
+    .map_err(RoutineServiceError::from)?;
     let write_fingerprint = expected_fingerprint.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         update_definition_file_cas(
@@ -976,6 +987,7 @@ pub async fn update_managed<H: RoutineMutationHost>(
         }
     };
     let current_path = definition_path(&owner, &current_filename);
+    retain_definition_work(context, &owner, &changed_paths);
     let (snapshot, mut warnings) = projection_after_write(
         context.routine_stores,
         context.index_state,
@@ -1093,7 +1105,8 @@ pub async fn delete_managed<H: RoutineMutationHost>(
     let _guard = lock.lock().await;
     let _write_guard = source_write_guard(&repository, &owner).await?;
     let owner = revalidate_owner(host, &owner, &repository).await?;
-    host.authorize_mutation(&repository).await?;
+    crate::git::version_context::VersionWork::unscoped(host.authorize_mutation(&repository))
+        .await?;
 
     let current = discover_owner(&owner).await?;
     let Some(item) = current
@@ -1111,6 +1124,9 @@ pub async fn delete_managed<H: RoutineMutationHost>(
         });
     }
     let path = owner.routines_dir().join(&item.filename);
+    crate::git::version_context::admit_mutation_paths(std::slice::from_ref(&path))
+        .await
+        .map_err(RoutineServiceError::from)?;
     let directory = owner.routines_dir();
     let changed_path = item.path.clone();
     let delete_fingerprint = expected_fingerprint.clone();
@@ -1124,6 +1140,7 @@ pub async fn delete_managed<H: RoutineMutationHost>(
             current_fingerprint,
         });
     }
+    retain_definition_work(context, &owner, std::slice::from_ref(&changed_path));
     let (snapshot, warnings) = projection_after_write(
         context.routine_stores,
         context.index_state,
@@ -1313,6 +1330,25 @@ async fn projection_after_write(
                 .path(changed_path.to_string())],
             ))
         }
+    }
+}
+
+// A managed definition is known content work, not an unattributed watcher
+// change. Register it immediately after source CAS, even if projection fails.
+fn retain_definition_work(
+    context: &RoutineMutationContext<'_>,
+    owner: &ResolvedRoutineOwner,
+    paths: &[String],
+) {
+    if crate::git::version_context::VersionWork::current().is_some() {
+        context.repositories.pending().record(
+            &owner.space_path,
+            None,
+            paths
+                .iter()
+                .map(|path| owner.space_path.join(path))
+                .collect(),
+        );
     }
 }
 
@@ -3398,6 +3434,152 @@ mod tests {
         ));
         assert!(discover_owner(&owner).await.unwrap().routines.is_empty());
         assert_eq!(host.authorized().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn managed_routine_paths_keep_accepted_work_across_create_rename_and_delete() {
+        use crate::git::cli::GitCli;
+        use crate::git::state::GitRuntime;
+        use crate::git::version_context::AuthorSource;
+        use crate::runtime::identity::{ParticipantProfile, ProfileSnapshot};
+        use uuid::Uuid;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let cli = GitCli::detect().unwrap();
+        assert_eq!(cli.exec(&project, &["init"]).await.unwrap().exit_code, 0);
+        write_space_config(&project, "Project", &[]);
+        let collection = project.join("tasks");
+        fs::create_dir_all(&collection).unwrap();
+        fs::write(collection.join("schema.yaml"), "name: Tasks\n").unwrap();
+        let owner = resolve_owner(
+            &project,
+            &project,
+            "root",
+            "tasks",
+            RoutineOwnerInputKind::CollectionDirectory,
+        )
+        .unwrap();
+        let runtime = GitRuntime::with_cli(cli);
+        let routine_stores = RoutineStoreState::new();
+        let index_state = IndexRuntimeState::default();
+        let live_evidence = RoutineLiveEvidence::default();
+        let context = mutation_context(
+            runtime.repository(),
+            &routine_stores,
+            &index_state,
+            &live_evidence,
+        );
+        let host = TestHost::new(&project);
+        let source = |email: &str| {
+            AuthorSource::Participant(ProfileSnapshot {
+                participant_id: Uuid::new_v4(),
+                profile: Some(ParticipantProfile {
+                    name: "Participant".into(),
+                    email: email.into(),
+                }),
+                revision: Uuid::new_v4(),
+            })
+        };
+        let first = runtime.version_work(source("first@example.test"));
+        let created = first
+            .scope(create_managed(
+                owner.clone(),
+                event_definition(false),
+                mutation_intent(
+                    RoutineValidationIntent::CompleteDefinition,
+                    RoutineNamingIntent::MaterializeCanonicalFilename,
+                ),
+                policy_context(RoutineMutationOrigin::User, true),
+                &context,
+                &host,
+            ))
+            .await
+            .unwrap();
+        let ManagedRoutineMutationResult::Applied { routine_id, .. } = created else {
+            panic!("managed Routine creation did not apply");
+        };
+        drop(first);
+        let current = discover_owner(&owner).await.unwrap();
+        let fingerprint = current.routines[0].fingerprint.clone();
+        let pending = runtime.pending().peek_under(&project);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].work.is_some());
+        assert_eq!(
+            pending[0].paths,
+            vec![project.join("tasks/.routines/Keep review state.md")]
+        );
+        drop(pending);
+
+        let wrong = runtime.version_work(source("wrong@example.test"));
+        let mut renamed = event_definition(false);
+        renamed.name = Some("Review state".into());
+        let rename = || {
+            update_managed(
+                owner.clone(),
+                routine_id.clone(),
+                fingerprint.clone(),
+                renamed.clone(),
+                mutation_intent(
+                    RoutineValidationIntent::CompleteDefinition,
+                    RoutineNamingIntent::MaterializeCanonicalFilename,
+                ),
+                policy_context(RoutineMutationOrigin::User, true),
+                &context,
+                &host,
+            )
+        };
+        assert!(matches!(
+            wrong.scope(rename()).await,
+            Err(RoutineServiceError::Git(GitError::VersionAuthorConflict))
+        ));
+        drop(wrong);
+        assert_eq!(
+            discover_owner(&owner).await.unwrap().routines[0].fingerprint,
+            fingerprint
+        );
+
+        let compatible = runtime.version_work(source("first@example.test"));
+        assert!(matches!(
+            compatible.scope(rename()).await.unwrap(),
+            ManagedRoutineMutationResult::Applied { .. }
+        ));
+        drop(compatible);
+        let current = discover_owner(&owner).await.unwrap();
+        let deleter = runtime.version_work(source("first@example.test"));
+        assert!(matches!(
+            deleter
+                .scope(delete_managed(
+                    owner.clone(),
+                    routine_id,
+                    current.routines[0].fingerprint.clone(),
+                    &context,
+                    &host,
+                ))
+                .await
+                .unwrap(),
+            ManagedRoutineMutationResult::Applied { .. }
+        ));
+        drop(deleter);
+        let pending = runtime.pending().peek_under(&project);
+        assert_eq!(pending.len(), 3);
+        assert!(
+            pending
+                .iter()
+                .all(|registration| registration.work.is_some())
+        );
+        assert_eq!(
+            pending[1].paths,
+            vec![
+                project.join("tasks/.routines/Keep review state.md"),
+                project.join("tasks/.routines/Review state.md"),
+            ]
+        );
+        assert_eq!(
+            pending[2].paths,
+            vec![project.join("tasks/.routines/Review state.md")]
+        );
+        assert!(discover_owner(&owner).await.unwrap().routines.is_empty());
     }
 
     #[tokio::test]

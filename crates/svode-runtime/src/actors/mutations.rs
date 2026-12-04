@@ -192,6 +192,8 @@ pub async fn apply(
     let patched = patch_mailmap(&source.raw, &source.document, &plan);
     validate_patched_document(&patched, &plan).map_err(AppError::General)?;
 
+    svode_core::git::version_context::admit_version_paths(&repository, &[MAILMAP_PATH.into()])
+        .await?;
     access_state
         .require_mutation(&cli, &repository, &host.access_store_path()?)
         .await
@@ -358,10 +360,6 @@ async fn finish_guarded_submodule_pointer(
             return ExactPathPersistenceOutcome::Failed { message };
         }
     };
-    if let GuardedExactPathPlan::Pending(reason) = plan {
-        return ExactPathPersistenceOutcome::Pending { reason };
-    }
-
     let expected_head = match ops::repository_head_oid(&cli, repository).await {
         Ok(expected_head) => expected_head,
         Err(error) => {
