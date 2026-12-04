@@ -84,3 +84,5 @@ export {
   type Attachment as ChatAttachment,
   type AttachmentLocation as ChatAttachmentLocation,
 } from "./chat/model/attachments";
+
+export {sessionReference} from "./model/target";

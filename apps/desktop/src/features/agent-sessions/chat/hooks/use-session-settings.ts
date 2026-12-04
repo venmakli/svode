@@ -28,6 +28,7 @@ export function useSessionSettings(session: AgentSessionKeyDto | null) {
   const agent = session?.agent;
   const namespace = session?.namespace;
   const sessionId = session?.sessionId;
+  const lease=session?.lease,projectPath=session?.projectPath;
 
   const change = useCallback(
     async (value: AgentSettingValueDto): Promise<boolean> => {
@@ -35,7 +36,7 @@ export function useSessionSettings(session: AgentSessionKeyDto | null) {
       setRefusal(null);
       setChanging(value.setting);
       try {
-        await setAgentSessionSetting({ agent, namespace, sessionId }, value);
+        await setAgentSessionSetting({ agent, namespace, sessionId,lease,projectPath }, value);
         return true;
       } catch (error) {
         setRefusal(
@@ -49,7 +50,7 @@ export function useSessionSettings(session: AgentSessionKeyDto | null) {
         setChanging(null);
       }
     },
-    [agent, namespace, sessionId],
+    [agent, namespace, sessionId,lease,projectPath],
   );
 
   return {

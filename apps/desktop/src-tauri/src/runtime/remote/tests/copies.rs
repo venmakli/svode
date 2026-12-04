@@ -3024,3 +3024,46 @@ async fn file_export_streams_whole_original_and_retires_while_waiting() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn linked_session_join_with_empty_artifact_map_keeps_exact_copy_and_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(&temp.path().join("a"), "a", "A body");
+    let b = ServedCopy::new(&temp.path().join("b"), "b", "B body");
+    a.agent_caps.store(true, Ordering::Relaxed);
+    b.agent_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let a_key = routes.prepare_copy(a.address.clone(), a.connector());
+    let a_route = choose(&routes, &a_key).await;
+    let b_key = crate::runtime::copy_address::project_key(&b.address);
+    assert!(routes.passive_project_copy(&b_key).is_err());
+    let b_route = routes
+        .joined_session_copy(b.address.clone(), b.connector())
+        .unwrap();
+    let left = call(
+        &a_route,
+        "agent_sessions_list",
+        json!({"projectPath":a_key}),
+    )
+    .await;
+    let right = call(
+        &b_route,
+        "agent_sessions_list",
+        json!({"projectPath":b_key}),
+    )
+    .await;
+    assert_ne!(left["sessions"][0]["id"], right["sessions"][0]["id"]);
+    assert_ne!(left["owner"], right["owner"]);
+    assert!(
+        routes.passive_project_copy(&b_key).is_err(),
+        "session join does not register artifact route"
+    );
+    assert!(b_route.call("agent_runtime_answer",json!({"session":left["sessions"][0]["runtime"]["acpSession"],"interaction":"ask","answer":{"type":"option","optionId":"allow"}}),None).await.is_err());
+    b_route.close();
+    assert!(
+        a_route
+            .call("agent_sessions_list", json!({"projectPath":a_key}), None)
+            .await
+            .is_ok()
+    );
+}

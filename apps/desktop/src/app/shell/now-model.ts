@@ -1,7 +1,7 @@
 import {
   agentSessionForNavigationKey,
   agentSessionNavigationIndex,
-  agentSessionNavigationKey,
+  agentSessionNavigationKey,sessionReference,
   isAgentTurnActive,
   pinnableAgentSessionItem,
   requiresUserAction,
@@ -208,12 +208,12 @@ function sessionOrderRow(
 ): NowOrderRow {
   const keys: NavigationKey[] = [
     agentSessionNavigationKey(session),
-    { kind: "session", sessionId: session.id },
+    { kind: "session", sessionId:sessionReference(session,"catalog-session",session.id) },
     ...(session.aliasIds ?? []).map(
-      (sessionId): NavigationKey => ({ kind: "session", sessionId }),
+      (sessionId): NavigationKey => ({ kind: "session", sessionId:sessionReference(session,"catalog-session",sessionId) }),
     ),
     ...(session.launchId
-      ? [{ kind: "sessionLaunch", launchId: session.launchId } as const]
+      ? [{ kind: "sessionLaunch", launchId:sessionReference(session,"session-launch",session.launchId) } as const]
       : []),
   ];
   const ptyId = session.runtime?.ptyId;

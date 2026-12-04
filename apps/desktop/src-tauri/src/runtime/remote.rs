@@ -44,6 +44,7 @@ pub(crate) mod copy;
 mod git_projection;
 mod git_transfers;
 mod import;
+pub(crate) mod linked_sessions;
 mod navigation_projection;
 pub(super) mod session_attachments;
 mod signals;
@@ -54,6 +55,7 @@ use status::{ConnectionPhase, ConnectionState, ReconnectGate};
 
 #[derive(Default)]
 pub(crate) struct RemoteRoutes {
+    pub(crate) linked: linked_sessions::LinkedSessions,
     windows: Mutex<HashMap<String, Arc<RemoteProject>>>,
     copies: Mutex<HashMap<String, CopySource>>,
     copy_attempts: Mutex<HashMap<String, u64>>,
@@ -66,6 +68,12 @@ pub(crate) struct RemoteRoutes {
 }
 
 impl RemoteRoutes {
+    fn machine_routes(&self) -> Vec<Arc<RemoteProject>> {
+        let mut routes: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
+        routes.extend(self.linked.remotes());
+        routes
+    }
+
     pub(crate) fn machine_phase(&self, machine: uuid::Uuid) -> Option<ConnectionPhase> {
         self.suspended_machines
             .lock()
@@ -75,10 +83,8 @@ impl RemoteRoutes {
     }
 
     pub(crate) fn machine_channel(&self, machine: uuid::Uuid) -> Option<Arc<ChannelClient>> {
-        self.windows
-            .lock()
-            .unwrap()
-            .values()
+        self.machine_routes()
+            .into_iter()
             .filter(|route| {
                 route.is_external()
                     && route.address.machine_id == machine
@@ -97,7 +103,7 @@ impl RemoteRoutes {
     }
 
     pub(crate) fn machine_has_routes(&self, machine: uuid::Uuid) -> bool {
-        self.windows.lock().unwrap().values().any(|route| {
+        self.machine_routes().iter().any(|route| {
             route.address.machine_id == machine
                 && route.is_external()
                 && route.manually_paused.borrow().is_none()
@@ -108,10 +114,8 @@ impl RemoteRoutes {
         let mut suspended = self.suspended_machines.lock().unwrap();
         suspended.remove(&machine);
         for route in self
-            .windows
-            .lock()
-            .unwrap()
-            .values()
+            .machine_routes()
+            .iter()
             .filter(|route| route.is_external() && route.address.machine_id == machine)
         {
             let phase = *route.manually_paused.borrow();
@@ -133,10 +137,8 @@ impl RemoteRoutes {
                 .retain(|_, copy| copy.address.machine_id != machine);
         }
         for route in self
-            .windows
-            .lock()
-            .unwrap()
-            .values()
+            .machine_routes()
+            .iter()
             .filter(|route| route.is_external() && route.address.machine_id == machine)
         {
             route.pause(phase);
@@ -449,6 +451,7 @@ fn remote_open_error(error: RuntimeError) -> AppError {
 
 #[derive(Default)]
 struct Connected {
+    generation: u64,
     client: Option<Arc<ChannelClient>>,
     reconnect: ReconnectGate,
     watches: HashMap<String, (RequestAddress, bool)>,

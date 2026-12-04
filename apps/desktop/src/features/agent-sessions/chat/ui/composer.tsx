@@ -1,3 +1,4 @@
+import {useSessionExecution} from "../../hooks/session-execution-context";
 import {
   memo,
   useCallback,
@@ -39,7 +40,7 @@ import {
 import { SystemDictationPlugin } from "@/features/editor/system-dictation";
 import { isResourceDrag } from "@/features/space/resource-drag";
 import { useSpace, getSpaceSnapshot } from "@/features/space";
-import { getActiveCopySession } from "@/platform/runtime/copy-address";
+import { getActiveCopySession,isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useAttachmentSendProgress } from "../hooks/chat-attachment-send";
 import { matchesPhysicalShortcut } from "@/shared/lib/keyboard-shortcuts";
 import { cn } from "@/shared/lib/utils";
@@ -158,13 +159,14 @@ export function Composer({
   const fieldBoxRef = useRef<HTMLElement | null>(null);
   const partsKey = JSON.stringify(parts);
   const emittedRef = useRef(partsKey);
+  const execution=useSessionExecution();
   const projectPath = useSpace((state) => state.activeRootPath);
   const copySession = getActiveCopySession();
   const intake = useRef<{ draftKey: string } | null>(null);
   useLayoutEffect(() => {
     intake.current = { draftKey };
     return () => { intake.current = null; };
-  }, [draftKey, projectPath, copySession, sending]);
+  }, [draftKey,projectPath,copySession,sending,execution?.lease,execution?.address.machineId,execution?.address.projectId,execution?.targetAdmission]);
   const captureIntake = useCallback(() => {
     const origin = intake.current;
     return () => origin?.draftKey === draftKey && intake.current === origin
@@ -444,6 +446,7 @@ const ComposerField = memo(function ComposerField({
   captureIntake: () => () => boolean;
   events: FieldEvents;
 }) {
+  const execution=useSessionExecution();
   return (
     <Plate
       editor={editor}
@@ -460,7 +463,7 @@ const ComposerField = memo(function ComposerField({
             "min-h-11 px-3 pt-3 pb-1 text-sm",
             sending && "text-muted-foreground",
           )}
-          onPaste={(event) => pasteAttachments(editor, event, captureIntake())}
+          onPaste={(event) => pasteAttachments(editor,event,captureIntake(),execution?isRemoteCopyKey(execution.projectPath):undefined)}
           // Files and sidebar resources go to the session surface, which
           // inserts them as badges, rather than in as their text.
           onDrop={(event) => isResourceDrag(event.dataTransfer)}

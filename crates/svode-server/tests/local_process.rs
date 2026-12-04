@@ -6197,3 +6197,72 @@ async fn file_export_exact_original_bytes_through_real_host() {
     .await
     .expect("bounded full original export fixture");
 }
+
+/// Two physical installations deliberately use the same provider namespace,
+/// native session id and project registration. Their work and catalogue
+/// identities remain distinct; one connection never substitutes the other's
+/// artifact, permission, terminal or retained history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linked_session_sources_keep_same_native_ids_and_work_on_their_own_machine() {
+    timeout(Duration::from_secs(60),async {
+        let one=Installation::isolated();let two=Installation::isolated();
+        let fixture=tempfile::tempdir().unwrap();
+        let a=fixture.path().join("a");let b=fixture.path().join("b");
+        let child=make_project(&b,"B",Some("notes")).unwrap();make_project(&a,"A",None);
+        fs::write(a.join("README.md"),"A original\n").unwrap();
+        fs::write(b.join("README.md"),"B original\n").unwrap();
+        let fa=fixture.path().join("provider-a");let fb=fixture.path().join("provider-b");
+        fs::create_dir_all(&fa).unwrap();fs::create_dir_all(&fb).unwrap();
+        let release_a=fa.join("release");let release_b=fb.join("release");fs::write(&release_a,[]).unwrap();
+        let agent=acp::install(&one.data,one.config(),&fa,&release_a);
+        acp::install(&two.data,two.config(),&fb,&release_b);
+        let config_a:Value=serde_json::from_slice(&fs::read(one.config().join("agents.json")).unwrap()).unwrap();
+        let mut config_b:Value=serde_json::from_slice(&fs::read(two.config().join("agents.json")).unwrap()).unwrap();
+        config_b["customAgents"][0]["id"]=config_a["customAgents"][0]["id"].clone();
+        fs::write(two.config().join("agents.json"),serde_json::to_vec(&config_b).unwrap()).unwrap();
+        let ha=RuntimeHost::open(one.config()).unwrap();let hb=RuntimeHost::open(two.config()).unwrap();
+        let aa=register(&one,&a,"same-record",&ha);let bb=register(&two,&b,"same-record",&hb);
+        let ascope=project_scope(&aa);let bscope=project_scope(&bb);let child_scope=space_scope(&bb,Some(child));
+        let mut pa=one.command(&[&a]).stdout(Stdio::null()).spawn().unwrap();
+        let mut pb=two.command(&[&b]).stdout(Stdio::null()).spawn().unwrap();
+        let ca=connect(&one,&mut pa).await;let cb=connect(&two,&mut pb).await;
+        assert_ne!(ca.hello().machine.id,cb.hello().machine.id);
+        assert_ne!(ca.hello().caller.participant_id,cb.hello().caller.participant_id);
+        let start=|text:&str|object(json!({"agent":agent,"settings":[],"hold":null,"mark":null,"prompt":[{"type":"text","text":text}]}));
+        let sa=ca.call_keyed(space_scope(&aa,None),"agent_runtime_start_session",start("A prompt"),ca.operation_key()).await.unwrap();
+        let sb=cb.call_keyed(child_scope.clone(),"agent_runtime_start_session",start("Ask for permission"),cb.operation_key()).await.unwrap();
+        assert_eq!(sa["session"],sb["session"]);assert_eq!(sa["sessionId"],sb["sessionId"]);
+        let key:SessionKey=serde_json::from_value(sb["session"].clone()).unwrap();
+        let mut stream=cb.follow(bscope.clone(),Capability::AgentSessions,key.origin_storage_key(),None).await.unwrap();
+        let mut state=snapshot(stream.next().await.unwrap().unwrap());
+        while state.pending.is_none(){if let PositionedItem::Delta{value,..}=stream.next().await.unwrap().unwrap(){assert!(state.apply(&serde_json::from_value(value).unwrap()));}}
+        let pending=state.pending.as_ref().unwrap().id.clone();
+        assert!(ca.follow(bscope.clone(),Capability::AgentSessions,key.origin_storage_key(),None).await.is_err());
+        let list_a=call(&ca,ascope.clone(),"agent_sessions_list",json!({})).await;
+        let list_b=call(&cb,bscope.clone(),"agent_sessions_list",json!({})).await;
+        assert_ne!(list_a["owner"],list_b["owner"]);assert_eq!(list_a["sessions"][0]["id"],list_b["sessions"][0]["id"]);
+        let pin=format!("svode-remote:{}",json!([bb.machine_id,bb.project_id,format!("catalog-session:{}",cb.hello().caller.participant_id),sb["sessionId"]]));
+        call(&ca,ascope.clone(),"navigation_pin",json!({"item":{"key":{"kind":"session","sessionId":pin},"title":"B session"}})).await;
+        drop(stream);cb.disconnect();
+        let cb=connect(&two,&mut pb).await;
+        let resumed=cb.follow(bscope.clone(),Capability::AgentSessions,key.origin_storage_key(),None).await.unwrap();
+        let mut resumed=resumed;state=snapshot(resumed.next().await.unwrap().unwrap());
+        assert_eq!(state.pending.as_ref().unwrap().id,pending);
+        assert_eq!(call(&cb,bscope.clone(),"agent_runtime_answer",json!({"session":key,"interaction":pending,"answer":{"type":"option","optionId":"allow"}})).await["outcome"],"accepted");
+        while state.turn.phase!=TurnPhase::None{if let PositionedItem::Delta{value,..}=resumed.next().await.unwrap().unwrap(){assert!(state.apply(&serde_json::from_value(value).unwrap()));}}
+        assert!(serde_json::to_string(&state).unwrap().contains("Permission answered."));
+        let _=cb.call_keyed(bscope.clone(),"agent_runtime_prompt",object(json!({"session":key,"prompt":[{"type":"text","text":"B follow-up"}]})),cb.operation_key()).await.unwrap();
+        wait_for_file(&release_b.with_extension("entered")).await;
+        assert_eq!(fs::read_to_string(release_b.with_extension("entered")).unwrap(),"B follow-up");
+        call(&cb,bscope.clone(),"agent_runtime_cancel",json!({"session":key})).await;
+        fs::write(&release_b,[]).unwrap();
+        let terminal=cb.call_keyed(child_scope,"terminal_spawn_session",object(json!({"title":"B shell","attemptId":cb.operation_key().key,"cols":80,"rows":24})),cb.operation_key()).await.unwrap();
+        assert!(call(&ca,ascope.clone(),"terminal_list",json!({})).await.as_array().unwrap().is_empty());
+        call(&cb,bscope.clone(),"terminal_kill",json!({"ptyId":terminal["ptyId"]})).await;
+        assert_eq!(call(&ca,ascope.clone(),"navigation_read",json!({})).await["pinned"][0]["key"]["sessionId"],pin);
+        assert_eq!(fs::read_to_string(a.join("README.md")).unwrap(),"A original\n");
+        assert_eq!(fs::read_to_string(release_a.with_extension("entered")).unwrap(),"A prompt");
+        assert_eq!(call(&ca,space_scope(&aa,None),"read_page",json!({"path":"README.md"})).await["body"],"A original\n");
+        drop(resumed);pa.kill().await.unwrap();pb.kill().await.unwrap();
+    }).await.expect("bounded two-machine sessions fixture");
+}

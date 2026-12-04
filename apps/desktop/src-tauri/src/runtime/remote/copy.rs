@@ -169,6 +169,21 @@ impl RemoteRoutes {
         Ok(Arc::new(RemoteProject::external(source)))
     }
 
+    /// Session-only join does not activate or register an artifact copy.
+    pub(super) fn joined_session_copy(
+        &self,
+        address: ProjectAddress,
+        connect: CopyConnector,
+    ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        self.with_machine_active(address.machine_id, || {
+            Ok(Arc::new(RemoteProject::external(CopySource {
+                address,
+                connect,
+                prepared: None,
+            })))
+        })
+    }
+
     pub(super) async fn route_for_open(
         &self,
         label: &str,

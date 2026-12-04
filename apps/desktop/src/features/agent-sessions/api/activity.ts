@@ -31,7 +31,7 @@ export interface AgentActivityTransport {
     session: AgentSessionKeyDto,
     onMessage: (message: AgentActivityMessageDto) => void,
   ) => Promise<number>;
-  unsubscribe: (subscription: number) => Promise<void>;
+  unsubscribe: (subscription: number, lease?: string) => Promise<void>;
 }
 
 const runtimeTransport: AgentActivityTransport = {
@@ -59,7 +59,7 @@ export function openAgentSessionActivity(
   let delivery: Promise<number> | null = null;
 
   const release = (subscription: Promise<number>) => {
-    subscription.then((id) => transport.unsubscribe(id)).catch(() => undefined);
+    subscription.then((id) => transport.unsubscribe(id, session.lease)).catch(() => undefined);
   };
 
   const start = () => {

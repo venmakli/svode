@@ -196,7 +196,7 @@ function InactiveProjectRows({
         }
         onClose={close}
         onCloseActive={closeActive}
-        project={{ sessions: listed, spaceName: sessionSpaceName }}
+        project={{sessions:listed,spaceName:sessionSpaceName,retry:refresh}}
         spaceName={(key) =>
           key.kind === "space" || isSessionKey(key)
             ? null
@@ -232,6 +232,7 @@ function ProjectRows({
   project?: {
     sessions: readonly AgentSession[];
     spaceName: (session: AgentSession) => string | null;
+    retry?:()=>void;
   };
   spaceName?: (key: NavigationKey) => string | null;
 }) {

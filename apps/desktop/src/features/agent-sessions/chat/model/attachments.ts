@@ -19,6 +19,7 @@ export interface Attachment {
   name: string;
   /** Explicit origin of a draft file. Retained references are history-only. */
   source?: "device" | "host" | "retained";
+  sourceProject?:string;
 }
 
 export type AttachmentKind = "page" | "image" | "file" | "folder";
@@ -58,15 +59,15 @@ export function fileName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
-export function attachmentOf(path: string, name?: string, source?: Attachment["source"]): Attachment {
-  return { path, name: name ?? fileName(path), ...(source ? { source } : {}) };
+export function attachmentOf(path: string, name?: string, source?: Attachment["source"],sourceProject?:string): Attachment {
+  return { path, name: name ?? fileName(path), ...(source ? { source } : {}),...(sourceProject?{sourceProject}:{}) };
 }
 
 /** A folder or a collection: its path ends with the separator. */
-export function folderAttachment(path: string, name?: string, source?: Attachment["source"]): Attachment {
+export function folderAttachment(path: string, name?: string, source?: Attachment["source"],sourceProject?:string): Attachment {
   const separator = path.includes("/") || !path.includes("\\") ? "/" : "\\";
   const folder = /[\\/]$/.test(path) ? path : path + separator;
-  return attachmentOf(folder, name, source);
+  return attachmentOf(folder,name,source,sourceProject);
 }
 
 /** A draft as written: text and attachments in order. */
@@ -82,6 +83,7 @@ export interface AttachmentElement extends TElement {
   path: string;
   name: string;
   source?: Attachment["source"];
+  sourceProject?:string;
   children: [{ text: "" }];
 }
 
@@ -91,6 +93,7 @@ export function attachmentElement(attachment: Attachment): AttachmentElement {
     path: attachment.path,
     name: attachment.name,
     ...(attachment.source ? { source: attachment.source } : {}),
+    ...(attachment.sourceProject?{sourceProject:attachment.sourceProject}:{}),
     children: [{ text: "" }],
   };
 }
@@ -164,7 +167,7 @@ export function draftParts(value: Value): DraftPart[] {
       ) {
         parts.push({
           type: "attachment",
-          attachment: attachmentOf(child.path, child.name, child.source === "device" || child.source === "host" ? child.source : undefined),
+          attachment: attachmentOf(child.path, child.name, child.source === "device" || child.source === "host" ? child.source : undefined,typeof child.sourceProject==="string"?child.sourceProject:undefined),
         });
       }
     }

@@ -60,6 +60,12 @@ if (process.env.SVODE_TERMINAL_PROJECT_TEST !== "1") {
   });
   mock.module("@/platform/runtime/client", () => ({
     RuntimeCapabilityUnavailableError: Error,
+    invokeLinkedSession: async () => {
+      throw new Error("Artifact terminal must not use linked-session routing");
+    },
+    openLinkedSessionStream: async () => {
+      throw new Error("Artifact terminal must not attach through linked-session routing");
+    },
     openRuntimeStream: async (
       name: string,
       params: Record<string, unknown>,

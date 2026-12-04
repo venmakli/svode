@@ -31,6 +31,27 @@ pub(super) fn related_key(address: &ProjectAddress, kind: &str, id: &str) -> Str
     )
 }
 
+/// A machine-qualified session reference may be kept as inert navigation
+/// metadata by another copy. It is not a runtime/session operation address.
+pub(super) fn navigation_session_ref(
+    key: &str,
+    kind: &str,
+) -> Option<(ProjectAddress, uuid::Uuid)> {
+    let parts: (uuid::Uuid, String, String, String) =
+        serde_json::from_str(key.strip_prefix(PREFIX)?).ok()?;
+    let participant = parts.2.strip_prefix(&format!("{kind}:"))?.parse().ok()?;
+    if parts.1.is_empty() || parts.3.is_empty() || is_remote_key(&parts.3) {
+        return None;
+    }
+    Some((
+        ProjectAddress {
+            machine_id: parts.0,
+            project_id: parts.1,
+        },
+        participant,
+    ))
+}
+
 pub(super) fn un_related_key(
     address: &ProjectAddress,
     kind: &str,

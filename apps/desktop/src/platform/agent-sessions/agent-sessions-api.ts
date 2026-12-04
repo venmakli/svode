@@ -1,4 +1,10 @@
-import { invokeRuntime } from "@/platform/runtime/client";
+import type { ProjectAddress } from "@/platform/project-copies/copies-api";
+import type { SpaceInfoDto } from "@/platform/space/space-types";
+import {
+  invokeLinkedSession,
+  invokeRuntime,
+  readLinkedSessionSource,
+} from "@/platform/runtime/client";
 import type {
   AgentSessionKeyDto,
   AgentSessionStatusDto,
@@ -46,9 +52,64 @@ export interface AgentSessionOwner {
   participantId: string;
 }
 
+export interface LinkedSessionSourceView {
+  address: ProjectAddress;
+  groupId?: string;
+  originAdmission?: string;
+  targetAdmission?: string;
+  machineName: string;
+  projectPath?: string;
+  participantId?: string;
+  lease?: string;
+  available: boolean;
+  confirmedAt?: string;
+  spaces?: SpaceInfoDto[];
+  capabilities?: string[];
+  instanceId?: string;
+  generation?: number;
+}
+
+export interface LinkedSessionSourceRead {
+  available: boolean;
+  error?: "addressDenied" | "capabilityUnavailable" | "unavailable";
+  projectPath?: string;
+  lease?: string;
+  list?: AgentSessionsListResult;
+  snapshot?: AgentSessionsListResult;
+  spaces?: SpaceInfoDto[] | null;
+  capabilities?: string[];
+  generation?: number;
+  instanceId?: string;
+}
+
+export async function getLinkedSessionSource(
+  association: {
+    groupId: string;
+    origin: ProjectAddress;
+    target: ProjectAddress;
+    originAdmission?: string;
+    targetAdmission?: string;
+  },
+  passive: boolean,
+  force: boolean,
+): Promise<LinkedSessionSourceRead> {
+  const result = await readLinkedSessionSource<LinkedSessionSourceRead>(
+    association,
+    passive,
+    force,
+  );
+  if (!passive && result.list && result.projectPath && result.lease)
+    bindSessionTerminals(result.list, result.projectPath, result.lease);
+  return result;
+}
+
 export interface AgentSession {
   /** Identity of the provider store; absent only in legacy/local pending rows. */
   owner?: AgentSessionOwner;
+  linked?: LinkedSessionSourceView;
+  sourceUnavailable?: boolean;
+  sourceHadTerminal?: boolean;
+  sourceConfirmedAt?: string;
   id: string;
   launchId?: string;
   source: AgentSessionSource;
@@ -108,8 +169,11 @@ export interface AgentSessionsListResult {
    * its ACP list runs, yet no listed session of that agent runs in them.
    */
   agentTerminalsWithoutSession?: string[];
-  pendingTerminals?: PanelTerminal[];
+  pendingTerminals?: (PanelTerminal & { linked?: LinkedSessionSourceView })[];
   terminalInstanceId?: string;
+  linkedSources?: LinkedSessionSourceView[];
+  /** Complete or partial exact-source results, never an aggregate absence proof. */
+  sourceLists?: AgentSessionsListResult[];
 }
 
 export interface AgentSessionsListSummary {
@@ -187,12 +251,13 @@ export interface AgentSessionReentryResult {
 
 function bindSessionTerminals<
   T extends { sessions: AgentSession[]; pendingTerminals?: PanelTerminal[] },
->(result: T, projectPath: string): T {
+>(result: T, projectPath: string, lease?: string): T {
   for (const row of result.sessions) {
-    if (row.runtime?.ptyId) bindTerminalProject(row.runtime.ptyId, projectPath);
+    if (row.runtime?.ptyId)
+      bindTerminalProject(row.runtime.ptyId, projectPath, lease);
   }
   for (const pending of result.pendingTerminals ?? [])
-    bindTerminalProject(pending.ptyId, projectPath);
+    bindTerminalProject(pending.ptyId, projectPath, lease);
   return result;
 }
 
@@ -214,7 +279,7 @@ export function listSavedAgentSessions(
 ): Promise<AgentSessionsListResult> {
   return invokeRuntime<AgentSessionsListResult>("agent_sessions_list_saved", {
     projectPath,
-  }).then((result) => bindSessionTerminals(result, projectPath));
+  });
 }
 
 export function refreshAgentSessions(
@@ -229,26 +294,44 @@ export function refreshAgentSessions(
  * A Sessions collection opened: the catalogue connections of agents that
  * list their sessions over ACP start and stay until the hold is released.
  */
-export function holdAgentSessionCatalog(): Promise<number> {
-  return invokeRuntime<number>("agent_sessions_hold_catalog");
+export function holdAgentSessionCatalog(lease?: string): Promise<number> {
+  return lease
+    ? invokeLinkedSession<number>(lease, "agent_sessions_hold_catalog")
+    : invokeRuntime<number>("agent_sessions_hold_catalog");
 }
 
-export function releaseAgentSessionCatalog(hold: number): Promise<void> {
-  return invokeRuntime<void>("agent_sessions_release_catalog", { hold });
+export function releaseAgentSessionCatalog(
+  hold: number,
+  lease?: string,
+): Promise<void> {
+  return lease
+    ? invokeLinkedSession<void>(lease, "agent_sessions_release_catalog", {
+        hold,
+      })
+    : invokeRuntime<void>("agent_sessions_release_catalog", { hold });
 }
 
 /**
  * An explicit refresh or a return to the foreground: starts the catalogue
  * connections an open collection needs; without one it starts nothing.
  */
-export function raiseAgentSessionCatalog(): Promise<void> {
-  return invokeRuntime<void>("agent_sessions_raise_catalog");
+export function raiseAgentSessionCatalog(lease?: string): Promise<void> {
+  return lease
+    ? invokeLinkedSession<void>(lease, "agent_sessions_raise_catalog")
+    : invokeRuntime<void>("agent_sessions_raise_catalog");
 }
 
 export function hotStatusAgentSessions(
   projectPath: string,
   sessionIds: string[],
+  lease?: string,
 ): Promise<AgentSessionsHotStatusResult> {
+  if (lease)
+    return invokeLinkedSession<AgentSessionsHotStatusResult>(
+      lease,
+      "agent_sessions_hot_status",
+      { projectPath, sessionIds },
+    ).then((result) => bindSessionTerminals(result, projectPath, lease));
   return invokeRuntime<AgentSessionsHotStatusResult>(
     "agent_sessions_hot_status",
     {
@@ -261,12 +344,20 @@ export function hotStatusAgentSessions(
 export function reenterAgentSession(
   projectPath: string,
   sessionId: string,
+  lease?: string,
 ): Promise<AgentSessionReentryResult> {
-  return invokeRuntime<AgentSessionReentryResult>("agent_sessions_reenter", {
-    projectPath,
-    sessionId,
-  }).then((result) => {
-    if (result.ptyId) bindTerminalProject(result.ptyId, projectPath);
+  const call = lease
+    ? invokeLinkedSession<AgentSessionReentryResult>(
+        lease,
+        "agent_sessions_reenter",
+        { projectPath, sessionId },
+      )
+    : invokeRuntime<AgentSessionReentryResult>("agent_sessions_reenter", {
+        projectPath,
+        sessionId,
+      });
+  return call.then((result) => {
+    if (result.ptyId) bindTerminalProject(result.ptyId, projectPath, lease);
     return result;
   });
 }

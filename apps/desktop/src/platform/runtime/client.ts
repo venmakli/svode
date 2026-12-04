@@ -149,25 +149,93 @@ export function invokeManagedAttachment<T>(
   );
 }
 
+/** An admitted linked source is independent of the artifact copy's admission. */
+export function readLinkedSessionSource<T>(
+  association: Record<string, unknown>,
+  passive: boolean,
+  force: boolean,
+): Promise<T> {
+  return invokeRuntimeRequest({
+    type: "linked_session_source",
+    association,
+    passive,
+    force,
+  });
+}
+
+export function invokeLinkedSession<T>(
+  lease: string,
+  operation: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
+  return invokeRuntimeRequest({
+    type: "linked_session_call",
+    lease,
+    operation,
+    params,
+  });
+}
+
+export function openLinkedSessionStream<T, M>(
+  lease: string,
+  operation: string,
+  params: Record<string, unknown>,
+  onMessage: (message: M) => void,
+): Promise<T> {
+  return invokeRuntimeRequest(
+    { type: "linked_session_call", lease, operation, params },
+    { channel: new NativeChannel<M>(onMessage) },
+  );
+}
+
+export function releaseLinkedSession(lease: string): Promise<void> {
+  return invokeRuntimeRequest({ type: "linked_session_release", lease });
+}
+
 /** Device paths are accepted only by this typed, Send-time adapter. */
 export function sendChatAttachments<T, TProgress>(
-  request: { projectPath: string; attempt: string; intent: Record<string, unknown> },
+  request: {
+    projectPath: string;
+    attempt: string;
+    intent: Record<string, unknown>;
+    lease?: string;
+    expectedParticipant?: string;
+  },
   copySession: number | undefined,
   onProgress: (progress: TProgress) => void,
   signal: AbortSignal,
 ): Promise<T> {
-  if (signal.aborted) return Promise.reject(new RuntimeCopySupersededError(m.runtime_error_restarted()));
+  if (signal.aborted)
+    return Promise.reject(
+      new RuntimeCopySupersededError(m.runtime_error_restarted()),
+    );
   const channel = new NativeChannel<TProgress>(onProgress);
-  const cancel = () => void invokeRuntimeRequest({
-    type: "cancel_chat_attachments", projectPath: request.projectPath, attempt: request.attempt,
-  }).catch(() => undefined);
+  const cancel = () =>
+    void invokeRuntimeRequest({
+      type: "cancel_chat_attachments",
+      projectPath: request.projectPath,
+      attempt: request.attempt,
+    }).catch(() => undefined);
   signal.addEventListener("abort", cancel, { once: true });
-  return invokeRuntimeRequest<T>({ type: "send_chat_attachments", ...request }, { channel }, copySession)
-    .finally(() => signal.removeEventListener("abort", cancel));
+  return invokeRuntimeRequest<T>(
+    { type: "send_chat_attachments", ...request },
+    { channel },
+    request.lease ? undefined : copySession,
+  ).finally(() => signal.removeEventListener("abort", cancel));
 }
 
-export function checkChatAttachments<T>(projectPath: string, attempt: string): Promise<T> {
-  return invokeRuntimeRequest<T>({ type: "check_chat_attachments", projectPath, attempt });
+export function checkChatAttachments<T>(
+  projectPath: string,
+  attempt: string,
+  lease?: string,
+  expectedParticipant?: string,
+): Promise<T> {
+  return invokeRuntimeRequest<T>({
+    type: "check_chat_attachments",
+    projectPath,
+    attempt,
+    ...(lease ? { lease, expectedParticipant } : {}),
+  });
 }
 
 /** Device-only isolated presentation; source operations are not exposed to

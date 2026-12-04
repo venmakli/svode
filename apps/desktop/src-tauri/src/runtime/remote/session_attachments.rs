@@ -36,11 +36,22 @@ pub(crate) enum DeviceChatRequest {
         project_path: String,
         attempt: Uuid,
         intent: DeviceIntent,
+        #[serde(default)]
+        lease: Option<Uuid>,
+        #[serde(default)]
+        expected_participant: Option<Uuid>,
     },
     #[serde(rename = "cancel_chat_attachments")]
     Cancel { project_path: String, attempt: Uuid },
     #[serde(rename = "check_chat_attachments")]
-    Check { project_path: String, attempt: Uuid },
+    Check {
+        project_path: String,
+        attempt: Uuid,
+        #[serde(default)]
+        lease: Option<Uuid>,
+        #[serde(default)]
+        expected_participant: Option<Uuid>,
+    },
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -164,7 +175,29 @@ impl DeviceChatRequest {
             Self::Check {
                 project_path,
                 attempt,
+                lease,
+                expected_participant,
             } => {
+                if let Some(id) = lease {
+                    let host = app
+                        .state::<crate::runtime::identity::EmbeddedHost>()
+                        .get()
+                        .await?
+                        .clone();
+                    let route = routes
+                        .linked
+                        .admitted_remote(
+                            app,
+                            &host,
+                            window,
+                            id,
+                            &project_path,
+                            expected_participant,
+                        )
+                        .await
+                        .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
+                    return route.check_chat_send(attempt).await;
+                }
                 if let Some(route) = route.filter(|route| route.root_key() == project_path) {
                     return route.check_chat_send(attempt).await;
                 }
@@ -172,7 +205,12 @@ impl DeviceChatRequest {
                 app.state::<crate::ssh::catalog::MachineCatalog>()
                     .saved_project(&project_path)
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
-                let route = routes.passive_project_copy(&project_path)?;
+                let host = app
+                    .state::<crate::runtime::identity::EmbeddedHost>()
+                    .get()
+                    .await?
+                    .clone();
+                let route = super::linked_sessions::saved_remote_route(app, &host, &project_path)?;
                 let result = route.check_chat_send(attempt).await;
                 route.close();
                 result
@@ -181,24 +219,55 @@ impl DeviceChatRequest {
                 project_path,
                 attempt,
                 intent,
+                lease,
+                expected_participant,
             } => {
                 let current = || {
                     app.state::<svode_runtime::content_source::ContentSourceState>()
                         .epoch(label)
                         == epoch
                 };
-                let route = route
-                    .filter(|route| {
-                        route.is_external()
-                            && route.root_key() == project_path
-                            && route.copy_session() == copy_session
-                            && current()
-                    })
-                    .ok_or(RuntimeError::AddressDenied)?;
+                let host = app
+                    .state::<crate::runtime::identity::EmbeddedHost>()
+                    .get()
+                    .await?
+                    .clone();
+                let route = if let Some(id) = lease {
+                    routes
+                        .linked
+                        .admitted_remote(
+                            app,
+                            &host,
+                            window,
+                            id,
+                            &project_path,
+                            expected_participant,
+                        )
+                        .await?
+                } else {
+                    route
+                        .filter(|route| {
+                            route.is_external()
+                                && route.root_key() == project_path
+                                && route.copy_session() == copy_session
+                                && current()
+                        })
+                        .ok_or(RuntimeError::AddressDenied)?
+                };
+                if !route.is_external() || !current() {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 let guard = DeviceAttemptGuard::begin_chat(app, label, &project_path, attempt)?;
                 route
                     .send_chat_attachments(attempt, intent, stream.as_ref(), &|| {
-                        guard.cancelled() || !current() || !routes.current(window, &route)
+                        guard.cancelled()
+                            || !current()
+                            || match lease {
+                                Some(id) => {
+                                    !routes.linked.remote_current(app, &host, window, id, &route)
+                                }
+                                None => !routes.current(window, &route),
+                            }
                     })
                     .await
             }

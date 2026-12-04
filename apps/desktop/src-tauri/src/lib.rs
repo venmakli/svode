@@ -106,6 +106,11 @@ pub fn run() {
         })
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
+                if let Some(routes) = webview.try_state::<runtime::remote::RemoteRoutes>() {
+                    routes
+                        .linked
+                        .release_window(webview.app_handle(), webview.window().label());
+                }
                 webview
                     .state::<runtime::RuntimeSignals>()
                     .release(webview.label());

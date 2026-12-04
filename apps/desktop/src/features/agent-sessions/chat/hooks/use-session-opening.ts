@@ -43,7 +43,10 @@ type OpenMode = "read" | "load_history" | "refresh";
 
 /** Why continuing a read session did not attach it; the draft stays. */
 export type ContinueRefusal =
-  | Extract<AgentSessionOpeningDto, { outcome: "unavailable" | "auth_required" }>
+  | Extract<
+      AgentSessionOpeningDto,
+      { outcome: "unavailable" | "auth_required" }
+    >
   /** A value chosen before attaching did not apply (DF-171 R1). */
   | { outcome: "setting_refused"; refusal: AgentSettingRefusalDto }
   | { outcome: "failed"; message: string };
@@ -68,14 +71,21 @@ export type AttachOutcome =
  * process writes to the session, and attaching a read session before its
  * first send.
  */
-export function useSessionOpening(projectPath: string | null, sessionId: string, available = true) {
+export function useSessionOpening(
+  projectPath: string | null,
+  sessionId: string,
+  available = true,
+  lease?: string,
+  sourceEpoch?: string,
+) {
   const [opening, setOpening] = useState<SessionOpening>({ state: "opening" });
   const [attaching, setAttaching] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [continueRefusal, setContinueRefusal] = useState<ContinueRefusal | null>(null);
+  const [continueRefusal, setContinueRefusal] =
+    useState<ContinueRefusal | null>(null);
   const generation = useRef(0);
   const openedTarget = useRef<string | null>(null);
-  const target = JSON.stringify([projectPath, sessionId]);
+  const target = JSON.stringify([projectPath, sessionId, lease, sourceEpoch]);
 
   const open = useCallback(
     async (mode: OpenMode) => {
@@ -91,6 +101,8 @@ export function useSessionOpening(projectPath: string | null, sessionId: string,
           projectPath,
           sessionId,
           attach ? "confirmed" : "read",
+          [],
+          lease,
         );
         if (own !== generation.current) return;
         openedTarget.current = outcome.outcome === "opened" ? target : null;
@@ -109,7 +121,7 @@ export function useSessionOpening(projectPath: string | null, sessionId: string,
         }
       }
     },
-    [available, projectPath, sessionId, target],
+    [available, projectPath, sessionId, target, lease],
   );
 
   useEffect(() => {
@@ -146,6 +158,7 @@ export function useSessionOpening(projectPath: string | null, sessionId: string,
           sessionId,
           confirmed ? "confirmed" : "send",
           settings,
+          lease,
         );
       } catch (error) {
         const refusal = agentSettingRefusal(error);
@@ -181,7 +194,7 @@ export function useSessionOpening(projectPath: string | null, sessionId: string,
           return notAttached;
       }
     },
-    [projectPath, sessionId, available],
+    [projectPath, sessionId, available, lease],
   );
 
   return {
@@ -199,7 +212,10 @@ export function useSessionOpening(projectPath: string | null, sessionId: string,
 }
 
 /** The next state after an opening outcome. */
-function opened(current: SessionOpening, outcome: AgentSessionOpeningDto): SessionOpening {
+function opened(
+  current: SessionOpening,
+  outcome: AgentSessionOpeningDto,
+): SessionOpening {
   const epoch = current.state === "opened" ? current.epoch : 0;
   switch (outcome.outcome) {
     case "opened":

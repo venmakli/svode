@@ -1,11 +1,14 @@
 import { isGitVersionAuthorConflict } from "@/platform/git/version-errors";
-import { invokeRuntime, openRuntimeStream } from "@/platform/runtime/client";
+import { invokeRuntime, openRuntimeStream, invokeLinkedSession, openLinkedSessionStream } from "@/platform/runtime/client";
 
 /** Canonical session identity: the agent's namespace plus its session id. */
 export interface AgentSessionKeyDto {
   agent: string;
   namespace: "native" | "acp";
   sessionId: string;
+  /** Device-local admission; never sent as a provider key. */
+  lease?: string;
+  projectPath?: string;
 }
 
 export type AgentConnectionStateDto =
@@ -473,12 +476,29 @@ export type AgentCheckDto =
   | { state: "auth_required"; message: string }
   | { state: "failed_to_start"; message: string };
 
+export function wireSessionKey(session: AgentSessionKeyDto): AgentSessionKeyDto {
+  const {agent, namespace, sessionId} = session;
+  return {agent, namespace, sessionId};
+}
+
+function routedAgentCall<T>(operation: string, params: Record<string, unknown>, lease?: string): Promise<T> {
+  const session = params.session as AgentSessionKeyDto | undefined;
+  const route = lease ?? session?.lease;
+  const wire = session ? {...params,session:wireSessionKey(session)} : params;
+  return route ? invokeLinkedSession<T>(route, operation, wire) : invokeRuntime<T>(operation, wire);
+}
+
+function sessionLease<T extends {session?: AgentSessionKeyDto | null}>(result: T, lease?: string, projectPath?: string): T {
+  if (!lease || !result.session) return result;
+  return {...result,session:{...result.session,lease,projectPath}};
+}
+
 /**
  * The user's explicit check of an agent: starts it, runs `initialize` and
  * closes it unless something else needs the connection.
  */
-export function checkAgent(agent: string): Promise<AgentCheckDto> {
-  return invokeRuntime<AgentCheckDto>("agent_runtime_check", { agent });
+export function checkAgent(agent: string, lease?: string): Promise<AgentCheckDto> {
+  return routedAgentCall<AgentCheckDto>("agent_runtime_check", { agent }, lease);
 }
 
 /** Opens a delivery of the session's activity; resolves to its id. */
@@ -486,22 +506,23 @@ export function subscribeAgentSession(
   session: AgentSessionKeyDto,
   onMessage: (message: AgentActivityMessageDto) => void,
 ): Promise<number> {
+  if (session.lease) return openLinkedSessionStream<number, AgentActivityMessageDto>(session.lease, "agent_runtime_subscribe", {session:wireSessionKey(session)}, onMessage);
   return openRuntimeStream<number, AgentActivityMessageDto>(
     "agent_runtime_subscribe",
-    { session },
+    { session:wireSessionKey(session) },
     onMessage,
   );
 }
 
-export function unsubscribeAgentSession(subscription: number): Promise<void> {
-  return invokeRuntime<void>("agent_runtime_unsubscribe", { subscription });
+export function unsubscribeAgentSession(subscription: number, lease?: string): Promise<void> {
+  return routedAgentCall<void>("agent_runtime_unsubscribe", { subscription }, lease);
 }
 
 export function readAgentActivityDetail(
   session: AgentSessionKeyDto,
   itemId: string,
 ): Promise<AgentDetailOutcomeDto> {
-  return invokeRuntime<AgentDetailOutcomeDto>("agent_runtime_detail", {
+  return routedAgentCall<AgentDetailOutcomeDto>("agent_runtime_detail", {
     session,
     itemId,
   });
@@ -513,7 +534,7 @@ export function readAgentMedia(
   itemId: string,
   segmentId: string,
 ): Promise<AgentMediaOutcomeDto> {
-  return invokeRuntime<AgentMediaOutcomeDto>("agent_runtime_media", {
+  return routedAgentCall<AgentMediaOutcomeDto>("agent_runtime_media", {
     session,
     itemId,
     segmentId,
@@ -533,14 +554,14 @@ export function promptAgentSession(
   prompt: AgentPromptPartDto[],
   mark?: AgentTurnMarkDto | null,
 ): Promise<string> {
-  return invokeRuntime<string>(
+  return routedAgentCall<string>(
     "agent_runtime_prompt",
     mark ? { session, prompt, mark } : { session, prompt },
   );
 }
 
 export function cancelAgentTurn(session: AgentSessionKeyDto): Promise<void> {
-  return invokeRuntime<void>("agent_runtime_cancel", { session });
+  return routedAgentCall<void>("agent_runtime_cancel", { session });
 }
 
 export function answerAgentInteraction(
@@ -548,7 +569,7 @@ export function answerAgentInteraction(
   interaction: string,
   answer: AgentInteractionAnswerDto,
 ): Promise<AgentAnswerOutcomeDto> {
-  return invokeRuntime<AgentAnswerOutcomeDto>("agent_runtime_answer", {
+  return routedAgentCall<AgentAnswerOutcomeDto>("agent_runtime_answer", {
     session,
     interaction,
     answer,
@@ -599,20 +620,21 @@ export function openAgentSession(
   sessionId: string,
   intent: AgentSessionOpenIntentDto,
   settings: AgentSettingValueDto[],
+  lease?: string,
 ): Promise<AgentSessionOpeningDto> {
-  return invokeRuntime<AgentSessionOpeningDto>("agent_runtime_open_session", {
+  return routedAgentCall<AgentSessionOpeningDto>("agent_runtime_open_session", {
     projectPath,
     sessionId,
     intent,
     settings,
-  });
+  }, lease).then(outcome => outcome.outcome === "opened" ? sessionLease(outcome,lease,projectPath) : outcome);
 }
 
 /** The chat stops driving the session between turns. */
 export function releaseAgentSession(
   session: AgentSessionKeyDto,
 ): Promise<void> {
-  return invokeRuntime<void>("agent_runtime_release_session", { session });
+  return routedAgentCall<void>("agent_runtime_release_session", { session });
 }
 
 /** A value for one declared session setting. */
@@ -640,7 +662,7 @@ export function setAgentSessionSetting(
   session: AgentSessionKeyDto,
   value: AgentSettingValueDto,
 ): Promise<void> {
-  return invokeRuntime<void>("agent_runtime_set_setting", { session, value });
+  return routedAgentCall<void>("agent_runtime_set_setting", { session, value });
 }
 
 /** What a new session draft shows for its agent. */
@@ -668,12 +690,13 @@ export interface DraftAgentDto {
 export function holdDraftAgent(
   agent: string,
   cwd: string,
+  lease?: string, projectPath?: string,
 ): Promise<DraftAgentDto> {
-  return invokeRuntime<DraftAgentDto>("agent_runtime_hold_draft", { agent, cwd });
+  return routedAgentCall<DraftAgentDto>("agent_runtime_hold_draft", { agent, cwd }, lease).then(result => sessionLease(result,lease,projectPath));
 }
 
-export function releaseDraftAgent(hold: number): Promise<void> {
-  return invokeRuntime<void>("agent_runtime_release_draft", { hold });
+export function releaseDraftAgent(hold: number, lease?: string): Promise<void> {
+  return routedAgentCall<void>("agent_runtime_release_draft", { hold }, lease);
 }
 
 /**
@@ -692,11 +715,11 @@ export interface AgentDeclarationDto {
 
 /** What `agent` declared last on this device, per model, the latest first. */
 export function lastAgentDeclarations(
-  agent: string,
+  agent: string, lease?: string,
 ): Promise<AgentDeclarationDto[]> {
-  return invokeRuntime<AgentDeclarationDto[]>("agent_runtime_last_declarations", {
+  return routedAgentCall<AgentDeclarationDto[]>("agent_runtime_last_declarations", {
     agent,
-  });
+  },lease);
 }
 
 export type StartedAgentSessionDto =
@@ -721,10 +744,10 @@ export function startAgentSession(request: {
   prompt: AgentPromptPartDto[];
   hold: number | null;
   mark?: AgentTurnMarkDto | null;
-}): Promise<StartedAgentSessionDto> {
+}, lease?: string, projectPath?: string): Promise<StartedAgentSessionDto> {
   const { mark, ...rest } = request;
-  return invokeRuntime<StartedAgentSessionDto>(
+  return routedAgentCall<StartedAgentSessionDto>(
     "agent_runtime_start_session",
-    mark ? { ...rest, mark } : rest,
-  );
+    mark ? { ...rest, mark } : rest, lease,
+  ).then(outcome => outcome.outcome === "started" ? sessionLease(outcome,lease,projectPath) : outcome);
 }

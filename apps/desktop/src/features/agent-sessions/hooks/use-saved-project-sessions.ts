@@ -1,4 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useProjectCopies,
+  groupForCopy,
+  copyAddress,
+  copyChoices,
+} from "@/features/project-copies";
+import { useSpace } from "@/features/space";
+import {
+  mergeLinkedCatalog,
+  linkedCatalogSignature,
+  readOwnLinkedSnapshot,
+} from "../api/linked-catalog";
 import { listSavedAgentSessions } from "../api";
 import { activeAgentSessions, type AgentSession } from "../model";
 
@@ -21,32 +33,76 @@ export interface SavedProjectSessions {
 export function useSavedProjectSessions(
   projectPath: string,
 ): SavedProjectSessions {
+  const { catalog } = useProjectCopies();
+  const roots = useSpace((state) => state.rootSpaces);
+  const key = roots.find((root) => root.path === projectPath)?.id;
+  const group = groupForCopy(catalog, key ?? null);
+  const origin = catalog && key ? copyAddress(key, catalog) : null;
+  const linked =
+    group && origin && catalog && key
+      ? {
+          groupId: group.id,
+          origin,
+          admissions: group.admissions,
+          choices: copyChoices(catalog, group, key, roots),
+        }
+      : undefined;
+  const signature = linkedCatalogSignature(linked);
   const [snapshot, setSnapshot] = useState<{
     projectPath: string;
+    signature: string;
     sessions: AgentSession[] | null;
     failed: boolean;
   } | null>(null);
-  const sessions = snapshot?.projectPath === projectPath ? snapshot.sessions : null;
-  const failed = snapshot?.projectPath === projectPath && snapshot.failed;
+  const currentSnapshot =
+    snapshot?.projectPath === projectPath && snapshot.signature === signature
+      ? snapshot
+      : null;
+  const sessions = currentSnapshot?.sessions ?? null;
+  const failed = currentSnapshot?.failed ?? false;
   const request = useRef(0);
 
   const refresh = useCallback(() => {
     const current = ++request.current;
-    listSavedAgentSessions(projectPath).then(
+    const read = async () => {
+      const base = listSavedAgentSessions(projectPath);
+      return linked
+        ? mergeLinkedCatalog(
+            base.catch(() => readOwnLinkedSnapshot(linked, projectPath)),
+            linked,
+            true,
+            false,
+            () => current === request.current,
+          )
+        : base;
+    };
+    read().then(
       (result) => {
         if (current !== request.current) return;
-        setSnapshot({ projectPath, sessions: result.sessions, failed: false });
+        setSnapshot({
+          projectPath,
+          signature,
+          sessions: result.sessions,
+          failed: result.status === "partial",
+        });
       },
       (error: unknown) => {
         if (current !== request.current) return;
         console.warn("agent_sessions_list_saved failed:", error);
         setSnapshot((previous) => ({
-          projectPath, sessions: previous?.projectPath === projectPath ? previous.sessions : null,
+          projectPath,
+          signature,
+          sessions:
+            previous?.projectPath === projectPath &&
+            previous.signature === signature
+              ? previous.sessions
+              : null,
           failed: true,
         }));
       },
     );
-  }, [projectPath]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectPath, signature]);
 
   useEffect(() => {
     refresh();

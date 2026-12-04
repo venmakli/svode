@@ -8,6 +8,7 @@ export interface ProjectAddress {
 export interface CopyGroup {
   id: string;
   members: ProjectAddress[];
+  admissions?:{address:ProjectAddress;token:string}[];
   home: ProjectAddress;
 }
 export interface ProjectCopiesCatalog {

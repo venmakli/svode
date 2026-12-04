@@ -1,3 +1,5 @@
+import {useProjectCopies,groupForCopy} from "@/features/project-copies";
+import {useSpace} from "@/features/space";
 import { useCallback } from "react";
 import { useSessionRuntime } from "./use-session-runtime";
 import { listChatAgents } from "../chat/api/chat";
@@ -17,11 +19,13 @@ export type NewSessionOpening =
 export function useOpenNewSession() {
   const startTerminal = useStartAgentSession();
   const runtime = useSessionRuntime();
+  const {catalog}=useProjectCopies();const id=useSpace(state=>state.activeRootId);
+  const hasLinked=Boolean(groupForCopy(catalog,id));
   return useCallback(
     async (spacePath: string): Promise<NewSessionOpening | null> => {
-      if (
+      if (hasLinked || (
         runtime.remote &&
-        (!runtime.available || !runtime.terminalsSupported)
+        (!runtime.available || !runtime.terminalsSupported))
       ) {
         return {
           kind: "draft",
@@ -44,7 +48,7 @@ export function useOpenNewSession() {
       return target ? { kind: "terminal", target } : null;
     },
     [
-      startTerminal,
+      startTerminal,hasLinked,
       runtime.remote,
       runtime.available,
       runtime.terminalsSupported,

@@ -1,3 +1,4 @@
+import {SessionExecutionContext} from "../hooks/session-execution-context";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import {
   BotMessageSquare,
@@ -165,7 +166,7 @@ export function AgentSessionContent({
   const { activeRootName, spaces } = useSpace();
   const spaceNames = useMemo(() => {
     const names = new Map<string, string>();
-    spaces.forEach((space) => {
+    (spaces).forEach((space) => {
       names.set(space.id, space.name);
       names.set(space.path, space.name);
     });
@@ -298,7 +299,7 @@ export function AgentSessionContent({
     ) : null;
 
   return (
-    <ExternalTerminalAppProvider>
+    <SessionExecutionContext.Provider value={session?.linked}><ExternalTerminalAppProvider>
       <div className="flex h-full min-h-0 flex-col">
         {renderChrome({
           view,
@@ -313,12 +314,12 @@ export function AgentSessionContent({
           status: session ? (
             <SessionMetadataPopover
               session={session}
-              rootName={activeRootName}
-              spaceNames={spaceNames}
+              rootName={session.linked?.machineName??activeRootName}
+              spaceNames={session.linked?.spaces?new Map(session.linked.spaces.flatMap(space=>[[space.id,space.name],[space.path,space.name]])):spaceNames}
             />
           ) : null,
-          menu,
-          openWith,
+          menu:view.unavailable?null:menu,
+          openWith:view.unavailable?null:openWith,
         })}
         <div
           {...{ [AGENT_SESSION_CONTENT_ATTRIBUTE]: "" }}
@@ -362,7 +363,7 @@ export function AgentSessionContent({
             : closeTerminal
         }
       />
-    </ExternalTerminalAppProvider>
+    </ExternalTerminalAppProvider></SessionExecutionContext.Provider>
   );
 }
 
@@ -449,6 +450,7 @@ function SessionBody({
   onOpenAgentSettings?: () => void;
 }) {
   const session = view.session;
+  const refresh=useAgentSessionCatalog(state=>state.load);
 
   if (view.unavailable) {
     return (
@@ -456,8 +458,9 @@ function SessionBody({
         <EmptyHeader>
           <EmptyTitle>{m.sessions_chat_unavailable()}</EmptyTitle>
           <EmptyDescription>
-            {m.runtime_error_connection_unavailable()}
+            {session?.linked?m.sessions_source_unavailable({time:session.linked.confirmedAt?new Date(session.linked.confirmedAt).toLocaleString():"—"}):m.runtime_error_connection_unavailable()}
           </EmptyDescription>
+          <Button variant="outline" size="sm" onClick={()=>void refresh({force:true})}>{m.sessions_source_retry()}</Button>
         </EmptyHeader>
       </Empty>
     );
@@ -535,7 +538,7 @@ function SessionBody({
         <div className="min-h-0 flex-1">
           <ManagedTerminalSurface
             ptyId={view.ptyId}
-            projectPath={view.projectPath}
+            projectPath={view.session?.linked?.projectPath??view.projectPath}
             title={session?.title ?? m.sessions_title()}
             autoFocus={view.focusTerminal}
             containerClassName="pb-0"

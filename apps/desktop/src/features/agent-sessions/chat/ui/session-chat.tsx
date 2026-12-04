@@ -147,14 +147,14 @@ export function SessionChat({
     if (shown) endComposerHandover(draftKey);
   }, [draftKey, shown]);
   const turnActive = composer.running || pendingId !== null;
-  const { agent, namespace, sessionId: keyId } = session;
+  const { agent, namespace, sessionId: keyId,lease,projectPath } = session;
   useEffect(() => {
     if (!shown) return;
     onStateChange?.({
-      session: { agent, namespace, sessionId: keyId },
+      session:{agent,namespace,sessionId:keyId,...(lease?{lease,projectPath}:{})},
       turnActive,
     });
-  }, [agent, keyId, namespace, onStateChange, shown, turnActive]);
+  }, [agent,keyId,namespace,lease,projectPath,onStateChange,shown,turnActive]);
   useEffect(() => () => onStateChange?.(null), [onStateChange]);
 
   if (!snapshot) {

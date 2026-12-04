@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import {
   requestAgentSessionCatalogFastRefresh,
   subscribeAgentSessionTerminalFollow,
@@ -28,9 +28,16 @@ export function AgentSessionCatalogHost({
     [],
   );
   const sessions = useListedAgentSessions();
+  const localArtifactSessions = useMemo(
+    () =>
+      sessions?.filter(
+        (session) => !session.linked && !session.sourceUnavailable,
+      ) ?? sessions,
+    [sessions],
+  );
   useTerminalAgentSessionSync({
     projectPath,
-    sessions,
+    sessions: localArtifactSessions,
     requestSessionRefresh: requestAgentSessionCatalogFastRefresh,
   });
   return null;

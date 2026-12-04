@@ -1,5 +1,6 @@
 import {
   BotMessageSquare,
+  Server,
   Copy,
   ListChecks,
   Pin,
@@ -103,6 +104,7 @@ export function createAgentSessionsPresentationDescriptor({
   const routineOptions = [
     ...new Set(items.flatMap((item) => routineName(item) ?? [])),
   ].map((name) => ({ color: "neutral" as const, name }));
+  const hasMachines = items.some((item) => item.linked !== undefined);
   const properties: readonly CollectionPropertyDefinition<AgentSession>[] = [
     defineTitleCollectionProperty({ getValue: (item) => item.title }),
     defineAgentCollectionProperty({
@@ -138,6 +140,24 @@ export function createAgentSessionsPresentationDescriptor({
       label: m.sessions_field_routine(),
       standard: { options: routineOptions, type: "select" },
     }),
+    ...(hasMachines
+      ? [
+          defineComputedCollectionProperty<AgentSession>({
+            capabilities: {
+              filter: { kind: "standard" },
+              sort: { kind: "standard" },
+            },
+            featureId: "agent-sessions",
+            key: "machine",
+            label: m.sessions_execution_machine(),
+            getValue: (item) =>
+              item.linked?.machineName ??
+              item.machineName ??
+              m.settings_machines_this_computer(),
+            standard: { type: "text" },
+          }),
+        ]
+      : []),
     defineUpdatedCollectionProperty({
       getValue: (session) => session.lastActivityAt,
     }),
@@ -164,10 +184,34 @@ export function createAgentSessionsPresentationDescriptor({
       density: "compact",
       getTitle: (item) => item.title,
       kind: "list",
-      renderLeading: () => (
-        <BotMessageSquare className="size-4 text-muted-foreground" />
+      renderLeading: (item) => (
+        <span
+          className="relative"
+          title={
+            item.sourceUnavailable
+              ? m.sessions_source_unavailable({
+                  time: (item.sourceConfirmedAt ?? item.linked?.confirmedAt)
+                    ? new Date((item.sourceConfirmedAt ?? item.linked?.confirmedAt)!).toLocaleString()
+                    : "—",
+                })
+              : item.linked
+                ? m.sessions_source_name({ machine: item.linked.machineName })
+                : undefined
+          }
+        >
+          <BotMessageSquare className="size-4 text-muted-foreground" />
+          {item.linked && (
+            <Server className="absolute -right-1 -bottom-1 size-2.5 bg-background" />
+          )}
+        </span>
       ),
-      visibleProperties: ["status", "agent", "routine", "updated"],
+      visibleProperties: [
+        "status",
+        "agent",
+        "routine",
+        ...(hasMachines ? ["machine"] : []),
+        "updated",
+      ],
     },
     query: {
       defaultCompare: compareAgentSessionsByDefault,
@@ -211,7 +255,8 @@ export function createAgentSessionsPresentationDescriptor({
         getState: () => ({ status: "idle" }),
         icon: <X />,
         id: "close-terminal",
-        isVisible: (item) => actions.terminalOf(item) !== null,
+        isVisible: (item) =>
+          !item.sourceUnavailable && actions.terminalOf(item) !== null,
         label: m.sessions_action_close_terminal(),
         run: actions.onCloseTerminal,
       },
@@ -219,7 +264,8 @@ export function createAgentSessionsPresentationDescriptor({
         getState: () => ({ status: "idle" }),
         icon: <Copy />,
         id: "copy-resume-command",
-        isVisible: (item) => Boolean(item.resumeCommand),
+        isVisible: (item) =>
+          !item.sourceUnavailable && Boolean(item.resumeCommand),
         label: m.sessions_action_copy_resume_command(),
         run: actions.onCopyResumeCommand,
       },
@@ -227,7 +273,10 @@ export function createAgentSessionsPresentationDescriptor({
         getState: () => ({ status: "idle" }),
         icon: <ExternalTerminalIcon />,
         id: "open-external-terminal",
-        isVisible: (item) => Boolean(item.resumeCommand?.cwd ?? item.cwd),
+        isVisible: (item) =>
+          !item.sourceUnavailable &&
+          !item.linked &&
+          Boolean(item.resumeCommand?.cwd ?? item.cwd),
         label: m.sessions_action_open_external_terminal(),
         run: actions.onOpenExternalTerminal,
       },
@@ -308,6 +357,11 @@ function partialSourcesMessage(
         .map((source) => agents.label(source.source)),
     ),
   ];
+  unavailable.push(
+    ...(result.linkedSources ?? [])
+      .filter((source) => !source.available)
+      .map((source) => source.machineName),
+  );
   return unavailable.length > 0
     ? m.sessions_source_partial({ agents: unavailable.join(", ") })
     : m.sessions_source_unavailable_description();

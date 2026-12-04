@@ -101,22 +101,22 @@ const MENTION_LIMIT = 8;
 
 export async function searchMentionTargets(
   projectPath: string,
-  query: string,
+  query: string,lease?:string,
 ): Promise<MentionTarget[]> {
   const remote = isRemoteCopyKey(projectPath);
   const [pages, files] = await Promise.all([
-    searchPagesByTitle({ projectPath, query, limit: MENTION_LIMIT }).catch(
+    searchPagesByTitle({ projectPath, query, limit: MENTION_LIMIT },lease).catch(
       (error) => {
         if (remote) throw error;
         return { items: [] };
       },
     ),
-    searchProjectFiles(projectPath, query, MENTION_LIMIT).catch((error) => {
+    searchProjectFiles(projectPath,query,MENTION_LIMIT,lease).catch((error) => {
       if (remote) throw error;
       return [];
     }),
   ]);
-  const spaces = remote ? getSpaceSnapshot().spaces : [];
+  const spaces = remote && !lease ? getSpaceSnapshot().spaces : [];
   const location = (path: string) => {
     for (const space of spaces) {
       if (path.startsWith(`${space.path}/`)) {
@@ -129,7 +129,7 @@ export async function searchMentionTargets(
     const path = joinPath(item.spacePath, item.path);
     return {
       kind: "page",
-      attachment: attachmentOf(path, item.title || item.path, "host"),
+      attachment: attachmentOf(path,item.title||item.path,"host",projectPath),
       location: location(path),
       icon: item.icon || null,
     };
@@ -137,7 +137,7 @@ export async function searchMentionTargets(
   for (const path of files) {
     targets.push({
       kind: "file",
-      attachment: attachmentOf(path, undefined, "host"),
+      attachment: attachmentOf(path,undefined,"host",projectPath),
       location: location(path),
       icon: null,
     });
@@ -183,9 +183,9 @@ export async function droppedPathAttachments(
  */
 export async function droppedResourceAttachment(
   resource: SvodeDraggedResource,
-): Promise<DroppedAttachments> {
-  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath) &&
-      resource.projectPath !== getSpaceSnapshot().activeRootPath) {
+  executionProject=getSpaceSnapshot().activeRootPath,requireExact=false,
+):Promise<DroppedAttachments> {
+  if ((requireExact||isRemoteCopyKey(executionProject)||isRemoteCopyKey(resource.projectPath)) && resource.projectPath!==executionProject) {
     return { ok: false, unavailable: [resource.title || resource.relativePath] };
   }
   const title = resource.title || undefined;
@@ -209,8 +209,8 @@ export async function droppedResourceAttachment(
       ok: true,
       attachments: [
         attachmentKind(path) === "page"
-          ? attachmentOf(path, title, "host")
-          : attachmentOf(path, undefined, "host"),
+          ? attachmentOf(path,title,"host",resource.projectPath)
+          : attachmentOf(path,undefined,"host",resource.projectPath),
       ],
     };
   }
@@ -218,10 +218,10 @@ export async function droppedResourceAttachment(
     // A page with its own directory is its README.
     const readme = joinPath(path, "README.md");
     if ((await readableKind(readme, resource.projectPath)) === "file") {
-      return { ok: true, attachments: [attachmentOf(readme, name, "host")] };
+      return { ok: true, attachments: [attachmentOf(readme,name,"host",resource.projectPath)] };
     }
   }
-  return { ok: true, attachments: [folderAttachment(path, name, "host")] };
+  return { ok: true, attachments: [folderAttachment(path,name,"host",resource.projectPath)] };
 }
 
 const IMAGE_PREVIEW_LIMIT = 10 * 1024 * 1024;

@@ -1,4 +1,4 @@
-import { BotMessageSquare } from "lucide-react";
+import { BotMessageSquare, Server } from "lucide-react";
 import * as m from "@/paraglide/messages.js";
 import { useAgentAdapterDictionary } from "@/features/agent-adapters";
 import {
@@ -10,6 +10,8 @@ import { useAgentSessionCatalog, useAgentSessionSpace } from "../hooks";
 import { sessionTimeLabel } from "../lib";
 import {
   agentSessionForNavigationKey,
+  agentSessionHasId,
+  agentSessionHasLaunchId,
   type AgentSession,
   type AgentSessionTarget,
 } from "../model";
@@ -44,6 +46,7 @@ interface AgentSessionNavigationItemProps {
   project?: {
     sessions: readonly AgentSession[];
     spaceName: (session: AgentSession) => string | null;
+    retry?: () => void;
   };
 }
 
@@ -67,6 +70,7 @@ export function AgentSessionNavigationItem({
   pinned,
   project,
 }: AgentSessionNavigationItemProps) {
+  const refresh = useAgentSessionCatalog((state) => state.load);
   const catalogSession = useAgentSessionCatalog((state) =>
     project
       ? null
@@ -79,12 +83,16 @@ export function AgentSessionNavigationItem({
   const spaceName =
     project && session ? project.spaceName(session) : catalogSpace?.name;
   const agents = useAgentAdapterDictionary();
+  const unavailable = Boolean(
+    session?.sourceUnavailable ||
+    (session?.linked && !session.linked.available),
+  );
   const active = Boolean(
     session &&
     mainTarget &&
-    (mainTarget.sessionId === session.id ||
+    (agentSessionHasId(session, mainTarget.sessionId) ||
       (mainTarget.launchId !== null &&
-        mainTarget.launchId === session.launchId)),
+        agentSessionHasLaunchId(session, mainTarget.launchId))),
   );
 
   return (
@@ -100,10 +108,37 @@ export function AgentSessionNavigationItem({
             }
           : undefined
       }
+      trailing={
+        session?.linked ? (
+          <Server
+            className="!size-3 shrink-0 text-muted-foreground"
+            aria-label={m.sessions_source_name({
+              machine: session.linked.machineName,
+            })}
+          />
+        ) : undefined
+      }
       tooltip={
         session && (
           <>
             <span>{statusTooltipDetail(session)}</span>
+            {session.linked && (
+              <span>
+                {m.sessions_source_name({
+                  machine: session.linked.machineName,
+                })}
+              </span>
+            )}
+            {unavailable && (
+              <span>
+                {m.sessions_source_unavailable({
+                  time: (session.sourceConfirmedAt ?? session.linked?.confirmedAt)
+                    ? new Date((session.sourceConfirmedAt ?? session.linked?.confirmedAt)!).toLocaleString()
+                    : "—",
+                })}{" "}
+                · {m.sessions_source_retry()}
+              </span>
+            )}
             <span>
               {agents.label(session.source)}
               {spaceName ? ` · ${spaceName}` : ""}
@@ -112,7 +147,12 @@ export function AgentSessionNavigationItem({
         )
       }
       active={active}
-      unavailable={!session}
+      unavailable={!session || unavailable}
+      onRetry={
+        unavailable
+          ? (project?.retry ?? (() => void refresh({ force: true })))
+          : undefined
+      }
       onOpen={() => {
         if (session) onOpen(session);
       }}

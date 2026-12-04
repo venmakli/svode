@@ -13,11 +13,12 @@ export function useSessionActivity(session: AgentSessionKeyDto | null, epoch = 0
   const agent = session?.agent;
   const namespace = session?.namespace;
   const sessionId = session?.sessionId;
+  const lease=session?.lease;const projectPath=session?.projectPath;
   const activity = useMemo(
     () => agent && namespace && sessionId
-      ? createSessionActivity({ agent, namespace, sessionId })
+      ? createSessionActivity({ agent, namespace, sessionId,lease,projectPath })
       : null,
-    [agent, namespace, sessionId],
+    [agent, namespace, sessionId,lease,projectPath],
   );
   const state = useSyncExternalStore(
     activity?.subscribe ?? noopSubscribe,

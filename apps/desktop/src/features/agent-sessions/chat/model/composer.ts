@@ -20,6 +20,15 @@ export interface ComposerDraft {
   /** New session drafts only: the chosen agent and Space. */
   agent?: string | null;
   spacePath?: string | null;
+  execution?: {
+    machineId: string;
+    projectId: string;
+    machineName: string;
+    groupId?: string;
+    originAdmission?: string;
+    targetAdmission?: string;
+    participantId?: string;
+  };
   /**
    * New session drafts: the setting values the agent confirmed in the
    * draft, applied again to a draft session created anew after a reload.
@@ -46,6 +55,7 @@ export interface ComposerDraft {
 export interface AttachmentSendKey {
   projectPath: string;
   attempt: string;
+  execution?:{machineId:string;projectId:string;participantId:string;groupId?:string;originAdmission?:string;targetAdmission?:string};
   afterParts?: DraftPart[];
   afterMark?: AgentTurnMarkDto;
 }
@@ -288,6 +298,7 @@ function isEmptyDraft(draft: ComposerDraft): boolean {
     draft.parts.length === 0 &&
     !draft.agent &&
     !draft.spacePath &&
+    !draft.execution &&
     !draft.settings?.values.length &&
     !draft.sending &&
     !draft.notSent

@@ -1,6 +1,16 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { getActiveCopySession, isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  getActiveCopySession,
+  isRemoteCopyKey,
+} from "@/platform/runtime/copy-address";
 import { useNewSessionTarget } from "../../hooks/use-new-session-target";
+import { useSessionExecution } from "../../hooks/session-execution-context";
 import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { signalSessionMessage } from "@/features/navigation";
 import { getSpaceSnapshot, useSpace } from "@/features/space";
@@ -37,7 +47,13 @@ import { passComposerFocus } from "./use-composer-focus";
 import { useDefaultAgent } from "./use-default-agent";
 import type { UpdateKeptValues } from "./use-draft-settings";
 import { errorMessage, type SendRefusal } from "./session-send";
-import { attachmentRefusal, attachmentSendParts, checkAttachmentSend, holdUnknownAttachmentSend, runAttachmentSend } from "./chat-attachment-send";
+import {
+  attachmentRefusal,
+  attachmentSendParts,
+  checkAttachmentSend,
+  holdUnknownAttachmentSend,
+  runAttachmentSend,
+} from "./chat-attachment-send";
 
 export interface StartedSession {
   sessionId: string;
@@ -69,18 +85,37 @@ export function useNewSessionDraft(
   const [draft, updateDraft] = useComposerDraft(draftKey);
   const runtime = useSessionRuntime();
   const copySession = getActiveCopySession();
-  const projectPath = useSpace((state) => state.activeRootPath);
+  const artifactPath = useSpace((state) => state.activeRootPath);
+  const execution = useSessionExecution();
+  const lease = execution?.lease;
+  const projectPath = execution
+    ? (execution.projectPath ?? null)
+    : artifactPath;
   const opening = useRef<object | null>(null);
   useLayoutEffect(() => {
     opening.current = {};
-    return () => { opening.current = null; };
-  }, [draftKey, projectPath, copySession]);
+    return () => {
+      opening.current = null;
+    };
+  }, [draftKey, projectPath, copySession, lease, artifactPath]);
   const spacePath = draft.spacePath ?? initialSpacePath;
   const target = useNewSessionTarget({ spaceId: null, spacePath });
   // A remote draft must belong to an issued, ready scope of the active
   // project. It cannot start on another machine while its list loads.
-  const scopeStatus = runtime.remote || isRemoteCopyKey(spacePath) ? target.status : "ready";
-  const available = runtime.available && runtime.deviceAgentsSupported && scopeStatus === "ready";
+  const scopeStatus = execution
+    ? execution.available
+      ? spacePath === execution.projectPath
+        ? "ready"
+        : (execution.spaces?.find((space) => space.path === spacePath)
+            ?.status ?? "missing")
+      : "missing"
+    : runtime.remote || isRemoteCopyKey(spacePath)
+      ? target.status
+      : "ready";
+  const available =
+    runtime.available &&
+    runtime.deviceAgentsSupported &&
+    scopeStatus === "ready";
   const { agents, failed: agentsFailed, reload } = useChatAgents(available);
   const defaultAgent = useDefaultAgent(available);
   // No agent starts before the draft knows which one it begins with.
@@ -129,37 +164,88 @@ export function useNewSessionDraft(
   const interrupted = Boolean(draft.sending);
   const [sending, setSending] = useState(false);
   useEffect(() => {
-    if (interrupted && !draft.sending?.attachment && !sending && !draftSendActive(draftKey)) {
+    if (
+      interrupted &&
+      !draft.sending?.attachment &&
+      !sending &&
+      !draftSendActive(draftKey)
+    ) {
       updateDraft({ sending: null, notSent: true });
     }
   }, [draftKey, draft.sending?.attachment, interrupted, sending, updateDraft]);
 
   const send = useCallback(async () => {
-    if (isDraftBlank(draft.parts) || !agent || sending || draft.sending?.attachment || chosen.changing) {
+    if (
+      isDraftBlank(draft.parts) ||
+      !agent ||
+      sending ||
+      draft.sending?.attachment ||
+      chosen.changing
+    ) {
       return;
     }
-    if (!ready || !available || draftSendActive(draftKey) || getActiveCopySession() !== copySession) return;
+    if (
+      !ready ||
+      !available ||
+      draftSendActive(draftKey) ||
+      getActiveCopySession() !== copySession
+    )
+      return;
     let attachmentParts;
-    try { attachmentParts = attachmentSendParts(draft.parts, projectPath); }
-    catch (error) { setRefusal({ kind: "runtime", code: null, message: errorMessage(error) }); return; }
+    try {
+      attachmentParts = attachmentSendParts(draft.parts,projectPath,Boolean(execution));
+    } catch (error) {
+      setRefusal({ kind: "runtime", code: null, message: errorMessage(error) });
+      return;
+    }
     const issued = opening.current;
-    const current = () => opening.current === issued && issued !== null
-        && getActiveCopySession() === copySession && getSpaceSnapshot().activeRootPath === projectPath;
+    const current = () =>
+      opening.current === issued &&
+      issued !== null &&
+      getActiveCopySession() === copySession &&
+      getSpaceSnapshot().activeRootPath === artifactPath;
     setRefusal(null);
     chosen.dismissRefusal();
     beginDraftSend(draftKey);
     setSending(true);
     updateDraft({ sending: { previousTurnId: null }, notSent: false });
     try {
-      const attachment = attachmentParts && projectPath
-        ? await runAttachmentSend(draftKey, projectPath, copySession, { kind: "new", agent, cwd: spacePath }, attachmentParts, values, hold, draft.mark, null)
-        : null;
+      const attachment =
+        attachmentParts && projectPath
+          ? await runAttachmentSend(
+              draftKey,
+              projectPath,
+              copySession,
+              { kind: "new", agent, cwd: spacePath },
+              attachmentParts,
+              values,
+              hold,
+              draft.mark,
+              null,
+              execution,
+            )
+          : null;
       if (attachment?.status === "not_sent") {
-        updateDraft((latest) => endDraftSend(draftKey, { ...latest,
-          parts: normalizeDraftParts([...latest.parts, ...(latest.sending?.attachment?.afterParts ?? [])]),
-          ...(latest.sending?.attachment?.afterMark ? {mark:latest.sending.attachment.afterMark} : {}),
-          sending: null, notSent: true }));
-        if (current()) setRefusal({ kind: "runtime", code: null, message: attachmentRefusal(attachment.reason) });
+        updateDraft((latest) =>
+          endDraftSend(draftKey, {
+            ...latest,
+            parts: normalizeDraftParts([
+              ...latest.parts,
+              ...(latest.sending?.attachment?.afterParts ?? []),
+            ]),
+            ...(latest.sending?.attachment?.afterMark
+              ? { mark: latest.sending.attachment.afterMark }
+              : {}),
+            sending: null,
+            notSent: true,
+          }),
+        );
+        if (current())
+          setRefusal({
+            kind: "runtime",
+            code: null,
+            message: attachmentRefusal(attachment.reason),
+          });
         recheckAttachments();
         return;
       }
@@ -167,15 +253,21 @@ export function useNewSessionDraft(
         holdUnknownAttachmentSend(draftKey);
         return;
       }
-      const started = attachment ? { outcome: "started" as const, ...attachment } : await startAgentSession({
-        agent,
-        cwd: spacePath,
-        settings: values,
-        prompt: promptParts(draft.parts),
-        hold,
-        // A request a Svode action put in carries its mark (Stage 11 1.E).
-        mark: draft.mark,
-      });
+      const started = attachment
+        ? { outcome: "started" as const, ...attachment }
+        : await startAgentSession(
+            {
+              agent,
+              cwd: spacePath,
+              settings: values,
+              prompt: promptParts(draft.parts),
+              hold,
+              // A request a Svode action put in carries its mark (Stage 11 1.E).
+              mark: draft.mark,
+            },
+            lease,
+            projectPath ?? undefined,
+          );
       if (started.outcome === "started") {
         let later: DraftPart[] = [];
         let laterMark: ComposerDraft["mark"] = undefined;
@@ -189,16 +281,29 @@ export function useNewSessionDraft(
         // What was typed during the send and the focus go to the composer
         // of the created session (DF-199).
         const sessionKey = sessionDraftKey(started.sessionId);
-        if (later.length) updateComposerDraft(sessionKey, (next) => ({
-          ...next, parts:normalizeDraftParts([...next.parts,...later]),
-        }));
+        if (later.length)
+          updateComposerDraft(sessionKey, (next) => ({
+            ...next,
+            parts: normalizeDraftParts([...next.parts, ...later]),
+          }));
         passDraftSend(draftKey, sessionKey);
-        if (laterMark) updateComposerDraft(sessionKey,{mark:laterMark});
+        if (laterMark) updateComposerDraft(sessionKey, { mark: laterMark });
         passComposerFocus(draftKey, sessionKey);
-        if (current()) onStarted({ sessionId: started.sessionId, session: started.session });
+        if (current())
+          onStarted({
+            sessionId: started.sessionId,
+            session: {
+              ...started.session,
+              ...(lease
+                ? { lease, projectPath: projectPath ?? undefined }
+                : {}),
+            },
+          });
         return;
       }
-      updateDraft((latest) => endDraftSend(draftKey, { ...latest, sending: null }));
+      updateDraft((latest) =>
+        endDraftSend(draftKey, { ...latest, sending: null }),
+      );
       setRefusal({ kind: "unavailable", reason: started.reason });
       reload();
     } catch (error) {
@@ -234,6 +339,9 @@ export function useNewSessionDraft(
     available,
     copySession,
     projectPath,
+    lease,
+    artifactPath,
+    execution,
     sending,
     spacePath,
     updateDraft,
@@ -242,12 +350,16 @@ export function useNewSessionDraft(
 
   const checkAttachmentOutcome = async () => {
     const issued = opening.current;
-    const result = await checkAttachmentSend(draftKey);
+    const result = await checkAttachmentSend(draftKey, execution);
     if (!result) return;
     const { outcome, pending } = result;
     if (outcome.status === "unknown" || outcome.status === "pending") return;
-    const current = issued !== null && opening.current === issued
-      && getActiveCopySession() === copySession && getSpaceSnapshot().activeRootPath === pending.projectPath;
+    const current =
+      issued !== null &&
+      opening.current === issued &&
+      getActiveCopySession() === copySession &&
+      getSpaceSnapshot().activeRootPath === artifactPath &&
+      projectPath === pending.projectPath;
     // Read the authoritative draft entry again after Check; dictation and
     // typing meanwhile belong to the subsequent draft, not the old prompt.
     if (outcome.status === "accepted") {
@@ -255,30 +367,56 @@ export function useNewSessionDraft(
       let laterMark: ComposerDraft["mark"] = undefined;
       let applied = false;
       updateDraft((latest) => {
-        if (latest.sending?.attachment?.attempt !== pending.attempt) return latest;
+        if (latest.sending?.attachment?.attempt !== pending.attempt)
+          return latest;
         applied = true;
         later = latest.sending.attachment.afterParts ?? [];
         laterMark = latest.sending.attachment.afterMark;
         return { parts: [] };
       });
       if (!applied) return;
-      if (later.length || laterMark) updateComposerDraft(sessionDraftKey(outcome.sessionId), (next) =>
-        ({ ...next, parts: normalizeDraftParts([...next.parts, ...later]), ...(laterMark ? {mark:laterMark} : {}) }));
+      if (later.length || laterMark)
+        updateComposerDraft(sessionDraftKey(outcome.sessionId), (next) => ({
+          ...next,
+          parts: normalizeDraftParts([...next.parts, ...later]),
+          ...(laterMark ? { mark: laterMark } : {}),
+        }));
       if (current) {
         signalSessionMessage(outcome.sessionId);
-        onStarted({ sessionId: outcome.sessionId, session: outcome.session });
+        onStarted({
+          sessionId: outcome.sessionId,
+          session: {
+            ...outcome.session,
+            ...(lease ? { lease, projectPath: projectPath ?? undefined } : {}),
+          },
+        });
       }
     } else if (outcome.status === "not_sent") {
       let applied = false;
       updateDraft((latest) => {
-        if (latest.sending?.attachment?.attempt !== pending.attempt) return latest;
+        if (latest.sending?.attachment?.attempt !== pending.attempt)
+          return latest;
         applied = true;
-        return { ...latest, parts: normalizeDraftParts([...latest.parts, ...(latest.sending.attachment.afterParts ?? [])]),
-          ...(latest.sending.attachment.afterMark ? {mark:latest.sending.attachment.afterMark} : {}),
-          sending: null, notSent: true };
+        return {
+          ...latest,
+          parts: normalizeDraftParts([
+            ...latest.parts,
+            ...(latest.sending.attachment.afterParts ?? []),
+          ]),
+          ...(latest.sending.attachment.afterMark
+            ? { mark: latest.sending.attachment.afterMark }
+            : {}),
+          sending: null,
+          notSent: true,
+        };
       });
       if (!applied) return;
-      if (current) setRefusal({ kind: "runtime", code: null, message: attachmentRefusal(outcome.reason) });
+      if (current)
+        setRefusal({
+          kind: "runtime",
+          code: null,
+          message: attachmentRefusal(outcome.reason),
+        });
       recheckAttachments();
     }
   };
@@ -289,7 +427,11 @@ export function useNewSessionDraft(
     runtime,
     scopeStatus,
     available,
-    agentsLoading: runtime.remote && available && !agentsFailed && (!agents || !defaultAgent.loaded),
+    agentsLoading:
+      runtime.remote &&
+      available &&
+      !agentsFailed &&
+      (!agents || !defaultAgent.loaded),
     setParts: (parts: DraftPart[]) => updateDraft({ parts, notSent: false }),
     agents,
     agentsFailed,
@@ -308,6 +450,30 @@ export function useNewSessionDraft(
       chosen.retry();
     },
     spacePath,
+    execution,
+    chooseMachine: (
+      source: import("../../api").LinkedSessionSourceView | undefined,
+    ) => {
+      if (sending || draft.sending) return;
+      if (source && (!source.available || !source.projectPath)) return;
+      setRefusal(null);
+      chosen.dismissRefusal();
+      updateDraft({
+        execution: source
+          ? {
+              ...source.address,
+              machineName: source.machineName,
+              groupId: source.groupId,
+              originAdmission: source.originAdmission,
+              targetAdmission: source.targetAdmission,
+              participantId: source.participantId,
+            }
+          : undefined,
+        spacePath: source?.projectPath ?? initialSpacePath,
+        agent: null,
+        settings: null,
+      });
+    },
     chooseSpace: (path: string) => updateDraft({ spacePath: path }),
     /** The draft session's settings, commands and usage once it exists. */
     snapshot,
@@ -325,7 +491,9 @@ export function useNewSessionDraft(
     changingSetting: chosen.changing,
     settingRefusal: chosen.refusal,
     sending: sending || Boolean(draft.sending?.attachment),
-    checkAttachmentOutcome: draft.sending?.attachment ? checkAttachmentOutcome : undefined,
+    checkAttachmentOutcome: draft.sending?.attachment
+      ? checkAttachmentOutcome
+      : undefined,
     refusal,
     send,
   };

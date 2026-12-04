@@ -6,6 +6,8 @@ import {
   useRef,
   type RefObject,
 } from "react";
+import { useSessionExecution } from "../../hooks/session-execution-context";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { toast } from "sonner";
 import {
   useResourceDropTarget,
@@ -52,28 +54,54 @@ export function useComposerDropReceiver(receiver: ComposerDropReceiver | null) {
  * named in a refusal line as a paste names it.
  */
 export function useChatDrop(refusal: string | null) {
+  const execution = useSessionExecution();
+  const executionProject = execution
+    ? (execution.projectPath ?? null)
+    : undefined;
+  const selectedExecution=Boolean(execution);
+  const selectedRemote = execution
+    ? isRemoteCopyKey(executionProject)
+    : undefined;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const receiverRef = useRef<ComposerDropReceiver | null>(null);
+  const origin = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    const token = {};
+    origin.current = token;
+    return () => {
+      if (origin.current === token) origin.current = null;
+    };
+  }, [
+    executionProject,
+    selectedRemote,
+    execution?.lease,
+    execution?.targetAdmission,
+  ]);
   const onDrop = useCallback(
     async (dropped: DroppedResources, point: LogicalPoint) => {
       const receiver = receiverRef.current;
-      if (!receiver) return;
+      const captured = origin.current;
+      if (!receiver || !captured) return;
       const result =
         dropped.kind === "paths"
-          ? await droppedPathAttachments(dropped.paths)
-          : await droppedResourceAttachment(dropped.resource);
+          ? await droppedPathAttachments(dropped.paths, selectedRemote)
+          : await droppedResourceAttachment(dropped.resource,executionProject,selectedExecution);
+      if (origin.current !== captured || receiverRef.current !== receiver)
+        return;
       if (!result.ok) {
         toast.error(
-          result.folders ? m.sessions_chat_device_folder_refused() : m.sessions_chat_drop_unavailable({
-            name: result.unavailable.join(", "),
-          }),
+          result.folders
+            ? m.sessions_chat_device_folder_refused()
+            : m.sessions_chat_drop_unavailable({
+                name: result.unavailable.join(", "),
+              }),
         );
         return;
       }
       if (receiverRef.current !== receiver) return;
       receiver.insert(result.attachments, point);
     },
-    [],
+    [executionProject,selectedRemote,selectedExecution],
   );
   const { overlay, handlers } = useResourceDropTarget({
     containerRef,

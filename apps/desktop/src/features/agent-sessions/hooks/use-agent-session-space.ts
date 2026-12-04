@@ -19,9 +19,10 @@ export function useAgentSessionSpace(
 ): AgentSessionSpace | null {
   const activeRootName = useSpace((state) => state.activeRootName);
   const activeRootPath = useSpace((state) => state.activeRootPath);
-  const spaces = useSpace((state) => state.spaces);
+  const activeSpaces = useSpace((state) => state.spaces);
   if (!session) return null;
 
+  const spaces = session.linked ? (session.linked.spaces ?? []) : activeSpaces;
   if (session.scopeKind === "space") {
     const space = spaces.find(
       (item) => item.id === session.spaceId || item.path === session.spacePath,
@@ -32,17 +33,19 @@ export function useAgentSessionSpace(
       spaceId: space?.id ?? session.spaceId ?? null,
       spacePath,
       name: space?.name ?? spacePath,
-      ready: space?.status === "ready",
+      ready: space?.status === "ready" && !session.sourceUnavailable,
     };
   }
 
-  const spacePath = session.projectPath ?? activeRootPath;
+  const spacePath = session.linked
+    ? (session.projectPath ?? session.linked.projectPath)
+    : (session.projectPath ?? activeRootPath);
   if (!spacePath) return null;
   return {
     spaceId: null,
     spacePath,
-    name: activeRootName ?? spacePath,
-    ready: true,
+    name:session.linked?.machineName??activeRootName??spacePath,
+    ready: !session.sourceUnavailable && (session.linked?.available??true),
   };
 }
 
@@ -60,7 +63,7 @@ export function useAgentSessionChangesTarget(
   const spaces = useSpace((state) => state.spaces);
   const sessionId = session?.id;
   const work = useSessionWork(sessionId);
-  const ready = Boolean(space?.ready && projectPath);
+  const ready = Boolean(space?.ready && projectPath && !session?.linked);
   const spaceId = space?.spaceId ?? null;
   const spacePath = space?.spacePath ?? "";
   const name = space?.name ?? "";

@@ -466,6 +466,14 @@ pub(crate) async fn runtime_request(
         .epoch(label);
     let request = match request {
         DesktopRequest::Runtime(request) => request,
+        DesktopRequest::LinkedSession(request) => {
+            let stream = channel.map(|id| {
+                let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
+                Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
+            });
+            let result = Box::pin(request.handle(app, window_label, source_epoch, stream)).await?;
+            return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+        }
         DesktopRequest::Import(request) => {
             let result =
                 Box::pin(request.handle(app, label, window_label, copy_session, source_epoch))
@@ -521,6 +529,20 @@ pub(crate) async fn runtime_request(
             {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
+            let snapshot_proof = if matches!(
+                operation.as_str(),
+                "agent_sessions_list" | "agent_sessions_refresh"
+            ) {
+                remote::linked_sessions::admit_active_snapshot(
+                    app,
+                    window_label,
+                    &params,
+                    source_epoch,
+                )
+                .await
+            } else {
+                None
+            };
             if operation == "open_project"
                 && let Some(key) = params.get("id").and_then(serde_json::Value::as_str)
                 && copy_address::is_remote_key(key)
@@ -541,6 +563,12 @@ pub(crate) async fn runtime_request(
                 let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
+            let foreign_nav = if operation.starts_with("navigation_") {
+                remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
+                    .await?
+            } else {
+                false
+            };
             // Home can show the passive catalogue of a saved remote copy
             // without assigning that copy to the window or starting agents.
             if (operation == "agent_sessions_list_saved"
@@ -555,11 +583,8 @@ pub(crate) async fn runtime_request(
                         .window(window_label)
                         .is_some_and(|route| route.root_key() == key))
             {
-                let routes = app.state::<remote::RemoteRoutes>();
-                app.state::<crate::ssh::catalog::MachineCatalog>()
-                    .saved_project(key)
-                    .map_err(|_| RuntimeError::AddressDenied)?;
-                let route = routes.passive_project_copy(key)?;
+                let host = app.state::<identity::EmbeddedHost>().get().await?.clone();
+                let route = remote::linked_sessions::saved_remote_route(app, &host, key)?;
                 let result = route.call(&operation, params, None).await;
                 let result = route
                     .describe_action_error(result, app.package_info())
@@ -630,12 +655,25 @@ pub(crate) async fn runtime_request(
                 {
                     return Err(RuntimeError::RuntimeRestarted);
                 }
+                if matches!(
+                    operation.as_str(),
+                    "agent_sessions_list" | "agent_sessions_refresh"
+                ) && let Ok(value) = &result
+                {
+                    remote::linked_sessions::capture_active_snapshot(
+                        app,
+                        window_label,
+                        snapshot_proof.as_ref(),
+                        value,
+                    )
+                    .await;
+                }
                 return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
             }
             if copy_session.is_some() {
                 return Err(RuntimeError::RuntimeRestarted);
             }
-            if copy_address::has_remote_path_argument(&params) {
+            if copy_address::has_remote_path_argument(&params) && !foreign_nav {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
             let embedded = app.state::<identity::EmbeddedHost>();
@@ -670,6 +708,19 @@ pub(crate) async fn runtime_request(
                 != source_epoch
             {
                 return Err(RuntimeError::AddressDenied);
+            }
+            if matches!(
+                operation.as_str(),
+                "agent_sessions_list" | "agent_sessions_refresh"
+            ) && let Ok(value) = serde_json::from_str(&body)
+            {
+                remote::linked_sessions::capture_active_snapshot(
+                    app,
+                    window_label,
+                    snapshot_proof.as_ref(),
+                    &value,
+                )
+                .await;
             }
             body
         }

@@ -1,5 +1,14 @@
-import { useState, type ReactNode } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { useSpace } from "@/features/space";
+import { useExecutionUnsynced } from "../hooks/use-execution-unsynced";
+import { useAgentSessionCatalog } from "../../hooks/use-agent-session-catalog";
+import {
+  SessionExecutionContext,
+  useSessionExecution,
+} from "../../hooks/session-execution-context";
+import { useComposerDraft } from "../hooks/use-composer-draft";
+import { newSessionDraftKey } from "../model/composer";
+import { useState, type ReactNode, type ComponentProps } from "react";
+import { Check, ChevronDown, Server } from "lucide-react";
 import { toast } from "sonner";
 import { useAgentAdapterDictionary } from "@/features/agent-adapters";
 import { AgentSignInDialog } from "@/features/settings/agent-sign-in";
@@ -50,7 +59,45 @@ const CUSTOM_PREFIX = "custom-";
  * the same host then shows. The host names the draft through
  * `renderHeader`.
  */
-export function NewSessionDraft({
+export function NewSessionDraft(
+  props: ComponentProps<typeof NewSessionDraftBody>,
+) {
+  const [draft] = useComposerDraft(newSessionDraftKey(props.spacePath));
+  const sources = useAgentSessionCatalog(
+    (state) => state.result?.linkedSources,
+  );
+  const selected = draft.execution;
+  const source = selected
+    ? ((sources ?? []).find(
+        (source) =>
+          source.address.machineId === selected.machineId &&
+          source.address.projectId === selected.projectId &&
+          source.groupId === selected.groupId &&
+          source.originAdmission === selected.originAdmission &&
+          source.targetAdmission === selected.targetAdmission &&
+          source.participantId === selected.participantId,
+      ) ?? {
+        address: {
+          machineId: selected.machineId,
+          projectId: selected.projectId,
+        },
+        machineName: selected.machineName,
+        groupId: selected.groupId,
+        originAdmission: selected.originAdmission,
+        targetAdmission: selected.targetAdmission,
+        participantId: selected.participantId,
+        projectPath: draft.spacePath ?? undefined,
+        available: false,
+      })
+    : undefined;
+  return (
+    <SessionExecutionContext.Provider value={source}>
+      <NewSessionDraftBody {...props} />
+    </SessionExecutionContext.Provider>
+  );
+}
+
+function NewSessionDraftBody({
   spacePath,
   onStarted,
   onOpenAgentSettings,
@@ -72,7 +119,47 @@ export function NewSessionDraft({
   const draft = useNewSessionDraft(spacePath, onStarted);
   const { runtime, available } = draft;
   const dictionary = useAgentAdapterDictionary();
-  const scopes = useAgentSessionScopes();
+  const activeScopes = useAgentSessionScopes();
+  const execution = useSessionExecution();
+  const sources = useAgentSessionCatalog(
+    (state) => state.result?.linkedSources,
+  );
+  const activeRootId = useSpace((state) => state.activeRootId);
+  const rootSpaces = useSpace((state) => state.rootSpaces);
+  const activeName =
+    rootSpaces.find((root) => root.id === activeRootId)?.machineName ??
+    m.settings_machines_this_computer();
+  const scopes = execution
+    ? [
+        ...(execution.projectPath
+          ? [
+              {
+                id: execution.projectPath,
+                kind: "project" as const,
+                scopeId: execution.address.projectId,
+                name:
+                  rootSpaces.find((root) => root.path === execution.projectPath)
+                    ?.name ?? execution.machineName,
+                icon: null,
+                path: execution.projectPath,
+                status: execution.available
+                  ? ("ready" as const)
+                  : ("missing" as const),
+              },
+            ]
+          : []),
+        ...(execution.spaces ?? []).map((space) => ({
+          id: space.id,
+          kind: "space" as const,
+          scopeId: space.id,
+          name: space.name,
+          icon: space.icon,
+          path: space.path,
+          status: space.status,
+        })),
+      ]
+    : activeScopes;
+  const unsynced = useExecutionUnsynced(Boolean(execution));
   const [signIn, setSignIn] = useState<{ agent: string; ptyId: string } | null>(
     null,
   );
@@ -98,13 +185,16 @@ export function NewSessionDraft({
     onOpenSettings: onOpenAgentSettings,
     onRetry: draft.retryAgent,
   };
-  const noAgents = available && draft.agents !== null && draft.agents.agents.length === 0;
+  const noAgents =
+    available && draft.agents !== null && draft.agents.agents.length === 0;
   const snapshot = draft.snapshot;
   const mode = draft.settings ? sessionControls(draft.settings).mode : null;
   // A draft that keeps its values changes them without the agent.
-  const canChange = available && (draft.keepsValues
-    ? !draft.sending
-    : snapshot?.writer === "acp" && !draft.sending);
+  const canChange =
+    available &&
+    (draft.keepsValues
+      ? !draft.sending
+      : snapshot?.writer === "acp" && !draft.sending);
   const changeSetting = (value: Parameters<typeof draft.changeSetting>[0]) =>
     void draft.changeSetting(value);
 
@@ -148,7 +238,9 @@ export function NewSessionDraft({
           <NoChatAgents onOpenSettings={onOpenAgentSettings} />
         ) : (
           <>
-            {available && <ReadinessLine readiness={readiness} recovery={recovery} />}
+            {available && (
+              <ReadinessLine readiness={readiness} recovery={recovery} />
+            )}
             {draft.settingRefusal && (
               <SettingRefusalLine
                 refusal={draft.settingRefusal}
@@ -210,16 +302,29 @@ export function NewSessionDraft({
             />
           </>
         )}
+        {execution && (
+          <p className="text-xs text-muted-foreground">
+            {m.sessions_execution_copy({ machine: execution.machineName })}
+            {unsynced && (
+              <span className="block text-amber-600">
+                {m.sessions_execution_unsynced()}
+              </span>
+            )}
+          </p>
+        )}
         <ComposerFooter>
           <SpaceSelect
-            choices={spaceChoices?.choices ?? scopes.map(scopeChoice)}
+            choices={
+              (execution ? undefined : spaceChoices?.choices) ??
+              scopes.map(scopeChoice)
+            }
             spacePath={draft.spacePath}
             rootPath={
               scopes.find((scope) => scope.kind === "project")?.path ?? null
             }
             disabled={draft.sending}
             onChoose={(path) => {
-              if (!spaceChoices) {
+              if (execution || !spaceChoices) {
                 draft.chooseSpace(path);
                 return;
               }
@@ -228,6 +333,44 @@ export function NewSessionDraft({
               });
             }}
           />
+          {Boolean(sources?.length || execution) && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={draft.sending}
+                  aria-label={m.sessions_execution_machine()}
+                >
+                  <Server className="size-3.5" />
+                  {execution?.machineName ?? activeName}
+                  <ChevronDown className="size-3" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                <DropdownMenuItem
+                  onSelect={() => draft.chooseMachine(undefined)}
+                >
+                  {!execution && <Check className="size-3.5" />}
+                  {activeName}
+                </DropdownMenuItem>
+                {(sources ?? []).map((source) => (
+                  <DropdownMenuItem
+                    key={`${source.address.machineId}:${source.address.projectId}`}
+                    disabled={!source.available}
+                    onSelect={() => draft.chooseMachine(source)}
+                  >
+                    {execution?.address.machineId ===
+                      source.address.machineId && (
+                      <Check className="size-3.5" />
+                    )}
+                    {source.machineName}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
           <div className="ms-auto flex min-w-0 items-center gap-1">
             {available && readiness.state === "connecting" && (
               <span>{m.sessions_chat_agent_connecting()}</span>

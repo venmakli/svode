@@ -65,15 +65,16 @@ export function openSessionInChat(
   sessionId: string,
   intent: AgentSessionOpenIntentDto,
   settings: AgentSettingValueDto[] = [],
+  lease?:string,
 ): Promise<AgentSessionOpeningDto> {
-  const key = `${projectPath}\n${sessionId}\n${intent}\n${JSON.stringify(settings)}`;
+  const key = `${projectPath}\n${sessionId}\n${intent}\n${JSON.stringify(settings)}\n${lease??""}`;
   const inFlight = openings.get(key);
   if (inFlight) return inFlight;
   const opening = openAgentSession(
     projectPath,
     sessionId,
     intent,
-    settings,
+    settings,lease,
   ).finally(() => openings.delete(key));
   openings.set(key, opening);
   return opening;

@@ -1,7 +1,7 @@
 //! Navigation keys are portable inside the selected source project, and
 //! copy/participant-scoped in the Desktop. No host disk path is projected.
 use super::RemoteProject;
-use crate::runtime::copy_address::{related_key, space_key};
+use crate::runtime::copy_address::{navigation_session_ref, related_key, space_key};
 use serde_json::{Map, Value, json};
 use svode_runtime::{RuntimeError, channel::ChannelClient};
 
@@ -15,16 +15,24 @@ impl RemoteProject {
             self.un_scope_space_id(space)?;
         }
         match key["kind"].as_str() {
-            Some("session") => self.un_scope_agent_id(
-                self.agent_owner(client),
-                "catalog-session",
-                &mut key["sessionId"],
-            ),
-            Some("sessionLaunch") => self.un_scope_agent_id(
-                self.agent_owner(client),
-                "session-launch",
-                &mut key["launchId"],
-            ),
+            Some("session") | Some("sessionLaunch") => {
+                let (kind, field) = if key["kind"] == "session" {
+                    ("catalog-session", "sessionId")
+                } else {
+                    ("session-launch", "launchId")
+                };
+                // Foreign references are validated by the Desktop association
+                // owner before dispatch, then stored as inert metadata.
+                if key[field]
+                    .as_str()
+                    .and_then(|id| navigation_session_ref(id, kind))
+                    .is_some_and(|(address, _)| address != self.address)
+                {
+                    Ok(())
+                } else {
+                    self.un_scope_agent_id(self.agent_owner(client), kind, &mut key[field])
+                }
+            }
             Some("contextItem") => self.un_scope_related(&mut key["itemId"], "context-item"),
             _ => Ok(()),
         }
@@ -76,13 +84,17 @@ impl RemoteProject {
                 let id = key["sessionId"]
                     .as_str()
                     .ok_or(RuntimeError::AddressDenied)?;
-                key["sessionId"] = json!(self.scope_agent_id(owner, "catalog-session", id));
+                if navigation_session_ref(id, "catalog-session").is_none() {
+                    key["sessionId"] = json!(self.scope_agent_id(owner, "catalog-session", id));
+                }
             }
             Some("sessionLaunch") => {
                 let id = key["launchId"]
                     .as_str()
                     .ok_or(RuntimeError::AddressDenied)?;
-                key["launchId"] = json!(self.scope_agent_id(owner, "session-launch", id));
+                if navigation_session_ref(id, "session-launch").is_none() {
+                    key["launchId"] = json!(self.scope_agent_id(owner, "session-launch", id));
+                }
             }
             Some("contextItem") => {
                 let id = key["itemId"].as_str().ok_or(RuntimeError::AddressDenied)?;

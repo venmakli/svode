@@ -6,11 +6,11 @@ const MENTION_DEBOUNCE_MS = 150;
 /** Pages and files of the project an `@` search for `query` offers. */
 export function useMentionTargets(
   projectPath: string | null,
-  query: string,
+  query: string,lease?:string,
 ): { targets: MentionTarget[]; error: string | null } {
   const [result, setResult] = useState<{
     projectPath: string;
-    query: string;
+    query: string;lease?:string;
     targets: MentionTarget[];
     error: string | null;
   } | null>(null);
@@ -18,16 +18,15 @@ export function useMentionTargets(
     if (!projectPath) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void searchMentionTargets(projectPath, query)
+      void searchMentionTargets(projectPath, query,lease)
         .then((found) => {
           if (!cancelled)
-            setResult({ projectPath, query, targets: found, error: null });
+            setResult({projectPath,query,lease,targets:found,error:null});
         })
         .catch((error: unknown) => {
           if (!cancelled)
             setResult({
-              projectPath,
-              query,
+              projectPath,query,lease,
               targets: [],
               error: error instanceof Error ? error.message : String(error),
             });
@@ -37,8 +36,8 @@ export function useMentionTargets(
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [projectPath, query]);
-  return result?.projectPath === projectPath && result.query === query
+  }, [projectPath,query,lease]);
+  return result?.projectPath === projectPath && result.query === query && result.lease===lease
     ? result
     : { targets: [], error: null };
 }

@@ -1,3 +1,7 @@
+import {
+  isRemoteCopyKey,
+  remoteRelatedId,
+} from "@/platform/runtime/copy-address";
 import type { AgentSession } from "./types";
 import { NEW_SESSION_ID_PREFIX } from "./pending";
 
@@ -6,7 +10,46 @@ import { NEW_SESSION_ID_PREFIX } from "./pending";
  * link of its conversation, such as a Hermes chain listed by its root.
  */
 export function agentSessionHasId(session: AgentSession, id: string): boolean {
-  return session.id === id || (session.aliasIds?.includes(id) ?? false);
+  const raw = isRemoteCopyKey(session.id)
+    ? id
+    : unqualifySessionReference(session, "catalog-session", id);
+  return session.id === raw || (session.aliasIds?.includes(raw) ?? false);
+}
+
+export function sessionReference(
+  session: AgentSession,
+  kind: "catalog-session" | "session-launch",
+  id: string,
+): string {
+  return session.linked && session.owner && !isRemoteCopyKey(id)
+    ? `svode-remote:${JSON.stringify([session.linked.address.machineId, session.linked.address.projectId, `${kind}:${session.owner.participantId}`, id])}`
+    : id;
+}
+function unqualifySessionReference(
+  session: AgentSession,
+  kind: string,
+  id: string,
+): string {
+  if (!session.linked || !session.owner) return id;
+  return (
+    remoteRelatedId(
+      id,
+      `svode-remote:${JSON.stringify([session.linked.address.machineId, session.linked.address.projectId])}`,
+      `${kind}:${session.owner.participantId}`,
+    ) ?? id
+  );
+}
+export function agentSessionHasLaunchId(
+  session: AgentSession,
+  id: string,
+): boolean {
+  return (
+    session.launchId !== undefined &&
+    (session.launchId === id ||
+      (!isRemoteCopyKey(session.launchId) &&
+        session.launchId ===
+          unqualifySessionReference(session, "session-launch", id)))
+  );
 }
 
 /**
@@ -57,8 +100,8 @@ export function resolveAgentSessionId(
   }
   const sessionId = listed?.id ?? handedOff;
   if (!target.launchId || listed) return sessionId;
-  const canonical = sessions.find(
-    (session) => session.launchId === target.launchId,
+  const canonical = sessions.find((session) =>
+    agentSessionHasLaunchId(session, target.launchId!),
   );
   return canonical?.id ?? sessionId;
 }
@@ -66,5 +109,10 @@ export function resolveAgentSessionId(
 export function agentSessionTargetFor(
   session: AgentSession,
 ): AgentSessionTarget {
-  return { sessionId: session.id, launchId: session.launchId ?? null };
+  return {
+    sessionId: sessionReference(session, "catalog-session", session.id),
+    launchId: session.launchId
+      ? sessionReference(session, "session-launch", session.launchId)
+      : null,
+  };
 }

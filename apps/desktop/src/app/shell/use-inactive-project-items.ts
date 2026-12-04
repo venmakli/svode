@@ -81,11 +81,11 @@ export function useInactiveProjectItems(
   const sessionSpaceName = useCallback(
     (session: AgentSession) =>
       session.scopeKind === "space"
-        ? (spaces.list.find(
+        ? ((session.linked?.spaces??spaces.list).find(
             (space) =>
               space.id === session.spaceId || space.path === session.spacePath,
           )?.name ?? null)
-        : project.name,
+        : session.linked?.machineName??project.name,
     [project.name, spaces.list],
   );
   const close = useCallback(

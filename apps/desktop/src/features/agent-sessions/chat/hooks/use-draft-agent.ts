@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getActiveCopySession, isRemoteCopyKey } from "@/platform/runtime/copy-address";
-import { useSessionRuntime } from "../../hooks/use-session-runtime";
+import {useSessionExecution} from "../../hooks/session-execution-context";
+import {useSessionRuntime} from "../../hooks/use-session-runtime";
 import {
   holdDraftAgent,
   releaseDraftAgent,
@@ -45,19 +46,20 @@ export function useDraftAgent(agent: string | null, cwd: string) {
     value: DraftAgentState;
     hold: DraftHold;
   } | null>(null);
-  const { available, epoch } = useSessionRuntime();
-  const enabled = !isRemoteCopyKey(cwd) || available;
+  const { available, epoch,sourceEpoch } = useSessionRuntime();
+  const execution=useSessionExecution(); const lease=execution?.lease;const projectPath=execution?.projectPath;
+  const enabled = execution ? available : !isRemoteCopyKey(cwd) || available;
   const copySession = getActiveCopySession();
-  const key = JSON.stringify([agent, cwd, attempt, enabled, copySession, epoch]);
+  const key = JSON.stringify([agent, cwd, attempt, enabled, copySession, epoch,lease,sourceEpoch]);
   useEffect(() => {
     if (!agent || !enabled) return;
     let current = true;
     let hold: number | null = null;
     const sameCopy = () => getActiveCopySession() === copySession;
     const release = () => {
-      if (hold !== null && sameCopy()) void releaseDraftAgent(hold).catch(() => {});
+      if (hold !== null && (lease || sameCopy())) void releaseDraftAgent(hold,lease).catch(() => {});
     };
-    holdDraftAgent(agent, cwd)
+    holdDraftAgent(agent, cwd,lease,projectPath)
       .then((outcome) => {
         hold = outcome.hold;
         if (!current || !sameCopy()) {
@@ -89,7 +91,7 @@ export function useDraftAgent(agent: string | null, cwd: string) {
       current = false;
       release();
     };
-  }, [agent, cwd, key, enabled, copySession]);
+  }, [agent, cwd, key, enabled, copySession,lease,projectPath]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
   // Reconnecting to the same Space needs a new hold even if the agent
   // and Space keys repeat. Never re-expose the previous hold meanwhile.

@@ -349,6 +349,7 @@ impl RemoteProject {
         state.participant = Some(hello.caller.participant_id);
         self.connection_state.lock().unwrap().capabilities = hello.capabilities.clone();
         let client = Arc::new(client);
+        state.generation = state.generation.wrapping_add(1);
         state.client = Some(client.clone());
         Ok(client)
     }

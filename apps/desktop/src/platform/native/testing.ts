@@ -19,11 +19,37 @@ export function mockNativeIpc(
     const input = args as {
       request:
         | { type: "call"; operation: string; params: Record<string, unknown> }
+        | {
+            type: "linked_session_source";
+            association: unknown;
+            passive: boolean;
+            force: boolean;
+          }
+        | { type: "linked_session_release"; lease: string }
+        | {
+            type: "linked_session_call";
+            lease: string;
+            operation: string;
+            params: Record<string, unknown>;
+          }
         | { type: "managed_attachment_import"; params: Record<string, unknown> }
         | { type: "check_attachment_import"; projectPath: string; key: unknown }
-        | { type: "send_chat_attachments"; projectPath: string; attempt: string; intent: unknown }
-        | { type: "cancel_chat_attachments"; projectPath: string; attempt: string }
-        | { type: "check_chat_attachments"; projectPath: string; attempt: string }
+        | {
+            type: "send_chat_attachments";
+            projectPath: string;
+            attempt: string;
+            intent: unknown;
+          }
+        | {
+            type: "cancel_chat_attachments";
+            projectPath: string;
+            attempt: string;
+          }
+        | {
+            type: "check_chat_attachments";
+            projectPath: string;
+            attempt: string;
+          }
         | { type: "open_web_viewport"; source: unknown; theme: unknown }
         | {
             type: "set_web_viewport_theme";
@@ -51,13 +77,30 @@ export function mockNativeIpc(
       const { type, ...params } = input.request;
       return handler(type, params);
     }
+    if (
+      input.request.type === "linked_session_source" ||
+      input.request.type === "linked_session_release"
+    )
+      return handler(input.request.type, input.request);
+    if (input.request.type === "linked_session_call")
+      return handler(input.request.operation, {
+        ...input.request.params,
+        lease: input.request.lease,
+        ...(input.channel ? { channel: input.channel } : {}),
+      });
     if (input.request.type === "managed_attachment_import")
       return handler(input.request.type, input.request.params);
     if (input.request.type === "check_attachment_import")
       return handler(input.request.type, input.request);
     if (input.request.type === "send_chat_attachments")
-      return handler(input.request.type, { ...input.request, channel: input.channel });
-    if (input.request.type === "cancel_chat_attachments" || input.request.type === "check_chat_attachments")
+      return handler(input.request.type, {
+        ...input.request,
+        channel: input.channel,
+      });
+    if (
+      input.request.type === "cancel_chat_attachments" ||
+      input.request.type === "check_chat_attachments"
+    )
       return handler(input.request.type, input.request);
     if (
       input.request.operation === "watch_space" ||

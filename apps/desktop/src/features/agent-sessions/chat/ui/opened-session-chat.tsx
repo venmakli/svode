@@ -22,7 +22,8 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { useAgentSessionCatalog } from "../../hooks/use-agent-session-catalog";
-import { useSessionRuntime } from "../../hooks/use-session-runtime";
+import {useSessionExecution} from "../../hooks/session-execution-context";
+import {useSessionRuntime} from "../../hooks/use-session-runtime";
 import { sessionRuntimeMessage } from "../../model/runtime-status";
 import type { ScopeMark } from "../../lib";
 import { signInAgent, type AgentSessionKeyDto } from "../api/chat";
@@ -77,9 +78,11 @@ export function OpenedSessionChat({
   onCopyResumeCommand: (() => void) | null;
   onOpenAgentSettings?: () => void;
 }) {
-  const projectPath = useAgentSessionCatalog((state) => state.projectPath);
+  const linked=useSessionExecution();
+  const artifactProjectPath = useAgentSessionCatalog((state) => state.projectPath);
+  const projectPath=linked?.projectPath??artifactProjectPath;
   const runtime = useSessionRuntime();
-  const opening = useSessionOpening(projectPath, sessionId, runtime.available);
+  const opening = useSessionOpening(projectPath, sessionId, runtime.available, linked?.lease,runtime.sourceEpoch);
   const dictionary = useAgentAdapterDictionary();
   const [signIn, setSignIn] = useState<string | null>(null);
   const state = opening.opening;

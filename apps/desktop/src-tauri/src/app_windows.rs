@@ -577,6 +577,9 @@ pub fn bind_window_project(
         .state::<AppWindowState>()
         .bind_project(window_label, project_id, view);
     if let WindowBinding::Bound { previous } = &binding {
+        app.state::<crate::runtime::remote::RemoteRoutes>()
+            .linked
+            .release_window(app, window_label);
         app.state::<svode_runtime::content_source::ContentSourceState>()
             .revoke_consumer(window_label);
         app.state::<crate::apps::AppSourceState>()
@@ -707,6 +710,9 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             remember_last_view(app);
         }
         WindowEvent::Destroyed => {
+            app.state::<crate::runtime::remote::RemoteRoutes>()
+                .linked
+                .release_window(app, &label);
             if let Some(attempts) = app.try_state::<crate::ssh::inspection::Attempts>() {
                 attempts.release_webview(&label);
             }

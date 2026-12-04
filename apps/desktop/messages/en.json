@@ -3285,5 +3285,11 @@
   "project_copies_no_candidates": "No other registered project on this machine",
   "project_copies_no_machines": "No other configured machines",
   "project_copies_remove_copy": "Remove this copy…",
-  "project_copies_changed": "The linked project copies changed. Choose a copy again."
+  "project_copies_changed": "The linked project copies changed. Choose a copy again.",
+  "sessions_execution_copy": "The agent will work with the copy on {machine}.",
+  "sessions_execution_unsynced": "Latest edits have not been pushed yet.",
+  "sessions_execution_machine": "Execution machine",
+  "sessions_source_unavailable": "Machine unavailable · last connection {time}",
+  "sessions_source_name": "Machine: {machine}",
+  "sessions_source_retry": "Retry connection"
 }

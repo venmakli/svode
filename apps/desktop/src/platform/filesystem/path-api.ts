@@ -1,6 +1,6 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { invokeCommand } from "@/platform/native/invoke";
-import { invokeRuntime } from "@/platform/runtime/client";
+import { invokeRuntime,invokeLinkedSession } from "@/platform/runtime/client";
 
 export function pathExists(path: string): Promise<boolean> {
   return invokeCommand<boolean>("path_exists", { path });
@@ -36,9 +36,9 @@ export function pathKind(path: string): Promise<LocalPathDto | null> {
 
 export function projectPathKind(
   projectPath: string,
-  path: string,
+  path: string,lease?:string,
 ): Promise<LocalPathDto | null> {
-  return invokeRuntime("project_path_kind", { projectPath, path });
+  return lease?invokeLinkedSession(lease,"project_path_kind",{projectPath,path}):invokeRuntime("project_path_kind", { projectPath, path });
 }
 
 /** The user's home folder. */
@@ -50,8 +50,9 @@ export function homeDirectory(): Promise<string> {
 export function searchProjectFiles(
   projectPath: string,
   query: string,
-  limit: number,
+  limit: number,lease?:string,
 ): Promise<string[]> {
+  if(lease)return invokeLinkedSession<string[]>(lease,"search_project_files",{projectPath,query,limit});
   return invokeRuntime<string[]>("search_project_files", {
     projectPath,
     query,

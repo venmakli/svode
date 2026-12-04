@@ -3,17 +3,27 @@ import {
   type NavigationItem,
   type NavigationKey,
 } from "@/features/navigation";
-import { isRemoteCopyKey, remoteRelatedId } from "@/platform/runtime/copy-address";
+import {
+  isRemoteCopyKey,
+  remoteRelatedId,
+} from "@/platform/runtime/copy-address";
 import type { AgentSessionsListResult } from "../api";
 import { isPendingSessionId } from "./pending";
-import { agentSessionHasId } from "./target";
+import {
+  agentSessionHasId,
+  agentSessionHasLaunchId,
+  sessionReference,
+} from "./target";
 import type { AgentSession } from "./types";
 
 /** Navigation key of a session: its catalog id. */
 export function agentSessionNavigationKey(
   session: AgentSession,
 ): NavigationKey {
-  return { kind: "session", sessionId: session.id };
+  return {
+    kind: "session",
+    sessionId: sessionReference(session, "catalog-session", session.id),
+  };
 }
 
 export function agentSessionNavigationItem(
@@ -37,7 +47,8 @@ export function pinnableAgentSessionItem(
 
 function addressesSession(key: NavigationKey, session: AgentSession) {
   if (key.kind === "session") return agentSessionHasId(session, key.sessionId);
-  if (key.kind === "sessionLaunch") return key.launchId === session.launchId;
+  if (key.kind === "sessionLaunch")
+    return agentSessionHasLaunchId(session, key.launchId);
   return false;
 }
 
@@ -84,32 +95,62 @@ export function confirmedMissingAgentSessionKeys(
       (sourceRead.get(report.source) ?? true) && report.status === "ok",
     );
   }
-  const everySourceRead = result.sources.every(
-    (report) => report.status === "ok",
-  );
+  const everySourceRead =
+    result.sources.length > 0 &&
+    result.sources.every((report) => report.status === "ok");
   return keys.filter((key) => {
     if (key.kind === "session") {
       const raw = isRemoteCopyKey(result.projectPath)
         ? remoteRelatedId(
-            key.sessionId, result.projectPath,
+            key.sessionId,
+            result.projectPath,
             `catalog-session:${result.owner?.participantId}`,
           )
-        : isRemoteCopyKey(key.sessionId) ? null : key.sessionId;
+        : isRemoteCopyKey(key.sessionId)
+          ? result.linkedSources?.[0] && result.owner
+            ? remoteRelatedId(
+                key.sessionId,
+                `svode-remote:${JSON.stringify([result.owner.machineId, result.linkedSources[0].address.projectId])}`,
+                `catalog-session:${result.owner.participantId}`,
+              )
+            : null
+          : key.sessionId;
       if (raw === null) return false;
       const source = raw.slice(0, raw.indexOf(":"));
       return (
         sourceRead.get(source) === true &&
-        !result.sessions.some((session) => addressesSession(key, session))
+        !result.sessions.some(
+          (session) =>
+            agentSessionHasId(session, raw) || addressesSession(key, session),
+        )
       );
     }
     if (key.kind === "sessionLaunch") {
       if (isRemoteCopyKey(result.projectPath)) {
-        if (remoteRelatedId(key.launchId, result.projectPath,
-          `session-launch:${result.owner?.participantId}`) === null) return false;
-      } else if (isRemoteCopyKey(key.launchId)) return false;
+        if (
+          remoteRelatedId(
+            key.launchId,
+            result.projectPath,
+            `session-launch:${result.owner?.participantId}`,
+          ) === null
+        )
+          return false;
+      } else if (
+        isRemoteCopyKey(key.launchId) &&
+        (!result.linkedSources?.[0] ||
+          !result.owner ||
+          remoteRelatedId(
+            key.launchId,
+            `svode-remote:${JSON.stringify([result.owner.machineId, result.linkedSources[0].address.projectId])}`,
+            `session-launch:${result.owner.participantId}`,
+          ) === null)
+      )
+        return false;
       return (
         everySourceRead &&
-        !result.sessions.some((session) => session.launchId === key.launchId)
+        !result.sessions.some((session) =>
+          agentSessionHasLaunchId(session, key.launchId),
+        )
       );
     }
     return false;

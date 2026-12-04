@@ -57,6 +57,14 @@ export function buildAgentSessionScopes({
   return scopes;
 }
 
+/** Child Space registration ids are portable; the host-qualified ids for
+ * two clones still name the same logical Space, not two runtime addresses. */
+function portableSpaceId(id:string|undefined):string|undefined {
+  if(!id?.startsWith("svode-remote:"))return id;
+  try {const parts:unknown=JSON.parse(id.slice("svode-remote:".length));if(Array.isArray(parts)&&parts.length===3&&typeof parts[2]==="string")return parts[2];}catch{/* invalid issued key */}
+  return undefined;
+}
+
 /**
  * Whether a session is one of the Space's own sessions by the scope resolver:
  * the project root holds its own sessions, not those of child Spaces.
@@ -66,6 +74,7 @@ export function isAgentSessionInScope(
   scope: AgentSessionScopeGroup,
 ): boolean {
   if (scope.kind === "project") return session.scopeKind === "project";
+  if(session.linked&&session.scopeKind==="space") {const id=portableSpaceId(session.spaceId);return Boolean(id&&id===portableSpaceId(scope.scopeId));}
   return (
     session.scopeKind === "space" &&
     (session.spaceId === scope.scopeId || session.spacePath === scope.path)

@@ -1,3 +1,5 @@
+import { useSessionExecution } from "./session-execution-context";
+import type { LinkedSessionSourceView } from "../api";
 import {
   projectRuntimeAvailable,
   useProjectConnection,
@@ -5,8 +7,10 @@ import {
 import { useSpace } from "@/features/space";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 
-/** The project window is bound to the session machine; there is no local fallback. */
-export function useSessionRuntime() {
+/** Session views and drafts may use a linked source without moving artifacts. */
+export function useSessionRuntime(source?: LinkedSessionSourceView) {
+  const context = useSessionExecution();
+  const linked = source ?? context;
   const projectPath = useSpace((state) => state.activeRootPath);
   const remote = isRemoteCopyKey(projectPath);
   const {
@@ -33,6 +37,26 @@ export function useSessionRuntime() {
     !remote ||
     !connected ||
     status?.capabilities?.includes("device_agents") === true;
+  if (linked) {
+    const available =
+      linked.available &&
+      Boolean(linked.lease) &&
+      connected &&
+      (linked.capabilities ?? []).includes("agent_sessions");
+    const capabilities = linked.capabilities ?? [];
+    return {
+      remote: isRemoteCopyKey(linked.projectPath),
+      connected: available,
+      supported: capabilities.includes("agent_sessions"),
+      deviceAgentsSupported: capabilities.includes("device_agents"),
+      terminalsSupported: available && capabilities.includes("terminals"),
+      pending: false,
+      phase: available ? undefined : ("disconnected" as const),
+      epoch,
+      sourceEpoch: `${linked.instanceId ?? ""}:${linked.generation ?? 0}`,
+      available,
+    };
+  }
   return {
     remote,
     connected,
@@ -44,6 +68,7 @@ export function useSessionRuntime() {
     pending,
     phase: status?.phase,
     epoch,
+    sourceEpoch: undefined,
     available: connected && supported,
   };
 }

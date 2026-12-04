@@ -677,3 +677,31 @@ test("a pending attempt in Space A is not the start result of Space B", async ()
   ).rejects.toThrow("unknown A");
   expect(scopes).toEqual([rootScope.path, child.path]);
 });
+
+test("stale linked session callbacks cannot reenter or close through a newer admission", async () => {
+  const api = fakeCatalogApi();
+  const row = listedSession({
+    id: "codex:linked",
+    owner: { machineId: "b", participantId: "owner-b" },
+    linked: {
+      address: { machineId: "b", projectId: "project-b" },
+      groupId: "group",
+      originAdmission: "origin",
+      targetAdmission: "member-old",
+      machineName: "B",
+      projectPath: "/b",
+      available: true,
+      lease: "old",
+    },
+    runtime: { ptyId: "pty-b", live: true },
+  });
+  api.listed = [row];
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/project");
+  await store.getState().load();
+  api.listed = [{ ...row, linked: { ...row.linked!, targetAdmission: "member-new", lease: "new" } }];
+  await store.getState().load();
+  await store.getState().reenter(row);
+  await store.getState().closeTerminal(row.id, "pty-b", row);
+  expect(api.calls.some(call => call.startsWith("reenter:") || call.startsWith("close:"))).toBe(false);
+});

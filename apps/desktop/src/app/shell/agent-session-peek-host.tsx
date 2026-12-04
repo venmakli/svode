@@ -116,7 +116,7 @@ export function useShowStartedSessionInMainArea() {
     (started: NewSessionStarted, spacePath: string) =>
       showSession(
         { sessionId: started.sessionId, launchId: null },
-        scopes(spacePath),
+        started.session.lease?null:scopes(spacePath),
       ),
     [scopes, showSession],
   );
@@ -138,6 +138,7 @@ function useSessionScopesBySpacePath() {
 type SessionSpace = { spaceId: string | null } | null;
 
 function sessionSpaceOf(session: AgentSession | null): SessionSpace {
+  if(session?.linked)return null;
   if (session?.scopeKind === "space" && session.spaceId) {
     return { spaceId: session.spaceId };
   }

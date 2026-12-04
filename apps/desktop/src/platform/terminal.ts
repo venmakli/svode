@@ -3,6 +3,8 @@ import { invokeCommand as invoke } from "@/platform/native/invoke";
 import { listen, type UnlistenFn } from "@/platform/native/events";
 import {
   invokeRuntime,
+  invokeLinkedSession,
+  openLinkedSessionStream,
   openRuntimeStream,
   RuntimeCapabilityUnavailableError,
 } from "@/platform/runtime/client";
@@ -74,11 +76,18 @@ export type TerminalAttachmentMessage =
 // Addresses are issued by spawn/list and remain fixed for the PTY.
 // A detached callback must not fall through to managed compatibility IPC.
 const panelProjects = new Map<string, string>();
+const panelLeases = new Map<string, string>();
 // Explicit private sign-in identity only, until 3.9e.2. Missing addressed
 // terminals never fall through to a client-native command.
 const privateSignIn = new Set<string>();
-export function bindTerminalProject(ptyId: string, projectPath: string): void {
+export function bindTerminalProject(
+  ptyId: string,
+  projectPath: string,
+  lease?: string,
+): void {
   panelProjects.set(ptyId, projectPath);
+  if (lease) panelLeases.set(ptyId, lease);
+  else panelLeases.delete(ptyId);
 }
 export function bindPrivateSignInTerminal(ptyId: string): void {
   privateSignIn.add(ptyId);
@@ -89,17 +98,26 @@ function requirePrivateSignIn(ptyId: string): void {
 }
 
 interface PanelRoute {
+  lease?: string;
   attachmentId: string | null;
   grant: string | null;
   subscription: string | null;
 }
 const activePanels = new Map<string, PanelRoute>();
 
-function releasePanelSubscription(projectPath: string, subscription: string) {
-  return invokeRuntime("terminal_unsubscribe", {
-    projectPath,
-    subscription,
-  }).catch(() => {});
+function releasePanelSubscription(
+  projectPath: string,
+  subscription: string,
+  lease?: string,
+) {
+  return (
+    lease
+      ? invokeLinkedSession(lease, "terminal_unsubscribe", {
+          projectPath,
+          subscription,
+        })
+      : invokeRuntime("terminal_unsubscribe", { projectPath, subscription })
+  ).catch(() => {});
 }
 
 export async function openTerminalAttachment(
@@ -111,18 +129,31 @@ export async function openTerminalAttachment(
   if (!projectPath) throw new Error("Terminal has no project address");
   void detachPanelRoute(ptyId);
   const route: PanelRoute = {
+    lease: panelLeases.get(ptyId),
     attachmentId: null,
     grant: null,
     subscription: null,
   };
   activePanels.set(ptyId, route);
   try {
-    const connection = await runtimeSignalConnection();
+    const connection = route.lease
+      ? undefined
+      : await runtimeSignalConnection();
     if (activePanels.get(ptyId) !== route) return;
-    const subscription = await openRuntimeStream<
-      string,
-      TerminalAttachmentMessage
-    >(
+    const open = route.lease
+      ? (
+          operation: string,
+          params: Record<string, unknown>,
+          callback: (message: TerminalAttachmentMessage) => void,
+        ) =>
+          openLinkedSessionStream<string, TerminalAttachmentMessage>(
+            route.lease!,
+            operation,
+            params,
+            callback,
+          )
+      : openRuntimeStream<string, TerminalAttachmentMessage>;
+    const subscription = await open(
       "terminal_subscribe",
       { projectPath, ptyId, after },
       (message) => {
@@ -143,7 +174,7 @@ export async function openTerminalAttachment(
       connection,
     );
     if (activePanels.get(ptyId) !== route) {
-      void releasePanelSubscription(projectPath, subscription);
+      void releasePanelSubscription(projectPath, subscription, route.lease);
     } else {
       route.subscription = subscription;
     }
@@ -166,9 +197,24 @@ export function detachPanelRoute(ptyId: string): Promise<unknown> {
   activePanels.delete(ptyId);
   const projectPath = panelProjects.get(ptyId);
   if (route?.subscription && projectPath) {
-    return releasePanelSubscription(projectPath, route.subscription);
+    return releasePanelSubscription(
+      projectPath,
+      route.subscription,
+      route.lease,
+    );
   }
   return Promise.resolve();
+}
+
+function terminalCall<T>(
+  ptyId: string,
+  operation: string,
+  params: Record<string, unknown>,
+  lease: string | null | undefined = panelLeases.get(ptyId),
+): Promise<T> {
+  return lease
+    ? invokeLinkedSession<T>(lease, operation, params)
+    : invokeRuntime<T>(operation, params);
 }
 
 export async function takeoverTerminal(ptyId: string): Promise<void> {
@@ -176,7 +222,12 @@ export async function takeoverTerminal(ptyId: string): Promise<void> {
   const attachment = activePanels.get(ptyId)?.attachmentId;
   if (!projectPath || !attachment)
     throw new Error(m.runtime_error_connection_unavailable());
-  await invokeRuntime("terminal_takeover", { projectPath, ptyId, attachment });
+  await terminalCall(
+    ptyId,
+    "terminal_takeover",
+    { projectPath, ptyId, attachment },
+    activePanels.get(ptyId)?.lease ?? null,
+  );
 }
 
 export interface RegisterAgentTerminalSessionInput {
@@ -282,13 +333,19 @@ export async function writeTerminal(
     requirePrivateSignIn(ptyId);
     return invoke("managed_terminal_write", { ptyId, data });
   }
+  const lease = activePanels.get(ptyId)?.lease ?? null;
   return queuePanelMutation(ptyId, pendingWrites, (grant) =>
-    invokeRuntime<void>("terminal_write", {
-      projectPath,
+    terminalCall<void>(
       ptyId,
-      grant,
-      data,
-    }),
+      "terminal_write",
+      {
+        projectPath,
+        ptyId,
+        grant,
+        data,
+      },
+      lease,
+    ),
   );
 }
 
@@ -302,21 +359,27 @@ export async function resizeTerminal(
     requirePrivateSignIn(ptyId);
     return invoke("managed_terminal_resize", { ptyId, cols, rows });
   }
+  const lease = activePanels.get(ptyId)?.lease ?? null;
   return queuePanelMutation(ptyId, pendingResizes, (grant) =>
-    invokeRuntime<void>("terminal_resize", {
-      projectPath,
+    terminalCall<void>(
       ptyId,
-      grant,
-      cols,
-      rows,
-    }),
+      "terminal_resize",
+      {
+        projectPath,
+        ptyId,
+        grant,
+        cols,
+        rows,
+      },
+      lease,
+    ),
   );
 }
 
 export async function killTerminal(ptyId: string): Promise<void> {
   const projectPath = panelProjects.get(ptyId);
   if (projectPath)
-    return invokeRuntime("terminal_kill", { projectPath, ptyId });
+    return terminalCall(ptyId, "terminal_kill", { projectPath, ptyId });
   requirePrivateSignIn(ptyId);
   return invoke<void>("managed_terminal_kill", { ptyId }).then(() => {
     privateSignIn.delete(ptyId);
@@ -335,7 +398,7 @@ export async function prepareTerminalPaths(
       ),
     );
   if (projectPath)
-    return invokeRuntime("terminal_prepare_paths", {
+    return terminalCall(ptyId, "terminal_prepare_paths", {
       projectPath,
       ptyId,
       paths,
@@ -365,7 +428,7 @@ export async function prepareTerminalResourcePaths(
   const prepared: string[] = [];
   for (const resource of resources) {
     prepared.push(
-      await invokeRuntime<string>("terminal_prepare_resource_paths", {
+      await terminalCall<string>(ptyId, "terminal_prepare_resource_paths", {
         projectPath,
         spacePath: resource.spacePath,
         ptyId,
@@ -383,7 +446,9 @@ export function registerAgentTerminalSession(
 ): Promise<void> {
   if (panelProjects.get(input.ptyId) !== input.projectPath)
     return Promise.reject(new Error(m.runtime_error_connection_unavailable()));
-  return invokeRuntime("terminal_register_agent_session", { ...input });
+  return terminalCall(input.ptyId, "terminal_register_agent_session", {
+    ...input,
+  });
 }
 
 export function onTerminalOutput(

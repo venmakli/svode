@@ -13,12 +13,12 @@ export interface SearchPagesByTitleInput {
 }
 
 export function searchPagesByTitle(
-  input: SearchPagesByTitleInput,
+  input: SearchPagesByTitleInput,lease?:string,
 ): Promise<SearchResponse> {
   return searchProjectPagesByTitle({
     projectPath: input.projectPath,
     query: input.query,
     limit: input.limit,
     scope: input.scope,
-  });
+  },lease);
 }

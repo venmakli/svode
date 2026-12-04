@@ -65,7 +65,6 @@ export function useAgentSessionView(
   target: AgentSessionTarget,
   { focusTerminal: focusOnOpen = false }: AgentSessionOpenOptions = {},
 ): AgentSessionView {
-  const runtime = useSessionRuntime();
   const projectPath = useAgentSessionCatalog((state) => state.projectPath);
   const catalog = useAgentSessionCatalog((state) => state.result);
   const catalogError = useAgentSessionCatalog((state) => state.error);
@@ -90,8 +89,9 @@ export function useAgentSessionView(
 
   const sessionId = resolveAgentSessionId(target, sessions, pendingHandoffs);
   const session = sessions.find((item) => item.id === sessionId) ?? null;
+  const runtime=useSessionRuntime(session?.linked);
   const reentryResult = reentryResults[sessionId] ?? null;
-  const ptyId = session?.runtime?.ptyId ?? reentryResult?.ptyId ?? null;
+  const ptyId = runtime.available ? session?.runtime?.ptyId ?? reentryResult?.ptyId ?? null : null;
   const reentering = reenteringSessionIds.has(sessionId);
 
   const { sessionId: targetSessionId, launchId: targetLaunchId } = target;
@@ -116,10 +116,8 @@ export function useAgentSessionView(
     (!runtime.available ||
       catalogError !== null ||
       !catalog ||
-      confirmedMissingAgentSessionKeys(catalog, [
-        { kind: "session", sessionId },
-      ]).length === 0);
-  const unavailable = unresolved && !checking && remoteAbsenceUnconfirmed;
+      !(catalog.sourceLists??[catalog]).some(result=>confirmedMissingAgentSessionKeys(result,[{kind:"session",sessionId:target.sessionId}]).length>0));
+  const unavailable = Boolean(session?.sourceUnavailable || (session?.linked&&!runtime.available)) || unresolved && !checking && remoteAbsenceUnconfirmed;
 
   const listed = session !== null;
   useEffect(() => {
@@ -147,8 +145,8 @@ export function useAgentSessionView(
 
   const closeTerminal = useCallback(async () => {
     if (!ptyId) return;
-    await closeCatalogTerminal(sessionId, ptyId);
-  }, [closeCatalogTerminal, ptyId, sessionId]);
+    await closeCatalogTerminal(sessionId, ptyId, session ?? undefined);
+  }, [closeCatalogTerminal, ptyId, sessionId, session]);
 
   const externalTerminalCwd = isRemoteCopyKey(session?.projectPath)
     ? null

@@ -10,6 +10,7 @@ export interface PendingAgentSessionTerminal {
   scope: AgentSessionScopeGroup;
   cwd: string;
   createdAt: string;
+  linked?:AgentSession["linked"];
 }
 
 export function pendingSessionId(ptyId: string): string {
@@ -25,6 +26,9 @@ export function buildPendingAgentSession(
 ): AgentSession {
   const session: AgentSession = {
     id: pending.id,
+    linked:pending.linked,
+    projectPath:pending.linked?.projectPath,
+    machineName:pending.linked?.machineName,
     source: "unknown",
     sourceSessionId: pending.id,
     title: pending.title,
@@ -96,6 +100,7 @@ function sessionMatchesPendingScope(
   session: AgentSession,
   pending: PendingAgentSessionTerminal,
 ): boolean {
+  if (session.sourceUnavailable || session.linked?.lease !== pending.linked?.lease) return false;
   const sessionCwd = session.resumeCommand?.cwd ?? session.cwd;
   if (sessionCwd && !isRemoteCopyKey(sessionCwd))
     return samePath(sessionCwd, pending.cwd);

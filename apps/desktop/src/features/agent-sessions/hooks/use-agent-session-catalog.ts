@@ -1,5 +1,29 @@
-import { useEffect, useLayoutEffect, useMemo } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import { useStore } from "zustand";
+import {
+  useProjectCopies,
+  copyChoices,
+  copyAddress,
+  groupForCopy,
+} from "@/features/project-copies";
+import { useSpace } from "@/features/space";
+import {
+  getActiveCopySession,
+  subscribeActiveCopySession,
+} from "@/platform/runtime/copy-address";
+import { releaseLinkedSession } from "@/platform/runtime/client";
+import {
+  linkedCatalogSignature,
+  mergeLinkedCatalog,
+  readOwnLinkedSnapshot,
+  projectLinkedRow,
+  type LinkedCatalogGroup,
+} from "../api/linked-catalog";
 import { getNavigationState } from "@/features/navigation";
 import {
   closeManagedTerminalSurface,
@@ -11,6 +35,9 @@ import { getNativeErrorMessage } from "@/platform/native/errors";
 import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import {
   hotStatusAgentSessions,
+  holdAgentSessionCatalog,
+  type AgentSessionsListResult,
+  type LinkedSessionSourceView,
   listAgentSessions,
   raiseAgentSessionCatalog,
   reenterAgentSession,
@@ -31,12 +58,102 @@ import {
   type AgentSessionTarget,
 } from "../model";
 
+let linkedGroup:
+  | { group: LinkedCatalogGroup; projectPath: string; leases: Set<string> }
+  | undefined;
+async function readCatalog(
+  projectPath: string,
+  force = false,
+): Promise<AgentSessionsListResult> {
+  const owner = linkedGroup;
+  const base = force
+    ? refreshAgentSessions(projectPath)
+    : listAgentSessions(projectPath);
+  if (!owner || owner.projectPath !== projectPath) return base;
+  return mergeLinkedCatalog(
+    base.catch(() => readOwnLinkedSnapshot(owner.group, projectPath)),
+    owner.group,
+    false,
+    force,
+    (source) => {
+      if (linkedGroup !== owner) return false;
+      if (source.lease) owner.leases.add(source.lease);
+      return true;
+    },
+    undefined,
+    agentSessionCatalog.getState().result,
+  );
+}
+
+function readHotStatus(projectPath: string, sessionIds: string[]) {
+  const state = agentSessionCatalog.getState();
+  const ids = new Map<
+    string | undefined,
+    { source?: LinkedSessionSourceView; ids: string[] }
+  >();
+  for (const id of sessionIds) {
+    const row = state.sessions.find((session) => session.id === id);
+    if (!row || row.sourceUnavailable || (row.linked && (!row.linked.available || !row.linked.lease)))
+      continue;
+    const route = row?.linked?.lease;
+    const entry = ids.get(route) ?? { source: row?.linked, ids: [] };
+    entry.ids.push(id);
+    ids.set(route, entry);
+  }
+  return Promise.allSettled(
+    [...ids].map(async ([lease, { source, ids }]) => {
+      const result = await hotStatusAgentSessions(
+        source?.projectPath ?? projectPath,
+        ids,
+        lease,
+      );
+      if (!source) return result;
+      return {
+        ...result,
+        sessions: result.sessions.map((row) => projectLinkedRow(row, source)),
+      };
+    }),
+  ).then((results) => {
+    const successes = results.flatMap((result) =>
+      result.status === "fulfilled" ? [result.value] : [],
+    );
+    return {
+      projectPath,
+      generatedAt: new Date().toISOString(),
+      sessions: successes.flatMap((result) => result.sessions),
+      checkedSessions: successes.reduce((n, r) => n + r.checkedSessions, 0),
+      updatedSessions: successes.reduce((n, r) => n + r.updatedSessions, 0),
+      skippedSessions: 0,
+    };
+  });
+}
+
+function reenterSource(projectPath: string, id: string, row: AgentSession) {
+  if (
+    row?.linked &&
+    (!row.linked.available || !row.linked.lease || !row.linked.projectPath)
+  )
+    return Promise.reject(new Error("Session source unavailable"));
+  return reenterAgentSession(
+    row?.linked?.projectPath ?? projectPath,
+    id,
+    row?.linked?.lease,
+  );
+}
+
 const agentSessionCatalog = createAgentSessionCatalogStore({
-  list: listAgentSessions,
-  refresh: refreshAgentSessions,
-  raiseCatalog: raiseAgentSessionCatalog,
-  hotStatus: hotStatusAgentSessions,
-  reenter: reenterAgentSession,
+  list: readCatalog,
+  refresh: (projectPath) => readCatalog(projectPath, true),
+  raiseCatalog: async () => {
+    await Promise.allSettled([
+      raiseAgentSessionCatalog(),
+      ...[...(linkedGroup?.leases ?? [])].map((lease) =>
+        raiseAgentSessionCatalog(lease),
+      ),
+    ]);
+  },
+  hotStatus: readHotStatus,
+  reenter: reenterSource,
   spawnTerminal: spawnManagedTerminalSurface,
   closeTerminal: closeManagedTerminalSurface,
   registerTerminal: registerAgentTerminalSession,
@@ -65,15 +182,49 @@ const browserRefreshEnvironment: AgentSessionCatalogRefreshEnvironment = {
  * lifecycle. Mount once in app composition, independent of any screen.
  */
 export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
+  const copyAdmission = useSyncExternalStore(
+    subscribeActiveCopySession,
+    getActiveCopySession,
+    () => undefined,
+  );
+  const { catalog } = useProjectCopies();
+  const activeRootId = useSpace((state) => state.activeRootId);
+  const rootSpaces = useSpace((state) => state.rootSpaces);
+  const group = groupForCopy(catalog, activeRootId);
+  const origin =
+    catalog && activeRootId ? copyAddress(activeRootId, catalog) : null;
+  const linked =
+    group && origin && catalog && activeRootId
+      ? {
+          groupId: group.id,
+          origin,
+          admissions: group.admissions,
+          choices: copyChoices(catalog, group, activeRootId, rootSpaces),
+        }
+      : undefined;
+  const groupKey = linkedCatalogSignature(linked);
   // Layout effect: passive effects of the same commit already see the project.
   useLayoutEffect(() => {
+    agentSessionCatalog.getState().setProject(null);
     agentSessionCatalog.getState().setProject(projectPath);
     if (!projectPath) return;
-    return startAgentSessionCatalogRefresh(
+    const owner = linked
+      ? { group: linked, projectPath, leases: new Set<string>() }
+      : undefined;
+    linkedGroup = owner;
+    const stop = startAgentSessionCatalogRefresh(
       agentSessionCatalog,
       browserRefreshEnvironment,
     );
-  }, [projectPath]);
+    return () => {
+      stop();
+      if (linkedGroup === owner) linkedGroup = undefined;
+      for (const lease of owner?.leases ?? [])
+        void releaseLinkedSession(lease).catch(() => {});
+    };
+    // Group membership, rather than a recreated label/list object, owns admission.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectPath, groupKey, copyAdmission]);
 
   // A restored channel invalidates the host projection independently of
   // foreground visibility and the normal catalogue polling cadence.
@@ -108,15 +259,21 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
   useEffect(() => {
     let missing: ReadonlySet<string> = new Set();
     return agentSessionCatalog.subscribe((state, previous) => {
-      if (!state.result || state.listedAt === previous.listedAt) return;
+      if (!state.result || state.projectPath !== previous.projectPath) {
+        missing = new Set();
+        return;
+      }
+      if (state.listedAt === previous.listedAt) return;
       const navigation = getNavigationState();
       if (navigation.projectPath !== state.projectPath) return;
       const items = [...navigation.pinned, ...navigation.kept];
       const confirmed = goneAgentSessionKeys(
         missing,
-        confirmedMissingAgentSessionKeys(
-          state.result,
-          items.map((item) => item.key),
+        (state.result.sourceLists ?? [state.result]).flatMap((result) =>
+          confirmedMissingAgentSessionKeys(
+            result,
+            items.map((item) => item.key),
+          ),
         ),
       );
       missing = confirmed.missing;
@@ -146,6 +303,26 @@ export function useAgentSessionCatalog<T>(
   selector: (state: AgentSessionCatalogState) => T,
 ): T {
   return useStore(agentSessionCatalog, selector);
+}
+
+/** Collection holds follow each admitted source, not the window's route. */
+export function useAgentSessionCatalogHold() {
+  const leases = useAgentSessionCatalog((state) =>
+    (state.result?.linkedSources ?? [])
+      .filter((source) => source.available && source.lease)
+      .map((source) => source.lease!)
+      .sort()
+      .join(","),
+  );
+  useEffect(() => {
+    const releases = [
+      holdAgentSessionCatalog(),
+      ...leases.split(",").filter(Boolean).map(holdAgentSessionCatalog),
+    ];
+    return () => {
+      for (const release of releases) release();
+    };
+  }, [leases]);
 }
 
 /** Sessions as listed by the read-model, without local pending records. */

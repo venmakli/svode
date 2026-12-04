@@ -14,7 +14,6 @@ import { navigationKeyId, useNavigationState } from "@/features/navigation";
 import type { ScopeOwnerRef } from "@/features/scope-surfaces";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import {
-  holdAgentSessionCatalog,
   openSessionCwdInExternalTerminal,
 } from "../api";
 import {
@@ -34,7 +33,7 @@ import {
   toAgentSessionsPresentationState,
   type AgentSessionsPresentationActions,
 } from "../ui/sessions-presentation";
-import { useAgentSessionCatalog } from "./use-agent-session-catalog";
+import { useAgentSessionCatalog,useAgentSessionCatalogHold } from "./use-agent-session-catalog";
 import { useAgentSessionScopes } from "./use-agent-session-scopes";
 import { useOpenNewSession } from "./use-open-new-session";
 import * as m from "@/paraglide/messages.js";
@@ -94,7 +93,7 @@ export function useAgentSessionsCollection({
 
   // Opening the collection asks the catalog for the full list and keeps the
   // connections of agents whose catalogue is their ACP list while it is open.
-  useEffect(() => holdAgentSessionCatalog(), []);
+  useAgentSessionCatalogHold();
   useEffect(() => {
     void load();
   }, [load]);
@@ -113,21 +112,22 @@ export function useAgentSessionsCollection({
     return load({ force: true });
   }, [load, raiseCatalog]);
   // Each list read also re-reads the Routines of its launches.
-  const routineOf = useRoutineLaunchLinks(
+  const localRoutineOf = useRoutineLaunchLinks(
     owner.projectPath,
     items ?? NO_ITEMS,
     result?.generatedAt,
   );
 
+  const routineOf=(session:AgentSession)=>session.linked?null:localRoutineOf(session);
   const terminalOf = useCallback(
     (session: AgentSession) =>
-      session.runtime?.ptyId ?? reentryResults[session.id]?.ptyId ?? null,
+      session.sourceUnavailable?null:session.runtime?.ptyId ?? reentryResults[session.id]?.ptyId ?? null,
     [reentryResults],
   );
 
   const closeTerminal = useCallback(
     ({ session, ptyId }: AgentSessionTerminalClose) => {
-      void closeCatalogTerminal(session.id, ptyId).catch((closeError) => {
+      void closeCatalogTerminal(session.id, ptyId, session).catch((closeError) => {
         toast.error(m.sessions_toast_close_terminal_failed(), {
           description: getNativeErrorMessage(closeError),
         });
@@ -212,7 +212,7 @@ export function useAgentSessionsCollection({
     onOpenRoutine,
     onOpenExternalTerminal: (session) => {
       const cwd = session.resumeCommand?.cwd ?? session.cwd;
-      if (!cwd) return;
+      if (!cwd||session.linked||session.sourceUnavailable) return;
       void openSessionCwdInExternalTerminal(cwd).catch((openError) => {
         toast.error(m.sessions_toast_external_terminal_failed(), {
           description: getNativeErrorMessage(openError),

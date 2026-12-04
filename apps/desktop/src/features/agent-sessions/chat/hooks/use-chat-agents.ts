@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { getActiveCopySession } from "@/platform/runtime/copy-address";
-import { useSessionRuntime } from "../../hooks/use-session-runtime";
+import {useSessionExecution} from "../../hooks/session-execution-context";
+import {useSessionRuntime} from "../../hooks/use-session-runtime";
 import { listChatAgents } from "../api/chat";
 import type { ChatAgents } from "../model/agents";
 
@@ -9,13 +10,14 @@ import type { ChatAgents } from "../model/agents";
  * time `enabled` turns on and on demand; reading starts no agent process.
  */
 export function useChatAgents(enabled = true) {
-  const { connected, deviceAgentsSupported, epoch, remote } =
+  const { connected, deviceAgentsSupported, epoch, remote,sourceEpoch } =
     useSessionRuntime();
-  const copy = getActiveCopySession();
+  const lease=useSessionExecution()?.lease;
+  const copy = lease?`${lease}:${sourceEpoch??""}`:getActiveCopySession();
   const active = enabled && connected && deviceAgentsSupported;
   const sourceActive = remote ? active : connected;
   const [state, setState] = useState<{
-    copy: number | undefined;
+    copy: number | string | undefined;
     sourceActive: boolean;
     epoch: number;
     agents: ChatAgents | null;
@@ -45,13 +47,13 @@ export function useChatAgents(enabled = true) {
   useEffect(() => {
     if (!active) return;
     let current = true;
-    listChatAgents().then(
+    listChatAgents(lease).then(
       (next) => {
-        if (!current || getActiveCopySession() !== copy) return;
+        if (!current || (lease?`${lease}:${sourceEpoch??""}`:getActiveCopySession()) !== copy) return;
         setState({ copy, sourceActive, epoch, agents: next, failed: false });
       },
       (error: unknown) => {
-        if (!current || getActiveCopySession() !== copy) return;
+        if (!current || (lease?`${lease}:${sourceEpoch??""}`:getActiveCopySession()) !== copy) return;
         console.error("Failed to read the chat agents:", error);
         setState((previous) => ({
           copy,
@@ -65,7 +67,7 @@ export function useChatAgents(enabled = true) {
     return () => {
       current = false;
     };
-  }, [attempt, active, copy, epoch, sourceActive]);
+  }, [attempt, active, copy, epoch, sourceActive,lease,sourceEpoch]);
   const reload = useCallback(() => {
     setState((previous) => ({ ...previous, failed: false }));
     setAttempt((value) => value + 1);

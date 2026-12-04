@@ -378,8 +378,13 @@ if (process.env.SVODE_COMPOSER_DROP_DOM !== "1") {
     // Existing project resource links use the same path-kind owner.
     kinds={"/project/folder":"directory"};
     expect(await droppedResourceAttachment({projectPath:"/project",spacePath:"/project",kind:"folder",relativePath:"folder",title:"Folder"} as Parameters<typeof droppedResourceAttachment>[0])).toEqual({
-      ok:true,attachments:[{path:"/project/folder/",name:"Folder",source:"host"}],
+      ok:true,attachments:[{path:"/project/folder/",name:"Folder",source:"host",sourceProject:"/project"}],
     });
+    const before = asked.length;
+    expect(await droppedResourceAttachment({projectPath:"/project",spacePath:"/project",kind:"folder",relativePath:"folder",title:"Folder"} as Parameters<typeof droppedResourceAttachment>[0], project, true)).toEqual({
+      ok:false,unavailable:["Folder"],
+    });
+    expect(asked.length).toBe(before);
   });
 
   dropTest("Windows files and folders become badges, a folder by its directory", async () => {

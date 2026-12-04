@@ -12,6 +12,7 @@ use tauri::Manager;
 #[serde(untagged)]
 pub(crate) enum DesktopRequest {
     Runtime(Request),
+    LinkedSession(super::remote::linked_sessions::LinkedSessionRequest),
     Import(crate::attachments::managed_import::ManagedImportRequest),
     ChatAttachments(super::remote::session_attachments::DeviceChatRequest),
     Viewport(super::web_viewport::WebViewportRequest),

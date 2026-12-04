@@ -6,7 +6,7 @@ import type {
   AgentSettingValueDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
 import { invokeCommand } from "@/platform/native/invoke";
-import { invokeRuntime } from "@/platform/runtime/client";
+import { invokeLinkedSession, invokeRuntime } from "@/platform/runtime/client";
 import { listenScopedSignal } from "@/platform/runtime/signals";
 import type { TerminalSession } from "@/platform/terminal";
 
@@ -272,7 +272,8 @@ export interface ChatAgentsDto {
 }
 
 /** The agents a new session draft offers; starts no agent process. */
-export function listChatAgents(): Promise<ChatAgentsDto> {
+export function listChatAgents(lease?: string): Promise<ChatAgentsDto> {
+  if (lease) return invokeLinkedSession<ChatAgentsDto>(lease,"agent_setup_chat_agents");
   return invokeRuntime<ChatAgentsDto>("agent_setup_chat_agents");
 }
 
@@ -288,13 +289,15 @@ export interface DefaultAgentDto {
 }
 
 /** The default agent of this device; null while none is chosen. */
-export function getDefaultAgent(): Promise<DefaultAgentDto | null> {
+export function getDefaultAgent(lease?: string): Promise<DefaultAgentDto | null> {
+  if (lease) return invokeLinkedSession<DefaultAgentDto | null>(lease,"agent_default_get");
   return invokeRuntime<DefaultAgentDto | null>("agent_default_get");
 }
 
 /** Chooses the default agent of this device, or clears it with null. */
 export function setDefaultAgent(
-  defaultAgent: DefaultAgentDto | null,
+  defaultAgent: DefaultAgentDto | null, lease?: string,
 ): Promise<void> {
+  if (lease) return invokeLinkedSession<void>(lease,"agent_default_set",{defaultAgent});
   return invokeRuntime<void>("agent_default_set", { defaultAgent });
 }

@@ -59,6 +59,13 @@ impl TerminalPlacement for LocalRuntime<'_> {
         self.stream.clone()
     }
     fn terminal_project_current(&self, project_id: &str) -> bool {
+        if self.webview_label.starts_with("linked-session:") {
+            return self
+                .app
+                .state::<crate::runtime::remote::RemoteRoutes>()
+                .linked
+                .local_terminal_current(self.app, self.host, self.webview_label, project_id);
+        }
         self.app
             .state::<crate::app_windows::AppWindowState>()
             .bound_project_id(self.window_label)
@@ -67,7 +74,8 @@ impl TerminalPlacement for LocalRuntime<'_> {
     }
 
     fn terminal_attachment_current(&self, project_id: &str) -> bool {
-        self.has_active_signal_connection() && self.terminal_project_current(project_id)
+        (self.webview_label.starts_with("linked-session:") || self.has_active_signal_connection())
+            && self.terminal_project_current(project_id)
     }
 
     async fn terminal_hold(

@@ -18,21 +18,26 @@ pub(super) struct CopyGroup {
     members: Vec<ProjectAddress>,
     #[serde(default)]
     home: Option<ProjectAddress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<SessionSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    admissions: Vec<CopyAdmission>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CopyGroupView {
-    id: Uuid,
-    members: Vec<ProjectAddress>,
-    home: ProjectAddress,
+    pub(crate) admissions: Vec<CopyAdmission>,
+    pub(crate) id: Uuid,
+    pub(crate) members: Vec<ProjectAddress>,
+    pub(crate) home: ProjectAddress,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectCopiesView {
-    local_machine_id: Uuid,
-    groups: Vec<CopyGroupView>,
+    pub(crate) local_machine_id: Uuid,
+    pub(crate) groups: Vec<CopyGroupView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,11 +48,43 @@ pub(crate) enum CopyMutation {
     SetHome { copy: ProjectAddress },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CopyAdmission {
+    pub(crate) address: ProjectAddress,
+    pub(crate) token: Uuid,
+}
+
+/// Last completely read metadata of one physical source. No transcript,
+/// draft, channel reference or actionable resource is persisted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionSnapshot {
+    pub(crate) address: ProjectAddress,
+    pub(crate) owner: svode_runtime::agent_sessions::CatalogOwner,
+    pub(crate) result: serde_json::Value,
+}
+
 fn refusal(message: &str) -> SshError {
     SshError::new("PROJECT_COPY_CONFLICT", message)
 }
 
+impl CopyGroupView {
+    pub(crate) fn admission(&self, address: &ProjectAddress) -> Uuid {
+        self.admissions
+            .iter()
+            .find(|entry| &entry.address == address)
+            .map_or(Uuid::nil(), |entry| entry.token)
+    }
+}
 impl CopyGroup {
+    fn admission(&self, address: &ProjectAddress) -> Uuid {
+        self.admissions
+            .iter()
+            .find(|entry| &entry.address == address)
+            .map_or(Uuid::nil(), |entry| entry.token)
+    }
+
     fn effective_home(&self, machine: Uuid) -> &ProjectAddress {
         self.home
             .as_ref()
@@ -62,6 +99,12 @@ impl CopyGroup {
 pub(super) fn remove_copies(groups: &mut Vec<CopyGroup>, remove: impl Fn(&ProjectAddress) -> bool) {
     for group in groups.iter_mut() {
         group.members.retain(|copy| !remove(copy));
+        group
+            .sessions
+            .retain(|snapshot| group.members.contains(&snapshot.address));
+        group
+            .admissions
+            .retain(|entry| group.members.contains(&entry.address));
         if group.home.as_ref().is_some_and(&remove) {
             group.home = None;
         }
@@ -75,6 +118,21 @@ impl Catalog {
         let mut addresses = HashSet::new();
         for group in &self.copy_groups {
             let mut machines = HashSet::new();
+            let mut cached = HashSet::new();
+            let mut linked = HashSet::new();
+            if group.sessions.iter().any(|snapshot| {
+                !group.members.contains(&snapshot.address)
+                    || snapshot.owner.machine_id != snapshot.address.machine_id
+                    || !cached.insert(&snapshot.address)
+            }) || group.admissions.iter().any(|entry| {
+                !group.members.contains(&entry.address)
+                    || !linked.insert(&entry.address)
+                    || entry.token == Uuid::nil()
+            }) {
+                return Err(refusal(
+                    "The saved session source associations are inconsistent.",
+                ));
+            }
             if !ids.insert(group.id)
                 || group.members.len() < 2
                 || group
@@ -129,6 +187,7 @@ impl Catalog {
                     id: group.id,
                     home: group.effective_home(local_machine_id).clone(),
                     members: group.members,
+                    admissions: group.admissions,
                 })
                 .collect(),
         })
@@ -179,13 +238,28 @@ impl Catalog {
                                 "This project already has a copy on that machine.",
                             ));
                         }
+                        group.admissions.push(CopyAdmission {
+                            address: copy.clone(),
+                            token: Uuid::new_v4(),
+                        });
                         group.members.push(copy);
                     }
                 } else {
                     self.copy_groups.push(CopyGroup {
                         id: Uuid::new_v4(),
+                        admissions: vec![
+                            CopyAdmission {
+                                address: origin.clone(),
+                                token: Uuid::new_v4(),
+                            },
+                            CopyAdmission {
+                                address: copy.clone(),
+                                token: Uuid::new_v4(),
+                            },
+                        ],
                         members: vec![origin, copy],
                         home: None,
+                        sessions: Vec::new(),
                     });
                 }
             }
@@ -213,6 +287,172 @@ impl MachineCatalog {
     pub(crate) fn project_copies(&self, host: &RuntimeHost) -> Result<ProjectCopiesView, SshError> {
         let _guard = self.lock.lock().unwrap();
         self.read()?.copy_view(host)
+    }
+
+    pub(crate) fn linked_member(
+        &self,
+        host: &RuntimeHost,
+        group_id: Uuid,
+        origin: &ProjectAddress,
+        target: &ProjectAddress,
+        origin_admission: Uuid,
+        target_admission: Uuid,
+    ) -> Result<(), SshError> {
+        let catalog = self.project_copies(host)?;
+        if catalog.groups.iter().any(|group| {
+            group.id == group_id
+                && group.members.contains(origin)
+                && group.members.contains(target)
+                && group.admission(origin) == origin_admission
+                && group.admission(target) == target_admission
+        }) {
+            Ok(())
+        } else {
+            Err(refusal("The source project is no longer linked."))
+        }
+    }
+
+    pub(crate) fn session_snapshot(
+        &self,
+        host: &RuntimeHost,
+        group_id: Uuid,
+        origin: &ProjectAddress,
+        target: &ProjectAddress,
+        origin_admission: Uuid,
+        target_admission: Uuid,
+    ) -> Result<Option<SessionSnapshot>, SshError> {
+        let _guard = self.lock.lock().unwrap();
+        let catalog = self.read()?;
+        let known = catalog.known_copies(host)?;
+        let group = catalog
+            .copy_groups
+            .iter()
+            .find(|group| {
+                group.id == group_id
+                    && group.members.contains(origin)
+                    && group.members.contains(target)
+                    && known.contains(origin)
+                    && known.contains(target)
+                    && group.admission(origin) == origin_admission
+                    && group.admission(target) == target_admission
+            })
+            .ok_or_else(|| refusal("The source project is no longer linked."))?;
+        Ok(group
+            .sessions
+            .iter()
+            .find(|snapshot| &snapshot.address == target)
+            .cloned())
+    }
+
+    pub(crate) fn retire_session_snapshot(
+        &self,
+        host: &RuntimeHost,
+        group_id: Uuid,
+        origin: &ProjectAddress,
+        target: &ProjectAddress,
+        origin_admission: Uuid,
+        target_admission: Uuid,
+        owner: Option<svode_runtime::agent_sessions::CatalogOwner>,
+    ) -> Result<(), SshError> {
+        self.change(|catalog| {
+            let known = catalog.known_copies(host)?;
+            let group = catalog
+                .copy_groups
+                .iter_mut()
+                .find(|group| {
+                    group.id == group_id
+                        && group.members.contains(origin)
+                        && group.members.contains(target)
+                        && known.contains(origin)
+                        && known.contains(target)
+                        && group.admission(origin) == origin_admission
+                        && group.admission(target) == target_admission
+                })
+                .ok_or_else(|| refusal("The source project is no longer linked."))?;
+            // A newly authenticated participant invalidates the old owner's
+            // metadata even if its first list is incomplete. An explicit
+            // admission denial invalidates any last-source proof.
+            group
+                .sessions
+                .retain(|snapshot| &snapshot.address != target || owner == Some(snapshot.owner));
+            Ok(())
+        })
+    }
+
+    pub(crate) fn save_session_snapshot(
+        &self,
+        host: &RuntimeHost,
+        group_id: Uuid,
+        origin: &ProjectAddress,
+        mut snapshot: SessionSnapshot,
+        origin_admission: Uuid,
+        target_admission: Uuid,
+    ) -> Result<(), SshError> {
+        self.change(|catalog| {
+            let known = catalog.known_copies(host)?;
+            let group = catalog
+                .copy_groups
+                .iter_mut()
+                .find(|group| {
+                    group.id == group_id
+                        && group.members.contains(origin)
+                        && group.members.contains(&snapshot.address)
+                        && known.contains(origin)
+                        && known.contains(&snapshot.address)
+                        && group.admission(origin) == origin_admission
+                        && group.admission(&snapshot.address) == target_admission
+                })
+                .ok_or_else(|| refusal("The source project is no longer linked."))?;
+            if group.sessions.iter().any(|stored| {
+                stored.address == snapshot.address
+                    && stored.owner == snapshot.owner
+                    && stored.result["generatedAt"].as_str()
+                        > snapshot.result["generatedAt"].as_str()
+            }) {
+                return Ok(());
+            }
+            // Complete evidence is source-specific: a provider no longer
+            // present in today's report cannot prove its prior sessions gone.
+            if let Some(previous) = group
+                .sessions
+                .iter()
+                .find(|stored| stored.address == snapshot.address && stored.owner == snapshot.owner)
+            {
+                let answered: HashSet<_> = snapshot.result["sources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|report| report["status"] == "ok")
+                    .filter_map(|report| report["source"].as_str().map(str::to_owned))
+                    .collect();
+                if let Some(rows) = snapshot.result["sessions"].as_array_mut() {
+                    let seen: HashSet<_> = rows
+                        .iter()
+                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                        .collect();
+                    for row in previous.result["sessions"].as_array().into_iter().flatten() {
+                        if row["id"].as_str().is_some_and(|id| !seen.contains(id))
+                            && row["source"]
+                                .as_str()
+                                .is_some_and(|source| !answered.contains(source))
+                        {
+                            let mut retained = row.clone();
+                            retained["sourceUnavailable"] = serde_json::json!(true);
+                            retained["sourceConfirmedAt"] = row
+                                .get("sourceConfirmedAt")
+                                .cloned()
+                                .unwrap_or_else(|| previous.result["generatedAt"].clone());
+                            rows.push(retained);
+                        }
+                    }
+                }
+            }
+            group
+                .sessions
+                .retain(|stored| stored.address != snapshot.address);
+            group.sessions.push(snapshot);
+            Ok(())
+        })
     }
 
     /// Accept the authenticated read-only snapshot and its explicit association
@@ -287,13 +527,17 @@ pub(crate) async fn update_linked_project_copies(
         .map_err(SshError::catalog)?
         .clone();
     let handle = app.clone();
+    let owner = host.clone();
     let result = tokio::task::spawn_blocking(move || {
         handle
             .state::<MachineCatalog>()
-            .mutate_copies(&host, origin, mutation)
+            .mutate_copies(&owner, origin, mutation)
     })
     .await
     .map_err(SshError::catalog)??;
+    app.state::<crate::runtime::remote::RemoteRoutes>()
+        .linked
+        .retire_unlinked(&app, &host);
     app.state::<crate::runtime::RuntimeSignals>().publish(
         &svode_runtime::signals::Signal::Project(
             svode_runtime::signals::ProjectSignal::RegistryChanged(()),
@@ -326,12 +570,16 @@ mod tests {
             id: Uuid::new_v4(),
             members: vec![a.clone(), b.clone()],
             home: Some(a.clone()),
+            sessions: Vec::new(),
+            admissions: Vec::new(),
         });
         assert!(catalog.validate_copy_groups().is_ok());
         catalog.copy_groups.push(CopyGroup {
             id: Uuid::new_v4(),
             members: vec![b.clone(), c.clone()],
             home: None,
+            sessions: Vec::new(),
+            admissions: Vec::new(),
         });
         assert!(catalog.validate_copy_groups().is_err());
         catalog.copy_groups.pop();
@@ -343,6 +591,225 @@ mod tests {
         catalog.copy_groups[0].members.pop();
         catalog.copy_groups[0].home = Some(c);
         assert!(catalog.validate_copy_groups().is_err());
+    }
+
+    #[test]
+    fn linked_session_snapshots_are_durable_and_exactly_retired() {
+        let desktop = tempfile::tempdir().unwrap();
+        let remote_b = tempfile::tempdir().unwrap();
+        let remote_c = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::open(desktop.path()).unwrap();
+        let hb = RuntimeHost::open(remote_b.path()).unwrap();
+        let hc = RuntimeHost::open(remote_c.path()).unwrap();
+        for (owner, root) in [(&host, &a), (&hb, &b), (&hc, &c)] {
+            scaffold::scaffold(root.path(), "Project", "", "", scaffold::Storage::Own).unwrap();
+            registry::add(owner.config_dir(), "same", root.path().to_str().unwrap()).unwrap();
+        }
+        let aa = host.local_project_address("same".into());
+        let bb = hb.local_project_address("same".into());
+        let cc = hc.local_project_address("same".into());
+        let catalog = MachineCatalog::new(desktop.path());
+        for (other, copy) in [(&hb, &bb), (&hc, &cc)] {
+            catalog
+                .save_machine(other.identity().machine.clone(), "fixture".into())
+                .unwrap();
+            catalog
+                .save_linked_project(
+                    &host,
+                    aa.clone(),
+                    copy.clone(),
+                    svode_runtime::project_provisioning::listed_project_info(
+                        &other.resolve_project(copy).unwrap(),
+                    ),
+                    || Ok(()),
+                )
+                .unwrap();
+        }
+        let group = catalog.project_copies(&host).unwrap().groups.remove(0);
+        let owner = svode_runtime::agent_sessions::CatalogOwner::for_host(&hb);
+        let save = |address: ProjectAddress, owner, result| SessionSnapshot {
+            address,
+            owner,
+            result,
+        };
+        let result = serde_json::json!({"generatedAt":"2026-12-01T00:00:00Z","sessions":[{"id":"same-native"}]});
+        catalog
+            .save_session_snapshot(
+                &host,
+                group.id,
+                &aa,
+                save(bb.clone(), owner, result.clone()),
+                group.admission(&aa),
+                group.admission(&bb),
+            )
+            .unwrap();
+        catalog
+            .save_session_snapshot(
+                &host,
+                group.id,
+                &aa,
+                save(
+                    cc.clone(),
+                    svode_runtime::agent_sessions::CatalogOwner::for_host(&hc),
+                    result.clone(),
+                ),
+                group.admission(&aa),
+                group.admission(&cc),
+            )
+            .unwrap();
+        let reopened = MachineCatalog::new(desktop.path());
+        assert_eq!(
+            reopened
+                .session_snapshot(
+                    &host,
+                    group.id,
+                    &aa,
+                    &bb,
+                    group.admission(&aa),
+                    group.admission(&bb)
+                )
+                .unwrap()
+                .unwrap()
+                .result,
+            result
+        );
+        assert!(
+            reopened
+                .save_session_snapshot(
+                    &host,
+                    group.id,
+                    &aa,
+                    save(
+                        bb.clone(),
+                        svode_runtime::agent_sessions::CatalogOwner::for_host(&hc),
+                        result.clone()
+                    ),
+                    group.admission(&aa),
+                    group.admission(&bb)
+                )
+                .is_err()
+        );
+        reopened
+            .mutate_copies(&host, aa.clone(), CopyMutation::Unlink { copy: bb.clone() })
+            .unwrap();
+        assert!(
+            reopened
+                .session_snapshot(
+                    &host,
+                    group.id,
+                    &aa,
+                    &bb,
+                    group.admission(&aa),
+                    group.admission(&bb)
+                )
+                .is_err()
+        );
+        assert!(
+            reopened
+                .session_snapshot(
+                    &host,
+                    group.id,
+                    &aa,
+                    &cc,
+                    group.admission(&aa),
+                    group.admission(&cc)
+                )
+                .unwrap()
+                .is_some()
+        );
+        let linked = reopened
+            .mutate_copies(&host, aa.clone(), CopyMutation::Link { copy: bb.clone() })
+            .unwrap()
+            .groups
+            .remove(0);
+        assert_eq!(linked.id, group.id);
+        assert_eq!(linked.admission(&cc), group.admission(&cc));
+        assert_ne!(linked.admission(&bb), group.admission(&bb));
+        assert!(
+            reopened
+                .linked_member(
+                    &host,
+                    group.id,
+                    &aa,
+                    &bb,
+                    group.admission(&aa),
+                    group.admission(&bb)
+                )
+                .is_err()
+        );
+        assert!(
+            reopened
+                .session_snapshot(
+                    &host,
+                    linked.id,
+                    &aa,
+                    &bb,
+                    linked.admission(&aa),
+                    linked.admission(&bb)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reopened
+                .save_session_snapshot(
+                    &host,
+                    group.id,
+                    &aa,
+                    save(bb, owner, result),
+                    group.admission(&aa),
+                    group.admission(&hb.local_project_address("same".into()))
+                )
+                .is_err()
+        ); // A new participant's partial read retires the old complete proof;
+        // a subsequent transport failure must have no metadata to recover.
+        let address = hb.local_project_address("same".into());
+        let old = SessionSnapshot {
+            address: address.clone(),
+            owner,
+            result: serde_json::json!({"generatedAt":"2026-12-01T00:00:00Z"}),
+        };
+        reopened
+            .save_session_snapshot(
+                &host,
+                linked.id,
+                &aa,
+                old,
+                linked.admission(&aa),
+                linked.admission(&address),
+            )
+            .unwrap();
+        let replacement = svode_runtime::agent_sessions::CatalogOwner {
+            machine_id: address.machine_id,
+            participant_id: Uuid::new_v4(),
+        };
+        reopened
+            .retire_session_snapshot(
+                &host,
+                linked.id,
+                &aa,
+                &address,
+                linked.admission(&aa),
+                linked.admission(&address),
+                Some(replacement),
+            )
+            .unwrap();
+        assert!(
+            MachineCatalog::new(desktop.path())
+                .session_snapshot(
+                    &host,
+                    linked.id,
+                    &aa,
+                    &address,
+                    linked.admission(&aa),
+                    linked.admission(&address)
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

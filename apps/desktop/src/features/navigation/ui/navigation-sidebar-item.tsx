@@ -38,6 +38,8 @@ interface NavigationSidebarItemProps {
   active: boolean;
   /** Its source was not read; it keeps the last known title. */
   unavailable: boolean;
+  trailing?:ReactNode;
+  onRetry?:()=>void;
   onOpen: () => void;
   /**
    * The object of the row's next-step button: Unpin when pinned, otherwise
@@ -65,7 +67,7 @@ export function NavigationSidebarItem({
   status,
   tooltip,
   active,
-  unavailable,
+  unavailable,trailing,onRetry,
   onOpen,
   stepItem,
   keepable = false,
@@ -85,7 +87,7 @@ export function NavigationSidebarItem({
             type="button"
             isActive={active}
             aria-current={active ? "page" : undefined}
-            aria-disabled={unavailable || undefined}
+            aria-disabled={unavailable&&!onRetry || undefined}
             className={cn(
               // Two buttons show over the row's end on hover and focus.
               buttons > 1 &&
@@ -94,7 +96,7 @@ export function NavigationSidebarItem({
               unavailable &&
                 "text-sidebar-foreground/50 hover:text-sidebar-foreground/50",
             )}
-            onClick={unavailable ? undefined : onOpen}
+            onClick={unavailable ? onRetry : onOpen}
             onDoubleClick={onKeep}
           >
             <span
@@ -104,6 +106,7 @@ export function NavigationSidebarItem({
               {icon}
             </span>
             <span className="min-w-0 flex-1 truncate">{title}</span>
+            {trailing}
             {pinned && (
               <span className="sr-only">{m.navigation_pinned_item()}</span>
             )}

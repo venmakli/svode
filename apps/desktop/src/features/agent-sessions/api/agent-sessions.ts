@@ -1,6 +1,7 @@
 import {
   holdAgentSessionCatalog as holdAgentSessionCatalogCommand,
   hotStatusAgentSessions as hotStatusAgentSessionsCommand,
+  getLinkedSessionSource,
   listAgentSessions as listAgentSessionsCommand,
   listSavedAgentSessions as listSavedAgentSessionsCommand,
   raiseAgentSessionCatalog as raiseAgentSessionCatalogCommand,
@@ -25,10 +26,13 @@ export type {
   AgentSessionsHotStatusResult,
   AgentSessionsListResult,
   AgentSessionsListStatus,
+  LinkedSessionSourceView,
   AgentSessionSource,
   AgentSessionSourceReport,
   AgentSessionStatus,
 } from "@/platform/agent-sessions/agent-sessions-api";
+
+export {getLinkedSessionSource};
 
 export function listAgentSessions(projectPath: string) {
   return listAgentSessionsCommand(projectPath);
@@ -42,33 +46,33 @@ export function refreshAgentSessions(projectPath: string) {
   return refreshAgentSessionsCommand(projectPath);
 }
 
-export function raiseAgentSessionCatalog() {
-  return raiseAgentSessionCatalogCommand();
+export function raiseAgentSessionCatalog(lease?: string) {
+  return raiseAgentSessionCatalogCommand(lease);
 }
 
 /**
  * Keeps the catalogue connections of an open Sessions collection; the
  * returned release ends the hold, also when it is still being granted.
  */
-export function holdAgentSessionCatalog(): () => void {
-  const hold = holdAgentSessionCatalogCommand();
+export function holdAgentSessionCatalog(lease?: string): () => void {
+  const hold = holdAgentSessionCatalogCommand(lease);
   hold.catch((error: unknown) => {
     console.error("Failed to hold the session catalogue:", error);
   });
   return () => {
-    void hold.then((id) => releaseAgentSessionCatalog(id)).catch(() => {});
+    void hold.then((id) => releaseAgentSessionCatalog(id,lease)).catch(() => {});
   };
 }
 
 export function hotStatusAgentSessions(
   projectPath: string,
-  sessionIds: string[],
+  sessionIds: string[],lease?:string,
 ) {
-  return hotStatusAgentSessionsCommand(projectPath, sessionIds);
+  return hotStatusAgentSessionsCommand(projectPath, sessionIds,lease);
 }
 
-export function reenterAgentSession(projectPath: string, sessionId: string) {
-  return reenterAgentSessionCommand(projectPath, sessionId);
+export function reenterAgentSession(projectPath: string, sessionId: string,lease?:string) {
+  return reenterAgentSessionCommand(projectPath, sessionId,lease);
 }
 
 const EXTERNAL_TERMINAL_APP_ID = "terminal";

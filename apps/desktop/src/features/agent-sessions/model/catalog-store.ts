@@ -21,6 +21,20 @@ import { resolveAgentSessionId, type AgentSessionTarget } from "./target";
 import { liveTerminalPtyId } from "./terminal-follow";
 import type { AgentSession, AgentSessionScopeGroup } from "./types";
 
+/** Never let a stale linked-row callback acquire a newer or unrelated route. */
+function sameLinkedAdmission(row: AgentSession | undefined, expected: AgentSession) {
+  if (!expected.linked && !row?.linked) return true;
+  return !!row && !!row.linked && !!expected.linked &&
+    row.owner?.participantId === expected.owner?.participantId &&
+    row.linked.groupId === expected.linked.groupId &&
+    row.linked.address.machineId === expected.linked.address.machineId &&
+    row.linked.address.projectId === expected.linked.address.projectId &&
+    row.linked.originAdmission === expected.linked.originAdmission &&
+    row.linked.targetAdmission === expected.linked.targetAdmission &&
+    row.linked.lease === expected.linked.lease &&
+    row.linked.available && !row.sourceUnavailable;
+}
+
 /** A managed terminal linked to the session its agent CLI runs. */
 export interface AgentSessionTerminalRegistration {
   projectPath: string;
@@ -41,6 +55,7 @@ export interface AgentSessionCatalogApi {
   reenter: (
     projectPath: string,
     sessionId: string,
+    session: AgentSession,
   ) => Promise<AgentSessionReentryResult>;
   spawnTerminal: (
     cwd: string,
@@ -128,7 +143,7 @@ export interface AgentSessionCatalogState {
     scope: AgentSessionScopeGroup,
     title: string,
   ) => Promise<string | null>;
-  closeTerminal: (sessionId: string, ptyId: string) => Promise<void>;
+  closeTerminal: (sessionId: string, ptyId: string, expected?: AgentSession) => Promise<void>;
   /** Forgets a session terminal whose process has exited. */
   releaseTerminal: (ptyId: string) => void;
   observeSession: (sessionId: string) => () => void;
@@ -190,12 +205,14 @@ function pendingFromList(
           )),
     )
     .map((item): PendingAgentSessionTerminal => {
-      const scopeId = item.spaceId ?? projectPath;
+      const originPath=item.linked?.projectPath??projectPath;
+      const scopeId = item.spaceId ?? originPath;
       const kind = item.spaceId === null ? "project" : "space";
       return {
         id: pendingSessionId(item.ptyId),
         ptyId: item.ptyId,
         title: item.name,
+        linked:item.linked,
         cwd: item.cwd,
         createdAt: item.createdAt,
         scope: {
@@ -325,7 +342,7 @@ function keepUnlistedTerminals(
   const unlisted = new Set<string>();
   const sessions = next.sessions.map((session) => {
     const last = kept.get(session.id);
-    if (!last?.runtime?.ptyId) return session;
+    if (!last?.runtime?.ptyId || session.sourceUnavailable) return session;
     unlisted.add(last.runtime.ptyId);
     return { ...session, runtime: last.runtime };
   });
@@ -425,7 +442,7 @@ export function createAgentSessionCatalogStore(
         usedSessionIds.add(match.id);
         try {
           await api.registerTerminal({
-            projectPath,
+            projectPath:pending.linked?.projectPath??projectPath,
             ptyId: pending.ptyId,
             agentSessionId: match.id,
           });
@@ -669,7 +686,8 @@ export function createAgentSessionCatalogStore(
         if (
           !projectPath ||
           (expectedProject && projectPath !== expectedProject) ||
-          isPendingSessionId(session.id)
+          isPendingSessionId(session.id) ||
+          !sameLinkedAdmission(get().sessions.find(row=>row.id===session.id), session)
         ) {
           return Promise.resolve();
         }
@@ -690,7 +708,7 @@ export function createAgentSessionCatalogStore(
 
         const promise = (async () => {
           try {
-            const reentry = await api.reenter(projectPath, session.id);
+            const reentry = await api.reenter(projectPath, session.id, session);
             if (!isCurrentProject(token, projectPath)) return;
             update({
               reentryResults: {
@@ -880,7 +898,11 @@ export function createAgentSessionCatalogStore(
         return original.promise;
       },
 
-      closeTerminal: async (sessionId, ptyId) => {
+      closeTerminal: async (sessionId, ptyId, expected) => {
+        const current = get().sessions.find(row=>row.id===sessionId);
+        if (expected && !sameLinkedAdmission(current, expected)) return;
+        if (expected?.linked && current?.runtime?.ptyId !== ptyId &&
+          get().reentryResults[sessionId]?.ptyId !== ptyId) return;
         const token = generation;
         const projectPath = get().projectPath;
         await api.closeTerminal(ptyId);

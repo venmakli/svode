@@ -1,6 +1,14 @@
+import { useSessionExecution } from "../../hooks/session-execution-context";
 import { getActiveCopySession } from "@/platform/runtime/copy-address";
 import { useSpace } from "@/features/space";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   agentRuntimeErrorCode,
   answerAgentInteraction,
@@ -35,20 +43,51 @@ export function useSessionComposer(
   session: AgentSessionKeyDto,
   snapshot: AgentSessionSnapshotDto | null,
   activity: SessionActivity | null,
-  attach?: (settings: AgentSettingValueDto[], confirmed: boolean) => Promise<AttachOutcome>,
+  attach?: (
+    settings: AgentSettingValueDto[],
+    confirmed: boolean,
+  ) => Promise<AttachOutcome>,
   sessionValues: AgentSettingValueDto[] = NO_VALUES,
   available = true,
 ) {
   const draftKey = sessionDraftKey(sessionId);
   const [draft, updateDraft] = useComposerDraft(draftKey);
-  const subscribe = useCallback((listener: () => void) =>
-    subscribeSessionSend(draftKey, listener), [draftKey]);
-  const sendState = useSyncExternalStore(subscribe, () => sessionSendState(draftKey));
-  const projectPath = useSpace((state) => state.activeRootPath);
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeSessionSend(draftKey, listener),
+    [draftKey],
+  );
+  const sendState = useSyncExternalStore(subscribe, () =>
+    sessionSendState(draftKey),
+  );
+  const execution = useSessionExecution();
+  const artifactProjectPath = useSpace((state) => state.activeRootPath);
+  const projectPath = session.projectPath ?? artifactProjectPath;
   const copySession = getActiveCopySession();
   const target = useMemo(
-    () => ({ draftKey, sessionId, session, activity, attach, sessionValues, projectPath, copySession }),
-    [activity, attach, draftKey, session, sessionId, sessionValues, projectPath, copySession],
+    () => ({
+      draftKey,
+      sessionId,
+      session,
+      activity,
+      attach,
+      sessionValues,
+      projectPath,
+      copySession,
+      artifactProjectPath,
+      execution,
+    }),
+    [
+      activity,
+      attach,
+      draftKey,
+      session,
+      sessionId,
+      sessionValues,
+      projectPath,
+      copySession,
+      artifactProjectPath,
+      execution,
+    ],
   );
   useLayoutEffect(() => registerSessionSendTarget(target), [target]);
 
@@ -85,7 +124,10 @@ export function useSessionComposer(
   const stop = useCallback(() => {
     if (!available || !running || cancelling) return;
     void cancelAgentTurn(session).catch((error: unknown) => {
-      setStopRefusal({ code: agentRuntimeErrorCode(error), message: errorMessage(error) });
+      setStopRefusal({
+        code: agentRuntimeErrorCode(error),
+        message: errorMessage(error),
+      });
     });
   }, [available, cancelling, running, session]);
 
@@ -111,7 +153,9 @@ export function useSessionComposer(
     plan,
     choose,
     sending: sendState.busy || Boolean(draft.sending),
-    checkAttachmentOutcome: draft.sending?.attachment ? () => checkSessionAttachmentOutcome(target) : undefined,
+    checkAttachmentOutcome: draft.sending?.attachment
+      ? () => checkSessionAttachmentOutcome(target)
+      : undefined,
     running,
     cancelling,
     refusal: sendState.refusal ?? stopRefusal,
@@ -121,9 +165,14 @@ export function useSessionComposer(
       if (available) return sendSessionDraft(target);
       return Promise.resolve();
     },
-    sendDictated: () => { if (available) void sendSessionDraft(target, { dictated: true }); },
+    sendDictated: () => {
+      if (available) void sendSessionDraft(target, { dictated: true });
+    },
     confirmation: sendState.confirmation && !attached,
-    confirmSend: () => available ? sendSessionDraft(target, { confirmed: true }) : Promise.resolve(),
+    confirmSend: () =>
+      available
+        ? sendSessionDraft(target, { confirmed: true })
+        : Promise.resolve(),
     cancelConfirmation: () => cancelSendConfirmation(draftKey),
     stop,
     answer,

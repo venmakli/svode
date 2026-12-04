@@ -6,7 +6,7 @@ import type { AgentSession } from "./types";
  * terminal. Now lists every active session of the project.
  */
 export function isActiveAgentSession(session: AgentSession): boolean {
-  return isAgentTurnActive(session) || Boolean(session.runtime?.ptyId);
+  return isAgentTurnActive(session) || Boolean(session.runtime?.ptyId) || Boolean(session.sourceUnavailable&&session.sourceHadTerminal);
 }
 
 /**

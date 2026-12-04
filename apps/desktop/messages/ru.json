@@ -3291,5 +3291,11 @@
   "project_copies_no_candidates": "Нет других зарегистрированных проектов на этой машине",
   "project_copies_no_machines": "Нет других настроенных машин",
   "project_copies_remove_copy": "Удалить эту копию…",
-  "project_copies_changed": "Связанные копии проекта изменились. Выберите копию снова."
+  "project_copies_changed": "Связанные копии проекта изменились. Выберите копию снова.",
+  "sessions_execution_copy": "Агент будет работать с копией на {machine}.",
+  "sessions_execution_unsynced": "Последние правки ещё не отправлены.",
+  "sessions_execution_machine": "Машина исполнения",
+  "sessions_source_unavailable": "Машина недоступна · последняя связь {time}",
+  "sessions_source_name": "Машина: {machine}",
+  "sessions_source_retry": "Повторить подключение"
 }

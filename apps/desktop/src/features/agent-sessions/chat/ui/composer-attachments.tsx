@@ -1,3 +1,4 @@
+import {useSessionExecution} from "../../hooks/session-execution-context";
 import { useState, type ClipboardEvent } from "react";
 import { File, FileText, HardDrive, Plus, SquareSlash } from "lucide-react";
 import { KEYS, type TComboboxInputElement } from "platejs";
@@ -51,7 +52,7 @@ export function AttachmentElementView(
     <PlateElement {...props} as="span">
       <span contentEditable={false}>
         <AttachmentBadge
-          attachment={attachmentOf(element.path, element.name, element.source)}
+          attachment={attachmentOf(element.path,element.name,element.source,element.sourceProject)}
         />
       </span>
       {props.children}
@@ -138,9 +139,11 @@ export function MentionSearchElement(
   props: PlateElementProps<TComboboxInputElement>,
 ) {
   const { editor, element } = props;
-  const projectPath = useSpace((state) => state.activeRootPath);
+  const artifactPath = useSpace((state) => state.activeRootPath);
+  const execution=useSessionExecution();
+  const projectPath=execution?(execution.available?execution.projectPath??null:null):artifactPath;
   const [query, setQuery] = useState("");
-  const { targets, error } = useMentionTargets(projectPath, query);
+  const { targets, error } = useMentionTargets(projectPath,query,execution?.lease);
 
   return (
     <PlateElement {...props} as="span">
@@ -274,6 +277,7 @@ export function pasteAttachments(
   editor: PlateEditor,
   event: ClipboardEvent<HTMLDivElement>,
   current: () => boolean = () => true,
+  selectedRemote?:boolean,
 ) {
   const data = event.clipboardData;
   const linked = data
@@ -285,7 +289,7 @@ export function pasteAttachments(
     });
   if (!data.types.includes("Files") && linked.length === 0) return;
   event.preventDefault();
-  const remote = isRemoteCopyKey(getSpaceSnapshot().activeRootPath);
+  const remote = selectedRemote??isRemoteCopyKey(getSpaceSnapshot().activeRootPath);
   const images = Array.from(data.files).filter((file) =>
     file.type.startsWith("image/"),
   );

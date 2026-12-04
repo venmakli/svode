@@ -98,6 +98,13 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   let attachmentCheckAnswer: () => unknown = () => ({status:"unknown"});
   let pickerAnswer: () => unknown = () => null;
   let recognition: () => unknown = () => null;
+  let savedCopies: import("@/platform/project-copies/copies-api").ProjectCopiesCatalog =
+    { localMachineId: "machine-a", groups: [] };
+  let savedSessionsAnswer: () => unknown = () => {
+    throw new Error("offline");
+  };
+  let linkedSourceAnswer: () => unknown = () => ({ available: false });
+
   /** How the next opening in the chat ends. */
   /** `attach`: an opening other than reading; `intent` says which. */
   let openAnswer: (attach: boolean, intent: string) => unknown = () => ({
@@ -129,6 +136,10 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   mockNativeIpc((command, args) => {
     const payload = (args ?? {}) as Record<string, unknown>;
     calls.push({ command, payload });
+    if (command === "linked_project_copies") return savedCopies;
+    if (command === "agent_sessions_list_saved") return savedSessionsAnswer();
+    if (command === "linked_session_source") return linkedSourceAnswer();
+
     if (command === "agent_runtime_subscribe") {
       const channel = payload.channel as { id: number };
       const session = payload.session as typeof key;
@@ -141,6 +152,19 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
       );
       return 1;
     }
+    if (command === "git_status")
+      return {
+        branch: "main",
+        ahead: payload.spacePath === "/project/child" ? 1 : 0,
+        behind: 0,
+        hasStaged: false,
+        hasUnstaged: false,
+        hasConflicts: false,
+        tracking: "origin/main",
+        files: [],
+        totalFiles: 0,
+        omittedFiles: 0,
+      };
     if (command === "agent_runtime_set_setting") return settingAnswer();
     if (command === "agent_runtime_prompt") return promptAnswer();
     if (command === "speech_dictation_finish") return recognition();
@@ -191,6 +215,24 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     throw new Error(`unexpected command ${command}`);
   });
 
+  const realCatalog = await import("../../hooks/use-agent-session-catalog");
+  const useRealCatalog = realCatalog.useAgentSessionCatalog;
+  let linkedList:
+    | import("@/platform/agent-sessions/agent-sessions-api").AgentSessionsListResult
+    | null = null;
+  mock.module(
+    "@/features/agent-sessions/hooks/use-agent-session-catalog",
+    () => ({
+      ...realCatalog,
+      useAgentSessionCatalog: <T,>(
+        selector: (state: import("../../model").AgentSessionCatalogState) => T,
+      ) =>
+        useRealCatalog((state) =>
+          selector(linkedList ? { ...state, result: linkedList } : state),
+        ),
+    }),
+  );
+
   const m = await import("@/paraglide/messages.js");
   const { setLocale } = await import("@/paraglide/runtime");
   setLocale("en", { reload: false });
@@ -205,6 +247,12 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   const { keepLayerOpenOnEscape } = await import("@/shared/lib/escape-key");
   const { NewSessionDraft } = await import("./new-session-draft");
   const { useDefaultAgent } = await import("../hooks/use-default-agent");
+  const { useSavedProjectSessions } =
+    await import("../../hooks/use-saved-project-sessions");
+  const { useProjectCopies } = await import("@/features/project-copies");
+  const { listedSession, listResult } =
+    await import("../../model/testing/catalog");
+
   const { setActiveCopySession } = await import("@/platform/runtime/copy-address");
   const { AgentModelButton } = await import("./agent-button");
   const { AgentSessionDraftMainSurface } = await import(
@@ -225,6 +273,12 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   const mounted: Root[] = [];
   function controlsTest(name: string, fn: () => Promise<void>) {
     test(name, async () => {
+      linkedList = null;
+      savedCopies = { localMachineId: "machine-a", groups: [] };
+      savedSessionsAnswer = () => {
+        throw new Error("offline");
+      };
+      linkedSourceAnswer = () => ({ available: false });
       calls.length = 0;
       setActiveCopySession(undefined);
       Object.assign(runtime, localRuntime);
@@ -685,6 +739,227 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     expect(sent()).toEqual(["prompt", "prompt"]);
     expect(draftText()).toBeUndefined();
   });
+
+  controlsTest(
+    "Home forgets an unlinked source even when the next saved-project read fails",
+    async () => {
+      const a = { machineId: "machine-a", projectId: "/project" };
+      const b = { machineId: "machine-b", projectId: "build" };
+      const bPath = `svode-remote:${JSON.stringify([b.machineId, b.projectId])}`;
+      Object.assign(spaceState, {
+        rootSpaces: [
+          { id: a.projectId, path: a.projectId },
+          { id: bPath, path: bPath, machineName: "Build" },
+        ],
+      });
+      savedCopies = {
+        localMachineId: a.machineId,
+        groups: [
+          {
+            id: "group-home",
+            members: [a, b],
+            home: a,
+            admissions: [
+              { address: a, token: "a-home" },
+              { address: b, token: "b-home" },
+            ],
+          },
+        ],
+      };
+      savedSessionsAnswer = () => ({
+        ...listResult([listedSession({ id: "codex:local" })]),
+        owner: { machineId: a.machineId, participantId: "owner-a" },
+      });
+      linkedSourceAnswer = () => ({
+        available: true,
+        projectPath: bPath,
+        list: {
+          ...listResult([
+            listedSession({
+              id: "codex:foreign",
+              projectPath: bPath,
+              owner: { machineId: b.machineId, participantId: "owner-b" },
+            }),
+          ]),
+          projectPath: bPath,
+          owner: { machineId: b.machineId, participantId: "owner-b" },
+        },
+      });
+      function HomeFixture() {
+        const refreshCopies = useProjectCopies().refresh;
+        const saved = useSavedProjectSessions(a.projectId);
+        return (
+          <div data-failed={saved.failed}>
+            <button aria-label="Refresh fixture" onClick={() => void refreshCopies()} />
+            {saved.sessions?.map((row) => row.id).join(",")}
+          </div>
+        );
+      }
+      await mount(<HomeFixture />);
+      expect(document.body.textContent).toContain("codex:foreign");
+      savedCopies = { localMachineId: a.machineId, groups: [] };
+      savedSessionsAnswer = () => {
+        throw new Error("offline after unlink");
+      };
+      await click(buttonByLabel("Refresh fixture"));
+      await settle();
+      expect(document.body.textContent).not.toContain("codex:foreign");
+      expect(
+        document.querySelector("[data-failed]")?.getAttribute("data-failed"),
+      ).toBe("true");
+    },
+  );
+
+  controlsTest(
+    "machine chooser uses exact B Space, typed Send and original-owner Check while A artifacts stay selected",
+    async () => {
+      const remote = `svode-remote:${JSON.stringify(["machine-b", "project-b"])}`;
+      const child = `svode-remote:${JSON.stringify(["machine-b", "project-b", "child-b"])}`;
+      const source = {
+        address: { machineId: "machine-b", projectId: "project-b" },
+        groupId: "group",
+        originAdmission: "a-token",
+        targetAdmission: "b-token",
+        machineName: "Build",
+        projectPath: remote,
+        available: true,
+        lease: "lease-b",
+        participantId: "owner-b",
+        capabilities: ["agent_sessions", "device_agents"],
+        spaces: [
+          {
+            id: child,
+            path: child,
+            name: "Build notes",
+            icon: "📁",
+            description: "",
+            hasSpaces: false,
+            hasSchema: false,
+            lastOpened: null,
+            status: "ready" as const,
+            lfsState: "n/a" as const,
+          },
+        ],
+      };
+      linkedList = {
+        projectPath: "/project",
+        generatedAt: "2026-12-04T12:00:00Z",
+        status: "ok",
+        cache: { mode: "current" },
+        sessions: [],
+        sources: [],
+        summary: {
+          returnedSessions: 0,
+          unresolvedCandidates: 0,
+          incompleteCandidates: 0,
+        },
+        linkedSources: [source],
+      };
+      spaceState.spaces = [
+        {
+          id: "child-a",
+          path: "/project/child",
+          name: "Active notes",
+          icon: "📁",
+          status: "ready",
+        },
+      ];
+      const draftId = newSessionDraftKey("/project");
+      writeComposerDraft(draftId, {
+        parts: [
+          { type: "text", text: "Send B" },
+          {
+            type: "attachment",
+            attachment: {
+              path: "/tmp/fixture.txt",
+              name: "fixture",
+              source: "device",
+            },
+          },
+        ],
+      });
+      defaultAgentAnswer = () => ({ agent: "codex", settings: [] });
+      const started: string[] = [];
+      const view = () => (
+        <NewSessionDraft
+          spacePath="/project"
+          onStarted={(result) => started.push(result.sessionId)}
+          onOpenAgentSettings={() => {}}
+        />
+      );
+      const root = await mount(view());
+      await openMenu(buttonByLabel(m.sessions_execution_machine()));
+      await click(menuItem("Build"));
+      expect(document.body.textContent).toContain(
+        m.sessions_execution_copy({ machine: "Build" }),
+      );
+      expect(document.body.textContent).toContain(
+        m.sessions_execution_unsynced(),
+      );
+      expect(lastCall("agent_setup_chat_agents")?.lease).toBe("lease-b");
+
+      // Relinking or changing participant cannot silently renew the
+      // already chosen draft authority. The original draft remains.
+      linkedList = {
+        ...linkedList,
+        linkedSources: [{ ...source, targetAdmission: "b-relinked", lease: "unselected-lease", participantId: "other-owner" }],
+      };
+      await show(root, view());
+      expect(calls.some(call=>call.payload.lease==="unselected-lease")).toBe(false);
+      expect(readComposerDraft(draftId)?.execution?.targetAdmission).toBe("b-token");
+      linkedList = { ...linkedList, linkedSources: [source] };
+      await show(root, view());
+      await openMenu(buttonByLabel(m.sessions_chat_space_choose()));
+      await click(menuItem("Build notes"));
+      expect(lastCall("agent_runtime_hold_draft")).toMatchObject({
+        cwd: child,
+        lease: "lease-b",
+      });
+      attachmentSendAnswer = () => ({ status: "unknown" });
+      await click(buttonByLabel(m.sessions_chat_send()));
+      const staged = lastCall("send_chat_attachments");
+      expect(staged).toMatchObject({
+        projectPath: remote,
+        lease: "lease-b",
+        expectedParticipant: "owner-b",
+        intent: { target: { kind: "new", cwd: child } },
+      });
+      const pending = readComposerDraft(draftId)?.sending?.attachment;
+      expect(pending?.execution).toMatchObject({
+        machineId: "machine-b",
+        projectId: "project-b",
+        participantId: "owner-b",
+        targetAdmission: "b-token",
+      });
+      expect(pending).not.toHaveProperty("lease");
+      expect(spaceState.activeRootPath).toBe("/project");
+      // A fresh source lease after reload checks the old attempt, never replays it.
+      linkedList = {
+        ...linkedList,
+        linkedSources: [{ ...source, lease: "lease-b-new" }],
+      };
+      await show(root, projectScreen);
+      await show(root, view());
+      attachmentCheckAnswer = () => ({
+        status: "accepted",
+        session: { ...key, sessionId: "accepted" },
+        sessionId: "codex:accepted",
+        turnId: "turn",
+      });
+      await click(buttonByLabel(m.sessions_chat_attachment_check()));
+      expect(lastCall("check_chat_attachments")).toMatchObject({
+        projectPath: remote,
+        attempt: pending?.attempt,
+        lease: "lease-b-new",
+        expectedParticipant: "owner-b",
+      });
+      expect(started).toEqual(["codex:accepted"]);
+      expect(
+        calls.filter((call) => call.command === "send_chat_attachments"),
+      ).toHaveLength(1);
+      expect(spaceState.activeRootPath).toBe("/project");
+    },
+  );
 
   controlsTest("an incompatible author refuses the first send without promoting the draft", async () => {
     defaultAgentAnswer = () => ({ agent: "codex", settings: [] });

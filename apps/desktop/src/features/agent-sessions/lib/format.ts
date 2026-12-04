@@ -51,11 +51,11 @@ export function scopeLabel(
   if (session.scopeKind === "space") {
     const spaceKey = session.spaceId ?? session.spacePath;
     if (spaceKey) {
-      return spaceNames.get(spaceKey) ?? pathBasename(spaceKey) ?? spaceKey;
+      return session.linked?.spaces?.find(space=>space.id===session.spaceId || space.path===session.spacePath)?.name??spaceNames.get(spaceKey)??pathBasename(spaceKey)??spaceKey;
     }
   }
 
-  return rootName ?? pathBasename(session.projectPath) ?? "Project";
+  return session.linked?.machineName??rootName??pathBasename(session.projectPath)??"Project";
 }
 
 /**
