@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use svode_core::actors::resolver::ActorInvalidationPayload;
@@ -77,6 +77,17 @@ pub enum RelocationSignal {
         space: String,
         relocations: Vec<ContentRelocation>,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppProcessInvalidation {
+    pub project_path: String,
+    pub owner_directory: String,
+    /// On the byte channel publish this Project-relative identity, never
+    /// the absolute host source path as a client-local path.
+    #[serde(skip)]
+    pub relative_owner: String,
 }
 
 /// Changes to project discovery and the membership of a registered project.
@@ -254,6 +265,10 @@ pub enum Signal {
         name: &'static str,
         payload: RelocationSignal,
     },
+    AppProcess {
+        name: &'static str,
+        payload: AppProcessInvalidation,
+    },
     Attachments {
         name: &'static str,
         payload: AttachmentsInvalidation,
@@ -282,6 +297,23 @@ impl Signal {
                 },
             },
         }
+    }
+
+    pub fn app_process(project: &Path, owner: &Path) -> Option<Self> {
+        let relative = owner.strip_prefix(project).ok()?;
+        let relative_owner = svode_core::git::path::path_to_repo_path(
+            relative,
+            svode_core::git::path::RootMode::Allow,
+        )
+        .ok()?;
+        Some(Self::AppProcess {
+            name: "app-process:changed",
+            payload: AppProcessInvalidation {
+                project_path: svode_core::system_path::user_facing_path(project),
+                owner_directory: svode_core::system_path::user_facing_path(owner),
+                relative_owner,
+            },
+        })
     }
 
     pub fn attachments(payload: AttachmentsInvalidation) -> Self {
@@ -337,6 +369,7 @@ impl Signal {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
             Self::Attachments { .. } => Capability::Attachments,
+            Self::AppProcess { .. } => Capability::AppProcess,
             Self::Routine { .. } => Capability::RoutineDefinitions,
             Self::Project(
                 ProjectSignal::RegistryChanged(_)
@@ -410,6 +443,7 @@ impl Signal {
                     SignalTarget::FileWatch(space)
                 }
             },
+            Self::AppProcess { payload, .. } => SignalTarget::Project(&payload.project_path),
             Self::Attachments { payload, .. } => SignalTarget::ProjectSpace {
                 project: &payload.project_path,
                 space: &payload.evidence.space_path,

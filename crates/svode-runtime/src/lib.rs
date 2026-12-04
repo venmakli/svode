@@ -7,6 +7,7 @@ pub mod actors;
 pub mod agent_context;
 pub mod agent_sessions;
 pub mod app_manifest;
+pub mod app_process;
 pub mod apps;
 pub mod attachments;
 pub mod channel;
@@ -132,6 +133,7 @@ pub enum Capability {
     AgentSessions,
     Terminals,
     Apps,
+    AppProcess,
     AppManifest,
     Attachments,
     DeviceAgents,
@@ -283,6 +285,7 @@ register_operations! {
     git: [GitTransferOperations, GitOperations, GitWorkingTreeOperations, GitInspectionStatsOperations, GitIdentityOperations],
     repository_access: [RepositoryAccessOperations],
     apps: [AppOperations],
+    app_process: [AppProcessOperations],
     app_manifest: [AppManifestOperations],
     attachments: [AttachmentOperations],
     device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],

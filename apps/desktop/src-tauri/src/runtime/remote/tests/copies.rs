@@ -91,6 +91,7 @@ impl ServedCopy {
                 Capability::Collections,
                 Capability::Attachments,
                 Capability::AppManifest,
+                Capability::AppProcess,
             ]);
         }
         if self.structure_caps.load(Ordering::Relaxed) {
@@ -393,6 +394,26 @@ impl ServedCopy {
                 "app_manifest_metadata" => {
                     assert_eq!(params["spaceId"], "same/child:space");
                     json!({"status":"metadata","runtimeType":"process","ownerDirectory":"."})
+                }
+                "app_process_status" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert_eq!(params["ownerPath"], "app");
+                    assert!(params.get("projectPath").is_none());
+                    json!({
+                        "status":"process","phase":"ready","hasSetup":true,"managed":true,
+                        "reason":null,"logs":{"stdout":"host app","stderr":""}
+                    })
+                }
+                "app_process_control_host" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert_eq!(params["ownerPath"], "app");
+                    assert_eq!(params["action"], "restart");
+                    assert!(request.get("key").is_some());
+                    assert!(params.get("projectPath").is_none());
+                    json!({
+                        "status":"blocked","reason":"unreadable_app_variables","hasSetup":true,
+                        "variablesProblem":{"owner":{"scope":"space","id":"same/child:space"}}
+                    })
                 }
                 "list_tree_children" => json!([{ "path": "Plan.md", "title": self.tree }]),
                 "read_page" => {
@@ -1034,6 +1055,87 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
     })
     .await
     .expect("blocked login and explicit recovery finish");
+}
+
+#[tokio::test]
+async fn app_process_control_and_signal_keep_their_issued_copy_without_enabling_viewport() {
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(fixture.path(), "A", "Body A");
+    let b = ServedCopy::new(fixture.path(), "B", "Body B");
+    a.collection_caps.store(true, Ordering::Relaxed);
+    b.collection_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key_a = routes.prepare_copy(a.address.clone(), a.connector());
+    let key_b = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key_a).await;
+    let space_a = child_key(&routes, &key_a).await;
+    let space_b = space_key(&b.address, "same/child:space");
+    let args = json!({"projectPath":key_a,"spaceId":space_a,"ownerPath":"app"});
+    let status = route
+        .call("app_process_status", args.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(status["phase"], "ready");
+    assert_eq!(status["logs"]["stdout"], "host app");
+    assert!(status.get("viewportUrl").is_none());
+    let blocked = route
+        .call(
+            "app_process_control_host",
+            json!({"projectPath":key_a,"spaceId":space_a,"ownerPath":"app","action":"restart"}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked["variablesProblem"]["owner"]["id"], space_a);
+    assert!(matches!(
+        route
+            .call(
+                "app_process_status",
+                json!({"projectPath":key_a,"spaceId":space_b,"ownerPath":"app"}),
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(
+        route.call("app_manifest_inspect", args, None).await,
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
+    let client = route.connect(None).await.unwrap();
+    let received = route
+        .translate(
+            &client,
+            SignalNotification::Changed {
+                address: RequestAddress::Project {
+                    project: a.address.clone(),
+                },
+                name: "app-process:changed".into(),
+                evidence: json!({"ownerPath":"host-child/app"}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(received["payload"]["projectPath"], key_a);
+    assert_eq!(
+        received["payload"]["ownerDirectory"],
+        format!("{space_a}/app")
+    );
+    assert!(
+        route
+            .translate(
+                &client,
+                SignalNotification::Changed {
+                    address: RequestAddress::Project {
+                        project: b.address.clone()
+                    },
+                    name: "app-process:changed".into(),
+                    evidence: json!({"ownerPath":"host-child/app"}),
+                }
+            )
+            .await
+            .is_none()
+    );
+    assert_ne!(key_a, key_b);
 }
 
 #[tokio::test]

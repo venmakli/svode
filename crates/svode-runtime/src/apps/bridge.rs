@@ -9,15 +9,15 @@ use std::time::Duration;
 
 use svode_core::apps::manifest::AppProcessRuntime;
 use svode_tools::host::{
-    AppControlOutcome, AppMissingVariable, AppProcessAction as AgentAction,
-    AppProcessPhase as AgentPhase, AppProcessReport, AppProcessTarget,
+    AppControlOutcome, AppMissingVariable, AppProcessAction as AgentAction, AppProcessReport,
+    AppProcessTarget,
 };
 use tokio::time::{Instant, sleep};
 
-use super::launch::{LaunchAuthority, LaunchOutcome, LaunchRequest, VariablesBlock, launch};
+use super::control::{ProcessControlOutcome, apply_control, process_facts};
+use super::launch::{LaunchAuthority, VariablesBlock};
+use super::process::AppProcessSnapshot;
 use super::process::AppProcessState;
-use super::process::{AppProcessAction, AppProcessSnapshot};
-use crate::apps::{AppProcessLogs, AppProcessPhase};
 use crate::error::AppError;
 use crate::variables::catalog::AppEnvironment;
 
@@ -50,48 +50,21 @@ where
     Resolve: FnOnce(&AppProcessRuntime) -> Resolved,
     Resolved: Future<Output = Result<AppEnvironment, AppError>>,
 {
-    let AppProcessTarget {
-        project_path,
-        owner_path,
-        runtime,
-        ..
-    } = target;
-    let url = runtime.url.clone();
-    let request = match action {
-        AgentAction::Stop => {
-            let snapshot = authority.stop(state, &runtime)?;
-            if matches!(snapshot, Some(AppProcessSnapshot::Stopped { .. })) {
-                changed();
-            }
-            return Ok(AppControlOutcome::Process(
-                report(state, &url, snapshot).await,
-            ));
-        }
-        AgentAction::Start => {
-            if let Some(AppProcessSnapshot::Launching { .. } | AppProcessSnapshot::Ready { .. }) =
-                state.inspect_existing(&project_path, &owner_path, &runtime)
-            {
-                let snapshot = settled(state, &project_path, &owner_path, &runtime, settle).await;
-                return Ok(AppControlOutcome::Process(
-                    report(state, &url, snapshot).await,
-                ));
-            }
-            AppProcessAction::Retry
-        }
-        AgentAction::Restart => AppProcessAction::Restart,
-        AgentAction::RerunSetup => AppProcessAction::RerunSetup,
-    };
-    let environment = resolve_environment(&runtime).await?;
-    let outcome = launch(
+    let project_path = &target.project_path;
+    let owner_path = &target.owner_path;
+    let runtime = &target.runtime;
+    let url = &runtime.url;
+    let outcome = apply_control(
         state,
+        &target,
         authority,
-        runtime.clone(),
-        environment,
-        LaunchRequest::Control(request),
-    )?;
-    changed();
+        action.into(),
+        resolve_environment,
+        changed,
+    )
+    .await?;
     Ok(match outcome {
-        LaunchOutcome::Blocked(VariablesBlock::Missing(missing)) => {
+        ProcessControlOutcome::Blocked(VariablesBlock::Missing(missing)) => {
             AppControlOutcome::VariablesMissing(
                 missing
                     .into_iter()
@@ -102,15 +75,19 @@ where
                     .collect(),
             )
         }
-        LaunchOutcome::Blocked(VariablesBlock::Unreadable(problem)) => {
+        ProcessControlOutcome::Blocked(VariablesBlock::Unreadable(problem)) => {
             AppControlOutcome::VariablesUnreadable(
                 serde_json::to_value(problem)
                     .map_err(|error| AppError::General(error.to_string()))?,
             )
         }
-        LaunchOutcome::Process(_) => {
-            let snapshot = settled(state, &project_path, &owner_path, &runtime, settle).await;
-            AppControlOutcome::Process(report(state, &url, snapshot).await)
+        ProcessControlOutcome::Process(initial) => {
+            let snapshot = if matches!(initial, Some(AppProcessSnapshot::Launching { .. })) {
+                settled(state, project_path, owner_path, runtime, settle).await
+            } else {
+                initial
+            };
+            AppControlOutcome::Process(report(state, url, snapshot).await)
         }
     })
 }
@@ -140,44 +117,14 @@ async fn report(
     snapshot: Option<AppProcessSnapshot>,
 ) -> AppProcessReport {
     let url_reachable = state.url_reachable(url).await;
-    let (phase, reason, managed, logs) = match snapshot {
-        None => (
-            AgentPhase::NotRunning,
-            None,
-            false,
-            AppProcessLogs::default(),
-        ),
-        Some(AppProcessSnapshot::Launching { phase, logs, .. }) => {
-            let phase = match phase {
-                AppProcessPhase::Setup => AgentPhase::Setup,
-                AppProcessPhase::Starting => AgentPhase::Starting,
-                AppProcessPhase::WaitingForUrl => AgentPhase::WaitingForUrl,
-            };
-            (phase, None, true, logs)
-        }
-        Some(AppProcessSnapshot::Ready {
-            managed: true,
-            logs,
-            ..
-        }) => (AgentPhase::Ready, None, true, logs),
-        Some(AppProcessSnapshot::Ready { logs, .. }) => (AgentPhase::External, None, false, logs),
-        Some(AppProcessSnapshot::Failed { reason, logs, .. }) => {
-            let phase = if reason == "process_exited" {
-                AgentPhase::Exited
-            } else {
-                AgentPhase::Failed
-            };
-            (phase, Some(reason.to_string()), false, logs)
-        }
-        Some(AppProcessSnapshot::Stopped { logs, .. }) => (AgentPhase::Stopped, None, false, logs),
-    };
+    let facts = process_facts(snapshot, false);
     AppProcessReport {
-        phase,
-        reason,
-        managed,
+        phase: facts.phase,
+        reason: facts.reason.map(str::to_owned),
+        managed: facts.managed,
         url_reachable,
-        stdout: logs.stdout,
-        stderr: logs.stderr,
+        stdout: facts.logs.stdout,
+        stderr: facts.logs.stderr,
     }
 }
 
@@ -192,6 +139,7 @@ mod tests {
 
     use super::*;
     use crate::apps::MissingAppVariable;
+    use svode_tools::host::AppProcessPhase as AgentPhase;
 
     const SETTLE: Duration = Duration::from_secs(10);
 

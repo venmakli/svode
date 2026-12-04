@@ -6,9 +6,11 @@ import {
 } from "@/platform/filesystem/file-events-api";
 import { invokeCommand } from "@/platform/native/invoke";
 import { listen } from "@/platform/native/events";
-import { listenCurrentAppWindowEvent } from "@/platform/native/window";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
-import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
+import {
+  listenRuntimeSpaceRefresh,
+  listenScopedSignal,
+} from "@/platform/runtime/signals";
 import { invokeRuntime } from "@/platform/runtime/client";
 export { listenAppVariablesChanged } from "@/platform/settings/app-variables-api";
 import type {
@@ -143,7 +145,7 @@ export function controlAppProcess(
   owner: AppOwnerDto,
   action: AppProcessControlActionDto,
 ): Promise<AppManifestInspectionDto> {
-  return invokeCommand("app_process_control", {
+  return invokeRuntime("app_process_control", {
     ...backendOwner(owner),
     action,
   });
@@ -193,20 +195,20 @@ export function listenAppSourceChanges(
   });
 }
 
-interface AppProcessChangedDto {
-  projectPath: string;
-  ownerDirectory: string;
-}
-
 // A process change made outside this surface, such as by an agent through MCP.
 export function listenAppProcessChanges(
   projectPath: string,
   onChange: (ownerDirectory: string) => void,
 ): Promise<() => void> {
-  return listenCurrentAppWindowEvent<AppProcessChangedDto>(
-    "app-process:changed",
-    (event) => {
-      if (event.projectPath === projectPath) onChange(event.ownerDirectory);
+  return listenScopedSignal(
+    { kind: "project", project: projectPath },
+    (signal) => {
+      if (
+        signal.name === "app-process:changed" &&
+        signal.payload.projectPath === projectPath
+      ) {
+        onChange(signal.payload.ownerDirectory);
+      }
     },
   );
 }

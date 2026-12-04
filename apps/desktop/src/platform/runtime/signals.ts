@@ -151,6 +151,10 @@ type RuntimeSignal =
   | RuntimeRefreshSignal
   | { name: "app-settings:variables-changed"; payload: VariablesChangeSignal }
   | {
+      name: "app-process:changed";
+      payload: { projectPath: string; ownerDirectory: string };
+    }
+  | {
       name: "navigation:changed" | "personal-view:changed";
       payload: { projectPath: string };
     }

@@ -1317,6 +1317,14 @@ fn set_launch_phase(
         return false;
     }
     entry.phase = ProcessPhase::Launching(phase);
+    let changed = entry
+        .admission
+        .as_ref()
+        .map(|admission| admission.notify.clone());
+    drop(state);
+    if let Some(changed) = changed {
+        changed(&key.project_path, &key.owner_path);
+    }
     true
 }
 
@@ -1335,7 +1343,7 @@ fn set_ready(
     }
     entry.phase = ProcessPhase::Ready { managed };
     let completed = if managed {
-        None
+        entry.admission.clone()
     } else {
         entry.admission.take()
     };

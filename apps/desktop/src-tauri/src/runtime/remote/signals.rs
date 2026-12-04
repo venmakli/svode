@@ -47,6 +47,7 @@ impl RemoteProject {
                 Capability::PersonalViewQuery,
             ],
             Capability::ProjectDetails => &[
+                Capability::AppProcess,
                 Capability::Actors,
                 Capability::AgentContext,
                 Capability::RoutineDefinitions,
@@ -364,6 +365,13 @@ impl RemoteProject {
             }
             evidence["projectPath"] = json!(self.root);
             return Some(json!({ "name": name, "payload": evidence }));
+        }
+        if name == "app-process:changed" && address == self.project_target() {
+            let owner = self.artifact_key(evidence["ownerPath"].as_str()?).ok()?;
+            return Some(json!({
+                "name": name,
+                "payload": {"projectPath": self.root, "ownerDirectory": owner}
+            }));
         }
         if matches!(
             name.as_str(),

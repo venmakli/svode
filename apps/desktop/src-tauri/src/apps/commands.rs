@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::Path;
 
-use serde::Deserialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -17,12 +16,14 @@ use svode_core::apps::manifest::{
     read_and_validate_manifest, resolve_app_owner,
 };
 use svode_core::system_path;
+use svode_runtime::app_process::{AppProcessTarget, ProcessControlHost, apply_host_control};
+use svode_runtime::apps::control::{
+    ProcessControlAction, ProcessControlOutcome, resolve_process_target,
+};
 use svode_runtime::apps::launch::{
     LaunchAuthority, LaunchOutcome, LaunchRequest, VariablesBlock, launch,
 };
-use svode_runtime::apps::process::{
-    AppProcessAction, AppProcessAdmission, AppProcessSnapshot, AppProcessState,
-};
+use svode_runtime::apps::process::{AppProcessAdmission, AppProcessSnapshot, AppProcessState};
 use svode_runtime::apps::{
     AppManifestInspection, AppOperations, AppProcessDetails, AppProcessLogs,
 };
@@ -30,13 +31,32 @@ use svode_runtime::variables::catalog::{AppEnvironment, clear_owner_usage};
 #[cfg(test)]
 use svode_runtime::{apps::MissingAppVariable, error::VariablesProblem};
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AppProcessControlAction {
-    Retry,
-    Restart,
-    Stop,
-    RerunSetup,
+impl ProcessControlHost for LocalRuntime<'_> {
+    fn app_project_runtime(&self) -> &svode_runtime::project_runtime::ProjectRuntime {
+        self.app.state::<ProjectRuntimeState>().inner().runtime()
+    }
+
+    fn app_process_notifier(&self) -> svode_runtime::apps::process::AppProcessNotification {
+        super::process_notifier(self.app)
+    }
+
+    async fn admit_process_control(
+        &self,
+        target: &AppProcessTarget,
+        _action: Option<ProcessControlAction>,
+    ) -> Result<AppProcessAdmission, AppError> {
+        crate::project_runtime::require_embedded_project(self.app, &target.project_path)?;
+        self.app_project_runtime()
+            .admit_app_process(
+                &target.project_path,
+                target.space_id.as_deref(),
+                &target.owner_path,
+                || crate::app_windows::is_project_window_open(self.app, &target.project_path),
+                None,
+                self.app_process_notifier(),
+            )
+            .await
+    }
 }
 
 impl AppOperations for LocalRuntime<'_> {
@@ -187,70 +207,32 @@ impl AppOperations for LocalRuntime<'_> {
             }
         }
     }
-}
 
-#[tauri::command]
-pub(crate) async fn app_process_control(
-    app: AppHandle,
-    project_path: String,
-    space_id: Option<String>,
-    owner_path: String,
-    action: AppProcessControlAction,
-) -> Result<AppManifestInspection, AppError> {
-    crate::project_runtime::require_embedded_project(&app, Path::new(&project_path))?;
-    let owner = resolve_app_owner(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
-    let owner_directory = system_path::user_facing_path(&owner.owner_path);
-
-    let projects = app.state::<ProjectRuntimeState>();
-    let process_state = projects.runtime().apps();
-    let admission = projects
-        .runtime()
-        .admit_app_process(
-            &owner.project_path,
-            space_id.as_deref(),
-            &owner.owner_path,
-            || crate::app_windows::is_project_window_open(&app, &owner.project_path),
-            None,
-            super::process_notifier(&app),
-        )
-        .await?;
-    let runtime = current_process_runtime(&owner.owner_path)?;
-
-    if matches!(action, AppProcessControlAction::Stop) {
-        let snapshot = process_state
-            .stop_admitted(&admission, &runtime)?
-            .ok_or_else(|| AppError::General("App process is not running".to_string()))?;
-        let url = match &snapshot {
-            AppProcessSnapshot::Launching { .. } => unreachable!("stopped snapshot is terminal"),
-            AppProcessSnapshot::Ready { url, .. }
-            | AppProcessSnapshot::Failed { url, .. }
-            | AppProcessSnapshot::Stopped { url, .. } => url.clone(),
-        };
-        return Ok(process_inspection(owner_directory, url, snapshot));
+    async fn app_process_control(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        owner_path: String,
+        action: ProcessControlAction,
+    ) -> Result<AppManifestInspection, AppError> {
+        crate::project_runtime::require_embedded_project(self.app, Path::new(&project_path))?;
+        let target =
+            resolve_process_target(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
+        let owner_directory = system_path::user_facing_path(&target.owner_path);
+        let url = target.runtime.url.clone();
+        let has_setup = target.runtime.setup.is_some();
+        Ok(match apply_host_control(self, &target, action).await? {
+            ProcessControlOutcome::Process(Some(snapshot)) => {
+                process_inspection(owner_directory, url, snapshot)
+            }
+            ProcessControlOutcome::Process(None) => {
+                return Err(AppError::General("App process is not running".into()));
+            }
+            ProcessControlOutcome::Blocked(blocked) => {
+                blocked_inspection(owner_directory, url, has_setup, blocked)
+            }
+        })
     }
-
-    let environment = resolve_runtime_environment(
-        &app,
-        &owner.project_path,
-        space_id.as_deref(),
-        &owner.owner_path,
-        &runtime,
-    )
-    .await?;
-    let action = match action {
-        AppProcessControlAction::Retry => AppProcessAction::Retry,
-        AppProcessControlAction::Restart => AppProcessAction::Restart,
-        AppProcessControlAction::RerunSetup => AppProcessAction::RerunSetup,
-        AppProcessControlAction::Stop => unreachable!(),
-    };
-    launch_inspection(
-        process_state,
-        admission,
-        owner_directory,
-        runtime,
-        environment,
-        LaunchRequest::Control(action),
-    )
 }
 
 /// Surface inspection of a launch with the shared launch steps.
@@ -278,22 +260,6 @@ fn launch_inspection(
             }
         },
     )
-}
-
-fn current_process_runtime(owner_path: &Path) -> Result<AppProcessRuntime, AppError> {
-    match read_and_validate_manifest(owner_path)? {
-        None => Err(AppError::FileNotFound("app.yaml".to_string())),
-        Some(Err(diagnostics)) => Err(AppError::General(
-            diagnostics
-                .first()
-                .map(|diagnostic| diagnostic.message.clone())
-                .unwrap_or_else(|| "app.yaml is invalid".to_string()),
-        )),
-        Some(Ok(ValidatedRuntime::Process(runtime))) => Ok(runtime),
-        Some(Ok(_)) => Err(AppError::General(
-            "App process controls require a process runtime".to_string(),
-        )),
-    }
 }
 
 /// Inspection of a process App that Variables keep from launching.

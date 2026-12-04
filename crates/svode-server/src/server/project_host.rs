@@ -239,6 +239,9 @@ impl ProjectPlacement {
     }
 
     pub(super) async fn shutdown(&self) {
+        // Signal retained Apps at true runtime stop, before the waiting
+        // steps. A client disconnect never calls this path.
+        self.projects().apps().kill_all();
         let terminals = self.terminals().clone();
         let _ = tokio::task::spawn_blocking(move || terminals.kill_all()).await;
         self.agents().shutdown().await;

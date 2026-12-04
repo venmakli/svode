@@ -273,6 +273,10 @@ fn notification(issued: RequestAddress, signal: &Signal) -> SignalNotification {
             Some("git:repository-access-changed".into()),
             json!({ "repositoryId": repository_id }),
         ),
+        Signal::AppProcess { payload, .. } => (
+            Some("app-process:changed".into()),
+            json!({ "ownerPath": payload.relative_owner }),
+        ),
         Signal::Attachments { payload, .. } => (
             Some("attachments:invalidated".into()),
             json!({

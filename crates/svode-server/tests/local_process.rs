@@ -299,6 +299,7 @@ async fn exercise_owner_devices() {
         Capability::Collections,
         Capability::Attachments,
         Capability::AppManifest,
+        Capability::AppProcess,
         Capability::DeviceAgents,
         Capability::AgentContext,
         Capability::Actors,
@@ -518,6 +519,7 @@ async fn exercise_process() {
             Capability::Collections,
             Capability::Attachments,
             Capability::AppManifest,
+            Capability::AppProcess,
             Capability::DeviceAgents,
             Capability::AgentContext,
             Capability::Actors,
@@ -1460,6 +1462,7 @@ async fn collections_attachments_and_app_metadata_are_project_host_projections()
         Capability::Collections,
         Capability::Attachments,
         Capability::AppManifest,
+        Capability::AppProcess,
     ] {
         assert!(client.hello().capabilities.contains(&capability));
     }
@@ -3953,4 +3956,438 @@ async fn terminal_until(stream: &mut PositionedStream<'_>, ready: impl Fn(&str) 
     })
     .await
     .expect("terminal did not produce expected output")
+}
+
+// The test executable doubles as a synthetic local HTTP App, so the process
+// integration needs no external provider, interpreter dependency or network.
+#[test]
+fn process_app_fixture_worker() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    if std::env::var("SVODE_PROCESS_APP_FIXTURE").as_deref() != Ok("run") {
+        return;
+    }
+    let port: u16 = std::env::var("FIXTURE_PORT").unwrap().parse().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let evidence = match std::env::var("FIXTURE_TOKEN").as_deref() {
+        Ok("fixture-secret-a") => "host-value-a",
+        Ok("fixture-secret-b") => "host-value-b",
+        Ok("literal-b") => "literal-b",
+        _ => panic!("the host did not resolve the fixture environment"),
+    };
+    fs::write("environment.ok", evidence).unwrap();
+    let mut starts = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("starts.log")
+        .unwrap();
+    writeln!(starts, "{}", std::process::id()).unwrap();
+    println!("fixture-app-ready");
+    loop {
+        // A failing integration fixture removes the synthetic owner. Do not
+        // leave its independent test process behind after a failed assertion.
+        if fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("heartbeat.log")
+            .and_then(|mut file| writeln!(file, "tick"))
+            .is_err()
+        {
+            return;
+        }
+        match listener.accept() {
+            Ok((mut socket, _)) => {
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("fixture listener failed: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn app_fixture_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn write_process_app(owner: &Path, port: u16, variable: &str, external: bool) {
+    fs::create_dir_all(owner).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let start = if external {
+        json!(["/bin/sh", "-c", "exit 0"])
+    } else {
+        json!([exe, "--exact", "process_app_fixture_worker", "--nocapture"])
+    };
+    let setup = json!([
+        "/bin/sh",
+        "-c",
+        "echo setup >> setups.log; echo fixture-setup"
+    ]);
+    let manifest = format!(
+        "runtime:\n  type: process\n  setup:\n    argv: {setup}\n  start:\n    argv: {start}\n  url: http://127.0.0.1:{port}\nenvironment:\n  SVODE_PROCESS_APP_FIXTURE: run\n  FIXTURE_PORT: \"{port}\"\n  FIXTURE_TOKEN: {}\n",
+        serde_json::to_string(variable).unwrap()
+    );
+    fs::write(owner.join("app.yaml"), manifest).unwrap();
+}
+
+fn app_lines(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .map(|value| value.lines().count())
+        .unwrap_or(0)
+}
+
+fn app_pid(owner: &Path) -> u32 {
+    fs::read_to_string(owner.join("starts.log"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn app_status(
+    client: &ChannelClient,
+    scope: RequestAddress,
+    space_id: &str,
+    owner: &str,
+) -> Value {
+    call(
+        client,
+        scope,
+        "app_process_status",
+        json!({"spaceId": space_id, "ownerPath":owner}),
+    )
+    .await
+}
+async fn app_control(
+    client: &ChannelClient,
+    scope: RequestAddress,
+    space_id: &str,
+    owner: &str,
+    action: &str,
+) -> Value {
+    client
+        .call_keyed(
+            scope,
+            "app_process_control_host",
+            object(json!({
+                "spaceId":space_id, "ownerPath":owner, "action": action,
+            })),
+            client.operation_key(),
+        )
+        .await
+        .unwrap()
+}
+async fn app_phase(
+    client: &ChannelClient,
+    scope: RequestAddress,
+    space_id: &str,
+    owner: &str,
+    phase: &str,
+) -> Value {
+    let mut last_status = Value::Null;
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let status = app_status(client, scope.clone(), space_id, owner).await;
+            if status["phase"] == phase {
+                return status;
+            }
+            assert_ne!(
+                status["phase"], "failed",
+                "unexpected launch failure: {status:?}"
+            );
+            last_status = status;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("App {owner} expected phase {phase}; last status: {last_status:?}"))
+}
+async fn no_app_heartbeat(owner: &Path) {
+    // Wait for the signal to terminate the child, then prove no more writes.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let before = app_lines(&owner.join("heartbeat.log"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(before, app_lines(&owner.join("heartbeat.log")));
+}
+async fn continued_app_heartbeat(owner: &Path) {
+    let before = app_lines(&owner.join("heartbeat.log"));
+    timeout(Duration::from_secs(3), async {
+        while app_lines(&owner.join("heartbeat.log")) <= before {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("App heartbeat continues");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect() {
+    timeout(Duration::from_secs(75), async {
+        let installation = Installation::isolated();
+        svode_core::variables::DeviceSecretStore::new(installation.config()).use_file().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let a = fixture.path().join("a");
+        let b = fixture.path().join("b");
+        let denied = fixture.path().join("denied");
+        let child_a = make_project(&a, "A", Some("notes")).unwrap();
+        let child_b = make_project(&b, "B", Some("notes")).unwrap();
+        make_project(&denied, "Not served", None);
+        let owner_a = a.join("notes/app");
+        let owner_b = b.join("notes/app");
+        let external_owner = b.join("notes/external");
+        let mut ports = Vec::new();
+        while ports.len() < 3 {
+            let port = app_fixture_port();
+            if !ports.contains(&port) { ports.push(port); }
+        }
+        let (port_a, port_b, port_external) = (ports[0], ports[1], ports[2]);
+        write_process_app(&owner_a, port_a, "${APP_TEST_TOKEN}", false);
+        write_process_app(&owner_b, port_b, "literal-b", false);
+        write_process_app(&external_owner, port_external, "literal-b", true);
+        let static_owner = a.join("notes/site");
+        fs::create_dir_all(&static_owner).unwrap();
+        fs::write(static_owner.join("app.yaml"), "runtime:\n  type: static\n  publicRoot: public\n  entry: index.html\n").unwrap();
+        let url_owner = a.join("notes/url");
+        fs::create_dir_all(&url_owner).unwrap();
+        fs::write(url_owner.join("app.yaml"),"runtime:\n  type: url\n  url: https://example.invalid\n").unwrap();
+        let invalid_owner = a.join("notes/invalid");
+        fs::create_dir_all(&invalid_owner).unwrap();
+        fs::write(invalid_owner.join("app.yaml"), "runtime:\n  type: process\n").unwrap();
+
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let a_address = register(&installation, &a, "app-a", &host);
+        let b_address = register(&installation, &b, "app-b", &host);
+        let denied_address = register(&installation, &denied, "denied", &host);
+        let (a_scope,b_scope) = (project_scope(&a_address),project_scope(&b_address));
+        let startup = local::lock_startup(installation.config()).await.unwrap();
+        fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
+            "paths": [&a, &b],
+            "guarantees": Guarantees {
+                mode:RuntimeMode::OnDemand, supervisor:Supervisor::Detached,
+                last_logout:LoginSurvival::Unknown, boot_start:BootStart::NotStarted,
+                condition:HostCondition::NoUserManager, action:OwnerAction::ConfigureSupervisor
+            }
+        })).unwrap()).unwrap();
+        drop(startup);
+        let mut server = installation.command(&[]).arg("--serve-on-demand").stdout(Stdio::null()).spawn().unwrap();
+        let direct = connect(&installation, &mut server).await;
+        let machine = direct.hello().machine.clone();
+        let instance = direct.hello().instance_id;
+        let client_fixture = tempfile::tempdir().unwrap();
+        let client_identity = RuntimeHost::open(client_fixture.path()).unwrap();
+        let device = DeviceIdentity{id:client_identity.identity().owner().device_id,name:"App client".into()};
+        let (first, mut first_bridge) = open_owner_bridge(&installation,&device,Some(&machine),SUPPORTED_GENERATIONS).await;
+        let first = first.unwrap();
+        first.confirm_owner_profile(&ParticipantProfile{name:"App fixture".into(),email:"app@example.test".into()}).await.unwrap();
+        assert!(first.hello().capabilities.contains(&Capability::AppProcess));
+        assert!(!first.hello().capabilities.contains(&Capability::Apps));
+
+        // Metadata, readback and refusals never start a process.
+        assert_eq!(call(&first,a_scope.clone(),"app_manifest_metadata",json!({"spaceId":child_a,"ownerPath":"app"})).await["status"],"metadata");
+        assert_eq!(app_status(&first,a_scope.clone(),&child_a,"app").await["phase"],"not_running");
+        assert!(!owner_a.join("starts.log").exists());
+        for (scope, args) in [
+            (project_scope(&denied_address), json!({"spaceId":child_a,"ownerPath":"app"})),
+            (b_scope.clone(), json!({"spaceId":child_a,"ownerPath":"app"})),
+            (a_scope.clone(), json!({"spaceId":child_a,"ownerPath":"../app"})),
+            (a_scope.clone(), json!({"spaceId":null,"ownerPath":"notes/app"})),
+            (a_scope.clone(), json!({"spaceId":child_a,"ownerPath":owner_b})),
+            (a_scope.clone(), json!({"spaceId":child_a,"ownerPath":"site"})),
+            (a_scope.clone(), json!({"spaceId":child_a,"ownerPath":"url"})),
+            (a_scope.clone(), json!({"spaceId":child_a,"ownerPath":"invalid"})),
+        ] {
+            let error = first.call(scope.clone(),"app_process_status",object(args.clone())).await.unwrap_err();
+            assert!(!format!("{error:?}").contains(fixture.path().to_str().unwrap()));
+            let mut control = object(args);
+            control.insert("action".into(),json!("start"));
+            let error = first.call_keyed(scope,"app_process_control_host",control,first.operation_key()).await.unwrap_err();
+            assert!(!format!("{error:?}").contains(fixture.path().to_str().unwrap()));
+        }
+        assert!(matches!(first.call_keyed(a_scope.clone(),"app_manifest_inspect",object(json!({"spaceId":child_a,"ownerPath":"app"})),first.operation_key()).await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))));
+
+        assert!(matches!(first.call(a_scope.clone(),"app_process_control_host",object(json!({"spaceId":child_a,"ownerPath":"app","action":"start"}))).await,
+            Err(ChannelError::Operation(RuntimeError::OperationKeyRequired))));
+        let missing = app_control(&first,a_scope.clone(),&child_a,"app","start").await;
+        assert_eq!(missing["status"],"blocked");
+        assert_eq!(missing["reason"],"missing_app_variables");
+        assert!(missing["missingVariables"].as_array().unwrap().iter().any(|name| name["entryName"]=="APP_TEST_TOKEN"));
+        assert!(!owner_a.join("starts.log").exists());
+        let catalog = call(&first,RequestAddress::Host,"get_app_variables",json!({})).await;
+        call(&first,RequestAddress::Host,"upsert_app_variable",json!({"input":{
+            "source":{"owner":{"scope":"global"},"name":"APP_TEST_TOKEN"},
+            "mode":"local","kind":"secret","operation":"create",
+            "value":"fixture-secret-a","revision":catalog["owners"][0]["revision"]
+        }})).await;
+
+        // Global source names are not implicitly inherited by an App. Use
+        // the established binding contract on the host's exact App context.
+        assert_eq!(app_control(&first,a_scope.clone(),&child_a,"app","start").await["reason"],"missing_app_variables");
+        let app_context = json!({"spaceId":child_a,"ownerPath":"app"});
+        let contextual = call(&first,a_scope.clone(),"get_app_variables",json!({"context":app_context})).await;
+        call(&first,a_scope.clone(),"set_app_variable_binding",json!({"input":{
+            "context":app_context,"referenceName":"APP_TEST_TOKEN",
+            "source":{"owner":{"scope":"global"},"name":"APP_TEST_TOKEN"},
+            "revision":contextual["bindingRevision"]
+        }})).await;
+
+        // Subscribe to only B as a negative recipient; the same owner name
+        // in another Project must not receive A's change.
+        direct.set_signal_interest(b_scope.clone(),Capability::AppProcess,true).await.unwrap();
+        first.set_signal_interest(a_scope.clone(),Capability::AppProcess,true).await.unwrap();
+        let args = object(json!({"spaceId":child_a,"ownerPath":"app","action":"start"}));
+        let key = first.operation_key();
+        let accepted = first.call_keyed(a_scope.clone(),"app_process_control_host",args.clone(),key).await.unwrap();
+        assert_eq!(accepted["status"],"process","accepted launch: {accepted:?}");
+        assert!(accepted.get("viewportUrl").is_none() && accepted.get("browserUrl").is_none());
+        assert!(accepted.get("ownerDirectory").is_none());
+        assert!(!accepted.to_string().contains(&format!("http://127.0.0.1:{port_a}")));
+        // Same accepted key can be read back, not replayed from a lost reply.
+        assert!(matches!(first.operation_outcome(a_scope.clone(),"app_process_control_host",key).await.unwrap(),
+            svode_runtime::channel::OperationOutcome::Completed{value} if value==accepted));
+        assert_eq!(first.call_keyed(a_scope.clone(),"app_process_control_host",args,key).await.unwrap(),accepted);
+        let ready = app_phase(&first,a_scope.clone(),&child_a,"app","ready").await;
+        assert_eq!(ready["managed"],true);
+        assert!(ready["logs"]["stdout"].as_str().unwrap().contains("fixture-setup"));
+        assert!(!ready.to_string().contains("fixture-secret-a"));
+        assert_eq!(fs::read_to_string(owner_a.join("environment.ok")).unwrap(),"host-value-a");
+        let first_pid = app_pid(&owner_a);
+        assert_eq!(app_lines(&owner_a.join("starts.log")),1);
+        assert_eq!(app_lines(&owner_a.join("setups.log")),1);
+        timeout(Duration::from_secs(5),async {
+            loop {
+                if let SignalNotification::Changed{address,name,evidence} = first.next_signal().await.unwrap()
+                    && name=="app-process:changed"
+                {
+                    assert_eq!(address,a_scope);
+                    assert_eq!(evidence,json!({"ownerPath":"notes/app"}));
+                    break;
+                }
+            }
+        }).await.expect("exact owner process invalidation");
+        assert!(timeout(Duration::from_millis(150),direct.next_signal()).await.is_err());
+        assert_eq!(app_status(&direct,a_scope.clone(),&child_a,"app").await["phase"],"ready");
+
+        app_control(&first,b_scope.clone(),&child_b,"app","start").await;
+        app_phase(&first,b_scope.clone(),&child_b,"app","ready").await;
+        let b_pid = app_pid(&owner_b);
+        assert_ne!(b_pid,first_pid);
+        let status: LifecycleStatus = serde_json::from_value(call(&first,RequestAddress::Host,STATUS_OPERATION,json!({})).await).unwrap();
+        assert_eq!(status.work.len(),2,"one retained work lease per process owner");
+        assert!(status.work.iter().any(|item| matches!(&item.work, Work::Operation{operation,address}
+            if operation=="app_process: notes/app" && address==&space_scope(&a_address,Some(child_a.clone())))));
+
+        first.disconnect();
+        direct.disconnect();
+        drop((first,direct));
+        assert!(timeout(Duration::from_secs(4),first_bridge.wait()).await.unwrap().unwrap().success());
+        tokio::time::sleep(Duration::from_millis(3400)).await;
+        assert!(server.try_wait().unwrap().is_none(),"App work retains the on-demand host");
+        continued_app_heartbeat(&owner_a).await;
+        continued_app_heartbeat(&owner_b).await;
+
+        let (returned, mut returned_bridge) = open_owner_bridge(&installation,&device,Some(&machine),SUPPORTED_GENERATIONS).await;
+        let returned=returned.unwrap();
+        assert_eq!(returned.hello().instance_id,instance);
+        // A new transport for the same device can recover the original effect
+        // key, without repeating the start after a missing reply.
+        assert!(matches!(returned.operation_outcome(a_scope.clone(),"app_process_control_host",key).await.unwrap(),
+            svode_runtime::channel::OperationOutcome::Completed{value} if value==accepted));
+        assert_eq!(app_status(&returned,a_scope.clone(),&child_a,"app").await["phase"],"ready");
+        assert_eq!(app_pid(&owner_a),first_pid);
+        assert_eq!(app_lines(&owner_a.join("starts.log")),1);
+        assert_eq!(app_pid(&owner_b),b_pid);
+        assert_eq!(app_control(&returned,a_scope.clone(),&child_a,"app","start").await["phase"],"ready");
+        assert_eq!(app_lines(&owner_a.join("starts.log")),1);
+
+        app_control(&returned,a_scope.clone(),&child_a,"app","restart").await;
+        app_phase(&returned,a_scope.clone(),&child_a,"app","ready").await;
+        assert_ne!(app_pid(&owner_a),first_pid);
+        assert_eq!(app_lines(&owner_a.join("starts.log")),2);
+        assert_eq!(app_lines(&owner_a.join("setups.log")),1);
+        app_control(&returned,a_scope.clone(),&child_a,"app","rerun_setup").await;
+        app_phase(&returned,a_scope.clone(),&child_a,"app","ready").await;
+        assert_eq!(app_lines(&owner_a.join("starts.log")),3);
+        assert_eq!(app_lines(&owner_a.join("setups.log")),2);
+        // Variable changes affect only a newly accepted launch, on the
+        // host, not the already running process or the client.
+        let catalog = call(&returned,RequestAddress::Host,"get_app_variables",json!({})).await;
+        call(&returned,RequestAddress::Host,"upsert_app_variable",json!({"input":{
+            "source":{"owner":{"scope":"global"},"name":"APP_TEST_TOKEN"},
+            "mode":"local","kind":"secret","operation":"edit",
+            "value":"fixture-secret-b","revision":catalog["owners"][0]["revision"]
+        }})).await;
+        assert_eq!(app_lines(&owner_a.join("starts.log")),3);
+        assert_eq!(fs::read_to_string(owner_a.join("environment.ok")).unwrap(),"host-value-a");
+        app_control(&returned,a_scope.clone(),&child_a,"app","restart").await;
+        let status=app_phase(&returned,a_scope.clone(),&child_a,"app","ready").await;
+        assert!(!status.to_string().contains("fixture-secret-b"));
+        assert_eq!(fs::read_to_string(owner_a.join("environment.ok")).unwrap(),"host-value-b");
+        assert_eq!(app_lines(&owner_a.join("setups.log")),3);
+
+        // A corrupted isolated secret store produces a typed unreadable
+        // blocker, not leaked values or a stale process. Restore it and
+        // the same explicit control recovers.
+        let secret_file = installation.config().join("secrets.json");
+        let original_secrets = fs::read(&secret_file).unwrap();
+        fs::write(&secret_file,"{invalid").unwrap();
+        let blocked = app_control(&returned,a_scope.clone(),&child_a,"app","restart").await;
+        assert_eq!(blocked["status"],"blocked");
+        assert_eq!(blocked["reason"],"unreadable_app_variables");
+        assert!(blocked.get("missingVariables").is_none());
+        assert!(blocked.get("variablesProblem").is_some());
+        assert!(blocked["variablesProblem"]["file"].is_null());
+        assert!(!blocked.to_string().contains(installation.config().to_str().unwrap()));
+        assert!(!blocked.to_string().contains("fixture-secret-b"));
+        no_app_heartbeat(&owner_a).await;
+        fs::write(&secret_file,original_secrets).unwrap();
+        app_control(&returned,a_scope.clone(),&child_a,"app","start").await;
+        app_phase(&returned,a_scope.clone(),&child_a,"app","ready").await;
+
+        assert_eq!(app_control(&returned,a_scope.clone(),&child_a,"app","stop").await["phase"],"stopped");
+        no_app_heartbeat(&owner_a).await;
+        continued_app_heartbeat(&owner_b).await;
+
+        // A true external service is not adopted into the process owner.
+        let mut external = AsyncCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact","process_app_fixture_worker","--nocapture"])
+            .env("SVODE_PROCESS_APP_FIXTURE","run")
+            .env("FIXTURE_PORT",port_external.to_string()).env("FIXTURE_TOKEN","literal-b")
+            .current_dir(&external_owner).kill_on_drop(true).stdout(Stdio::null()).spawn().unwrap();
+        wait_for_file(&external_owner.join("starts.log")).await;
+        app_control(&returned,b_scope.clone(),&child_b,"external","start").await;
+        assert_eq!(app_phase(&returned,b_scope.clone(),&child_b,"external","external").await["managed"],false);
+        assert_eq!(app_control(&returned,b_scope.clone(),&child_b,"external","stop").await["phase"],"external");
+        continued_app_heartbeat(&external_owner).await;
+        assert!(external.try_wait().unwrap().is_none());
+
+        let removal = returned.call(RequestAddress::Host,"delete_project",object(json!({
+            "id":b_address.project_id,"hostAddress":b_address,"deleteFiles":false
+        }))).await;
+        assert!(matches!(removal,Err(ChannelError::Operation(RuntimeError::Operation{code,..})) if code=="project_live_work"));
+        let stop: StopOutcome = serde_json::from_value(call(&returned,RequestAddress::Host,STOP_OPERATION,json!({})).await).unwrap();
+        let StopOutcome::NeedsConfirmation{status}=stop else {panic!("expected retained App in Stop inventory")};
+        assert_eq!(status.work.len(),1);
+        assert!(matches!(&status.work[0].work, Work::Operation{operation,address}
+            if operation=="app_process: notes/app" && address==&space_scope(&b_address,Some(child_b.clone()))));
+        assert_eq!(call(&returned,RequestAddress::Host,STOP_OPERATION,json!({"confirmation":status.confirmation})).await["outcome"],"stopping");
+        assert!(timeout(Duration::from_secs(8),server.wait()).await.unwrap().unwrap().success());
+        assert!(returned_bridge.wait().await.unwrap().success());
+        no_app_heartbeat(&owner_b).await;
+        assert!(std::net::TcpStream::connect(("127.0.0.1",port_b)).is_err());
+        continued_app_heartbeat(&external_owner).await;
+        external.kill().await.unwrap();
+    }).await.expect("App process host lifecycle integration");
 }

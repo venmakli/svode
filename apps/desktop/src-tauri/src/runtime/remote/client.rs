@@ -692,6 +692,11 @@ impl RemoteProject {
             return;
         }
         match operation {
+            "app_process_control_host" => {
+                if let Some(problem) = value.get_mut("variablesProblem") {
+                    self.scope_variable_owner(&mut problem["owner"]);
+                }
+            }
             "list_assets" => {
                 if let Some(rows) = value.as_array_mut() {
                     for row in rows {
@@ -1212,6 +1217,8 @@ impl RemoteProject {
             operation,
             "attachments_list"
                 | "app_manifest_metadata"
+                | "app_process_status"
+                | "app_process_control_host"
                 | "reindex_space"
                 | "delete_space"
                 | "clone_missing_space"

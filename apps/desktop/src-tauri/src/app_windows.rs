@@ -716,32 +716,6 @@ pub(crate) fn is_project_window_open(app: &AppHandle, project: &Path) -> bool {
     })
 }
 
-/// Keep App process notifications scoped to their exact project. In
-/// particular, the active window of a different project is not a target.
-pub(crate) fn publish_app_process_changed(app: &AppHandle, project: &Path, owner: &Path) {
-    let Ok(config_dir) = app_config_dir(app) else {
-        return;
-    };
-    let Ok(registry) = registry::read(&config_dir) else {
-        return;
-    };
-    let windows = app.state::<AppWindowState>();
-    for entry in registry.spaces {
-        if std::fs::canonicalize(&entry.path).is_ok_and(|path| path == project)
-            && let Some(label) = windows.project_window_label(&entry.id)
-        {
-            let _ = app.emit_to(
-                EventTarget::window(label),
-                "app-process:changed",
-                serde_json::json!({
-                    "projectPath": entry.path,
-                    "ownerDirectory": svode_core::system_path::user_facing_path(owner),
-                }),
-            );
-        }
-    }
-}
-
 pub fn handle_single_instance(app: &AppHandle, _args: Vec<String>, _cwd: String) {
     if let Err(error) = focus_last_window_or_open_home(app) {
         tracing::warn!("failed to handle single-instance activation: {error}");

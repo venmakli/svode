@@ -84,6 +84,7 @@ export async function emitNativeTestEvent<T>(
     name === "space:lfs_state_changed" ||
     name === "space:assets_changed" ||
     name === "app-settings:variables-changed" ||
+    name === "app-process:changed" ||
     name === "navigation:changed" ||
     name === "personal-view:changed" ||
     name === "mcp:status-changed"

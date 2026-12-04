@@ -5,10 +5,45 @@ use super::{
     process::{AppProcessAction, AppProcessAdmission, AppProcessSnapshot, AppProcessState},
 };
 use crate::error::{AppError, VariablesProblem};
-use crate::variables::catalog::AppEnvironment;
-#[cfg(test)]
-use std::path::PathBuf;
+use crate::variables::catalog::{
+    AppEnvironment, AppVariableOwnerContext, ResolvedAppEnvironment, resolve_environment,
+};
+use crate::variables::{VariableScope, VariableState};
+use std::path::{Path, PathBuf};
 use svode_core::apps::manifest::AppProcessRuntime;
+
+/// Resolve on the execution machine through its existing Variable owner
+/// and Secret store. Only the launch path receives the resolved values.
+pub async fn resolve_runtime_environment(
+    variables: &VariableState,
+    config_dir: PathBuf,
+    project_path: &Path,
+    space_id: Option<&str>,
+    owner_path: &Path,
+    runtime: &AppProcessRuntime,
+) -> Result<ResolvedAppEnvironment, AppError> {
+    let owner_directory = svode_core::system_path::user_facing_path(owner_path);
+    let context = AppVariableOwnerContext {
+        scope: VariableScope {
+            project_path: project_path.to_string_lossy().into(),
+            space_id: space_id.map(str::to_string),
+        },
+        owner_key: owner_directory.clone(),
+        owner_directory,
+        references: runtime.settings_references(),
+    };
+    let declaration = runtime.environment_declaration.clone();
+    variables
+        .run_locked(move || {
+            Ok(resolve_environment(
+                &config_dir,
+                &context,
+                &declaration,
+                &svode_core::variables::DeviceSecretStore::new(&config_dir),
+            ))
+        })
+        .await
+}
 
 /// Why Variables keep a process App from launching.
 #[derive(Debug)]

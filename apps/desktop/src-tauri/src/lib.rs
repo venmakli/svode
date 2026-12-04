@@ -212,7 +212,6 @@ pub fn run() {
             ssh::inspection::ssh_inspect_cancel,
             attachments::commands::attachments_inspect_import_source,
             attachments::commands::attachments_import_file,
-            apps::commands::app_process_control,
             apps::commands::app_source_revoke,
             apps::commands::app_open_owner_directory,
             apps::commands::app_open_browser,
