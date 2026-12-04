@@ -408,12 +408,6 @@ pub fn path_kind(path: String) -> Result<Option<LocalPath>, AppError> {
     Ok(local_path_kind(Path::new(&path)))
 }
 
-/// Register the `<space_path>/.assets` directory with the Tauri asset
-/// protocol scope so the webview can render images/videos/audio uploaded
-/// to that space.
-
-// --- Config ---
-
 // --- Ghost-state space operations ---
 
 impl ProjectOperations for LocalRuntime<'_> {

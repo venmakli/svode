@@ -99,6 +99,7 @@ pub struct SourceDescriptor {
 enum Target {
     Project {
         space_id: Option<String>,
+        space_path: PathBuf,
         path: String,
     },
     Skill {
@@ -187,7 +188,7 @@ impl ContentSourceState {
         if epochs.get(&source.consumer).copied().unwrap_or_default() != epoch {
             return Err(RuntimeError::AddressDenied);
         }
-        if !source.skill_valid() {
+        if !source.scope_valid() {
             return Err(source_changed_error());
         }
         let token = format!(
@@ -196,11 +197,10 @@ impl ContentSourceState {
             uuid::Uuid::new_v4().simple()
         );
         let (source_space_relative, source_path) = match &source.target {
-            Target::Project { space_id, path } => {
-                let scope = resolve_registered_owner(&source.project, space_id.as_deref())
-                    .map_err(|_| unavailable())?;
-                let relative = scope
-                    .space_path
+            Target::Project {
+                space_path, path, ..
+            } => {
+                let relative = space_path
                     .strip_prefix(&source.project)
                     .map_err(|_| RuntimeError::AddressDenied)?;
                 let relative = svode_core::git::path::path_to_repo_path(relative, RootMode::Allow)
@@ -353,28 +353,35 @@ impl Source {
         });
     }
 
-    fn skill_valid(&self) -> bool {
-        match &self.target {
+    fn scope_valid(&self) -> bool {
+        let (space_id, space_path) = match &self.target {
             Target::Skill {
                 space_id,
                 space_path,
                 proof,
                 ..
             } => {
-                proof.valid()
-                    && resolve_registered_owner(&self.project, space_id.as_deref())
-                        .is_ok_and(|owner| owner.space_path == *space_path)
+                if !proof.valid() {
+                    return false;
+                }
+                (space_id, space_path)
             }
-            Target::Project { .. } => true,
-        }
+            Target::Project {
+                space_id,
+                space_path,
+                ..
+            } => (space_id, space_path),
+        };
+        resolve_registered_owner(&self.project, space_id.as_deref())
+            .is_ok_and(|owner| owner.space_path == *space_path)
     }
     fn resolve_target(&self) -> Result<PathBuf, RuntimeError> {
         self.require_live()?;
-        if !self.skill_valid() {
+        if !self.scope_valid() {
             return Err(source_changed_error());
         }
         let path = match (&self.target, &self.facts) {
-            (Target::Project { space_id, path }, SourceFacts::Document(d)) => {
+            (Target::Project { space_id, path, .. }, SourceFacts::Document(d)) => {
                 let source = inspect_document_source(&self.project, space_id.as_deref(), path)
                     .map_err(document_error)?;
                 if source.descriptor.generation != d.generation {
@@ -382,7 +389,7 @@ impl Source {
                 }
                 source.path
             }
-            (Target::Project { space_id, path }, SourceFacts::Image(d)) => {
+            (Target::Project { space_id, path, .. }, SourceFacts::Image(d)) => {
                 let target = media::MediaSourceTarget::Project {
                     project_path: self.project.clone(),
                     space_id: space_id.clone(),
@@ -424,7 +431,7 @@ impl Source {
             return Err(source_changed_error());
         }
         self.require_live()?;
-        if !self.skill_valid() {
+        if !self.scope_valid() {
             return Err(source_changed_error());
         }
         Ok(path)
@@ -480,7 +487,7 @@ impl AsyncRead for GuardedFile {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.source.is_alive() || !self.source.skill_valid() {
+        if !self.source.is_alive() || !self.source.scope_valid() {
             self.source.terminate(StreamEnd::SourceFailed);
             return Poll::Ready(Err(io::Error::other("source revoked")));
         }
@@ -503,7 +510,7 @@ impl AsyncRead for GuardedFile {
                 }
                 self.remaining -= read;
                 if !self.source.is_alive()
-                    || !self.source.skill_valid()
+                    || !self.source.scope_valid()
                     || (self.remaining == 0 && !self.confirm())
                 {
                     self.source.terminate(StreamEnd::SourceFailed);
@@ -604,8 +611,11 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
                             .map_err(|_| unavailable())?,
                     )
                 };
+                let scope = resolve_registered_owner(&project, space_id.as_deref())
+                    .map_err(|_| unavailable())?;
                 let target = Target::Project {
                     space_id: space_id.clone(),
+                    space_path: scope.space_path,
                     path: path.clone(),
                 };
                 if kind == SourceKind::Document {
@@ -788,6 +798,7 @@ mod scope_tests {
             consumer: "window-a".into(),
             target: Target::Project {
                 space_id: None,
+                space_path: project.clone(),
                 path: "file.pdf".into(),
             },
             facts: SourceFacts::Document(
@@ -813,6 +824,69 @@ mod scope_tests {
         assert!(state.open_for_consumer("window-a", token).is_err());
         assert!(state.issue(make(), epoch).is_err());
     }
+    #[tokio::test]
+    async fn ordinary_project_source_does_not_follow_relocated_space_with_same_inode() {
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().canonicalize().unwrap();
+        let child = project.join("child");
+        let moved = project.join("moved");
+        fs::create_dir_all(&child).unwrap();
+        let mut config = svode_core::space_config::SpaceConfig::named("Project");
+        config.spaces = Some(vec![svode_core::space_config::SpaceRef {
+            id: "child".into(),
+            path: "child".into(),
+            repo: None,
+            extensions: Default::default(),
+        }]);
+        svode_core::space_config::write(&project, &config).unwrap();
+        svode_core::space_config::write(
+            &child,
+            &svode_core::space_config::SpaceConfig::named("Child"),
+        )
+        .unwrap();
+        let path = child.join("file.pdf");
+        fs::write(&path, b"%PDF same inode").unwrap();
+        let identity = same_file::Handle::from_path(&path).unwrap();
+        let state = ContentSourceState::default();
+        let descriptor = state
+            .issue(
+                Source {
+                    project: project.clone(),
+                    consumer: "w".into(),
+                    target: Target::Project {
+                        space_id: Some("child".into()),
+                        space_path: child.clone(),
+                        path: "file.pdf".into(),
+                    },
+                    facts: SourceFacts::Document(
+                        inspect_document_source(&project, Some("child"), "file.pdf")
+                            .unwrap()
+                            .descriptor,
+                    ),
+                    file_identity: same_file::Handle::from_path(&path).unwrap(),
+                    terminal: watch::channel(None).0,
+                },
+                state.epoch("w"),
+            )
+            .unwrap();
+        let token = &descriptor.capability_token;
+        let mut stream = state.open("w", &project, token).unwrap();
+        stream.read_exact(&mut [0u8; 2]).await.unwrap();
+        fs::rename(&child, &moved).unwrap();
+        let mut relocated = config.clone();
+        relocated.spaces.as_mut().unwrap()[0].path = "moved".into();
+        svode_core::space_config::write(&project, &relocated).unwrap();
+        assert_eq!(
+            same_file::Handle::from_path(moved.join("file.pdf")).unwrap(),
+            identity
+        );
+        assert!(stream.read_to_end(&mut vec![]).await.is_err());
+        assert!(state.validate("w", &project, token).is_err());
+        fs::rename(&moved, &child).unwrap();
+        svode_core::space_config::write(&project, &config).unwrap();
+        assert!(state.open("w", &project, token).is_err());
+    }
+
     #[tokio::test]
     async fn skill_source_proof_is_exact_scope_and_revoke_interrupts_same_bytes() {
         use svode_core::agent_context::model::{

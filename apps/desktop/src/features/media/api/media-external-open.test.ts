@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 
-import type { MediaSourceSessionDto } from "@/platform/media/media-api";
-import { invokeCommand } from "@/platform/native/invoke";
+import { createAgentContextSkillMediaSource } from "@/platform/agent-context/agent-context-api";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 
 import { mediaExternalOpenTarget } from "./media-api";
@@ -66,7 +65,7 @@ test("a file outside the Space loads and opens through its owner", async () => {
   const steps: string[] = [];
   mockNativeIpc((command, args) => {
     steps.push(`${command}:${JSON.stringify(args)}`);
-    if (command === "agent_context_create_skill_media_source") {
+    if (command === "content_source_issue") {
       return {
         animated: false,
         capabilityToken: "token",
@@ -96,9 +95,11 @@ test("a file outside the Space loads and opens through its owner", async () => {
     await import("./media-api");
   const target = {
     createSource: () =>
-      invokeCommand<MediaSourceSessionDto>(
-        "agent_context_create_skill_media_source",
-        { itemId: "skill:review", path: "assets/logo.png" },
+      createAgentContextSkillMediaSource(
+        "/work/project",
+        "space-a",
+        "skill:review",
+        "assets/logo.png",
       ),
     externalOpen: {
       listApps: async () => [],
@@ -114,8 +115,8 @@ test("a file outside the Space loads and opens through its owner", async () => {
     path: "/home/user/.claude/skills/review/assets/logo.png",
   };
 
-  const { source } = await loadMediaSource(target);
-  await checkMediaSource(target, "other");
+  const { source, release } = await loadMediaSource(target);
+  await checkMediaSource(target, source.generation, source);
   const unlisten = await subscribeMediaInvalidated(target, () => undefined);
   unlisten();
   const open = mediaExternalOpenTarget(target, {
@@ -128,13 +129,17 @@ test("a file outside the Space loads and opens through its owner", async () => {
   await open.reveal?.();
 
   expect(source.capabilityToken).toBe("token");
+  expect(source.sourceUrl).toBe("svode-content://localhost/token");
+  await release();
   expect(steps).toEqual([
-    'agent_context_create_skill_media_source:{"itemId":"skill:review","path":"assets/logo.png"}',
+    'content_source_issue:{"projectPath":"/work/project","spaceId":"space-a","targetPath":"assets/logo.png","kind":"skill_image","itemId":"skill:review"}',
+    'content_source_validate:{"projectPath":"/work/project","capabilityToken":"token"}',
     "attempt",
     "pause",
     "owner-open:preview",
     "attempt",
     "owner-reveal",
+    'content_source_revoke:{"projectPath":"/work/project","capabilityToken":"token"}',
   ]);
   clearNativeMocks();
   Object.defineProperty(globalThis, "window", {
