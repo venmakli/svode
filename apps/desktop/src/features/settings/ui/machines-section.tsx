@@ -1,8 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
 import * as m from "@/paraglide/messages.js";
 import { Button } from "@/components/ui/button";
-import { useSpaceActions, useSpace } from "@/features/space";
 import { AddMachineDialog } from "./add-machine-dialog";
 import { MachineBlock } from "./machine-block";
 import type {
@@ -17,19 +15,18 @@ export function MachinesSection({
   focusMachineId,
   focusProfile,
   registerLeaveGuard,
+  onProjectReady,
 }: {
+  onProjectReady: (key: string) => Promise<boolean>;
   focusMachineId?: string;
   focusProfile?: boolean;
   registerLeaveGuard?: (guard: SettingsLeaveGuard) => () => void;
-} = {}) {
+}) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<{
     machine: SshSavedMachine;
     target?: SshSavedTarget;
   } | null>(null);
-  const { openRoot } = useSpaceActions();
-  const loadRootSpaces = useSpace((state) => state.loadRootSpaces);
-  const navigate = useNavigate();
   const { machines, error, refresh, revision } = useSavedMachines();
   const profileGuards = useRef(new Set<SettingsLeaveGuard>());
   const registerProfileGuard = useCallback((guard: SettingsLeaveGuard) => {
@@ -45,13 +42,6 @@ export function MachinesSection({
       ),
     [registerLeaveGuard],
   );
-
-  async function openProject(key: string) {
-    await loadRootSpaces();
-    const opened = await openRoot(key);
-    if (opened) void navigate({ to: "/space" });
-    return opened;
-  }
 
   function changeOpen(next: boolean) {
     setOpen(next);
@@ -130,7 +120,7 @@ export function MachinesSection({
           onOpenChange={changeOpen}
           target={selected?.target}
           targetAddress={selected?.machine.address}
-          onProjectReady={openProject}
+          onProjectReady={onProjectReady}
         />
       </div>
     </>

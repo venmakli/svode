@@ -347,6 +347,7 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
           <SettingsDialog
             shortcutGroups={[]}
             destination={request}
+            onProjectReady={async () => true}
             onClose={() => {
               closed = true;
               root.render(null);

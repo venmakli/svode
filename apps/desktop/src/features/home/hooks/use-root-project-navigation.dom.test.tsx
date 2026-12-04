@@ -22,7 +22,13 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
     const opens: string[] = [];
     const routes: string[] = [];
     const forwarded: string[] = [];
-    const space: { activeRootId: string | null } = { activeRootId: null };
+    const space = {
+      activeRootId: null as string | null,
+      loadRootSpaces: async () => {
+        routes.push("refresh");
+      },
+    };
+    let resetCount = 0;
     let phase = "connected";
     const actions = {
       getWindowOpenIntent: async () => ({ kind: "home" }),
@@ -58,6 +64,9 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
     function Harness() {
       const current = useRootProjectNavigation({
         beforeRootOpen: async () => allow,
+        onRootOpened: () => {
+          resetCount += 1;
+        },
       });
       useEffect(() => {
         navigation = current;
@@ -80,7 +89,8 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
         await navigation.openPreparedRemoteCopy(remote);
       });
       expect(opens).toEqual([remote]);
-      expect(routes).toEqual(["/space"]);
+      expect(routes).toEqual(["refresh", "/space"]);
+      expect(resetCount).toBe(1);
       expect(navigation.remoteCopy).toBeNull();
       await act(async () => {
         await navigation.openProject(remote, { otherWindow: true });
@@ -104,6 +114,7 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
       });
       expect(navigation.remoteCopy).toBeNull();
       expect(opens).toEqual([remote, remote]);
+      expect(resetCount).toBe(1);
       phase = "restarted";
       await dom.render(<Harness />);
       await act(async () => {
@@ -111,6 +122,23 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
       });
       expect(navigation.remoteCopy).toBeNull();
       expect(opens).toEqual([remote, remote, remote]);
+      expect(resetCount).toBe(1);
+
+      // Settings prepares a copy without the Home selection dialog. It must
+      // honor the navigation guard, then reset the old project's main surface.
+      space.activeRootId = "/local-root";
+      await dom.render(<Harness />);
+      await act(async () => {
+        expect(await navigation.openPreparedRemoteCopy(remote)).toBe(false);
+      });
+      expect(resetCount).toBe(1);
+      expect(opens).toEqual([remote, remote, remote]);
+      allow = true;
+      await act(async () => {
+        expect(await navigation.openPreparedRemoteCopy(remote)).toBe(true);
+      });
+      expect(resetCount).toBe(2);
+      expect(opens).toEqual([remote, remote, remote, remote]);
     } finally {
       await dom.render(null);
       await dom.dispose();

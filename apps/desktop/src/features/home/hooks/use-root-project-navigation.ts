@@ -19,6 +19,7 @@ export function useRootProjectNavigation({
   const navigate = useNavigate();
   const [remoteCopy, setRemoteCopy] = useState<string | null>(null);
   const activeRootId = useSpace((state) => state.activeRootId);
+  const loadRootSpaces = useSpace((state) => state.loadRootSpaces);
   const { status } = useProjectConnection(
     activeRootId && isRemoteProjectKey(activeRootId) ? activeRootId : null,
   );
@@ -97,11 +98,30 @@ export function useRootProjectNavigation({
   const closeRemoteCopy = useCallback(() => setRemoteCopy(null), []);
   const openPreparedRemoteCopy = useCallback(
     async (key: string) => {
+      // Settings may prepare a new copy directly, without the Home dialog.
+      // Recovery of the current copy keeps the content and scoped draft.
+      if (key === activeRootId) {
+        const opened = await openRoot(key);
+        if (opened) navigate({ to: "/space" });
+        setRemoteCopy(null);
+        return opened;
+      }
+      if (remoteCopy !== key && beforeRootOpen && !(await beforeRootOpen()))
+        return false;
+      await loadRootSpaces();
       const opened = await openProjectInCurrentWindow(key);
       setRemoteCopy(null);
       return opened;
     },
-    [openProjectInCurrentWindow],
+    [
+      activeRootId,
+      beforeRootOpen,
+      loadRootSpaces,
+      navigate,
+      openProjectInCurrentWindow,
+      openRoot,
+      remoteCopy,
+    ],
   );
 
   const openPreparedProvision = useCallback(

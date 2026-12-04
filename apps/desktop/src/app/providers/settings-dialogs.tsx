@@ -1,6 +1,8 @@
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { useShellStore } from "@/app/shell/model";
 import { registerRepositorySettingsOpener } from "@/features/git/app-shell";
+import { useRootProjectNavigation } from "@/features/home";
+import { passNavigationGuards } from "@/app/shell/navigation-guards";
 import { SettingsDialog } from "@/features/settings";
 import { registerVoiceSettingsOpener } from "@/features/voice-input";
 
@@ -13,6 +15,13 @@ export function SettingsDialogs() {
     openAppSettings,
     openSpaceSettings,
   } = useShellStore();
+  const onRootOpened = useCallback(() => {
+    useShellStore.getState().openContentSurface();
+  }, []);
+  const { openPreparedRemoteCopy } = useRootProjectNavigation({
+    beforeRootOpen: passNavigationGuards,
+    onRootOpened,
+  });
   useEffect(
     () =>
       registerRepositorySettingsOpener((settingsPath) =>
@@ -29,6 +38,7 @@ export function SettingsDialogs() {
       shortcutGroups={settingsShortcutGroups}
       destination={settingsDestination}
       onClose={closeSettings}
+      onProjectReady={openPreparedRemoteCopy}
     />
   ) : null;
 }

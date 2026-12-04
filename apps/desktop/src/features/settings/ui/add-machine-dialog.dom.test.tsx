@@ -37,25 +37,6 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
     const { setLocale } = await import("@/paraglide/runtime.js");
     await setLocale("en", { reload: false });
     const opened: string[] = [];
-    const routes: string[] = [];
-    const loadRootSpaces = async () => [];
-    mock.module("@/features/space", () => ({
-      useSpace: (
-        select: (state: { loadRootSpaces: typeof loadRootSpaces }) => unknown,
-      ) => select({ loadRootSpaces }),
-      useSpaceActions: () => ({
-        openRoot: async (key: string) => {
-          opened.push(key);
-          return true;
-        },
-      }),
-    }));
-    mock.module("@tanstack/react-router", () => ({
-      useNavigate:
-        () =>
-        ({ to }: { to: string }) =>
-          routes.push(to),
-    }));
     mock.module("@/components/ui/emoji-picker", () => ({
       EmojiPicker: () => <span />,
     }));
@@ -246,7 +227,14 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
     };
     try {
       await act(async () => {
-        root.render(<MachinesSection />);
+        root.render(
+          <MachinesSection
+            onProjectReady={async (key) => {
+              opened.push(key);
+              return true;
+            }}
+          />,
+        );
         await tick();
       });
       expect(document.body.textContent).toContain("This computer");
@@ -787,7 +775,6 @@ if (process.env.SVODE_MACHINE_DIALOG_DOM !== "1") {
         'svode-remote:["00000000-0000-0000-0000-000000000001","host-proj"]';
       await send(10, { kind: "project_ready", key });
       expect(opened).toEqual([key]);
-      expect(routes).toEqual(["/space"]);
       expect(document.querySelector('[role="dialog"]')).toBeNull();
 
       // Machine status is factual and the two OS guarantees are separate.

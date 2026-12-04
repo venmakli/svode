@@ -26,10 +26,12 @@ export function SettingsDialog({
   destination: request,
   shortcutGroups,
   onClose,
+  onProjectReady,
 }: {
   destination: SettingsDestination;
   shortcutGroups: readonly ShortcutGroup[];
   onClose: () => void;
+  onProjectReady: (key: string) => Promise<boolean>;
 }) {
   const { activeRootPath, spaces } = useSpace();
   const { destination, navigate, close, registerLeaveGuard } =
@@ -123,6 +125,7 @@ export function SettingsDialog({
                 projectPath={activeRootPath ?? undefined}
                 machineId={destination.machineId}
                 focusProfile={destination.focusProfile}
+                onProjectReady={onProjectReady}
               />
             </SettingsPage>
           ) : validProjectTarget ? (

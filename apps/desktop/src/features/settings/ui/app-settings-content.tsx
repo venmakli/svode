@@ -29,8 +29,10 @@ export function AppSettingsContent({
   focusProfile,
   shortcutGroups,
   registerLeaveGuard,
+  onProjectReady,
 }: {
   section: AppSettingsSection;
+  onProjectReady: (key: string) => Promise<boolean>;
   projectPath?: string;
   machineId?: string;
   focusProfile?: boolean;
@@ -58,6 +60,7 @@ export function AppSettingsContent({
         <MachinesSection
           focusMachineId={machineId}
           focusProfile={focusProfile}
+          onProjectReady={onProjectReady}
           registerLeaveGuard={registerLeaveGuard}
         />
       )}

@@ -13,3 +13,4 @@ export {
   useProjectWindowsLifecycle,
 } from "./hooks/use-home-projects";
 export { useRootProjectWorkflow } from "./hooks/use-root-project-workflow";
+export { useRootProjectNavigation } from "./hooks/use-root-project-navigation";

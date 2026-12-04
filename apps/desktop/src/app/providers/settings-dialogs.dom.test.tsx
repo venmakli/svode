@@ -32,6 +32,18 @@ if (!isolatedSettingsDialogsDomProcess) {
   bunMock.module("./settings-shortcuts", () => ({
     settingsShortcutGroups: [],
   }));
+  bunMock.module("@/features/home", () => ({
+    useRootProjectNavigation: ({
+      onRootOpened,
+    }: {
+      onRootOpened: () => void;
+    }) => ({
+      openPreparedRemoteCopy: async () => {
+        onRootOpened();
+        return true;
+      },
+    }),
+  }));
   let appSettingsMounts = 0;
   let appSettingsUnmounts = 0;
 
@@ -39,9 +51,11 @@ if (!isolatedSettingsDialogsDomProcess) {
     SettingsDialog: ({
       destination,
       onClose,
+      onProjectReady,
     }: {
       destination: { section: string };
       onClose(): void;
+      onProjectReady(key: string): Promise<boolean>;
     }) => {
       const [section, setSection] = useState(destination.section);
       useEffect(() => {
@@ -54,6 +68,9 @@ if (!isolatedSettingsDialogsDomProcess) {
         <div data-app-settings data-section={section}>
           <button onClick={() => setSection("changed")}>Change section</button>
           <button onClick={() => onClose()}>Close app settings</button>
+          <button data-open-copy onClick={() => void onProjectReady("remote")}>
+            Open copy
+          </button>
         </div>
       );
     },
@@ -122,6 +139,19 @@ if (!isolatedSettingsDialogsDomProcess) {
           ?.getAttribute("data-section"),
       ).toBe("git-identity");
       expect(appSettingsMounts).toBe(2);
+
+      await act(async () => {
+        useShellStore.getState().openSessionDraftMainSurface({
+          draftId: "old-local-draft",
+          spacePath: "/local-project",
+        });
+        dom.window.document
+          .querySelector<HTMLButtonElement>("[data-open-copy]")
+          ?.click();
+        await nextTurn();
+      });
+      expect(useShellStore.getState().mainSurface).toBe("content");
+      expect(useShellStore.getState().mainSessionDraft).toBeNull();
     } finally {
       await act(async () => root.unmount());
       useShellStore.getState().closeSettings();
