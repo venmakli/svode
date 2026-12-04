@@ -216,6 +216,10 @@ impl ProjectPlacement {
         });
     }
 
+    pub(super) fn git_runtime_handle(&self) -> Arc<GitRuntime> {
+        self.0.repositories.cli.clone()
+    }
+
     pub(super) fn git_runtime(&self) -> &GitRuntime {
         &self.0.repositories.cli
     }

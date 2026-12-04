@@ -258,6 +258,7 @@ async fn prepare(
     if paths.is_empty() {
         return Ok(None);
     }
+    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     branch::prepare_existing(cli, repo).await?;
     let paths = staging::resolve(cli, repo, paths).await?;
     if paths.is_empty() {
@@ -295,6 +296,11 @@ async fn commit_prepared(
     let out = if paths.iter().any(|path| presence.shadowed(path)) {
         staging::commit_prepared(cli, repo, paths, message, &trace).await?
     } else {
+        let author = super::version_context::commit_author(repo, paths).await?;
+        let mut env = trace.env(&[]);
+        if let Some(author) = &author {
+            author.append_env(&mut env);
+        }
         staging::exec_input(
             cli,
             repo,
@@ -306,7 +312,7 @@ async fn commit_prepared(
                 "--pathspec-from-file=-",
                 "--pathspec-file-nul",
             ],
-            &trace.env(&[]),
+            &env,
             &literal_pathspec_input(paths),
             GitStage::Commit,
             paths,

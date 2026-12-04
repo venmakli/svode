@@ -99,6 +99,7 @@ pub async fn clone<G: Send>(
             path,
         )));
     }
+    svode_core::git::version_context::admit_repositories([path.to_path_buf()]).await?;
     let scaffold = svode_core::project::scaffold::open(
         path,
         &svode_core::project::scaffold::folder_name(path),

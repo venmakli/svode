@@ -100,7 +100,7 @@ pub fn command_failure(
     )
 }
 
-fn failure_with(
+pub(crate) fn failure_with(
     failure: GitFailure,
     reason: &'static str,
     exit_code: Option<i32>,
@@ -721,7 +721,12 @@ async fn commit_through(
     if let Some(step) = steps.iter().find(|step| step.exit_code != 0) {
         return Err(command_failure(repo, GitStage::Commit, step, None, paths));
     }
-    cli.exec_redacted_with_env(repo, &["commit", "-m", message], &trace.env(&env))
+    let author = super::version_context::commit_author(repo, paths).await?;
+    let mut env = trace.env(&env);
+    if let Some(author) = &author {
+        author.append_env(&mut env);
+    }
+    cli.exec_redacted_with_env(repo, &["commit", "-m", message], &env)
         .await
         .map_err(|_| failure(repo, GitStage::Commit, "command_unavailable", None, paths))
 }

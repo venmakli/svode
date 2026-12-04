@@ -132,6 +132,7 @@ pub(crate) async fn apply(
             return Ok(Mutation { change, effect });
         }
     };
+    svode_core::git::version_context::admit_repositories([target.repo.clone()]).await?;
     let lock = git.get_lock(&target.repo).await;
     let _guard = lock.lock().await;
     let root_lock = if target.pointer.is_some() {

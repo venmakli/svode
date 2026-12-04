@@ -27,6 +27,11 @@ pub async fn save(
         Some(project) => ops::resolve_target_repo(&cli, project, space).await?,
         None => (SpaceGitType::Independent, space.to_path_buf()),
     };
+    let mut repositories = vec![repo.clone()];
+    if let Some(project) = project.filter(|_| kind == SpaceGitType::Submodule) {
+        repositories.push(project.to_path_buf());
+    }
+    super::version_context::admit_repositories(repositories).await?;
     let requested = requested
         .map(|paths| {
             paths

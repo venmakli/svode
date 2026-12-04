@@ -4,7 +4,7 @@ mod client;
 mod events;
 mod flow;
 mod messages;
-mod owner_profile;
+pub(crate) mod owner_profile;
 mod positioned;
 mod server;
 

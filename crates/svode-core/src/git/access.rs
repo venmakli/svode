@@ -606,6 +606,12 @@ impl RepositoryAccessState {
     ) -> Result<RepositoryAccessSnapshot, GitError> {
         let snapshot = self.snapshot(cli, space_path, store_path).await?;
         ensure_mutation_allowed(&snapshot, self.clock.now_unix())?;
+        if super::version_context::VersionWork::current().is_some() {
+            super::version_context::admit_repositories(
+                [resolve_repository(cli, space_path).await?],
+            )
+            .await?;
+        }
         Ok(snapshot)
     }
 

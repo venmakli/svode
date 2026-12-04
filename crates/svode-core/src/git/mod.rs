@@ -59,6 +59,7 @@ pub mod system_files;
 pub mod transfer;
 pub mod upstream;
 pub mod version;
+pub mod version_context;
 pub mod versions;
 pub mod write_guard;
 
@@ -117,6 +118,10 @@ pub enum GitError {
     SyncFailed(diagnostics::GitFailure),
     #[error("Git did not return the status of {repository} within {seconds} seconds")]
     StatusTimedOut { repository: String, seconds: u64 },
+    #[error(
+        "A version with a different author is still being completed in this repository. Retry after it finishes."
+    )]
+    VersionAuthorConflict,
     #[error("Git conflict: {0}")]
     Conflict(String),
     /// Resolving the path was refused: marker lines of its size remain in
@@ -157,6 +162,7 @@ impl GitError {
             GitError::SyncFailed(_) => "git_sync_failed",
             GitError::StatusTimedOut { .. } => "git_status_timed_out",
             GitError::Conflict(_) | GitError::ConflictMarkers { .. } => "git_conflict",
+            GitError::VersionAuthorConflict => "git_version_author_conflict",
             GitError::AuthRequired(_) => "git_auth_required",
             GitError::NoRemote => "git_no_remote",
             GitError::RemoteNotEmpty => "git_remote_not_empty",
@@ -178,9 +184,11 @@ impl GitError {
     /// A failure of this device, such as the file system refusing a file,
     /// which says nothing about access to the remote.
     pub fn is_local_failure(&self) -> bool {
-        self.failure()
-            .and_then(|failure| failure.cause)
-            .is_some_and(diagnostics::GitFailureCause::is_local)
+        matches!(self, Self::VersionAuthorConflict)
+            || self
+                .failure()
+                .and_then(|failure| failure.cause)
+                .is_some_and(diagnostics::GitFailureCause::is_local)
     }
 }
 

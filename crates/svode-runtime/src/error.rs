@@ -377,6 +377,7 @@ impl From<svode_core::git::GitError> for AppError {
             },
             GitError::SyncFailed(failure) => Self::GitSyncFailed(failure),
             GitError::Conflict(message) => Self::GitConflict(message),
+            GitError::VersionAuthorConflict => Self::GitVersionAuthorConflict,
             GitError::ConflictMarkers { path } => Self::GitConflictMarkers { path },
             GitError::AuthRequired(message) => Self::GitAuthRequired(message),
             GitError::NoRemote => Self::GitNoRemote,
@@ -662,6 +663,11 @@ pub enum AppError {
     #[error("Git sync of {0} failed")]
     GitSyncFailed(svode_core::git::diagnostics::GitFailure),
 
+    #[error(
+        "A version with a different author is still being completed in this repository. Retry after it finishes."
+    )]
+    GitVersionAuthorConflict,
+
     #[error("Git conflict: {0}")]
     GitConflict(String),
 
@@ -795,6 +801,7 @@ impl AppError {
             AppError::GitSaveFailed { .. } => "git_save_failed",
             AppError::GitSyncFailed(_) => "git_sync_failed",
             AppError::GitConflict(_) | AppError::GitConflictMarkers { .. } => "git_conflict",
+            AppError::GitVersionAuthorConflict => "git_version_author_conflict",
             AppError::GitAuthRequired(_) => "git_auth_required",
             AppError::RepositoryAccessDenied { .. } => "repository_access_denied",
             AppError::GitNoRemote => "git_no_remote",
@@ -893,6 +900,7 @@ impl Serialize for AppError {
             AppError::GitBranchBlocked { reason } => {
                 serde_json::json!({ "kind": self.kind(), "reason": reason }).serialize(serializer)
             }
+            AppError::GitVersionAuthorConflict => serde_json::json!({ "kind": self.kind(), "message": self.to_string() }).serialize(serializer),
             AppError::GitConflictMarkers { path } => {
                 serde_json::json!({ "kind": self.kind(), "message": self.to_string(), "reason": "markers", "path": path }).serialize(serializer)
             }

@@ -8,6 +8,7 @@ use super::operations::Operations;
 use super::pending::PendingPaths;
 use super::status::GitStatus;
 use super::sync::SyncResult;
+use super::version_context::{AuthorSource, VersionAuthority, VersionWork};
 
 static DETECTED_CLI: OnceLock<Option<GitCli>> = OnceLock::new();
 
@@ -63,6 +64,7 @@ pub struct GitRuntime {
     cli: Option<GitCli>,
     operations: Arc<Operations>,
     repository: GitRepositoryState,
+    versions: VersionAuthority,
 }
 
 impl GitRuntime {
@@ -75,6 +77,7 @@ impl GitRuntime {
             cli,
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
+            versions: VersionAuthority::default(),
         }
     }
 
@@ -85,6 +88,7 @@ impl GitRuntime {
             cli: None,
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
+            versions: VersionAuthority::default(),
         }
     }
 
@@ -94,6 +98,7 @@ impl GitRuntime {
             cli: Some(cli),
             operations: Arc::default(),
             repository: GitRepositoryState::new(),
+            versions: VersionAuthority::default(),
         }
     }
 
@@ -134,6 +139,10 @@ impl GitRuntime {
 
     pub fn pending(&self) -> Arc<PendingPaths> {
         self.repository.pending()
+    }
+
+    pub fn version_work(&self, source: AuthorSource) -> VersionWork {
+        self.versions.work(source, self.detected().cloned())
     }
 
     pub async fn status(&self, path: &Path, remote_counts: bool) -> Result<GitStatus, GitError> {

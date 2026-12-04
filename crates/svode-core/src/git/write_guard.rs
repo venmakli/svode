@@ -81,6 +81,14 @@ pub async fn scope<F, T, E>(
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
+    super::version_context::admit_repositories(
+        repositories
+            .iter()
+            .filter(|repository| repository.join(".git").symlink_metadata().is_ok())
+            .cloned(),
+    )
+    .await
+    .map_err(&map_error)?;
     let guard = acquire(&repositories, paths).await.map_err(map_error)?;
     let mut held = HELD.try_with(|held| (**held).clone()).unwrap_or_default();
     held.extend(repositories);

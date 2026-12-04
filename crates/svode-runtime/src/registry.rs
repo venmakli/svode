@@ -44,6 +44,7 @@ pub struct ChannelCapability {
 pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
+    pub(crate) git_runtime: Option<std::sync::Arc<svode_core::git::state::GitRuntime>>,
     pub(crate) streams:
         Option<std::sync::Arc<dyn crate::channel::ChannelStreamProvider + Send + Sync>>,
 }
@@ -53,6 +54,7 @@ impl ChannelRegistry {
         let mut registry = Self {
             groups: Vec::new(),
             lifecycle: None,
+            git_runtime: None,
             streams: None,
         };
         for group in groups {
@@ -80,6 +82,17 @@ impl ChannelRegistry {
         );
         self.push(lifecycle.bind_channel());
         self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// Every writer in this connection uses the installation's existing
+    /// Git runtime, not an authority owned by the channel.
+    pub fn with_git_runtime(
+        mut self,
+        git: std::sync::Arc<svode_core::git::state::GitRuntime>,
+    ) -> Self {
+        assert!(self.git_runtime.is_none(), "one Git owner per placement");
+        self.git_runtime = Some(git);
         self
     }
 

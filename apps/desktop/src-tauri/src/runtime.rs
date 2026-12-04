@@ -472,19 +472,24 @@ pub(crate) async fn runtime_request(
             }
             let embedded = app.state::<identity::EmbeddedHost>();
             let host = embedded.get().await?;
-            svode_runtime::dispatch(
-                &host.embedded_connection(),
-                &LocalRuntime {
-                    app,
-                    host,
-                    webview_label: label,
-                    window_label,
-                    stream,
-                    subscriber: connection_id.and_then(|id| signals.subscriber(label, id)),
-                },
-                CAPABILITIES,
+            let connection = host.embedded_connection();
+            let work = host.embedded_version_work(
+                &crate::git::delivery::runtime(app),
+                &connection,
                 &operation,
-                params,
+                &params,
+            )?;
+            let local = LocalRuntime {
+                app,
+                host,
+                webview_label: label,
+                window_label,
+                stream,
+                subscriber: connection_id.and_then(|id| signals.subscriber(label, id)),
+            };
+            svode_runtime::identity::scope_version_work(
+                work,
+                svode_runtime::dispatch(&connection, &local, CAPABILITIES, &operation, params),
             )
             .await?
         }

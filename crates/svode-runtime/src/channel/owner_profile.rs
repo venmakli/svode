@@ -113,7 +113,7 @@ impl ChannelRegistry {
     }
 }
 
-fn profile_error(error: IdentityError) -> RuntimeError {
+pub(crate) fn profile_error(error: IdentityError) -> RuntimeError {
     match error {
         IdentityError::InvalidProfile => RuntimeError::InvalidParameters {
             message: error.to_string(),

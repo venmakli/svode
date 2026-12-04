@@ -448,6 +448,7 @@ impl<T: SpaceHost> SpaceOperations for T {
             }
         }
 
+        svode_core::git::version_context::admit_repositories([space_dir.clone()]).await?;
         git.repair_scope_best_effort(&parent, &space_dir).await;
 
         // Scaffold .svode/ and README.md if not present
@@ -537,6 +538,7 @@ impl<T: SpaceHost> SpaceOperations for T {
         let target = project_probe_path(&project_path, &target_path)?;
         let target_folder = repo_relative_from_base(&project_dir, &target, RootMode::Reject)?;
         let space_folder = svode_core::git::path::normalize_space_folder(&target_folder)?;
+        svode_core::git::version_context::admit_repositories([project_dir.clone()]).await?;
         if let Some(parent_dir) = target.parent() {
             std::fs::create_dir_all(parent_dir)?;
         }
@@ -557,6 +559,7 @@ impl<T: SpaceHost> SpaceOperations for T {
                 &space_folder,
             )
             .await?;
+            svode_core::git::version_context::admit_repositories([target.clone()]).await?;
             // Scaffold .svode/ and README.md if not present
             let svode_dir = target.join(".svode");
             let svode_existed_before = svode_dir.exists();

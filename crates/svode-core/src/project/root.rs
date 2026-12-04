@@ -114,6 +114,7 @@ pub async fn create(
     let mut prepared = false;
     if existing_repository {
         host.authorize_repository(&path).await?;
+        crate::git::version_context::admit_repositories([path.clone()]).await?;
         // Preparing the repository (local repair) is not part of the
         // creation and is not rolled back, but its changes are reported.
         prepared = local_repair::require_scope_repair(runtime, host, &path, &path).await?

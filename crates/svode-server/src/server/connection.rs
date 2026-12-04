@@ -129,6 +129,7 @@ impl ClientPlacement {
             }));
         }
         ChannelRegistry::new(capabilities)
+            .with_git_runtime(host.placement.git_runtime_handle())
             .with_lifecycle(lifecycle)
             .with_streams(host)
     }

@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::identity::RuntimeHost;
+use crate::identity::{RuntimeHost, scope_version_work};
 use crate::lifecycle::{Work, WorkLease};
 use crate::outcomes;
 use crate::registry::{ChannelReply, Invocation, encode_result};
@@ -333,6 +333,16 @@ impl Server<'_> {
         }
     }
 
+    fn request_version_work(
+        &self,
+        kind: Kind,
+    ) -> Result<Option<svode_core::git::version_context::VersionWork>, RuntimeError> {
+        match self.registry.git_runtime.as_deref() {
+            Some(git) => self.runtime.request_version_work(git, self.caller, kind),
+            None => Ok(None),
+        }
+    }
+
     async fn execute(
         &self,
         request: Request,
@@ -391,9 +401,10 @@ impl Server<'_> {
                         digest,
                         || {
                             let lease = self.admit_work(work)?;
+                            let version = self.request_version_work(kind)?;
                             Ok(Box::pin(async move {
                                 let _lease = lease;
-                                Ok(call.await?.encoded)
+                                Ok(scope_version_work(version, call).await?.encoded)
                             }))
                         },
                     )?;
@@ -430,6 +441,7 @@ impl Server<'_> {
                         address: resolved,
                     },
                 );
+                let call = scope_version_work(self.request_version_work(kind)?, call);
                 let result = if lease.is_some() || group.capability == Capability::ProjectRemoval {
                     // Accepted project work can touch the index and host files
                     // even after the transport disappears. Its lease and owner

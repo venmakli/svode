@@ -291,14 +291,20 @@ pub async fn add_all(cli: &GitCli, space_dir: &Path) -> Result<(), GitError> {
 
 /// Commit the index. A no-op is established before invoking hooks.
 pub async fn commit(cli: &GitCli, space_dir: &Path, message: &str) -> Result<bool, GitError> {
+    super::version_context::admit_repositories([space_dir.to_path_buf()]).await?;
     super::branch::prepare_existing(cli, space_dir).await?;
     reject_staged_local_variables(cli, space_dir).await?;
     if !super::staging::has_changes(cli, space_dir, &[]).await? {
         return Ok(false);
     }
     let trace = HookTrace::new();
+    let author = super::version_context::commit_author(space_dir, &[]).await?;
+    let mut env = trace.env(&[]);
+    if let Some(author) = &author {
+        author.append_env(&mut env);
+    }
     let out = cli
-        .exec_redacted_with_env(space_dir, &["commit", "-m", message], &trace.env(&[]))
+        .exec_redacted_with_env(space_dir, &["commit", "-m", message], &env)
         .await
         .map_err(|_| {
             super::staging::failure(
@@ -347,6 +353,7 @@ pub async fn commit_exact_path_receipt(
     path: &str,
     message: &str,
 ) -> Result<Option<ExactPathCommitReceipt>, GitError> {
+    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     super::branch::prepare_existing(cli, repo).await?;
     let path = normalize_git_path(path)?;
     reject_local_variable_path(&path)?;
@@ -404,6 +411,7 @@ pub async fn commit_exact_path_receipt(
             }
         }
     }
+    let author = super::version_context::commit_author(repo, paths).await?;
     if prepared_intent_to_add {
         let prepared = cli
             .exec_redacted(repo, &["add", "--intent-to-add", "--", &literal])
@@ -420,6 +428,10 @@ pub async fn commit_exact_path_receipt(
     }
 
     let trace = HookTrace::new();
+    let mut env = trace.env(&[]);
+    if let Some(author) = &author {
+        author.append_env(&mut env);
+    }
     let out = cli
         .exec_redacted_with_env(
             repo,
@@ -434,7 +446,7 @@ pub async fn commit_exact_path_receipt(
                 "--",
                 &format!(":(literal){path}"),
             ],
-            &trace.env(&[]),
+            &env,
         )
         .await?;
     if out.exit_code == 0 {

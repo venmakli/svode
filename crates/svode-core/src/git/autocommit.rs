@@ -394,6 +394,7 @@ pub async fn plan_guarded_system_exact_path(
     if !background_commit_allowed(repo, CommitIntent::SystemConfig) {
         return Ok(classify_guarded_exact_path_preflight(false, false, false));
     }
+    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     if ops::exact_path_has_changes(cli, repo, path).await? {
         return Ok(classify_guarded_exact_path_preflight(true, true, false));
     }
@@ -412,6 +413,7 @@ pub async fn plan_guarded_structural_exact_path(
     if !background_commit_allowed(repo, CommitIntent::StructuralLifecycle) {
         return Ok(classify_guarded_exact_path_preflight(false, false, false));
     }
+    super::version_context::admit_repositories([repo.to_path_buf()]).await?;
     let mut target_dirty = ops::exact_path_has_changes(cli, repo, path).await?;
     if target_dirty
         && allow_registered_unborn_submodule

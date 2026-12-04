@@ -118,6 +118,7 @@ pub async fn commit(
     child: &Path,
     published: &str,
 ) -> Result<bool, GitError> {
+    super::version_context::admit_repositories([root.to_path_buf()]).await?;
     super::branch::ensure_no_operation(cli, root).await?;
     let path =
         crate::git::path::repo_relative_from_base(root, child, crate::git::path::RootMode::Reject)?;
@@ -179,9 +180,17 @@ pub async fn commit(
         index: &Path,
         args: &[&str],
     ) -> Result<String, GitError> {
-        let out = cli
-            .exec_with_env(root, args, &[("GIT_INDEX_FILE", &index.to_string_lossy())])
-            .await?;
+        let author = if args.first() == Some(&"commit-tree") {
+            super::version_context::commit_author(root, &[]).await?
+        } else {
+            None
+        };
+        let index = index.to_string_lossy();
+        let mut env = vec![("GIT_INDEX_FILE", index.as_ref())];
+        if let Some(author) = &author {
+            author.append_env(&mut env);
+        }
+        let out = cli.exec_with_env(root, args, &env).await?;
         if out.exit_code != 0 {
             return Err(GitError::GitCommandFailed(
                 "Project pointer commit failed; local content is preserved".into(),
