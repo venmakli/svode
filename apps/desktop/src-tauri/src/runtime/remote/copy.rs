@@ -30,6 +30,7 @@ pub(crate) type CopyConnector = Arc<
 pub(super) struct CopySource {
     pub(super) address: ProjectAddress,
     pub(super) connect: CopyConnector,
+    prepared: Option<Arc<PreparedState>>,
 }
 
 static NEXT_COPY_ATTEMPT: AtomicU64 = AtomicU64::new(1);
@@ -80,13 +81,18 @@ impl RemoteRoutes {
         self.copy_attempts.lock().unwrap().remove(label);
     }
 
-    /// Registers a transport obtained by opening a copy on an authenticated host.
+    #[cfg(test)]
     pub(crate) fn prepare_copy(&self, address: ProjectAddress, connect: CopyConnector) -> String {
-        let key = project_key(&address);
-        self.copies
-            .lock()
-            .unwrap()
-            .insert(key.clone(), CopySource { address, connect });
+        self.register_copy(CopySource {
+            address,
+            connect,
+            prepared: None,
+        })
+    }
+
+    fn register_copy(&self, source: CopySource) -> String {
+        let key = project_key(&source.address);
+        self.copies.lock().unwrap().insert(key.clone(), source);
         key
     }
 
@@ -104,26 +110,15 @@ impl RemoteRoutes {
             taken: tokio::sync::Notify::new(),
         });
         let source = ready.clone();
-        let key = self.prepare_copy(
+        let key = self.register_copy(CopySource {
             address,
-            Arc::new(move || {
-                let mut state = source.channel.lock().unwrap();
-                match std::mem::replace(&mut *state, PreparedChannel::Claimed) {
-                    PreparedChannel::Waiting(channel) => {
-                        source.taken.notify_one();
-                        Box::pin(std::future::ready(Ok(*channel)))
-                    }
-                    PreparedChannel::Claimed => {
-                        drop(state);
-                        reconnect()
-                    }
-                    PreparedChannel::Cancelled => {
-                        *state = PreparedChannel::Cancelled;
-                        Box::pin(std::future::ready(Err(ChannelError::Closed.into())))
-                    }
-                }
+            connect: Arc::new(move || match source.claim() {
+                Ok(Some(channel)) => Box::pin(std::future::ready(Ok(channel))),
+                Ok(None) => reconnect(),
+                Err(error) => Box::pin(std::future::ready(Err(error.into()))),
             }),
-        );
+            prepared: Some(ready.clone()),
+        });
         (key, PreparedCopy(ready))
     }
 
@@ -132,28 +127,70 @@ impl RemoteRoutes {
         self.release_project(key);
     }
 
-    pub(in crate::runtime) fn project_copy(
-        &self,
-        key: &str,
-    ) -> Result<Arc<RemoteProject>, RuntimeError> {
+    fn copy_source(&self, key: &str) -> Result<CopySource, RuntimeError> {
         let suspended = self.suspended_machines.lock().unwrap();
-        if self
+        let source = self
             .copies
             .lock()
             .unwrap()
             .get(key)
-            .is_some_and(|source| suspended.contains_key(&source.address.machine_id))
-        {
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        if suspended.contains_key(&source.address.machine_id) {
             return Err(RuntimeError::RemoteConnectionUnavailable);
         }
+        Ok(source)
+    }
 
-        self.copies
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
-            .map(|source| Arc::new(RemoteProject::external(source)))
-            .ok_or(RuntimeError::AddressDenied)
+    pub(in crate::runtime) fn project_copy(
+        &self,
+        key: &str,
+    ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        // Explicit host-registry operations (including removal) may own a
+        // freshly prepared authenticated connection.
+        Ok(Arc::new(RemoteProject::external(self.copy_source(key)?)))
+    }
+
+    pub(in crate::runtime) fn passive_project_copy(
+        &self,
+        key: &str,
+    ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        let source = self.copy_source(key)?;
+        // A passive Home read must not consume the channel that the explicit
+        // project selection is about to hand to its window.
+        if source.prepared.as_ref().is_some_and(|prepared| {
+            matches!(
+                *prepared.channel.lock().unwrap(),
+                PreparedChannel::Waiting(_)
+            )
+        }) {
+            return Err(RuntimeError::RemoteConnectionUnavailable);
+        }
+        Ok(Arc::new(RemoteProject::external(source)))
+    }
+
+    pub(super) async fn route_for_open(
+        &self,
+        label: &str,
+        key: &str,
+        unchanged: bool,
+    ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        let source = self.copy_source(key)?;
+        if unchanged
+            && let Some(active) = self.window(label).filter(|active| active.root_key() == key)
+        {
+            // An explicit re-selection may carry a fresh authenticated
+            // channel even though the window still owns exactly this copy.
+            // Repair the existing route, retaining its interests, session
+            // bindings and copy-session fence.
+            if let Some(prepared) = source.prepared
+                && let Ok(Some(channel)) = prepared.claim()
+            {
+                active.restore_channel(channel).await?;
+            }
+            return Ok(active);
+        }
+        Ok(Arc::new(RemoteProject::external(source)))
     }
 }
 
@@ -166,6 +203,25 @@ enum PreparedChannel {
 struct PreparedState {
     channel: std::sync::Mutex<PreparedChannel>,
     taken: tokio::sync::Notify,
+}
+
+impl PreparedState {
+    /// Only the first explicit consumer takes the authenticated channel.
+    /// Claimed sources may subsequently use the strict reconnect connector.
+    fn claim(&self) -> Result<Option<ChannelClient>, ChannelError> {
+        let mut state = self.channel.lock().unwrap();
+        match std::mem::replace(&mut *state, PreparedChannel::Claimed) {
+            PreparedChannel::Waiting(channel) => {
+                self.taken.notify_one();
+                Ok(Some(*channel))
+            }
+            PreparedChannel::Claimed => Ok(None),
+            PreparedChannel::Cancelled => {
+                *state = PreparedChannel::Cancelled;
+                Err(ChannelError::Closed)
+            }
+        }
+    }
 }
 
 pub(crate) struct PreparedCopy(Arc<PreparedState>);
@@ -191,37 +247,40 @@ pub(in crate::runtime) async fn open_copy(
     key: &str,
 ) -> Result<CopyOpenResult, RuntimeError> {
     let routes = app.state::<RemoteRoutes>();
-    let mut route = routes.project_copy(key)?;
     app.state::<crate::ssh::catalog::MachineCatalog>()
         .saved_project(key)
         .map_err(|_| RuntimeError::AddressDenied)?;
     let attempt = routes.begin_copy_opening(label);
-    match app_windows::window_binding(app, label, key) {
+    let binding = app_windows::window_binding(app, label, key);
+    match &binding {
         WindowBinding::OtherWindow(owner) => {
+            // An explicit selection can also reach an existing project
+            // window. Consume the handoff there before focusing it; an
+            // ordinary focus with no prepared channel does not reconnect.
+            let restored = routes.route_for_open(owner, key, true).await;
             return routes.finish_copy_opening(label, attempt, || {
-                app_windows::hand_off_to_project_window(app, &owner, &ProjectWindowRequest::Focus)?;
+                restored?;
+                app_windows::hand_off_to_project_window(app, owner, &ProjectWindowRequest::Focus)?;
                 Ok(CopyOpenResult::other_window())
             });
         }
-        WindowBinding::Unchanged => {
-            if let Some(active) = routes
-                .window(label)
-                .filter(|active| active.root_key() == key)
-            {
-                route = active;
-            }
-        }
-        WindowBinding::Bound { .. } => {}
+        WindowBinding::Unchanged | WindowBinding::Bound { .. } => {}
     }
-
     // The handshake and all initial reads go to the selected host first.
-    let config = route.config().await;
+    let opened = async {
+        let route = routes
+            .route_for_open(label, key, matches!(binding, WindowBinding::Unchanged))
+            .await?;
+        let config = route.config().await?;
+        Ok::<_, RuntimeError>((route, config))
+    }
+    .await;
     routes.finish_copy_opening(label, attempt, || {
+        let (route, config) = opened?;
         routes.with_machine_active(route.address.machine_id, || {
             app.state::<crate::ssh::catalog::MachineCatalog>()
                 .saved_project(key)
                 .map_err(|_| RuntimeError::AddressDenied)?;
-            let config = config?;
             let project = project_snapshot(key, &config);
             if app.get_webview_window(label).is_none() {
                 return Err(RuntimeError::RuntimeUnavailable);

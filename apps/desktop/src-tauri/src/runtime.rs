@@ -418,7 +418,7 @@ pub(crate) async fn runtime_request(
                 app.state::<crate::ssh::catalog::MachineCatalog>()
                     .saved_project(key)
                     .map_err(|_| RuntimeError::AddressDenied)?;
-                let route = routes.project_copy(key)?;
+                let route = routes.passive_project_copy(key)?;
                 let result = route.call(&operation, params, None).await;
                 let result = route
                     .describe_action_error(result, app.package_info())

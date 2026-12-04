@@ -194,19 +194,31 @@ impl RemoteProject {
         let mut state = self.state.lock().await;
         self.can_connect()?;
         if state
-            .client
-            .as_ref()
-            .is_some_and(|client| !client.is_closed())
+            .participant
+            .is_some_and(|owner| owner != channel.hello().caller.participant_id)
         {
+            return Err(RuntimeError::AddressDenied);
+        }
+        if state.client.as_ref().is_some_and(|client| {
+            !client.is_closed() && client.hello().instance_id == channel.hello().instance_id
+        }) {
             // The background attempt already restored the route. Retire the
             // extra interactive channel without disturbing its subscriptions.
             channel.disconnect();
             return Ok(());
         }
+        // A different authenticated instance is authoritative even if the
+        // old transport has not yet delivered EOF. Do not leave old reads
+        // or signals admitted if hydrating its replacement fails.
+        if let Some(previous) = state.client.take() {
+            previous.disconnect();
+        }
         let mut stop = self.stopped.subscribe();
+        let mut pause = self.manually_paused.subscribe();
         let result = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+            _ = pause.wait_for(|paused| paused.is_some()) => Err(RuntimeError::RemoteConnectionUnavailable),
             result = self.install_channel(&mut state, channel, None) => result,
         };
         match result {

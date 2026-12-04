@@ -1,6 +1,10 @@
 import { useCallback, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useSpace, useSpaceActions } from "@/features/space";
+import {
+  projectRuntimeAvailable,
+  useProjectConnection,
+} from "@/features/runtime-connection/connection";
 import { isRemoteProjectKey } from "../model/home-projects";
 
 interface UseRootProjectNavigationInput {
@@ -15,6 +19,10 @@ export function useRootProjectNavigation({
   const navigate = useNavigate();
   const [remoteCopy, setRemoteCopy] = useState<string | null>(null);
   const activeRootId = useSpace((state) => state.activeRootId);
+  const { status } = useProjectConnection(
+    activeRootId && isRemoteProjectKey(activeRootId) ? activeRootId : null,
+  );
+  const activeRemoteAvailable = projectRuntimeAvailable(status);
   const { getWindowOpenIntent, openRoot, openRootWindow } = useSpaceActions();
 
   const enterRoot = useCallback(() => {
@@ -37,12 +45,15 @@ export function useRootProjectNavigation({
   const openProject = useCallback(
     async (id: string, { otherWindow = false } = {}) => {
       const intent = await getWindowOpenIntent();
-      if (isRemoteProjectKey(id) && id !== activeRootId) {
+      const remote = isRemoteProjectKey(id);
+      if (remote && (id !== activeRootId || !activeRemoteAvailable)) {
         if (otherWindow) {
           await openRootWindow(id);
           return true;
         }
-        if (beforeRootOpen && !(await beforeRootOpen())) return false;
+        // Recovery of this very copy must keep its open content and draft.
+        if (id !== activeRootId && beforeRootOpen && !(await beforeRootOpen()))
+          return false;
         setRemoteCopy(id);
         return true;
       }
@@ -51,6 +62,7 @@ export function useRootProjectNavigation({
         // the main area object stays.
         if (id === activeRootId) {
           if (await openRoot(id)) navigate({ to: "/space" });
+          else if (remote) setRemoteCopy(id);
           return true;
         }
         if (!otherWindow && beforeRootOpen && !(await beforeRootOpen())) {
@@ -64,6 +76,7 @@ export function useRootProjectNavigation({
     },
     [
       activeRootId,
+      activeRemoteAvailable,
       beforeRootOpen,
       getWindowOpenIntent,
       navigate,

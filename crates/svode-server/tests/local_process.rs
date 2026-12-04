@@ -2580,6 +2580,20 @@ async fn exercise_managed_process() {
 
     let inspect = connect(&installation, &mut process).await;
     assert_eq!(inspect.hello().instance_id, old_instance);
+    let catalog = call(
+        &inspect,
+        project_scope(&registered),
+        "agent_sessions_list",
+        json!({}),
+    )
+    .await;
+    let row = catalog["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == accepted["sessionId"])
+        .expect("the live fixture turn is visible in its project");
+    assert_eq!(row["status"]["state"], "running", "{row:?}");
     let reply: StopOutcome = serde_json::from_value(
         call(&inspect, RequestAddress::Host, STOP_OPERATION, json!({})).await,
     )
@@ -2622,6 +2636,31 @@ async fn exercise_managed_process() {
     )
     .unwrap();
     assert!(status.work.is_empty());
+    // This scripted custom agent has no persistent session/list source.
+    // Its runtime-only catalogue entry is intentionally gone after restart
+    // (Stage 10 C3); a read must not resurrect a stale running session.
+    let catalog = call(
+        &second,
+        project_scope(&registered),
+        "agent_sessions_list",
+        json!({}),
+    )
+    .await;
+    assert!(
+        catalog["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != accepted["sessionId"])
+    );
+    let opened = call(
+        &second,
+        project_scope(&registered),
+        "agent_runtime_open_session",
+        json!({"sessionId": accepted["sessionId"], "intent": "read", "settings": []}),
+    )
+    .await;
+    assert_eq!(opened["outcome"], "unsupported", "{opened:?}");
     fs::remove_file(release.with_extension("entered")).unwrap();
     let started = second
         .call_keyed(

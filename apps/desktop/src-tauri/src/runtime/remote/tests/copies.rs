@@ -770,6 +770,160 @@ async fn the_prepared_dialog_channel_transfers_once_and_cancellation_discards_un
 }
 
 #[tokio::test]
+async fn opening_the_same_copy_after_stop_consumes_the_explicitly_prepared_channel() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use super::super::status::{ConnectionFailure, ConnectionPhase};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let copy = ServedCopy::new(fixture.path(), "remote", "body");
+        let routes = RemoteRoutes::default();
+        let blocked: copy::CopyConnector = Arc::new(|| {
+            Box::pin(std::future::ready(Err(ConnectionFailure::ssh(
+                ConnectionPhase::RuntimeStopped,
+                "The runtime is stopped".into(),
+            ))))
+        });
+        let first = (copy.connector())().await.unwrap();
+        let first_instance = first.hello().instance_id;
+        let (key, lease) = routes.prepare_authenticated_copy(copy.address.clone(), first, blocked);
+        let active = choose(&routes, &key).await;
+        lease.taken().await;
+        drop(lease);
+        let copy_session = active.copy_session();
+        let space = child_key(&routes, &key).await;
+        active
+            .call(
+                "watch_space",
+                json!({"space": space, "watchFiles": true}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let relay = {
+            let route = active.clone();
+            tokio::spawn(async move {
+                route
+                    .relay_signals(|notice| {
+                        let _ = send.send(notice);
+                    })
+                    .await
+            })
+        };
+        assert_eq!(
+            recv.recv().await.unwrap()["payload"]["status"]["phase"],
+            "connected"
+        );
+
+        // The runtime is stopped while the old project stays bound to the window.
+        active.connect(None).await.unwrap().disconnect();
+        assert!(active.connect(None).await.is_err());
+        *copy.instance.lock().unwrap() = test_id();
+        let fresh = (copy.connector())().await.unwrap();
+        let fresh_instance = fresh.hello().instance_id;
+        assert_ne!(first_instance, fresh_instance);
+        let (same_key, fresh_lease) =
+            routes.prepare_authenticated_copy(copy.address.clone(), fresh, copy.connector());
+        assert_eq!(same_key, key);
+        assert!(matches!(
+            routes.passive_project_copy(&key),
+            Err(RuntimeError::RemoteConnectionUnavailable)
+        ));
+
+        // Selecting the project again from the Machines dialog does not
+        // change its window binding. It must use the authenticated handoff.
+        let reopened = routes.route_for_open("window", &key, true).await.unwrap();
+        assert_eq!(reopened.config().await.unwrap().name, "Remote copy");
+        fresh_lease.taken().await;
+        assert!(Arc::ptr_eq(&active, &reopened));
+        assert_eq!(reopened.copy_session(), copy_session);
+        assert_eq!(
+            reopened.connect(None).await.unwrap().hello().instance_id,
+            fresh_instance
+        );
+        assert!(reopened.state.lock().await.watches.contains_key(&space));
+        let mut restarted = false;
+        let mut refreshed = false;
+        while !(restarted && refreshed) {
+            let notice = recv.recv().await.unwrap();
+            if notice["name"] == "runtime:connection"
+                && notice["payload"]["status"]["phase"] == "restarted"
+            {
+                restarted = true;
+            }
+            if notice["name"] == "runtime:refresh" {
+                assert_eq!(notice["payload"]["projectPath"], key);
+                assert!(
+                    notice["payload"]["spaces"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(space))
+                );
+                refreshed = true;
+            }
+        }
+        // With no new handoff, returning from Home keeps the route that
+        // already owns the copy; passive reads can use the strict connector.
+        let passive = routes.passive_project_copy(&key).unwrap();
+        assert!(passive.config().await.is_ok());
+        passive.close();
+        let again = routes.route_for_open("window", &key, true).await.unwrap();
+        assert!(Arc::ptr_eq(&reopened, &again));
+        reopened.close();
+        relay.abort();
+    })
+    .await
+    .expect("the existing copy recovers through the explicit handoff");
+}
+
+#[tokio::test]
+async fn explicit_same_copy_handoff_fences_old_instance_and_foreign_participant() {
+    let fixture = tempfile::tempdir().unwrap();
+    let copy = ServedCopy::new(fixture.path(), "remote", "body");
+    let routes = RemoteRoutes::default();
+    let key = routes.prepare_copy(copy.address.clone(), copy.connector());
+    let active = choose(&routes, &key).await;
+    let old = active.connect(None).await.unwrap();
+    let canceled = (copy.connector())().await.unwrap();
+    let (_, canceled_lease) =
+        routes.prepare_authenticated_copy(copy.address.clone(), canceled, copy.connector());
+    drop(canceled_lease);
+    let still_active = routes.route_for_open("window", &key, true).await.unwrap();
+    assert!(Arc::ptr_eq(&active, &still_active));
+    assert!(Arc::ptr_eq(&old, &active.connect(None).await.unwrap()));
+
+    let participant = copy.participant.lock().unwrap().clone();
+    *copy.instance.lock().unwrap() = test_id();
+    *copy.participant.lock().unwrap() = test_id();
+    let foreign = (copy.connector())().await.unwrap();
+    let (_, rejected) =
+        routes.prepare_authenticated_copy(copy.address.clone(), foreign, copy.connector());
+    assert!(matches!(
+        routes.route_for_open("window", &key, true).await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    drop(rejected);
+    assert!(!old.is_closed());
+    assert!(Arc::ptr_eq(&old, &active.connect(None).await.unwrap()));
+
+    *copy.participant.lock().unwrap() = participant;
+    let replacement = (copy.connector())().await.unwrap();
+    let instance = replacement.hello().instance_id;
+    let (_, accepted) =
+        routes.prepare_authenticated_copy(copy.address.clone(), replacement, copy.connector());
+    let restored = routes.route_for_open("window", &key, true).await.unwrap();
+    accepted.taken().await;
+    assert!(Arc::ptr_eq(&restored, &active));
+    assert_eq!(
+        restored.connect(None).await.unwrap().hello().instance_id,
+        instance
+    );
+    assert!(old.is_closed());
+    restored.close();
+}
+
+#[tokio::test]
 async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the_same_copy() {
     tokio::time::timeout(Duration::from_secs(5), async {
         use super::super::status::{ConnectionFailure, ConnectionPhase};

@@ -22,7 +22,8 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
     const opens: string[] = [];
     const routes: string[] = [];
     const forwarded: string[] = [];
-    const space = { activeRootId: null };
+    const space: { activeRootId: string | null } = { activeRootId: null };
+    let phase = "connected";
     const actions = {
       getWindowOpenIntent: async () => ({ kind: "home" }),
       openRoot: async (key: string) => {
@@ -36,6 +37,11 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
     mock.module("@/features/space", () => ({
       useSpace: (select: (state: typeof space) => unknown) => select(space),
       useSpaceActions: () => actions,
+    }));
+    mock.module("@/features/runtime-connection/connection", () => ({
+      useProjectConnection: () => ({ status: { phase } }),
+      projectRuntimeAvailable: (status: { phase: string } | null) =>
+        status?.phase === "connected" || status?.phase === "restarted",
     }));
     const navigate = ({ to }: { to: string }) => {
       routes.push(to);
@@ -80,6 +86,31 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
         await navigation.openProject(remote, { otherWindow: true });
       });
       expect(forwarded).toEqual([remote]);
+
+      // Home retains the active project and its draft while the runtime is
+      // stopped. Clicking it must offer a deliberate SSH recovery, not try
+      // opening the unreachable route without an authenticated channel.
+      space.activeRootId = remote;
+      allow = false;
+      phase = "projectUnavailable";
+      await dom.render(<Harness />);
+      await act(async () => {
+        expect(await navigation.openProject(remote)).toBe(true);
+      });
+      expect(navigation.remoteCopy).toBe(remote);
+      expect(opens).toEqual([remote]);
+      await act(async () => {
+        expect(await navigation.openPreparedRemoteCopy(remote)).toBe(true);
+      });
+      expect(navigation.remoteCopy).toBeNull();
+      expect(opens).toEqual([remote, remote]);
+      phase = "restarted";
+      await dom.render(<Harness />);
+      await act(async () => {
+        expect(await navigation.openProject(remote)).toBe(true);
+      });
+      expect(navigation.remoteCopy).toBeNull();
+      expect(opens).toEqual([remote, remote, remote]);
     } finally {
       await dom.render(null);
       await dom.dispose();
