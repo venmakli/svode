@@ -104,6 +104,7 @@ if (process.env.SVODE_COMPACT_SCOPE_TEST !== "1") {
     mediaFamilyFromFormat: () => null,
     mediaFormatFromPath: () => null,
     probeMediaTarget: () => ({ status: "no_match" }),
+    useAssetSourceUrl: () => undefined,
   }));
   mock.module("@/features/page/ui/page-property-panel", () => ({
     PagePropertyPanel: () => null,
