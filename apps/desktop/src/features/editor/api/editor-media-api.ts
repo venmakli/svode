@@ -1,18 +1,31 @@
 import { openEmbeddedAssetExternal } from "@/platform/content-source/content-source-api";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  isCurrentCopySession,
+  isRemoteCopyKey,
+} from "@/platform/runtime/copy-address";
 import {
   filesToFileList,
   managedSourcePathForFile,
   pickManagedMediaFiles,
 } from "@/platform/filesystem/native-file-picker";
+import { readWebViewDroppedFilePaths } from "@/platform/native/file-drop";
 import { openPath } from "@/platform/native/shell";
 import type { MediaKind } from "@/platform/upload/media-types";
 import {
   importManagedAttachment,
+  requireManagedImportCapability,
   type ManagedImportResultDto,
 } from "@/platform/attachments/attachments-api";
 
-import type { EditorAssetResolveContext } from "../lib/editor-asset-context";
+import type {
+  EditorAssetResolveContext,
+  ResolvedEditorDocumentContext,
+} from "../lib/editor-asset-context";
+import {
+  createEditorImportIntent,
+  rememberEditorImportFiles,
+  type EditorImportIntent,
+} from "../lib/editor-import-intent";
 import { resolveEditorAssetContext } from "../lib/editor-asset-context";
 
 const EXTERNAL = /^(https?:|data:|blob:|asset:|file:)/i;
@@ -20,12 +33,37 @@ const EXTERNAL = /^(https?:|data:|blob:|asset:|file:)/i;
 export { filesToFileList };
 export type { ManagedImportResultDto };
 
-export function pickEditorMediaFiles(kind: MediaKind): Promise<File[]> {
-  return pickManagedMediaFiles(kind);
+export async function pickEditorMediaFiles(
+  kind: MediaKind,
+  context: ResolvedEditorDocumentContext | null = null,
+  stillCurrent?: () => boolean,
+  onDetached?: (files: File[], intent: EditorImportIntent) => Promise<void>,
+): Promise<File[]> {
+  if (!context) return [];
+  const intent = createEditorImportIntent(context);
+  await requireManagedImportCapability(context.projectPath);
+  // Flush the original Page before the picker can outlive its selection.
+  await context.prepareManagedImport?.();
+  intent.prepared = true;
+  const files = await pickManagedMediaFiles(kind);
+  rememberEditorImportFiles(files, intent);
+  if (
+    files.length &&
+    (stillCurrent?.() === false || !isCurrentCopySession(intent.copySession))
+  ) {
+    await onDetached?.(files, intent);
+    return [];
+  }
+  return files;
 }
 
-export function sourcePathForEditorMediaFile(file: File): string | null {
-  return managedSourcePathForFile(file);
+export async function sourcePathForEditorMediaFile(
+  file: File,
+): Promise<string | null> {
+  const picked = managedSourcePathForFile(file);
+  if (picked) return picked;
+  const [dropped] = await readWebViewDroppedFilePaths([file]);
+  return dropped ?? null;
 }
 
 export function importEditorMediaAsset(

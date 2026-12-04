@@ -488,9 +488,13 @@ impl Outgoing {
     }
 
     pub(super) fn transfer(&self, length: usize) -> Transfer {
+        self.byte_transfer(length as u64)
+    }
+
+    pub(super) fn byte_transfer(&self, length: u64) -> Transfer {
         Transfer {
             stream_id: self.id,
-            length: length as u64,
+            length,
         }
     }
 
@@ -624,7 +628,21 @@ pub struct ByteStream {
     accepted: bool,
 }
 
+/// A staged upload can be consumed by accepted work while the request
+/// waiter is gone. This proof notices connection loss before publication.
+#[derive(Clone)]
+pub struct TransferLifetime(Arc<Link>);
+impl TransferLifetime {
+    pub fn disconnected(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
 impl ByteStream {
+    pub fn lifetime(&self) -> TransferLifetime {
+        TransferLifetime(self.link.clone())
+    }
+
     pub fn length(&self) -> Option<u64> {
         self.slot.length
     }

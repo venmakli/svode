@@ -379,6 +379,7 @@ impl From<PageError> for ToolError {
             PageError::Index(message) => index(message),
             PageError::Db(error) => database(error),
             PageError::Storage(message) => general(format!("Storage: {message}")),
+            PageError::ImportCancelled => general(message),
             PageError::LfsNotReady(reason) => lfs_not_ready(message, &reason),
             PageError::DocumentNameConflict(_) => name_conflict(),
             PageError::Recovery { cause, paths } => recovery(cause, paths),

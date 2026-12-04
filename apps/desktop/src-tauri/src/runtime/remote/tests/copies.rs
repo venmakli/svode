@@ -22,6 +22,8 @@ struct ServedCopy {
     participant: Mutex<String>,
     agent_caps: AtomicBool,
     collection_caps: AtomicBool,
+    import_caps: AtomicBool,
+    uploaded: Mutex<Vec<u8>>,
     structure_caps: AtomicBool,
     storage_caps: AtomicBool,
     navigation_caps: AtomicBool,
@@ -47,6 +49,8 @@ impl ServedCopy {
             participant: Mutex::new(test_id()),
             agent_caps: AtomicBool::new(false),
             collection_caps: AtomicBool::new(false),
+            import_caps: AtomicBool::new(false),
+            uploaded: Mutex::new(Vec::new()),
             structure_caps: AtomicBool::new(false),
             storage_caps: AtomicBool::new(false),
             navigation_caps: AtomicBool::new(false),
@@ -97,6 +101,9 @@ impl ServedCopy {
                 Capability::AppProcess,
             ]);
         }
+        if self.import_caps.load(Ordering::Relaxed) {
+            capabilities.push(Capability::AttachmentImport);
+        }
         if self.structure_caps.load(Ordering::Relaxed) {
             capabilities.extend([Capability::Spaces, Capability::Index]);
         }
@@ -130,8 +137,67 @@ impl ServedCopy {
             if address["scope"] != "host" {
                 assert_eq!(address["project"], json!(self.address));
             }
+            if request["type"] == "upload" {
+                assert_eq!(request["capability"], "attachment_import");
+                assert_eq!(request["object"], "fixture-import-token");
+                assert_eq!(address["scope"], "project");
+                let stream = request["transfer"]["streamId"].as_u64().unwrap();
+                let length = request["transfer"]["length"].as_u64().unwrap();
+                assert!(
+                    send(
+                        &mut channel,
+                        json!({"type":"stream_credit","stream_id":stream,"consumed":0})
+                    )
+                    .await
+                );
+                let mut payload = Vec::new();
+                loop {
+                    match read_frame(&mut channel).await.unwrap().unwrap() {
+                        Frame::Binary {
+                            stream_id,
+                            offset,
+                            payload: part,
+                        } => {
+                            assert_eq!(stream_id as u64, stream);
+                            assert_eq!(offset, payload.len() as u64);
+                            payload.extend(part);
+                        }
+                        Frame::Json(end) => {
+                            assert_eq!(end["type"], "stream_end");
+                            assert_eq!(end["stream_id"], stream);
+                            assert_eq!(end["offset"], length);
+                            assert_eq!(end["reason"], "complete");
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(payload.len() as u64, length);
+                *self.uploaded.lock().unwrap() = payload;
+                assert!(
+                    send(
+                        &mut channel,
+                        json!({"type":"stream_released","stream_id":stream})
+                    )
+                    .await
+                );
+                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"ok","value":null}})).await);
+                continue;
+            }
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
+            if operation == "attachments_import_file" && request["type"] == "request" {
+                assert_eq!(params["spaceId"], "same/child:space");
+                assert_eq!(params["contentPath"], "Plan.md");
+                assert_eq!(params["uploadToken"], "fixture-import-token");
+                assert!(params.get("sourcePath").is_none());
+                let mut created = self.created.lock().unwrap();
+                assert!(created.is_none(), "import was replayed");
+                *created = Some((
+                    request["key"].clone(),
+                    json!({"contentPath":"Plan/README.md","attachmentPath":"Plan/guide.pdf","markdownUrl":"guide.pdf","coverPath":"Plan/guide.pdf","fileName":"guide.pdf","mime":"application/pdf","sizeBytes":16,"changedPaths":["host-child/Plan/guide.pdf"]}),
+                ));
+                return;
+            }
             if (operation == "create_page" || operation == "create_template")
                 && request["type"] == "request"
             {
@@ -149,7 +215,9 @@ impl ServedCopy {
                 return;
             }
             let value = match operation.as_str().unwrap() {
-                "create_page" | "create_template" if request["type"] == "operation_outcome" => {
+                "create_page" | "create_template" | "attachments_import_file"
+                    if request["type"] == "operation_outcome" =>
+                {
                     let created = self.created.lock().unwrap();
                     let (key, value) = created.as_ref().expect("an accepted create");
                     assert_eq!(&request["key"], key);
@@ -398,6 +466,15 @@ impl ServedCopy {
                     assert_eq!(params["spaceId"], "same/child:space");
                     json!({"status":"metadata","runtimeType":"process","ownerDirectory":"."})
                 }
+                "attachments_import_prepare" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert_eq!(params["contentPath"], "Plan.md");
+                    assert_eq!(params["fileName"], "guide.pdf");
+                    assert_eq!(params["sizeBytes"], 16);
+                    assert!(params.get("sourcePath").is_none());
+                    json!({"uploadToken":"fixture-import-token"})
+                }
+                "attachments_import_cancel" => Value::Null,
                 "content_source_issue" => {
                     assert_eq!(params["spaceId"], "same/child:space");
                     assert_eq!(params["targetPath"], "../.assets/cover.png");
@@ -2078,4 +2155,75 @@ async fn git_evidence_binds_exact_registered_repository_to_current_copy() {
         space_key(&first.address, "child-id"),
         space_key(&second.address, "child-id")
     );
+}
+
+#[tokio::test]
+async fn managed_import_uses_native_bytes_exact_copy_and_recovers_only_key() {
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(fixture.path(), "A", "A");
+    let b = ServedCopy::new(fixture.path(), "B", "B");
+    a.import_caps.store(true, Ordering::Relaxed);
+    a.collection_caps.store(true, Ordering::Relaxed);
+    b.collection_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key_a = routes.prepare_copy(a.address.clone(), a.connector());
+    let key_b = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key_a).await;
+    let space = child_key(&routes, &key_a).await;
+    let file = fixture.path().join("guide.pdf");
+    let payload = b"%PDF client data";
+    assert_eq!(payload.len(), 16);
+    std::fs::write(&file, payload).unwrap();
+    let source = || {
+        svode_runtime::attachment_import::DeviceImportSource::open(file.to_str().unwrap()).unwrap()
+    };
+    let foreign = space_key(&b.address, "same/child:space");
+    assert!(
+        route
+            .import_attachment(
+                Some(foreign),
+                "Plan.md".into(),
+                None,
+                source(),
+                uuid::Uuid::new_v4(),
+                &|| false
+            )
+            .await
+            .is_err()
+    );
+    let other = routes.project_copy(&key_b).unwrap();
+    other.config().await.unwrap();
+    routes.bind("other-window", other.clone());
+    assert!(matches!(
+        other
+            .import_attachment(
+                None,
+                "Plan.md".into(),
+                None,
+                source(),
+                uuid::Uuid::new_v4(),
+                &|| false
+            )
+            .await,
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        route.import_attachment(
+            Some(space),
+            "Plan.md".into(),
+            None,
+            source(),
+            uuid::Uuid::new_v4(),
+            &|| false,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["contentPath"], "Plan/README.md");
+    assert_eq!(&*a.uploaded.lock().unwrap(), payload);
+    assert!(b.uploaded.lock().unwrap().is_empty());
+    assert!(a.created.lock().unwrap().is_some());
+    assert!(b.created.lock().unwrap().is_none());
 }

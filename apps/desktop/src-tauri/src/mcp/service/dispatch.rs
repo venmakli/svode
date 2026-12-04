@@ -190,7 +190,11 @@ impl svode_tools::host::ToolHost for DesktopMcpHost {
     }
 
     fn deliver_managed_import(&self, delivery: &ManagedImportDelivery) {
-        crate::attachments::delivery::emit_managed_import_invalidations(&self.app, delivery);
+        for signal in svode_runtime::attachment_import::managed_import_signals(delivery) {
+            self.app
+                .state::<crate::runtime::RuntimeSignals>()
+                .publish(&signal);
+        }
     }
 
     fn routine_runtime(&self) -> Result<RoutineRuntime<'_>, ToolError> {

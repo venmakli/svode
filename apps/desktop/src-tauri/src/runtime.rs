@@ -70,6 +70,33 @@ pub(crate) struct LocalRuntime<'a> {
     subscriber: Option<Arc<SignalSubscriber>>,
 }
 
+impl svode_runtime::attachment_import::AttachmentImportHost for LocalRuntime<'_> {
+    fn attachment_imports(&self) -> &svode_runtime::attachment_import::AttachmentImports {
+        self.app
+            .state::<svode_runtime::attachment_import::AttachmentImports>()
+            .inner()
+    }
+    fn import_consumer(&self) -> &str {
+        self.webview_label
+    }
+    fn import_git(&self) -> &svode_core::git::state::GitRuntime {
+        self.app.state::<crate::git::GitState>().inner().runtime()
+    }
+    fn admits_import_project(&self, project: &Path) -> bool {
+        self.app
+            .state::<svode_runtime::content_source::ContentSourceState>()
+            .epoch(self.webview_label)
+            == self.source_epoch
+            && self
+                .app
+                .state::<crate::app_windows::AppWindowState>()
+                .admits_content_project(self.host, self.window_label, project)
+    }
+    fn publish_attachment_signal(&self, signal: &svode_runtime::signals::Signal) {
+        self.app.state::<RuntimeSignals>().publish(signal);
+    }
+}
+
 impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
     fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {
         self.app
@@ -86,6 +113,26 @@ impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
         self.app
             .state::<crate::app_windows::AppWindowState>()
             .admits_content_project(self.host, self.window_label, project)
+    }
+}
+
+impl<'a> LocalRuntime<'a> {
+    pub(crate) fn for_import(
+        app: &'a AppHandle,
+        host: &'a Arc<RuntimeHost>,
+        webview_label: &'a str,
+        window_label: &'a str,
+        source_epoch: u64,
+    ) -> Self {
+        Self {
+            app,
+            host,
+            webview_label,
+            window_label,
+            source_epoch,
+            stream: None,
+            subscriber: None,
+        }
     }
 }
 
@@ -391,6 +438,12 @@ pub(crate) async fn runtime_request(
         .epoch(label);
     let request = match request {
         DesktopRequest::Runtime(request) => request,
+        DesktopRequest::Import(request) => {
+            let result =
+                Box::pin(request.handle(app, label, window_label, copy_session, source_epoch))
+                    .await?;
+            return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+        }
         DesktopRequest::Window(request) => {
             let result = request.handle(app, window_label, copy_session).await?;
             return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
@@ -406,6 +459,12 @@ pub(crate) async fn runtime_request(
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
+            // Only the typed device request may stage native bytes and
+            // admit a keyed import. The R2 prepare/publish/cancel vocabulary
+            // is internal to that adapter, not a second renderer wire.
+            if operation.starts_with("attachments_import_") {
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
             if operation == "open_project"
                 && let Some(key) = params.get("id").and_then(serde_json::Value::as_str)
                 && copy_address::is_remote_key(key)

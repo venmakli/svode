@@ -85,11 +85,21 @@ export function MediaToolbarButton({
   const mediaAdapter = useMediaAdapter();
   const [open, setOpen] = React.useState(false);
   const [dialogOpen, setDialogOpen] = React.useState(false);
+  const mounted = React.useRef(true);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const openFilePicker = React.useCallback(async () => {
     try {
-      const files = await mediaAdapter.pickFiles(currentConfig.kind);
-      if (files.length === 0) return;
+      const files = await mediaAdapter.pickFiles(
+        currentConfig.kind,
+        () => mounted.current,
+      );
+      if (files.length === 0 || !mounted.current) return;
       editor
         .getTransforms(PlaceholderPlugin)
         .insert.media(mediaAdapter.filesToFileList(files));

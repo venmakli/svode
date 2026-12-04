@@ -68,11 +68,23 @@ export const PlaceholderElement = withHOC(
     const isImage = element.mediaType === KEYS.img;
 
     const imageRef = React.useRef<HTMLImageElement>(null);
+    const mounted = React.useRef(true);
+    React.useEffect(() => {
+      mounted.current = true;
+      return () => {
+        mounted.current = false;
+      };
+    }, []);
 
     const openFilePicker = React.useCallback(async () => {
       try {
-        const files = await mediaAdapter.pickFiles(currentContent.kind);
-        if (files.length === 0) return;
+        const stillCurrent = () =>
+          mounted.current && editor.api.findPath(element) !== undefined;
+        const files = await mediaAdapter.pickFiles(
+          currentContent.kind,
+          stillCurrent,
+        );
+        if (files.length === 0 || !stillCurrent()) return;
 
         const [firstFile, ...restFiles] = files;
 
@@ -87,7 +99,7 @@ export const PlaceholderElement = withHOC(
         toast.error(mediaAdapter.getErrorMessage(err));
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [currentContent.kind, editor, mediaAdapter]);
+    }, [currentContent.kind, editor, element, mediaAdapter]);
 
     const replaceCurrentPlaceholder = React.useCallback(
       (file: File) => {
@@ -101,6 +113,7 @@ export const PlaceholderElement = withHOC(
       if (!uploadedFile) return;
 
       const path = editor.api.findPath(element);
+      if (!path) return;
 
       editor.tf.withoutSaving(() => {
         editor.tf.removeNodes({ at: path });

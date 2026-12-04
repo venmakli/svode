@@ -113,6 +113,15 @@ pub(crate) enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<OperationKey>,
     },
+    /// A purpose-scoped raw byte stream. Metadata/authorization is issued
+    /// by the registered capability before a sender receives any credit.
+    Upload {
+        id: u64,
+        address: RequestAddress,
+        capability: Capability,
+        object: String,
+        transfer: Transfer,
+    },
     OperationOutcome {
         id: u64,
         address: RequestAddress,

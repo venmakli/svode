@@ -49,6 +49,7 @@ pub(super) struct ClientPlacement {
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
     removal_access: Option<ProjectAccess>,
     sources: svode_runtime::content_source::ContentSourceState,
+    imports: svode_runtime::attachment_import::AttachmentImports,
     context_handles:
         std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 }
@@ -75,6 +76,7 @@ impl ClientPlacement {
             removal_access: removal_access.clone(),
             context_handles: Default::default(),
             sources: Default::default(),
+            imports: Default::default(),
         });
         let mut capabilities = vec![
             pages::Operation::bind_channel(host.clone())
@@ -95,6 +97,8 @@ impl ClientPlacement {
                 .expect("Attachments have a complete channel binding"),
             svode_runtime::content_source::Operation::bind_channel(host.clone())
                 .expect("ContentSource has a complete channel binding"),
+            svode_runtime::attachment_import::Operation::bind_channel(host.clone())
+                .expect("AttachmentImport has a complete channel binding"),
             svode_runtime::app_manifest::Operation::bind_channel(host.clone())
                 .expect("AppManifest has a complete channel binding"),
             svode_runtime::app_process::Operation::bind_channel(host.clone())
@@ -141,7 +145,8 @@ impl ClientPlacement {
         ChannelRegistry::new(capabilities)
             .with_git_runtime(host.placement.git_runtime_handle())
             .with_lifecycle(lifecycle)
-            .with_streams(host)
+            .with_streams(host.clone())
+            .with_uploads(host)
     }
 }
 
@@ -847,6 +852,58 @@ impl svode_runtime::spaces::SpaceHost for ClientPlacement {
             Ok(key) => self.placement.download_lfs(key),
             Err(error) => tracing::warn!(%error, "post-clone LFS key resolution failed"),
         }
+    }
+}
+
+impl svode_runtime::attachment_import::AttachmentImportHost for ClientPlacement {
+    fn attachment_imports(&self) -> &svode_runtime::attachment_import::AttachmentImports {
+        &self.imports
+    }
+    fn import_consumer(&self) -> &str {
+        &self.terminal_connection
+    }
+    fn import_git(&self) -> &svode_core::git::state::GitRuntime {
+        self.placement.git_runtime()
+    }
+    fn admits_import_project(&self, project: &Path) -> bool {
+        self.placement.serves(project)
+    }
+    fn publish_attachment_signal(&self, signal: &Signal) {
+        self.placement.publish_signal(signal);
+    }
+}
+
+impl svode_runtime::channel::ChannelUploadProvider for ClientPlacement {
+    fn receive<'a>(
+        &'a self,
+        _caller: &'a svode_runtime::Connection,
+        target: &'a ResolvedAddress,
+        capability: Capability,
+        object: &'a str,
+        bytes: svode_runtime::channel::ByteStream,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            if capability != Capability::AttachmentImport {
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
+            let ResolvedAddress::Project(project) = target else {
+                return Err(RuntimeError::AddressDenied);
+            };
+            let project =
+                std::fs::canonicalize(project).map_err(|_| RuntimeError::AddressDenied)?;
+            if !self.placement.serves(&project) {
+                return Err(RuntimeError::AddressDenied);
+            }
+            self.imports
+                .receive(
+                    &self.terminal_connection,
+                    &project,
+                    object,
+                    self.placement.projects().index(),
+                    bytes,
+                )
+                .await
+        })
     }
 }
 

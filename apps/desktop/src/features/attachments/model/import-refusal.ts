@@ -47,6 +47,13 @@ function lfsNotReadyReason(refusal: LfsNotReadyErrorDto): string {
  * backend names it.
  */
 export function attachmentImportRefusalMessage(error: unknown): string {
+  if (
+    error &&
+    typeof error === "object" &&
+    "kind" in error &&
+    error.kind === "attachment_import_cancelled"
+  )
+    return m.attachments_import_cancelled();
   const refusal = toLfsNotReadyErrorDto(error);
   return m.attachments_import_failed({
     reason: refusal ? lfsNotReadyReason(refusal) : getNativeErrorMessage(error),

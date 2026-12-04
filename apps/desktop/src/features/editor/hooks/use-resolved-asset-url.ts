@@ -36,7 +36,13 @@ export function EditorAssetResolveProvider({
 }
 
 export function useEditorDocumentContext(): ResolvedEditorDocumentContext | null {
-  const explicitContext = useContext(EditorAssetResolveReactContext);
+  return useResolvedEditorDocumentContext(
+    useContext(EditorAssetResolveReactContext),
+  );
+}
+export function useResolvedEditorDocumentContext(
+  explicitContext: EditorAssetResolveContext | null,
+): ResolvedEditorDocumentContext | null {
   const activeDocument = useActiveContentPath();
   const activeDocumentSpaceId = useActiveContentSpaceId();
   const { activeRootId, activeRootPath, rootSpaces, spaces } = useSpace(

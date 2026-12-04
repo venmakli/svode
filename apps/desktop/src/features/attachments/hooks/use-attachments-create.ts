@@ -1,5 +1,6 @@
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
-import { useCallback, useMemo } from "react";
+import { captureManagedImportCopy } from "@/platform/attachments/attachments-api";
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
+import { isCurrentCopySession } from "@/platform/runtime/copy-address";
 
 import type { CollectionCreateCapability } from "@/features/collection";
 import { publishPageFilenameWarnings } from "@/features/page";
@@ -14,19 +15,36 @@ import {
   pickAttachmentImportSource,
 } from "../api/attachments-api";
 import { createAttachmentsCreateCapability } from "../model/create";
-import { attachmentImportRefusalMessage } from "../model/import-refusal";
+import {
+  attachmentImportRefusalMessage,
+  confirmAttachmentImport,
+  runCancellableAttachmentImport,
+  AttachmentImportUnconfirmed,
+} from "../import-refusal";
 import type { AttachmentOwnerRef } from "../model/types";
 
 export function useAttachmentsCreate({
   owner,
   readOnly,
+  importUnavailableReason,
   refresh,
 }: {
   owner: AttachmentOwnerRef;
   readOnly: boolean;
+  importUnavailableReason?: string;
   refresh(): Promise<void>;
 }): CollectionCreateCapability {
-  const remote = isRemoteCopyKey(owner.projectPath);
+  const currentOwner = useRef(owner);
+  useLayoutEffect(() => {
+    currentOwner.current = owner;
+  }, [owner]);
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const openPage = useOpenPage();
   const pageSurface = usePageSurfaceSession();
   const reloadTreePathParent = useSpaceTreeSync(
@@ -51,27 +69,47 @@ export function useAttachmentsCreate({
   );
 
   const importOwnerFile = useCallback(async () => {
-    if (remote) return;
-    const sourcePath = await pickAttachmentImportSource();
-    if (!sourcePath) return;
+    if (importUnavailableReason) return;
+    const copySession = captureManagedImportCopy(owner.projectPath);
+    let sourcePath: string | null = null;
     let imported = false;
-    try {
-      await pageSurface.runMutation(async () => {
-        await importAttachmentFile({
-          contentPath: owner.contentPath,
-          projectPath: owner.projectPath,
-          sourcePath,
-          spaceId: owner.projectPath === owner.spacePath ? null : owner.spaceId,
-        });
-        imported = true;
+    const refreshOriginal = async () => {
+      if (
+        mounted.current &&
+        currentOwner.current.ownerKey === owner.ownerKey &&
+        currentOwner.current.projectPath === owner.projectPath &&
+        isCurrentCopySession(copySession)
+      )
         await refresh();
+    };
+    try {
+      // The original owner and its writes are captured before the picker.
+      await pageSurface.runMutation(async () => {
+        sourcePath ??= await pickAttachmentImportSource();
+        if (!sourcePath) return;
+        await confirmAttachmentImport(
+          runCancellableAttachmentImport((signal) =>
+            importAttachmentFile({
+              contentPath: owner.contentPath,
+              projectPath: owner.projectPath,
+              sourcePath: sourcePath!,
+              copySession,
+              signal,
+              spaceId:
+                owner.projectPath === owner.spacePath ? null : owner.spaceId,
+            }),
+          ),
+          refreshOriginal,
+        );
+        imported = true;
+        await refreshOriginal();
       });
     } catch (error) {
+      if (error instanceof AttachmentImportUnconfirmed) return;
       if (imported) throw error;
-      // The create control shows the refusal with this text.
       throw new Error(attachmentImportRefusalMessage(error), { cause: error });
     }
-  }, [owner, pageSurface, refresh, remote]);
+  }, [owner, pageSurface, refresh, importUnavailableReason]);
 
   return useMemo(
     () =>
@@ -79,11 +117,11 @@ export function useAttachmentsCreate({
         hasDirectCollection: owner.hasDirectCollection,
         onCreatePage: createOwnerPage,
         onImportFile: importOwnerFile,
-        ...(remote
+        ...(importUnavailableReason && !readOnly
           ? {
               importState: {
                 status: "disabled",
-                reason: m.runtime_error_remote_surface_unavailable(),
+                reason: importUnavailableReason,
               },
             }
           : {}),
@@ -96,7 +134,7 @@ export function useAttachmentsCreate({
       importOwnerFile,
       owner.hasDirectCollection,
       readOnly,
-      remote,
+      importUnavailableReason,
     ],
   );
 }

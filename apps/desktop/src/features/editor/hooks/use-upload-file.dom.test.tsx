@@ -2,7 +2,7 @@ import * as bunTest from "bun:test";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 
@@ -26,6 +26,11 @@ const domTest = (isolated ? test : () => undefined) as typeof test;
 
 const toastErrors: string[] = [];
 let importRefusal: unknown = null;
+let input: unknown;
+let result: () => Promise<unknown> = () => Promise.reject(importRefusal);
+let documentPath = "Plan.md";
+let nativeSource: string | null = "/Users/me/photo.png";
+let adopted: string[] = [];
 
 if (isolated) {
   const dom = new JSDOM("<!doctype html><div id='app'></div>", {
@@ -51,20 +56,26 @@ if (isolated) {
   mock.module("sonner", () => ({
     ...realSonner,
     toast: Object.assign(() => undefined, realSonner.toast, {
+      loading: () => 1,
+      dismiss: () => undefined,
       error: (message: string) => {
         toastErrors.push(message);
       },
     }),
   }));
   mock.module("../api/editor-media-api", () => ({
-    importEditorMediaAsset: () => Promise.reject(importRefusal),
-    sourcePathForEditorMediaFile: () => "/Users/me/photo.png",
+    importEditorMediaAsset: (value: unknown) => {
+      input = value;
+      return result();
+    },
+    sourcePathForEditorMediaFile: () => nativeSource,
   }));
   mock.module("./use-resolved-asset-url", () => ({
     useEditorDocumentContext: () => ({
-      documentPath: "Plan.md",
+      documentPath,
       projectPath: "/project",
       sourceSpaceId: null,
+      onDocumentPathChange: (path: string) => adopted.push(path),
     }),
   }));
 }
@@ -122,6 +133,123 @@ domTest(
       ]);
     } finally {
       await act(async () => root.unmount());
+    }
+  },
+);
+
+domTest(
+  "a pasted File imports the original Page but never retargets the later visible Page",
+  async () => {
+    const { useUploadFile } = await import("./use-upload-file");
+    let upload: ((file: File) => Promise<unknown>) | null = null;
+    let settle: (value: unknown) => void = () => undefined;
+    result = () =>
+      new Promise((resolve) => {
+        settle = resolve;
+      });
+    nativeSource = null;
+    documentPath = "Plan.md";
+    adopted = [];
+    function Harness() {
+      const operation = useUploadFile().uploadFile;
+      useLayoutEffect(() => {
+        upload = operation;
+      }, [operation]);
+      return null;
+    }
+    const root = createRoot(document.getElementById("app")!);
+    const file = new File(["synthetic"], "guide.pdf", {
+      type: "application/pdf",
+    });
+    try {
+      await act(async () => root.render(<Harness />));
+      let pending!: Promise<unknown>;
+      await act(async () => {
+        pending = upload!(file);
+      });
+      expect(input).toMatchObject({
+        projectPath: "/project",
+        spaceId: null,
+        contentPath: "Plan.md",
+        file,
+      });
+      documentPath = "Later.md";
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        settle({
+          contentPath: "Plan/README.md",
+          attachmentPath: "Plan/guide.pdf",
+          markdownUrl: "guide.pdf",
+          fileName: "guide.pdf",
+          sizeBytes: 9,
+          mime: "application/pdf",
+        });
+        await pending;
+      });
+      expect(await pending).toBeUndefined();
+      expect(adopted).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      result = () => Promise.reject(importRefusal);
+      nativeSource = "/Users/me/photo.png";
+      documentPath = "Plan.md";
+    }
+  },
+);
+
+domTest(
+  "an unmounted editor never hands off its completed source to a new editor",
+  async () => {
+    const { useUploadFile } = await import("./use-upload-file");
+    let upload: ((file: File) => Promise<unknown>) | null = null;
+    let settle: (value: unknown) => void = () => undefined;
+    let completed = 0;
+    result = () =>
+      new Promise((resolve) => {
+        settle = resolve;
+      });
+    documentPath = "Plan.md";
+    adopted = [];
+    function Harness() {
+      const operation = useUploadFile({
+        onUploadComplete: () => completed++,
+      }).uploadFile;
+      useLayoutEffect(() => {
+        upload = operation;
+      }, [operation]);
+      return null;
+    }
+    const element = document.getElementById("app")!;
+    let root = createRoot(element);
+    try {
+      await act(async () => root.render(<Harness />));
+      let oldResult!: Promise<unknown>;
+      await act(async () => {
+        oldResult = upload!(new File(["pdf"], "guide.pdf"));
+      });
+      await act(async () => root.unmount());
+      documentPath = "Later.md";
+      root = createRoot(element);
+      await act(async () => root.render(<Harness />));
+      const confirmed = {
+        contentPath: "Plan/README.md",
+        attachmentPath: "Plan/guide.pdf",
+        markdownUrl: "guide.pdf",
+        fileName: "guide.pdf",
+        sizeBytes: 3,
+        mime: "application/pdf",
+      };
+      await act(async () => {
+        settle(confirmed);
+        await oldResult;
+      });
+      expect(await oldResult).toBeUndefined();
+      expect(adopted).toEqual([]);
+      expect(completed).toBe(0);
+    } finally {
+      await act(async () => root.unmount());
+      result = () => Promise.reject(importRefusal);
+      documentPath = "Plan.md";
     }
   },
 );

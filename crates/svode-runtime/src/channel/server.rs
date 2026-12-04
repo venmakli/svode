@@ -234,6 +234,12 @@ enum Request {
         params: Parameters,
         key: Option<OperationKey>,
     },
+    Upload {
+        address: RequestAddress,
+        capability: Capability,
+        object: String,
+        bytes: ByteStream,
+    },
     Outcome {
         address: RequestAddress,
         operation: String,
@@ -299,6 +305,10 @@ impl Server<'_> {
                         Ok(ClientMessage::StreamedRequest { id, address, operation, transfer, key }) => {
                             let bytes = link.begin_receive(transfer.stream_id, Some(transfer.length))?;
                             (id, Request::Call { address, operation, params: Parameters::Stream(bytes), key })
+                        }
+                        Ok(ClientMessage::Upload { id, address, capability, object, transfer }) => {
+                            let bytes = link.begin_receive(transfer.stream_id, Some(transfer.length))?;
+                            (id, Request::Upload { address, capability, object, bytes })
                         }
                         Ok(ClientMessage::OperationOutcome { id, address, operation, key }) => (
                             id, Request::Outcome { address, operation, key }
@@ -485,6 +495,29 @@ impl Server<'_> {
                 } else {
                     Ok(Response::Encoded(result.encoded))
                 }
+            }
+            Request::Upload {
+                address,
+                capability,
+                object,
+                bytes,
+            } => {
+                self.registry.admit_capability(self.caller, capability)?;
+                if let Some(lifecycle) = &self.registry.lifecycle {
+                    lifecycle.check_project(&address)?;
+                }
+                let resolved = address
+                    .resolve(address.scope(), self.runtime, self.caller, self.may_serve)
+                    .await?;
+                let provider = self
+                    .registry
+                    .uploads
+                    .as_deref()
+                    .ok_or(RuntimeError::CapabilityUnavailable)?;
+                provider
+                    .receive(self.caller, &resolved, capability, &object, bytes)
+                    .await?;
+                Ok(Response::Acknowledged)
             }
             Request::Outcome {
                 address,

@@ -65,6 +65,10 @@ function AttachmentsOwnerSurface({
   const create = useAttachmentsCreate({
     owner,
     readOnly,
+    importUnavailableReason:
+      remote && !status?.capabilities?.includes("attachment_import")
+        ? m.runtime_error_remote_surface_unavailable()
+        : undefined,
     refresh: source.refresh,
   });
   const presentation = defineCollectionPresentation({

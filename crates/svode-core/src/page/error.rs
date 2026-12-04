@@ -32,6 +32,8 @@ pub enum PageError {
     Db(#[from] sqlx::Error),
     #[error("Storage: {0}")]
     Storage(String),
+    #[error("Attachment import cancelled before publication")]
+    ImportCancelled,
     /// A Git LFS route of a managed import is not ready on this device.
     #[error("Storage: {}", .0.import_message())]
     LfsNotReady(crate::storage::connection::LfsNotReady),

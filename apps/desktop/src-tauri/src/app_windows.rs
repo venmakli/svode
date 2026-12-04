@@ -556,6 +556,7 @@ pub fn bind_window_project(
     if let WindowBinding::Bound { previous } = &binding {
         app.state::<svode_runtime::content_source::ContentSourceState>()
             .revoke_consumer(window_label);
+        crate::attachments::managed_import::release_consumer(app, window_label);
         if let Some(previous) = previous {
             app.state::<svode_runtime::terminal::TerminalManager>()
                 .detach_client(window_label);
@@ -610,6 +611,7 @@ pub(crate) fn release_saved_binding(app: &AppHandle, project_id: &str) {
         if let Some(label) = consumer {
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
+            crate::attachments::managed_import::release_consumer(app, &label);
         }
         emit_project_windows_changed(app);
         remember_last_view(app);
@@ -624,6 +626,7 @@ pub fn release_project_window(app: &AppHandle, project_id: &str) {
         if let Some(label) = consumer {
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
+            crate::attachments::managed_import::release_consumer(app, &label);
         }
         if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
             routes.release_project(project_id);
@@ -692,6 +695,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             active_state.remove_window(&label);
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
+            crate::attachments::managed_import::release_consumer(app, &label);
             crate::agent_runtime::release_webview(app, &label);
             crate::speech::commands::release_webview(app, &label);
             crate::git::delivery::service(app).release_client(&label);

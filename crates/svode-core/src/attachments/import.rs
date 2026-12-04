@@ -153,6 +153,10 @@ impl ManagedImportPlan {
     pub fn affected_paths(&self) -> &[PathBuf] {
         &self.affected_paths
     }
+
+    pub fn requires_conversion(&self) -> bool {
+        self.requires_conversion
+    }
 }
 
 pub fn inspect_import_source(source_path: &str) -> Result<ManagedImportSourceInfo, PageError> {
@@ -175,20 +179,33 @@ pub fn inspect_import_source(source_path: &str) -> Result<ManagedImportSourceInf
     })
 }
 
-pub async fn plan_managed_import(
+/// The canonical owner of the requested import before any source bytes arrive.
+/// Reused by the plan, so a transfer cannot develop another destination policy.
+#[derive(Debug)]
+pub struct ManagedImportDestination {
+    pub project_path: PathBuf,
+    pub space_path: PathBuf,
+    pub content_path: String,
+    key: crate::index::IndexKey,
+    canonical_content_path: String,
+    owner_path: String,
+    parent_owner_path: String,
+    requires_conversion: bool,
+}
+
+pub async fn resolve_managed_import_destination(
     index: &IndexRuntimeState,
     project_path: &Path,
     space_id: Option<&str>,
     content_path: &str,
-    source_path: &Path,
-    file_name: Option<&str>,
-) -> Result<ManagedImportPlan, PageError> {
+) -> Result<ManagedImportDestination, PageError> {
     let project_path = fs::canonicalize(project_path)?;
     let key = index
         .key_for_project_space_id(&project_path, space_id)
         .await?;
     let space_path = fs::canonicalize(index.dir_for_key(&key).await?)?;
-    if !space_path.starts_with(&project_path) {
+    let registered = crate::page::resolve_space_target(&project_path, space_id)?;
+    if registered.space_path != space_path || !space_path.starts_with(&project_path) {
         return Err(PageError::PathNotAccessible(format!(
             "Space escapes Project boundary: {}",
             space_path.display()
@@ -263,20 +280,44 @@ pub async fn plan_managed_import(
         ensure_no_symlink_components(&space_path, Path::new(&owner_path))?;
     }
 
+    Ok(ManagedImportDestination {
+        project_path,
+        space_path,
+        content_path,
+        key,
+        canonical_content_path,
+        owner_path,
+        parent_owner_path,
+        requires_conversion,
+    })
+}
+
+pub async fn plan_managed_import(
+    index: &IndexRuntimeState,
+    project_path: &Path,
+    space_id: Option<&str>,
+    content_path: &str,
+    source_path: &Path,
+    file_name: Option<&str>,
+) -> Result<ManagedImportPlan, PageError> {
+    let ManagedImportDestination {
+        project_path,
+        space_path,
+        content_path,
+        key,
+        canonical_content_path,
+        owner_path,
+        parent_owner_path,
+        requires_conversion,
+    } = resolve_managed_import_destination(index, project_path, space_id, content_path).await?;
     let source_path = validate_regular_source(source_path)?;
     let source_size = fs::metadata(&source_path)?.len();
-    let requested_file_name = normalize_requested_file_name(file_name.unwrap_or_else(|| {
+    let requested_file_name = validate_import_file_name(file_name.unwrap_or_else(|| {
         source_path
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("file")
     }))?;
-    if classify_binary_path(Path::new(&requested_file_name)).is_none() {
-        return Err(PageError::Storage(format!(
-            "unsupported attachment format: {requested_file_name}"
-        )));
-    }
-
     let scope = resolve_assets_scope_for_key(index, &project_path, key).await?;
     let binary_route =
         policy::evaluate_managed_binary_route(&scope.config, &requested_file_name, source_size)?;
@@ -339,6 +380,20 @@ pub async fn execute_managed_import(
     origin: MutationOrigin,
     plan: ManagedImportPlan,
 ) -> Result<ManagedImportResult, PageError> {
+    execute_managed_import_cancellable(runtime, origin, plan, &|| false, &|| Ok(())).await
+}
+
+/// The accepted operation remains alive until this transaction finishes.
+/// Cancellation before the publication point rolls back even a converted leaf;
+/// cancellation after publication does not abandon routing or index repair.
+pub async fn execute_managed_import_cancellable(
+    runtime: ImportRuntime<'_>,
+    origin: MutationOrigin,
+    plan: ManagedImportPlan,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    confirm_owner: &(dyn Fn() -> Result<(), PageError> + Sync),
+) -> Result<ManagedImportResult, PageError> {
+    check_import_cancelled(cancelled)?;
     debug_assert!(origin != MutationOrigin::Mcp || runtime.commits.is_none());
     let revalidated = plan_managed_import(
         runtime.index,
@@ -349,7 +404,16 @@ pub async fn execute_managed_import(
         Some(&plan.requested_file_name),
     )
     .await?;
+    if plan.space_path != revalidated.space_path
+        || plan.content_path != revalidated.content_path
+        || plan.canonical_content_path != revalidated.canonical_content_path
+    {
+        return Err(PageError::SourceStale {
+            path: plan.content_path,
+        });
+    }
     ensure_mutation_paths_were_authorized(revalidated.affected_paths())?;
+    check_import_cancelled(cancelled)?;
 
     if matches!(
         revalidated.binary_route,
@@ -368,6 +432,7 @@ pub async fn execute_managed_import(
         ready.map_err(PageError::LfsNotReady)?;
     }
 
+    check_import_cancelled(cancelled)?;
     let before = fingerprint_candidates(revalidated.affected_paths());
     let temp_parent = if revalidated.requires_conversion {
         revalidated
@@ -386,6 +451,8 @@ pub async fn execute_managed_import(
             PageError::Storage(format!("managed import copy task failed: {error}"))
         })??;
 
+    check_import_cancelled(cancelled)?;
+    confirm_owner()?;
     // Every step from the first write on runs under one snapshot of the
     // authorized plan; a leaf Page relocates into its folder.
     let space = revalidated.space_path.to_string_lossy().into_owned();
@@ -408,12 +475,17 @@ pub async fn execute_managed_import(
             )
         }),
     )?;
+    // Nothing has been mutated yet. A replacement discovered after the
+    // snapshot is not ours to roll back.
+    check_import_cancelled(cancelled)?;
+    confirm_owner()?;
     let held = runtime.commits.map(HeldCommits::new);
     let steps = StructureRuntime {
         commits: held.as_ref().map(|held| held as &dyn StructuralCommitSink),
         ..runtime.structure()
     };
     let mutation = async {
+        check_import_cancelled(cancelled)?;
         if revalidated.requires_conversion {
             if let Err(error) = structure::convert_to_folder(
                 &space,
@@ -439,8 +511,32 @@ pub async fn execute_managed_import(
             crate::page::write::checkpoint("import_convert")?;
         }
 
+        // Re-prove the exact canonical destination immediately before the
+        // publication link. The core owns the legitimate leaf relocation;
+        // an unrelated alias/replacement is not another destination.
+        if revalidated.requires_conversion {
+            let converted = resolve_managed_import_destination(
+                runtime.index,
+                &revalidated.project_path,
+                revalidated.space_id.as_deref(),
+                &revalidated.canonical_content_path,
+            )
+            .await?;
+            if converted.space_path != revalidated.space_path
+                || converted.content_path != revalidated.canonical_content_path
+                || converted.owner_path != revalidated.owner_path
+                || converted.requires_conversion
+            {
+                return Err(PageError::SourceStale {
+                    path: revalidated.canonical_content_path.clone(),
+                });
+            }
+        } else {
+            confirm_owner()?;
+        }
+        check_import_cancelled(cancelled)?;
         let (attachment_abs, file_name) =
-            publish_staged_copy(&temp_path, &owner_abs, &revalidated.requested_file_name)?;
+            publish_staged_copy(&temp_path.0, &owner_abs, &revalidated.requested_file_name)?;
         snapshot.track_created(attachment_abs.clone());
         #[cfg(test)]
         crate::page::write::checkpoint("import_publish")?;
@@ -527,9 +623,6 @@ pub async fn execute_managed_import(
     }
     .await;
 
-    if temp_path.exists() {
-        let _ = fs::remove_file(&temp_path);
-    }
     match mutation {
         Ok(result) => {
             if let Some(held) = held {
@@ -599,14 +692,27 @@ fn validate_regular_source(path: &Path) -> Result<PathBuf, PageError> {
     fs::canonicalize(path).map_err(PageError::Io)
 }
 
-fn normalize_requested_file_name(value: &str) -> Result<String, PageError> {
+pub fn validate_import_file_name(value: &str) -> Result<String, PageError> {
     let candidate = value.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     if candidate.is_empty() || matches!(candidate, "." | "..") {
         return Err(PageError::PathNotAccessible(
             "attachment file name is invalid".to_string(),
         ));
     }
+    if classify_binary_path(Path::new(candidate)).is_none() {
+        return Err(PageError::Storage(format!(
+            "unsupported attachment format: {candidate}"
+        )));
+    }
     Ok(candidate.to_string())
+}
+
+fn check_import_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), PageError> {
+    if cancelled() {
+        Err(PageError::ImportCancelled)
+    } else {
+        Ok(())
+    }
 }
 
 fn ensure_no_symlink_components(root: &Path, relative: &Path) -> Result<(), PageError> {
@@ -628,7 +734,14 @@ fn ensure_no_symlink_components(root: &Path, relative: &Path) -> Result<(), Page
     Ok(())
 }
 
-fn staged_copy(source: &Path, parent: &Path) -> Result<PathBuf, PageError> {
+struct StagedCopy(PathBuf);
+impl Drop for StagedCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn staged_copy(source: &Path, parent: &Path) -> Result<StagedCopy, PageError> {
     if !parent.is_dir() {
         return Err(PageError::PathNotAccessible(parent.display().to_string()));
     }
@@ -651,7 +764,7 @@ fn staged_copy(source: &Path, parent: &Path) -> Result<PathBuf, PageError> {
         let _ = fs::remove_file(&temp);
         return Err(PageError::Io(error));
     }
-    Ok(temp)
+    Ok(StagedCopy(temp))
 }
 
 fn publish_staged_copy(

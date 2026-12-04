@@ -43,6 +43,19 @@ pub trait ChannelStreamProvider: Sync {
     ) -> Pin<Box<dyn Future<Output = Result<StreamSource, RuntimeError>> + Send + 'a>>;
 }
 
+/// Purpose-scoped receiver on the authenticated placement. It validates an
+/// already issued upload object before consuming (and granting) byte credit.
+pub trait ChannelUploadProvider: Sync {
+    fn receive<'a>(
+        &'a self,
+        caller: &'a Connection,
+        target: &'a ResolvedAddress,
+        capability: Capability,
+        object: &'a str,
+        bytes: ByteStream,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'a>>;
+}
+
 pub struct StreamSource {
     pub(super) length: Option<u64>,
     pub(super) reader: Pin<Box<dyn AsyncRead + Send>>,

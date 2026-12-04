@@ -140,7 +140,11 @@ fn materialized_drop_root(app: &tauri::AppHandle) -> Result<PathBuf, AppError> {
         })
 }
 
-fn materialize_drop_bytes(root: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf, AppError> {
+pub(crate) fn materialize_drop_bytes(
+    root: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, AppError> {
     validate_materialized_drop_size(bytes.len() as u64)?;
     let path = unique_drop_path(root, file_name)?;
     fs::write(&path, bytes)?;

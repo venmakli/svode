@@ -78,6 +78,8 @@ pub fn run() {
         .manage(actors::ActorCatalogState::new())
         .manage(media::MediaSourceState::new())
         .manage(svode_runtime::content_source::ContentSourceState::default())
+        .manage(svode_runtime::attachment_import::AttachmentImports::default())
+        .manage(attachments::managed_import::DeviceImportAttempts::default())
         .register_asynchronous_uri_scheme_protocol(
             "svode-content",
             |context, request, responder| {
@@ -114,6 +116,10 @@ pub fn run() {
                 webview
                     .state::<svode_runtime::content_source::ContentSourceState>()
                     .revoke_consumer(webview.label());
+                attachments::managed_import::release_consumer(
+                    webview.app_handle(),
+                    webview.label(),
+                );
                 if let Some(routes) = webview.try_state::<runtime::remote::RemoteRoutes>()
                     && let Some(route) = routes.window(webview.window().label())
                 {
@@ -230,7 +236,7 @@ pub fn run() {
             ssh::inspection::ssh_inspect_answer,
             ssh::inspection::ssh_inspect_cancel,
             attachments::commands::attachments_inspect_import_source,
-            attachments::commands::attachments_import_file,
+            attachments::managed_import::attachments_import_virtual_file,
             apps::commands::app_source_revoke,
             apps::commands::app_open_owner_directory,
             apps::commands::app_open_browser,

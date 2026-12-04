@@ -27,7 +27,8 @@ export interface MediaAdapter {
   filesToFileList: (files: File[]) => FileList;
   getErrorMessage: (error: unknown) => string;
   openUrl: (url: string) => Promise<void>;
-  pickFiles: (kind: MediaKind) => Promise<File[]>;
+  /** A picker continuation may have outlived the initiating node or view. */
+  pickFiles: (kind: MediaKind, stillCurrent?: () => boolean) => Promise<File[]>;
   useResolvedUrl: (url: string | undefined) => string | undefined;
   useUploadFile: (props?: UseMediaUploadProps) => MediaUploadState;
 }

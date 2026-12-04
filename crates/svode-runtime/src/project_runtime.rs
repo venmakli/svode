@@ -114,6 +114,18 @@ impl ProjectRuntime {
             .unwrap_or_else(|| project.to_path_buf())
     }
 
+    /// An accepted embedded mutation must finish or roll back before closing
+    /// its project's index/claim. The same lifecycle gate is already used by
+    /// project open/close; standalone admissions have their WorkLease.
+    pub async fn guard_open_project_mutation(
+        &self,
+        project: &Path,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let project = self.app_project_key(project);
+        let guard = self.lifecycle_gate(&project).lock_owned().await;
+        self.index.is_project_open(&project).await.then_some(guard)
+    }
+
     pub async fn app_project_open(&self, project: &Path) -> bool {
         self.index
             .is_project_open(&self.app_project_key(project))

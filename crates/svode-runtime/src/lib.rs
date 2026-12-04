@@ -9,6 +9,7 @@ pub mod agent_sessions;
 pub mod app_manifest;
 pub mod app_process;
 pub mod apps;
+pub mod attachment_import;
 pub mod attachments;
 pub mod channel;
 pub mod collections;
@@ -138,6 +139,7 @@ pub enum Capability {
     AppManifest,
     Attachments,
     ContentSource,
+    AttachmentImport,
     DeviceAgents,
     AgentContext,
     Actors,
@@ -290,6 +292,7 @@ register_operations! {
     app_process: [AppProcessOperations],
     app_manifest: [AppManifestOperations],
     attachments: [AttachmentOperations],
+    attachment_import: [AttachmentImportOperations],
     content_source: [ContentSourceOperations],
     device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],
     agent_context: [AgentContextOperations],

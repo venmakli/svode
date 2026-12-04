@@ -344,6 +344,39 @@ impl ChannelClient {
         )
     }
 
+    /// Deliver native bytes with receiver-granted credit. The object was
+    /// prepared on this connection; the receive operation is not publication.
+    pub async fn upload_bytes(
+        &self,
+        address: RequestAddress,
+        capability: Capability,
+        object: String,
+        reader: impl AsyncRead + Unpin,
+        length: u64,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<(), ChannelError> {
+        let mut request = self.request()?;
+        let transfer = self
+            .link
+            .offer(|transfer| {
+                require_control(control_frame(&ClientMessage::Upload {
+                    id: request.id,
+                    address,
+                    capability,
+                    object,
+                    transfer: transfer.byte_transfer(length),
+                })?)
+            })
+            .await?;
+        request.sent = true;
+        value(
+            request
+                .wait(transfer.transmit(reader, Some(length)), cancel)
+                .await?,
+        )?;
+        Ok(())
+    }
+
     /// Wait for registration before dispatching a read for the initial snapshot.
     pub async fn set_signal_interest(
         &self,

@@ -100,26 +100,80 @@ async function invokeRuntimeCall<T>(
   );
 }
 
+/** The source is a device file path or bounded virtual File bytes, never
+ * a parameter of a host runtime mutation. */
+export function captureManagedImportCopy(
+  projectPath: string,
+): number | undefined {
+  return isRemoteCopyKey(projectPath) ? getActiveCopySession() : undefined;
+}
+
+export function invokeManagedAttachment<T>(
+  params: Record<string, unknown>,
+  virtualBytes: Uint8Array | undefined,
+  copySession: number | undefined,
+  signal?: AbortSignal,
+): Promise<T> {
+  const operationId = crypto.randomUUID();
+  const request = {
+    type: "managed_attachment_import",
+    params: { ...params, operationId },
+  };
+  const send = virtualBytes
+    ? () =>
+        invokeCommand<T>("attachments_import_virtual_file", virtualBytes, {
+          headers: {
+            "x-svode-import-metadata": encodeURIComponent(
+              JSON.stringify({
+                ...params,
+                operationId,
+                copySession,
+              }),
+            ),
+          },
+        })
+    : undefined;
+  if (signal?.aborted)
+    return Promise.reject({ kind: "attachment_import_cancelled" });
+  const cancel = () => {
+    void invokeRuntimeRequest({
+      type: "cancel_attachment_import",
+      projectPath: params.projectPath,
+      operationId,
+    }).catch(() => undefined);
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+  return invokeRuntimeRequest<T>(request, {}, copySession, send).finally(() =>
+    signal?.removeEventListener("abort", cancel),
+  );
+}
+
 async function invokeRuntimeRequest<T>(
   request: Record<string, unknown>,
   transport: Record<string, unknown> = {},
   copySession?: number,
+  send?: () => Promise<T>,
 ): Promise<T> {
   if (!isCurrentCopySession(copySession)) {
     throw new RuntimeCopySupersededError(m.runtime_error_restarted());
   }
+  // An accepted import has an original owner independent of the current
+  // renderer selection. Its caller handles the scoped UI handoff.
+  const preserveImportOutcome = request.type === "managed_attachment_import";
   try {
-    const result = await invokeCommand<T>("runtime_request", {
-      request,
-      ...transport,
-      ...(copySession === undefined ? {} : { copySession }),
-    });
-    if (!isCurrentCopySession(copySession)) {
+    const result = await (send
+      ? send()
+      : invokeCommand<T>("runtime_request", {
+          request,
+          ...transport,
+          ...(copySession === undefined ? {} : { copySession }),
+        }));
+    if (!preserveImportOutcome && !isCurrentCopySession(copySession)) {
       throw new RuntimeCopySupersededError(m.runtime_error_restarted());
     }
     return result;
   } catch (error) {
-    if (!isCurrentCopySession(copySession)) {
+    if (!preserveImportOutcome && !isCurrentCopySession(copySession)) {
       throw new RuntimeCopySupersededError(m.runtime_error_restarted());
     }
     if (error && typeof error === "object" && "class" in error) {
@@ -146,6 +200,22 @@ async function invokeRuntimeRequest<T>(
             throw new RuntimeOutcomeUnknownError(
               m.runtime_error_outcome_unknown(),
               { cause: error },
+            );
+          }
+          if ("key" in error && request.type === "managed_attachment_import") {
+            const params = request.params as { projectPath: string };
+            throw new RuntimeCreationNeedsCheck(
+              () =>
+                invokeRuntimeRequest(
+                  {
+                    type: "check_attachment_import",
+                    projectPath: params.projectPath,
+                    key: error.key,
+                  },
+                  {},
+                  undefined,
+                ),
+              error,
             );
           }
           if ("key" in error && typeof request.operation === "string") {
@@ -202,6 +272,24 @@ async function invokeRuntimeRequest<T>(
             { cause: error },
           );
       }
+    }
+    if (
+      preserveImportOutcome &&
+      !(error && typeof error === "object" && "class" in error)
+    ) {
+      const params = request.params as {
+        projectPath: string;
+        operationId: string;
+      };
+      throw new RuntimeCreationNeedsCheck(
+        () =>
+          invokeRuntimeRequest({
+            type: "check_attachment_import",
+            projectPath: params.projectPath,
+            operationId: params.operationId,
+          }),
+        error,
+      );
     }
     throw error;
   }

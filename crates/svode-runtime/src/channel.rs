@@ -28,15 +28,15 @@ use crate::{Address, Connection, RuntimeError, Scope};
 pub use crate::outcomes::{OperationKey, OperationOutcome};
 pub use client::ChannelClient;
 pub use events::SignalNotification;
-pub use flow::{ByteConfirmation, ByteStream, StreamEnd};
+pub use flow::{ByteConfirmation, ByteStream, StreamEnd, TransferLifetime};
 use flow::{Link, Writer};
 use messages::ServerMessage;
 pub use messages::{ClientClass, ClientHello, Generations, Rejection, RequestAddress, ServerHello};
 #[cfg(test)]
 use messages::{ClientMessage, Reply};
 pub use positioned::{
-    ChannelStreamProvider, PositionedItem, PositionedStream, ResumePosition, StreamQuery,
-    StreamSource,
+    ChannelStreamProvider, ChannelUploadProvider, PositionedItem, PositionedStream, ResumePosition,
+    StreamQuery, StreamSource,
 };
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
 

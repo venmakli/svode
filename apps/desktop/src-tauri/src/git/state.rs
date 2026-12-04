@@ -32,10 +32,6 @@ impl GitState {
     pub(crate) async fn get_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
         self.0.get_lock(path).await
     }
-
-    pub(crate) fn repository(&self) -> &svode_core::git::state::GitRepositoryState {
-        self.0.repository()
-    }
 }
 
 impl Default for GitState {

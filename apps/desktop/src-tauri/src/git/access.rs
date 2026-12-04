@@ -196,20 +196,6 @@ pub(crate) fn access_store_path(app: &AppHandle) -> Result<PathBuf, AppError> {
     Ok(config_dir.join(svode_core::git::access::ACCESS_STORE_FILE))
 }
 
-pub async fn scope_authorized_mutation_paths<F, T, E>(
-    paths: Vec<PathBuf>,
-    future: F,
-) -> Result<T, E>
-where
-    F: std::future::Future<Output = Result<T, E>>,
-    E: From<AppError>,
-{
-    svode_core::git::access::scope_authorized_mutation_paths(paths, future, |error| {
-        E::from(AppError::from(error))
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

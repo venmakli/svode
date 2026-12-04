@@ -47,6 +47,8 @@ pub struct ChannelRegistry {
     pub(crate) git_runtime: Option<std::sync::Arc<svode_core::git::state::GitRuntime>>,
     pub(crate) streams:
         Option<std::sync::Arc<dyn crate::channel::ChannelStreamProvider + Send + Sync>>,
+    pub(crate) uploads:
+        Option<std::sync::Arc<dyn crate::channel::ChannelUploadProvider + Send + Sync>>,
 }
 
 impl ChannelRegistry {
@@ -56,6 +58,7 @@ impl ChannelRegistry {
             lifecycle: None,
             git_runtime: None,
             streams: None,
+            uploads: None,
         };
         for group in groups {
             registry.push(group);
@@ -103,6 +106,15 @@ impl ChannelRegistry {
     ) -> Self {
         assert!(self.streams.is_none(), "one connection stream owner");
         self.streams = Some(owner);
+        self
+    }
+
+    pub fn with_uploads(
+        mut self,
+        owner: std::sync::Arc<impl crate::channel::ChannelUploadProvider + Send + 'static>,
+    ) -> Self {
+        assert!(self.uploads.is_none(), "one connection upload owner");
+        self.uploads = Some(owner);
         self
     }
 

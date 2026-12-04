@@ -4,7 +4,15 @@ import {
   listenSpaceSynced,
 } from "@/platform/space/space-events-api";
 import type { UnlistenFn } from "@/platform/native/events";
-import { invokeRuntime } from "@/platform/runtime/client";
+import {
+  captureManagedImportCopy,
+  invokeManagedAttachment,
+  invokeRuntime,
+} from "@/platform/runtime/client";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { readProjectConnection } from "@/platform/runtime/connection";
+import * as m from "@/paraglide/messages.js";
+import { MAX_MATERIALIZED_DROP_BYTES } from "@/platform/native/file-drop";
 import {
   listenScopedSignal,
   spaceWatchReady,
@@ -108,16 +116,60 @@ export function inspectManagedImportSource(
   );
 }
 
-export function importManagedAttachment(input: {
+type ManagedImportDestination = {
   projectPath: string;
   spaceId: string | null;
   contentPath: string;
-  sourcePath: string;
-  fileName?: string | null;
-}): Promise<ManagedImportResultDto> {
-  return invokeCommand<ManagedImportResultDto>("attachments_import_file", {
-    ...input,
-  });
+  /** Captured before the picker or virtual-file intake opens. */
+  copySession?: number;
+  signal?: AbortSignal;
+};
+export { captureManagedImportCopy };
+export type ManagedImportInput = ManagedImportDestination &
+  (
+    | { sourcePath: string; fileName?: string | null; file?: never }
+    | { file: File; sourcePath?: never; fileName?: never }
+  );
+
+export async function requireManagedImportCapability(
+  projectPath: string,
+): Promise<void> {
+  if (!isRemoteCopyKey(projectPath)) return;
+  const status = await readProjectConnection(projectPath);
+  if (
+    !status ||
+    !["connected", "restarted"].includes(status.phase) ||
+    !status.capabilities?.includes("attachment_import")
+  ) {
+    throw new Error(m.runtime_error_remote_surface_unavailable());
+  }
+}
+
+export async function importManagedAttachment(
+  input: ManagedImportInput,
+): Promise<ManagedImportResultDto> {
+  const { copySession, signal, ...request } = input;
+  await requireManagedImportCapability(request.projectPath);
+  if (request.file) {
+    const { file, ...destination } = request;
+    if (file.size > MAX_MATERIALIZED_DROP_BYTES)
+      throw new Error("Dropped virtual files exceed the 100 MiB limit");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.byteLength > MAX_MATERIALIZED_DROP_BYTES)
+      throw new Error("Dropped virtual files exceed the 100 MiB limit");
+    return await invokeManagedAttachment<ManagedImportResultDto>(
+      { ...destination, fileName: file.name },
+      bytes,
+      copySession,
+      signal,
+    );
+  }
+  return await invokeManagedAttachment<ManagedImportResultDto>(
+    { ...request },
+    undefined,
+    copySession,
+    signal,
+  );
 }
 
 export async function listenAttachmentsInvalidated(

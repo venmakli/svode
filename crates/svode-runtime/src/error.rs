@@ -464,6 +464,9 @@ impl From<svode_core::page::PageError> for AppError {
             PageError::Index(message) => Self::Index(message),
             PageError::Db(error) => Self::Db(error),
             PageError::Storage(message) => Self::Storage(message),
+            PageError::ImportCancelled => {
+                Self::General("Attachment import cancelled before publication".into())
+            }
             PageError::LfsNotReady(reason) => Self::LfsNotReady(reason),
             PageError::DocumentNameConflict(conflict) => Self::DocumentNameConflict(conflict),
             PageError::Recovery { cause, paths } => Self::PageWriteRecovery { cause, paths },

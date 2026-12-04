@@ -42,6 +42,7 @@ mod client;
 pub(crate) mod copy;
 mod git_projection;
 mod git_transfers;
+mod import;
 mod navigation_projection;
 mod signals;
 pub(crate) mod status;

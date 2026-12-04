@@ -272,11 +272,11 @@ fn staged_publish_is_complete_and_allocates_collision() {
     fs::write(owner.join("photo.png"), b"existing").unwrap();
 
     let staged = super::staged_copy(&source, temp.path()).unwrap();
-    let (published, name) = super::publish_staged_copy(&staged, &owner, "photo.png").unwrap();
+    let (published, name) = super::publish_staged_copy(&staged.0, &owner, "photo.png").unwrap();
 
     assert_eq!(name, "photo-1.png");
     assert_eq!(fs::read(published).unwrap(), b"complete-image");
-    assert!(!staged.exists());
+    assert!(!staged.0.exists());
 }
 
 #[test]
@@ -294,11 +294,11 @@ fn canonical_leaf_handoff_keeps_parent_and_readme_shape() {
 #[test]
 fn requested_name_is_reprojected_from_a_basename() {
     assert_eq!(
-        super::normalize_requested_file_name("../../Quarterly Report.PDF").unwrap(),
+        super::validate_import_file_name("../../Quarterly Report.PDF").unwrap(),
         "Quarterly Report.PDF"
     );
-    assert!(super::normalize_requested_file_name("..").is_err());
-    assert!(super::normalize_requested_file_name("/").is_err());
+    assert!(super::validate_import_file_name("..").is_err());
+    assert!(super::validate_import_file_name("/").is_err());
 }
 
 /// Records how many structural history registrations reached it.
@@ -818,4 +818,79 @@ async fn a_threshold_import_of_a_name_with_spaces_commits_an_lfs_pointer() {
         pointer.starts_with("version https://git-lfs.github.com/spec/v1"),
         "{pointer}"
     );
+}
+
+#[tokio::test]
+async fn cancellation_rolls_back_conversion_but_cannot_abandon_published_attachment() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    for (checkpoint, published) in [("import_convert", false), ("import_publish", true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        leaf_import_project(&project);
+        let project = fs::canonicalize(project).unwrap();
+        let source = temp.path().join("photo.png");
+        fs::write(&source, b"image").unwrap();
+        let index = IndexRuntimeState::default();
+        index
+            .backlinks_for_space_dir(&project)
+            .await
+            .build(&project)
+            .unwrap();
+        let repository = GitRepositoryState::new();
+        let sink = CountingSink::default();
+        let cli = GitCli::detect().ok();
+        let import = ImportRuntime {
+            cli: cli.as_ref(),
+            commits: Some(&sink),
+            ..runtime(&index, &repository)
+        };
+        let plan = plan_managed_import(&index, &project, None, "Area/Tasks/Item.md", &source, None)
+            .await
+            .unwrap();
+        let before = project_sources(&project);
+        let flag = Arc::new(AtomicBool::new(false));
+        let effect = flag.clone();
+        crate::page::write::inject_effect(
+            checkpoint,
+            Box::new(move || {
+                effect.store(true, Ordering::SeqCst);
+            }),
+        );
+        let result = super::execute_managed_import_cancellable(
+            import,
+            MutationOrigin::Desktop,
+            plan,
+            &|| flag.load(Ordering::SeqCst),
+            &|| Ok(()),
+        )
+        .await;
+        assert!(flag.load(Ordering::SeqCst));
+        if published {
+            let result = result.unwrap();
+            assert_eq!(result.content_path, "Area/Tasks/Item/README.md");
+            assert_eq!(
+                fs::read(project.join(result.attachment_path)).unwrap(),
+                b"image"
+            );
+            assert!(*sink.0.lock().unwrap() > 0);
+        } else {
+            assert!(
+                matches!(result, Err(crate::page::PageError::ImportCancelled)),
+                "{result:?}"
+            );
+            assert_eq!(project_sources(&project), before);
+            assert_eq!(*sink.0.lock().unwrap(), 0);
+            let links = index.backlinks_for_space_dir(&project).await;
+            assert!(
+                links
+                    .get_backlinks("Area/Tasks/Item.md")
+                    .iter()
+                    .any(|link| link.source_path == "Link.md")
+            );
+            assert!(links.get_backlinks("Area/Tasks/Item/README.md").is_empty());
+        }
+    }
 }

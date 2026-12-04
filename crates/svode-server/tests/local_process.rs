@@ -4868,3 +4868,169 @@ exit 1
         process.kill().await.unwrap();
     }).await.expect("Git root/child remote process fixture");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_import_upload_is_scoped_staged_cancellable_and_keyed() {
+    use svode_runtime::channel::OperationOutcome;
+    use tokio::io::AsyncWriteExt;
+    timeout(Duration::from_secs(65),async {
+        let home=Installation::isolated();
+        let fixture=tempfile::tempdir().unwrap();
+        let project=fixture.path().join("project");
+        let other=fixture.path().join("other");
+        let child=make_project(&project,"Import fixture",Some("notes")).unwrap();
+        make_project(&other,"Other",None);
+        let notes=project.join("notes");
+        let leaf=notes.join("Leaf.md");
+        let original="---\ntitle: Leaf\n---\nOriginal text\n";
+        fs::write(&leaf,original).unwrap();
+        let config_path=project.join(".svode/config.json");
+        let mut config:Value=serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["assets"]=json!({"strategy":"in-git"});
+        fs::write(&config_path,serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let git=|args:&[&str]| {
+            let result=Command::new("git").arg("-C").arg(&project).args(args).output().unwrap();
+            assert!(result.status.success(),"{args:?}: {result:?}");
+        };
+        git(&["config","user.name","Import fixture"]);
+        git(&["config","user.email","import@example.test"]);
+        git(&["add","."]);git(&["commit","-qm","baseline"]);
+        let staged=fixture.path().join("private-staging");
+        fs::create_dir_all(&staged).unwrap();
+        let host=RuntimeHost::open(home.config()).unwrap();
+        let address=register(&home,&project,"import",&host);
+        let denied=register(&home,&other,"other",&host);
+        let target=project_scope(&address);
+        let mut server=home.command(&[&project,&other]).env("TMPDIR",&staged).stdout(Stdio::null()).spawn().unwrap();
+        let first=connect(&home,&mut server).await;
+        let second=connect(&home,&mut server).await;
+        assert!(first.hello().capabilities.contains(&Capability::AttachmentImport));
+        let prepare=|name:&str,len:u64,path:&str|json!({"spaceId":child,"contentPath":path,"fileName":name,"sizeBytes":len});
+        let publish=|token:&str,path:&str|object(json!({"spaceId":child,"contentPath":path,"uploadToken":token}));
+        let staged_dirs=||fs::read_dir(&staged).unwrap().filter_map(Result::ok).filter(|e|e.file_name().to_string_lossy().starts_with("svode-managed-import-")).count();
+        // A token belongs to a single authenticated connection and exact Project.
+        let cancelled=call(&first,target.clone(),"attachments_import_prepare",prepare("guide.pdf",1024*1024,"Leaf.md")).await;
+        let token=cancelled["uploadToken"].as_str().unwrap();
+        assert!(second.upload_bytes(target.clone(),Capability::AttachmentImport,token.into(),std::io::Cursor::new(vec![0;4]),4,std::future::pending()).await.is_err());
+        assert!(first.upload_bytes(project_scope(&denied),Capability::AttachmentImport,token.into(),std::io::Cursor::new(vec![0;4]),4,std::future::pending()).await.is_err());
+        let (mut feed,reader)=tokio::io::duplex(4096);
+        let (cancel,stop)=tokio::sync::oneshot::channel();
+        let upload=first.upload_bytes(target.clone(),Capability::AttachmentImport,token.into(),reader,1024*1024,async{let _=stop.await;});
+        let (result,())=tokio::join!(upload,async {
+            feed.write_all(b"%PDF partial").await.unwrap();
+            timeout(Duration::from_secs(4),async{while staged_dirs()==0 {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+            cancel.send(()).unwrap();
+        });
+        assert!(result.is_err());
+        assert!(first.call_keyed(target.clone(),"attachments_import_file",publish(token,"Leaf.md"),first.operation_key()).await.is_err());
+        assert_eq!(fs::read_to_string(&leaf).unwrap(),original);
+        assert!(!notes.join("Leaf").exists());
+        timeout(Duration::from_secs(4),async{while staged_dirs()!=0 {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+        // Complete bytes alone are not publication, and disconnect retires them.
+        let disconnected=call(&first,target.clone(),"attachments_import_prepare",prepare("guide.pdf",4,"Leaf.md")).await;
+        let token=disconnected["uploadToken"].as_str().unwrap();
+        first.upload_bytes(target.clone(),Capability::AttachmentImport,token.into(),std::io::Cursor::new(b"%PDF"),4,std::future::pending()).await.unwrap();
+        assert_eq!(fs::read_to_string(&leaf).unwrap(),original);
+        first.disconnect();drop(first);
+        timeout(Duration::from_secs(4),async{while staged_dirs()!=0 {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+        assert!(second.call_keyed(target.clone(),"attachments_import_file",publish(token,"Leaf.md"),second.operation_key()).await.is_err());
+        // A source larger than StreamedRequest's JSON limit uses the bounded
+        // byte path and is still absent until its keyed owner transaction.
+        let large=65*1024*1024u64;
+        let ready=call(&second,target.clone(),"attachments_import_prepare",prepare("large.pdf",large,"Leaf.md")).await;
+        let token=ready["uploadToken"].as_str().unwrap();
+        second.upload_bytes(target.clone(),Capability::AttachmentImport,token.into(),tokio::io::repeat(42),large,std::future::pending()).await.unwrap();
+        assert!(leaf.is_file());
+        let key=second.operation_key();
+        let params=publish(token,"Leaf.md");
+        let result=second.call_keyed(target.clone(),"attachments_import_file",params.clone(),key).await.unwrap();
+        assert_eq!(result["contentPath"],"Leaf/README.md");
+        assert_eq!(result["attachmentPath"],"Leaf/large.pdf");
+        assert_eq!(result["sizeBytes"],large);
+        assert_eq!(fs::metadata(notes.join("Leaf/large.pdf")).unwrap().len(),large);
+        assert_eq!(fs::read_to_string(notes.join("Leaf/README.md")).unwrap(),original);
+        assert!(!leaf.exists());
+        assert!(!result.to_string().contains(fixture.path().to_str().unwrap()));
+        assert_eq!(second.call_keyed(target.clone(),"attachments_import_file",params,key).await.unwrap(),result);
+        let reconnected=connect(&home,&mut server).await;
+        assert!(matches!(reconnected.operation_outcome(target.clone(),"attachments_import_file",key).await.unwrap(),OperationOutcome::Completed{value} if value==result));
+        let files=fs::read_dir(notes.join("Leaf")).unwrap().filter_map(Result::ok).filter(|e|e.path().extension().is_some_and(|ext|ext=="pdf")).count();
+        assert_eq!(files,1);
+        let small=b"%PDF synthetic small";
+        let ready=call(&reconnected,target.clone(),"attachments_import_prepare",prepare("guide.pdf",small.len() as u64,"Leaf/README.md")).await;
+        let token=ready["uploadToken"].as_str().unwrap();
+        reconnected.upload_bytes(target.clone(),Capability::AttachmentImport,token.into(),std::io::Cursor::new(small),small.len() as u64,std::future::pending()).await.unwrap();
+        let second_file=reconnected.call_keyed(target.clone(),"attachments_import_file",publish(token,"Leaf/README.md"),reconnected.operation_key()).await.unwrap();
+        assert_eq!(second_file["markdownUrl"],"guide.pdf");
+        let source=call(&reconnected,target.clone(),"content_source_issue",json!({"kind":"document","spaceId":child,"targetPath":second_file["attachmentPath"]})).await;
+        assert_eq!(read_content_bytes(&reconnected,target,source["capabilityToken"].as_str().unwrap()).await.unwrap(),small);
+        assert_eq!(staged_dirs(),0);
+        server.kill().await.unwrap();
+    }).await.expect("bounded managed import integration");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_owner_import_retains_registered_git_author_and_one_outcome() {
+    use svode_core::git::policy::{GitUserPolicy, write_user_policy};
+    use svode_runtime::channel::OperationOutcome;
+    timeout(Duration::from_secs(35),async {
+        let installation=Installation::isolated();
+        let fixture=tempfile::tempdir().unwrap();
+        let project=fixture.path().join("project");
+        make_project(&project,"Owner import",None);
+        let path=project.join(".svode/config.json");
+        let mut config:Value=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["assets"]=json!({"strategy":"in-git"});
+        fs::write(&path,serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        fs::write(project.join("Plan.md"),"---\ntitle: Plan\n---\n").unwrap();
+        let git=|args:&[&str]|{
+            let output=Command::new("git").arg("-C").arg(&project).args(args).output().unwrap();
+            assert!(output.status.success(),"{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["config","user.name","Host fixture"]);git(&["config","user.email","host@example.test"]);
+        svode_core::git::ops::ensure_svode_gitignore(&project).unwrap();
+        write_user_policy(&project,&GitUserPolicy{auto_commit_content:true,auto_commit_system:true,auto_commit_structural:true,auto_sync:false}).unwrap();
+        git(&["add","--all"]);git(&["commit","-qm","baseline"]);
+        let git_config=fs::read(project.join(".git/config")).unwrap();
+        let local:Value=serde_json::from_slice(&fs::read(project.join(".svode/local.json")).unwrap()).unwrap();
+        let host=RuntimeHost::open(installation.config()).unwrap();
+        let address=register(&installation,&project,"remote-import",&host);
+        let scope=project_scope(&address);
+        let mut server=installation.command(&[&project]).stdout(Stdio::null()).spawn().unwrap();
+        let client=connect(&installation,&mut server).await;
+        let machine=client.hello().machine.clone();
+        let devices=["Import first","Import second"].map(|name| DeviceIdentity {
+            id:RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,
+            name:name.into(),
+        });
+        let (first,_bridge)=open_owner_bridge(&installation,&devices[0],Some(&machine),SUPPORTED_GENERATIONS).await;
+        let first=first.unwrap();
+        first.confirm_owner_profile(&ParticipantProfile{name:"Remote importer".into(),email:"remote-import@example.test".into()}).await.unwrap();
+        let (second,_bridge)=open_owner_bridge(&installation,&devices[1],Some(&machine),SUPPORTED_GENERATIONS).await;
+        let second=second.unwrap();
+        let bytes=b"%PDF remote owner fixture";
+        let prepared=call(&first,scope.clone(),"attachments_import_prepare",json!({"spaceId":null,"contentPath":"Plan.md","fileName":"guide.pdf","sizeBytes":bytes.len()})).await;
+        let token=prepared["uploadToken"].as_str().unwrap();
+        assert!(second.upload_bytes(scope.clone(),Capability::AttachmentImport,token.into(),std::io::Cursor::new(bytes),bytes.len() as u64,std::future::pending()).await.is_err());
+        first.upload_bytes(scope.clone(),Capability::AttachmentImport,token.into(),std::io::Cursor::new(bytes),bytes.len() as u64,std::future::pending()).await.unwrap();
+        let key=first.operation_key();
+        let result=first.call_keyed(scope.clone(),"attachments_import_file",object(json!({"spaceId":null,"contentPath":"Plan.md","uploadToken":token})),key).await.unwrap();
+        assert_eq!(result["contentPath"],"Plan/README.md");
+        drop(first);
+        assert!(matches!(second.operation_outcome(scope,"attachments_import_file",key).await.unwrap(),OperationOutcome::Completed{value} if value==result));
+        timeout(Duration::from_secs(12),async{
+            loop {
+                if git(&["status","--porcelain"]).is_empty() && git(&["log","-1","--format=%an|%ae|%cn|%ce"])=="Remote importer|remote-import@example.test|Svode|runtime@svode.invalid"{break;}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("accepted remote import enters its captured author group");
+        assert_eq!(fs::read(project.join("Plan/guide.pdf")).unwrap(),bytes);
+        assert_eq!(fs::read(project.join(".git/config")).unwrap(),git_config);
+        let after:Value=serde_json::from_slice(&fs::read(project.join(".svode/local.json")).unwrap()).unwrap();
+        // Server startup may initialize its private Routines generation;
+        // the caller's accepted import must never rewrite local Git policy.
+        assert_eq!(after["git"],local["git"]);
+        server.kill().await.unwrap();
+    }).await.expect("bounded remote owner import author fixture");
+}

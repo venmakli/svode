@@ -12,6 +12,7 @@ use tauri::Manager;
 #[serde(untagged)]
 pub(crate) enum DesktopRequest {
     Runtime(Request),
+    Import(crate::attachments::managed_import::ManagedImportRequest),
     Window(WindowConnectionRequest),
 }
 
