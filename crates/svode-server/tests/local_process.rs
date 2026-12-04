@@ -4988,7 +4988,9 @@ async fn remote_owner_import_retains_registered_git_author_and_one_outcome() {
         fs::write(&path,serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         fs::write(project.join("Plan.md"),"---\ntitle: Plan\n---\n").unwrap();
         let git=|args:&[&str]|{
-            let output=Command::new("git").arg("-C").arg(&project).args(args).output().unwrap();
+            // Observing status must not acquire Git's optional index refresh lock
+            // while the runtime is closing the accepted version.
+            let output=Command::new("git").env("GIT_OPTIONAL_LOCKS","0").arg("-C").arg(&project).args(args).output().unwrap();
             assert!(output.status.success(),"{args:?}: {output:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
@@ -5023,12 +5025,15 @@ async fn remote_owner_import_retains_registered_git_author_and_one_outcome() {
         assert_eq!(result["contentPath"],"Plan/README.md");
         drop(first);
         assert!(matches!(second.operation_outcome(scope,"attachments_import_file",key).await.unwrap(),OperationOutcome::Completed{value} if value==result));
-        timeout(Duration::from_secs(12),async{
+        if timeout(Duration::from_secs(12),async{
             loop {
                 if git(&["status","--porcelain"]).is_empty() && git(&["log","-1","--format=%an|%ae|%cn|%ce"])=="Remote importer|remote-import@example.test|Svode|runtime@svode.invalid"{break;}
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }).await.expect("accepted remote import enters its captured author group");
+        }).await.is_err() {
+            panic!("accepted remote import enters its captured author group; status: {:?}; last author: {:?}",
+                git(&["status","--porcelain"]),git(&["log","-1","--format=%an|%ae|%cn|%ce"]));
+        }
         assert_eq!(fs::read(project.join("Plan/guide.pdf")).unwrap(),bytes);
         assert_eq!(fs::read(project.join(".git/config")).unwrap(),git_config);
         let after:Value=serde_json::from_slice(&fs::read(project.join(".svode/local.json")).unwrap()).unwrap();
