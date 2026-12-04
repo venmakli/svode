@@ -16,16 +16,16 @@ use crate::index::IndexKey;
 use crate::project_runtime::ProjectRuntimeState;
 use crate::routines::RoutineSchedulerState;
 use crate::runtime::LocalRuntime;
-use crate::space::{config, project, settings, types::*};
+use crate::space::{config, settings, types::*};
 use svode_core::git::autocommit::{AutocommitService, SystemCommitKind};
 use svode_core::git::local_repair;
 use svode_core::project::registry::{self, RegistryEntry};
 use svode_core::project::root as project_create;
 use svode_core::project::scaffold;
-use svode_core::storage::lfs::LfsState;
 use svode_core::system_path;
 use svode_runtime::project_provisioning::{
-    self, ProjectProvisioningOperations, import_existing_submodules_if_possible, root_project_info,
+    self, ProjectProvisioningOperations, import_existing_submodules_if_possible,
+    listed_project_info, read_registered_config, root_project_info,
 };
 use svode_runtime::projects::{
     EnterProjectResult, LocalPath, ProjectOperations, ProjectWindowRequest, SpaceInfo,
@@ -158,47 +158,6 @@ fn app_config_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, AppError> {
 
 // --- Projects ---
 
-/// A project of the list; one whose folder or config is gone stays in the
-/// list as missing or broken, named after its folder. A config that exists
-/// but cannot be read leaves the project ready under its folder name.
-fn listed_project_info(entry: &RegistryEntry) -> SpaceInfo {
-    let path = Path::new(&entry.path);
-    if let Ok((cfg, config_unreadable)) = project::read_registered_config(path) {
-        return root_project_info(
-            entry.id.clone(),
-            path,
-            &cfg,
-            entry.last_opened.clone(),
-            config_unreadable,
-        );
-    }
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| entry.path.clone());
-    SpaceInfo {
-        id: entry.id.clone(),
-        name,
-        icon: String::new(),
-        description: String::new(),
-        path: system_path::user_facing_path(path),
-        relative_path: None,
-        machine_name: None,
-        machine_address: None,
-        has_spaces: false,
-        has_schema: false,
-        has_app: false,
-        last_opened: entry.last_opened.clone(),
-        status: if path.is_dir() {
-            SpaceStatus::Broken
-        } else {
-            SpaceStatus::Missing
-        },
-        lfs_state: LfsState::NotApplicable,
-        config_unreadable: None,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn enter_project(
     app: &AppHandle,
@@ -250,7 +209,7 @@ async fn enter_project(
             }
             if opening_claim.is_some() {
                 // Check the source before preparing the embedded project.
-                project::read_registered_config(&project_path)?;
+                read_registered_config(&project_path)?;
                 prepare_project(app, git_state, autocommit, &project_path).await?;
             }
             if app.get_webview_window(window_label).is_none() {
@@ -307,7 +266,7 @@ async fn enter_project(
 
     let (cfg, config_unreadable) = match incoming_config {
         Some(config) => config,
-        None => project::read_registered_config(&project_path)?,
+        None => read_registered_config(&project_path)?,
     };
     let id = sp_ref.id;
     let project = root_project_info(
@@ -361,7 +320,7 @@ async fn prepare_project(
     }
 
     // A config that cannot be read leaves the project without a README repair.
-    let (cfg, config_unreadable) = project::read_registered_config(&project_path)?;
+    let (cfg, config_unreadable) = read_registered_config(&project_path)?;
     let readme_created = if repairs_allowed && config_unreadable.is_none() {
         scaffold::ensure_scope_readme(&project_path, &cfg.name)?
     } else {
@@ -704,6 +663,13 @@ impl svode_runtime::project_removal::ProjectRemovalOperations for LocalRuntime<'
         let deleted = project_create::delete(&config_dir, &id, delete_files);
         routine_schedulers.sync(&app);
         deleted?;
+        let address = self.host.local_project_address(id.clone());
+        if let Err(error) = app
+            .state::<crate::ssh::catalog::MachineCatalog>()
+            .remove_project(&address)
+        {
+            tracing::warn!("failed to remove saved copy association: {}", error.message);
+        }
         crate::app_windows::release_project_window(&app, &id);
         refresh_recent_projects_menu(&app);
         Ok(())

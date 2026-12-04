@@ -3258,5 +3258,19 @@
   "settings_profile_unavailable": "Профиль участника недоступен",
   "settings_profile_edit": "Изменить профиль",
   "settings_profile_check": "Проверить профиль",
-  "settings_profile_check_title": "Проверьте текущий профиль перед сохранением"
+  "settings_profile_check_title": "Проверьте текущий профиль перед сохранением",
+  "project_copies_title": "Копии проекта",
+  "project_copies_link": "Связать копию на другой машине",
+  "project_copies_home_default": "При открытии с Home",
+  "project_copies_unlink": "Отвязать копию",
+  "project_copies_choose_machine": "Выберите машину",
+  "project_copies_choose_project": "Выберите зарегистрированный проект",
+  "project_copies_current": "Текущая копия",
+  "project_copies_switch": "Сменить копию проекта",
+  "project_copies_browse": "Выбрать проект на машине",
+  "project_copies_failed": "Не удалось прочитать копии проекта",
+  "project_copies_no_candidates": "Нет других зарегистрированных проектов на этой машине",
+  "project_copies_no_machines": "Нет других настроенных машин",
+  "project_copies_remove_copy": "Удалить эту копию…",
+  "project_copies_changed": "Связанные копии проекта изменились. Выберите копию снова."
 }

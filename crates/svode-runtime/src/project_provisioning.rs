@@ -16,7 +16,8 @@ use svode_core::git::{
 };
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::project::root as project_create;
-use svode_core::space_config::{SpaceConfig, SpaceRef, Unreadable};
+use svode_core::project::{registry::RegistryEntry, scaffold::folder_name};
+use svode_core::space_config::{SpaceConfig, SpaceConfigError, SpaceRef, Unreadable};
 use svode_core::storage::lfs::LfsState;
 use svode_core::system_path;
 
@@ -241,6 +242,59 @@ pub fn import_existing_submodule_spaces(
     }
 
     Ok(imported)
+}
+
+/// The config of a registered project or space. A missing file is an error;
+/// one that cannot be read gives the name of its folder and the reason.
+pub fn read_registered_config(path: &Path) -> Result<(SpaceConfig, Option<Unreadable>), AppError> {
+    match svode_core::space_config::read(path) {
+        Ok(config) => Ok((config, None)),
+        Err(SpaceConfigError::Unreadable(reason)) => {
+            Ok((SpaceConfig::named(&folder_name(path)), Some(reason)))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A project of the list; one whose folder or config is gone stays in the
+/// list as missing or broken, named after its folder. A config that exists
+/// but cannot be read leaves the project ready under its folder name.
+pub fn listed_project_info(entry: &RegistryEntry) -> SpaceInfo {
+    let path = Path::new(&entry.path);
+    if let Ok((cfg, config_unreadable)) = read_registered_config(path) {
+        return root_project_info(
+            entry.id.clone(),
+            path,
+            &cfg,
+            entry.last_opened.clone(),
+            config_unreadable,
+        );
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.path.clone());
+    SpaceInfo {
+        id: entry.id.clone(),
+        name,
+        icon: String::new(),
+        description: String::new(),
+        path: system_path::user_facing_path(path),
+        relative_path: None,
+        machine_name: None,
+        machine_address: None,
+        has_spaces: false,
+        has_schema: false,
+        has_app: false,
+        last_opened: entry.last_opened.clone(),
+        status: if path.is_dir() {
+            SpaceStatus::Broken
+        } else {
+            SpaceStatus::Missing
+        },
+        lfs_state: LfsState::NotApplicable,
+        config_unreadable: None,
+    }
 }
 
 pub fn root_project_info(

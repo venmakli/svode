@@ -16,6 +16,7 @@ import type {
 
 export function MachineProjectSelection({
   step,
+  linkOnly = false,
   onOpenProject,
   onClose,
   draft,
@@ -24,6 +25,7 @@ export function MachineProjectSelection({
   onForget,
 }: {
   step: Extract<SshInspectionEventDto, { kind: "projects" }>;
+  linkOnly?: boolean;
   onOpenProject: (selection: SshProjectSelection) => void;
   onClose: () => void;
   draft?: ProjectProvisionRequest;
@@ -49,14 +51,19 @@ export function MachineProjectSelection({
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (path.trim()) onOpenProject({ kind: "path", path: path.trim() });
+    if (!linkOnly && path.trim())
+      onOpenProject({ kind: "path", path: path.trim() });
   }
 
   return (
     <form onSubmit={submit} className="flex min-h-0 flex-col gap-4">
       <div className="grid min-h-0 gap-3 overflow-y-auto">
         <p className="text-sm">
-          {m.settings_machines_select_project({ machine: step.machine.name })}
+          {linkOnly
+            ? m.project_copies_choose_project()
+            : m.settings_machines_select_project({
+                machine: step.machine.name,
+              })}
         </p>
         {step.projects.length > 0 ? (
           <div className="grid gap-1">
@@ -83,29 +90,30 @@ export function MachineProjectSelection({
             {m.settings_machines_no_projects()}
           </p>
         )}
-        {step.canProvision ? (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setMode("create")}
-            >
-              {m.project_new_title()}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setMode("clone")}
-            >
-              {m.home_clone_title()}
-            </Button>
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            {m.project_machine_provision_unavailable()}
-          </p>
-        )}
-        {!!step.pending?.length && (
+        {!linkOnly &&
+          (step.canProvision ? (
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setMode("create")}
+              >
+                {m.project_new_title()}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setMode("clone")}
+              >
+                {m.home_clone_title()}
+              </Button>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              {m.project_machine_provision_unavailable()}
+            </p>
+          ))}
+        {!linkOnly && !!step.pending?.length && (
           <div className="grid gap-2">
             <p className="text-sm">{m.project_machine_check_previous()}</p>
             {step.pending.map((pending) => (
@@ -136,16 +144,20 @@ export function MachineProjectSelection({
             ))}
           </div>
         )}
-        <Label htmlFor="ssh-project-path">
-          {m.settings_machines_project_path()}
-        </Label>
-        <Input
-          id="ssh-project-path"
-          autoFocus={step.projects.length === 0}
-          value={path}
-          onChange={(event) => setPath(event.target.value)}
-          placeholder="/home/user/project"
-        />
+        {!linkOnly && (
+          <>
+            <Label htmlFor="ssh-project-path">
+              {m.settings_machines_project_path()}
+            </Label>
+            <Input
+              id="ssh-project-path"
+              autoFocus={step.projects.length === 0}
+              value={path}
+              onChange={(event) => setPath(event.target.value)}
+              placeholder="/home/user/project"
+            />
+          </>
+        )}
         {step.notice && (
           <p role="alert" className="text-destructive text-sm wrap-break-word">
             {step.notice}
@@ -156,9 +168,11 @@ export function MachineProjectSelection({
         <Button variant="outline" type="button" onClick={onClose}>
           {m.settings_machines_later()}
         </Button>
-        <Button type="submit" disabled={!path.trim()}>
-          {m.settings_machines_open_project()}
-        </Button>
+        {!linkOnly && (
+          <Button type="submit" disabled={!path.trim()}>
+            {m.settings_machines_open_project()}
+          </Button>
+        )}
       </DialogFooter>
     </form>
   );

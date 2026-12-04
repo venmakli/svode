@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { Server } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,9 +18,11 @@ import { useProjectConnection } from "../hooks/use-project-connection";
 export function ProjectConnectionControl({
   projectPath,
   onOpenMachineSettings,
+  copySelector,
 }: {
   projectPath: string;
   onOpenMachineSettings?: (machineId?: string) => void;
+  copySelector?: (close: () => void) => ReactNode;
 }) {
   const {
     status,
@@ -35,7 +37,9 @@ export function ProjectConnectionControl({
   const trigger = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const [actionError, setActionError] = useState<string | null>(null);
-  if (!status) return null;
+  // A lost or not-yet-read connection must not hide the deliberate switch
+  // to a different linked copy.
+  if (!status) return copySelector ? copySelector(() => {}) : null;
   const { phase } = status;
   const machine = status.machineName ?? m.runtime_connection_remote_machine();
   const state = connectionLabel(phase);
@@ -84,6 +88,7 @@ export function ProjectConnectionControl({
             <PopoverTitle id={titleId}>{machine}</PopoverTitle>
             <PopoverDescription>{reason ?? state}</PopoverDescription>
           </PopoverHeader>
+          {copySelector?.(() => setPopoverOpen(false))}
           {status.diagnostic && (
             <p className="max-h-40 overflow-y-auto whitespace-pre-wrap wrap-break-word text-sm text-muted-foreground">
               {status.diagnostic}

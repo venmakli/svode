@@ -54,6 +54,10 @@ if (process.env.SVODE_GENERAL_ACCESS_DOM !== "1") {
   }));
   const patches: [string, unknown][] = [];
   const spaceState = {
+    rootSpaces: [
+      { ...spaces[0], id: "project", path: "/project", name: "Project" },
+    ],
+    loadRootSpaces: async () => {},
     activeRootPath: "/project",
     activeRootId: "project",
     activeRootName: "Project",
@@ -157,6 +161,8 @@ if (process.env.SVODE_GENERAL_ACCESS_DOM !== "1") {
   mockNativeIpc(
     (command, args) => {
       commands.push(command);
+      if (command === "linked_project_copies")
+        return { localMachineId: "local", groups: [] };
       const { spacePath } = args as { spacePath: string };
       if (command === "get_space_config") return { ...configs[spacePath] };
       if (command === "repository_access_get")

@@ -1,26 +1,5 @@
-use std::path::Path;
-
-use crate::error::AppError;
-use svode_core::project::scaffold::folder_name;
-
-use super::types::{SpaceConfig, Unreadable};
-use svode_core::space_config::SpaceConfigError;
-
-/// The config of a registered project or space. A missing file is an error;
-/// one that cannot be read gives the name of its folder and the reason.
-pub fn read_registered_config(path: &Path) -> Result<(SpaceConfig, Option<Unreadable>), AppError> {
-    match svode_core::space_config::read(path) {
-        Ok(config) => Ok((config, None)),
-        Err(SpaceConfigError::Unreadable(reason)) => {
-            Ok((SpaceConfig::named(&folder_name(path)), Some(reason)))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::read_registered_config;
     use crate::space::types::{SpaceStatus, Unreadable};
     use std::path::Path;
     use svode_core::git::ops::SubmoduleConfig;
@@ -32,6 +11,7 @@ mod tests {
     use svode_runtime::project_details::list_spaces;
     use svode_runtime::project_provisioning::has_schema_capability;
     use svode_runtime::project_provisioning::import_existing_submodule_spaces;
+    use svode_runtime::project_provisioning::read_registered_config;
 
     /// Connect an inline child space the way a registration does.
     fn connect_inline(project: &Path, folder: &str) -> String {

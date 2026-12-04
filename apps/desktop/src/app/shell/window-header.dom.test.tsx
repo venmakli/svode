@@ -41,6 +41,8 @@ if (process.env.SVODE_WINDOW_HEADER_TEST !== "1") {
   }));
   const realSpace = await import("@/features/space");
   const spaceState = {
+    activeRootId: "project",
+    rootSpaces: [],
     activeRootPath: spacePath,
     activeRootName: "Project",
     activeSpaceId: null,
@@ -51,6 +53,11 @@ if (process.env.SVODE_WINDOW_HEADER_TEST !== "1") {
     useSpace: (select: (state: typeof spaceState) => unknown) =>
       select(spaceState),
     selectActiveSpacePath: () => spacePath,
+  }));
+  const realHome = await import("@/features/home");
+  mock.module("@/features/home", () => ({
+    ...realHome,
+    useRootProjectNavigation: () => ({ linkedCopy: null }),
   }));
   const realSpaceShell = await import("@/features/space/app-shell");
   mock.module("@/features/space/app-shell", () => ({
@@ -220,9 +227,8 @@ if (process.env.SVODE_WINDOW_HEADER_TEST !== "1") {
   const { useShellStore } = await import("./model");
   const { WindowHeader } = await import("./window-header");
   const { PublishMainHeader } = await import("./main-header-contribution");
-  const { GraphSurface, SessionDraftSurface, SessionSurface } = await import(
-    "./main-surfaces"
-  );
+  const { GraphSurface, SessionDraftSurface, SessionSurface } =
+    await import("./main-surfaces");
   const { ShellViewContext } = await import("./shell-view");
   const { createDefaultKnowledgeFilters } = realKnowledge;
 

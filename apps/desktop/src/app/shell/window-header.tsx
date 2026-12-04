@@ -21,7 +21,7 @@ import { useTrafficLightInset } from "./hooks/use-fullscreen";
 import { useShellStore } from "./model";
 import { cn } from "@/shared/lib/utils";
 import { GitSyncStatusWidget } from "@/features/git/app-shell";
-import { ProjectConnectionControl } from "@/features/runtime-connection";
+import { ProjectCopyHeader } from "./project-copy-header";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { MainBreadcrumbs } from "@/features/space/app-shell";
 import { ProjectExternalOpenButton } from "@/features/external-open";
@@ -208,15 +208,7 @@ export function WindowHeader() {
         {projectShown && sessionChanges ? (
           <ChangesControl target={sessionChanges} />
         ) : null}
-        {activeRootPath && projectIsRemote && (
-          <ProjectConnectionControl
-            key={activeRootPath}
-            projectPath={activeRootPath}
-            onOpenMachineSettings={(machineId) =>
-              useShellStore.getState().openAppSettings("machines", machineId)
-            }
-          />
-        )}
+        {activeRootPath && <ProjectCopyHeader />}
         {projectShown && repositoryPath ? (
           <GitSyncStatusWidget
             repositoryPath={repositoryPath}

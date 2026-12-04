@@ -22,6 +22,11 @@ import {
 } from "@/components/ui/sidebar";
 import { RootProjectDialogs, useRootProjectWorkflow } from "@/features/home";
 import { useSpace } from "@/features/space";
+import {
+  homeCopyProjects,
+  logicalProjectKey,
+  useProjectCopies,
+} from "@/features/project-copies";
 import { shortcutLabel } from "@/shared/lib/shortcut-description";
 import { cn } from "@/shared/lib/utils";
 import { useShellStore } from "./model";
@@ -37,6 +42,11 @@ interface ProjectSwitcherProps {
 export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
   const { rootSpaces, activeRootId, activeRootName, activeRootIcon } =
     useSpace();
+  const { catalog } = useProjectCopies();
+  const projects = catalog ? homeCopyProjects(rootSpaces, catalog) : [];
+  const activeProjectKey = activeRootId
+    ? logicalProjectKey(catalog, activeRootId)
+    : null;
   const goHome = useGoHome();
   const openContentSurface = useCallback(() => {
     useShellStore.getState().openContentSurface();
@@ -108,18 +118,23 @@ export function ProjectSwitcher({ className }: ProjectSwitcherProps) {
                   <FolderGit2 />
                   {m.home_clone_project()}
                 </DropdownMenuItem>
-                {rootSpaces.length > 0 && <DropdownMenuSeparator />}
-                {rootSpaces.map((project) => (
+                {projects.length > 0 && <DropdownMenuSeparator />}
+                {projects.map((project) => (
                   <DropdownMenuItem
-                    key={project.id}
+                    key={logicalProjectKey(catalog, project.id)}
                     disabled={project.status !== "ready"}
-                    onClick={() => void openProject(project.id)}
+                    onClick={() => {
+                      if (
+                        logicalProjectKey(catalog, project.id) !==
+                        activeProjectKey
+                      )
+                        void openProject(project.id);
+                    }}
                   >
                     <span>{project.icon}</span>
                     <span className="truncate pr-3">{project.name}</span>
-                    {project.id === activeRootId && (
-                      <Check className="ml-auto" />
-                    )}
+                    {logicalProjectKey(catalog, project.id) ===
+                      activeProjectKey && <Check className="ml-auto" />}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuContent>

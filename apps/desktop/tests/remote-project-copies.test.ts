@@ -13,6 +13,7 @@ import {
   setCachedDocumentValue,
   setDocumentBaseline,
 } from "../src/features/editor/model/plate-document-cache";
+import { getRootOpeningEpoch } from "../src/features/space";
 import { useSpaceStore, type SpaceInfo } from "../src/features/space/model";
 import {
   clearNativeMocks,
@@ -166,11 +167,33 @@ test("tree, current Page, draft and subscriptions belong to the selected project
       unregister();
     }
 
+    // The explicit switch's final admission must run after the shared
+    // content owner's asynchronous deactivation, not just at header click.
+    let releaseDeactivation!: (outcome: "ready") => void;
+    const pendingGuard = new Promise<"ready">((resolve) => {
+      releaseDeactivation = resolve;
+    });
+    const leave = registerActiveContentDeactivation(() => pendingGuard);
+    let admissionCurrent = true;
+    try {
+      const pendingSwitch = open(projectB, async () => admissionCurrent);
+      admissionCurrent = false;
+      releaseDeactivation("ready");
+      expect(await pendingSwitch).toBe("failed");
+      expect(openings).toEqual([projectA]);
+      expect(selected()).toEqual(pageInA);
+      expect(editor.hasUnsaved(spaceA, page)).toBe(true);
+    } finally {
+      leave();
+    }
+
+    const firstOpening = getRootOpeningEpoch();
     const firstSession = copySession;
     const lateRead = invokeRuntime("read_page", { space: spaceA, path: page });
     const outcome = lateRead.catch(() => "stale");
 
     expect(await open(projectB)).toBe("opened");
+    expect(getRootOpeningEpoch()).toBeGreaterThan(firstOpening);
     expect(tree(projectB)).toBe("Tree B");
     expect(tree(projectA)).toBeUndefined();
     expect(selected()).toBeNull();
@@ -182,7 +205,9 @@ test("tree, current Page, draft and subscriptions belong to the selected project
       { type: "p", children: [{ text: "Draft B" }] },
     ]);
 
+    const secondOpening = getRootOpeningEpoch();
     expect(await open(projectA)).toBe("opened");
+    expect(getRootOpeningEpoch()).toBeGreaterThan(secondOpening);
     expect(tree(projectA)).toBe("Tree A");
     expect(selected()).toEqual(pageInA);
     expect(editor.hasUnsaved(spaceA, page)).toBe(true);

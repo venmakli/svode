@@ -12,9 +12,9 @@ use tauri::{
 use tauri_plugin_opener::OpenerExt;
 
 use crate::error::AppError;
-use crate::space::project;
 use svode_core::project::registry::{self, LastView, ProjectRegistry, RegistryEntry};
 use svode_runtime::navigation::NavigationItem;
+use svode_runtime::project_provisioning::read_registered_config;
 
 const MENU_NEW_WINDOW: &str = "app:new-window";
 const MENU_OPEN_FOLDER: &str = "app:open-folder";
@@ -318,7 +318,7 @@ pub fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpenInten
     }
     let intent = match app_config_dir(&app).and_then(|dir| Ok(registry::read(&dir)?)) {
         Ok(registry) => launch_intent(&registry, |entry| {
-            project::read_registered_config(Path::new(&entry.path)).is_ok()
+            read_registered_config(Path::new(&entry.path)).is_ok()
         }),
         Err(error) => {
             tracing::warn!("failed to read the last view for the launch: {error}");
@@ -778,7 +778,7 @@ fn open_or_focus_project_window(
     let sp_ref = registry::find(&config_dir, project_id)?
         .ok_or_else(|| AppError::SpaceNotFound(project_id.to_string()))?;
     let project_path = PathBuf::from(&sp_ref.path);
-    let (cfg, _) = project::read_registered_config(&project_path)?;
+    let (cfg, _) = read_registered_config(&project_path)?;
 
     let state = app.state::<AppWindowState>();
     if let Some(label) = state.project_window_label(project_id) {
@@ -963,7 +963,7 @@ fn recent_projects(app: &AppHandle) -> Result<Vec<RecentProject>, AppError> {
 }
 
 fn recent_project_from_entry(entry: &RegistryEntry) -> Result<RecentProject, AppError> {
-    let (cfg, _) = project::read_registered_config(Path::new(&entry.path))?;
+    let (cfg, _) = read_registered_config(Path::new(&entry.path))?;
     let label = format!("{} {}", cfg.icon, cfg.name)
         .trim_start()
         .to_string();

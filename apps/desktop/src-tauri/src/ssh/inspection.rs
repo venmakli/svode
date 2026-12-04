@@ -23,7 +23,9 @@ use svode_runtime::{
         RequestAddress,
     },
     identity::ProjectAddress,
-    project_open::{KnownProject, LIST_OPERATION, ProjectSelection, SELECT_OPERATION},
+    project_open::{
+        KnownProject, LIST_OPERATION, ProjectSelection, SELECT_OPERATION, SNAPSHOT_OPERATION,
+    },
 };
 use tauri::{AppHandle, Manager, Webview, ipc::Channel};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -400,18 +402,26 @@ pub(crate) fn ssh_inspect_start(
     saved_machine: Option<Uuid>,
     recovery_copy_session: Option<u64>,
     registry_only: Option<bool>,
+    link_origin: Option<ProjectAddress>,
     change_address: Option<bool>,
     machine_intent: Option<super::machines::MachineIntent>,
     events: Channel<InspectionEvent>,
 ) -> Result<(), SshError> {
     let registry_only = registry_only.unwrap_or(false);
     let change_address = change_address.unwrap_or(false);
-    if (machine_intent.is_some()
+    if (link_origin.is_some()
         && (saved_machine.is_none()
             || saved_copy.is_some()
             || change_address
             || registry_only
-            || recovery_copy_session.is_some()))
+            || recovery_copy_session.is_some()
+            || machine_intent.is_some()))
+        || (machine_intent.is_some()
+            && (saved_machine.is_none()
+                || saved_copy.is_some()
+                || change_address
+                || registry_only
+                || recovery_copy_session.is_some()))
         || (change_address
             && (saved_machine.is_none()
                 || saved_copy.is_some()
@@ -495,6 +505,7 @@ pub(crate) fn ssh_inspect_start(
                 selection,
                 recovery,
                 registry_only,
+                link_origin,
                 previous_address,
                 change_address,
                 machine_intent,
@@ -940,6 +951,7 @@ async fn run_attempt(
     selection: Option<ProjectAddress>,
     recovery: Option<Arc<RemoteProject>>,
     registry_only: bool,
+    link_origin: Option<ProjectAddress>,
     previous_address: Option<String>,
     change_address: bool,
     machine_intent: Option<super::machines::MachineIntent>,
@@ -1125,10 +1137,12 @@ async fn run_attempt(
                         .map_err(SshError::catalog)??;
                         // An authenticated, deliberate connect is the only
                         // action that clears the local disconnect gate.
-                        session
-                            .app
-                            .state::<RemoteRoutes>()
-                            .resume_machine(machine.id);
+                        if link_origin.is_none() {
+                            session
+                                .app
+                                .state::<RemoteRoutes>()
+                                .resume_machine(machine.id);
+                        }
                         return project_flow(
                             &mut session,
                             channel,
@@ -1137,6 +1151,7 @@ async fn run_attempt(
                             selection,
                             recovery,
                             registry_only,
+                            link_origin,
                             &mut actions,
                         )
                         .await;
@@ -1291,12 +1306,19 @@ async fn project_flow(
     saved: Option<ProjectAddress>,
     recovery: Option<Arc<RemoteProject>>,
     registry_only: bool,
+    link_origin: Option<ProjectAddress>,
     actions: &mut mpsc::Receiver<Action>,
 ) -> Result<(), SshError> {
     let app = session.app;
     let attempts = app.state::<Attempts>();
     let mut notice = None;
     if channel.owner_profile_at_handshake().is_none() {
+        if link_origin.is_some() {
+            return Err(SshError::new(
+                "SSH_PROFILE_REQUIRED",
+                "Confirm the machine profile in Machines before linking a copy.",
+            ));
+        }
         let git = crate::git::require_cli(&app.state::<crate::git::GitState>());
         let mut proposed = match git {
             Ok(cli) => svode_runtime::git::identity::get_global_identity_result(&cli)
@@ -1381,7 +1403,8 @@ async fn project_flow(
         .map(|address| ProjectSelection::Registered { address });
     let mut provision_key = None;
     let mut unknown_key = None;
-    let can_provision = recovery.is_none()
+    let can_provision = link_origin.is_none()
+        && recovery.is_none()
         && channel
             .hello()
             .capabilities
@@ -1391,6 +1414,77 @@ async fn project_flow(
             return Ok(());
         }
         if let Some(selection) = selected.take() {
+            if let Some(origin) = &link_origin {
+                let ProjectSelection::Registered { address } = selection else {
+                    return Err(SshError::new(
+                        "SSH_LINK_REGISTERED",
+                        "Choose an existing registered project.",
+                    ));
+                };
+                if address.machine_id != machine.id || *session.cancel.borrow() {
+                    return Err(stale());
+                }
+                // Host selection has opening/repair side effects. This read is
+                // deliberately separate and does not transfer an active channel.
+                let value = channel
+                    .call(
+                        RequestAddress::Host,
+                        SNAPSHOT_OPERATION,
+                        serde_json::json!({"address":address})
+                            .as_object()
+                            .expect("object")
+                            .clone(),
+                    )
+                    .await
+                    .map_err(SshError::channel)?;
+                let snapshot: svode_runtime::projects::SpaceInfo =
+                    serde_json::from_value(value).map_err(SshError::catalog)?;
+                if snapshot.status != svode_core::index::resolver::SpaceStatus::Ready
+                    || *session.cancel.borrow()
+                {
+                    return Err(SshError::new(
+                        "SSH_LINK_UNAVAILABLE",
+                        "The selected project is not available on this machine.",
+                    ));
+                }
+                let host = app
+                    .state::<crate::runtime::identity::EmbeddedHost>()
+                    .get()
+                    .await
+                    .map_err(SshError::catalog)?
+                    .clone();
+                let key = crate::runtime::copy_address::project_key(&address);
+                let handle = app.clone();
+                let cancel = session.cancel.clone();
+                let origin = origin.clone();
+                tokio::task::spawn_blocking(move || {
+                    handle.state::<MachineCatalog>().save_linked_project(
+                        &host,
+                        origin,
+                        address,
+                        snapshot,
+                        || {
+                            if *cancel.borrow() {
+                                Err(stale())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                })
+                .await
+                .map_err(SshError::catalog)??;
+                app.state::<crate::runtime::RuntimeSignals>().publish(
+                    &svode_runtime::signals::Signal::Project(
+                        svode_runtime::signals::ProjectSignal::RegistryChanged(()),
+                    ),
+                );
+                session
+                    .events
+                    .send(InspectionEvent::ProjectReady { key })
+                    .map_err(|_| stale())?;
+                return Ok(());
+            }
             match select_project(&channel, selection).await {
                 Ok((address, snapshot)) => {
                     if address.machine_id != machine.id {
@@ -1518,9 +1612,12 @@ async fn project_flow(
                 projects,
                 notice: notice.take(),
                 can_provision,
-                pending: app
-                    .state::<MachineCatalog>()
-                    .pending_provisions(machine.id)?,
+                pending: if link_origin.is_some() {
+                    Vec::new()
+                } else {
+                    app.state::<MachineCatalog>()
+                        .pending_provisions(machine.id)?
+                },
                 unknown_key: unknown_key.take(),
             })
             .map_err(|_| stale())?;

@@ -56,7 +56,10 @@ export interface SpaceState extends SpaceTreeState {
   /** Reads the project list again after it changed on disk. */
   refreshRootSpaces: () => Promise<void>;
   /** Opens the project's Space in this window; its active project only records the opening. */
-  openRoot: (id: string) => Promise<RootEntryResult>;
+  openRoot: (
+    id: string,
+    beforeEnter?: () => Promise<boolean>,
+  ) => Promise<RootEntryResult>;
   /** Makes the project the active project of Home; `request` goes to its other window. */
   activateHomeRoot: (
     id: string,
@@ -172,6 +175,11 @@ function syncMcpContext(
 
 let loadingSpaces = 0;
 let rootBindingEpoch = 0;
+// The active opening changes even when returning to an identical root id.
+let rootOpeningEpoch = 0;
+export function getRootOpeningEpoch(): number {
+  return rootOpeningEpoch;
+}
 let copySwitchPending = false;
 let localOpenings = 0;
 
@@ -238,8 +246,11 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     }
   },
 
-  openRoot: (id) =>
-    switchRoot(id, () => spaceActions.openRootProject(id), { records: true }),
+  openRoot: (id, beforeEnter) =>
+    switchRoot(id, () => spaceActions.openRootProject(id), {
+      records: true,
+      beforeEnter,
+    }),
 
   activateHomeRoot: (id, request) =>
     get().activeRootId === id
@@ -312,6 +323,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
         : {}),
     }));
     if (activeRootId === id) {
+      rootOpeningEpoch += 1;
       setActiveCopySession(undefined);
       spaceActions
         .clearActiveMcpContext()
@@ -329,6 +341,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
 
   // The active project stays active on Home without a restart.
   goHome: () => {
+    if (!get().explicitHome) rootOpeningEpoch += 1;
     set({ explicitHome: true });
     spaceActions
       .showHomeInCurrentRootProjectWindow()
@@ -547,7 +560,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
 async function switchRoot(
   id: string,
   enter: () => ReturnType<typeof spaceActions.openRootProject>,
-  options: { records: boolean },
+  options: { records: boolean; beforeEnter?: () => Promise<boolean> },
 ): Promise<RootEntryResult> {
   const previous = useSpaceStore.getState().activeRootPath;
   if (copySwitchPending) return "failed";
@@ -556,6 +569,8 @@ async function switchRoot(
   if (!changingCopy) {
     localOpenings++;
     try {
+      if (options.beforeEnter && !(await options.beforeEnter()))
+        return "failed";
       return await enterRoot(id, enter, options);
     } finally {
       localOpenings--;
@@ -567,6 +582,9 @@ async function switchRoot(
   try {
     if ((await prepareActiveContentDeactivation()) === "blocked")
       return "failed";
+    // Explicit linked-copy admission is checked at the actual native opening,
+    // after the content owner has finished its asynchronous guard.
+    if (options.beforeEnter && !(await options.beforeEnter())) return "failed";
     return await enterRoot(id, enter, options);
   } finally {
     copySwitchPending = false;
@@ -596,6 +614,12 @@ async function enterRoot(
         : await store.getState().loadRootSpaces();
     const snapshots = upsertSpaceSnapshot(projects, project);
     const renewed = remote && getActiveCopySession() !== result.copySession;
+    if (
+      renewed ||
+      store.getState().activeRootId !== id ||
+      (records && store.getState().explicitHome)
+    )
+      rootOpeningEpoch += 1;
     setActiveCopySession(result.copySession);
     const leaveHome = records ? { explicitHome: false } : {};
     if (store.getState().activeRootId === id) {

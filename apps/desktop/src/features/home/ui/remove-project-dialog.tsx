@@ -21,6 +21,7 @@ interface RemoveProjectDialogProps {
   onOpenChange: (open: boolean) => void;
   onRemove: (deleteFiles: boolean, checkOnly?: boolean) => void | Promise<void>;
   remoteProject?: SpaceInfo;
+  localCopyName?: string;
 }
 
 /** Confirms removing a project from the list, optionally with its files. */
@@ -29,6 +30,7 @@ export function RemoveProjectDialog({
   onOpenChange,
   onRemove,
   remoteProject,
+  localCopyName,
 }: RemoveProjectDialogProps) {
   const [deleteFiles, setDeleteFiles] = useState(false);
   const remote = useRemoteProjectRemoval(onRemove, () => onOpenChange(false));
@@ -53,6 +55,11 @@ export function RemoveProjectDialog({
             <AlertDialogDescription>
               {m.project_delete_description()}
             </AlertDialogDescription>
+            {localCopyName && (
+              <p className="text-sm font-medium break-words">
+                {localCopyName} — {m.settings_machines_this_computer()}
+              </p>
+            )}
             {remoteProject && (
               <p className="text-sm font-medium break-words">
                 {remoteProject.name} —{" "}

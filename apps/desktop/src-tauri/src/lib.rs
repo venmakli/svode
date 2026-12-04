@@ -225,6 +225,8 @@ pub fn run() {
             runtime::runtime_request,
             ssh::inspection::ssh_inspect_start,
             ssh::catalog::ssh_saved_machines,
+            ssh::catalog::copies::linked_project_copies,
+            ssh::catalog::copies::update_linked_project_copies,
             ssh::machines::ssh_machine_status,
             ssh::machines::ssh_read_owner_profile,
             ssh::machines::ssh_update_owner_profile,

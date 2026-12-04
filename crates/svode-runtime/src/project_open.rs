@@ -15,6 +15,8 @@ use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, 
 
 pub const OPEN_OPERATION: &str = "local_project_open";
 pub const LIST_OPERATION: &str = "list_host_projects";
+/// Passive metadata for one registered copy. Unlike selection this never opens or repairs it.
+pub const SNAPSHOT_OPERATION: &str = "read_host_project_snapshot";
 pub const SELECT_OPERATION: &str = "select_host_project";
 
 #[derive(Deserialize)]
@@ -26,6 +28,12 @@ struct OpenParameters {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListParameters {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotParameters {
+    address: ProjectAddress,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -77,12 +85,13 @@ impl ChannelRegistry {
         self.push(ChannelCapability {
             capability: Capability::ProjectSelection,
             select: |name| match name {
-                LIST_OPERATION => Some((Scope::Host, Kind::Read)),
+                LIST_OPERATION | SNAPSHOT_OPERATION => Some((Scope::Host, Kind::Read)),
                 SELECT_OPERATION => Some((Scope::Host, Kind::Create)),
                 _ => None,
             },
             dispatch: Box::new(move |name, invocation| {
                 let list = name == LIST_OPERATION;
+                let snapshot = name == SNAPSHOT_OPERATION;
                 let runtime = runtime.clone();
                 let open = open.clone();
                 Box::pin(async move {
@@ -105,6 +114,20 @@ impl ChannelRegistry {
                         .await
                         .map_err(|_| RuntimeError::RuntimeUnavailable)??;
                         return project_reply(records).await;
+                    }
+                    if snapshot {
+                        let SnapshotParameters { address } = decode_parameters(params)?;
+                        let info = tokio::task::spawn_blocking(move || {
+                            let entry = runtime
+                                .resolve_project(&address)
+                                .map_err(|_| RuntimeError::AddressDenied)?;
+                            Ok::<_, RuntimeError>(crate::project_provisioning::listed_project_info(
+                                &entry,
+                            ))
+                        })
+                        .await
+                        .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+                        return project_reply(info).await;
                     }
                     let selection: ProjectSelection = decode_parameters(params)?;
                     if matches!(&selection, ProjectSelection::Path { path } if !path.is_absolute())

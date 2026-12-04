@@ -1,6 +1,8 @@
 //! The local Desktop's saved SSH machine and project addresses. No project
 //! filesystem path from another machine is inserted into the local registry.
 
+pub(crate) mod copies;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -31,6 +33,8 @@ struct Catalog {
     projects: Vec<SavedProject>,
     #[serde(default)]
     provisions: Vec<PendingProvision>,
+    #[serde(default)]
+    copy_groups: Vec<copies::CopyGroup>,
 }
 
 /// Retain only the key and destination, never the repository URL or credentials.
@@ -58,7 +62,11 @@ impl MachineCatalog {
 
     fn read(&self) -> Result<Catalog, SshError> {
         match std::fs::read(&self.file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(SshError::catalog),
+            Ok(bytes) => {
+                let catalog: Catalog = serde_json::from_slice(&bytes).map_err(SshError::catalog)?;
+                catalog.validate_copy_groups()?;
+                Ok(catalog)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Catalog::default()),
             Err(error) => Err(SshError::catalog(error)),
         }
@@ -71,6 +79,7 @@ impl MachineCatalog {
         let _guard = self.lock.lock().unwrap();
         let mut catalog = self.read()?;
         let value = update(&mut catalog)?;
+        catalog.validate_copy_groups()?;
         let bytes = serde_json::to_value(catalog).map_err(SshError::catalog)?;
         svode_core::variables::files::atomic_write(&self.file, &bytes)
             .map_err(SshError::catalog)?;
@@ -126,6 +135,7 @@ impl MachineCatalog {
             }
             catalog.machines.retain(|saved| saved.machine.id != id);
             catalog.provisions.retain(|p| p.machine_id != id);
+            copies::remove_copies(&mut catalog.copy_groups, |copy| copy.machine_id == id);
             let removed = catalog
                 .projects
                 .iter()
@@ -167,6 +177,7 @@ impl MachineCatalog {
     pub(crate) fn remove_project(&self, address: &ProjectAddress) -> Result<(), SshError> {
         self.change(|catalog| {
             catalog.projects.retain(|item| &item.address != address);
+            copies::remove_copies(&mut catalog.copy_groups, |copy| copy == address);
             Ok(())
         })
     }

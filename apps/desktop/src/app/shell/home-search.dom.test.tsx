@@ -160,6 +160,12 @@ if (process.env.SVODE_HOME_SEARCH_DOM !== "1") {
     listHomeProjectsInOtherWindows: async () => ["c"],
     listenHomeProjectWindowsChanged: async () => () => {},
   }));
+  let linkedCatalog: import("@/platform/project-copies/copies-api").ProjectCopiesCatalog =
+    { localMachineId: "local", groups: [] };
+  mock.module("@/platform/project-copies/copies-api", () => ({
+    readProjectCopies: async () => linkedCatalog,
+    updateProjectCopies: async () => linkedCatalog,
+  }));
   const spaceApi = { ...(await import("@/platform/space/space-api")) };
   mock.module("@/platform/space/space-api", () => ({
     ...spaceApi,
@@ -381,6 +387,38 @@ if (process.env.SVODE_HOME_SEARCH_DOM !== "1") {
     expect(calls.activate).toEqual([]);
     expect(calls.guard).toBe(0);
     expect(calls.sent).toEqual([]);
+  });
+
+  test("Home Search uses the exact active copy even with a different linked Home default", async () => {
+    reset();
+    const remote = 'svode-remote:["build","a"]';
+    state.rootSpaces = [
+      ...state.rootSpaces,
+      { ...project("a"), id: remote, path: remote },
+    ];
+    linkedCatalog = {
+      localMachineId: "local",
+      groups: [
+        {
+          id: "g",
+          members: [
+            { machineId: "local", projectId: "a" },
+            { machineId: "build", projectId: "a" },
+          ],
+          home: { machineId: "build", projectId: "a" },
+        },
+      ],
+    };
+    await renderHome();
+    await act(async () => {
+      toggle!();
+      await settle();
+    });
+    expect([...calls.snapshots]).toEqual(["/projects/a"]);
+    expect(state.activeRootId).toBe("a");
+    await escape();
+    linkedCatalog = { localMachineId: "local", groups: [] };
+    state.rootSpaces = state.rootSpaces.filter((item) => item.id !== remote);
   });
 
   test("⌘K searches the active project; without one nothing opens", async () => {

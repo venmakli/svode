@@ -3252,5 +3252,19 @@
   "settings_profile_unavailable": "Participant profile unavailable",
   "settings_profile_edit": "Edit profile",
   "settings_profile_check": "Check profile",
-  "settings_profile_check_title": "Check the current profile before saving"
+  "settings_profile_check_title": "Check the current profile before saving",
+  "project_copies_title": "Project copies",
+  "project_copies_link": "Link a copy on another machine",
+  "project_copies_home_default": "When opening from Home",
+  "project_copies_unlink": "Unlink copy",
+  "project_copies_choose_machine": "Choose machine",
+  "project_copies_choose_project": "Choose registered project",
+  "project_copies_current": "Current copy",
+  "project_copies_switch": "Switch project copy",
+  "project_copies_browse": "Browse registered projects",
+  "project_copies_failed": "Could not read project copies",
+  "project_copies_no_candidates": "No other registered project on this machine",
+  "project_copies_no_machines": "No other configured machines",
+  "project_copies_remove_copy": "Remove this copy…",
+  "project_copies_changed": "The linked project copies changed. Choose a copy again."
 }

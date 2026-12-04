@@ -57,6 +57,7 @@ import { RemoveProjectDialog } from "./remove-project-dialog";
 
 interface HomeProjectRowProps {
   project: SpaceInfo;
+  rowKey?: string;
   availability: HomeProjectAvailability;
   /** Another project of the list has the same name: the tooltip adds the path. */
   sharedName: boolean;
@@ -76,6 +77,7 @@ interface HomeProjectRowProps {
  */
 export function HomeProjectRow({
   project,
+  rowKey = project.id,
   availability,
   sharedName,
   onOpen,
@@ -89,7 +91,7 @@ export function HomeProjectRow({
   // Search from the menu opens once focus is back on the menu trigger, so
   // closing Search returns focus there.
   const searchAfterMenu = useRef(false);
-  const [expanded, setExpanded] = useHomeProjectExpanded(project.id);
+  const [expanded, setExpanded] = useHomeProjectExpanded(rowKey);
   const otherWindow = availability === "otherWindow";
   const unavailable = availability === "missing" || availability === "broken";
   const reason = homeProjectUnavailableReason(availability);
@@ -176,7 +178,9 @@ export function HomeProjectRow({
                   onSelect={() => setRemoveOpen(true)}
                 >
                   <Trash2 />
-                  {m.project_remove()}
+                  {rowKey !== project.id
+                    ? m.project_copies_remove_copy()
+                    : m.project_remove()}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -323,7 +327,9 @@ export function HomeProjectRow({
                   onSelect={() => setRemoveOpen(true)}
                 >
                   <Trash2 />
-                  {m.project_remove()}
+                  {rowKey !== project.id
+                    ? m.project_copies_remove_copy()
+                    : m.project_remove()}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -346,6 +352,7 @@ export function HomeProjectRow({
               open={removeOpen}
               onOpenChange={setRemoveOpen}
               onRemove={onRemove}
+              localCopyName={rowKey !== project.id ? project.name : undefined}
             />
           </SidebarMenuItem>
         </SidebarMenu>

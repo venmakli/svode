@@ -127,6 +127,7 @@ export function AddMachineDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const linkOnly = !!target && "linkOrigin" in target && !!target.linkOrigin;
   const editing = !!target && "changeAddress" in target && target.changeAddress;
   const intent =
     target && "machineIntent" in target ? target.machineIntent : undefined;
@@ -233,17 +234,19 @@ export function AddMachineDialog({
       >
         <DialogHeader>
           <DialogTitle>
-            {editing
-              ? m.settings_machines_change_address()
-              : intent === "mode"
-                ? m.settings_machines_change_mode()
-                : intent === "stop"
-                  ? m.settings_machines_stop()
-                  : intent === "status"
-                    ? m.settings_machines_check_status()
-                    : target
-                      ? m.settings_machines_connect()
-                      : m.settings_machines_add()}
+            {linkOnly
+              ? m.project_copies_link()
+              : editing
+                ? m.settings_machines_change_address()
+                : intent === "mode"
+                  ? m.settings_machines_change_mode()
+                  : intent === "stop"
+                    ? m.settings_machines_stop()
+                    : intent === "status"
+                      ? m.settings_machines_check_status()
+                      : target
+                        ? m.settings_machines_connect()
+                        : m.settings_machines_add()}
           </DialogTitle>
           <DialogDescription>
             {editing
@@ -407,6 +410,7 @@ export function AddMachineDialog({
           <MachineProjectSelection
             key={flow.step.viewId}
             step={flow.step}
+            linkOnly={linkOnly}
             onOpenProject={(selection) =>
               void flow.action({ kind: "select_project", selection })
             }

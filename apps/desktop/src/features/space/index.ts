@@ -21,6 +21,7 @@ export type {
   WindowOpenIntent,
 } from "./model/types";
 export {
+  getRootOpeningEpoch,
   getSpaceSnapshot,
   getSpaceTreeSyncSnapshot,
   registerRootSpace,

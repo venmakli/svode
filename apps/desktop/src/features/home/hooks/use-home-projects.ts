@@ -1,5 +1,10 @@
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
+import {
+  homeCopyProjects,
+  logicalProjectKey,
+  useProjectCopies,
+} from "@/features/project-copies";
 import { useSpace, type SpaceInfo } from "@/features/space";
 import {
   listenHomeProjectWindowsChanged,
@@ -62,20 +67,30 @@ export interface HomeProjects {
   firstAvailable: SpaceInfo | null;
   /** The projects of other windows were read. */
   loaded: boolean;
+  rowKey: (project: SpaceInfo) => string;
+  copyCatalogError: string | null;
+  refreshCopyCatalog: () => Promise<void>;
 }
 
 export function useHomeProjects(): HomeProjects {
+  const { catalog, error, refresh } = useProjectCopies();
   const rootSpaces = useSpace((state) => state.rootSpaces);
   const otherWindowProjectIds = useProjectWindowsStore(
     (state) => state.otherWindowProjectIds,
   );
   return useMemo(() => {
     const otherWindows = otherWindowProjectIds ?? new Set<string>();
+    const projects = catalog
+      ? homeCopyProjects(sortHomeProjects(rootSpaces), catalog)
+      : [];
     return {
-      projects: sortHomeProjects(rootSpaces),
+      projects,
       availability: (project) => homeProjectAvailability(project, otherWindows),
-      firstAvailable: firstAvailableHomeProject(rootSpaces, otherWindows),
-      loaded: otherWindowProjectIds !== null,
+      firstAvailable: firstAvailableHomeProject(projects, otherWindows),
+      rowKey: (project) => logicalProjectKey(catalog, project.id),
+      loaded: otherWindowProjectIds !== null && catalog !== null,
+      copyCatalogError: error,
+      refreshCopyCatalog: refresh,
     };
-  }, [otherWindowProjectIds, rootSpaces]);
+  }, [otherWindowProjectIds, rootSpaces, catalog, error, refresh]);
 }

@@ -65,7 +65,13 @@ export function HomeSidebar({
     [setCreateDialogOpen],
   );
   useCreateProjectShortcut(openCreateDialog);
-  const { projects, availability } = useHomeProjects();
+  const {
+    projects,
+    availability,
+    rowKey,
+    copyCatalogError,
+    refreshCopyCatalog,
+  } = useHomeProjects();
   const sharedNames = useMemo(
     () => homeProjectsWithSharedNames(projects),
     [projects],
@@ -114,9 +120,22 @@ export function HomeSidebar({
           {workflow.cloningProject && (
             <CloningProjectRow project={workflow.cloningProject} />
           )}
+          {copyCatalogError && (
+            <li className="px-2 py-1 text-xs text-destructive" role="alert">
+              {m.project_copies_failed()}: {copyCatalogError}{" "}
+              <button
+                type="button"
+                className="underline"
+                onClick={() => void refreshCopyCatalog()}
+              >
+                {m.changes_retry()}
+              </button>
+            </li>
+          )}
           {projects.map((project) => (
             <HomeProjectRow
-              key={project.id}
+              key={`${rowKey(project)}:${project.id}`}
+              rowKey={rowKey(project)}
               project={project}
               availability={availability(project)}
               sharedName={sharedNames.has(project.id)}

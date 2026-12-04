@@ -75,7 +75,7 @@ test("general shows the project block, then every space block after the spaces h
   );
   expect(
     projectGroups.map((group) => group.querySelector("h4")?.textContent),
-  ).toEqual(["Details", "Health"]);
+  ).toEqual(["Details", "Health", "Project copies"]);
   // The editable rows wait for the owner's settings; loading shows skeletons.
   expect(rowLabels(projectGroups[0])).toEqual(["Location"]);
   expect(

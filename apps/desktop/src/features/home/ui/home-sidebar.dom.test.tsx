@@ -136,6 +136,16 @@ if (process.env.SVODE_HOME_SIDEBAR_DOM !== "1") {
     copyHomeProjectPath: async (path: string) => calls.copy.push(path),
   }));
 
+  const remoteKey = 'svode-remote:["remote-machine","a"]';
+  let catalog: import("@/platform/project-copies/copies-api").ProjectCopiesCatalog =
+    {
+      localMachineId: "local",
+      groups: [],
+    };
+  mock.module("@/platform/project-copies/copies-api", () => ({
+    readProjectCopies: async () => catalog,
+    updateProjectCopies: async () => catalog,
+  }));
   const { SidebarProvider } = await import("@/components/ui/sidebar");
   const { TooltipProvider } = await import("@/components/ui/tooltip");
   const { HomeSidebar } = await import("./home-sidebar");
@@ -454,6 +464,67 @@ if (process.env.SVODE_HOME_SIDEBAR_DOM !== "1") {
       );
     });
     expect(calls.create).toBe(before + 1);
+  });
+
+  test("a linked project has one Home row, opens only its selected default, and keeps a same-name fork separate", async () => {
+    spaceState.rootSpaces = [
+      ...spaceState.rootSpaces,
+      {
+        ...project(remoteKey, "Svode", "2026-10-02T00:00:00Z"),
+        path: remoteKey,
+        machineName: "Build",
+      } as ReturnType<typeof project>,
+    ];
+    catalog = {
+      localMachineId: "local",
+      groups: [
+        {
+          id: "group",
+          members: [
+            { machineId: "local", projectId: "a" },
+            { machineId: "remote-machine", projectId: "a" },
+          ],
+          home: { machineId: "local", projectId: "a" },
+        },
+      ],
+    };
+    await render();
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await settle();
+    });
+    expect(rowButton("Svode")).toHaveLength(2);
+    calls.open.length = 0;
+    await act(async () => rowButton("Svode")[1].click());
+    expect(calls.open).toEqual(["a"]);
+    catalog = {
+      ...catalog,
+      groups: [
+        {
+          ...catalog.groups[0],
+          home: { machineId: "remote-machine", projectId: "a" },
+        },
+      ],
+    };
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await settle();
+    });
+    expect(rowButton("Svode")).toHaveLength(2);
+    await act(async () => rowButton("Svode")[1].click());
+    expect(calls.open).toEqual(["a", remoteKey]);
+    // A missing default may not silently redirect to another copy.
+    spaceState.rootSpaces = spaceState.rootSpaces.filter(
+      (item) => item.id !== remoteKey,
+    );
+    await render();
+    expect(rowButton("Svode")).toHaveLength(1);
+    catalog = { localMachineId: "local", groups: [] };
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await settle();
+    });
+    expect(rowButton("Svode")).toHaveLength(2);
   });
 
   test("the collapsed Projects group stays collapsed on this device", async () => {

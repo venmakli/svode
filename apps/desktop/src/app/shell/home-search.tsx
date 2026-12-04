@@ -36,7 +36,10 @@ export function HomeSearch({
 }) {
   const projectId = useSearchProjectId();
   const activeRootId = useSpace((state) => state.activeRootId);
-  const { projects, availability } = useHomeProjects();
+  // An explicit search belongs to the selected physical copy. In particular
+  // the active copy need not be the logical Home default.
+  const projects = useSpace((state) => state.rootSpaces);
+  const { availability } = useHomeProjects();
   const project = projects.find(
     (candidate) => candidate.id === (projectId ?? activeRootId),
   );

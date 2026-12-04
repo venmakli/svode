@@ -31,10 +31,13 @@ export function useSpaceActions() {
   // The active project keeps the main area object; another one opens on
   // its home page. A project of another window is no failure.
   const openRoot = useCallback(
-    async (id: string): Promise<boolean> => {
+    async (
+      id: string,
+      beforeEnter?: () => Promise<boolean>,
+    ): Promise<boolean> => {
       const wasActive = useSpaceStore.getState().activeRootId === id;
       const entry = spaceNotifications.reportRootEntry(
-        await openRootAction(id),
+        await openRootAction(id, beforeEnter),
       );
       if (entry === "opened" && !wasActive) selectRootHome(id);
       return entry === "opened";

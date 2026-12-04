@@ -88,11 +88,23 @@ export function useStartHomeChat() {
  * active project after the guards.
  */
 export function useHomeDraftSpaceChoices(): DraftSpaceChoices {
-  const { projects, availability } = useHomeProjects();
+  const { projects, availability, rowKey } = useHomeProjects();
+  const active = useSpace((state) =>
+    state.rootSpaces.find((project) => project.id === state.activeRootId),
+  );
   const { activateHomeRoot } = useSpaceActions();
+  // The existing draft is scoped to the active artifacts, not an independent
+  // Home preference. The multi-machine composer is a later slice.
+  const choices = useMemo(
+    () =>
+      projects.map((project) =>
+        active && rowKey(project) === rowKey(active) ? active : project,
+      ),
+    [projects, active, rowKey],
+  );
   return useMemo(
     () => ({
-      choices: projects.map((project) => ({
+      choices: choices.map((project) => ({
         path: project.path,
         name: project.name,
         icon: project.icon || null,
@@ -100,7 +112,7 @@ export function useHomeDraftSpaceChoices(): DraftSpaceChoices {
         unavailable: homeProjectUnavailableReason(availability(project)),
       })),
       choose: async (path: string) => {
-        const project = projects.find((candidate) => candidate.path === path);
+        const project = choices.find((candidate) => candidate.path === path);
         if (!project) return false;
         if (project.id === getSpaceSnapshot().activeRootId) return true;
         if (!(await passNavigationGuards())) return false;
@@ -109,7 +121,7 @@ export function useHomeDraftSpaceChoices(): DraftSpaceChoices {
         );
       },
     }),
-    [activateHomeRoot, availability, projects],
+    [activateHomeRoot, availability, choices],
   );
 }
 

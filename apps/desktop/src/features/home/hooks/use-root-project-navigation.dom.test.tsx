@@ -28,11 +28,13 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
         routes.push("refresh");
       },
     };
+    let openingEpoch = 0;
     let resetCount = 0;
     let phase = "connected";
     const actions = {
       getWindowOpenIntent: async () => ({ kind: "home" }),
-      openRoot: async (key: string) => {
+      openRoot: async (key: string, beforeEnter?: () => Promise<boolean>) => {
+        if (beforeEnter && !(await beforeEnter())) return false;
         opens.push(key);
         return true;
       },
@@ -43,6 +45,8 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
     mock.module("@/features/space", () => ({
       useSpace: (select: (state: typeof space) => unknown) => select(space),
       useSpaceActions: () => actions,
+      getSpaceSnapshot: () => space,
+      getRootOpeningEpoch: () => openingEpoch,
     }));
     mock.module("@/features/runtime-connection/connection", () => ({
       useProjectConnection: () => ({ status: { phase } }),
@@ -61,9 +65,11 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
     const { act, useEffect } = await import("react");
     let navigation!: ReturnType<typeof useRootProjectNavigation>;
     let allow = false;
+    let associated = true;
     function Harness() {
       const current = useRootProjectNavigation({
         beforeRootOpen: async () => allow,
+        validateLinkedCopy: async () => associated,
         onRootOpened: () => {
           resetCount += 1;
         },
@@ -139,6 +145,168 @@ if (process.env.SVODE_SAVED_COPY_DOM !== "1") {
       });
       expect(resetCount).toBe(2);
       expect(opens).toEqual([remote, remote, remote, remote]);
+      // Linked-copy choice is distinct from opening a different project.
+      // The old draft is checked before connecting, and again before the
+      // new copy can enter this same window (a draft can appear meanwhile).
+      const oldOpens = opens.length;
+      allow = false;
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            remote,
+            "group",
+            "/local-root",
+          ),
+        ).toBe(false);
+      });
+      expect(navigation.linkedCopy).toBeNull();
+      allow = true;
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            remote,
+            "group",
+            "/local-root",
+          ),
+        ).toBe(true);
+      });
+      expect(navigation.linkedCopy).toBe(remote);
+      const canceled = navigation.openPreparedLinkedCopy;
+      allow = false;
+      await act(async () => {
+        expect(await navigation.openPreparedLinkedCopy(remote)).toBe(false);
+      });
+      expect(opens.length).toBe(oldOpens);
+      expect(space.activeRootId).toBe("/local-root");
+
+      allow = true;
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            remote,
+            "group",
+            "/local-root",
+          ),
+        ).toBe(true);
+      });
+      await act(async () => {
+        expect(await canceled(remote)).toBe(false);
+        expect(
+          await navigation.openPreparedLinkedCopy(
+            'svode-remote:["other","record"]',
+          ),
+        ).toBe(false);
+      });
+      expect(navigation.linkedCopy).toBe(remote);
+      await act(async () => {
+        expect(await navigation.openPreparedLinkedCopy(remote)).toBe(true);
+      });
+      expect(opens).toHaveLength(oldOpens + 1);
+      expect(opens.at(-1)).toBe(remote);
+      expect(forwarded).toEqual([remote]);
+      const late = navigation.openPreparedLinkedCopy;
+      await act(async () => {
+        expect(await late(remote)).toBe(false);
+      });
+
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            remote,
+            "group",
+            "/local-root",
+          ),
+        ).toBe(true);
+      });
+      associated = false;
+      await act(async () => {
+        expect(await navigation.openPreparedLinkedCopy(remote)).toBe(false);
+      });
+      expect(opens).toHaveLength(oldOpens + 1);
+      associated = true;
+      // Returning to the same root ID is a new opening, not the old intent.
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            remote,
+            "group",
+            "/local-root",
+          ),
+        ).toBe(true);
+      });
+      const oldOpening = navigation.openPreparedLinkedCopy;
+      space.activeRootId = "/other-project";
+      openingEpoch++;
+      space.activeRootId = "/local-root";
+      openingEpoch++;
+      await act(async () => {
+        expect(await oldOpening(remote)).toBe(false);
+      });
+      expect(opens).toHaveLength(oldOpens + 1);
+      // The old opening is retired even when going Home keeps the same root.
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            remote,
+            "group",
+            "/local-root",
+          ),
+        ).toBe(true);
+      });
+      const beforeHome = navigation.openPreparedLinkedCopy;
+      openingEpoch++;
+      await act(async () => {
+        expect(await beforeHome(remote)).toBe(false);
+      });
+      // A stale displayed selector cannot reinterpret a new active source.
+      expect(
+        await navigation.switchCopyInCurrentWindow(
+          remote,
+          "group",
+          "/different-origin",
+        ),
+      ).toBe(false);
+      // Unmounting the header retires its accepted callback too.
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            remote,
+            "group",
+            "/local-root",
+          ),
+        ).toBe(true);
+      });
+      const unmounted = navigation.openPreparedLinkedCopy;
+      await dom.render(null);
+      expect(await unmounted(remote)).toBe(false);
+      await dom.render(<Harness />);
+      // The active remote copy is not replaced by local until the user
+      // explicitly chooses it and the old copy's guard admits the switch.
+      space.activeRootId = remote;
+      phase = "projectUnavailable";
+      await dom.render(<Harness />);
+      allow = false;
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            "/local-root",
+            "group",
+            remote,
+          ),
+        ).toBe(false);
+      });
+      expect(opens.at(-1)).toBe(remote);
+      allow = true;
+      await act(async () => {
+        expect(
+          await navigation.switchCopyInCurrentWindow(
+            "/local-root",
+            "group",
+            remote,
+          ),
+        ).toBe(true);
+      });
+      expect(opens.at(-1)).toBe("/local-root");
     } finally {
       await dom.render(null);
       await dom.dispose();

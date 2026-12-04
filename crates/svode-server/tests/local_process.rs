@@ -5513,4 +5513,135 @@ async fn playback_ranges_share_content_owner_without_blocking_live_channel() {
         assert!(returned.open_range_bytes(scope,Capability::ContentSource,fresh["capabilityToken"].as_str().unwrap().into(),0,1).await.is_err());
         server.kill().await.unwrap();
     }).await.expect("bounded exact playback and live channel fixture");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linking_reads_registered_copies_without_opening_or_writing_either_host() {
+    timeout(Duration::from_secs(40), async {
+        use svode_runtime::project_open::{LIST_OPERATION, SELECT_OPERATION, SNAPSHOT_OPERATION};
+        let fixture = tempfile::tempdir().unwrap();
+        let first = Installation::isolated();
+        let second = Installation::isolated();
+        let a = fixture.path().join("a");
+        let b = fixture.path().join("b");
+        make_project(&a, "Same name", None);
+        make_project(&b, "Same name", None);
+        fs::write(a.join("README.md"), "First copy body").unwrap();
+        fs::write(b.join("README.md"), "Second copy body").unwrap();
+        let host_a = RuntimeHost::open(first.config()).unwrap();
+        let host_b = RuntimeHost::open(second.config()).unwrap();
+        let address_a = register(&first, &a, "same-project-id", &host_a);
+        let address_b = register(&second, &b, "same-project-id", &host_b);
+        assert_ne!(address_a.machine_id, address_b.machine_id);
+        let (mut process_a, local_a) = start_empty_demand(&first).await;
+        let (mut process_b, local_b) = start_empty_demand(&second).await;
+        let device_dir = tempfile::tempdir().unwrap();
+        let device_host = RuntimeHost::open(device_dir.path()).unwrap();
+        let device = DeviceIdentity {
+            id: device_host.identity().owner().device_id,
+            name: "Copy fixture".into(),
+        };
+        let (owner_a, _bridge_a) = open_owner_bridge(
+            &first,
+            &device,
+            Some(&local_a.hello().machine),
+            SUPPORTED_GENERATIONS,
+        )
+        .await;
+        let (owner_b, _bridge_b) = open_owner_bridge(
+            &second,
+            &device,
+            Some(&local_b.hello().machine),
+            SUPPORTED_GENERATIONS,
+        )
+        .await;
+        let owner_a = owner_a.unwrap();
+        let owner_b = owner_b.unwrap();
+        let profile = ParticipantProfile {
+            name: "Fixture".into(),
+            email: "fixture@example.test".into(),
+        };
+        owner_a.confirm_owner_profile(&profile).await.unwrap();
+        owner_b.confirm_owner_profile(&profile).await.unwrap();
+        let snapshot_files = |installation: &Installation, root: &Path| {
+            [
+                installation.config().join(registry::REGISTRY_FILE),
+                root.join(".svode/config.json"),
+                root.join("README.md"),
+                root.join(".git/config"),
+                root.join(".git/index"),
+                root.join(".git/HEAD"),
+            ]
+            .map(|path| fs::read(path).ok())
+        };
+        let before_a = snapshot_files(&first, &a);
+        let before_b = snapshot_files(&second, &b);
+        for (owner, address, other) in [
+            (&owner_a, &address_a, &address_b),
+            (&owner_b, &address_b, &address_a),
+        ] {
+            let listed = call(owner, RequestAddress::Host, LIST_OPERATION, json!({})).await;
+            assert_eq!(listed[0]["address"], json!(address));
+            let snapshot = call(
+                owner,
+                RequestAddress::Host,
+                SNAPSHOT_OPERATION,
+                json!({"address":address}),
+            )
+            .await;
+            assert_eq!(snapshot["id"], address.project_id);
+            assert_eq!(snapshot["name"], "Same name");
+            assert!(
+                owner
+                    .call(
+                        RequestAddress::Host,
+                        SNAPSHOT_OPERATION,
+                        object(json!({"address":other}))
+                    )
+                    .await
+                    .is_err()
+            );
+            // The read has not admitted project service or author writes.
+            assert!(
+                owner
+                    .call(
+                        space_scope(address, None),
+                        "read_page",
+                        object(json!({"path":"README.md"}))
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(snapshot_files(&first, &a), before_a);
+        assert_eq!(snapshot_files(&second, &b), before_b);
+        // Explicit opening remains the old path, and identical registered ids
+        // on different machines still resolve their own content.
+        for (owner, address, body) in [
+            (&owner_a, &address_a, "First copy body"),
+            (&owner_b, &address_b, "Second copy body"),
+        ] {
+            let selected = owner
+                .call_keyed(
+                    RequestAddress::Host,
+                    SELECT_OPERATION,
+                    object(json!({"kind":"registered","address":address})),
+                    owner.operation_key(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(selected, json!(address));
+            let page = call(
+                owner,
+                space_scope(address, None),
+                "read_page",
+                json!({"path":"README.md"}),
+            )
+            .await;
+            assert_eq!(page["body"], body);
+        }
+        process_a.kill().await.unwrap();
+        process_b.kill().await.unwrap();
+    })
+    .await
+    .expect("bounded read-only two-machine link fixture");
 }

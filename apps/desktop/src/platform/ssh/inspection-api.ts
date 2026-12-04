@@ -166,6 +166,7 @@ export type SshSavedTarget =
   | { savedCopy: string; recoveryCopySession?: number; registryOnly?: boolean }
   | {
       savedMachine: string;
+      linkOrigin?: SshProjectAddress;
       changeAddress?: boolean;
       machineIntent?: MachineIntent;
     };

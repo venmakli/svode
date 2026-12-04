@@ -57,6 +57,8 @@ if (process.env.SVODE_GENERAL_SPACES_FOLLOW_DOM !== "1") {
     (command, args) => {
       const { spacePath } = (args ?? {}) as { spacePath?: string };
       switch (command) {
+        case "linked_project_copies":
+          return { localMachineId: "local", groups: [] };
         case "list_projects":
           return [project];
         case "open_project":

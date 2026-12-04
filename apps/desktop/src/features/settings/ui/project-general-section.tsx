@@ -22,6 +22,7 @@ import {
 import { useSpaceSettingsConfigActions } from "../hooks/use-space-settings-config-actions";
 import { useSpaceSettingsGeneral } from "../hooks/use-space-settings-general";
 import { useSpaceSettingsHealth } from "../hooks/use-space-settings-health";
+import { ProjectCopiesSection } from "./project-copies-section";
 import { ProjectOwnerBlock, SpaceOwnerBlock } from "./project-owner-block";
 import { SpaceGeneralSection } from "./space-general-section";
 import { SpaceHealthSection } from "./space-health-section";
@@ -77,6 +78,7 @@ export function ProjectGeneralSection({
           failed={health.linkHealthFailed}
           onRefresh={health.loadLinkHealth}
         />
+        <ProjectCopiesSection key={projectPath} projectPath={projectPath} />
       </ProjectOwnerBlock>
       <section
         aria-labelledby={spacesTitleId}
