@@ -138,7 +138,11 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
       return { handleCancelIdentityEdit: noop, handleStartIdentityEdit: noop };
     },
   }));
+  const connection = {
+    ...(await import("@/features/runtime-connection/connection")),
+  };
   mock.module("@/features/runtime-connection/connection", () => ({
+    ...connection,
     projectRuntimeAvailable: (status: { phase: string } | null) =>
       status?.phase === "connected",
     useProjectConnection: (path: string | null) => ({
@@ -152,7 +156,16 @@ if (process.env.SVODE_UNIFIED_SETTINGS_DOM !== "1") {
       epoch: 1,
     }),
   }));
+  const machineApi = { ...(await import("../api/machine-api")) };
+  mock.module("@/platform/project-copies/copies-api", () => ({
+    readProjectCopies: async () => ({ localMachineId: "local", groups: [] }),
+    updateProjectCopies: async () => {
+      throw new Error("No copy association write expected");
+    },
+  }));
   mock.module("../api/machine-api", () => ({
+    ...machineApi,
+    listSavedMachines: async () => [],
     readOwnerProfile: async (machineId: string) => {
       profileReads.push(machineId);
       return {

@@ -97,6 +97,13 @@ if (process.env.SVODE_HOME_WORKSPACE_DOM !== "1") {
     listHomeProjectsInOtherWindows: async () => otherWindows,
     listenHomeProjectWindowsChanged: async () => () => {},
   }));
+  // A successful empty association catalog preserves independent projects.
+  // Home deliberately waits for this read before auto-activation.
+  const copyCatalog = { localMachineId: "local", groups: [] };
+  mock.module("@/platform/project-copies/copies-api", () => ({
+    readProjectCopies: async () => copyCatalog,
+    updateProjectCopies: async () => copyCatalog,
+  }));
   const spaceApi = { ...(await import("@/platform/space/space-api")) };
   mock.module("@/platform/space/space-api", () => ({
     ...spaceApi,
