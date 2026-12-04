@@ -1104,11 +1104,7 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
         async move { route.read_content("test-content-token", true).await }
     });
     a.reading.notified().await;
-    route
-        .content_sources
-        .lock()
-        .unwrap()
-        .remove("test-content-token");
+    route.release_content();
     a.respond.notify_one();
     assert!(late.await.unwrap().is_err());
     a.gate_content_validate.store(false, Ordering::Relaxed);

@@ -526,6 +526,36 @@ impl RemoteProject {
         self.root.to_string_lossy().into_owned()
     }
 
+    /// A page reload retires the renderer's source handles without closing
+    /// its project route, other capabilities, or the retained host work.
+    pub(crate) fn release_content(&self) {
+        let bindings = std::mem::take(&mut *self.content_sources.lock().unwrap());
+        for (token, binding) in bindings {
+            self.revoke_released_content(token, binding);
+        }
+    }
+
+    pub(crate) fn release_content_token(&self, token: &str) {
+        let binding = self.content_sources.lock().unwrap().remove(token);
+        if let Some(binding) = binding {
+            self.revoke_released_content(token.to_owned(), binding);
+        }
+    }
+
+    fn revoke_released_content(&self, token: String, binding: ContentBinding) {
+        let target = self.project_target();
+        tauri::async_runtime::spawn(async move {
+            let _ = binding
+                .client
+                .call(
+                    target,
+                    "content_source_revoke",
+                    serde_json::Map::from_iter([("capabilityToken".into(), json!(token))]),
+                )
+                .await;
+        });
+    }
+
     async fn ensure_content_binding_current(
         &self,
         token: &str,

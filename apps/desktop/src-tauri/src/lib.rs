@@ -116,6 +116,11 @@ pub fn run() {
                 webview
                     .state::<svode_runtime::content_source::ContentSourceState>()
                     .revoke_consumer(webview.label());
+                if let Some(routes) = webview.try_state::<runtime::remote::RemoteRoutes>()
+                    && let Some(route) = routes.window(webview.window().label())
+                {
+                    route.release_content();
+                }
                 agent_runtime::release_webview(webview.app_handle(), webview.label());
                 webview
                     .state::<ssh::inspection::Attempts>()

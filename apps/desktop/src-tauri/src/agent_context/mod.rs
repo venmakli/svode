@@ -13,6 +13,9 @@ impl svode_runtime::agent_context::host::ContextHost for crate::runtime::LocalRu
             .app
             .state::<svode_runtime::content_source::ContentSourceState>()
             .epoch(self.webview_label);
+        if epoch != self.source_epoch {
+            return None;
+        }
         let project = std::fs::canonicalize(project).ok()?;
         self.app
             .state::<crate::app_windows::AppWindowState>()

@@ -56,10 +56,12 @@ async fn read(
         .get_webview_window(label)
         .ok_or(RuntimeError::AddressDenied)?;
     let head = *request.method() == Method::HEAD;
+    let sources = app.state::<ContentSourceState>();
+    let epoch = sources.epoch(label);
     let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
     if let Some(route) = routes.window(window.label()) {
         let result = route.read_content(token, head).await?;
-        if !routes.current(window.label(), &route) {
+        if !routes.current(window.label(), &route) || sources.epoch(label) != epoch {
             return Err(RuntimeError::RuntimeRestarted);
         }
         return Ok(result);
@@ -73,7 +75,7 @@ async fn read(
     let project = binding
         .bound_content_project(host, window.label())
         .ok_or(RuntimeError::AddressDenied)?;
-    let source = app.state::<ContentSourceState>();
+    let source = sources;
     let mut file = source.open(label, &project, token)?;
     let length = file.length();
     let mime = file.mime().to_owned();
@@ -90,12 +92,14 @@ async fn read(
     // A completed read is not permission to return bytes to a window that
     // has since retargeted, lost its binding or revoked the consumer.
     if routes.window(window.label()).is_some()
+        || source.epoch(label) != epoch
         || !binding.admits_content_project(host, window.label(), &project)
     {
         return Err(RuntimeError::AddressDenied);
     }
     source.validate(label, &project, token)?;
     if routes.window(window.label()).is_some()
+        || source.epoch(label) != epoch
         || !binding.admits_content_project(host, window.label(), &project)
     {
         return Err(RuntimeError::AddressDenied);

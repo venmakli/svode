@@ -102,6 +102,8 @@ enum Target {
         path: String,
     },
     Skill {
+        space_id: Option<String>,
+        space_path: PathBuf,
         proof: SkillReadAdmission,
         relative: String,
         kind: SkillFileKind,
@@ -184,6 +186,9 @@ impl ContentSourceState {
         let epochs = self.epochs.lock().unwrap();
         if epochs.get(&source.consumer).copied().unwrap_or_default() != epoch {
             return Err(RuntimeError::AddressDenied);
+        }
+        if !source.skill_valid() {
+            return Err(source_changed_error());
         }
         let token = format!(
             "{}{}",
@@ -350,7 +355,16 @@ impl Source {
 
     fn skill_valid(&self) -> bool {
         match &self.target {
-            Target::Skill { proof, .. } => proof.valid(),
+            Target::Skill {
+                space_id,
+                space_path,
+                proof,
+                ..
+            } => {
+                proof.valid()
+                    && resolve_registered_owner(&self.project, space_id.as_deref())
+                        .is_ok_and(|owner| owner.space_path == *space_path)
+            }
             Target::Project { .. } => true,
         }
     }
@@ -381,6 +395,7 @@ impl Source {
                     proof,
                     relative,
                     kind,
+                    ..
                 },
                 facts,
             ) => {
@@ -508,6 +523,9 @@ impl AsyncRead for GuardedFile {
 pub trait ContentSourceHost: ContextHost + IndexHost {
     fn sources(&self) -> &ContentSourceState;
     fn source_consumer(&self) -> &str;
+    fn source_epoch(&self) -> u64 {
+        self.sources().epoch(self.source_consumer())
+    }
     fn admits_source_project(&self, project: &Path) -> bool;
 }
 
@@ -521,9 +539,11 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
         item_id: Option<String>,
         document_path: Option<String>,
     ) -> Result<SourceDescriptor, RuntimeError> {
-        let epoch = self.sources().epoch(self.source_consumer());
+        let epoch = self.source_epoch();
         let project = fs::canonicalize(&project_path).map_err(|_| unavailable())?;
-        if !self.admits_source_project(&project) {
+        if self.sources().epoch(self.source_consumer()) != epoch
+            || !self.admits_source_project(&project)
+        {
             return Err(RuntimeError::AddressDenied);
         }
         let (target, facts, path) = match kind {
@@ -557,6 +577,8 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
                 };
                 (
                     Target::Skill {
+                        space_id: scope.space_id,
+                        space_path: scope.space_path,
                         proof,
                         relative: target_path,
                         kind: skill_kind,
@@ -803,6 +825,14 @@ mod scope_tests {
         let folder = project.join("skill");
         fs::create_dir_all(&child).unwrap();
         fs::create_dir_all(&folder).unwrap();
+        let mut config = svode_core::space_config::SpaceConfig::named("Project");
+        config.spaces = Some(vec![svode_core::space_config::SpaceRef {
+            id: "child".into(),
+            path: "child".into(),
+            repo: None,
+            extensions: Default::default(),
+        }]);
+        svode_core::space_config::write(&project, &config).unwrap();
         let path = folder.join("guide.pdf");
         fs::write(&path, b"%PDF synthetic").unwrap();
         fs::write(
@@ -886,12 +916,50 @@ mod scope_tests {
         let other = catalogue
             .skill_read_admission(&project, &child, &item.id)
             .unwrap();
+        let child_descriptor = state
+            .issue(
+                Source {
+                    project: project.clone(),
+                    consumer: "w".into(),
+                    target: Target::Skill {
+                        space_id: Some("child".into()),
+                        space_path: child.clone(),
+                        proof: other.clone(),
+                        relative: "guide.pdf".into(),
+                        kind: SkillFileKind::Document,
+                    },
+                    facts: SourceFacts::Document(
+                        inspect_local_document_source(&path).unwrap().descriptor,
+                    ),
+                    file_identity: same_file::Handle::from_path(&path).unwrap(),
+                    terminal: watch::channel(None).0,
+                },
+                epoch,
+            )
+            .unwrap();
+        let child_token = &child_descriptor.capability_token;
+        let mut child_reader = state.open("w", &project, child_token).unwrap();
+        let mut prefix = [0u8; 2];
+        child_reader.read_exact(&mut prefix).await.unwrap();
+        let mut removed = config.clone();
+        removed.spaces = Some(vec![]);
+        svode_core::space_config::write(&project, &removed).unwrap();
+        assert!(other.valid(), "catalogue did not republish");
+        assert!(child.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"%PDF synthetic");
+        assert!(child_reader.read_to_end(&mut vec![]).await.is_err());
+        assert!(state.validate("w", &project, child_token).is_err());
+        svode_core::space_config::write(&project, &config).unwrap();
+        assert!(state.open("w", &project, child_token).is_err());
+
         let descriptor = state
             .issue(
                 Source {
                     project: project.clone(),
                     consumer: "w".into(),
                     target: Target::Skill {
+                        space_id: None,
+                        space_path: project.clone(),
                         proof: proof.clone(),
                         relative: "guide.pdf".into(),
                         kind: SkillFileKind::Document,

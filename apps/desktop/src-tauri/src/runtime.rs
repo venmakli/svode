@@ -65,6 +65,7 @@ pub(crate) struct LocalRuntime<'a> {
     pub(crate) host: &'a Arc<RuntimeHost>,
     pub(crate) webview_label: &'a str,
     pub(crate) window_label: &'a str,
+    pub(crate) source_epoch: u64,
     pub(crate) stream: Option<Stream>,
     subscriber: Option<Arc<SignalSubscriber>>,
 }
@@ -77,6 +78,9 @@ impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
     }
     fn source_consumer(&self) -> &str {
         self.webview_label
+    }
+    fn source_epoch(&self) -> u64 {
+        self.source_epoch
     }
     fn admits_source_project(&self, project: &Path) -> bool {
         self.app
@@ -381,6 +385,10 @@ pub(crate) async fn runtime_request(
     let label = webview.label();
     let window = webview.window();
     let window_label = window.label();
+    // Fence source admission before any async host lookup or dispatch.
+    let source_epoch = app
+        .state::<svode_runtime::content_source::ContentSourceState>()
+        .epoch(label);
     let request = match request {
         DesktopRequest::Runtime(request) => request,
         DesktopRequest::Window(request) => {
@@ -470,10 +478,36 @@ pub(crate) async fn runtime_request(
                 {
                     return Err(AppError::General("Runtime signal channel is closed".into()).into());
                 }
+                let content = matches!(
+                    operation.as_str(),
+                    "content_source_issue" | "content_source_validate"
+                );
+                if content
+                    && app
+                        .state::<svode_runtime::content_source::ContentSourceState>()
+                        .epoch(label)
+                        != source_epoch
+                {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 let result = remote.call(&operation, params, stream).await;
                 let result = remote
                     .describe_action_error(result, app.package_info())
                     .await;
+                if content
+                    && app
+                        .state::<svode_runtime::content_source::ContentSourceState>()
+                        .epoch(label)
+                        != source_epoch
+                {
+                    if operation == "content_source_issue"
+                        && let Ok(value) = &result
+                        && let Some(token) = value["capabilityToken"].as_str()
+                    {
+                        remote.release_content_token(token);
+                    }
+                    return Err(RuntimeError::AddressDenied);
+                }
                 if !app
                     .state::<remote::RemoteRoutes>()
                     .current(window_label, &remote)
@@ -502,14 +536,26 @@ pub(crate) async fn runtime_request(
                 host,
                 webview_label: label,
                 window_label,
+                source_epoch,
                 stream,
                 subscriber: connection_id.and_then(|id| signals.subscriber(label, id)),
             };
-            svode_runtime::identity::scope_version_work(
+            let body = svode_runtime::identity::scope_version_work(
                 work,
                 svode_runtime::dispatch(&connection, &local, CAPABILITIES, &operation, params),
             )
-            .await?
+            .await?;
+            if matches!(
+                operation.as_str(),
+                "content_source_issue" | "content_source_validate"
+            ) && app
+                .state::<svode_runtime::content_source::ContentSourceState>()
+                .epoch(label)
+                != source_epoch
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
+            body
         }
         Request::SetSignalInterest { scope, enabled } => {
             let subscriber = connection_id
@@ -546,6 +592,7 @@ pub(crate) async fn runtime_request(
                     host,
                     webview_label: label,
                     window_label,
+                    source_epoch,
                     stream: None,
                     subscriber: None,
                 }
