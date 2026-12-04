@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{Capability, Connection, RuntimeError};
 
-use super::flow::{ByteStream, MAX_JSON_BYTES};
+use super::flow::{ByteStream, MAX_JSON_BYTES, StreamEnd};
 use super::{ChannelClient, ChannelError, RequestAddress, ResolvedAddress};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,6 +46,7 @@ pub trait ChannelStreamProvider: Sync {
 pub struct StreamSource {
     pub(super) length: Option<u64>,
     pub(super) reader: Pin<Box<dyn AsyncRead + Send>>,
+    pub(super) cancellation: Option<Pin<Box<dyn Future<Output = StreamEnd> + Send>>>,
 }
 
 impl StreamSource {
@@ -53,7 +54,18 @@ impl StreamSource {
         Self {
             length,
             reader: Box::pin(reader),
+            cancellation: None,
         }
+    }
+
+    /// A source-specific cancellation can interrupt delivery even while its
+    /// receiver has withheld all byte credit. Other streams are unchanged.
+    pub fn with_cancellation(
+        mut self,
+        cancellation: impl Future<Output = StreamEnd> + Send + 'static,
+    ) -> Self {
+        self.cancellation = Some(Box::pin(cancellation));
+        self
     }
 
     /// Domain positions stay with the source. Binary frame offsets belong

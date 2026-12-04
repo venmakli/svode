@@ -4,8 +4,12 @@ pub mod document;
 pub mod html_encoding;
 pub mod media;
 
-use crate::agent_context::host::ContextHost;
+use crate::agent_context::{
+    host::ContextHost,
+    state::{AgentContextState, SkillReadAdmission},
+};
 use crate::attachments::source::resolve_registered_owner;
+use crate::channel::StreamEnd;
 use crate::index::IndexHost;
 use crate::{Address, RuntimeError, registry::operations};
 use document::{
@@ -17,20 +21,18 @@ use media::{
     inspect_media_source, resolve_capability_source,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind};
 use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_core::index::IndexKey;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::sync::watch;
 
 operations! {
     capability ContentSource;
@@ -100,9 +102,8 @@ enum Target {
         path: String,
     },
     Skill {
-        item_id: String,
+        proof: SkillReadAdmission,
         relative: String,
-        folder: PathBuf,
         kind: SkillFileKind,
     },
 }
@@ -113,7 +114,7 @@ struct Source {
     target: Target,
     facts: SourceFacts,
     file_identity: same_file::Handle,
-    alive: AtomicBool,
+    terminal: watch::Sender<Option<StreamEnd>>,
 }
 
 /// The shared source holder: one instance per authenticated channel on the
@@ -123,43 +124,55 @@ struct Source {
 pub struct ContentSourceState {
     sources: Mutex<HashMap<String, Arc<Source>>>,
     epochs: Mutex<HashMap<String, u64>>,
-    issued_skills: Mutex<HashMap<(String, PathBuf), HashSet<String>>>,
+    issued_skills: Mutex<IssuedSkillHandles>,
 }
+type SkillScope = (String, PathBuf, PathBuf);
+type IssuedSkillHandles = HashMap<SkillScope, HashMap<String, SkillReadAdmission>>;
 impl ContentSourceState {
     /// Embedded consumers have a window-specific catalogue admission,
     /// just as the standalone client holds its issued Context handles.
     pub fn publish_skill_handles(
         &self,
         consumer: &str,
+        context: &AgentContextState,
         snapshot: &svode_core::agent_context::model::AgentContextSnapshot,
+        epoch: u64,
     ) {
-        use svode_core::agent_context::model::ContextItemKind;
         let Ok(project) = fs::canonicalize(&snapshot.content.project_root) else {
             return;
         };
-        let items = snapshot
-            .content
-            .items
-            .iter()
-            .flat_map(|item| std::iter::once(item).chain(&item.components))
-            .filter(|item| item.kind == ContextItemKind::Skill)
-            .map(|item| item.id.clone());
+        let Ok(target) = fs::canonicalize(&snapshot.content.target_root) else {
+            return;
+        };
+        let items = context.skill_read_admissions_for_snapshot(snapshot);
+        let epochs = self.epochs.lock().unwrap();
+        if epochs.get(consumer).copied().unwrap_or_default() != epoch {
+            return;
+        }
         self.issued_skills
             .lock()
             .unwrap()
-            .entry((consumer.into(), project))
+            .entry((consumer.into(), project, target))
             .or_default()
             .extend(items);
     }
-    pub fn admits_skill_handle(&self, consumer: &str, project: &Path, item_id: &str) -> bool {
+    pub fn skill_handle(
+        &self,
+        consumer: &str,
+        project: &Path,
+        target: &Path,
+        item_id: &str,
+    ) -> Option<SkillReadAdmission> {
         self.issued_skills
             .lock()
             .unwrap()
-            .get(&(consumer.into(), project.to_owned()))
-            .is_some_and(|ids| ids.contains(item_id))
+            .get(&(consumer.into(), project.to_owned(), target.to_owned()))?
+            .get(item_id)
+            .filter(|proof| proof.valid())
+            .cloned()
     }
 
-    fn epoch(&self, consumer: &str) -> u64 {
+    pub fn epoch(&self, consumer: &str) -> u64 {
         self.epochs
             .lock()
             .unwrap()
@@ -207,17 +220,16 @@ impl ContentSourceState {
         token: &str,
     ) -> Result<Arc<Source>, RuntimeError> {
         let project = fs::canonicalize(project).map_err(|_| RuntimeError::AddressDenied)?;
-        self.sources
+        let source = self
+            .sources
             .lock()
             .unwrap()
             .get(token)
-            .filter(|source| {
-                source.consumer == consumer
-                    && source.project == project
-                    && source.alive.load(Ordering::Acquire)
-            })
+            .filter(|source| source.consumer == consumer && source.project == project)
             .cloned()
-            .ok_or(RuntimeError::AddressDenied)
+            .ok_or(RuntimeError::AddressDenied)?;
+        source.require_live()?;
+        Ok(source)
     }
     pub fn revoke(&self, consumer: &str, project: &Path, token: &str) {
         let Ok(project) = fs::canonicalize(project) else {
@@ -229,7 +241,7 @@ impl ContentSourceState {
             .is_some_and(|source| source.consumer == consumer && source.project == project)
         {
             if let Some(source) = sources.remove(token) {
-                source.alive.store(false, Ordering::Release)
+                source.terminate(StreamEnd::Cancelled)
             }
         }
     }
@@ -239,10 +251,10 @@ impl ContentSourceState {
         self.issued_skills
             .lock()
             .unwrap()
-            .retain(|(owner, _), _| owner != consumer);
+            .retain(|(owner, _, _), _| owner != consumer);
         self.sources.lock().unwrap().retain(|_, source| {
             if source.consumer == consumer {
-                source.alive.store(false, Ordering::Release);
+                source.terminate(StreamEnd::Cancelled);
                 false
             } else {
                 true
@@ -251,20 +263,19 @@ impl ContentSourceState {
     }
     pub fn validate(
         &self,
-        context: &crate::agent_context::state::AgentContextState,
         consumer: &str,
         project: &Path,
         token: &str,
     ) -> Result<(), RuntimeError> {
         let source = self.get(consumer, project, token)?;
         source
-            .resolve(context)
+            .resolve_target()
             .map(|_| ())
-            .inspect_err(|_| source.alive.store(false, Ordering::Release))
+            .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))
     }
+    #[cfg(test)]
     pub fn open_for_consumer(
         &self,
-        context: &crate::agent_context::state::AgentContextState,
         consumer: &str,
         token: &str,
     ) -> Result<GuardedFile, RuntimeError> {
@@ -276,11 +287,10 @@ impl ContentSourceState {
             .filter(|source| source.consumer == consumer)
             .map(|source| source.project.clone())
             .ok_or(RuntimeError::AddressDenied)?;
-        self.open(context, consumer, &project, token)
+        self.open(consumer, &project, token)
     }
     pub fn open(
         &self,
-        context: &crate::agent_context::state::AgentContextState,
         consumer: &str,
         project: &Path,
         token: &str,
@@ -290,14 +300,20 @@ impl ContentSourceState {
             return Err(document_error(DocumentSourceError::UnsupportedFormat));
         }
         let path = source
-            .resolve(context)
-            .inspect_err(|_| source.alive.store(false, Ordering::Release))?;
-        let file = File::open(&path).map_err(|_| unavailable())?;
-        if same_file::Handle::from_file(file.try_clone().map_err(|_| unavailable())?)
-            .map_err(|_| unavailable())?
+            .resolve_target()
+            .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
+        let file = File::open(&path)
+            .map_err(|_| unavailable())
+            .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
+        if file
+            .try_clone()
+            .and_then(same_file::Handle::from_file)
+            .map_err(|_| unavailable())
+            .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?
             != source.file_identity
         {
-            return Err(changed());
+            source.terminate(StreamEnd::SourceFailed);
+            return Err(source_changed_error());
         }
         let len = source.facts.size();
         Ok(GuardedFile {
@@ -311,35 +327,44 @@ impl ContentSourceState {
 }
 
 impl Source {
-    fn resolve(
-        &self,
-        context: &crate::agent_context::state::AgentContextState,
-    ) -> Result<PathBuf, RuntimeError> {
-        if !self.alive.load(Ordering::Acquire) {
-            return Err(RuntimeError::AddressDenied);
+    fn is_alive(&self) -> bool {
+        self.terminal.borrow().is_none()
+    }
+    fn require_live(&self) -> Result<(), RuntimeError> {
+        match *self.terminal.borrow() {
+            None => Ok(()),
+            Some(StreamEnd::SourceFailed) => Err(source_changed_error()),
+            Some(_) => Err(RuntimeError::AddressDenied),
         }
-        if let Target::Skill {
-            item_id, folder, ..
-        } = &self.target
-            && context
-                .skill_directory_in_project(&self.project, item_id)
-                .as_deref()
-                != Some(folder)
-        {
-            return Err(RuntimeError::AddressDenied);
+    }
+    fn terminate(&self, reason: StreamEnd) {
+        self.terminal.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn skill_valid(&self) -> bool {
+        match &self.target {
+            Target::Skill { proof, .. } => proof.valid(),
+            Target::Project { .. } => true,
         }
-        self.resolve_target()
     }
     fn resolve_target(&self) -> Result<PathBuf, RuntimeError> {
-        if !self.alive.load(Ordering::Acquire) {
-            return Err(RuntimeError::AddressDenied);
+        self.require_live()?;
+        if !self.skill_valid() {
+            return Err(source_changed_error());
         }
         let path = match (&self.target, &self.facts) {
             (Target::Project { space_id, path }, SourceFacts::Document(d)) => {
                 let source = inspect_document_source(&self.project, space_id.as_deref(), path)
                     .map_err(document_error)?;
                 if source.descriptor.generation != d.generation {
-                    return Err(changed());
+                    return Err(source_changed_error());
                 }
                 source.path
             }
@@ -353,21 +378,20 @@ impl Source {
             }
             (
                 Target::Skill {
-                    item_id: _,
+                    proof,
                     relative,
-                    folder,
                     kind,
                 },
                 facts,
             ) => {
-                let path = skill_files::resolve_skill_file(folder, relative, *kind)
+                let path = skill_files::resolve_skill_file(proof.directory(), relative, *kind)
                     .map_err(|_| unavailable())?;
                 match facts {
                     SourceFacts::Document(d) => {
                         let current =
                             inspect_local_document_source(&path).map_err(document_error)?;
                         if current.descriptor.generation != d.generation {
-                            return Err(changed());
+                            return Err(source_changed_error());
                         }
                     }
                     SourceFacts::Image(d) => {
@@ -382,7 +406,11 @@ impl Source {
             }
         };
         if same_file::Handle::from_path(&path).map_err(|_| unavailable())? != self.file_identity {
-            return Err(changed());
+            return Err(source_changed_error());
+        }
+        self.require_live()?;
+        if !self.skill_valid() {
+            return Err(source_changed_error());
         }
         Ok(path)
     }
@@ -405,13 +433,28 @@ impl GuardedFile {
     pub fn mime(&self) -> &'static str {
         self.source.facts.mime()
     }
+    pub fn cancelled(
+        &self,
+    ) -> Pin<Box<dyn std::future::Future<Output = StreamEnd> + Send + 'static>> {
+        let mut terminal = self.source.terminal.subscribe();
+        let skill = match &self.source.target {
+            Target::Skill { proof, .. } => Some(proof.clone()),
+            Target::Project { .. } => None,
+        };
+        Box::pin(async move {
+            tokio::select! {
+                reason=async {terminal.wait_for(Option::is_some).await.ok().and_then(|reason|*reason).unwrap_or(StreamEnd::Cancelled)}=>reason,
+                ()=async{if let Some(proof)=skill{proof.invalidated().await}else{std::future::pending::<()>().await}}=>StreamEnd::SourceFailed,
+            }
+        })
+    }
     fn confirm(&self) -> bool {
         let valid = self
             .source
             .resolve_target()
             .is_ok_and(|path| path == self.path);
         if !valid {
-            self.source.alive.store(false, Ordering::Release)
+            self.source.terminate(StreamEnd::SourceFailed)
         }
         valid
     }
@@ -422,7 +465,8 @@ impl AsyncRead for GuardedFile {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.source.alive.load(Ordering::Acquire) {
+        if !self.source.is_alive() || !self.source.skill_valid() {
+            self.source.terminate(StreamEnd::SourceFailed);
             return Poll::Ready(Err(io::Error::other("source revoked")));
         }
         if self.remaining == 0 {
@@ -439,15 +483,24 @@ impl AsyncRead for GuardedFile {
             Poll::Ready(Ok(())) => {
                 let read = (buffer.filled().len() - before) as u64;
                 if read == 0 {
+                    self.source.terminate(StreamEnd::SourceFailed);
                     return Poll::Ready(Err(io::Error::other("source shortened")));
                 }
                 self.remaining -= read;
-                if self.remaining == 0 && !self.confirm() {
+                if !self.source.is_alive()
+                    || !self.source.skill_valid()
+                    || (self.remaining == 0 && !self.confirm())
+                {
+                    self.source.terminate(StreamEnd::SourceFailed);
                     return Poll::Ready(Err(io::Error::other("source changed")));
                 }
                 Poll::Ready(Ok(()))
             }
-            other => other,
+            Poll::Ready(Err(error)) => {
+                self.source.terminate(StreamEnd::SourceFailed);
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -455,6 +508,7 @@ impl AsyncRead for GuardedFile {
 pub trait ContentSourceHost: ContextHost + IndexHost {
     fn sources(&self) -> &ContentSourceState;
     fn source_consumer(&self) -> &str;
+    fn admits_source_project(&self, project: &Path) -> bool;
 }
 
 impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
@@ -469,23 +523,25 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
     ) -> Result<SourceDescriptor, RuntimeError> {
         let epoch = self.sources().epoch(self.source_consumer());
         let project = fs::canonicalize(&project_path).map_err(|_| unavailable())?;
+        if !self.admits_source_project(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
         let (target, facts, path) = match kind {
             SourceKind::SkillDocument | SourceKind::SkillImage => {
                 let item_id = item_id.ok_or(RuntimeError::AddressDenied)?;
-                if !self.admits_context_handle_for_project(&project, &item_id) {
-                    return Err(RuntimeError::AddressDenied);
-                }
-                let folder = self
-                    .context()
-                    .skill_directory_in_project(&project, &item_id)
+                let scope = resolve_registered_owner(&project, space_id.as_deref())
+                    .map_err(|_| RuntimeError::AddressDenied)?;
+                let proof = self
+                    .context_source_admission(&project, &scope.space_path, &item_id)
                     .ok_or(RuntimeError::AddressDenied)?;
                 let skill_kind = if kind == SourceKind::SkillDocument {
                     SkillFileKind::Document
                 } else {
                     SkillFileKind::Media
                 };
-                let path = skill_files::resolve_skill_file(&folder, &target_path, skill_kind)
-                    .map_err(|_| unavailable())?;
+                let path =
+                    skill_files::resolve_skill_file(proof.directory(), &target_path, skill_kind)
+                        .map_err(|_| unavailable())?;
                 let facts = if kind == SourceKind::SkillDocument {
                     SourceFacts::Document(
                         inspect_local_document_source(&path)
@@ -501,9 +557,8 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
                 };
                 (
                     Target::Skill {
-                        item_id,
+                        proof,
                         relative: target_path,
-                        folder,
                         kind: skill_kind,
                     },
                     facts,
@@ -545,6 +600,9 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
             }
         };
         let file_identity = same_file::Handle::from_path(path).map_err(|_| unavailable())?;
+        if !self.admits_source_project(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
         self.sources().issue(
             Source {
                 project,
@@ -552,7 +610,7 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
                 target,
                 facts,
                 file_identity,
-                alive: AtomicBool::new(true),
+                terminal: watch::channel(None).0,
             },
             epoch,
         )
@@ -562,12 +620,19 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
         project_path: String,
         capability_token: String,
     ) -> Result<(), RuntimeError> {
+        let project = fs::canonicalize(&project_path).map_err(|_| RuntimeError::AddressDenied)?;
+        if !self.admits_source_project(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
         self.sources().validate(
-            self.context(),
             self.source_consumer(),
             Path::new(&project_path),
             &capability_token,
-        )
+        )?;
+        if !self.admits_source_project(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(())
     }
     async fn content_source_revoke(
         &self,
@@ -659,14 +724,14 @@ fn media_error(error: MediaSourceError) -> RuntimeError {
 fn unavailable() -> RuntimeError {
     media_error(MediaSourceError::SourceUnavailable)
 }
-fn changed() -> RuntimeError {
+pub fn source_changed_error() -> RuntimeError {
     media_error(MediaSourceError::SourceChanged)
 }
 
 impl Drop for ContentSourceState {
     fn drop(&mut self) {
         for source in self.sources.get_mut().unwrap().values() {
-            source.alive.store(false, Ordering::Release)
+            source.terminate(StreamEnd::Cancelled)
         }
     }
 }
@@ -709,34 +774,177 @@ mod scope_tests {
                     .descriptor,
             ),
             file_identity: same_file::Handle::from_path(&path).unwrap(),
-            alive: AtomicBool::new(true),
+            terminal: watch::channel(None).0,
         };
         let state = ContentSourceState::default();
-        let context = crate::agent_context::state::AgentContextState::new();
         let epoch = state.epoch("window-a");
         let descriptor = state.issue(make(), epoch).unwrap();
         let token = &descriptor.capability_token;
-        assert!(
-            state
-                .open_for_consumer(&context, "window-b", token)
-                .is_err()
-        );
-        let mut file = state
-            .open_for_consumer(&context, "window-a", token)
-            .unwrap();
+        assert!(state.open_for_consumer("window-b", token).is_err());
+        let mut file = state.open_for_consumer("window-a", token).unwrap();
         let mut bytes = vec![];
         file.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"%PDF sample");
-        let mut file = state
-            .open_for_consumer(&context, "window-a", token)
-            .unwrap();
+        let mut file = state.open_for_consumer("window-a", token).unwrap();
         state.revoke_consumer("window-a");
         assert!(file.read_to_end(&mut vec![]).await.is_err());
+        assert!(state.open_for_consumer("window-a", token).is_err());
+        assert!(state.issue(make(), epoch).is_err());
+    }
+    #[tokio::test]
+    async fn skill_source_proof_is_exact_scope_and_revoke_interrupts_same_bytes() {
+        use svode_core::agent_context::model::{
+            AgentContextSnapshotContent, ContextItem, ContextItemKind, ContextLocation,
+            ContextLocationKind, ContextSkillFacts, MarkdownPreview, SourceHealth,
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().canonicalize().unwrap();
+        let child = project.join("child");
+        let folder = project.join("skill");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("guide.pdf");
+        fs::write(&path, b"%PDF synthetic").unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            "---\nname: review\ndescription: Review\n---\n",
+        )
+        .unwrap();
+        let item = ContextItem {
+            id: "skill:review".into(),
+            kind: ContextItemKind::Skill,
+            name: "review".into(),
+            description: None,
+            path: folder.join("SKILL.md").to_string_lossy().into_owned(),
+            owner_root: project.to_string_lossy().into_owned(),
+            location: ContextLocation {
+                kind: ContextLocationKind::Absolute,
+                path: folder.to_string_lossy().into_owned(),
+            },
+            modified_at: None,
+            health: SourceHealth::Normal,
+            health_reasons: Vec::new(),
+            providers: Vec::new(),
+            unapplied: None,
+            idle_readers: Vec::new(),
+            rejections: Vec::new(),
+            sources: Vec::new(),
+            preview: MarkdownPreview {
+                markdown: String::new(),
+                truncated: false,
+                bytes_read: 0,
+                total_bytes: 0,
+            },
+            references: Vec::new(),
+            skill: Some(ContextSkillFacts {
+                directory: folder.to_string_lossy().into_owned(),
+                has_files: true,
+                license: None,
+                compatibility: None,
+                metadata: None,
+                allowed_tools: None,
+            }),
+            plugin: None,
+            mcp: None,
+            components: Vec::new(),
+            icon: None,
+            managed_by_svode: false,
+        };
+        let content = |target: &Path, include: bool| AgentContextSnapshotContent {
+            project_root: project.to_string_lossy().into_owned(),
+            target_root: target.to_string_lossy().into_owned(),
+            repository_root: project.to_string_lossy().into_owned(),
+            enabled_agents: Vec::new(),
+            items: if include { vec![item.clone()] } else { vec![] },
+            diagnostics: Vec::new(),
+            observed_project_paths: Vec::new(),
+            observed_personal_paths: Vec::new(),
+        };
+        let catalogue = crate::agent_context::state::AgentContextState::default();
+        let state = ContentSourceState::default();
+        let epoch = state.epoch("w");
+        let root_snapshot = catalogue
+            .publish("root".into(), content(&project, true))
+            .unwrap();
+        catalogue
+            .publish("child".into(), content(&child, true))
+            .unwrap();
+        state.publish_skill_handles("w", &catalogue, &root_snapshot, epoch);
         assert!(
             state
-                .open_for_consumer(&context, "window-a", token)
-                .is_err()
+                .skill_handle("w", &project, &project, &item.id)
+                .is_some()
         );
-        assert!(state.issue(make(), epoch).is_err());
+        assert!(
+            state
+                .skill_handle("w", &project, &child, &item.id)
+                .is_none()
+        );
+        let proof = catalogue
+            .skill_read_admission(&project, &project, &item.id)
+            .unwrap();
+        let other = catalogue
+            .skill_read_admission(&project, &child, &item.id)
+            .unwrap();
+        let descriptor = state
+            .issue(
+                Source {
+                    project: project.clone(),
+                    consumer: "w".into(),
+                    target: Target::Skill {
+                        proof: proof.clone(),
+                        relative: "guide.pdf".into(),
+                        kind: SkillFileKind::Document,
+                    },
+                    facts: SourceFacts::Document(
+                        inspect_local_document_source(&path).unwrap().descriptor,
+                    ),
+                    file_identity: same_file::Handle::from_path(&path).unwrap(),
+                    terminal: watch::channel(None).0,
+                },
+                epoch,
+            )
+            .unwrap();
+        let token = &descriptor.capability_token;
+        let mut file = state.open("w", &project, token).unwrap();
+        let mut prefix = [0u8; 2];
+        file.read_exact(&mut prefix).await.unwrap();
+        catalogue
+            .publish("root".into(), content(&project, true))
+            .unwrap();
+        catalogue
+            .publish("child".into(), content(&child, false))
+            .unwrap();
+        assert!(proof.valid());
+        assert!(!other.valid());
+        let cancelled = file.cancelled();
+        catalogue
+            .publish("root".into(), content(&project, false))
+            .unwrap();
+        assert_eq!(cancelled.await, StreamEnd::SourceFailed);
+        assert!(file.read_to_end(&mut vec![]).await.is_err());
+        let fresh_snapshot = catalogue
+            .publish("root".into(), content(&project, true))
+            .unwrap();
+        assert!(!proof.valid());
+        assert!(
+            state
+                .skill_handle("w", &project, &project, &item.id)
+                .is_none()
+        );
+        assert!(
+            catalogue
+                .skill_read_admission(&project, &project, &item.id)
+                .unwrap()
+                .valid()
+        );
+        assert!(state.validate("w", &project, token).is_err());
+        state.revoke_consumer("w");
+        state.publish_skill_handles("w", &catalogue, &fresh_snapshot, epoch);
+        assert!(
+            state
+                .skill_handle("w", &project, &project, &item.id)
+                .is_none()
+        );
     }
 }

@@ -79,6 +79,7 @@ export function AgentContextSurface({
   const contextPeek = useAgentContextPeek({
     projectPath: owner.projectPath,
     spacePath: owner.spacePath,
+    spaceId: owner.projectPath === owner.spacePath ? null : owner.spaceId,
     instanceKey,
     onOpenProviders,
     properties,

@@ -78,6 +78,11 @@ impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
     fn source_consumer(&self) -> &str {
         self.webview_label
     }
+    fn admits_source_project(&self, project: &Path) -> bool {
+        self.app
+            .state::<crate::app_windows::AppWindowState>()
+            .admits_content_project(self.host, self.window_label, project)
+    }
 }
 
 impl LocalRuntime<'_> {

@@ -7,19 +7,46 @@ impl svode_runtime::agent_context::host::ContextHost for crate::runtime::LocalRu
             .state::<svode_runtime::agent_context::state::AgentContextState>()
             .inner()
     }
+    fn context_handle_epoch(&self, project: &str) -> Option<u64> {
+        use tauri::Manager;
+        let epoch = self
+            .app
+            .state::<svode_runtime::content_source::ContentSourceState>()
+            .epoch(self.webview_label);
+        let project = std::fs::canonicalize(project).ok()?;
+        self.app
+            .state::<crate::app_windows::AppWindowState>()
+            .admits_content_project(self.host, self.window_label, &project)
+            .then_some(epoch)
+    }
     fn publish_context_handles(
         &self,
         snapshot: &svode_core::agent_context::model::AgentContextSnapshot,
+        epoch: u64,
     ) {
         use tauri::Manager;
-        self.app
-            .state::<svode_runtime::content_source::ContentSourceState>()
-            .publish_skill_handles(self.webview_label, snapshot);
+        let Ok(project) = std::fs::canonicalize(&snapshot.content.project_root) else {
+            return;
+        };
+        if self
+            .app
+            .state::<crate::app_windows::AppWindowState>()
+            .admits_content_project(self.host, self.window_label, &project)
+        {
+            self.app
+                .state::<svode_runtime::content_source::ContentSourceState>()
+                .publish_skill_handles(self.webview_label, self.context(), snapshot, epoch);
+        }
     }
-    fn admits_context_handle_for_project(&self, project: &std::path::Path, item_id: &str) -> bool {
+    fn context_source_admission(
+        &self,
+        project: &std::path::Path,
+        target: &std::path::Path,
+        item_id: &str,
+    ) -> Option<svode_runtime::agent_context::state::SkillReadAdmission> {
         use tauri::Manager;
         self.app
             .state::<svode_runtime::content_source::ContentSourceState>()
-            .admits_skill_handle(self.webview_label, project, item_id)
+            .skill_handle(self.webview_label, project, target, item_id)
     }
 }

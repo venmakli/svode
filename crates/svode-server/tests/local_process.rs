@@ -2067,6 +2067,8 @@ async fn exercise_definition_owners() {
     let source_args =
         json!({"kind":"skill_document","spaceId":null,"targetPath":"guide.pdf","itemId":handle});
     let project_address = project_scope(&address);
+    assert!(first.call(project_address.clone(),"content_source_issue", object(json!({"kind":"skill_document","spaceId":child_id,"targetPath":"guide.pdf","itemId":handle}))).await.is_err());
+
     assert!(
         second
             .call(
@@ -4595,6 +4597,13 @@ async fn ordinary_content_is_exact_scoped_streamed_and_revocable() {
         assert_eq!(read_content_bytes(&first,scope.clone(),legacy["capabilityToken"].as_str().unwrap()).await.unwrap(),image);
         assert_eq!(legacy["sourceSpaceRelative"],".");assert_eq!(legacy["sourcePath"],".assets/cover.png");
         for input in [json!({"kind":"document","spaceId":child,"targetPath":"missing.pdf"}),json!({"kind":"image","spaceId":child,"targetPath":"bad.png"}),json!({"kind":"document","targetPath":"notes/document.pdf"}),json!({"kind":"asset","spaceId":child,"targetPath":"../../other/path.png"})]{assert!(first.call(scope.clone(),"content_source_issue",object(input)).await.is_err());}
+        let stalled=call(&first,scope.clone(),"content_source_issue",request.clone()).await;
+        let stalled_token=stalled["capabilityToken"].as_str().unwrap();
+        let mut stalled_stream=first.open_bytes(scope.clone(),Capability::ContentSource,stalled_token.into()).await.unwrap();
+        call(&first,scope.clone(),"content_source_revoke",json!({"capabilityToken":stalled_token})).await;
+        timeout(Duration::from_secs(2),async {
+            loop { match stalled_stream.read().await {Err(_)=>break,Ok(Some(_))=>{},Ok(None)=>panic!("revoked stalled stream completed")} }
+        }).await.expect("revoked stalled stream released without waiting for further credit");
         let mut stream=first.open_bytes(scope.clone(),Capability::ContentSource,token.into()).await.unwrap();assert!(stream.read().await.unwrap().is_some());
         call(&first,scope.clone(),"content_source_revoke",json!({"capabilityToken":token})).await;
         loop{match stream.read().await{Err(_)=>break,Ok(Some(_))=>{},Ok(None)=>panic!("revoked stream completed")}}

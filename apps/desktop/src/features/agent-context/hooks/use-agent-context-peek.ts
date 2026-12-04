@@ -24,6 +24,7 @@ export function useAgentContextPeek({
   instanceKey,
   projectPath,
   spacePath,
+  spaceId,
   onOpenProviders,
   properties,
   snapshot,
@@ -31,6 +32,7 @@ export function useAgentContextPeek({
   instanceKey: string;
   projectPath: string;
   spacePath: string;
+  spaceId: string | null;
   onOpenProviders?: () => void;
   properties: readonly CollectionPropertyDefinition<AgentContextItem>[];
   /** Null while the "Context" is not read. */
@@ -59,6 +61,7 @@ export function useAgentContextPeek({
             file: target.file,
             projectPath,
             spacePath,
+            spaceId,
             item,
             onClose: () => void peek.close(),
           })
@@ -67,7 +70,7 @@ export function useAgentContextPeek({
             peek,
             selection: target,
           }),
-    [onOpenProviders, peek, properties, projectPath, spacePath],
+    [onOpenProviders, peek, properties, projectPath, spacePath, spaceId],
   );
   return { find, peek, render };
 }

@@ -656,7 +656,9 @@ impl Replies<'_> {
             }
             Err(error) => return Err(error),
         };
-        transfer.transmit(source.reader, source.length).await;
+        transfer
+            .transmit_cancellable(source.reader, source.length, source.cancellation)
+            .await;
         Ok(())
     }
 }

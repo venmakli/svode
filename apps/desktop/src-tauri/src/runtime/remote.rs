@@ -526,6 +526,24 @@ impl RemoteProject {
         self.root.to_string_lossy().into_owned()
     }
 
+    async fn ensure_content_binding_current(
+        &self,
+        token: &str,
+        client: &Arc<ChannelClient>,
+    ) -> Result<(), RuntimeError> {
+        self.require_client(&*self.state.lock().await, client)?;
+        if !self
+            .content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .is_some_and(|binding| Arc::ptr_eq(&binding.client, client))
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(())
+    }
+
     /// A source is delivered only by the exact authenticated channel which
     /// issued it. Never reconnect/replay a capability to another instance.
     pub(crate) async fn read_content(
@@ -554,6 +572,8 @@ impl RemoteProject {
                 )
                 .await
                 .map_err(channel_error)?;
+            self.ensure_content_binding_current(token, &binding.client)
+                .await?;
             return Ok((binding.mime, binding.length, Vec::new()));
         }
         let mut stream = binding
@@ -569,16 +589,23 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         let mut bytes = Vec::with_capacity(binding.length as usize);
-        while let Some(chunk) = stream.read().await.map_err(channel_error)? {
+        while let Some(chunk) = stream.read().await.map_err(|error| match error {
+            ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed) => {
+                svode_runtime::content_source::source_changed_error()
+            }
+            ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::Cancelled) => {
+                RuntimeError::AddressDenied
+            }
+            error => channel_error(error),
+        })? {
             bytes.extend(chunk);
             if bytes.len() as u64 > binding.length {
                 return Err(RuntimeError::AddressDenied);
             }
         }
-        self.require_client(&*self.state.lock().await, &binding.client)?;
-        if bytes.len() as u64 != binding.length
-            || !self.content_sources.lock().unwrap().contains_key(token)
-        {
+        self.ensure_content_binding_current(token, &binding.client)
+            .await?;
+        if bytes.len() as u64 != binding.length {
             return Err(RuntimeError::AddressDenied);
         }
         Ok((binding.mime, binding.length, bytes))

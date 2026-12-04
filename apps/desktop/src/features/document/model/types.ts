@@ -217,7 +217,7 @@ export function documentPartCount(
 
 export function documentTargetKey(target: DocumentTarget) {
   return target.kind === "local"
-    ? `local\0${normalizeRuntimePath(target.path)}`
+    ? `local\0${target.sourceScope?.projectPath ?? ""}\0${target.sourceScope?.spacePath ?? ""}\0${normalizeRuntimePath(target.path)}`
     : `${normalizeRuntimePath(target.spacePath)}\0${target.path}`;
 }
 

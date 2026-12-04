@@ -283,6 +283,7 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
         instanceKey,
         projectPath: "/project",
         spacePath: "/project",
+        spaceId: null,
         onOpenProviders,
         properties,
         snapshot,

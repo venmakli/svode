@@ -50,6 +50,7 @@ test("Skill document reads a scoped capability and releases that exact source", 
       inspect: () =>
         inspectAgentContextSkillDocument(
           "/project",
+          null,
           "skill:review",
           "assets/guide.pdf",
         ),

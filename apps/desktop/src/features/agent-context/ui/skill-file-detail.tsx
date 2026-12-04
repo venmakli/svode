@@ -46,11 +46,13 @@ export function createSkillFileScreen({
   item,
   projectPath,
   spacePath,
+  spaceId,
   onClose,
 }: {
   file: AgentContextSkillFile;
   projectPath: string;
   spacePath: string;
+  spaceId: string | null;
   item: AgentContextItem;
   onClose(): void;
 }): CollectionItemPeekScreen {
@@ -92,7 +94,12 @@ export function createSkillFileScreen({
         },
       }
     : agentContextArtifactExternalOpenTarget(openTarget);
-  const source = agentContextSkillFileSource(projectPath, item.id, file.path);
+  const source = agentContextSkillFileSource(
+    projectPath,
+    spaceId,
+    item.id,
+    file.path,
+  );
   return {
     content: (
       <Suspense fallback={<Skeleton className="m-6 h-48" />}>

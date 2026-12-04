@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
+use std::{future::Future, pin::Pin};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -493,15 +494,22 @@ impl Outgoing {
         }
     }
 
-    pub(super) async fn transmit(mut self, reader: impl AsyncRead + Unpin, length: Option<u64>) {
-        let end = match self.copy(reader, length).await {
-            Ok(()) => StreamEnd::Complete,
-            Err(ChannelError::StreamClosed(StreamEnd::Cancelled) | ChannelError::Closed) => {
-                StreamEnd::Cancelled
-            }
-            Err(error) => {
-                tracing::debug!(%error, "runtime stream source failed");
-                StreamEnd::SourceFailed
+    pub(super) async fn transmit(self, reader: impl AsyncRead + Unpin, length: Option<u64>) {
+        self.transmit_cancellable(reader, length, None).await
+    }
+    pub(super) async fn transmit_cancellable(
+        mut self,
+        reader: impl AsyncRead + Unpin,
+        length: Option<u64>,
+        cancellation: Option<Pin<Box<dyn Future<Output = StreamEnd> + Send>>>,
+    ) {
+        let end = tokio::select! {
+            biased;
+            reason=async{match cancellation{Some(cancel)=>cancel.await,None=>std::future::pending().await}}=>reason,
+            result=self.copy(reader,length)=>match result{
+                Ok(())=>StreamEnd::Complete,
+                Err(ChannelError::StreamClosed(StreamEnd::Cancelled)|ChannelError::Closed)=>StreamEnd::Cancelled,
+                Err(error)=>{tracing::debug!(%error,"runtime stream source failed");StreamEnd::SourceFailed}
             }
         };
         self.finish(end);

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 use crate::error::AppError;
 
@@ -12,6 +13,30 @@ use svode_core::agent_context::model::{
 struct PublishedSnapshot {
     generation: u64,
     content: AgentContextSnapshotContent,
+    skill_sources: HashMap<String, Arc<SkillAssociation>>,
+}
+
+/// Read authority projected from one actual published catalogue item. A
+/// later publication invalidates the association before replacing it, so an
+/// old source cannot resurrect even if the same folder is added again.
+#[derive(Debug)]
+struct SkillAssociation {
+    folder: PathBuf,
+    alive: watch::Sender<bool>,
+}
+#[derive(Clone, Debug)]
+pub struct SkillReadAdmission(Arc<SkillAssociation>);
+impl SkillReadAdmission {
+    pub fn directory(&self) -> &Path {
+        &self.0.folder
+    }
+    pub fn valid(&self) -> bool {
+        *self.0.alive.borrow()
+    }
+    pub async fn invalidated(&self) {
+        let mut alive = self.0.alive.subscribe();
+        let _ = alive.wait_for(|alive| !*alive).await;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -38,11 +63,49 @@ impl AgentContextState {
             Some(current) => current.generation.saturating_add(1),
             None => 1,
         };
+        let previous = snapshots.get(&key);
+        let same_scope = previous.is_some_and(|snapshot| {
+            snapshot.content.project_root == content.project_root
+                && snapshot.content.target_root == content.target_root
+        });
+        let mut skill_sources = HashMap::new();
+        for item in content
+            .items
+            .iter()
+            .flat_map(|item| std::iter::once(item).chain(&item.components))
+            .filter(|item| item.kind == ContextItemKind::Skill)
+        {
+            let Some(skill) = &item.skill else { continue };
+            let folder = PathBuf::from(&skill.directory);
+            let projection = previous
+                .filter(|_| same_scope)
+                .and_then(|snapshot| snapshot.skill_sources.get(&item.id))
+                .filter(|source| source.folder == folder)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Arc::new(SkillAssociation {
+                        folder,
+                        alive: watch::channel(true).0,
+                    })
+                });
+            skill_sources.insert(item.id.clone(), projection);
+        }
+        if let Some(previous) = previous {
+            for (item, source) in &previous.skill_sources {
+                if !skill_sources
+                    .get(item)
+                    .is_some_and(|next| Arc::ptr_eq(source, next))
+                {
+                    source.alive.send_replace(false);
+                }
+            }
+        }
         snapshots.insert(
             key,
             PublishedSnapshot {
                 generation,
                 content: content.clone(),
+                skill_sources,
             },
         );
         Ok(AgentContextSnapshot {
@@ -64,19 +127,51 @@ impl AgentContextState {
             .map(|skill| PathBuf::from(&skill.directory))
     }
 
-    pub fn skill_directory_in_project(&self, project: &Path, item_id: &str) -> Option<PathBuf> {
+    /// Issue a proof only from the exact published Project/Space catalogue.
+    /// Another snapshot containing the same inherited skill is not this
+    /// source's authority.
+    pub fn skill_read_admission(
+        &self,
+        project: &Path,
+        target: &Path,
+        item_id: &str,
+    ) -> Option<SkillReadAdmission> {
         let snapshots = self.snapshots.lock().ok()?;
         snapshots
             .values()
-            .filter(|snapshot| {
+            .find(|snapshot| {
                 std::fs::canonicalize(&snapshot.content.project_root)
-                    .is_ok_and(|root| root == project)
-            })
-            .flat_map(|snapshot| &snapshot.content.items)
-            .flat_map(|item| std::iter::once(item).chain(&item.components))
-            .find(|item| item.id == item_id && item.kind == ContextItemKind::Skill)
-            .and_then(|item| item.skill.as_ref())
-            .map(|skill| PathBuf::from(&skill.directory))
+                    .is_ok_and(|path| path == project)
+                    && std::fs::canonicalize(&snapshot.content.target_root)
+                        .is_ok_and(|path| path == target)
+            })?
+            .skill_sources
+            .get(item_id)
+            .filter(|source| *source.alive.borrow())
+            .cloned()
+            .map(SkillReadAdmission)
+    }
+
+    /// Capture a handle from the exact snapshot just returned to this
+    /// consumer, not a newer association that reused its display ID.
+    pub fn skill_read_admissions_for_snapshot(
+        &self,
+        snapshot: &AgentContextSnapshot,
+    ) -> HashMap<String, SkillReadAdmission> {
+        let Ok(snapshots) = self.snapshots.lock() else {
+            return HashMap::new();
+        };
+        let Some(current) = snapshots.values().find(|current| {
+            current.generation == snapshot.generation && current.content == snapshot.content
+        }) else {
+            return HashMap::new();
+        };
+        current
+            .skill_sources
+            .iter()
+            .filter(|(_, source)| *source.alive.borrow())
+            .map(|(id, source)| (id.clone(), SkillReadAdmission(source.clone())))
+            .collect()
     }
 
     pub fn targets_observing_project_path(&self, path: &Path) -> Vec<(String, String)> {

@@ -64,19 +64,41 @@ async fn read(
         }
         return Ok(result);
     }
+    let binding = app.state::<crate::app_windows::AppWindowState>();
+    let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
+    let host = embedded
+        .get()
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    let project = binding
+        .bound_content_project(host, window.label())
+        .ok_or(RuntimeError::AddressDenied)?;
     let source = app.state::<ContentSourceState>();
-    let context = app.state::<svode_runtime::agent_context::state::AgentContextState>();
-    let mut file = source.open_for_consumer(&context, label, token)?;
+    let mut file = source.open(label, &project, token)?;
     let length = file.length();
     let mime = file.mime().to_owned();
     let mut bytes = Vec::new();
     if !head {
-        file.read_to_end(&mut bytes)
-            .await
-            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        if file.read_to_end(&mut bytes).await.is_err() {
+            source.validate(label, &project, token)?;
+            return Err(svode_runtime::content_source::source_changed_error());
+        }
         if bytes.len() as u64 != length {
             return Err(RuntimeError::RuntimeUnavailable);
         }
+    }
+    // A completed read is not permission to return bytes to a window that
+    // has since retargeted, lost its binding or revoked the consumer.
+    if routes.window(window.label()).is_some()
+        || !binding.admits_content_project(host, window.label(), &project)
+    {
+        return Err(RuntimeError::AddressDenied);
+    }
+    source.validate(label, &project, token)?;
+    if routes.window(window.label()).is_some()
+        || !binding.admits_content_project(host, window.label(), &project)
+    {
+        return Err(RuntimeError::AddressDenied);
     }
     Ok((mime, length, bytes))
 }

@@ -14,14 +14,16 @@ use crate::error::AppError;
 
 pub trait ContextHost: AgentHost {
     fn context(&self) -> &AgentContextState;
-    fn publish_context_handles(&self, _snapshot: &AgentContextSnapshot) {}
-    fn admits_context_handle_for_project(&self, project: &std::path::Path, item_id: &str) -> bool {
-        self.admits_context_handle(item_id)
-            && self
-                .context()
-                .skill_directory_in_project(project, item_id)
-                .is_some()
+    fn context_handle_epoch(&self, _project: &str) -> Option<u64> {
+        Some(0)
     }
+    fn publish_context_handles(&self, _snapshot: &AgentContextSnapshot, _epoch: u64) {}
+    fn context_source_admission(
+        &self,
+        project: &std::path::Path,
+        target: &std::path::Path,
+        item_id: &str,
+    ) -> Option<crate::agent_context::state::SkillReadAdmission>;
     fn admits_context_handle(&self, _item_id: &str) -> bool {
         true
     }
@@ -33,10 +35,13 @@ impl<T: ContextHost + Sync> AgentContextOperations for T {
         project_path: String,
         space_path: String,
     ) -> Result<ContextProjection, AppError> {
+        let epoch = self.context_handle_epoch(&project_path);
         let state = self.context();
         let agents = self.setup();
         let snapshot = discover_and_publish(state, agents, project_path, space_path).await?;
-        self.publish_context_handles(&snapshot);
+        if let Some(epoch) = epoch {
+            self.publish_context_handles(&snapshot, epoch);
+        }
         let identity = self.identity_host().identity();
         Ok(ContextProjection {
             snapshot,
@@ -50,10 +55,13 @@ impl<T: ContextHost + Sync> AgentContextOperations for T {
         project_path: String,
         space_path: String,
     ) -> Result<ContextProjection, AppError> {
+        let epoch = self.context_handle_epoch(&project_path);
         let state = self.context();
         let agents = self.setup();
         let snapshot = discover_and_publish(state, agents, project_path, space_path).await?;
-        self.publish_context_handles(&snapshot);
+        if let Some(epoch) = epoch {
+            self.publish_context_handles(&snapshot, epoch);
+        }
         let identity = self.identity_host().identity();
         Ok(ContextProjection {
             snapshot,

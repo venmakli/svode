@@ -341,8 +341,15 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
     fn publish_context_handles(
         &self,
         snapshot: &svode_core::agent_context::model::AgentContextSnapshot,
+        epoch: u64,
     ) {
         use svode_core::agent_context::model::ContextItemKind;
+        self.sources.publish_skill_handles(
+            &self.terminal_connection,
+            self.context(),
+            snapshot,
+            epoch,
+        );
         let project = snapshot.content.project_root.clone();
         let ids = snapshot
             .content
@@ -360,17 +367,17 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
             .extend(ids);
     }
 
-    fn admits_context_handle_for_project(&self, project: &Path, item_id: &str) -> bool {
-        self.placement.serves(project)
-            && self
-                .context_handles
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(root, ids)| {
-                    std::fs::canonicalize(root).is_ok_and(|path| path == project)
-                        && ids.contains(item_id)
-                })
+    fn context_source_admission(
+        &self,
+        project: &Path,
+        target: &Path,
+        item_id: &str,
+    ) -> Option<svode_runtime::agent_context::state::SkillReadAdmission> {
+        if !self.placement.serves(project) {
+            return None;
+        }
+        self.sources
+            .skill_handle(&self.terminal_connection, project, target, item_id)
     }
     fn admits_context_handle(&self, item_id: &str) -> bool {
         self.context_handles
@@ -810,6 +817,9 @@ impl svode_runtime::content_source::ContentSourceHost for ClientPlacement {
     fn source_consumer(&self) -> &str {
         &self.terminal_connection
     }
+    fn admits_source_project(&self, project: &Path) -> bool {
+        self.placement.serves(project)
+    }
 }
 
 impl ChannelStreamProvider for ClientPlacement {
@@ -827,14 +837,12 @@ impl ChannelStreamProvider for ClientPlacement {
                 else {
                     return Err(RuntimeError::AddressDenied);
                 };
-                let file = self.sources.open(
-                    self.placement.context(),
-                    &self.terminal_connection,
-                    project,
-                    object,
-                )?;
+                let file = self
+                    .sources
+                    .open(&self.terminal_connection, project, object)?;
                 let length = file.length();
-                return Ok(StreamSource::bytes(file, Some(length)));
+                let cancelled = file.cancelled();
+                return Ok(StreamSource::bytes(file, Some(length)).with_cancellation(cancelled));
             }
 
             if capability == Capability::Spaces && matches!(target, ResolvedAddress::Project(_))

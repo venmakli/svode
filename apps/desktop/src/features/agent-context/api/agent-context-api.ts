@@ -91,6 +91,7 @@ export async function loadAgentContextSkillMarkdown(
  */
 export function agentContextSkillFileSource(
   projectPath: string,
+  spaceId: string | null,
   itemId: string,
   path: string,
 ) {
@@ -99,10 +100,11 @@ export function agentContextSkillFileSource(
     | undefined;
   return {
     createMediaSource: () =>
-      createAgentContextSkillMediaSource(projectPath, itemId, path),
+      createAgentContextSkillMediaSource(projectPath, spaceId, itemId, path),
     inspectDocument: async () => {
       issued = await inspectAgentContextSkillDocument(
         projectPath,
+        spaceId,
         itemId,
         path,
       );

@@ -30,6 +30,7 @@ struct ServedCopy {
     file: Mutex<(String, usize)>,
     tree: &'static str,
     reading: Notify,
+    gate_content_validate: AtomicBool,
     respond: Notify,
 }
 
@@ -54,6 +55,7 @@ impl ServedCopy {
             file: Mutex::new((body.into(), 1)),
             tree,
             reading: Notify::new(),
+            gate_content_validate: AtomicBool::new(false),
             respond: Notify::new(),
         })
     }
@@ -403,6 +405,12 @@ impl ServedCopy {
                 }
                 "content_source_validate" | "content_source_revoke" => {
                     assert_eq!(params["capabilityToken"], "test-content-token");
+                    if operation == "content_source_validate"
+                        && self.gate_content_validate.load(Ordering::Relaxed)
+                    {
+                        self.reading.notify_one();
+                        self.respond.notified().await;
+                    }
                     Value::Null
                 }
                 "app_process_status" => {
@@ -1090,6 +1098,21 @@ async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
             .await
             .is_err()
     );
+    a.gate_content_validate.store(true, Ordering::Relaxed);
+    let late = tokio::spawn({
+        let route = route.clone();
+        async move { route.read_content("test-content-token", true).await }
+    });
+    a.reading.notified().await;
+    route
+        .content_sources
+        .lock()
+        .unwrap()
+        .remove("test-content-token");
+    a.respond.notify_one();
+    assert!(late.await.unwrap().is_err());
+    a.gate_content_validate.store(false, Ordering::Relaxed);
+    route.call("content_source_issue",json!({"projectPath":key_a,"spaceId":space,"kind":"asset","targetPath":"../.assets/cover.png"}),None).await.unwrap();
     route
         .call(
             "content_source_revoke",

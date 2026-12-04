@@ -179,6 +179,27 @@ impl AppWindowState {
         self.lock().window_projects.get(label).cloned()
     }
 
+    /// Resolve only this window's current binding through the existing
+    /// runtime registry, not a project path supplied by a stale renderer.
+    pub(crate) fn bound_content_project(
+        &self,
+        host: &svode_runtime::identity::RuntimeHost,
+        label: &str,
+    ) -> Option<PathBuf> {
+        let id = self.bound_project_id(label)?;
+        let entry = host.resolve_project(&host.local_project_address(id)).ok()?;
+        std::fs::canonicalize(entry.path).ok()
+    }
+
+    pub(crate) fn admits_content_project(
+        &self,
+        host: &svode_runtime::identity::RuntimeHost,
+        label: &str,
+        project: &std::path::Path,
+    ) -> bool {
+        self.bound_content_project(host, label).as_deref() == Some(project)
+    }
+
     fn project_window_label(&self, project_id: &str) -> Option<String> {
         self.lock().project_windows.get(project_id).cloned()
     }
@@ -583,7 +604,13 @@ pub fn hand_off_to_project_window(
 /// not discard the detached renderer's in-memory draft or its fence against
 /// local fallback. The route remains suspended until the user leaves it.
 pub(crate) fn release_saved_binding(app: &AppHandle, project_id: &str) {
-    if app.state::<AppWindowState>().release_project(project_id) {
+    let state = app.state::<AppWindowState>();
+    let consumer = state.project_window_label(project_id);
+    if state.release_project(project_id) {
+        if let Some(label) = consumer {
+            app.state::<svode_runtime::content_source::ContentSourceState>()
+                .revoke_consumer(&label);
+        }
         emit_project_windows_changed(app);
         remember_last_view(app);
     }
@@ -591,7 +618,13 @@ pub(crate) fn release_saved_binding(app: &AppHandle, project_id: &str) {
 
 /// Frees the window of a project removed from the list.
 pub fn release_project_window(app: &AppHandle, project_id: &str) {
-    if app.state::<AppWindowState>().release_project(project_id) {
+    let state = app.state::<AppWindowState>();
+    let consumer = state.project_window_label(project_id);
+    if state.release_project(project_id) {
+        if let Some(label) = consumer {
+            app.state::<svode_runtime::content_source::ContentSourceState>()
+                .revoke_consumer(&label);
+        }
         if let Some(routes) = app.try_state::<crate::runtime::remote::RemoteRoutes>() {
             routes.release_project(project_id);
         }
@@ -980,6 +1013,41 @@ mod tests {
 
     fn is_home(state: &AppWindowState, label: &str) -> bool {
         matches!(state.intent_for_window(label), Some(WindowOpenIntent::Home))
+    }
+
+    #[test]
+    fn ordinary_source_admission_and_postflight_follow_current_bound_copy() {
+        let config = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let a = fixture.path().join("a");
+        let b = fixture.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let a = a.canonicalize().unwrap();
+        let b = b.canonicalize().unwrap();
+        svode_core::project::registry::add(config.path(), "project-a", a.to_str().unwrap())
+            .unwrap();
+        svode_core::project::registry::add(config.path(), "project-b", b.to_str().unwrap())
+            .unwrap();
+        let host = svode_runtime::identity::RuntimeHost::open(config.path()).unwrap();
+        let state = AppWindowState::new();
+        state.bind_project("main", "project-a", WindowView::Project);
+        assert!(state.admits_content_project(&host, "main", &a));
+        assert!(!state.admits_content_project(&host, "main", &b));
+        let in_flight_copy = state.bound_content_project(&host, "main").unwrap();
+
+        state.bind_project("main", "project-b", WindowView::Project);
+        assert!(
+            !state.admits_content_project(&host, "main", &a),
+            "late issue"
+        );
+        assert!(
+            !state.admits_content_project(&host, "main", &in_flight_copy),
+            "late delivery"
+        );
+        assert!(state.admits_content_project(&host, "main", &b));
+        state.release_project("project-b");
+        assert!(!state.admits_content_project(&host, "main", &b));
     }
 
     #[test]

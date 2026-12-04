@@ -1197,7 +1197,7 @@ impl RemoteProject {
                 };
             }
             self.require_client(&*self.state.lock().await, &binding.client)?;
-            return binding
+            let reply = binding
                 .client
                 .call(
                     target,
@@ -1205,7 +1205,12 @@ impl RemoteProject {
                     Map::from_iter([("capabilityToken".into(), json!(token))]),
                 )
                 .await
-                .map_err(channel_error);
+                .map_err(channel_error)?;
+            if operation == "content_source_validate" {
+                self.ensure_content_binding_current(token, &binding.client)
+                    .await?;
+            }
+            return Ok(reply);
         }
         let client = self.connect(None).await?;
         if !client

@@ -243,11 +243,12 @@ export function readAgentContextSkillFile(itemId: string, path: string) {
 /** A document of a skill folder, through its issued catalogue item and project. */
 export function inspectAgentContextSkillDocument(
   projectPath: string,
+  spaceId: string | null,
   itemId: string,
   path: string,
 ) {
   return issueContentSource<DocumentSourceDescriptorDto>(
-    { projectPath, spaceId: null, targetPath: path },
+    { projectPath, spaceId, targetPath: path },
     "skill_document",
     { itemId },
   );
@@ -260,12 +261,13 @@ export function readAgentContextSkillDocument(
 }
 export function createAgentContextSkillMediaSource(
   projectPath: string,
+  spaceId: string | null,
   itemId: string,
   path: string,
 ) {
   if (isImageSourcePath(path))
     return issueContentSource<MediaSourceSessionDto>(
-      { projectPath, spaceId: null, targetPath: path },
+      { projectPath, spaceId, targetPath: path },
       "skill_image",
       { itemId },
     );
