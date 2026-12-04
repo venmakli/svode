@@ -63,8 +63,7 @@ impl WatchHost for TestHost {
 
     fn collect_byte_source_changes(
         &self,
-        _path: &Path,
-        _removed_directory: bool,
+        _observation: ByteSourceObservation<'_>,
         _changes: &mut ByteSourceChanges,
     ) {
     }

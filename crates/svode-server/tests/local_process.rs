@@ -5921,12 +5921,16 @@ async fn web_roots_deliver_exact_resources_without_host_listener_and_observe_ign
         call(&first,scope.clone(),"content_source_validate",json!({"capabilityToken":token})).await;
         assert!(second.call(scope.clone(),"content_source_validate",object(json!({"capabilityToken":token}))).await.is_err());
         let prepared=|token:&str,path:&str,head:bool|json!({"capabilityToken":token,"relative":path,"theme":"dark","head":head});
-        let descriptor=call(&first,scope.clone(),"content_source_web_resource",prepared(token,"",true)).await;
+        async fn prepare_resource(client:&ChannelClient,scope:RequestAddress,token:&str,path:&str,head:bool)->Value{
+            client.call(scope,"content_source_web_resource",object(json!({"capabilityToken":token,"relative":path,"theme":"dark","head":head}))).await
+                .unwrap_or_else(|error|panic!("web resource preparation {path:?} (head={head}): {error:?}"))
+        }
+        let descriptor=prepare_resource(&first,scope.clone(),token,"",true).await;
         assert_eq!(descriptor["mime"],"text/html; charset=windows-1252");assert!(descriptor["ticket"].is_null());
         async fn bytes(client:&ChannelClient,scope:RequestAddress,token:&str,path:&str)->Vec<u8>{
-            let descriptor=call(client,scope.clone(),"content_source_web_resource",json!({"capabilityToken":token,"relative":path,"theme":"dark","head":false})).await;
-            let mut reader=client.open_web_resource(scope,token.into(),descriptor["ticket"].as_str().unwrap().into()).await.unwrap();
-            let mut bytes=vec![];while let Some(chunk)=reader.read().await.unwrap(){bytes.extend(chunk);}
+            let descriptor=prepare_resource(client,scope.clone(),token,path,false).await;
+            let mut reader=client.open_web_resource(scope,token.into(),descriptor["ticket"].as_str().unwrap().into()).await.unwrap_or_else(|error|panic!("open web resource {path:?}: {error:?}"));
+            let mut bytes=vec![];while let Some(chunk)=reader.read().await.unwrap_or_else(|error|panic!("read web resource {path:?}: {error:?}")){bytes.extend(chunk);}
             assert_eq!(bytes.len() as u64,descriptor["length"].as_u64().unwrap());bytes
         }
         let fragment=bytes(&first,scope.clone(),token,"").await;
@@ -5954,7 +5958,7 @@ async fn web_roots_deliver_exact_resources_without_host_listener_and_observe_ign
         assert_eq!(bytes(&first,scope.clone(),skill_token,"guide.css").await,b"body{}");
         // An allowed but ignored resource changes while its stream has
         // withheld all credit. No provider/Git user setup involved.
-        let old=call(&first,scope.clone(),"content_source_web_resource",prepared(token,"data/ignored.json",false)).await;
+        let old=prepare_resource(&first,scope.clone(),token,"data/ignored.json",false).await;
         let old_ticket=old["ticket"].as_str().unwrap();
         let mut stalled=first.open_web_resource(scope.clone(),token.into(),old_ticket.into()).await.unwrap();
         assert!(first.open_web_resource(scope.clone(),token.into(),old_ticket.into()).await.is_err());

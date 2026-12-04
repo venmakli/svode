@@ -9,7 +9,7 @@ use crate::RuntimeError;
 use crate::agent_context::state::SkillReadAdmission;
 use crate::attachments::source::resolve_registered_owner;
 use crate::channel::StreamEnd;
-use crate::watcher::ByteSourceChanges;
+use crate::watcher::{ByteSourceChanges, ByteSourceObservation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,9 +18,9 @@ use std::{
     io::{self, Cursor, Read as _},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind};
 use svode_core::apps::manifest::{
@@ -117,6 +117,7 @@ struct WebSource {
     entry_relative: String,
     profile: Profile,
     admission: Admission,
+    admitted_at: OnceLock<Instant>,
     terminal: watch::Sender<Option<StreamEnd>>,
     revision: watch::Sender<u64>,
     observer: Mutex<Option<notify::RecommendedWatcher>>,
@@ -312,6 +313,7 @@ impl WebSources {
             entry_relative: entry_relative.clone(),
             profile: resolved.profile,
             admission: resolved.admission,
+            admitted_at: OnceLock::new(),
             terminal: watch::channel(None).0,
             revision: watch::channel(0).0,
             observer: Mutex::new(None),
@@ -331,9 +333,14 @@ impl WebSources {
                 source.root.clone(),
                 source.entry.clone(),
                 single_file,
-                move || {
+                move |resource_received_at| {
                     if let Some(source) = weak.upgrade() {
-                        source.changed(&notify_id);
+                        let invalid = source.validate_scope().is_err();
+                        if invalid
+                            || resource_received_at.is_some_and(|at| source.owns_event_at(at))
+                        {
+                            source.changed(&notify_id, invalid);
+                        }
                     }
                 },
             )
@@ -349,6 +356,10 @@ impl WebSources {
         {
             return Err(RuntimeError::TransportBusy);
         }
+        source
+            .admitted_at
+            .set(Instant::now())
+            .expect("new web source admission");
         sources.insert(id.clone(), source.clone());
         drop(sources);
         if let Admission::Skill { proof, .. } = &source.admission {
@@ -358,7 +369,7 @@ impl WebSources {
             let observed = id.clone();
             tokio::spawn(async move {
                 tokio::select! {
-                    ()=proof.invalidated()=>{if let Some(source)=weak.upgrade(){source.changed(&observed);}},
+                    ()=proof.invalidated()=>{if let Some(source)=weak.upgrade(){source.changed(&observed, true);}},
                     _=terminal.wait_for(Option::is_some)=>{},
                 }
             });
@@ -405,7 +416,7 @@ impl WebSources {
         Some(
             source
                 .validate_scope()
-                .inspect_err(|_| source.changed(token)),
+                .inspect_err(|_| source.changed(token, true)),
         )
     }
     pub(super) fn revoke(&self, consumer: &str, project: Option<&Path>, token: &str) {
@@ -452,31 +463,38 @@ impl WebSources {
     }
     pub(super) fn collect_changes(
         &self,
-        path: &Path,
-        directory: bool,
+        observation: ByteSourceObservation<'_>,
         changes: &mut ByteSourceChanges,
     ) {
+        let path = observation.path;
         for (token, source) in self.sources.lock().unwrap().iter() {
-            let membership_change = source.project.as_ref().is_some_and(|project| {
-                path.starts_with(project)
-                    && path.ends_with(".svode/config.json")
-                    && source.validate_scope().is_err()
-            });
-            let boundary_changed = source.root.starts_with(path)
-                || membership_change
+            // Ancestor watches are needed for root relocation/deletion and
+            // registered membership loss, not another resource revision.
+            let boundary = source.root.starts_with(path)
+                || source.project.as_ref().is_some_and(|project| {
+                    path.starts_with(project) && path.ends_with(".svode/config.json")
+                })
                 || matches!(&source.admission, Admission::App { manifest, .. } if manifest == path);
-            if boundary_changed
-                || (source.observer.lock().unwrap().is_none()
-                    && source.matches_change(path, directory))
+            let invalid = boundary && source.validate_scope().is_err();
+            // Each issue selects an exact Space observation. A recursive
+            // project (or ancestor) watch sees the same child events, but is
+            // not this source's ordinary resource owner. Skill and outside
+            // absolute HTML have their own direct observation.
+            let owns_resource = matches!(
+                &source.admission,
+                Admission::Space { space, .. } | Admission::App { space, .. }
+                    if space == observation.root
+            );
+            if invalid
+                || (owns_resource
+                    && source.owns_event_at(observation.received_at)
+                    && source.matches_change(path, observation.removed_directory))
             {
-                match source.profile {
-                    Profile::App => {
-                        changes.apps.insert(token.clone());
-                    }
-                    Profile::Document { .. } => {
-                        changes.documents.insert(token.clone());
-                    }
-                }
+                changes
+                    .tokens
+                    .entry(token.clone())
+                    .and_modify(|retire| *retire |= invalid)
+                    .or_insert(invalid);
             }
         }
     }
@@ -484,14 +502,17 @@ impl WebSources {
         let changed = {
             let sources = self.sources.lock().unwrap();
             changes
-                .apps
+                .tokens
                 .into_iter()
-                .chain(changes.documents)
-                .filter_map(|token| sources.get(&token).map(|source| (token, source.clone())))
+                .filter_map(|(token, invalid)| {
+                    sources
+                        .get(&token)
+                        .map(|source| (token, source.clone(), invalid))
+                })
                 .collect::<Vec<_>>()
         };
-        for (token, source) in changed {
-            source.changed(&token);
+        for (token, source, invalid) in changed {
+            source.changed(&token, invalid);
         }
     }
 }
@@ -571,11 +592,10 @@ impl ContentSourceState {
     }
     pub fn collect_web_changes(
         &self,
-        path: &Path,
-        directory: bool,
+        observation: ByteSourceObservation<'_>,
         changes: &mut ByteSourceChanges,
     ) {
-        self.web.collect_changes(path, directory, changes);
+        self.web.collect_changes(observation, changes);
     }
     pub fn publish_web_changes(&self, changes: ByteSourceChanges) {
         self.web.publish_changes(changes);
@@ -731,6 +751,14 @@ pub fn html_app_directory(
 }
 
 impl WebSource {
+    fn owns_event_at(&self, received_at: Instant) -> bool {
+        // Only callback receipt is ordered here. Equal file metadata never
+        // deduplicates any event actually received after token publication.
+        self.admitted_at
+            .get()
+            .is_some_and(|admitted| received_at >= *admitted)
+    }
+
     fn live(&self) -> Result<(), RuntimeError> {
         if self.terminal.borrow().is_some() {
             return Err(RuntimeError::AddressDenied);
@@ -826,13 +854,13 @@ impl WebSource {
         }
         self.live()
     }
-    fn changed(&self, token: &str) {
+    fn changed(&self, token: &str, force_invalid: bool) {
         if self.live().is_err() {
             return;
         }
         // Permissible changes invalidate in-flight reads, not the visible
         // App/root selection. A lost scope permanently retires the token.
-        let invalid = self.validate_scope().is_err();
+        let invalid = force_invalid || self.validate_scope().is_err();
         self.revision.send_modify(|rev| *rev += 1);
         self.prepared.lock().unwrap().clear();
         if invalid {
@@ -844,6 +872,20 @@ impl WebSource {
         (self.notify)(token, invalid);
     }
     fn matches_change(&self, path: &Path, directory: bool) -> bool {
+        // A root App's publicRoot can contain registered child Spaces;
+        // their files are not resources of the root owner.
+        if let Admission::Space { space, .. } | Admission::App { space, .. } = &self.admission {
+            let Some(relative) = path
+                .strip_prefix(space)
+                .ok()
+                .and_then(|path| path_to_repo_path(path, RootMode::Reject).ok())
+            else {
+                return false;
+            };
+            if super::document::reject_registered_space_boundary(space, &relative).is_err() {
+                return false;
+            }
+        }
         match self.profile {
             Profile::Document { single_file } => {
                 is_document_change(&self.root, &self.entry, single_file, path, directory)
@@ -1248,7 +1290,15 @@ mod tests {
         let aborted = stalled.cancelled();
         fs::write(report.join("data.csv"), "second").unwrap();
         let mut changes = ByteSourceChanges::default();
-        state.collect_web_changes(&report.join("data.csv"), false, &mut changes);
+        state.collect_web_changes(
+            ByteSourceObservation {
+                root: &root,
+                path: &report.join("data.csv"),
+                removed_directory: false,
+                received_at: Instant::now(),
+            },
+            &mut changes,
+        );
         state.publish_web_changes(changes);
         assert_eq!(aborted.await, StreamEnd::SourceFailed);
         assert!(stalled.read_to_end(&mut vec![]).await.is_err());
@@ -1275,7 +1325,15 @@ mod tests {
             .unwrap();
         fs::remove_file(report.join("view.html")).unwrap();
         let mut changes = ByteSourceChanges::default();
-        state.collect_web_changes(&report.join("view.html"), false, &mut changes);
+        state.collect_web_changes(
+            ByteSourceObservation {
+                root: &root,
+                path: &report.join("view.html"),
+                removed_directory: false,
+                received_at: Instant::now(),
+            },
+            &mut changes,
+        );
         state.publish_web_changes(changes);
         assert!(
             state
@@ -1301,6 +1359,228 @@ mod tests {
                 .prepare_web_resource("w", Some(&root), id, "", Theme::Light, true)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn recursive_observers_route_only_current_owner_events_and_preserve_lost_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        project(&root);
+        let child = root.join("notes");
+        let report = child.join("report");
+        let unrelated = root.join("unrelated");
+        fs::create_dir_all(&report).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        let mut config = svode_core::space_config::read(&root).unwrap();
+        config.spaces = Some(vec![svode_core::space_config::SpaceRef {
+            id: "notes".into(),
+            path: "notes".into(),
+            repo: None,
+            extensions: Default::default(),
+        }]);
+        svode_core::space_config::write(&root, &config).unwrap();
+        let data = report.join("data.json");
+        fs::write(&data, "first").unwrap();
+        fs::write(report.join("entry.html"), "<p>child</p>").unwrap();
+        fs::write(unrelated.join("entry.html"), "<p>root</p>").unwrap();
+        fs::write(
+            root.join(APP_MANIFEST_NAME),
+            "runtime:\n  type: static\n  publicRoot: .\n  entry: unrelated/entry.html\n",
+        )
+        .unwrap();
+        let state = ContentSourceState::default();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let notifier = {
+            let observed = observed.clone();
+            Arc::new(move |token: &str, invalid| {
+                observed.lock().unwrap().push((token.to_owned(), invalid))
+            }) as Notify
+        };
+        let child_token = state
+            .issue_test_web(
+                "w",
+                &root,
+                Some("notes"),
+                "report/entry.html",
+                WebSourceKind::Html,
+                notifier.clone(),
+            )
+            .unwrap()
+            .capability_token;
+        let root_token = state
+            .issue_test_web(
+                "w",
+                &root,
+                None,
+                "unrelated/entry.html",
+                WebSourceKind::Html,
+                notifier.clone(),
+            )
+            .unwrap()
+            .capability_token;
+        let app_token = state
+            .issue_test_web("w", &root, None, ".", WebSourceKind::StaticApp, notifier)
+            .unwrap()
+            .capability_token;
+        let source = state.web.get("w", Some(&root), &child_token).unwrap();
+        let queued_before_issue =
+            *source.admitted_at.get().unwrap() - std::time::Duration::from_millis(1);
+        let report_event = |watch_root: &Path, path: &Path, received_at: Instant| {
+            let mut changes = ByteSourceChanges::default();
+            state.collect_web_changes(
+                ByteSourceObservation {
+                    root: watch_root,
+                    path,
+                    removed_directory: false,
+                    received_at,
+                },
+                &mut changes,
+            );
+            state.publish_web_changes(changes);
+        };
+        // A queued-before-admission event may be processed after the first
+        // request. It names bytes this source already admitted/read.
+        let prepared = state
+            .prepare_web_resource(
+                "w",
+                Some(&root),
+                &child_token,
+                "data.json",
+                Theme::Light,
+                false,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        report_event(&child, &data, queued_before_issue);
+        assert_eq!(*source.revision.borrow(), 0);
+        let mut body = state
+            .open_web_resource("w", Some(&root), &child_token, &prepared)
+            .unwrap();
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"first");
+        drop(body);
+        // Both watches report one physical change; their separate debounce
+        // windows must not cancel a fresh reply between those reports.
+        fs::write(&data, "second generation").unwrap();
+        let received = Instant::now();
+        report_event(&child, &data, received);
+        assert_eq!(*source.revision.borrow(), 1);
+        let prepared = state
+            .prepare_web_resource(
+                "w",
+                Some(&root),
+                &child_token,
+                "data.json",
+                Theme::Light,
+                false,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        report_event(&root, &data, received);
+        report_event(&root, &child, Instant::now()); // still-live ancestor metadata
+        assert_eq!(*source.revision.borrow(), 1);
+        let mut body = state
+            .open_web_resource("w", Some(&root), &child_token, &prepared)
+            .unwrap();
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"second generation");
+        drop(body);
+        // A genuinely later owner event is not time/path-deduplicated.
+        let prepared = state
+            .prepare_web_resource(
+                "w",
+                Some(&root),
+                &child_token,
+                "data.json",
+                Theme::Light,
+                false,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        fs::write(&data, "third").unwrap();
+        report_event(&root, &data, Instant::now());
+        report_event(&child, &data, Instant::now());
+        assert_eq!(*source.revision.borrow(), 2);
+        assert!(
+            state
+                .open_web_resource("w", Some(&root), &child_token, &prepared)
+                .is_err()
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![(child_token.clone(), false), (child_token.clone(), false)]
+        );
+        // Removal can be seen only by the ancestor watch. Once observed,
+        // this token must not revive even if its folder is moved back before
+        // the debounced publications finish.
+        let moved = root.join("moved");
+        fs::rename(&child, &moved).unwrap();
+        let mut changes = ByteSourceChanges::default();
+        state.collect_web_changes(
+            ByteSourceObservation {
+                root: &root,
+                path: &child,
+                removed_directory: true,
+                received_at: queued_before_issue,
+            },
+            &mut changes,
+        );
+        fs::rename(&moved, &child).unwrap();
+        state.publish_web_changes(changes);
+        assert!(state.web.get("w", Some(&root), &child_token).is_err());
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                (child_token.clone(), false),
+                (child_token.clone(), false),
+                (child_token, true)
+            ]
+        );
+        assert_eq!(
+            *state
+                .web
+                .get("w", Some(&root), &root_token)
+                .unwrap()
+                .revision
+                .borrow(),
+            0
+        );
+        assert_eq!(
+            *state
+                .web
+                .get("w", Some(&root), &app_token)
+                .unwrap()
+                .revision
+                .borrow(),
+            0
+        );
+        assert!(
+            state
+                .prepare_web_resource(
+                    "w",
+                    Some(&root),
+                    &app_token,
+                    "notes/report/data.json",
+                    Theme::Light,
+                    true
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .prepare_web_resource("w", Some(&root), &root_token, "", Theme::Light, true)
+                .await
+                .is_ok()
         );
     }
 
@@ -1418,8 +1698,24 @@ mod tests {
                 .is_err()
         );
         let mut changes = ByteSourceChanges::default();
-        state.collect_web_changes(&public.join("style.css"), false, &mut changes);
-        state.collect_web_changes(&app.join("outside.txt"), false, &mut changes);
+        state.collect_web_changes(
+            ByteSourceObservation {
+                root: &root,
+                path: &public.join("style.css"),
+                removed_directory: false,
+                received_at: Instant::now(),
+            },
+            &mut changes,
+        );
+        state.collect_web_changes(
+            ByteSourceObservation {
+                root: &root,
+                path: &app.join("outside.txt"),
+                removed_directory: false,
+                received_at: Instant::now(),
+            },
+            &mut changes,
+        );
         state.publish_web_changes(changes);
         assert_eq!(*observed.lock().unwrap(), vec![(id.clone(), false)]);
         let before = state.web_lifetime("w", Some(&root), id).unwrap();
@@ -1429,7 +1725,15 @@ mod tests {
         )
         .unwrap();
         let mut changes = ByteSourceChanges::default();
-        state.collect_web_changes(&manifest, false, &mut changes);
+        state.collect_web_changes(
+            ByteSourceObservation {
+                root: &root,
+                path: &manifest,
+                removed_directory: false,
+                received_at: Instant::now(),
+            },
+            &mut changes,
+        );
         state.publish_web_changes(changes);
         assert_eq!(observed.lock().unwrap().last(), Some(&(id.clone(), true)));
         assert!(before.borrow().is_some());

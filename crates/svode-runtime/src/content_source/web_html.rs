@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use notify::event::RemoveKind;
@@ -305,17 +305,28 @@ pub(crate) fn observe_outside(
     root: PathBuf,
     entry: PathBuf,
     single_file: bool,
-    on_change: impl Fn() + Send + 'static,
+    on_change: impl Fn(Option<Instant>) + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
-    let (changes, received) = mpsc::channel::<()>();
+    let (changes, received) = mpsc::channel::<Option<Instant>>();
     let watched_root = root.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let received_at = Instant::now();
         let Ok(event) = result else { return };
+        if matches!(event.kind, EventKind::Access(_)) {
+            return;
+        }
         let removed_directory = matches!(event.kind, EventKind::Remove(RemoveKind::Folder));
-        if event.paths.iter().any(|path| {
+        let resource_changed = event.paths.iter().any(|path| {
             is_document_change(&watched_root, &entry, single_file, path, removed_directory)
-        }) {
-            let _ = changes.send(());
+        });
+        // The watched root can itself disappear. Its ordinary directory
+        // metadata is not a web resource, but the owner must re-prove it.
+        let boundary = event
+            .paths
+            .iter()
+            .any(|path| watched_root.starts_with(path));
+        if resource_changed || boundary {
+            let _ = changes.send(resource_changed.then_some(received_at));
         }
     })?;
     let mode = if single_file {
@@ -325,15 +336,15 @@ pub(crate) fn observe_outside(
     };
     watcher.watch(&root, mode)?;
     std::thread::spawn(move || {
-        while received.recv().is_ok() {
+        while let Ok(mut resource_received_at) = received.recv() {
             loop {
                 match received.recv_timeout(CHANGE_DEBOUNCE) {
-                    Ok(()) => continue,
+                    Ok(changed) => resource_received_at = resource_received_at.max(changed),
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
-            on_change();
+            on_change(resource_received_at);
         }
     });
     Ok(watcher)
@@ -882,9 +893,16 @@ mod tests {
         fs::create_dir_all(&sibling).unwrap();
         fs::write(root.join("index.html"), "<p>").unwrap();
         let (changed, received) = mpsc::channel();
-        let observer = observe_outside(root.clone(), root.join("index.html"), false, move || {
-            let _ = changed.send(());
-        })
+        let observer = observe_outside(
+            root.clone(),
+            root.join("index.html"),
+            false,
+            move |resource_changed| {
+                if resource_changed.is_some() {
+                    let _ = changed.send(());
+                }
+            },
+        )
         .unwrap();
         // Let the backend start before the first write.
         std::thread::sleep(Duration::from_millis(300));

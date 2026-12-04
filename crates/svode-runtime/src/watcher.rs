@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use svode_core::actors::resolver::ActorCatalogState;
 use svode_core::agent_adapters::PROJECT_INSTRUCTION_FILE_NAMES;
 use svode_core::content_tree::policy::{TreeIgnorePolicy, TreePathKind};
@@ -42,18 +42,41 @@ pub trait WatchHost: ProjectHost + Clone + Send + Sync + 'static {
     fn has_byte_sources(&self) -> bool;
     fn collect_byte_source_changes(
         &self,
-        path: &Path,
-        removed_directory: bool,
+        observation: ByteSourceObservation<'_>,
         changes: &mut ByteSourceChanges,
     );
     fn publish_byte_source_changes(&self, changes: ByteSourceChanges);
 }
 
-/// Opaque handles of changed App and Document sources in this placement.
+/// The canonical observation owner and callback receipt, not the later
+/// publication time of a debounced event. Recursive watches can overlap.
+#[derive(Clone, Copy)]
+pub struct ByteSourceObservation<'a> {
+    pub root: &'a Path,
+    pub path: &'a Path,
+    pub removed_directory: bool,
+    pub received_at: Instant,
+}
+
+/// Opaque handles of changed sources. An observed invalid scope cannot be
+/// revived by a later filesystem change before publication.
 #[derive(Default)]
 pub struct ByteSourceChanges {
-    pub apps: BTreeSet<String>,
-    pub documents: BTreeSet<String>,
+    pub(crate) tokens: BTreeMap<String, bool>,
+}
+
+struct ObservedEvent {
+    event: Event,
+    received_at: Instant,
+}
+
+impl ObservedEvent {
+    fn receive(event: Event) -> Self {
+        Self {
+            event,
+            received_at: Instant::now(),
+        }
+    }
 }
 
 struct WatcherHandle {
@@ -154,10 +177,10 @@ impl FileWatcher {
             });
         }
 
-        let (event_tx, event_rx) = mpsc::channel::<Event>();
+        let (event_tx, event_rx) = mpsc::channel::<ObservedEvent>();
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
-                let _ = event_tx.send(event);
+                let _ = event_tx.send(ObservedEvent::receive(event));
             }
         })
         .map_err(|e| AppError::Watcher(e.to_string()))?;
@@ -246,7 +269,7 @@ impl FileWatcher {
 
 /// Debounce loop: collects events over 200ms windows and publishes deduplicated change signals.
 fn debounce_loop(
-    event_rx: mpsc::Receiver<Event>,
+    event_rx: mpsc::Receiver<ObservedEvent>,
     stopped: &AtomicBool,
     space: &str,
     canonical_space_root: &Path,
@@ -307,8 +330,13 @@ fn process_events(
     let canonical = Path::new(space)
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(space));
+    let events = events
+        .iter()
+        .cloned()
+        .map(ObservedEvent::receive)
+        .collect::<Vec<_>>();
     process_events_at(
-        events,
+        &events,
         stopped,
         space,
         &canonical,
@@ -319,7 +347,7 @@ fn process_events(
     )
 }
 fn process_events_at(
-    events: &[Event],
+    events: &[ObservedEvent],
     stopped: &AtomicBool,
     space: &str,
     canonical_space_root: &Path,
@@ -352,7 +380,7 @@ fn process_events_at(
 }
 
 fn process_published_events(
-    events: &[Event],
+    events: &[ObservedEvent],
     space: &str,
     admitted_canonical_root: &Path,
     observed_project: Option<&Path>,
@@ -393,7 +421,11 @@ fn process_published_events(
     // filtering.
     let canonical_space_root = host.has_byte_sources().then_some(admitted_canonical_root);
     let mut byte_sources = ByteSourceChanges::default();
-    for event in events.iter().filter(|event| changes_files(event)) {
+    for observed in events
+        .iter()
+        .filter(|observed| changes_files(&observed.event))
+    {
+        let event = &observed.event;
         for (path_index, path) in event.paths.iter().enumerate() {
             let (event_kind, vanished_directory) =
                 path_event_kind(space_root, &policy, &skip_dirs, event, path_index);
@@ -406,8 +438,12 @@ fn process_published_events(
                 // directory that left at once is itself the change of its files.
                 let removed_directory = event_kind_is_folder(&event_kind) && !vanished_directory;
                 host.collect_byte_source_changes(
-                    &canonical_path,
-                    removed_directory,
+                    ByteSourceObservation {
+                        root: canonical_space_root,
+                        path: &canonical_path,
+                        removed_directory,
+                        received_at: observed.received_at,
+                    },
                     &mut byte_sources,
                 );
             }

@@ -23,7 +23,7 @@ use svode_runtime::identity::RuntimeHost;
 use svode_runtime::project_runtime::{ProjectHost, ProjectRuntime};
 use svode_runtime::signals::{ProjectSignal, Signal};
 use svode_runtime::subscriptions::SignalSubscriptions;
-use svode_runtime::watcher::{ByteSourceChanges, WatchHost};
+use svode_runtime::watcher::{ByteSourceChanges, ByteSourceObservation, WatchHost};
 use tokio::runtime::Handle;
 
 #[derive(Clone)]
@@ -431,11 +431,10 @@ impl WatchHost for ProjectPlacement {
     }
     fn collect_byte_source_changes(
         &self,
-        path: &Path,
-        removed: bool,
+        observation: ByteSourceObservation<'_>,
         changes: &mut ByteSourceChanges,
     ) {
-        self.sources().collect_web_changes(path, removed, changes);
+        self.sources().collect_web_changes(observation, changes);
     }
     fn publish_byte_source_changes(&self, changes: ByteSourceChanges) {
         self.sources().publish_web_changes(changes);

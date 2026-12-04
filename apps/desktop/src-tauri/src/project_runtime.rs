@@ -8,7 +8,7 @@ use svode_core::index::project::SpacesChange;
 use svode_core::page::nonce::WriteNonceRegistry;
 use svode_runtime::project_runtime::{ProjectHost, ProjectRuntime};
 use svode_runtime::signals::{ProjectSignal, Signal};
-use svode_runtime::watcher::{ByteSourceChanges, WatchHost};
+use svode_runtime::watcher::{ByteSourceChanges, ByteSourceObservation, WatchHost};
 use tauri::{AppHandle, Manager};
 
 use crate::AppError;
@@ -297,13 +297,12 @@ impl WatchHost for DesktopProjectHost {
     }
     fn collect_byte_source_changes(
         &self,
-        path: &Path,
-        removed_directory: bool,
+        observation: ByteSourceObservation<'_>,
         changes: &mut ByteSourceChanges,
     ) {
         self.0
             .state::<svode_runtime::content_source::ContentSourceState>()
-            .collect_web_changes(path, removed_directory, changes);
+            .collect_web_changes(observation, changes);
     }
     fn publish_byte_source_changes(&self, changes: ByteSourceChanges) {
         self.0

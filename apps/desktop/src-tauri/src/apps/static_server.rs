@@ -1117,7 +1117,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         fs::write(public.join("style.css"), "second").unwrap();
         let mut changes = svode_runtime::watcher::ByteSourceChanges::default();
-        sources.collect_web_changes(&public.join("style.css"), false, &mut changes);
+        sources.collect_web_changes(
+            svode_runtime::watcher::ByteSourceObservation {
+                root: &root,
+                path: &public.join("style.css"),
+                removed_directory: false,
+                received_at: std::time::Instant::now(),
+            },
+            &mut changes,
+        );
         sources.publish_web_changes(changes);
         let mut remainder = vec![];
         timeout(Duration::from_secs(3), stalled.read_to_end(&mut remainder))
