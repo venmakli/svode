@@ -5097,6 +5097,12 @@ async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen()
             assert!(output.status.success(),"{repository:?} {args:?}: {output:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };
+        // Keep the accepted content work pending until the fixture explicitly
+        // closes it. A disk-clean poll can observe the commit before the
+        // version authority finishes its post-commit delivery and releases
+        // the author's work. The ordinary timer is covered independently.
+        let pending_policy = GitUserPolicy{auto_commit_content:false,auto_commit_system:false,auto_commit_structural:true,auto_sync:false};
+        let closing_policy = GitUserPolicy{auto_commit_content:true,auto_commit_system:true,auto_commit_structural:true,auto_sync:false};
         for repository in [&independent,&project] {
             git(repository,&["config","user.name","Cover fixture host"]);
             git(repository,&["config","user.email","cover-host@example.test"]);
@@ -5105,7 +5111,7 @@ async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen()
                 svode_core::git::ops::ensure_inline_gitignore(repository).unwrap();
                 svode_core::git::ops::add_independent_gitignore(repository,"own").unwrap();
             }
-            write_user_policy(repository,&GitUserPolicy{auto_commit_content:true,auto_commit_system:true,auto_commit_structural:true,auto_sync:false}).unwrap();
+            write_user_policy(repository,&pending_policy).unwrap();
             git(repository,&["add","--all"]);git(repository,&["commit","-qm","baseline"]);
         }
         let host = RuntimeHost::open(home.config()).unwrap();
@@ -5160,10 +5166,12 @@ async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen()
             assert_eq!(fs::read(directory.join("Plan/cover.png")).unwrap(),bytes);
             let repository = if *directory==independent { &independent } else { &project };
             // The inline import uses the same repository as the local root.
-            // Wait for its accepted author group before changing participants.
-            // Metadata is a content edit, which normally closes on leaving
-            // the Page (not on the binary import's immediate operation timer).
-            call(client,address_scope.clone(),"git_close_version_groups",json!({"left":"Plan/README.md"})).await;
+            // Close the actual retained author group synchronously before
+            // switching participants. With content/system timers disabled
+            // during the preceding edits this is the first closing, not
+            // a racing second close of an already committed version.
+            write_user_policy(repository,&closing_policy).unwrap();
+            call(client,address_scope.clone(),"git_close_version_groups",json!({"left":null})).await;
             timeout(Duration::from_secs(12),async {
                 while !git(repository,&["status","--porcelain"]).is_empty() {
                     tokio::select! {
@@ -5180,6 +5188,9 @@ async fn managed_cover_import_handoff_reads_legacy_and_new_images_after_reopen()
             let relative = metadata_path.strip_prefix(repository).unwrap().to_str().unwrap();
             let author = if space.is_some() { "Cover fixture|cover@example.test" } else { "Cover fixture host|cover-host@example.test" };
             assert_eq!(git(repository,&["log","-1","--format=%an|%ae","--",relative]),author);
+            // No asynchronous operation timer may start the next author's
+            // group before its explicitly awaited closing.
+            write_user_policy(repository,&pending_policy).unwrap();
 
         }
         assert_eq!(fs::read_dir(project.join(".assets")).unwrap().count(),1);
