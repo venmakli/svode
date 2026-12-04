@@ -4613,3 +4613,58 @@ async fn ordinary_content_is_exact_scoped_streamed_and_revocable() {
         server.kill().await.unwrap();
     }).await.expect("bounded source integration");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_skill_source_requires_issued_scope_and_live_registration() {
+    timeout(Duration::from_secs(30), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        let child_id = make_project(&project, "Skill source", Some("notes")).unwrap();
+        let skill = project.join(".agents/skills/demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: demo\ndescription: Host skill fixture\n---\nHost skill\n").unwrap();
+        let file = skill.join("guide.pdf");
+        let bytes = b"%PDF unchanged inherited Skill";
+        fs::write(&file, bytes).unwrap();
+        let release = fixture.path().join("release-turn");
+        acp::install(&installation.data, installation.config(), fixture.path(), &release);
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let address = register(&installation, &project, "primary", &host);
+        let mut runtime = installation.command(&[&project]).stdout(Stdio::null()).spawn().unwrap();
+        let first = connect(&installation, &mut runtime).await;
+        let second = connect(&installation, &mut runtime).await;
+        let root = space_scope(&address, None);
+        let child = space_scope(&address, Some(child_id.clone()));
+        let target = project_scope(&address);
+        let root_context = call(&first, root, "agent_context_get_items", json!({})).await;
+        let skill_handle = |context:&Value| context["items"].as_array().unwrap().iter()
+            .find(|item|item["kind"]=="skill" && item["name"]=="demo").expect("inherited project Skill")["id"].clone();
+        let root_handle = skill_handle(&root_context);
+        let root_request = json!({"kind":"skill_document","spaceId":null,"itemId":root_handle,"targetPath":"guide.pdf"});
+        assert!(second.call(target.clone(),"content_source_issue",object(root_request.clone())).await.is_err());
+        assert!(first.call(target.clone(),"content_source_issue",object(json!({"kind":"skill_document","spaceId":child_id,"itemId":root_handle,"targetPath":"guide.pdf"}))).await.is_err());
+        let root_source = call(&first,target.clone(),"content_source_issue",root_request).await;
+        let root_token = root_source["capabilityToken"].as_str().unwrap();
+        assert_eq!(read_content_bytes(&first,target.clone(),root_token).await.unwrap(),bytes);
+        let child_context = call(&first,child,"agent_context_get_items",json!({})).await;
+        let child_handle = skill_handle(&child_context);
+        let child_source = call(&first,target.clone(),"content_source_issue",json!({"kind":"skill_document","spaceId":child_id,"itemId":child_handle,"targetPath":"guide.pdf"})).await;
+        let child_token = child_source["capabilityToken"].as_str().unwrap();
+        assert_eq!(read_content_bytes(&first,target.clone(),child_token).await.unwrap(),bytes);
+        // Remove registration only: the inherited Skill, child folder, and
+        // file generation are untouched. Do not refresh the catalogue.
+        let config = svode_core::space_config::read(&project).unwrap();
+        let mut removed = config.clone();
+        removed.spaces = Some(vec![]);
+        svode_core::space_config::write(&project,&removed).unwrap();
+        assert!(project.join("notes").exists());
+        assert_eq!(fs::read(&file).unwrap(),bytes);
+        assert!(first.call(target.clone(),"content_source_validate",object(json!({"capabilityToken":child_token}))).await.is_err());
+        assert!(first.open_bytes(target.clone(),Capability::ContentSource,child_token.into()).await.is_err());
+        assert_eq!(read_content_bytes(&first,target.clone(),root_token).await.unwrap(),bytes);
+        svode_core::space_config::write(&project,&config).unwrap();
+        assert!(first.open_bytes(target,Capability::ContentSource,child_token.into()).await.is_err());
+        runtime.kill().await.unwrap();
+    }).await.expect("bounded Skill source integration");
+}
