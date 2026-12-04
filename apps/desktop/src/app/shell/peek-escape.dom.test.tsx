@@ -34,15 +34,22 @@ if (process.env.SVODE_PEEK_ESCAPE_DOM !== "1") {
   })) as unknown as typeof window.matchMedia;
   const project = "/project";
   mockNativeIpc(
-    (command) => {
-      if (command === "document_inspect_source")
+    (command, args) => {
+      if (
+        command === "content_source_issue" &&
+        (args as { kind: string }).kind === "document"
+      )
         return {
           format: "doc",
           sizeBytes: 12,
           generation: "g1",
+          capabilityToken: "document-token",
           modifiedAt: "2026-01-02T03:04:05Z",
         };
-      if (command === "media_create_source")
+      if (
+        command === "media_create_source" ||
+        command === "content_source_issue"
+      )
         throw { kind: "unsupported_format", message: "Not previewable" };
       if (
         command === "document_list_external_apps" ||
@@ -71,6 +78,7 @@ if (process.env.SVODE_PEEK_ESCAPE_DOM !== "1") {
           reason: null,
         };
       if (command === "read_page" || command === "get_page_schema") return null;
+      if (command === "content_source_revoke") return null;
       if (command.startsWith("plugin:event|")) return 1;
       throw new Error(`Unexpected IPC: ${command}`);
     },

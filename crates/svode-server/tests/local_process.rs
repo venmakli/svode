@@ -298,6 +298,7 @@ async fn exercise_owner_devices() {
         Capability::RepositoryAccess,
         Capability::Collections,
         Capability::Attachments,
+        Capability::ContentSource,
         Capability::AppManifest,
         Capability::AppProcess,
         Capability::DeviceAgents,
@@ -518,6 +519,7 @@ async fn exercise_process() {
             Capability::RepositoryAccess,
             Capability::Collections,
             Capability::Attachments,
+            Capability::ContentSource,
             Capability::AppManifest,
             Capability::AppProcess,
             Capability::DeviceAgents,
@@ -1461,6 +1463,7 @@ async fn collections_attachments_and_app_metadata_are_project_host_projections()
     for capability in [
         Capability::Collections,
         Capability::Attachments,
+        Capability::ContentSource,
         Capability::AppManifest,
         Capability::AppProcess,
     ] {
@@ -1874,6 +1877,7 @@ async fn exercise_definition_owners() {
     )
     .unwrap();
     fs::write(skill.join("notes.md"), "Host skill notes\n").unwrap();
+    fs::write(skill.join("guide.pdf"), b"%PDF synthetic skill").unwrap();
     fs::write(project.join("AGENTS.md"), "Project layer on the host\n").unwrap();
     fs::write(notes.join("AGENTS.md"), "Child target on the host\n").unwrap();
     for space in [&project, &notes] {
@@ -2060,6 +2064,62 @@ async fn exercise_definition_owners() {
     )
     .await;
     assert_eq!(file["markdown"], "Host skill notes\n");
+    let source_args =
+        json!({"kind":"skill_document","spaceId":null,"targetPath":"guide.pdf","itemId":handle});
+    let project_address = project_scope(&address);
+    assert!(
+        second
+            .call(
+                project_address.clone(),
+                "content_source_issue",
+                object(source_args.clone())
+            )
+            .await
+            .is_err()
+    );
+    let source = call(
+        &first,
+        project_address.clone(),
+        "content_source_issue",
+        source_args,
+    )
+    .await;
+    let token = source["capabilityToken"].as_str().unwrap().to_owned();
+    assert_eq!(
+        read_content_bytes(&first, project_address.clone(), &token)
+            .await
+            .unwrap(),
+        b"%PDF synthetic skill"
+    );
+    assert!(
+        second
+            .open_bytes(
+                project_address.clone(),
+                Capability::ContentSource,
+                token.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        first
+            .call(
+                project_address.clone(),
+                "content_source_issue",
+                object(
+                    json!({"kind":"skill_document","targetPath":"../guide.pdf","itemId":handle})
+                )
+            )
+            .await
+            .is_err()
+    );
+    call(
+        &first,
+        project_address,
+        "content_source_revoke",
+        json!({"capabilityToken":token}),
+    )
+    .await;
 
     let subcontext = call(
         &first,
@@ -4490,4 +4550,57 @@ async fn incompatible_next_author_is_refused_before_a_managed_prompt() {
         assert_eq!(git(&["show", "--format=", "--name-only", "HEAD"]), "updated.md");
         process.kill().await.unwrap();
     }).await.expect("authority process fixture");
+}
+
+async fn read_content_bytes(
+    client: &ChannelClient,
+    scope: RequestAddress,
+    token: &str,
+) -> Result<Vec<u8>, ChannelError> {
+    let mut stream = client
+        .open_bytes(scope, Capability::ContentSource, token.into())
+        .await?;
+    let mut bytes = vec![];
+    while let Some(chunk) = stream.read().await? {
+        bytes.extend(chunk)
+    }
+    Ok(bytes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_content_is_exact_scoped_streamed_and_revocable() {
+    timeout(Duration::from_secs(40),async {
+        let installation=Installation::isolated();
+        let fixture=tempfile::tempdir().unwrap();
+        let project=fixture.path().join("project");
+        let other=fixture.path().join("other");
+        let child=make_project(&project,"Source",Some("notes")).unwrap();make_project(&other,"Other",None);
+        let notes=project.join("notes");
+        let mut pdf=b"%PDF synthetic bytes".to_vec();pdf.resize(3*1024*1024,42);fs::write(notes.join("document.pdf"),&pdf).unwrap();
+        let mut image=b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();image.extend_from_slice(&64u32.to_be_bytes());image.extend_from_slice(&48u32.to_be_bytes());image.extend_from_slice(&[8,6,0,0,0]);
+        fs::create_dir_all(project.join(".assets")).unwrap();fs::write(project.join(".assets/cover.png"),&image).unwrap();fs::write(notes.join("photo.png"),&image).unwrap();fs::write(notes.join("Page.md"),"Page").unwrap();
+        fs::write(notes.join("missing.pdf"),"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 42\n").unwrap();fs::write(notes.join("bad.png"),b"not an image").unwrap();
+        let host=RuntimeHost::open(installation.config()).unwrap();let a=register(&installation,&project,"source",&host);let b=register(&installation,&other,"other",&host);let scope=project_scope(&a);
+        let mut server=installation.command(&[&project,&other]).stdout(Stdio::null()).spawn().unwrap();let first=connect(&installation,&mut server).await;let second=connect(&installation,&mut server).await;
+        assert!(first.hello().capabilities.contains(&Capability::ContentSource));
+        let request=json!({"kind":"document","spaceId":child,"targetPath":"document.pdf"});
+        let created=call(&first,scope.clone(),"content_source_issue",request.clone()).await;
+        assert_eq!(created["sizeBytes"],pdf.len());assert!(!created.to_string().contains(fixture.path().to_str().unwrap()));
+        let token=created["capabilityToken"].as_str().unwrap();assert_eq!(read_content_bytes(&first,scope.clone(),token).await.unwrap(),pdf);
+        assert!(second.open_bytes(scope.clone(),Capability::ContentSource,token.into()).await.is_err());
+        assert!(first.open_bytes(project_scope(&b),Capability::ContentSource,token.into()).await.is_err());
+        let image_source=call(&first,scope.clone(),"content_source_issue",json!({"kind":"image","spaceId":child,"targetPath":"photo.png"})).await;
+        assert_eq!(image_source["mimeType"],"image/png");assert_eq!(read_content_bytes(&first,scope.clone(),image_source["capabilityToken"].as_str().unwrap()).await.unwrap(),image);
+        let legacy=call(&first,scope.clone(),"content_source_issue",json!({"kind":"asset","spaceId":child,"documentPath":"Page.md","targetPath":"../.assets/cover.png"})).await;
+        assert_eq!(read_content_bytes(&first,scope.clone(),legacy["capabilityToken"].as_str().unwrap()).await.unwrap(),image);
+        assert_eq!(legacy["sourceSpaceRelative"],".");assert_eq!(legacy["sourcePath"],".assets/cover.png");
+        for input in [json!({"kind":"document","spaceId":child,"targetPath":"missing.pdf"}),json!({"kind":"image","spaceId":child,"targetPath":"bad.png"}),json!({"kind":"document","targetPath":"notes/document.pdf"}),json!({"kind":"asset","spaceId":child,"targetPath":"../../other/path.png"})]{assert!(first.call(scope.clone(),"content_source_issue",object(input)).await.is_err());}
+        let mut stream=first.open_bytes(scope.clone(),Capability::ContentSource,token.into()).await.unwrap();assert!(stream.read().await.unwrap().is_some());
+        call(&first,scope.clone(),"content_source_revoke",json!({"capabilityToken":token})).await;
+        loop{match stream.read().await{Err(_)=>break,Ok(Some(_))=>{},Ok(None)=>panic!("revoked stream completed")}}
+        assert!(first.open_bytes(scope.clone(),Capability::ContentSource,token.into()).await.is_err());
+        let changed=call(&first,scope.clone(),"content_source_issue",request.clone()).await;fs::write(notes.join("document.pdf"),b"%PDF new generation").unwrap();let token=changed["capabilityToken"].as_str().unwrap();assert!(first.call(scope.clone(),"content_source_validate",object(json!({"capabilityToken":token}))).await.is_err());assert!(first.open_bytes(scope.clone(),Capability::ContentSource,token.into()).await.is_err());
+        let replacement=call(&first,scope.clone(),"content_source_issue",request).await;first.disconnect();drop(first);let reconnected=connect(&installation,&mut server).await;assert!(reconnected.open_bytes(scope,Capability::ContentSource,replacement["capabilityToken"].as_str().unwrap().into()).await.is_err());
+        server.kill().await.unwrap();
+    }).await.expect("bounded source integration");
 }

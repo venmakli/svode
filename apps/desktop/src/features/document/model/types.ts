@@ -39,6 +39,7 @@ export interface LocalDocumentFile {
    * The file's path, for its name and format; absolute for an HTML file,
    * which is served from its directory.
    */
+  sourceScope?: { projectPath: string; spacePath: string };
   path: string;
   inspect(): Promise<DocumentSourceDescriptor>;
   read(expectedGeneration: string): Promise<Uint8Array>;
@@ -57,6 +58,8 @@ export interface DocumentSourceDescriptor {
   modifiedAt: string;
   /** The encoding of an HTML file's text, as its page is served. */
   encoding?: string;
+  capabilityToken?: string;
+  contentProjectPath?: string;
 }
 
 export type DocumentFailureKind =

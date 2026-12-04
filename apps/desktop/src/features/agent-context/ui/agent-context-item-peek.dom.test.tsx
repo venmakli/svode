@@ -233,7 +233,7 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
           truncated: false,
         };
       }
-      if (command === "agent_context_create_skill_media_source") {
+      if (command === "content_source_issue") {
         throw { kind: "unsupported_format", message: "Not previewable" };
       }
       if (command.startsWith("plugin:event|")) return 1;
@@ -281,6 +281,8 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
       );
       const contextPeek = useAgentContextPeek({
         instanceKey,
+        projectPath: "/project",
+        spacePath: "/project",
         onOpenProviders,
         properties,
         snapshot,
@@ -807,17 +809,19 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
         await settle();
       });
       await settleUntil(() =>
-        calls.some(
-          (call) => call.command === "agent_context_create_skill_media_source",
-        ),
+        calls.some((call) => call.command === "content_source_issue"),
       );
       expect(
-        calls.find(
-          (call) => call.command === "agent_context_create_skill_media_source",
-        ),
+        calls.find((call) => call.command === "content_source_issue"),
       ).toEqual({
-        command: "agent_context_create_skill_media_source",
-        args: { itemId: skill.id, path: "assets/logo.png" },
+        command: "content_source_issue",
+        args: {
+          projectPath: "/project",
+          spaceId: null,
+          targetPath: "assets/logo.png",
+          kind: "skill_image",
+          itemId: skill.id,
+        },
       });
       expect(topBar().querySelector("[data-peek-identity]")?.textContent).toBe(
         "logo.png",

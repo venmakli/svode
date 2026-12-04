@@ -35,9 +35,13 @@ if (process.env.SVODE_DOCUMENT_SESSION_DOM !== "1") {
   let descriptorGate: Promise<void> | null = null;
 
   mock.module("../api/document-api", () => ({
-    checkDocumentSource: (_target: DocumentTarget, generation: string) =>
+    releaseDocumentSource: async () => undefined,
+    checkDocumentSource: (
+      _target: DocumentTarget,
+      descriptor: { generation: string },
+    ) =>
       new Promise<void>((resolve, reject) => {
-        checks.push({ generation, reject, resolve });
+        checks.push({ generation: descriptor.generation, reject, resolve });
       }),
     documentExternalOpenTarget: () => ({
       listApps: async () => [],

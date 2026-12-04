@@ -29,6 +29,7 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
     format: "html",
     sizeBytes: 12,
     generation: "g1",
+    capabilityToken: "document-token",
     modifiedAt: "2026-11-02T10:00:00Z",
   };
   mockNativeIpc(
@@ -48,7 +49,7 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
             sizeBytes: 12,
             modifiedAt: descriptor.modifiedAt,
           };
-        case "document_inspect_source":
+        case "content_source_issue":
         case "html_document_local_inspect":
           return descriptor;
         case "document_list_external_apps":

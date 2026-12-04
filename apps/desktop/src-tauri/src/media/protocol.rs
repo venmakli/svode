@@ -11,7 +11,7 @@ use tauri::http::{Method, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, Runtime, UriSchemeResponder};
 use ulid::Ulid;
 
-use super::source::{
+use svode_runtime::content_source::media::{
     FULL_RESPONSE_LIMIT, MediaSourceDescriptor, MediaSourceError, MediaSourceTarget,
     RANGE_RESPONSE_LIMIT, ResolvedMediaSource, resolve_capability_source,
 };
@@ -321,8 +321,8 @@ mod tests {
             },
             descriptor: MediaSourceDescriptor {
                 animated: false,
-                family: super::super::source::MediaFamily::Image,
-                format: super::super::source::MediaFormat::Png,
+                family: svode_runtime::content_source::media::MediaFamily::Image,
+                format: svode_runtime::content_source::media::MediaFormat::Png,
                 generation: "generation".into(),
                 height: Some(1),
                 inline_preview: true,

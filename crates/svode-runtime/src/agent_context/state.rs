@@ -64,6 +64,21 @@ impl AgentContextState {
             .map(|skill| PathBuf::from(&skill.directory))
     }
 
+    pub fn skill_directory_in_project(&self, project: &Path, item_id: &str) -> Option<PathBuf> {
+        let snapshots = self.snapshots.lock().ok()?;
+        snapshots
+            .values()
+            .filter(|snapshot| {
+                std::fs::canonicalize(&snapshot.content.project_root)
+                    .is_ok_and(|root| root == project)
+            })
+            .flat_map(|snapshot| &snapshot.content.items)
+            .flat_map(|item| std::iter::once(item).chain(&item.components))
+            .find(|item| item.id == item_id && item.kind == ContextItemKind::Skill)
+            .and_then(|item| item.skill.as_ref())
+            .map(|skill| PathBuf::from(&skill.directory))
+    }
+
     pub fn targets_observing_project_path(&self, path: &Path) -> Vec<(String, String)> {
         let Ok(snapshots) = self.snapshots.lock() else {
             return Vec::new();

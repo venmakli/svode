@@ -6,7 +6,7 @@ use svode_runtime::signals::{
     AttachmentChange, AttachmentInvalidationKind, AttachmentsInvalidation,
     AttachmentsInvalidationPayload, Signal,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::import::ManagedImportDelivery;
 use crate::runtime::RuntimeSignals;
@@ -49,18 +49,6 @@ pub(crate) fn publish_invalidation<R: tauri::Runtime>(
         evidence: payload.clone(),
     });
     app.state::<RuntimeSignals>().publish(&signal);
-
-    emit_source_invalidation(app, &payload);
-}
-
-pub(crate) fn emit_source_invalidation<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    payload: &AttachmentsInvalidationPayload,
-) {
-    // Document and media byte sources still use this event until 3.9a–3.9b.
-    if let Err(error) = app.emit("attachments:invalidated", payload) {
-        tracing::warn!("attachment source invalidation failed: {error}");
-    }
 }
 
 #[cfg(test)]
@@ -69,16 +57,15 @@ mod tests {
 
     use serde_json::{Value, json};
     use svode_runtime::signals::SignalScope;
-    use tauri::{Listener, ipc::InvokeResponseBody};
+    use tauri::ipc::InvokeResponseBody;
 
     use super::*;
 
     #[test]
-    fn attachment_invalidation_reaches_the_matching_runtime_scope_and_byte_sources() {
+    fn attachment_invalidation_reaches_only_the_matching_runtime_scope() {
         let app = tauri::test::mock_app();
         let signals = RuntimeSignals::default();
         let (runtime_sender, runtime_receiver) = mpsc::channel();
-        let (legacy_sender, legacy_receiver) = mpsc::channel();
         for (label, project, space) in [
             ("matching", "/project", "/project/space"),
             ("other-project", "/other", "/project/space"),
@@ -103,12 +90,6 @@ mod tests {
             );
         }
         assert!(app.manage(signals));
-        app.listen("attachments:invalidated", move |event| {
-            legacy_sender
-                .send(serde_json::from_str::<Value>(event.payload()).unwrap())
-                .unwrap();
-        });
-
         publish_invalidation(
             app.handle(),
             Path::new("/project"),
@@ -129,10 +110,6 @@ mod tests {
             "generation": 1,
             "changes": [{"path": "Notes/photo.png", "kind": "binary"}],
         });
-        assert_eq!(
-            legacy_receiver.try_iter().collect::<Vec<_>>(),
-            [payload.clone()]
-        );
         payload["projectPath"] = json!("/project");
         assert_eq!(
             runtime_receiver.try_iter().collect::<Vec<_>>(),

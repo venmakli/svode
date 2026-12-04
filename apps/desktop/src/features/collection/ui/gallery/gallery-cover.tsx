@@ -1,3 +1,5 @@
+import { useAssetSourceUrl } from "@/features/media";
+import { useSpace } from "@/features/space";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import { cn } from "@/shared/lib/utils";
@@ -9,14 +11,28 @@ export function GalleryCover({
   cover,
   coverFit,
   coverAspect,
+  projectPath,
+  spacePath,
 }: {
   cover: GalleryResolvedCover | null;
   coverFit: "cover" | "contain";
   coverAspect: string;
+  projectPath: string | null;
+  spacePath: string;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const visible = useLazyVisible(ref);
 
+  const spaceId = useSpace(
+    (state) =>
+      state.spaces.find((space) => space.path === spacePath)?.id ?? null,
+  );
+  const imageUrl = useAssetSourceUrl({
+    projectPath,
+    spaceId,
+    spacePath,
+    assetPath: visible && cover?.kind === "image" ? cover.src : undefined,
+  });
   if (!cover) return null;
 
   return (
@@ -32,7 +48,7 @@ export function GalleryCover({
       {cover.kind === "image" && visible ? (
         <img
           alt=""
-          src={cover.src}
+          src={imageUrl}
           loading="lazy"
           draggable={false}
           className={cn(

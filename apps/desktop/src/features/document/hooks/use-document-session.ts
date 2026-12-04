@@ -8,6 +8,7 @@ import {
   documentExternalOpenTarget,
   loadDocumentBytes,
   loadDocumentDescriptor,
+  releaseDocumentSource,
   subscribeDocumentInvalidated,
 } from "../api/document-api";
 import {
@@ -89,12 +90,16 @@ export function useDocumentSession(stableTarget: DocumentTarget) {
       setViewState(session.getViewState());
       try {
         const descriptor = await loadDocumentDescriptor(stableTarget);
-        if (session.signal.aborted) return;
+        if (session.signal.aborted) {
+          await releaseDocumentSource(descriptor);
+          return;
+        }
+        session.addDisposer(() => releaseDocumentSource(descriptor));
         // An invalidation is only a hint: the file changed when its
         // generation did. Events during a check are checked after it.
         const sourceCheck = new SingleFlightRefreshCoordinator<void>({
           debounceMs: 0,
-          load: () => checkDocumentSource(stableTarget, descriptor.generation),
+          load: () => checkDocumentSource(stableTarget, descriptor),
           onFailure: (error) => {
             if (sessionRef.current !== session || session.signal.aborted) {
               return;
@@ -118,7 +123,8 @@ export function useDocumentSession(stableTarget: DocumentTarget) {
         setState({ phase: "loading", progress: 0.25 });
         const bytes = await loadDocumentBytes(
           stableTarget,
-          descriptor.generation,
+          descriptor,
+          session.signal,
         );
         if (session.signal.aborted) return;
         setState({ phase: "loading", progress: 0.35 });
@@ -323,7 +329,11 @@ export function useDocumentSession(stableTarget: DocumentTarget) {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void subscribeDocumentInvalidated(stableTarget, () => {
+    void subscribeDocumentInvalidated(stableTarget, (refresh) => {
+      if (refresh) {
+        setRetryKey((key) => key + 1);
+        return;
+      }
       sessionRef.current?.checkSource();
     }).then((dispose) => {
       if (disposed) dispose();

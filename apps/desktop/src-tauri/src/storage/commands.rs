@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
 use super::assets;
 use crate::error::AppError;
@@ -146,105 +145,39 @@ fn document_id_for_scope(
         .or_else(|| fallback.map(ToString::to_string))
 }
 
-/// Resolve a markdown-embedded asset URL (relative to `document_abs_path`)
-/// to an absolute filesystem path the webview can load via
-/// `convertFileSrc()`. Validates that the asset lives inside the project
-/// boundary and routes through the same pool resolver as `upload_asset` so
-/// out-of-pool / ghost references error out cleanly.
+/// A deliberate external open is a device effect, not a WebView source.
+/// Reuse the shared asset target policy rather than granting file:// access.
 #[tauri::command]
-pub async fn resolve_asset_url(
+pub async fn open_asset_external(
     app: AppHandle,
     project_path: String,
-    document_abs_path: String,
+    space_id: Option<String>,
+    document_path: String,
     asset_path: String,
     index_state: State<'_, IndexState>,
-) -> Result<String, AppError> {
-    let started = Instant::now();
-    let project_name = Path::new(&project_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("<unknown>")
-        .to_string();
-    let asset_extension = Path::new(&asset_path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or("<none>")
-        .to_ascii_lowercase();
-
-    let result = async {
-        let project = PathBuf::from(&project_path);
-        let doc_abs = PathBuf::from(&document_abs_path);
-        let doc_parent = doc_abs
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| doc_abs.clone());
-        let raw_target = doc_parent.join(&asset_path);
-
-        let abs = normalize_abs_path(&raw_target).ok_or_else(|| {
-            AppError::Storage(format!("asset path traverses out of root: {asset_path}"))
-        })?;
-        if !abs.starts_with(&project) {
-            return Err(AppError::Storage("asset out of project".into()));
-        }
-
-        // Routes through the resolver to validate ghost/missing/broken spaces.
-        let (key, _rel) = index_state.resolve(&project, &abs).await?;
-        let _target_dir = index_state.dir_for_key(&key).await?;
-
-        // Grant only the resolved file. This keeps legacy `.assets` links
-        // working while also allowing colocated managed imports without
-        // widening the asset protocol to an entire user-content directory.
-        if let Err(e) = app.asset_protocol_scope().allow_file(&abs) {
-            tracing::warn!("allow_file failed for asset scope: {e}");
-        }
-
-        Ok(abs.to_string_lossy().to_string())
+) -> Result<(), AppError> {
+    let (target_space, path) = svode_runtime::content_source::resolve_asset(
+        &index_state.core,
+        &project_path,
+        space_id,
+        Some(&document_path),
+        &asset_path,
+    )
+    .await
+    .map_err(|_| AppError::PathNotAccessible("Asset source is unavailable".into()))?;
+    let owner = svode_runtime::attachments::source::resolve_registered_owner(
+        Path::new(&project_path),
+        target_space.as_deref(),
+    )?;
+    let candidate = owner.space_path.join(path);
+    let canonical = std::fs::canonicalize(candidate)?;
+    if !canonical.starts_with(&owner.space_path) || !canonical.is_file() {
+        return Err(AppError::PathNotAccessible(
+            "Asset outside its registered Space".into(),
+        ));
     }
-    .await;
-    let duration_ms = started.elapsed().as_millis() as u64;
-
-    match &result {
-        Ok(_) => tracing::info!(
-            target: "svode::perf",
-            event = "asset.resolve",
-            project = %project_name,
-            asset_extension = %asset_extension,
-            duration_ms,
-            "asset.resolve completed"
-        ),
-        Err(error) => tracing::info!(
-            target: "svode::perf",
-            event = "asset.resolve",
-            project = %project_name,
-            asset_extension = %asset_extension,
-            duration_ms,
-            error_kind = error.kind(),
-            "asset.resolve failed"
-        ),
-    }
-
-    result
-}
-
-/// Normalize a path by collapsing `.` and `..` components without touching
-/// the filesystem. Mirrors the private helper in `index::mod`. Returns
-/// `None` if `..` escapes the path root.
-fn normalize_abs_path(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
-            std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
-            std::path::Component::CurDir => {}
-            std::path::Component::Normal(s) => out.push(s),
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(out)
+    crate::external_apps::open_file(&app, &canonical, None)
+        .map_err(|_| AppError::General("Could not open asset".into()))
 }
 
 #[cfg(test)]

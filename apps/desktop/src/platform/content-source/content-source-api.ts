@@ -1,0 +1,115 @@
+import { convertFileSrc, invokeCommand } from "@/platform/native/invoke";
+import { invokeRuntime } from "@/platform/runtime/client";
+
+export interface ContentSourceAddress {
+  projectPath: string;
+  spaceId: string | null;
+  targetPath: string;
+}
+export interface ContentSourceHandle {
+  capabilityToken: string;
+  contentProjectPath: string;
+  sourceSpacePath?: string;
+  sourcePath?: string;
+}
+export type ContentSourceKind =
+  | "document"
+  | "image"
+  | "asset"
+  | "skill_document"
+  | "skill_image";
+
+function sourceError(error: unknown): unknown {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "kind" in error &&
+    error.kind === "operation" &&
+    "code" in error &&
+    error.code === "content_source" &&
+    "evidence" in error
+  )
+    return error.evidence;
+  return error;
+}
+export async function issueContentSource<T>(
+  address: ContentSourceAddress,
+  kind: ContentSourceKind,
+  options: { itemId?: string; documentPath?: string } = {},
+): Promise<T & ContentSourceHandle> {
+  try {
+    const facts = await invokeRuntime<
+      T & {
+        capabilityToken: string;
+        sourceSpaceRelative?: string;
+        sourceSpacePath?: string;
+        sourcePath?: string;
+      }
+    >("content_source_issue", { ...address, kind, ...options });
+    const sourceSpacePath =
+      facts.sourceSpacePath ??
+      (typeof facts.sourceSpaceRelative !== "string"
+        ? undefined
+        : facts.sourceSpaceRelative === "."
+          ? address.projectPath
+          : `${address.projectPath.replace(/\/$/, "")}/${facts.sourceSpaceRelative}`);
+    return {
+      ...facts,
+      contentProjectPath: address.projectPath,
+      sourceSpacePath,
+    };
+  } catch (error) {
+    throw sourceError(error);
+  }
+}
+export function contentSourceUrl(handle: ContentSourceHandle): string {
+  return convertFileSrc(handle.capabilityToken, "svode-content");
+}
+export async function readContentSource(
+  handle: ContentSourceHandle,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const reply = await fetch(contentSourceUrl(handle), {
+    signal,
+    cache: "no-store",
+  });
+  if (!reply.ok) {
+    const error: unknown = await reply.json().catch(() => null);
+    throw sourceError(
+      error ?? {
+        kind: "source_changed",
+        message: "Source no longer available",
+      },
+    );
+  }
+  return new Uint8Array(await reply.arrayBuffer());
+}
+export async function validateContentSource(
+  handle: ContentSourceHandle,
+): Promise<void> {
+  try {
+    await invokeRuntime("content_source_validate", {
+      projectPath: handle.contentProjectPath,
+      capabilityToken: handle.capabilityToken,
+    });
+  } catch (error) {
+    throw sourceError(error);
+  }
+}
+export function revokeContentSource(
+  handle: ContentSourceHandle,
+): Promise<void> {
+  return invokeRuntime("content_source_revoke", {
+    projectPath: handle.contentProjectPath,
+    capabilityToken: handle.capabilityToken,
+  });
+}
+
+export function openEmbeddedAssetExternal(input: {
+  projectPath: string;
+  spaceId: string | null;
+  documentPath: string;
+  assetPath: string;
+}): Promise<void> {
+  return invokeCommand("open_asset_external", input);
+}

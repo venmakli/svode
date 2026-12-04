@@ -22,7 +22,6 @@ import {
   createSpace,
   deleteProject,
   deleteSpace,
-  ensureAssetsScope,
   ensureSpaceScaffold,
   getWindowOpenIntent,
   listenProjectListChanged,
@@ -133,10 +132,6 @@ export function reorderChildSpaces(
   orderedSpaceIds: string[],
 ) {
   return reorderSpaces(rootPath, orderedSpaceIds);
-}
-
-export function ensureSpaceAssetsScope(spacePath: string) {
-  return ensureAssetsScope(spacePath);
 }
 
 export function ensureChildSpaceScaffold(

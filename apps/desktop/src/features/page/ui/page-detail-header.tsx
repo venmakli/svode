@@ -85,6 +85,7 @@ export function PageDetailHeader({
         cover={page?.meta.cover ?? null}
         projectPath={context.projectPath}
         spacePath={context.spacePath}
+        spaceId={context.spaceId}
         pagePath={page?.path ?? context.readmePath}
         onTitleChange={(value) =>
           void context.updateTitle(value).catch(saveHeaderField("title"))

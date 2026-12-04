@@ -21,7 +21,7 @@ use svode_runtime::error::AppError;
 use svode_runtime::git::{GitSignal, service::GitService};
 use svode_runtime::identity::RuntimeHost;
 use svode_runtime::project_runtime::{ProjectHost, ProjectRuntime};
-use svode_runtime::signals::{AttachmentsInvalidationPayload, ProjectSignal, Signal};
+use svode_runtime::signals::{ProjectSignal, Signal};
 use svode_runtime::subscriptions::SignalSubscriptions;
 use svode_runtime::watcher::{ByteSourceChanges, WatchHost};
 use tokio::runtime::Handle;
@@ -429,8 +429,6 @@ impl WatchHost for ProjectPlacement {
     }
 
     fn publish_byte_source_changes(&self, _changes: ByteSourceChanges) {}
-
-    fn invalidate_attachment_sources(&self, _evidence: &AttachmentsInvalidationPayload) {}
 }
 
 struct GitPlacement {

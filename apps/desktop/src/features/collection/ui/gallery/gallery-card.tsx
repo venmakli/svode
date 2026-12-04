@@ -96,6 +96,8 @@ function GalleryCardContent({
           cover={cover}
           coverFit={coverFit}
           coverAspect={coverAspect}
+          projectPath={projectPath ?? null}
+          spacePath={spacePath}
         />
       }
       overlays={

@@ -438,6 +438,13 @@ enum ProjectPlacement {
     },
 }
 
+#[derive(Clone)]
+struct ContentBinding {
+    client: Arc<ChannelClient>,
+    length: u64,
+    mime: String,
+}
+
 pub(crate) struct RemoteProject {
     /// The same paths that Desktop already issues in project and Space DTOs.
     root: PathBuf,
@@ -451,6 +458,7 @@ pub(crate) struct RemoteProject {
     state: AsyncMutex<Connected>,
     connection_state: Mutex<ConnectionState>,
     reconnect_wake: tokio::sync::Notify,
+    content_sources: Mutex<HashMap<String, ContentBinding>>,
 }
 
 impl RemoteProject {
@@ -478,6 +486,7 @@ impl RemoteProject {
             state: AsyncMutex::default(),
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
+            content_sources: Mutex::default(),
         }
     }
 
@@ -497,6 +506,7 @@ impl RemoteProject {
             state: AsyncMutex::default(),
             connection_state: Mutex::default(),
             reconnect_wake: tokio::sync::Notify::new(),
+            content_sources: Mutex::default(),
         }
     }
 
@@ -516,8 +526,67 @@ impl RemoteProject {
         self.root.to_string_lossy().into_owned()
     }
 
+    /// A source is delivered only by the exact authenticated channel which
+    /// issued it. Never reconnect/replay a capability to another instance.
+    pub(crate) async fn read_content(
+        &self,
+        token: &str,
+        head: bool,
+    ) -> Result<(String, u64, Vec<u8>), RuntimeError> {
+        let binding = self
+            .content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        self.require_client(&*self.state.lock().await, &binding.client)?;
+        if head {
+            binding
+                .client
+                .call(
+                    self.project_target(),
+                    "content_source_validate",
+                    serde_json::Map::from_iter([(
+                        "capabilityToken".into(),
+                        serde_json::json!(token),
+                    )]),
+                )
+                .await
+                .map_err(channel_error)?;
+            return Ok((binding.mime, binding.length, Vec::new()));
+        }
+        let mut stream = binding
+            .client
+            .open_bytes(
+                self.project_target(),
+                Capability::ContentSource,
+                token.into(),
+            )
+            .await
+            .map_err(channel_error)?;
+        if stream.length() != Some(binding.length) || binding.length > 64 * 1024 * 1024 {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let mut bytes = Vec::with_capacity(binding.length as usize);
+        while let Some(chunk) = stream.read().await.map_err(channel_error)? {
+            bytes.extend(chunk);
+            if bytes.len() as u64 > binding.length {
+                return Err(RuntimeError::AddressDenied);
+            }
+        }
+        self.require_client(&*self.state.lock().await, &binding.client)?;
+        if bytes.len() as u64 != binding.length
+            || !self.content_sources.lock().unwrap().contains_key(token)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok((binding.mime, binding.length, bytes))
+    }
+
     pub(super) fn close(self: &Arc<Self>) {
         self.stopped.send_replace(true);
+        self.content_sources.lock().unwrap().clear();
         if let Ok(state) = self.state.try_lock() {
             if let Some(client) = &state.client {
                 client.disconnect();

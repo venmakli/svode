@@ -22,6 +22,7 @@ export interface SpaceMediaTarget {
  */
 export interface LocalMediaFile {
   /** The file's path, for its name and format. */
+  sourceScope?: { projectPath: string; spacePath: string };
   path: string;
   createSource(): Promise<MediaSourceSessionDto>;
   externalOpen: ExternalOpenTarget;
@@ -83,6 +84,7 @@ export interface MediaSourceDescriptor {
   requiresRangeRequests: boolean;
   /** Names one loaded source; a capability for a file. */
   capabilityToken: string;
+  contentProjectPath?: string;
   sourceUrl: string;
   /** An external address: loaded without CORS mode and without a referrer. */
   remote?: boolean;

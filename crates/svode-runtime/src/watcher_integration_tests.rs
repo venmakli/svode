@@ -70,8 +70,6 @@ impl WatchHost for TestHost {
     }
 
     fn publish_byte_source_changes(&self, _changes: ByteSourceChanges) {}
-
-    fn invalidate_attachment_sources(&self, _evidence: &AttachmentsInvalidationPayload) {}
 }
 
 impl TestHost {

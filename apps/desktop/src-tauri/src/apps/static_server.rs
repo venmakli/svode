@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use svode_runtime::content_source::html_encoding::HTML_DOCUMENT_LIMIT;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -11,9 +12,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::timeout;
 use ulid::Ulid;
 
-use crate::document::html::{
-    HTML_DOCUMENT_LIMIT, HtmlTheme, has_hidden_component, is_document_change, render_entry,
-};
+use crate::document::html::{HtmlTheme, has_hidden_component, is_document_change, render_entry};
 use crate::repo_path::{RootMode, normalize_repo_relative};
 
 /// A file of a served static source changed; the payload names its token.

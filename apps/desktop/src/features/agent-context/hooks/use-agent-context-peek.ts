@@ -22,11 +22,15 @@ import { createSkillFileScreen } from "../ui/skill-file-detail";
  */
 export function useAgentContextPeek({
   instanceKey,
+  projectPath,
+  spacePath,
   onOpenProviders,
   properties,
   snapshot,
 }: {
   instanceKey: string;
+  projectPath: string;
+  spacePath: string;
   onOpenProviders?: () => void;
   properties: readonly CollectionPropertyDefinition<AgentContextItem>[];
   /** Null while the "Context" is not read. */
@@ -53,6 +57,8 @@ export function useAgentContextPeek({
       target.kind === "file"
         ? createSkillFileScreen({
             file: target.file,
+            projectPath,
+            spacePath,
             item,
             onClose: () => void peek.close(),
           })
@@ -61,7 +67,7 @@ export function useAgentContextPeek({
             peek,
             selection: target,
           }),
-    [onOpenProviders, peek, properties],
+    [onOpenProviders, peek, properties, projectPath, spacePath],
   );
   return { find, peek, render };
 }

@@ -47,7 +47,6 @@ pub trait WatchHost: ProjectHost + Clone + Send + Sync + 'static {
         changes: &mut ByteSourceChanges,
     );
     fn publish_byte_source_changes(&self, changes: ByteSourceChanges);
-    fn invalidate_attachment_sources(&self, evidence: &AttachmentsInvalidationPayload);
 }
 
 /// Opaque handles of changed App and Document sources in this placement.
@@ -818,7 +817,6 @@ fn emit_attachment_invalidations(
             project_path: user_facing_path(project_path),
             evidence: evidence.clone(),
         }));
-        host.invalidate_attachment_sources(&evidence);
     }
 }
 

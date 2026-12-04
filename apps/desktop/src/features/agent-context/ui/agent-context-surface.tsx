@@ -77,6 +77,8 @@ export function AgentContextSurface({
     [agents, locale, onOpenProviders],
   );
   const contextPeek = useAgentContextPeek({
+    projectPath: owner.projectPath,
+    spacePath: owner.spacePath,
     instanceKey,
     onOpenProviders,
     properties,

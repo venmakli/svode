@@ -340,7 +340,8 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     const request = ++loadingSpaces;
     const copySession = getActiveCopySession();
     const isCurrent = () =>
-      get().activeRootPath === rootPath && request === loadingSpaces &&
+      get().activeRootPath === rootPath &&
+      request === loadingSpaces &&
       getActiveCopySession() === copySession;
     set({ isLoadingSpaces: true, spacesStatus: "pending" });
     try {
@@ -352,7 +353,10 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
       if (!isCurrent()) return;
       console.error("Failed to load spaces:", err);
       // A missing transport is not evidence of an empty remote project.
-      set({ spacesStatus: "unavailable", ...(!isRemoteCopyKey(rootPath) ? { spaces: [] } : {}) });
+      set({
+        spacesStatus: "unavailable",
+        ...(!isRemoteCopyKey(rootPath) ? { spaces: [] } : {}),
+      });
     } finally {
       if (isCurrent()) set({ isLoadingSpaces: false });
     }
@@ -398,12 +402,6 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
         .finally(validateTree);
     } else {
       validateTree();
-    }
-
-    if (space.path && !isRemoteCopyKey(space.path)) {
-      spaceActions
-        .ensureSpaceAssetsScope(space.path)
-        .catch((err) => console.warn("ensure_assets_scope failed:", err));
     }
 
     logTiming("space.open", startedAt, {
@@ -605,14 +603,19 @@ async function enterRoot(
       store.setState({
         rootSpaces: snapshots,
         rootsLoaded: store.getState().rootsLoaded,
-        ...(renewed ? {
-          spaces: [],
-          spacesStatus: project.configUnreadable ? "unavailable" : "pending",
-          isLoadingSpaces: false,
-        } : {}),
+        ...(renewed
+          ? {
+              spaces: [],
+              spacesStatus: project.configUnreadable
+                ? "unavailable"
+                : "pending",
+              isLoadingSpaces: false,
+            }
+          : {}),
         ...leaveHome,
       });
-      if (renewed && !project.configUnreadable) await store.getState().loadSpaces(project.path);
+      if (renewed && !project.configUnreadable)
+        await store.getState().loadSpaces(project.path);
       return "opened";
     }
     if (remote || isRemoteCopyKey(previous)) {
@@ -639,11 +642,7 @@ async function enterRoot(
     // Grant the webview access to this project's `.assets/` via the
     // Tauri asset protocol. Scope is per-app-session and the call is
     // idempotent — safe to repeat on every project open.
-    if (!remote) {
-      spaceActions
-        .ensureSpaceAssetsScope(project.path)
-        .catch((err) => console.warn("ensure_assets_scope failed:", err));
-    }
+
     await store.getState().loadTreeChildren(id);
     await store.getState().loadExpandedPaths(id);
     // A config that cannot be read lists no spaces until it reads again.

@@ -1,5 +1,3 @@
-import { toWebviewAssetUrl } from "@/platform/assets/assets-api";
-
 export function resolveItemImageSource({
   value,
   spacePath,
@@ -10,11 +8,17 @@ export function resolveItemImageSource({
   itemPath: string;
 }) {
   if (/^(https?:|data:|blob:|asset:|file:)/i.test(value)) return value;
-  if (value.startsWith("/")) return toWebviewAssetUrl(normalizePath(value));
+  if (value.startsWith("/"))
+    return relativeFromSpace(spacePath, normalizePath(value));
   if (value.startsWith("./") || value.startsWith("../")) {
-    return toWebviewAssetUrl(joinItemPath(spacePath, itemPath, value));
+    const parent = itemPath
+      .replaceAll("\\", "/")
+      .split("/")
+      .slice(0, -1)
+      .join("/");
+    return parent ? `${parent}/${value}` : value;
   }
-  return toWebviewAssetUrl(joinSpacePath(spacePath, value));
+  return value;
 }
 
 export function resolveSpaceRelativeImageSource({
@@ -25,7 +29,7 @@ export function resolveSpaceRelativeImageSource({
   spacePath: string;
 }) {
   if (/^(https?:|data:|blob:|asset:|file:)/i.test(value)) return value;
-  return toWebviewAssetUrl(spaceRelativeImageAbsPath(spacePath, value));
+  return value.startsWith("/") ? relativeFromSpace(spacePath, value) : value;
 }
 
 export function spaceRelativeImageAbsPath(spacePath: string, value: string) {
@@ -39,16 +43,6 @@ function joinSpacePath(spacePath: string, value: string) {
   return normalizePath(`${base}/${rel}`);
 }
 
-function joinItemPath(spacePath: string, itemPath: string, value: string) {
-  const normalizedItem = itemPath.replace(/\\/g, "/");
-  const parent = normalizedItem.includes("/")
-    ? normalizedItem.slice(0, normalizedItem.lastIndexOf("/"))
-    : "";
-  return normalizePath(
-    joinSpacePath(spacePath, `${parent}/${value.replace(/\\/g, "/")}`),
-  );
-}
-
 function normalizePath(path: string) {
   const absolute = path.startsWith("/");
   const parts: string[] = [];
@@ -58,4 +52,19 @@ function normalizePath(path: string) {
     else parts.push(part);
   }
   return `${absolute ? "/" : ""}${parts.join("/")}`;
+}
+
+function relativeFromSpace(spacePath: string, path: string): string {
+  const from = normalizePath(spacePath).split("/").filter(Boolean);
+  const to = normalizePath(path).split("/").filter(Boolean);
+  let common = 0;
+  while (
+    common < from.length &&
+    common < to.length &&
+    from[common] === to[common]
+  )
+    common++;
+  return [...Array(from.length - common).fill(".."), ...to.slice(common)].join(
+    "/",
+  );
 }

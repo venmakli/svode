@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type PointerEvent } from "react";
+import { useRef, useState, type PointerEvent } from "react";
 import { ImagePlus, MoveVertical, Trash2, Upload } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -15,7 +15,7 @@ import {
 import { cn } from "@/shared/lib/utils";
 import type { CoverColorName, PageCover } from "../model/types";
 import * as m from "@/paraglide/messages.js";
-import { getCoverImageSrc } from "../api/cover-api";
+import { useAssetSourceUrl } from "@/features/media";
 import { useCoverUpload } from "../hooks/use-cover-upload";
 
 const COVER_COLORS: { name: CoverColorName; label: string }[] = [
@@ -49,6 +49,7 @@ interface CoverBannerProps {
   cover: PageCover | null;
   projectPath: string | null;
   spacePath: string;
+  spaceId?: string | null;
   pagePath: string | null;
   onCoverChange: (cover: PageCover | null) => void;
   size?: "default" | "compact";
@@ -157,6 +158,8 @@ export function CoverPicker({
 
 export function CoverBanner({
   cover,
+  projectPath,
+  spaceId,
   spacePath,
   onCoverChange,
   size = "default",
@@ -171,10 +174,12 @@ export function CoverBanner({
     status: "loaded" | "error";
   } | null>(null);
 
-  const imageSrc = useMemo(() => {
-    if (!cover || cover.type !== "image" || !spacePath) return undefined;
-    return getCoverImageSrc(spacePath, cover.path);
-  }, [cover, spacePath]);
+  const imageSrc = useAssetSourceUrl({
+    projectPath,
+    spacePath,
+    spaceId: spaceId ?? null,
+    assetPath: cover?.type === "image" ? cover.path : undefined,
+  });
 
   const imagePosition =
     cover?.type === "image" ? (draftPosition ?? cover.position ?? 50) : 50;

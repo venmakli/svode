@@ -1,47 +1,12 @@
 use std::path::PathBuf;
 
 use tauri::State;
-use tauri::ipc::Response;
 
-use crate::document::source::{
-    DocumentSourceDescriptor, DocumentSourceError, inspect_local_document_source,
-    read_local_document_source,
-};
 use crate::media::MediaSourceState;
 use crate::media::commands::{MediaSourceSessionDescriptor, issue_local_media_source};
-use crate::media::source::MediaSourceError;
 use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind};
 use svode_runtime::agent_context::state::AgentContextState;
-
-/// A document of a skill folder: only inside a skill of a published snapshot.
-#[tauri::command]
-pub(crate) async fn agent_context_inspect_skill_document(
-    state: State<'_, AgentContextState>,
-    item_id: String,
-    path: String,
-) -> Result<DocumentSourceDescriptor, DocumentSourceError> {
-    let file = skill_file(&state, &item_id, &path, SkillFileKind::Document)
-        .ok_or(DocumentSourceError::SourceInaccessible)?;
-    tokio::task::spawn_blocking(move || inspect_local_document_source(&file))
-        .await
-        .map_err(|_| DocumentSourceError::SourceInaccessible)?
-        .map(|resolved| resolved.descriptor)
-}
-
-#[tauri::command]
-pub(crate) async fn agent_context_read_skill_document(
-    state: State<'_, AgentContextState>,
-    item_id: String,
-    path: String,
-    expected_generation: String,
-) -> Result<Response, DocumentSourceError> {
-    let file = skill_file(&state, &item_id, &path, SkillFileKind::Document)
-        .ok_or(DocumentSourceError::SourceInaccessible)?;
-    tokio::task::spawn_blocking(move || read_local_document_source(&file, &expected_generation))
-        .await
-        .map_err(|_| DocumentSourceError::SourceInaccessible)?
-        .map(Response::new)
-}
+use svode_runtime::content_source::media::MediaSourceError;
 
 /// A media capability for a file of a skill folder, resolved inside it.
 #[tauri::command]
@@ -53,6 +18,10 @@ pub(crate) fn agent_context_create_skill_media_source(
 ) -> Result<MediaSourceSessionDescriptor, MediaSourceError> {
     let file = skill_file(&state, &item_id, &path, SkillFileKind::Media)
         .ok_or(MediaSourceError::SourceUnavailable)?;
+    let inspected = svode_runtime::content_source::media::inspect_local_media_source(&file)?;
+    if inspected.descriptor.family == svode_runtime::content_source::media::MediaFamily::Image {
+        return Err(MediaSourceError::UnsupportedFormat);
+    }
     issue_local_media_source(&media, &file)
 }
 
@@ -77,6 +46,7 @@ mod tests {
         AgentContextSnapshotContent, ContextItem, ContextItemKind, ContextLocation,
         ContextLocationKind, ContextSkillFacts, MarkdownPreview, SourceHealth,
     };
+    use svode_runtime::content_source::document::inspect_local_document_source;
 
     fn published_skill(directory: &std::path::Path) -> AgentContextState {
         let item = ContextItem {

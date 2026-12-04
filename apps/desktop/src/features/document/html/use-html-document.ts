@@ -6,6 +6,7 @@ import {
   documentExternalOpenTarget,
   loadDocumentBytes,
   loadDocumentDescriptor,
+  releaseDocumentSource,
 } from "../api/document-api";
 import {
   type DocumentFailure,
@@ -51,6 +52,13 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
     null,
   );
 
+  useEffect(
+    () => () => {
+      if (source) void releaseDocumentSource(source);
+    },
+    [source],
+  );
+
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
@@ -65,6 +73,7 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
     const inspect = async () => {
       const descriptor = await loadDocumentDescriptor(stableTarget);
       if (!cancelled) setSource(descriptor);
+      else void releaseDocumentSource(descriptor);
     };
 
     void (async () => {
@@ -196,7 +205,12 @@ export function useHtmlSource(
   useEffect(() => {
     if (tooLarge || generation === null) return;
     let cancelled = false;
-    void loadDocumentBytes(stableTarget, generation).then(
+    const controller = new AbortController();
+    void loadDocumentBytes(
+      stableTarget,
+      source ?? generation,
+      controller.signal,
+    ).then(
       (bytes) => {
         if (cancelled) return;
         setRead({
@@ -210,8 +224,9 @@ export function useHtmlSource(
     );
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [encoding, generation, stableTarget, tooLarge]);
+  }, [encoding, generation, source, stableTarget, tooLarge]);
 
   if (tooLarge) return { phase: "too_large" } satisfies HtmlSourceState;
   return read !== null && read.generation === generation

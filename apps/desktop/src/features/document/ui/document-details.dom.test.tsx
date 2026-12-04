@@ -73,6 +73,7 @@ if (process.env.SVODE_DOCUMENT_DETAILS_DOM !== "1") {
     format: "doc",
     sizeBytes: 12,
     generation: "g1",
+    capabilityToken: "document-token",
     modifiedAt: MODIFIED_AT,
   });
 
@@ -83,8 +84,10 @@ if (process.env.SVODE_DOCUMENT_DETAILS_DOM !== "1") {
   async function setup() {
     const { mockNativeIpc } = await import("@/platform/native/testing");
     mockNativeIpc(async (command) => {
-      if (command === "document_inspect_source") return inspect();
+      if (command === "content_source_issue")
+        return { ...inspect(), capabilityToken: "document-token" };
       if (command === "document_list_external_apps") return [];
+      if (command === "content_source_revoke") return null;
       if (command.startsWith("plugin:event|")) return 1;
       throw new Error(`Unexpected command: ${command}`);
     });
@@ -158,6 +161,7 @@ if (process.env.SVODE_DOCUMENT_DETAILS_DOM !== "1") {
               format,
               sizeBytes: 2.5 * 1024 * 1024,
               generation: "g1",
+              capabilityToken: "document-token",
               modifiedAt: MODIFIED_AT,
             }}
             parts={documentPartCount(state)}

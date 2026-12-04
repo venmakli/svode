@@ -1,3 +1,4 @@
+import { isImageSourcePath } from "@/platform/media/media-api";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { usePeekNavigation } from "@/features/scope-surfaces";
 import { type ReactNode, lazy, Suspense, useEffect, useRef } from "react";
@@ -85,7 +86,9 @@ export function AttachmentsPeek({
   const isDocument = target?.item.kind === "document";
   const isMedia = target?.item.kind === "media";
   const remoteBinary =
-    (isDocument || isMedia) && isRemoteCopyKey(resolvedProjectPath);
+    isRemoteCopyKey(resolvedProjectPath) &&
+    ((isDocument && /\.html?$/i.test(target?.item.path ?? "")) ||
+      (isMedia && !isImageSourcePath(target?.item.path ?? "")));
   const isBinaryViewer = !remoteBinary && (isDocument || isMedia);
   const fileChanges =
     target && isBinaryViewer ? (

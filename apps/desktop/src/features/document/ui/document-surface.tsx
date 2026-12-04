@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { FileText, FileWarning, KeyRound, RefreshCw } from "lucide-react";
 
@@ -51,7 +52,7 @@ interface DocumentSurfaceChrome {
   renderMainHeader?: (header: {
     objectActions?: ReactNode;
     viewTools?: ReactNode;
-    openWith: OpenWithGroup;
+    openWith?: OpenWithGroup;
   }) => ReactNode;
 }
 
@@ -97,6 +98,16 @@ export function DocumentSurface({
   );
   const chrome = { changes, onClose, onOpenFullPage, renderMainHeader };
   const title = documentDisplayName(target.path);
+  if (
+    target.kind !== "local" &&
+    isRemoteCopyKey(target.projectPath) &&
+    documentFormatFromPath(target.path) === "html"
+  )
+    return (
+      <div className="p-6 text-muted-foreground">
+        {m.runtime_error_remote_surface_unavailable()}
+      </div>
+    );
   return documentFormatFromPath(target.path) === "html" ? (
     <HtmlDocumentSurface
       key={documentTargetKey(target)}
@@ -126,6 +137,11 @@ function PreviewDocumentSurface({
       }
     : undefined;
   const openWith = useExternalOpenGroup(session.externalOpen);
+  const remote = isRemoteCopyKey(
+    target.kind === "local"
+      ? target.sourceScope?.projectPath
+      : target.projectPath,
+  );
   const info = session.source ? (
     <DocumentDetailsPopover
       source={session.source}
@@ -139,12 +155,16 @@ function PreviewDocumentSurface({
         info={info}
         viewTools={viewTools}
         changes={changes}
-        openWith={<OpenWithControl groups={[openWith]} />}
+        openWith={remote ? undefined : <OpenWithControl groups={[openWith]} />}
         onExpand={openFullPage}
         onClose={onClose}
       />
     ) : (
-      renderMainHeader?.({ objectActions: info, viewTools, openWith })
+      renderMainHeader?.({
+        objectActions: info,
+        viewTools,
+        openWith: remote ? undefined : openWith,
+      })
     );
 
   if (session.state.phase === "ready") {
@@ -209,13 +229,13 @@ function PreviewDocumentSurface({
       ) : session.state.phase === "password" ? (
         <DocumentPasswordState
           incorrect={session.state.incorrect}
-          externalOpen={session.externalOpen}
+          externalOpen={remote ? undefined : session.externalOpen}
           onSubmit={session.submitPassword}
         />
       ) : (
         <DocumentFailureState
           failure={session.state.failure}
-          externalOpen={session.externalOpen}
+          externalOpen={remote ? undefined : session.externalOpen}
           onRetry={session.retry}
         />
       )}
@@ -255,7 +275,7 @@ function DocumentPasswordState({
   onSubmit,
 }: {
   incorrect: boolean;
-  externalOpen: ExternalOpenBinding;
+  externalOpen?: ExternalOpenBinding;
   onSubmit(password: string): void;
 }) {
   const [password, setPassword] = useState("");
@@ -298,7 +318,9 @@ function DocumentPasswordState({
             <Button type="submit" disabled={!password}>
               {m.document_password_submit()}
             </Button>
-            <ExternalOpenButton {...externalOpen} presentation="text" />
+            {externalOpen ? (
+              <ExternalOpenButton {...externalOpen} presentation="text" />
+            ) : null}
           </div>
         </form>
       </EmptyContent>
@@ -312,7 +334,7 @@ function DocumentFailureState({
   onRetry,
 }: {
   failure: DocumentFailure;
-  externalOpen: ExternalOpenBinding;
+  externalOpen?: ExternalOpenBinding;
   onRetry(): void;
 }) {
   const externalOnly = failure.kind === "external_only";
@@ -323,22 +345,28 @@ function DocumentFailureState({
           <FileWarning />
         </EmptyMedia>
         <EmptyTitle>{failureTitle(failure)}</EmptyTitle>
-        <EmptyDescription>{failureDescription(failure)}</EmptyDescription>
+        <EmptyDescription>
+          {externalOnly && !externalOpen
+            ? m.runtime_error_remote_surface_unavailable()
+            : failureDescription(failure)}
+        </EmptyDescription>
       </EmptyHeader>
       <EmptyContent className="flex-row justify-center">
         {externalOnly ? (
-          <ExternalOpenButton
-            {...externalOpen}
-            presentation="text"
-            variant="default"
-          />
+          externalOpen ? (
+            <ExternalOpenButton
+              {...externalOpen}
+              presentation="text"
+              variant="default"
+            />
+          ) : null
         ) : (
           <Button type="button" onClick={onRetry}>
             <RefreshCw data-icon="inline-start" />
             {m.attachments_retry()}
           </Button>
         )}
-        {!externalOnly ? (
+        {!externalOnly && externalOpen ? (
           <ExternalOpenButton {...externalOpen} presentation="text" />
         ) : null}
       </EmptyContent>

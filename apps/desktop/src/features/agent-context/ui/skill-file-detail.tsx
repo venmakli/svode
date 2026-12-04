@@ -1,3 +1,4 @@
+import { isImageSourcePath } from "@/platform/media/media-api";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { lazy, Suspense } from "react";
 import { AlertTriangle, FileText } from "lucide-react";
@@ -43,9 +44,13 @@ const fileReaderPolicy: MarkdownReaderPolicy = {};
 export function createSkillFileScreen({
   file,
   item,
+  projectPath,
+  spacePath,
   onClose,
 }: {
   file: AgentContextSkillFile;
+  projectPath: string;
+  spacePath: string;
   item: AgentContextItem;
   onClose(): void;
 }): CollectionItemPeekScreen {
@@ -63,7 +68,11 @@ export function createSkillFileScreen({
       ),
     };
   }
-  if (remote)
+  if (
+    remote &&
+    ((file.kind === "media" && !isImageSourcePath(file.path)) ||
+      /\.html?$/i.test(file.path))
+  )
     return {
       content: (
         <Alert>
@@ -74,8 +83,16 @@ export function createSkillFileScreen({
       ),
       identity: { icon: <FileText />, name: file.name },
     };
-  const externalOpen = agentContextArtifactExternalOpenTarget(openTarget);
-  const source = agentContextSkillFileSource(item.id, file.path);
+  const externalOpen = remote
+    ? {
+        preferenceKey: file.path,
+        listApps: async () => [],
+        open: async () => {
+          throw new Error("Remote file is not a local source");
+        },
+      }
+    : agentContextArtifactExternalOpenTarget(openTarget);
+  const source = agentContextSkillFileSource(projectPath, item.id, file.path);
   return {
     content: (
       <Suspense fallback={<Skeleton className="m-6 h-48" />}>
@@ -84,7 +101,8 @@ export function createSkillFileScreen({
             file={{
               externalOpen,
               inspect: source.inspectDocument,
-              path: file.canonicalPath,
+              path: remote ? `${item.id}/${file.path}` : file.canonicalPath,
+              sourceScope: { projectPath, spacePath },
               read: source.readDocument,
             }}
             onClose={onClose}
@@ -94,7 +112,8 @@ export function createSkillFileScreen({
             file={{
               createSource: source.createMediaSource,
               externalOpen,
-              path: file.canonicalPath,
+              path: remote ? `${item.id}/${file.path}` : file.canonicalPath,
+              sourceScope: { projectPath, spacePath },
             }}
             onClose={onClose}
           />

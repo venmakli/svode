@@ -100,6 +100,10 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
   const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
   async function setup() {
+    globalThis.fetch = (async () => {
+      calls.push({ command: "content-source-fetch", args: {} });
+      return new Response(fixture.sourceBytes.slice().buffer);
+    }) as unknown as typeof fetch;
     const { mockNativeIpc } = await import("@/platform/native/testing");
     mockNativeIpc(
       async (command, args) => {
@@ -115,17 +119,18 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
               sizeBytes: fixture.sizeBytes,
               modifiedAt: "2026-11-02T10:00:00Z",
             };
-          case "document_inspect_source":
+          case "content_source_issue":
             if (fixture.inspectFailure) throw fixture.inspectFailure;
             return {
               format: "html",
               sizeBytes: fixture.sizeBytes,
               generation: fixture.generation,
+              capabilityToken: "source-token",
               modifiedAt: "2026-11-02T10:00:00Z",
               encoding: fixture.encoding,
             };
-          case "document_read_source":
-            return fixture.sourceBytes;
+          case "content_source_revoke":
+            return null;
           case "document_list_external_apps":
             return [];
           case "html_document_set_theme":
@@ -138,6 +143,14 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       },
       { shouldMockEvents: true },
     );
+    (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          convertFileSrc: (path: string, protocol: string) => string;
+        };
+      }
+    ).__TAURI_INTERNALS__.convertFileSrc = (path, protocol) =>
+      `${protocol}://localhost/${path}`;
     const { emit } = await import("@/platform/native/events");
     const { TooltipProvider } = await import("@/components/ui/tooltip");
     const { ThemeProvider } = await import("@/components/ui/theme-provider");
@@ -367,7 +380,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     expect(
       doc.body.textContent?.includes("The source is too large to show"),
     ).toBe(true);
-    expect(commands("document_read_source").length).toBe(0);
+    expect(commands("content-source-fetch").length).toBe(0);
     await large.unmount();
   });
 

@@ -8,7 +8,6 @@ use crate::AppError;
 
 #[cfg(test)]
 use svode_core::content_tree::TreeChildKind;
-pub(crate) use svode_core::content_tree::child_folder_names;
 #[cfg(test)]
 use svode_core::content_tree::{TreeChildNode, TreeNode};
 #[cfg(test)]

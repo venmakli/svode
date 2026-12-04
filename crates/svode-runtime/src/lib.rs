@@ -12,6 +12,7 @@ pub mod apps;
 pub mod attachments;
 pub mod channel;
 pub mod collections;
+pub mod content_source;
 pub mod device_agents;
 pub mod error;
 pub mod framing;
@@ -136,6 +137,7 @@ pub enum Capability {
     AppProcess,
     AppManifest,
     Attachments,
+    ContentSource,
     DeviceAgents,
     AgentContext,
     Actors,
@@ -288,6 +290,7 @@ register_operations! {
     app_process: [AppProcessOperations],
     app_manifest: [AppManifestOperations],
     attachments: [AttachmentOperations],
+    content_source: [ContentSourceOperations],
     device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],
     agent_context: [AgentContextOperations],
     actors: [ActorOperations, ActorCandidateOperations, AgentActorOperations],

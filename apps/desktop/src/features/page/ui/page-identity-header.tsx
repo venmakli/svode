@@ -12,6 +12,7 @@ interface PageIdentityHeaderProps {
   cover: PageCover | null;
   projectPath: string | null;
   spacePath: string;
+  spaceId?: string | null;
   pagePath: string | null;
   onTitleChange: (title: string) => void;
   onIconChange: (icon: string) => void;
@@ -38,6 +39,7 @@ export function PageIdentityHeader({
   cover,
   projectPath,
   spacePath,
+  spaceId,
   pagePath,
   onTitleChange,
   onIconChange,
@@ -63,6 +65,7 @@ export function PageIdentityHeader({
           cover={cover}
           projectPath={projectPath}
           spacePath={spacePath}
+          spaceId={spaceId}
           pagePath={pagePath}
           onCoverChange={onCoverChange}
           size={coverSize}

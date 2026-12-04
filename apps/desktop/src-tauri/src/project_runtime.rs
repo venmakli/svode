@@ -7,7 +7,7 @@ use svode_core::index::IndexKey;
 use svode_core::index::project::SpacesChange;
 use svode_core::page::nonce::WriteNonceRegistry;
 use svode_runtime::project_runtime::{ProjectHost, ProjectRuntime};
-use svode_runtime::signals::{AttachmentsInvalidationPayload, ProjectSignal, Signal};
+use svode_runtime::signals::{ProjectSignal, Signal};
 use svode_runtime::watcher::{ByteSourceChanges, WatchHost};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -318,9 +318,5 @@ impl WatchHost for DesktopProjectHost {
                 );
             }
         }
-    }
-
-    fn invalidate_attachment_sources(&self, evidence: &AttachmentsInvalidationPayload) {
-        crate::attachments::delivery::emit_source_invalidation(&self.0, evidence);
     }
 }

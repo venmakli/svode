@@ -85,6 +85,7 @@ export async function emitNativeTestEvent<T>(
     name === "space:assets_changed" ||
     name === "app-settings:variables-changed" ||
     name === "app-process:changed" ||
+    name === "attachments:invalidated" ||
     name === "navigation:changed" ||
     name === "personal-view:changed" ||
     name === "mcp:status-changed"

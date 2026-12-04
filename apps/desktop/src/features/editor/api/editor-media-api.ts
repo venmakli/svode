@@ -1,7 +1,5 @@
-import {
-  resolveAssetAbsPath,
-  toWebviewAssetUrl,
-} from "@/platform/assets/assets-api";
+import { openEmbeddedAssetExternal } from "@/platform/content-source/content-source-api";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   filesToFileList,
   managedSourcePathForFile,
@@ -36,35 +34,35 @@ export function importEditorMediaAsset(
   return importManagedAttachment(input);
 }
 
-export async function resolveEditorAssetWebviewUrl(
-  url: string,
-  projectPath: string,
-  documentAbsPath: string,
-): Promise<string> {
-  const abs = await resolveAssetAbsPath(url, projectPath, documentAbsPath);
-  return toWebviewAssetUrl(abs);
-}
-
-export function toEditorWebviewAssetUrl(absPath: string): string {
-  return toWebviewAssetUrl(absPath);
-}
-
 export async function openEditorMediaUrl(
   url: string,
   context?: EditorAssetResolveContext | null,
 ) {
+  const explicitContext = resolveEditorAssetContext(context);
+  if (
+    isRemoteCopyKey(explicitContext?.projectPath) &&
+    /^(file:|asset:)/i.test(url)
+  )
+    return;
   if (EXTERNAL.test(url)) {
     await openPath(url);
     return;
   }
 
-  const explicitContext = resolveEditorAssetContext(context);
   if (!explicitContext) return;
 
-  const abs = await resolveAssetAbsPath(
-    url,
-    explicitContext.projectPath,
-    explicitContext.documentAbsPath,
-  );
-  await openPath(abs);
+  if (isRemoteCopyKey(explicitContext.projectPath)) return;
+  const root =
+    explicitContext.spacePath.replaceAll("\\", "/").replace(/\/$/, "") + "/";
+  const full = explicitContext.documentAbsPath.replaceAll("\\", "/");
+  if (!full.startsWith(root)) return;
+  await openEmbeddedAssetExternal({
+    projectPath: explicitContext.projectPath,
+    spaceId:
+      explicitContext.projectPath === explicitContext.spacePath
+        ? null
+        : explicitContext.sourceSpaceId,
+    documentPath: full.slice(root.length),
+    assetPath: url,
+  });
 }

@@ -1,3 +1,10 @@
+import {
+  issueContentSource,
+  readContentSource,
+  type ContentSourceHandle,
+} from "@/platform/content-source/content-source-api";
+import { isImageSourcePath } from "@/platform/media/media-api";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { DocumentSourceDescriptorDto } from "@/platform/document/document-api";
 import type { MediaSourceSessionDto } from "@/platform/media/media-api";
 import { invokeCommand } from "@/platform/native/invoke";
@@ -233,31 +240,40 @@ export function readAgentContextSkillFile(itemId: string, path: string) {
   );
 }
 
-/** A document of a skill folder, resolved inside it by Desktop. */
-export function inspectAgentContextSkillDocument(itemId: string, path: string) {
-  return invokeCommand<DocumentSourceDescriptorDto>(
-    "agent_context_inspect_skill_document",
-    { itemId, path },
-  );
-}
-
-export async function readAgentContextSkillDocument(
-  itemId: string,
-  path: string,
-  expectedGeneration: string,
-): Promise<Uint8Array> {
-  const response = await invokeCommand<ArrayBuffer | Uint8Array>(
-    "agent_context_read_skill_document",
-    { expectedGeneration, itemId, path },
-  );
-  return response instanceof Uint8Array ? response : new Uint8Array(response);
-}
-
-/** A media capability for a file of a skill folder, resolved inside it. */
-export function createAgentContextSkillMediaSource(
+/** A document of a skill folder, through its issued catalogue item and project. */
+export function inspectAgentContextSkillDocument(
+  projectPath: string,
   itemId: string,
   path: string,
 ) {
+  return issueContentSource<DocumentSourceDescriptorDto>(
+    { projectPath, spaceId: null, targetPath: path },
+    "skill_document",
+    { itemId },
+  );
+}
+export function readAgentContextSkillDocument(
+  source: ContentSourceHandle,
+  signal?: AbortSignal,
+) {
+  return readContentSource(source, signal);
+}
+export function createAgentContextSkillMediaSource(
+  projectPath: string,
+  itemId: string,
+  path: string,
+) {
+  if (isImageSourcePath(path))
+    return issueContentSource<MediaSourceSessionDto>(
+      { projectPath, spaceId: null, targetPath: path },
+      "skill_image",
+      { itemId },
+    );
+  if (isRemoteCopyKey(projectPath))
+    return Promise.reject({
+      kind: "source_unavailable",
+      message: "Remote playback unavailable",
+    });
   return invokeCommand<MediaSourceSessionDto>(
     "agent_context_create_skill_media_source",
     { itemId, path },

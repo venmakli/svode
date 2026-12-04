@@ -15,6 +15,13 @@ use crate::error::AppError;
 pub trait ContextHost: AgentHost {
     fn context(&self) -> &AgentContextState;
     fn publish_context_handles(&self, _snapshot: &AgentContextSnapshot) {}
+    fn admits_context_handle_for_project(&self, project: &std::path::Path, item_id: &str) -> bool {
+        self.admits_context_handle(item_id)
+            && self
+                .context()
+                .skill_directory_in_project(project, item_id)
+                .is_some()
+    }
     fn admits_context_handle(&self, _item_id: &str) -> bool {
         true
     }

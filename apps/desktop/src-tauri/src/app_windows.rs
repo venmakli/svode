@@ -533,6 +533,8 @@ pub fn bind_window_project(
         .state::<AppWindowState>()
         .bind_project(window_label, project_id, view);
     if let WindowBinding::Bound { previous } = &binding {
+        app.state::<svode_runtime::content_source::ContentSourceState>()
+            .revoke_consumer(window_label);
         if let Some(previous) = previous {
             app.state::<svode_runtime::terminal::TerminalManager>()
                 .detach_client(window_label);
@@ -655,6 +657,8 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
                 emit_project_windows_changed(app);
             }
             active_state.remove_window(&label);
+            app.state::<svode_runtime::content_source::ContentSourceState>()
+                .revoke_consumer(&label);
             crate::agent_runtime::release_webview(app, &label);
             crate::speech::commands::release_webview(app, &label);
             crate::git::delivery::service(app).release_client(&label);

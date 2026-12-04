@@ -1,4 +1,10 @@
-import { listen, type UnlistenFn } from "@/platform/native/events";
+import {
+  contentSourceUrl,
+  issueContentSource,
+  revokeContentSource,
+  type ContentSourceHandle,
+} from "@/platform/content-source/content-source-api";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { convertFileSrc, invokeCommand } from "@/platform/native/invoke";
 import type { ExternalAppDto } from "@/platform/project-openers";
 
@@ -49,16 +55,21 @@ export interface MediaSourceSessionDto {
   inlinePreview: boolean;
   requiresRangeRequests: boolean;
   capabilityToken: string;
-}
-
-export interface MediaSourceInvalidatedDto {
-  spacePath: string;
-  changes: Array<{ path: string; kind: "page" | "binary" | "boundary" }>;
+  contentProjectPath?: string;
 }
 
 export async function createMediaSource(
   input: MediaSourceInputDto,
 ): Promise<MediaSourceSessionDto & { sourceUrl: string }> {
+  if (isImageSourcePath(input.targetPath))
+    return withMediaSourceUrl(
+      await issueContentSource<MediaSourceSessionDto>(input, "image"),
+    );
+  if (isRemoteCopyKey(input.projectPath))
+    throw {
+      kind: "source_unavailable",
+      message: "Playback is not available for this source",
+    };
   return withMediaSourceUrl(
     await invokeCommand<MediaSourceSessionDto>("media_create_source", {
       ...input,
@@ -72,7 +83,9 @@ export function withMediaSourceUrl(
 ): MediaSourceSessionDto & { sourceUrl: string } {
   return {
     ...source,
-    sourceUrl: convertFileSrc(source.capabilityToken, "svode-media"),
+    sourceUrl: source.contentProjectPath
+      ? contentSourceUrl(source as ContentSourceHandle)
+      : convertFileSrc(source.capabilityToken, "svode-media"),
   };
 }
 
@@ -96,7 +109,12 @@ export function validateMediaSource(
   return invokeCommand("media_validate_source", { ...input });
 }
 
-export function revokeMediaSource(capabilityToken: string): Promise<void> {
+export function revokeMediaSource(
+  capabilityToken: string,
+  contentProjectPath?: string,
+): Promise<void> {
+  if (contentProjectPath)
+    return revokeContentSource({ capabilityToken, contentProjectPath });
   return invokeCommand("media_revoke_source", { capabilityToken });
 }
 
@@ -141,10 +159,16 @@ export function revealLocalMediaExternal(path: string): Promise<void> {
   return invokeCommand("media_local_reveal_external", { path });
 }
 
-export function listenMediaSourceInvalidated(
-  handler: (payload: MediaSourceInvalidatedDto) => void,
-): Promise<UnlistenFn> {
-  return listen<MediaSourceInvalidatedDto>("attachments:invalidated", (event) =>
-    handler(event.payload),
+export function isImageSourcePath(path: string): boolean {
+  return /\.(png|jpe?g|webp|gif|svg|avif|ico)$/i.test(path);
+}
+
+export async function createAssetPlaybackSource(
+  input: MediaSourceInputDto & { documentPath?: string },
+) {
+  return withMediaSourceUrl(
+    await invokeCommand<MediaSourceSessionDto>("create_asset_playback_source", {
+      ...input,
+    }),
   );
 }

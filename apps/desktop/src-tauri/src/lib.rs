@@ -8,6 +8,7 @@ mod app_windows;
 mod apps;
 mod attachments;
 mod commands;
+mod content_bridge;
 mod document;
 mod exit_sequence;
 mod external_apps;
@@ -78,6 +79,18 @@ pub fn run() {
         .manage(svode_runtime::mcp::host::McpConfigState::new())
         .manage(actors::ActorCatalogState::new())
         .manage(media::MediaSourceState::new())
+        .manage(svode_runtime::content_source::ContentSourceState::default())
+        .register_asynchronous_uri_scheme_protocol(
+            "svode-content",
+            |context, request, responder| {
+                content_bridge::handle(
+                    context.app_handle().clone(),
+                    context.webview_label().to_owned(),
+                    request,
+                    responder,
+                );
+            },
+        )
         .manage(apps::AppSourceState::new())
         .register_asynchronous_uri_scheme_protocol("svode-media", |context, request, responder| {
             media::protocol::handle_media_protocol(
@@ -100,6 +113,9 @@ pub fn run() {
                 {
                     terminals.detach_client(webview.label());
                 }
+                webview
+                    .state::<svode_runtime::content_source::ContentSourceState>()
+                    .revoke_consumer(webview.label());
                 agent_runtime::release_webview(webview.app_handle(), webview.label());
                 webview
                     .state::<ssh::inspection::Attempts>()
@@ -215,9 +231,6 @@ pub fn run() {
             apps::commands::app_source_revoke,
             apps::commands::app_open_owner_directory,
             apps::commands::app_open_browser,
-            document::commands::document_inspect_source,
-            document::commands::document_read_source,
-            document::commands::document_validate_source,
             document::commands::document_list_external_apps,
             document::commands::document_open_external,
             document::commands::document_reveal_external,
@@ -231,6 +244,7 @@ pub fn run() {
             document::commands::html_document_local_open_external,
             document::commands::html_document_local_reveal_external,
             media::commands::media_create_source,
+            media::commands::create_asset_playback_source,
             media::commands::media_create_local_source,
             media::commands::media_validate_source,
             media::commands::media_revoke_source,
@@ -240,13 +254,10 @@ pub fn run() {
             media::commands::media_local_list_external_apps,
             media::commands::media_local_open_external,
             media::commands::media_local_reveal_external,
-            agent_context::commands::agent_context_inspect_skill_document,
-            agent_context::commands::agent_context_read_skill_document,
             agent_context::commands::agent_context_create_skill_media_source,
             commands::space::get_app_preferences,
             commands::space::path_exists,
             commands::space::path_kind,
-            commands::space::ensure_assets_scope,
             app_windows::new_project_window,
             app_windows::open_project_window,
             app_windows::get_window_open_intent,
@@ -263,7 +274,7 @@ pub fn run() {
             agent_setup::commands::agent_setup_sign_in,
             storage::commands::upload_asset,
             storage::commands::read_file_for_upload,
-            storage::commands::resolve_asset_url,
+            storage::commands::open_asset_external,
             terminal::commands::managed_terminal_spawn,
             terminal::commands::managed_terminal_resize,
             terminal::commands::managed_terminal_kill,

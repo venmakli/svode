@@ -252,10 +252,6 @@ export function ensureSpaceScaffold(
   });
 }
 
-export function ensureAssetsScope(spacePath: string): Promise<void> {
-  return invokeCommand<void>("ensure_assets_scope", { spacePath });
-}
-
 export function countLocalFiles(input: SpacePoolInputDto): Promise<number> {
   return invokeRuntime<number>("count_local_files", input);
 }

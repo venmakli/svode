@@ -40,6 +40,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::AppProcess,
     Capability::AppManifest,
     Capability::Attachments,
+    Capability::ContentSource,
     Capability::DeviceAgents,
     Capability::AgentContext,
     Capability::Actors,
@@ -66,6 +67,17 @@ pub(crate) struct LocalRuntime<'a> {
     pub(crate) window_label: &'a str,
     pub(crate) stream: Option<Stream>,
     subscriber: Option<Arc<SignalSubscriber>>,
+}
+
+impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
+    fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {
+        self.app
+            .state::<svode_runtime::content_source::ContentSourceState>()
+            .inner()
+    }
+    fn source_consumer(&self) -> &str {
+        self.webview_label
+    }
 }
 
 impl LocalRuntime<'_> {

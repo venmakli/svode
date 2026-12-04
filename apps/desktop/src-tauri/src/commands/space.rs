@@ -411,13 +411,6 @@ pub fn path_kind(path: String) -> Result<Option<LocalPath>, AppError> {
 /// Register the `<space_path>/.assets` directory with the Tauri asset
 /// protocol scope so the webview can render images/videos/audio uploaded
 /// to that space.
-#[tauri::command]
-pub fn ensure_assets_scope(app: AppHandle, space_path: String) -> Result<(), AppError> {
-    let assets_dir = Path::new(&space_path).join(".assets");
-    app.asset_protocol_scope()
-        .allow_directory(&assets_dir, true)
-        .map_err(|e| AppError::General(e.to_string()))
-}
 
 // --- Config ---
 

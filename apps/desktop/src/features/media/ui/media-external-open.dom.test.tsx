@@ -115,7 +115,10 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
   test("media entries open through the shared control", async () => {
     const { mockNativeIpc } = await import("@/platform/native/testing");
     mockNativeIpc(async (command, args) => {
-      if (command === "media_create_source") {
+      if (
+        command === "content_source_issue" ||
+        command === "media_create_source"
+      ) {
         throw { kind: "unsupported_format", message: "Not previewable" };
       }
       if (command === "media_list_external_apps") return [PREVIEW, PIXELMATOR];
@@ -220,7 +223,7 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
   test("an image puts ⓘ after the name and its tools before Open with, in main and peek", async () => {
     const { mockNativeIpc } = await import("@/platform/native/testing");
     mockNativeIpc(async (command) => {
-      if (command === "media_create_source") {
+      if (command === "content_source_issue") {
         return {
           animated: false,
           capabilityToken: "token",
@@ -248,7 +251,7 @@ if (process.env.SVODE_MEDIA_EXTERNAL_OPEN_DOM !== "1") {
           },
         ];
       }
-      if (command === "media_revoke_source") return null;
+      if (command === "content_source_revoke") return null;
       if (command.startsWith("plugin:event|")) return 1;
       throw new Error(`Unexpected command: ${command}`);
     });

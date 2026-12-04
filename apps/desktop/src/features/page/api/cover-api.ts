@@ -1,12 +1,7 @@
 import type { PageCover } from "../model/types";
-import { toWebviewAssetUrl } from "@/platform/assets/assets-api";
 import { pickMediaFiles } from "@/platform/filesystem/native-file-picker";
 import { uploadAsset } from "@/platform/upload/upload-api";
-import {
-  coverImageAbsPath,
-  coverPathForUploadedAsset,
-  joinAbs,
-} from "../lib/cover-paths";
+import { coverPathForUploadedAsset, joinAbs } from "../lib/cover-paths";
 
 interface UploadCoverImageInput {
   file: File;
@@ -49,8 +44,4 @@ export async function uploadCoverImage({
 export async function pickCoverImageFile(): Promise<File | null> {
   const files = await pickMediaFiles("image", false);
   return files[0] ?? null;
-}
-
-export function getCoverImageSrc(spacePath: string, coverPath: string): string {
-  return toWebviewAssetUrl(coverImageAbsPath(spacePath, coverPath));
 }

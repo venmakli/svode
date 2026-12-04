@@ -47,6 +47,7 @@ pub(super) struct ClientPlacement {
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
     removal_access: Option<ProjectAccess>,
+    sources: svode_runtime::content_source::ContentSourceState,
     context_handles:
         std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 }
@@ -71,6 +72,7 @@ impl ClientPlacement {
             clone_progress: Default::default(),
             removal_access: removal_access.clone(),
             context_handles: Default::default(),
+            sources: Default::default(),
         });
         let mut capabilities = vec![
             pages::Operation::bind_channel(host.clone())
@@ -87,6 +89,8 @@ impl ClientPlacement {
                 .expect("Collections have a complete channel binding"),
             svode_runtime::attachments::Operation::bind_channel(host.clone())
                 .expect("Attachments have a complete channel binding"),
+            svode_runtime::content_source::Operation::bind_channel(host.clone())
+                .expect("ContentSource has a complete channel binding"),
             svode_runtime::app_manifest::Operation::bind_channel(host.clone())
                 .expect("AppManifest has a complete channel binding"),
             svode_runtime::app_process::Operation::bind_channel(host.clone())
@@ -356,6 +360,18 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
             .extend(ids);
     }
 
+    fn admits_context_handle_for_project(&self, project: &Path, item_id: &str) -> bool {
+        self.placement.serves(project)
+            && self
+                .context_handles
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(root, ids)| {
+                    std::fs::canonicalize(root).is_ok_and(|path| path == project)
+                        && ids.contains(item_id)
+                })
+    }
     fn admits_context_handle(&self, item_id: &str) -> bool {
         self.context_handles
             .lock()
@@ -787,6 +803,15 @@ impl svode_runtime::spaces::SpaceHost for ClientPlacement {
     }
 }
 
+impl svode_runtime::content_source::ContentSourceHost for ClientPlacement {
+    fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {
+        &self.sources
+    }
+    fn source_consumer(&self) -> &str {
+        &self.terminal_connection
+    }
+}
+
 impl ChannelStreamProvider for ClientPlacement {
     fn open<'a>(
         &'a self,
@@ -796,6 +821,22 @@ impl ChannelStreamProvider for ClientPlacement {
         query: &'a StreamQuery,
     ) -> futures_util::future::BoxFuture<'a, Result<StreamSource, RuntimeError>> {
         Box::pin(async move {
+            if capability == Capability::ContentSource {
+                let (ResolvedAddress::Project(project), StreamQuery::Bytes { object }) =
+                    (target, query)
+                else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                let file = self.sources.open(
+                    self.placement.context(),
+                    &self.terminal_connection,
+                    project,
+                    object,
+                )?;
+                let length = file.length();
+                return Ok(StreamSource::bytes(file, Some(length)));
+            }
+
             if capability == Capability::Spaces && matches!(target, ResolvedAddress::Project(_))
                 || capability == Capability::ProjectProvisioning
                     && matches!(target, ResolvedAddress::Host)

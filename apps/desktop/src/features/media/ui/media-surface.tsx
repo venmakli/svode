@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useMemo, type ReactNode } from "react";
 import { ExternalLink, FileWarning, Globe, RefreshCw } from "lucide-react";
 
@@ -57,7 +58,7 @@ export function MediaSurface({
   renderMainHeader?: (header: {
     objectActions?: ReactNode;
     viewTools?: ReactNode;
-    openWith: OpenWithGroup;
+    openWith?: OpenWithGroup;
   }) => ReactNode;
 } & (
   | {
@@ -109,6 +110,13 @@ export function MediaSurface({
       }
     : undefined;
   const openWith = useExternalOpenGroup(session.externalOpen);
+  const remote =
+    target.kind !== "held" &&
+    isRemoteCopyKey(
+      target.kind === "local"
+        ? target.sourceScope?.projectPath
+        : target.projectPath,
+    );
   // Held media whose data is gone has no way out either.
   const unavailable =
     session.state.phase === "failed" &&
@@ -117,7 +125,7 @@ export function MediaSurface({
     presentation: "icon" | "text",
     variant: "default" | "outline" = "outline",
   ) =>
-    held ? (
+    remote ? null : held ? (
       unavailable ? null : (
         <HeldMediaActionButton
           action={held.action}
@@ -166,7 +174,11 @@ export function MediaSurface({
         onClose={onClose}
       />
     ) : (
-      renderMainHeader?.({ objectActions: info, viewTools, openWith })
+      renderMainHeader?.({
+        objectActions: info,
+        viewTools,
+        openWith: remote ? undefined : openWith,
+      })
     );
 
   if (session.state.phase === "loading" || session.state.phase === "ready") {

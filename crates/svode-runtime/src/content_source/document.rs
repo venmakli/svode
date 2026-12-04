@@ -7,11 +7,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::AppError;
-use crate::files::tree::child_folder_names;
-use crate::repo_path::{RootMode, normalize_repo_relative};
+use crate::attachments::source::resolve_registered_owner;
+use crate::error::AppError;
+use svode_core::content_tree::child_folder_names;
+use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_core::system_path;
-use svode_runtime::attachments::source::resolve_registered_owner;
 
 const PDF_SOURCE_LIMIT: u64 = 64 * 1024 * 1024;
 const DOCX_SOURCE_LIMIT: u64 = 32 * 1024 * 1024;
@@ -20,7 +20,7 @@ const PPTX_SOURCE_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DocumentFormat {
+pub enum DocumentFormat {
     Pdf,
     Docx,
     Xlsx,
@@ -59,14 +59,14 @@ impl DocumentFormat {
         }
     }
 
-    fn source_limit(self) -> Option<u64> {
+    pub fn source_limit(self) -> Option<u64> {
         match self {
             Self::Pdf => Some(PDF_SOURCE_LIMIT),
             Self::Docx => Some(DOCX_SOURCE_LIMIT),
             Self::Xlsx => Some(XLSX_SOURCE_LIMIT),
             Self::Pptx => Some(PPTX_SOURCE_LIMIT),
             // Read for its source view; the page itself is served (Stage 11 `06`).
-            Self::Html => Some(super::html::HTML_DOCUMENT_LIMIT),
+            Self::Html => Some(super::html_encoding::HTML_DOCUMENT_LIMIT),
             Self::Doc
             | Self::Xls
             | Self::Ppt
@@ -82,7 +82,7 @@ impl DocumentFormat {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DocumentSourceDescriptor {
+pub struct DocumentSourceDescriptor {
     pub format: DocumentFormat,
     pub size_bytes: u64,
     pub generation: String,
@@ -95,7 +95,7 @@ pub(crate) struct DocumentSourceDescriptor {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum DocumentSourceError {
+pub enum DocumentSourceError {
     #[error("Document source is missing")]
     SourceMissing,
     #[error("Document source is not accessible")]
@@ -154,12 +154,12 @@ impl Serialize for DocumentSourceError {
     }
 }
 
-pub(crate) struct ResolvedDocumentSource {
+pub struct ResolvedDocumentSource {
     pub path: PathBuf,
     pub descriptor: DocumentSourceDescriptor,
 }
 
-pub(crate) fn inspect_document_source(
+pub fn inspect_document_source(
     project_path: &Path,
     space_id: Option<&str>,
     target_path: &str,
@@ -167,7 +167,7 @@ pub(crate) fn inspect_document_source(
     resolve_document_source(project_path, space_id, target_path, true)
 }
 
-pub(crate) fn resolve_document_source_for_external(
+pub fn resolve_document_source_for_external(
     project_path: &Path,
     space_id: Option<&str>,
     target_path: &str,
@@ -208,6 +208,7 @@ fn resolve_document_source(
             actual_bytes: metadata.len(),
         });
     }
+    reject_lfs_pointer(&canonical)?;
     let descriptor = with_text_encoding(descriptor_from_metadata(format, &metadata)?, &canonical)?;
     Ok(ResolvedDocumentSource {
         path: canonical,
@@ -215,7 +216,7 @@ fn resolve_document_source(
     })
 }
 
-pub(crate) fn read_document_source(
+pub fn read_document_source(
     project_path: &Path,
     space_id: Option<&str>,
     target_path: &str,
@@ -227,7 +228,7 @@ pub(crate) fn read_document_source(
 
 /// Whether the Document still has the generation it was opened at. The
 /// preview limit is not checked: a file past it has another generation.
-pub(crate) fn validate_document_source_generation(
+pub fn validate_document_source_generation(
     project_path: &Path,
     space_id: Option<&str>,
     target_path: &str,
@@ -244,7 +245,7 @@ pub(crate) fn validate_document_source_generation(
 /// skill outside the project (Stage 10 `05`), which its owner has resolved
 /// inside the skill folder. Only Documents by their format and within the
 /// preview limit.
-pub(crate) fn inspect_local_document_source(
+pub fn inspect_local_document_source(
     path: &Path,
 ) -> Result<ResolvedDocumentSource, DocumentSourceError> {
     // A network share is not a local file: not even resolved, since that
@@ -267,6 +268,7 @@ pub(crate) fn inspect_local_document_source(
             actual_bytes: metadata.len(),
         });
     }
+    reject_lfs_pointer(&canonical)?;
     let descriptor = with_text_encoding(descriptor_from_metadata(format, &metadata)?, &canonical)?;
     Ok(ResolvedDocumentSource {
         path: canonical,
@@ -274,11 +276,25 @@ pub(crate) fn inspect_local_document_source(
     })
 }
 
-pub(crate) fn read_local_document_source(
+pub fn read_local_document_source(
     path: &Path,
     expected_generation: &str,
 ) -> Result<Vec<u8>, DocumentSourceError> {
     read_resolved_source(inspect_local_document_source(path)?, expected_generation)
+}
+
+fn reject_lfs_pointer(path: &Path) -> Result<(), DocumentSourceError> {
+    let prefix = b"version https://git-lfs.github.com/spec/v1";
+    let mut bytes = vec![];
+    File::open(path)
+        .map_err(map_io_error)?
+        .take(prefix.len() as u64)
+        .read_to_end(&mut bytes)
+        .map_err(map_io_error)?;
+    if bytes.starts_with(prefix) {
+        return Err(DocumentSourceError::SourceMissing);
+    }
+    Ok(())
 }
 
 fn read_resolved_source(
@@ -317,7 +333,7 @@ fn with_text_encoding(
     path: &Path,
 ) -> Result<DocumentSourceDescriptor, DocumentSourceError> {
     if descriptor.format == DocumentFormat::Html {
-        descriptor.encoding = Some(super::html::html_source_encoding(path)?);
+        descriptor.encoding = Some(super::html_encoding::html_source_encoding(path)?);
     }
     Ok(descriptor)
 }
@@ -349,7 +365,7 @@ fn descriptor_from_metadata(
     })
 }
 
-pub(super) fn reject_registered_space_boundary(
+pub fn reject_registered_space_boundary(
     space_path: &Path,
     normalized: &str,
 ) -> Result<(), DocumentSourceError> {
@@ -386,7 +402,7 @@ fn map_source_error(error: AppError) -> DocumentSourceError {
     }
 }
 
-pub(super) fn map_io_error(error: std::io::Error) -> DocumentSourceError {
+pub fn map_io_error(error: std::io::Error) -> DocumentSourceError {
     if error.kind() == std::io::ErrorKind::NotFound {
         DocumentSourceError::SourceMissing
     } else {
@@ -397,8 +413,8 @@ pub(super) fn map_io_error(error: std::io::Error) -> DocumentSourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::config::write_space_config;
-    use crate::space::types::SpaceConfig;
+    use svode_core::space_config::SpaceConfig;
+    use svode_core::space_config::write as write_space_config;
 
     fn write_project(path: &Path) {
         fs::create_dir_all(path).unwrap();
@@ -615,27 +631,5 @@ mod tests {
             inspect_document_source(temp.path(), None, "linked.pdf"),
             Err(DocumentSourceError::SourceInaccessible)
         ));
-    }
-
-    #[test]
-    fn external_apps_are_listed_only_for_a_resolved_document() {
-        use crate::document::commands::document_list_external_apps;
-        let temp = tempfile::tempdir().unwrap();
-        write_project(temp.path());
-        fs::write(temp.path().join("guide.pdf"), b"%PDF fixture").unwrap();
-        let project = temp.path().to_string_lossy().into_owned();
-
-        assert!(matches!(
-            document_list_external_apps(project.clone(), None, "../outside.pdf".into()),
-            Err(DocumentSourceError::SourceInaccessible)
-        ));
-        assert!(matches!(
-            document_list_external_apps(project.clone(), None, "missing.pdf".into()),
-            Err(DocumentSourceError::SourceMissing)
-        ));
-        let apps = document_list_external_apps(project, None, "guide.pdf".into()).unwrap();
-        assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
-        #[cfg(target_os = "macos")]
-        assert!(apps.first().is_some_and(|app| app.is_default));
     }
 }

@@ -90,6 +90,7 @@ impl ServedCopy {
             capabilities.extend([
                 Capability::Collections,
                 Capability::Attachments,
+                Capability::ContentSource,
                 Capability::AppManifest,
                 Capability::AppProcess,
             ]);
@@ -394,6 +395,15 @@ impl ServedCopy {
                 "app_manifest_metadata" => {
                     assert_eq!(params["spaceId"], "same/child:space");
                     json!({"status":"metadata","runtimeType":"process","ownerDirectory":"."})
+                }
+                "content_source_issue" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert_eq!(params["targetPath"], "../.assets/cover.png");
+                    json!({"capabilityToken":"test-content-token","sizeBytes":4,"mimeType":"image/png","sourceSpaceRelative":".","sourcePath":".assets/cover.png"})
+                }
+                "content_source_validate" | "content_source_revoke" => {
+                    assert_eq!(params["capabilityToken"], "test-content-token");
+                    Value::Null
                 }
                 "app_process_status" => {
                     assert_eq!(params["spaceId"], "same/child:space");
@@ -1055,6 +1065,45 @@ async fn blocked_background_login_waits_for_an_explicit_channel_and_restores_the
     })
     .await
     .expect("blocked login and explicit recovery finish");
+}
+
+#[tokio::test]
+async fn ordinary_source_capability_is_scoped_to_issued_copy_and_channel() {
+    let fixture = tempfile::tempdir().unwrap();
+    let a = ServedCopy::new(fixture.path(), "A", "A");
+    let b = ServedCopy::new(fixture.path(), "B", "B");
+    a.collection_caps.store(true, Ordering::Relaxed);
+    b.collection_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key_a = routes.prepare_copy(a.address.clone(), a.connector());
+    let key_b = routes.prepare_copy(b.address.clone(), b.connector());
+    let route = choose(&routes, &key_a).await;
+    let space = child_key(&routes, &key_a).await;
+    let source=route.call("content_source_issue",json!({"projectPath":key_a,"spaceId":space,"kind":"asset","targetPath":"../.assets/cover.png"}),None).await.unwrap();
+    assert_eq!(source["sourceSpacePath"], key_a);
+    assert_eq!(source["sourcePath"], ".assets/cover.png");
+    assert!(route.call("content_source_issue",json!({"projectPath":key_a,"spaceId":space_key(&b.address,"same/child:space"),"kind":"asset","targetPath":"../.assets/cover.png"}),None).await.is_err());
+    let other = choose(&routes, &key_b).await;
+    assert!(
+        other
+            .read_content("test-content-token", true)
+            .await
+            .is_err()
+    );
+    route
+        .call(
+            "content_source_revoke",
+            json!({"projectPath":key_a,"capabilityToken":"test-content-token"}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        route
+            .read_content("test-content-token", true)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

@@ -89,12 +89,33 @@ export async function loadAgentContextSkillMarkdown(
  * How the viewers read a document or media file of a skill: Desktop
  * resolves it inside the published skill's folder, never by a free path.
  */
-export function agentContextSkillFileSource(itemId: string, path: string) {
+export function agentContextSkillFileSource(
+  projectPath: string,
+  itemId: string,
+  path: string,
+) {
+  let issued:
+    | Awaited<ReturnType<typeof inspectAgentContextSkillDocument>>
+    | undefined;
   return {
-    createMediaSource: () => createAgentContextSkillMediaSource(itemId, path),
-    inspectDocument: () => inspectAgentContextSkillDocument(itemId, path),
-    readDocument: (expectedGeneration: string) =>
-      readAgentContextSkillDocument(itemId, path, expectedGeneration),
+    createMediaSource: () =>
+      createAgentContextSkillMediaSource(projectPath, itemId, path),
+    inspectDocument: async () => {
+      issued = await inspectAgentContextSkillDocument(
+        projectPath,
+        itemId,
+        path,
+      );
+      return issued;
+    },
+    readDocument: (expectedGeneration: string) => {
+      if (!issued || issued.generation !== expectedGeneration)
+        return Promise.reject({
+          kind: "source_changed",
+          message: "Source unavailable",
+        });
+      return readAgentContextSkillDocument(issued);
+    },
   };
 }
 

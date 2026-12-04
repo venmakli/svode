@@ -4,7 +4,6 @@
 //! Apps.
 
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -14,17 +13,17 @@ use notify::event::RemoveKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 
-use super::source::{DocumentSourceError, map_io_error, reject_registered_space_boundary};
 use crate::repo_path::{RootMode, normalize_repo_relative, repo_relative_from_base};
 use svode_core::system_path;
 use svode_runtime::attachments::source::resolve_registered_owner;
-
-/// The largest HTML file shown.
-pub(crate) const HTML_DOCUMENT_LIMIT: u64 = 16 * 1024 * 1024;
+use svode_runtime::content_source::document::{
+    DocumentSourceError, map_io_error, reject_registered_space_boundary,
+};
+#[cfg(test)]
+use svode_runtime::content_source::html_encoding::{CHARSET_PRESCAN_BYTES, html_source_encoding};
+use svode_runtime::content_source::html_encoding::{EntryEncoding, HTML_DOCUMENT_LIMIT, UTF8_BOM};
 
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
-const CHARSET_PRESCAN_BYTES: usize = 1024;
-const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -359,57 +358,6 @@ pub(crate) fn render_entry(bytes: &[u8], theme: HtmlTheme) -> RenderedEntry {
     }
 }
 
-/// The encoding of an HTML file as its entry is served (Stage 11 `06` H2):
-/// a BOM, else the charset a `<meta>` of the first kilobyte declares, else
-/// UTF-8.
-enum EntryEncoding {
-    Utf16 { little_endian: bool },
-    Utf8Bom,
-    Declared(String),
-}
-
-impl EntryEncoding {
-    fn of(bytes: &[u8]) -> Self {
-        match bytes {
-            [0xFF, 0xFE, ..] => Self::Utf16 {
-                little_endian: true,
-            },
-            [0xFE, 0xFF, ..] => Self::Utf16 {
-                little_endian: false,
-            },
-            _ if bytes.starts_with(UTF8_BOM) => Self::Utf8Bom,
-            _ => Self::Declared(declared_charset(bytes).unwrap_or_else(|| "utf-8".to_string())),
-        }
-    }
-
-    /// The label of the encoding, as the Encoding Standard names it.
-    fn label(self) -> String {
-        match self {
-            Self::Utf16 {
-                little_endian: true,
-            } => "utf-16le".to_string(),
-            Self::Utf16 {
-                little_endian: false,
-            } => "utf-16be".to_string(),
-            Self::Utf8Bom => "utf-8".to_string(),
-            Self::Declared(charset) => charset,
-        }
-    }
-}
-
-/// The encoding of the HTML file at `path`, by its first kilobyte, for the
-/// text of «Исходник»: the one its page is served with.
-pub(crate) fn html_source_encoding(path: &Path) -> Result<String, DocumentSourceError> {
-    let mut prefix = Vec::with_capacity(CHARSET_PRESCAN_BYTES);
-    File::open(path)
-        .and_then(|file| {
-            file.take(CHARSET_PRESCAN_BYTES as u64)
-                .read_to_end(&mut prefix)
-        })
-        .map_err(map_io_error)?;
-    Ok(EntryEncoding::of(&prefix).label())
-}
-
 fn render_content(content: &[u8], charset: String, theme: HtmlTheme) -> RenderedEntry {
     let attribute = format!(" data-theme=\"{}\"", theme.name());
     let start = skip_ignorable(content, 0);
@@ -477,66 +425,6 @@ fn find(content: &[u8], needle: &[u8]) -> Option<usize> {
     content
         .windows(needle.len())
         .position(|window| window == needle)
-}
-
-fn find_ignore_case(content: &[u8], needle: &[u8]) -> Option<usize> {
-    content
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle))
-}
-
-/// The charset a `<meta>` in the first kilobyte declares, as browsers
-/// prescan it; a UTF-16 label there means UTF-8.
-fn declared_charset(content: &[u8]) -> Option<String> {
-    let mut rest = &content[..content.len().min(CHARSET_PRESCAN_BYTES)];
-    while let Some(start) = find_ignore_case(rest, b"<meta") {
-        let tag_start = &rest[start + "<meta".len()..];
-        let tag = &tag_start[..tag_start
-            .iter()
-            .position(|byte| *byte == b'>')
-            .unwrap_or(tag_start.len())];
-        if let Some(label) = charset_in_tag(tag) {
-            return Some(if label.starts_with("utf-16") {
-                "utf-8".to_string()
-            } else {
-                label
-            });
-        }
-        rest = tag_start;
-    }
-    None
-}
-
-fn charset_in_tag(tag: &[u8]) -> Option<String> {
-    let mut rest = tag;
-    while let Some(start) = find_ignore_case(rest, b"charset") {
-        rest = &rest[start + "charset".len()..];
-        let mut index = 0;
-        while rest.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        if rest.get(index) != Some(&b'=') {
-            continue;
-        }
-        index += 1;
-        while rest
-            .get(index)
-            .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\''))
-        {
-            index += 1;
-        }
-        let label: String = rest[index..]
-            .iter()
-            .take_while(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-            })
-            .map(|byte| byte.to_ascii_lowercase() as char)
-            .collect();
-        if !label.is_empty() {
-            return Some(label);
-        }
-    }
-    None
 }
 
 fn decode_utf16(content: &[u8], little_endian: bool) -> String {

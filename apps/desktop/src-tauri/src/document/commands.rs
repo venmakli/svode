@@ -7,55 +7,13 @@ use super::html::{
     HtmlDocumentInput, HtmlTheme, device_wide_roots, html_app_directory, observe_outside,
     resolve_html_document, resolve_local_html,
 };
-use super::source::{
-    DocumentSourceDescriptor, DocumentSourceError, inspect_document_source,
-    inspect_local_document_source, read_document_source, read_local_document_source,
-    resolve_document_source_for_external, validate_document_source_generation,
-};
 use crate::apps::{AppSourceState, DOCUMENT_SOURCE_CHANGED_EVENT, DocumentProfile};
 use crate::external_apps::{self, ExternalAppDto};
 use svode_core::system_path;
-
-#[tauri::command]
-pub(crate) fn document_inspect_source(
-    project_path: String,
-    space_id: Option<String>,
-    target_path: String,
-) -> Result<DocumentSourceDescriptor, DocumentSourceError> {
-    inspect_document_source(Path::new(&project_path), space_id.as_deref(), &target_path)
-        .map(|resolved| resolved.descriptor)
-}
-
-#[tauri::command]
-pub(crate) fn document_read_source(
-    project_path: String,
-    space_id: Option<String>,
-    target_path: String,
-    expected_generation: String,
-) -> Result<Response, DocumentSourceError> {
-    read_document_source(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-        &expected_generation,
-    )
-    .map(Response::new)
-}
-
-#[tauri::command]
-pub(crate) fn document_validate_source(
-    project_path: String,
-    space_id: Option<String>,
-    target_path: String,
-    expected_generation: String,
-) -> Result<(), DocumentSourceError> {
-    validate_document_source_generation(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-        &expected_generation,
-    )
-}
+use svode_runtime::content_source::document::{
+    DocumentSourceDescriptor, DocumentSourceError, inspect_local_document_source,
+    read_local_document_source, resolve_document_source_for_external,
+};
 
 #[tauri::command]
 pub(crate) fn document_list_external_apps(
@@ -231,4 +189,46 @@ pub(crate) fn html_document_local_reveal_external(path: String) -> Result<(), Do
     let path = resolve_local_html(Path::new(&path))?;
     external_apps::reveal_file(Path::new(&system_path::user_facing_path(&path)))
         .map_err(|_| DocumentSourceError::ExternalOpenFailed)
+}
+
+#[cfg(test)]
+mod external_app_tests {
+    use super::*;
+    use std::fs;
+    #[test]
+    fn external_apps_are_listed_only_for_a_resolved_document() {
+        use super::document_list_external_apps;
+        let temp = tempfile::tempdir().unwrap();
+        svode_core::space_config::write(
+            temp.path(),
+            &svode_core::space_config::SpaceConfig {
+                name: "Project".into(),
+                description: String::new(),
+                icon: "folder".into(),
+                spaces: None,
+                agent: None,
+                defaults: None,
+                git: None,
+                assets: None,
+                tree: None,
+                extensions: Default::default(),
+            },
+        )
+        .unwrap();
+        fs::write(temp.path().join("guide.pdf"), b"%PDF fixture").unwrap();
+        let project = temp.path().to_string_lossy().into_owned();
+
+        assert!(matches!(
+            document_list_external_apps(project.clone(), None, "../outside.pdf".into()),
+            Err(DocumentSourceError::SourceInaccessible)
+        ));
+        assert!(matches!(
+            document_list_external_apps(project.clone(), None, "missing.pdf".into()),
+            Err(DocumentSourceError::SourceMissing)
+        ));
+        let apps = document_list_external_apps(project, None, "guide.pdf".into()).unwrap();
+        assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
+        #[cfg(target_os = "macos")]
+        assert!(apps.first().is_some_and(|app| app.is_default));
+    }
 }

@@ -1166,6 +1166,47 @@ impl RemoteProject {
                 .agent_hold(operation, target, std::mem::take(params))
                 .await;
         }
+        if matches!(
+            operation,
+            "content_source_validate" | "content_source_revoke"
+        ) {
+            let token = params
+                .get("capabilityToken")
+                .and_then(Value::as_str)
+                .ok_or(RuntimeError::AddressDenied)?;
+            let binding = {
+                let mut sources = self.content_sources.lock().unwrap();
+                if operation == "content_source_revoke" {
+                    sources.remove(token)
+                } else {
+                    sources.get(token).cloned()
+                }
+            };
+            let Some(binding) = binding else {
+                return if operation == "content_source_revoke" {
+                    Ok(Value::Null)
+                } else {
+                    Err(RuntimeError::AddressDenied)
+                };
+            };
+            if binding.client.is_closed() {
+                return if operation == "content_source_revoke" {
+                    Ok(Value::Null)
+                } else {
+                    Err(RuntimeError::RuntimeUnavailable)
+                };
+            }
+            self.require_client(&*self.state.lock().await, &binding.client)?;
+            return binding
+                .client
+                .call(
+                    target,
+                    operation,
+                    Map::from_iter([("capabilityToken".into(), json!(token))]),
+                )
+                .await
+                .map_err(channel_error);
+        }
         let client = self.connect(None).await?;
         if !client
             .hello()
@@ -1217,6 +1258,7 @@ impl RemoteProject {
             operation,
             "attachments_list"
                 | "app_manifest_metadata"
+                | "content_source_issue"
                 | "app_process_status"
                 | "app_process_control_host"
                 | "reindex_space"
@@ -1255,6 +1297,12 @@ impl RemoteProject {
             }
         }
         if self.is_external() {
+            if operation == "content_source_issue"
+                && let Some(item) = params.get_mut("itemId")
+                && !item.is_null()
+            {
+                self.un_scope_related(item, "context-item")?;
+            }
             if matches!(
                 operation,
                 "agent_context_list_skill_files" | "agent_context_read_skill_file"
@@ -1432,6 +1480,47 @@ impl RemoteProject {
                 self.scope_storage_result(operation, &mut value);
                 if declaration.capability == Capability::Navigation {
                     self.scope_navigation_result(&client, operation, &mut value)?;
+                }
+                if operation == "content_source_issue" {
+                    if let Some(relative) = value["sourceSpaceRelative"].as_str() {
+                        value["sourceSpacePath"] = json!(if relative == "." {
+                            self.root_key()
+                        } else {
+                            self.artifact_key(relative)?
+                        });
+                    }
+                    let token = value["capabilityToken"]
+                        .as_str()
+                        .ok_or(RuntimeError::AddressDenied)?
+                        .to_owned();
+                    let length = value["sizeBytes"]
+                        .as_u64()
+                        .ok_or(RuntimeError::AddressDenied)?;
+                    let mime = value["mimeType"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream")
+                        .to_owned();
+                    if !matches!(
+                        mime.as_str(),
+                        "application/octet-stream"
+                            | "image/png"
+                            | "image/jpeg"
+                            | "image/webp"
+                            | "image/gif"
+                            | "image/svg+xml"
+                            | "image/avif"
+                            | "image/x-icon"
+                    ) {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    self.content_sources.lock().unwrap().insert(
+                        token,
+                        super::ContentBinding {
+                            client: client.clone(),
+                            length,
+                            mime,
+                        },
+                    );
                 }
                 let instance = json!(client.hello().instance_id);
                 if matches!(

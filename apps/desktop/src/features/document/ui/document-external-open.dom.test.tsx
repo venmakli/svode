@@ -99,11 +99,12 @@ if (process.env.SVODE_DOCUMENT_EXTERNAL_OPEN_DOM !== "1") {
   async function setup() {
     const { mockNativeIpc } = await import("@/platform/native/testing");
     mockNativeIpc(async (command, args) => {
-      if (command === "document_inspect_source") {
+      if (command === "content_source_issue") {
         return {
           format: "doc",
           sizeBytes: 12,
           generation: "g1",
+          capabilityToken: "document-token",
           modifiedAt: "2026-01-02T03:04:05Z",
         };
       }
@@ -121,6 +122,7 @@ if (process.env.SVODE_DOCUMENT_EXTERNAL_OPEN_DOM !== "1") {
         if (openFailure) throw openFailure;
         return null;
       }
+      if (command === "content_source_revoke") return null;
       if (command.startsWith("plugin:event|")) return 1;
       throw new Error(`Unexpected command: ${command}`);
     });

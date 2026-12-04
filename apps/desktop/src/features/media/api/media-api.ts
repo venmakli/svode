@@ -1,3 +1,6 @@
+import { validateContentSource } from "@/platform/content-source/content-source-api";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 import {
   filePreferenceKey,
   type ExternalOpenTarget,
@@ -5,7 +8,6 @@ import {
 import {
   createMediaSource,
   listMediaExternalApps,
-  listenMediaSourceInvalidated,
   openMediaExternal,
   revealMediaExternal,
   revokeMediaSource,
@@ -46,7 +48,10 @@ export async function loadMediaSource(
   return {
     source,
     release: () =>
-      revokeMediaSource(source.capabilityToken).catch(() => undefined),
+      revokeMediaSource(
+        source.capabilityToken,
+        source.contentProjectPath,
+      ).catch(() => undefined),
   };
 }
 
@@ -82,7 +87,19 @@ async function loadHeldMedia(target: HeldMedia): Promise<LoadedMediaSource> {
 export async function checkMediaSource(
   target: MediaTarget,
   expectedGeneration: string,
+  source?: MediaSourceDescriptor,
 ) {
+  if (source?.contentProjectPath) {
+    try {
+      await validateContentSource({
+        contentProjectPath: source.contentProjectPath,
+        capabilityToken: source.capabilityToken,
+      });
+      return;
+    } catch (error) {
+      throw mediaFailureFromNative(error);
+    }
+  }
   // A local file has no Space to validate it in, held media no file: its
   // failure stays as seen.
   if (target.kind === "local" || target.kind === "held") return;
@@ -136,6 +153,14 @@ export function mediaExternalOpenTarget(
         : {}),
     };
   }
+  if (isRemoteCopyKey(target.projectPath))
+    return {
+      preferenceKey: filePreferenceKey(target.path),
+      listApps: async () => [],
+      open: async () => {
+        throw new Error("Remote source is not a local file");
+      },
+    };
   const input = toSourceInput(target);
   return {
     preferenceKey: filePreferenceKey(target.path),
@@ -154,28 +179,61 @@ export function mediaExternalOpenTarget(
 
 export function subscribeMediaInvalidated(
   target: MediaTarget,
-  handler: () => void,
+  handler: (refresh?: boolean) => void,
 ): Promise<() => void> {
-  // Space events do not name files outside the Space.
+  if (target.kind === "local" && target.sourceScope) {
+    const { projectPath, spacePath } = target.sourceScope;
+    return listenScopedSignal(
+      { kind: "space", project: projectPath, space: spacePath },
+      (signal) => {
+        if (
+          signal.name === "runtime:refresh" &&
+          signal.payload.projectPath === projectPath
+        )
+          handler(true);
+        if (
+          signal.name === "agent-context:changed" &&
+          signal.payload.projectPath === projectPath &&
+          signal.payload.spacePath === spacePath
+        )
+          handler();
+      },
+    );
+  }
   if (target.kind !== undefined) return Promise.resolve(() => undefined);
-  return listenMediaSourceInvalidated((event) => {
-    if (
-      normalizeRuntimePath(event.spacePath) !==
-      normalizeRuntimePath(target.spacePath)
-    ) {
-      return;
-    }
-    if (
-      event.changes.some(
-        (change) =>
-          change.kind === "binary" &&
-          normalizeRelativePath(change.path) ===
-            normalizeRelativePath(target.path),
-      )
-    ) {
-      handler();
-    }
-  });
+  return listenScopedSignal(
+    { kind: "space", project: target.projectPath, space: target.spacePath },
+    (signal) => {
+      if (
+        signal.name === "runtime:refresh" &&
+        signal.payload.projectPath === target.projectPath
+      ) {
+        handler(true);
+        return;
+      }
+      if (signal.name !== "attachments:invalidated") return;
+      const event = signal.payload;
+      if (
+        normalizeRuntimePath(event.projectPath) !==
+          normalizeRuntimePath(target.projectPath) ||
+        normalizeRuntimePath(event.spacePath) !==
+          normalizeRuntimePath(target.spacePath)
+      ) {
+        return;
+      }
+      if (
+        event.changes.some(
+          (change) =>
+            change.kind === "boundary" ||
+            (change.kind === "binary" &&
+              normalizeRelativePath(change.path) ===
+                normalizeRelativePath(target.path)),
+        )
+      ) {
+        handler();
+      }
+    },
+  );
 }
 
 export function mediaFailureFromNative(error: unknown): MediaFailure {

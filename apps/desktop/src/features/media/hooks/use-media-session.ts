@@ -76,7 +76,7 @@ export function useMediaSession(stableTarget: MediaTarget) {
         // generation did. Events during a check are checked after it.
         const sourceCheck = new SingleFlightRefreshCoordinator<void>({
           debounceMs: 0,
-          load: () => checkMediaSource(stableTarget, source.generation),
+          load: () => checkMediaSource(stableTarget, source.generation, source),
           onFailure: (error) => {
             if (sessionRef.current !== session || session.signal.aborted) {
               return;
@@ -126,7 +126,11 @@ export function useMediaSession(stableTarget: MediaTarget) {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void subscribeMediaInvalidated(stableTarget, () => {
+    void subscribeMediaInvalidated(stableTarget, (refresh) => {
+      if (refresh) {
+        setRetryKey((key) => key + 1);
+        return;
+      }
       sessionRef.current?.checkSource();
     }).then((dispose) => {
       if (disposed) dispose();
@@ -188,7 +192,7 @@ export function useMediaSession(stableTarget: MediaTarget) {
       }
       let failure = defaultFailure;
       try {
-        await checkMediaSource(stableTarget, source.generation);
+        await checkMediaSource(stableTarget, source.generation, source);
       } catch (error) {
         failure = asMediaFailure(error);
       }

@@ -6,14 +6,14 @@ use std::time::UNIX_EPOCH;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::AppError;
-use crate::files::tree::child_folder_names;
-use crate::repo_path::{RootMode, normalize_repo_relative};
+use crate::attachments::source::resolve_registered_owner;
+use crate::error::AppError;
+use svode_core::content_tree::child_folder_names;
+use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_core::system_path;
-use svode_runtime::attachments::source::resolve_registered_owner;
 
-pub(crate) const FULL_RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
-pub(crate) const RANGE_RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
+pub const FULL_RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
+pub const RANGE_RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
 const SVG_SOURCE_LIMIT: u64 = 4 * 1024 * 1024;
 const HEADER_READ_LIMIT: u64 = 1024 * 1024;
 const CONTAINER_SIGNATURE_LIMIT: u64 = 16;
@@ -24,7 +24,7 @@ const GIT_LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum MediaFormat {
+pub enum MediaFormat {
     Png,
     Jpeg,
     Webp,
@@ -54,7 +54,7 @@ pub(crate) enum MediaFormat {
 }
 
 impl MediaFormat {
-    fn from_path(path: &Path) -> Option<Self> {
+    pub fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         match extension.as_str() {
             "png" => Some(Self::Png),
@@ -87,7 +87,7 @@ impl MediaFormat {
         }
     }
 
-    pub(crate) fn mime_type(self) -> &'static str {
+    pub fn mime_type(self) -> &'static str {
         match self {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
@@ -117,7 +117,7 @@ impl MediaFormat {
         }
     }
 
-    pub(crate) fn is_baseline_image(self) -> bool {
+    pub fn is_baseline_image(self) -> bool {
         matches!(
             self,
             Self::Png | Self::Jpeg | Self::Webp | Self::Gif | Self::Svg
@@ -135,14 +135,14 @@ impl MediaFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum MediaFamily {
+pub enum MediaFamily {
     Image,
     Audio,
     Video,
 }
 
 impl MediaFormat {
-    fn family(self) -> MediaFamily {
+    pub fn family(self) -> MediaFamily {
         match self {
             Self::Png
             | Self::Jpeg
@@ -176,7 +176,7 @@ impl MediaFormat {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct MediaSourceDescriptor {
+pub struct MediaSourceDescriptor {
     pub format: MediaFormat,
     pub family: MediaFamily,
     pub mime_type: &'static str,
@@ -191,7 +191,7 @@ pub(crate) struct MediaSourceDescriptor {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum MediaSourceError {
+pub enum MediaSourceError {
     #[error("Media source is missing")]
     SourceMissing,
     #[error("Media source is not accessible or its local bytes are unavailable")]
@@ -251,7 +251,7 @@ impl Serialize for MediaSourceError {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum MediaSourceTarget {
+pub enum MediaSourceTarget {
     /// A file of a registered Space of the project, by its relative path.
     Project {
         project_path: PathBuf,
@@ -264,12 +264,12 @@ pub(crate) enum MediaSourceTarget {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedMediaSource {
+pub struct ResolvedMediaSource {
     pub target: MediaSourceTarget,
     pub descriptor: MediaSourceDescriptor,
 }
 
-pub(crate) fn inspect_media_source(
+pub fn inspect_media_source(
     project_path: &Path,
     space_id: Option<&str>,
     target_path: &str,
@@ -280,9 +280,7 @@ pub(crate) fn inspect_media_source(
 
 /// A local file by its absolute path, read only to show it (Stage 10 `08`,
 /// security): only media by their content, images within the size bound.
-pub(crate) fn inspect_local_media_source(
-    path: &Path,
-) -> Result<ResolvedMediaSource, MediaSourceError> {
+pub fn inspect_local_media_source(path: &Path) -> Result<ResolvedMediaSource, MediaSourceError> {
     // A network share is not a local file: not even resolved, since that
     // reaches the server.
     if system_path::is_network_path(&path.to_string_lossy()) {
@@ -392,7 +390,7 @@ fn describe_media_source(
     Ok(ResolvedMediaSource { target, descriptor })
 }
 
-pub(crate) fn resolve_media_source_for_external(
+pub fn resolve_media_source_for_external(
     project_path: &Path,
     space_id: Option<&str>,
     target_path: &str,
@@ -412,7 +410,7 @@ pub(crate) fn resolve_media_source_for_external(
 /// opened outside Svode (DF-233 R4): an existing regular local file of a media
 /// format, never a network share. Its content is not inspected: a file too
 /// large or unreadable for the viewer still opens in its app.
-pub(crate) fn resolve_local_media_for_external(path: &Path) -> Result<PathBuf, MediaSourceError> {
+pub fn resolve_local_media_for_external(path: &Path) -> Result<PathBuf, MediaSourceError> {
     // Not even resolved: that reaches the server.
     if system_path::is_network_path(&path.to_string_lossy()) {
         return Err(MediaSourceError::SourceUnavailable);
@@ -421,7 +419,7 @@ pub(crate) fn resolve_local_media_for_external(path: &Path) -> Result<PathBuf, M
     Ok(path)
 }
 
-pub(crate) fn validate_media_source_generation(
+pub fn validate_media_source_generation(
     project_path: &Path,
     space_id: Option<&str>,
     target_path: &str,
@@ -441,7 +439,7 @@ pub(crate) fn validate_media_source_generation(
     Ok(())
 }
 
-pub(crate) fn resolve_capability_source(
+pub fn resolve_capability_source(
     target: &MediaSourceTarget,
     expected: &MediaSourceDescriptor,
 ) -> Result<PathBuf, MediaSourceError> {
@@ -960,8 +958,8 @@ fn map_io_error(error: std::io::Error) -> MediaSourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::config::write_space_config;
-    use crate::space::types::SpaceConfig;
+    use svode_core::space_config::SpaceConfig;
+    use svode_core::space_config::write as write_space_config;
 
     fn write_project(path: &Path) {
         fs::create_dir_all(path).unwrap();
@@ -1310,75 +1308,5 @@ mod tests {
             inspect_media_source(temp.path(), None, "too-many-frames.gif"),
             Err(MediaSourceError::ResourceLimit { .. })
         ));
-    }
-
-    #[test]
-    fn a_local_media_file_opens_outside_svode_only_as_an_existing_local_file() {
-        use crate::media::commands::media_local_list_external_apps;
-        let temp = tempfile::tempdir().unwrap();
-        let photo = temp.path().join("generated.png");
-        // Not shown by the viewer, still opened in its app.
-        fs::write(&photo, b"not a png").unwrap();
-        fs::create_dir(temp.path().join("folder.png")).unwrap();
-        fs::write(temp.path().join("notes.txt"), b"text").unwrap();
-
-        let canonical = fs::canonicalize(&photo).unwrap();
-        assert_eq!(resolve_local_media_for_external(&photo).unwrap(), canonical);
-        let apps = media_local_list_external_apps(photo.to_string_lossy().into_owned()).unwrap();
-        assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
-
-        assert!(matches!(
-            resolve_local_media_for_external(&temp.path().join("missing.png")),
-            Err(MediaSourceError::SourceMissing)
-        ));
-        let mut refused = vec![
-            temp.path().join("folder.png"),
-            temp.path().join("notes.txt"),
-            PathBuf::from("generated.png"),
-            PathBuf::from(r"\\server\share\a.png"),
-            PathBuf::from("//server/share/a.png"),
-        ];
-        // On Unix the same file through two separators: refused unread.
-        if cfg!(unix) {
-            refused.push(PathBuf::from(format!("/{}", photo.display())));
-        }
-        for path in refused {
-            assert!(
-                matches!(
-                    resolve_local_media_for_external(&path),
-                    Err(MediaSourceError::SourceUnavailable | MediaSourceError::UnsupportedFormat)
-                ),
-                "{}",
-                path.display()
-            );
-            assert!(media_local_list_external_apps(path.to_string_lossy().into_owned()).is_err());
-        }
-    }
-
-    #[test]
-    fn external_apps_are_listed_only_for_resolved_local_media() {
-        use crate::media::commands::media_list_external_apps;
-        let temp = tempfile::tempdir().unwrap();
-        write_project(temp.path());
-        fs::write(temp.path().join("photo.png"), b"\x89PNG fixture").unwrap();
-        fs::write(
-            temp.path().join("pointer.png"),
-            b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\n",
-        )
-        .unwrap();
-        let project = temp.path().to_string_lossy().into_owned();
-
-        assert!(matches!(
-            media_list_external_apps(project.clone(), None, "../outside.png".into()),
-            Err(MediaSourceError::SourceUnavailable)
-        ));
-        assert!(matches!(
-            media_list_external_apps(project.clone(), None, "pointer.png".into()),
-            Err(MediaSourceError::SourceUnavailable)
-        ));
-        let apps = media_list_external_apps(project, None, "photo.png".into()).unwrap();
-        assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
-        #[cfg(target_os = "macos")]
-        assert!(apps.first().is_some_and(|app| app.is_default));
     }
 }
