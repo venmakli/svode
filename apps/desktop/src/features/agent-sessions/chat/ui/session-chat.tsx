@@ -299,6 +299,7 @@ export function SessionChat({
               parts={composer.draft.parts}
               onPartsChange={composer.setParts}
               onSend={send}
+              onCheckAttachmentSend={composer.checkAttachmentOutcome}
               onDictatedSend={composer.sendDictated}
               onStop={composer.stop}
               running={composer.running}

@@ -228,3 +228,19 @@ test("a folder ends with its separator, and its replayed link is a folder again"
     { type: "attachment", attachment: { path: "/p/tasks/", name: "tasks" } },
   ]);
 });
+
+test("device and selected-host provenance survives the Plate draft, retained refs stay opaque", () => {
+  const parts: DraftPart[] = [
+    {type:"attachment",attachment:{path:"/device/shot.png",name:"Shot.png",source:"device"}},
+    {type:"attachment",attachment:{path:'svode-remote:["machine","project"]/folder/',name:"Folder",source:"host"}},
+  ];
+  expect(draftParts(draftValue(parts))).toEqual(parts);
+  expect(promptParts(parts)).toEqual([
+    {type:"file",path:"/device/shot.png",name:"Shot.png"},
+    {type:"file",path:'svode-remote:["machine","project"]/folder/',name:"Folder"},
+  ]);
+  const uri="svode-session-attachment:7ae3a628-37f4-4a6b-912b-bd32511bb671:0";
+  expect(messageParts([{type:"link",uri,name:"Shot.png"},{type:"image",uri:null,name:null}], "Shot", true)).toEqual([
+    {type:"attachment",attachment:{path:uri,name:"Shot.png",source:"retained"}},
+  ]);
+});

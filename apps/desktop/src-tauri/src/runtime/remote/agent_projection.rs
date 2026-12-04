@@ -129,6 +129,22 @@ impl RemoteProject {
         Ok(())
     }
 
+    pub(super) fn scope_attachment_outcome(
+        &self,
+        client: &ChannelClient,
+        value: &mut Value,
+    ) -> Result<(), RuntimeError> {
+        if value["status"] == "accepted" && self.is_external() {
+            let owner = self.agent_owner(client);
+            self.scope_session_key(owner, &mut value["session"])?;
+            let id = value["sessionId"]
+                .as_str()
+                .ok_or(RuntimeError::AddressDenied)?;
+            value["sessionId"] = json!(self.scope_agent_id(owner, "catalog-session", id));
+        }
+        Ok(())
+    }
+
     fn scope_session_path(&self, state: &Connected, path: &str) -> String {
         state
             .agent_project_root
@@ -153,6 +169,7 @@ impl RemoteProject {
         if let Some(segments) = item.get_mut("segments").and_then(Value::as_array_mut) {
             for segment in segments {
                 if let Some(uri) = segment["uri"].as_str()
+                    && !uri.starts_with("svode-session-attachment:")
                     && !uri.starts_with("https://")
                     && !uri.starts_with("http://")
                 {

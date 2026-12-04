@@ -31,7 +31,7 @@ export interface ComposerDraft {
    * A send whose outcome is unknown: the turn id the session had before
    * it. Set while sending, so a reload during the send reconciles too.
    */
-  sending?: { previousTurnId: string | null } | null;
+  sending?: { previousTurnId: string | null; attachment?: AttachmentSendKey } | null;
   /** The text came back from a send that did not reach the agent. */
   notSent?: boolean;
   /**
@@ -40,6 +40,14 @@ export interface ComposerDraft {
    * and clearing the composer drops it.
    */
   mark?: AgentTurnMarkDto | null;
+}
+
+/** Durable client-side identity of a Send whose custody may be unknown. */
+export interface AttachmentSendKey {
+  projectPath: string;
+  attempt: string;
+  afterParts?: DraftPart[];
+  afterMark?: AgentTurnMarkDto;
 }
 
 /** The setting values a draft keeps for `agent`. */
@@ -165,6 +173,13 @@ export function appendComposerDraftText(
     return;
   }
   const draft = readComposerDraft(key) ?? { parts: [] };
+  if (draft.sending?.attachment) {
+    const attachment = draft.sending.attachment;
+    const after = appendText({ parts: attachment.afterParts ?? [] }, format);
+    writeComposerDraft(key, { ...draft, sending: { ...draft.sending,
+      attachment: { ...attachment, afterParts: after.parts } } });
+    return;
+  }
   writeComposerDraft(key, appendText(draft, format));
 }
 
@@ -239,6 +254,15 @@ export function appendComposerDraftRequest(
   const request = text.trim();
   if (!request) return;
   const draft = readComposerDraft(key) ?? { parts: [] };
+  if (draft.sending?.attachment) {
+    // An outside action belongs to the next draft, not the already-issued
+    // immutable Send. It cannot change the original prompt's mark either.
+    appendComposerDraftText(key, (before) => (before ? (before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n") : "") + request);
+    updateComposerDraft(key,(latest) => latest.sending?.attachment ? {
+      ...latest, sending:{...latest.sending,attachment:{...latest.sending.attachment,afterMark:mark}},
+    } : latest);
+    return;
+  }
   const last = draft.parts.at(-1);
   const before = last?.type === "text" ? last.text : "";
   const separator = isDraftBlank(draft.parts)

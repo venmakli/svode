@@ -39,6 +39,7 @@ pub mod projects;
 mod registry;
 pub mod routine_execution;
 pub mod routines;
+pub mod session_attachments;
 pub mod signals;
 pub mod spaces;
 pub mod ssh_bridge;
@@ -140,6 +141,7 @@ pub enum Capability {
     Attachments,
     ContentSource,
     AttachmentImport,
+    SessionAttachments,
     DeviceAgents,
     AgentContext,
     Actors,
@@ -293,6 +295,7 @@ register_operations! {
     app_manifest: [AppManifestOperations],
     attachments: [AttachmentOperations],
     attachment_import: [AttachmentImportOperations],
+    session_attachments: [SessionAttachmentOperations],
     content_source: [ContentSourceOperations],
     device_agents: [DeviceAgentOperations, DeviceAgentIdentityOperations],
     agent_context: [AgentContextOperations],

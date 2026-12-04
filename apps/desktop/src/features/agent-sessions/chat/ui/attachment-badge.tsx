@@ -43,11 +43,11 @@ export function AttachmentBadge({
   onOpen?: () => void;
 }) {
   const hoverCard = useBadgeHoverCard();
-  const available = useAttachmentAvailable(attachment.path);
+  const available = useAttachmentAvailable(attachment.path, attachment.source);
   const openAttachment = useOpenAttachment();
-  const kind = attachmentKind(attachment.path);
+  const kind = attachmentKind(attachment.source === "retained" ? attachment.name : attachment.path);
   const missing = available === false;
-  const hostFile = isRemoteCopyKey(attachment.path);
+  const hostFile = attachment.source === "retained" || isRemoteCopyKey(attachment.path);
   const Icon = missing ? FileX : KIND_ICONS[kind];
 
   return (
@@ -198,12 +198,12 @@ function AttachmentPreviewCard({
             </span>
           ))}
         <span className="truncate text-xs text-muted-foreground">
-          {attachment.path}
+          {attachment.source === "retained" ? m.sessions_chat_attachment_retained() : attachment.path}
         </span>
         <span className="text-xs text-muted-foreground">
           {missing
             ? m.sessions_chat_attachment_unavailable()
-            : kindLabel(kind, attachment.path)}
+            : kindLabel(kind, attachment.source === "retained" ? attachment.name : attachment.path)}
         </span>
       </div>
     </div>

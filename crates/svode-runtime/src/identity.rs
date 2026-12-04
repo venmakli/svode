@@ -51,15 +51,24 @@ pub struct RuntimeHost {
     config_dir: PathBuf,
     identity: RuntimeIdentity,
     pub(crate) outcomes: OperationOutcomes,
+    session_attachments: crate::session_attachments::SessionAttachments,
 }
 
 impl RuntimeHost {
     pub fn open(config_dir: &Path) -> Result<Self, IdentityError> {
+        let identity = RuntimeIdentity::load(config_dir)?;
+        let session_attachments =
+            crate::session_attachments::SessionAttachments::new(config_dir, &identity);
         Ok(Self {
             config_dir: config_dir.to_path_buf(),
-            identity: RuntimeIdentity::load(config_dir)?,
+            identity,
             outcomes: OperationOutcomes::default(),
+            session_attachments,
         })
+    }
+
+    pub fn session_attachments(&self) -> &crate::session_attachments::SessionAttachments {
+        &self.session_attachments
     }
 
     pub fn identity(&self) -> &RuntimeIdentity {

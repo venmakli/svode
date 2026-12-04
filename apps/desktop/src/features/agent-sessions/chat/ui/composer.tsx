@@ -38,6 +38,9 @@ import {
 } from "@/features/voice-input";
 import { SystemDictationPlugin } from "@/features/editor/system-dictation";
 import { isResourceDrag } from "@/features/space/resource-drag";
+import { useSpace, getSpaceSnapshot } from "@/features/space";
+import { getActiveCopySession } from "@/platform/runtime/copy-address";
+import { useAttachmentSendProgress } from "../hooks/chat-attachment-send";
 import { matchesPhysicalShortcut } from "@/shared/lib/keyboard-shortcuts";
 import { cn } from "@/shared/lib/utils";
 import {
@@ -98,6 +101,7 @@ export interface ComposerProps {
   parts: DraftPart[];
   onPartsChange: (parts: DraftPart[]) => void;
   onSend: () => void;
+  onCheckAttachmentSend?: () => Promise<void>;
   /** Sends a completed ↑ through an existing session's draft. */
   onDictatedSend?: () => void;
   onStop: () => void;
@@ -132,6 +136,7 @@ export function Composer({
   parts,
   onPartsChange,
   onSend,
+  onCheckAttachmentSend,
   onDictatedSend,
   onStop,
   running,
@@ -153,6 +158,20 @@ export function Composer({
   const fieldBoxRef = useRef<HTMLElement | null>(null);
   const partsKey = JSON.stringify(parts);
   const emittedRef = useRef(partsKey);
+  const projectPath = useSpace((state) => state.activeRootPath);
+  const copySession = getActiveCopySession();
+  const intake = useRef<{ draftKey: string } | null>(null);
+  useLayoutEffect(() => {
+    intake.current = { draftKey };
+    return () => { intake.current = null; };
+  }, [draftKey, projectPath, copySession, sending]);
+  const captureIntake = useCallback(() => {
+    const origin = intake.current;
+    return () => origin?.draftKey === draftKey && intake.current === origin
+      && getSpaceSnapshot().activeRootPath === projectPath && getActiveCopySession() === copySession && !sending;
+  }, [draftKey, projectPath, copySession, sending]);
+  const attachmentTransfer = useAttachmentSendProgress(draftKey);
+  const attachmentProgress = attachmentTransfer.progress;
 
   // While the text is sent the field keeps focus and takes no edits, and
   // what is typed waits for the send's end (DF-199). Set before the effects
@@ -202,10 +221,11 @@ export function Composer({
         sending
           ? null
           : {
-              insert: (attachments, point) =>
-                insertDroppedAttachments(editor, attachments, point),
+              insert: (attachments, point) => {
+                if (captureIntake()()) insertDroppedAttachments(editor, attachments, point);
+              },
             },
-      [editor, sending],
+      [editor, sending, captureIntake],
     ),
   );
   const dictating = dictation.state.phase !== "idle";
@@ -327,6 +347,7 @@ export function Composer({
         boxRef={fieldBoxRef}
         sending={sending}
         placeholder={placeholder}
+        captureIntake={captureIntake}
         events={fieldEvents}
       />
       <InputGroupAddon align="block-end" className="gap-1 pt-1">
@@ -341,12 +362,33 @@ export function Composer({
           editor={editor}
           disabled={sending}
           commands={commands.length > 0}
+          captureIntake={captureIntake}
         />
         <ComposerFieldContext.Provider value={field}>
           {controls}
         </ComposerFieldContext.Provider>
         <div className="ms-auto flex items-center gap-2">
-          {sending && (
+          {attachmentProgress ? (
+            <>
+              <span className="text-xs text-muted-foreground" role="status">
+                {attachmentProgress.phase === "uploading"
+                  ? m.sessions_chat_attachment_uploading({ progress: attachmentProgress.totalBytes ? Math.floor(attachmentProgress.sentBytes * 100 / attachmentProgress.totalBytes) : 0 })
+                  : attachmentProgress.phase === "checking" ? m.sessions_chat_attachment_checking() : m.sessions_chat_sending()}
+              </span>
+              {attachmentProgress.phase !== "checking" && (
+                <InputGroupButton variant="outline" size="sm" aria-label={m.sessions_chat_attachment_cancel()} onClick={attachmentTransfer.cancel}>
+                  {m.sessions_chat_attachment_cancel()}
+                </InputGroupButton>
+              )}
+            </>
+          ) : onCheckAttachmentSend ? (
+            <>
+              <span className="text-xs text-muted-foreground" role="status">{m.sessions_chat_attachment_unknown()}</span>
+              <InputGroupButton variant="outline" size="sm" aria-label={m.sessions_chat_attachment_check()} onClick={() => void onCheckAttachmentSend()}>
+                {m.sessions_chat_attachment_check()}
+              </InputGroupButton>
+            </>
+          ) : sending && (
             <span className="text-xs text-muted-foreground">
               {m.sessions_chat_sending()}
             </span>
@@ -389,6 +431,7 @@ const ComposerField = memo(function ComposerField({
   boxRef,
   sending,
   placeholder,
+  captureIntake,
   events,
 }: {
   editor: PlateEditor;
@@ -398,6 +441,7 @@ const ComposerField = memo(function ComposerField({
   boxRef: RefObject<HTMLElement | null>;
   sending: boolean;
   placeholder: string;
+  captureIntake: () => () => boolean;
   events: FieldEvents;
 }) {
   return (
@@ -416,7 +460,7 @@ const ComposerField = memo(function ComposerField({
             "min-h-11 px-3 pt-3 pb-1 text-sm",
             sending && "text-muted-foreground",
           )}
-          onPaste={(event) => pasteAttachments(editor, event)}
+          onPaste={(event) => pasteAttachments(editor, event, captureIntake())}
           // Files and sidebar resources go to the session surface, which
           // inserts them as badges, rather than in as their text.
           onDrop={(event) => isResourceDrag(event.dataTransfer)}

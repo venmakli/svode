@@ -451,6 +451,25 @@ impl AgentSessionHost {
         origin: Option<PendingSessionOrigin>,
         turn_hold: Option<TurnHold>,
     ) -> Result<SessionStart, AgentRuntimeError> {
+        self.start_session_admitted(
+            client, agent, cwd, settings, prompt, hold, mark, origin, turn_hold, None,
+        )
+        .await
+    }
+
+    pub async fn start_session_admitted(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+        settings: &[SettingValue],
+        prompt: &[PromptPart],
+        hold: Option<u64>,
+        mark: Option<TurnMark>,
+        origin: Option<PendingSessionOrigin>,
+        turn_hold: Option<TurnHold>,
+        admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
+    ) -> Result<SessionStart, AgentRuntimeError> {
         crate::prompt::check(prompt)?;
         let origin = origin.map(Arc::new);
         if let Some(hold) = hold
@@ -462,8 +481,15 @@ impl AgentSessionHost {
                 .await
             {
                 Ok(()) => {
-                    self.prompt_first(&session, prompt, mark, origin.clone(), turn_hold.clone())
-                        .await
+                    self.prompt_first(
+                        &session,
+                        prompt,
+                        mark,
+                        origin.clone(),
+                        turn_hold.clone(),
+                        admission.clone(),
+                    )
+                    .await
                 }
                 Err(error) => Err(error),
             };
@@ -495,10 +521,13 @@ impl AgentSessionHost {
             .create_session(lease.connection(), cwd, settings, origin)
             .await?;
         // Keep the caller's claim through cleanup when the prompt is refused.
-        match self
-            .runtime
-            .prompt_holding(&session, prompt, mark, turn_hold.clone())
-        {
+        match self.runtime.prompt_holding_admitted(
+            &session,
+            prompt,
+            mark,
+            turn_hold.clone(),
+            admission.as_deref(),
+        ) {
             Ok(turn_id) => Ok(SessionStart::Started { session, turn_id }),
             Err(error) => {
                 let _ = self.runtime.release_session(&session).await;
@@ -514,11 +543,16 @@ impl AgentSessionHost {
         mark: Option<TurnMark>,
         origin: Option<Arc<PendingSessionOrigin>>,
         turn_hold: Option<TurnHold>,
+        admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
     ) -> Result<String, AgentRuntimeError> {
         let Some(origin) = origin else {
-            return self
-                .runtime
-                .prompt_holding(session, prompt, mark, turn_hold);
+            return self.runtime.prompt_holding_admitted(
+                session,
+                prompt,
+                mark,
+                turn_hold,
+                admission.as_deref(),
+            );
         };
         let runtime = self.runtime.clone();
         let session = session.clone();
@@ -526,13 +560,14 @@ impl AgentSessionHost {
         let version_work = svode_core::git::version_context::VersionWork::current();
         self.executor
             .spawn_blocking(move || {
-                runtime.prompt_with_origin(
+                runtime.prompt_admitted(
                     &session,
                     &prompt,
                     mark,
                     Some(&origin),
                     turn_hold,
                     version_work,
+                    admission.as_deref(),
                 )
             })
             .await

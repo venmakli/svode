@@ -41,7 +41,7 @@ function subscribeAvailabilityCheck(listener: () => void) {
 }
 
 /** Whether the file is still there; null until first checked. */
-export function useAttachmentAvailable(path: string): boolean | null {
+export function useAttachmentAvailable(path: string, source?: Attachment["source"]): boolean | null {
   const check = useSyncExternalStore(
     subscribeAvailabilityCheck,
     () => availabilityCheck,
@@ -51,7 +51,8 @@ export function useAttachmentAvailable(path: string): boolean | null {
   );
   useEffect(() => {
     let cancelled = false;
-    attachmentExists(path)
+    if (source === "retained") return;
+    attachmentExists(path, source === "device")
       .then((available) => {
         if (!cancelled) setState({ path, available });
       })
@@ -61,8 +62,8 @@ export function useAttachmentAvailable(path: string): boolean | null {
     return () => {
       cancelled = true;
     };
-  }, [path, check]);
-  return state?.path === path ? state.available : null;
+  }, [path, check, source]);
+  return source === "retained" ? true : state?.path === path ? state.available : null;
 }
 
 /**
@@ -112,7 +113,7 @@ export function useAttachmentPreview(
 ): AttachmentPreview {
   const rootSpaces = useSpace((state) => state.rootSpaces);
   const spaces = useSpace((state) => state.spaces);
-  const kind = attachmentKind(attachment.path);
+  const kind = attachmentKind(attachment.source === "retained" ? attachment.name : attachment.path);
   const location =
     kind === "page"
       ? locateAttachment(attachment.path, [...rootSpaces, ...spaces])
@@ -125,7 +126,7 @@ export function useAttachmentPreview(
   } | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || attachment.source === "retained") return;
     const path = attachment.path;
     let cancelled = false;
     let url: string | null = null;
@@ -133,7 +134,7 @@ export function useAttachmentPreview(
       if (!cancelled) setPreview({ path, value });
     };
     if (kind === "image") {
-      readImagePreview(path)
+      readImagePreview(path, attachment.source === "device")
         .then((blob) => {
           if (!blob) return settle({ state: "plain" });
           url = URL.createObjectURL(blob);
@@ -151,7 +152,8 @@ export function useAttachmentPreview(
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [attachment.path, kind, open, pagePath, spacePath]);
+  }, [attachment.path, attachment.source, kind, open, pagePath, spacePath]);
 
+  if (attachment.source === "retained") return { state: "plain" };
   return preview?.path === attachment.path ? preview.value : { state: "loading" };
 }

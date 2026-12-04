@@ -17,6 +17,8 @@ import {
 export interface Attachment {
   path: string;
   name: string;
+  /** Explicit origin of a draft file. Retained references are history-only. */
+  source?: "device" | "host" | "retained";
 }
 
 export type AttachmentKind = "page" | "image" | "file" | "folder";
@@ -56,15 +58,15 @@ export function fileName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
-export function attachmentOf(path: string, name?: string): Attachment {
-  return { path, name: name ?? fileName(path) };
+export function attachmentOf(path: string, name?: string, source?: Attachment["source"]): Attachment {
+  return { path, name: name ?? fileName(path), ...(source ? { source } : {}) };
 }
 
 /** A folder or a collection: its path ends with the separator. */
-export function folderAttachment(path: string, name?: string): Attachment {
+export function folderAttachment(path: string, name?: string, source?: Attachment["source"]): Attachment {
   const separator = path.includes("/") || !path.includes("\\") ? "/" : "\\";
   const folder = /[\\/]$/.test(path) ? path : path + separator;
-  return attachmentOf(folder, name);
+  return attachmentOf(folder, name, source);
 }
 
 /** A draft as written: text and attachments in order. */
@@ -79,6 +81,7 @@ export interface AttachmentElement extends TElement {
   type: typeof ATTACHMENT_ELEMENT;
   path: string;
   name: string;
+  source?: Attachment["source"];
   children: [{ text: "" }];
 }
 
@@ -87,6 +90,7 @@ export function attachmentElement(attachment: Attachment): AttachmentElement {
     type: ATTACHMENT_ELEMENT,
     path: attachment.path,
     name: attachment.name,
+    ...(attachment.source ? { source: attachment.source } : {}),
     children: [{ text: "" }],
   };
 }
@@ -160,7 +164,7 @@ export function draftParts(value: Value): DraftPart[] {
       ) {
         parts.push({
           type: "attachment",
-          attachment: { path: child.path, name: child.name },
+          attachment: attachmentOf(child.path, child.name, child.source === "device" || child.source === "host" ? child.source : undefined),
         });
       }
     }
@@ -205,6 +209,10 @@ export function messageParts(
       parts.push(...textParts(segment.text, remote));
       continue;
     }
+    if (segment.type === "link" && segment.uri?.startsWith("svode-session-attachment:")) {
+      parts.push({ type: "attachment", attachment: attachmentOf(segment.uri, segment.name, "retained") });
+      continue;
+    }
     const path = !remote && segment.uri ? fileUriToPath(segment.uri) : null;
     if (path) {
       parts.push({
@@ -215,7 +223,7 @@ export function messageParts(
       const previous = parts.at(-1);
       const ofPrevious =
         previous?.type === "attachment" &&
-        attachmentKind(previous.attachment.path) === "image";
+        attachmentKind(previous.attachment.source === "retained" ? previous.attachment.name : previous.attachment.path) === "image";
       if (!ofPrevious) parts.push({ type: "image", name: segment.name });
     } else {
       parts.push({ type: "text", text: `@${segment.name}` });

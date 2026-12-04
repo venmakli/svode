@@ -40,6 +40,17 @@ impl PromptPart {
     }
 }
 
+/// Optional host custody fence for a prompt carrying staged session files.
+/// It runs after prompt validation and writer/turn admission, but before
+/// the projection publishes its turn or any provider task is spawned.
+pub trait PromptAdmission: Send + Sync {
+    fn claim(
+        &self,
+        session: &crate::identity::SessionKey,
+        turn: &str,
+    ) -> Result<(), AgentRuntimeError>;
+}
+
 /// A prompt block before it becomes the ACP wire shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptBlock {

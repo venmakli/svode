@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getActiveCopySession, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useNewSessionTarget } from "../../hooks/use-new-session-target";
 import { useSessionRuntime } from "../../hooks/use-session-runtime";
 import { signalSessionMessage } from "@/features/navigation";
+import { getSpaceSnapshot, useSpace } from "@/features/space";
 import {
   agentRuntimeErrorCode,
   agentSettingRefusal,
@@ -14,6 +15,7 @@ import { defaultAgentValues, draftAgent } from "../model/agents";
 import type { SettingValue } from "../model/session-controls";
 import {
   isDraftBlank,
+  normalizeDraftParts,
   promptParts,
   type DraftPart,
 } from "../model/attachments";
@@ -24,6 +26,7 @@ import {
   newSessionDraftKey,
   passDraftSend,
   sessionDraftKey,
+  updateComposerDraft,
   type ComposerDraft,
 } from "../model/composer";
 import { recheckAttachments } from "./use-attachment-preview";
@@ -34,6 +37,7 @@ import { passComposerFocus } from "./use-composer-focus";
 import { useDefaultAgent } from "./use-default-agent";
 import type { UpdateKeptValues } from "./use-draft-settings";
 import { errorMessage, type SendRefusal } from "./session-send";
+import { attachmentRefusal, attachmentSendParts, checkAttachmentSend, holdUnknownAttachmentSend, runAttachmentSend } from "./chat-attachment-send";
 
 export interface StartedSession {
   sessionId: string;
@@ -65,6 +69,12 @@ export function useNewSessionDraft(
   const [draft, updateDraft] = useComposerDraft(draftKey);
   const runtime = useSessionRuntime();
   const copySession = getActiveCopySession();
+  const projectPath = useSpace((state) => state.activeRootPath);
+  const opening = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    opening.current = {};
+    return () => { opening.current = null; };
+  }, [draftKey, projectPath, copySession]);
   const spacePath = draft.spacePath ?? initialSpacePath;
   const target = useNewSessionTarget({ spaceId: null, spacePath });
   // A remote draft must belong to an issued, ready scope of the active
@@ -119,23 +129,45 @@ export function useNewSessionDraft(
   const interrupted = Boolean(draft.sending);
   const [sending, setSending] = useState(false);
   useEffect(() => {
-    if (interrupted && !sending && !draftSendActive(draftKey)) {
+    if (interrupted && !draft.sending?.attachment && !sending && !draftSendActive(draftKey)) {
       updateDraft({ sending: null, notSent: true });
     }
-  }, [draftKey, interrupted, sending, updateDraft]);
+  }, [draftKey, draft.sending?.attachment, interrupted, sending, updateDraft]);
 
   const send = useCallback(async () => {
-    if (isDraftBlank(draft.parts) || !agent || sending || chosen.changing) {
+    if (isDraftBlank(draft.parts) || !agent || sending || draft.sending?.attachment || chosen.changing) {
       return;
     }
     if (!ready || !available || draftSendActive(draftKey) || getActiveCopySession() !== copySession) return;
+    let attachmentParts;
+    try { attachmentParts = attachmentSendParts(draft.parts, projectPath); }
+    catch (error) { setRefusal({ kind: "runtime", code: null, message: errorMessage(error) }); return; }
+    const issued = opening.current;
+    const current = () => opening.current === issued && issued !== null
+        && getActiveCopySession() === copySession && getSpaceSnapshot().activeRootPath === projectPath;
     setRefusal(null);
     chosen.dismissRefusal();
     beginDraftSend(draftKey);
     setSending(true);
     updateDraft({ sending: { previousTurnId: null }, notSent: false });
     try {
-      const started = await startAgentSession({
+      const attachment = attachmentParts && projectPath
+        ? await runAttachmentSend(draftKey, projectPath, copySession, { kind: "new", agent, cwd: spacePath }, attachmentParts, values, hold, draft.mark, null)
+        : null;
+      if (attachment?.status === "not_sent") {
+        updateDraft((latest) => endDraftSend(draftKey, { ...latest,
+          parts: normalizeDraftParts([...latest.parts, ...(latest.sending?.attachment?.afterParts ?? [])]),
+          ...(latest.sending?.attachment?.afterMark ? {mark:latest.sending.attachment.afterMark} : {}),
+          sending: null, notSent: true }));
+        if (current()) setRefusal({ kind: "runtime", code: null, message: attachmentRefusal(attachment.reason) });
+        recheckAttachments();
+        return;
+      }
+      if (attachment && attachment.status !== "accepted") {
+        holdUnknownAttachmentSend(draftKey);
+        return;
+      }
+      const started = attachment ? { outcome: "started" as const, ...attachment } : await startAgentSession({
         agent,
         cwd: spacePath,
         settings: values,
@@ -145,15 +177,25 @@ export function useNewSessionDraft(
         mark: draft.mark,
       });
       if (started.outcome === "started") {
-        updateDraft(() => ({ parts: [] }));
+        let later: DraftPart[] = [];
+        let laterMark: ComposerDraft["mark"] = undefined;
+        updateDraft((latest) => {
+          later = latest.sending?.attachment?.afterParts ?? [];
+          laterMark = latest.sending?.attachment?.afterMark;
+          return { parts: [] };
+        });
         // The first send keeps the new session in Now (`01`, decision 16).
-        if (getActiveCopySession() === copySession) signalSessionMessage(started.sessionId);
+        if (current()) signalSessionMessage(started.sessionId);
         // What was typed during the send and the focus go to the composer
         // of the created session (DF-199).
         const sessionKey = sessionDraftKey(started.sessionId);
+        if (later.length) updateComposerDraft(sessionKey, (next) => ({
+          ...next, parts:normalizeDraftParts([...next.parts,...later]),
+        }));
         passDraftSend(draftKey, sessionKey);
+        if (laterMark) updateComposerDraft(sessionKey,{mark:laterMark});
         passComposerFocus(draftKey, sessionKey);
-        if (getActiveCopySession() === copySession) onStarted({ sessionId: started.sessionId, session: started.session });
+        if (current()) onStarted({ sessionId: started.sessionId, session: started.session });
         return;
       }
       updateDraft((latest) => endDraftSend(draftKey, { ...latest, sending: null }));
@@ -191,11 +233,55 @@ export function useNewSessionDraft(
     reload,
     available,
     copySession,
+    projectPath,
     sending,
     spacePath,
     updateDraft,
     values,
   ]);
+
+  const checkAttachmentOutcome = async () => {
+    const issued = opening.current;
+    const result = await checkAttachmentSend(draftKey);
+    if (!result) return;
+    const { outcome, pending } = result;
+    if (outcome.status === "unknown" || outcome.status === "pending") return;
+    const current = issued !== null && opening.current === issued
+      && getActiveCopySession() === copySession && getSpaceSnapshot().activeRootPath === pending.projectPath;
+    // Read the authoritative draft entry again after Check; dictation and
+    // typing meanwhile belong to the subsequent draft, not the old prompt.
+    if (outcome.status === "accepted") {
+      let later: DraftPart[] = [];
+      let laterMark: ComposerDraft["mark"] = undefined;
+      let applied = false;
+      updateDraft((latest) => {
+        if (latest.sending?.attachment?.attempt !== pending.attempt) return latest;
+        applied = true;
+        later = latest.sending.attachment.afterParts ?? [];
+        laterMark = latest.sending.attachment.afterMark;
+        return { parts: [] };
+      });
+      if (!applied) return;
+      if (later.length || laterMark) updateComposerDraft(sessionDraftKey(outcome.sessionId), (next) =>
+        ({ ...next, parts: normalizeDraftParts([...next.parts, ...later]), ...(laterMark ? {mark:laterMark} : {}) }));
+      if (current) {
+        signalSessionMessage(outcome.sessionId);
+        onStarted({ sessionId: outcome.sessionId, session: outcome.session });
+      }
+    } else if (outcome.status === "not_sent") {
+      let applied = false;
+      updateDraft((latest) => {
+        if (latest.sending?.attachment?.attempt !== pending.attempt) return latest;
+        applied = true;
+        return { ...latest, parts: normalizeDraftParts([...latest.parts, ...(latest.sending.attachment.afterParts ?? [])]),
+          ...(latest.sending.attachment.afterMark ? {mark:latest.sending.attachment.afterMark} : {}),
+          sending: null, notSent: true };
+      });
+      if (!applied) return;
+      if (current) setRefusal({ kind: "runtime", code: null, message: attachmentRefusal(outcome.reason) });
+      recheckAttachments();
+    }
+  };
 
   return {
     draftKey,
@@ -238,7 +324,8 @@ export function useNewSessionDraft(
     changeSetting: chosen.changeSetting,
     changingSetting: chosen.changing,
     settingRefusal: chosen.refusal,
-    sending,
+    sending: sending || Boolean(draft.sending?.attachment),
+    checkAttachmentOutcome: draft.sending?.attachment ? checkAttachmentOutcome : undefined,
     refusal,
     send,
   };

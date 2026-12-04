@@ -44,6 +44,7 @@ mod git_projection;
 mod git_transfers;
 mod import;
 mod navigation_projection;
+pub(super) mod session_attachments;
 mod signals;
 pub(crate) mod status;
 mod terminal;
@@ -927,6 +928,19 @@ impl RemoteProject {
             }
         };
         normalize_repo_relative(&relative, RootMode::Allow).map_err(|_| RuntimeError::AddressDenied)
+    }
+
+    /// Chat folder badges retain a trailing separator for their display.
+    /// The wire carries the same exact copy/Space path without that marker;
+    /// the host checks the actual directory before producing its file URI.
+    fn relative_prompt_file(&self, path: &str) -> Result<String, RuntimeError> {
+        let folder = path.ends_with(['/', '\\']);
+        let relative = self.relative_wire(path.trim_end_matches(['/', '\\']))?;
+        Ok(if folder {
+            format!("{relative}/")
+        } else {
+            relative
+        })
     }
 
     /// Inverse of the project-relative projection; registered child paths

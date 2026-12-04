@@ -45,7 +45,7 @@ pub(crate) enum ManagedImportRequest {
 // host registry; this state records no results, destination paths or host tokens.
 #[derive(Default)]
 pub(crate) struct DeviceImportAttempts(
-    std::sync::Mutex<std::collections::HashMap<(String, uuid::Uuid), DeviceAttempt>>,
+    std::sync::Mutex<std::collections::HashMap<(String, bool, uuid::Uuid), DeviceAttempt>>,
 );
 struct DeviceAttempt {
     project: String,
@@ -60,11 +60,20 @@ impl DeviceImportAttempts {
         project: &str,
         id: uuid::Uuid,
     ) -> Result<tokio::sync::watch::Receiver<bool>, RuntimeError> {
+        self.begin_transfer(consumer, project, id, false)
+    }
+    fn begin_transfer(
+        &self,
+        consumer: &str,
+        project: &str,
+        id: uuid::Uuid,
+        chat: bool,
+    ) -> Result<tokio::sync::watch::Receiver<bool>, RuntimeError> {
         let mut attempts = self.0.lock().unwrap();
         attempts.retain(|_, entry| {
             entry.started || entry.created.elapsed() < std::time::Duration::from_secs(60)
         });
-        let key = (consumer.to_owned(), id);
+        let key = (consumer.to_owned(), chat, id);
         if let Some(entry) = attempts.remove(&key) {
             if entry.started || entry.project != project {
                 attempts.insert(key, entry);
@@ -74,7 +83,7 @@ impl DeviceImportAttempts {
         }
         if attempts
             .keys()
-            .filter(|(label, _)| label == consumer)
+            .filter(|(label, _, _)| label == consumer)
             .count()
             >= 32
         {
@@ -93,18 +102,24 @@ impl DeviceImportAttempts {
         Ok(receiver)
     }
     fn cancel(&self, consumer: &str, project: &str, id: uuid::Uuid) {
+        self.cancel_transfer(consumer, project, id, false);
+    }
+    pub(crate) fn cancel_chat(&self, consumer: &str, project: &str, id: uuid::Uuid) {
+        self.cancel_transfer(consumer, project, id, true);
+    }
+    fn cancel_transfer(&self, consumer: &str, project: &str, id: uuid::Uuid, chat: bool) {
         let mut attempts = self.0.lock().unwrap();
         attempts.retain(|_, entry| {
             entry.started || entry.created.elapsed() < std::time::Duration::from_secs(60)
         });
-        let key = (consumer.to_owned(), id);
+        let key = (consumer.to_owned(), chat, id);
         if let Some(entry) = attempts.get(&key) {
             if entry.project == project {
                 entry.flag.send_replace(true);
             }
         } else if attempts
             .keys()
-            .filter(|(label, _)| label == consumer)
+            .filter(|(label, _, _)| label == consumer)
             .count()
             < 32
         {
@@ -122,7 +137,7 @@ impl DeviceImportAttempts {
         }
     }
     fn release_consumer(&self, consumer: &str) {
-        self.0.lock().unwrap().retain(|(label, _), entry| {
+        self.0.lock().unwrap().retain(|(label, _, _), entry| {
             if label != consumer {
                 return true;
             }
@@ -130,8 +145,12 @@ impl DeviceImportAttempts {
             entry.started
         });
     }
+    #[cfg(test)]
     fn finish(&self, consumer: &str, id: uuid::Uuid) {
-        self.0.lock().unwrap().remove(&(consumer.into(), id));
+        self.finish_transfer(consumer, id, false);
+    }
+    fn finish_transfer(&self, consumer: &str, id: uuid::Uuid, chat: bool) {
+        self.0.lock().unwrap().remove(&(consumer.into(), chat, id));
     }
 }
 pub(crate) fn release_consumer(app: &AppHandle, consumer: &str) {
@@ -140,14 +159,31 @@ pub(crate) fn release_consumer(app: &AppHandle, consumer: &str) {
     app.state::<DeviceImportAttempts>()
         .release_consumer(consumer);
 }
-struct DeviceAttemptGuard {
+pub(crate) struct DeviceAttemptGuard {
     app: AppHandle,
     consumer: String,
     id: uuid::Uuid,
+    chat: bool,
     flag: tokio::sync::watch::Receiver<bool>,
 }
 impl DeviceAttemptGuard {
-    fn cancelled(&self) -> bool {
+    pub(crate) fn begin_chat(
+        app: &AppHandle,
+        label: &str,
+        project: &str,
+        id: uuid::Uuid,
+    ) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            app: app.clone(),
+            consumer: label.into(),
+            id,
+            chat: true,
+            flag: app
+                .state::<DeviceImportAttempts>()
+                .begin_transfer(label, project, id, true)?,
+        })
+    }
+    pub(crate) fn cancelled(&self) -> bool {
         *self.flag.borrow()
     }
     async fn wait(&self) {
@@ -157,9 +193,11 @@ impl DeviceAttemptGuard {
 }
 impl Drop for DeviceAttemptGuard {
     fn drop(&mut self) {
-        self.app
-            .state::<DeviceImportAttempts>()
-            .finish(&self.consumer, self.id);
+        self.app.state::<DeviceImportAttempts>().finish_transfer(
+            &self.consumer,
+            self.id,
+            self.chat,
+        );
     }
 }
 struct NativeStageGuard {
@@ -224,6 +262,7 @@ impl ManagedImportRequest {
                     app: app.clone(),
                     consumer: label.into(),
                     id: params.operation_id,
+                    chat: false,
                     flag: app.state::<DeviceImportAttempts>().begin(
                         label,
                         &params.project_path,

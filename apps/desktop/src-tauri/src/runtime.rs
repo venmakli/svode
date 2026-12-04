@@ -70,6 +70,12 @@ pub(crate) struct LocalRuntime<'a> {
     subscriber: Option<Arc<SignalSubscriber>>,
 }
 
+impl svode_runtime::session_attachments::SessionAttachmentHost for LocalRuntime<'_> {
+    fn attachment_consumer(&self) -> &str {
+        self.webview_label
+    }
+}
+
 impl svode_runtime::attachment_import::AttachmentImportHost for LocalRuntime<'_> {
     fn attachment_imports(&self) -> &svode_runtime::attachment_import::AttachmentImports {
         self.app
@@ -444,6 +450,22 @@ pub(crate) async fn runtime_request(
                     .await?;
             return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
         }
+        DesktopRequest::ChatAttachments(request) => {
+            let stream = channel.map(|id| {
+                let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
+                Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
+            });
+            let result = Box::pin(request.handle(
+                app,
+                label,
+                window_label,
+                copy_session,
+                source_epoch,
+                stream,
+            ))
+            .await?;
+            return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+        }
         DesktopRequest::Window(request) => {
             let result = request.handle(app, window_label, copy_session).await?;
             return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
@@ -462,7 +484,9 @@ pub(crate) async fn runtime_request(
             // Only the typed device request may stage native bytes and
             // admit a keyed import. The R2 prepare/publish/cancel vocabulary
             // is internal to that adapter, not a second renderer wire.
-            if operation.starts_with("attachments_import_") {
+            if operation.starts_with("attachments_import_")
+                || operation.starts_with("session_attachments_")
+            {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
             if operation == "open_project"

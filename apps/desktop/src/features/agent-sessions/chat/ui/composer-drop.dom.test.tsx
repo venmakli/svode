@@ -361,6 +361,27 @@ if (process.env.SVODE_COMPOSER_DROP_DOM !== "1") {
     ]);
   });
 
+  dropTest("remote device intake rejects a mixed folder drop atomically, but accepts individual files; host folder links survive", async () => {
+    const { droppedPathAttachments, droppedResourceAttachment } = await import("../api/attachments");
+    const project='svode-remote:["machine","project"]';
+    kinds={"/Users/me/shot.png":"file","/Users/me/folder":"directory",[project+"/folder"]:"directory"};
+    expect(await droppedPathAttachments(["/Users/me/shot.png","/Users/me/folder"],true)).toEqual({
+      ok:false,unavailable:["folder"],folders:true,
+    });
+    expect(await droppedPathAttachments(["/Users/me/shot.png"],true)).toEqual({
+      ok:true,attachments:[{path:"/Users/me/shot.png",name:"shot.png",source:"device"}],
+    });
+    // Existing local folder badge is still a link, not a managed import.
+    expect(await droppedPathAttachments(["/Users/me/folder"],false)).toEqual({
+      ok:true,attachments:[{path:"/Users/me/folder/",name:"folder",source:"device"}],
+    });
+    // Existing project resource links use the same path-kind owner.
+    kinds={"/project/folder":"directory"};
+    expect(await droppedResourceAttachment({projectPath:"/project",spacePath:"/project",kind:"folder",relativePath:"folder",title:"Folder"} as Parameters<typeof droppedResourceAttachment>[0])).toEqual({
+      ok:true,attachments:[{path:"/project/folder/",name:"Folder",source:"host"}],
+    });
+  });
+
   dropTest("Windows files and folders become badges, a folder by its directory", async () => {
     dragPaths = ["C:\\Users\\me\\Shot.PNG", "C:\\Users\\me\\drafts"];
     kinds = { "C:\\Users\\me\\Shot.PNG": "file", "C:\\Users\\me\\drafts": "directory" };

@@ -301,6 +301,7 @@ async fn exercise_owner_devices() {
         Capability::Attachments,
         Capability::ContentSource,
         Capability::AttachmentImport,
+        Capability::SessionAttachments,
         Capability::AppManifest,
         Capability::AppProcess,
         Capability::DeviceAgents,
@@ -524,6 +525,7 @@ async fn exercise_process() {
             Capability::Attachments,
             Capability::ContentSource,
             Capability::AttachmentImport,
+            Capability::SessionAttachments,
             Capability::AppManifest,
             Capability::AppProcess,
             Capability::DeviceAgents,
@@ -5645,4 +5647,229 @@ async fn linking_reads_registered_copies_without_opening_or_writing_either_host(
     })
     .await
     .expect("bounded read-only two-machine link fixture");
+}
+
+/// Synthetic device-to-host sends exercise real R2 uploads and the ACP
+/// admission boundary. A lost caller during session creation cannot lose
+/// custody, launch a second prompt, or publish a partial batch to the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
+    timeout(Duration::from_secs(80), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        let other = fixture.path().join("other");
+        let child = make_project(&project,"Attachments",Some("notes")).unwrap();
+        make_project(&other,"Other",None);
+        fs::create_dir_all(project.join("notes/folder")).unwrap();
+        let release=fixture.path().join("release");
+        let agent=acp::install(&installation.data,installation.config(),fixture.path(),&release);
+        svode_testkit::write_executable(&fixture.path().join("test-acp"),include_str!("fixtures/attachment-agent.py")).unwrap();
+        let host=RuntimeHost::open(installation.config()).unwrap();
+        let address=register(&installation,&project,"project",&host);
+        let foreign=register(&installation,&other,"other",&host);
+
+        svode_core::git::ops::ensure_svode_gitignore(&project).unwrap();
+        for args in [vec!["config","user.name","Fixture"],vec!["config","user.email","fixture@example.test"],
+            vec!["config","commit.gpgsign","false"],vec!["add","."],vec!["commit","-m","Baseline"]] {
+            assert!(Command::new("git").arg("-C").arg(&project).args(args).output().unwrap().status.success());
+        }
+        let scope=project_scope(&address);
+        let other_scope=project_scope(&foreign);
+        let mut server=installation.command(&[&project,&other]).stdout(Stdio::null()).spawn().unwrap();
+        let first=Arc::new(connect(&installation,&mut server).await);
+        let second=connect(&installation,&mut server).await;
+        // Host startup owns its existing Git/local metadata normalization.
+        // Take the exact fixture baseline only after that project-open
+        // repair has completed and both clients can read the registered Space.
+        call(&first,scope.clone(),"list_spaces",json!({})).await;
+        fn files(root:&Path)->std::collections::BTreeMap<PathBuf,Vec<u8>> {
+            fn visit(root:&Path,dir:&Path,out:&mut std::collections::BTreeMap<PathBuf,Vec<u8>>) {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry=entry.unwrap();
+                    if entry.file_name()==".git" {continue;}
+                    let path=entry.path();
+                    // SQLite index/routine cache pages and lock files belong
+                    // to the runtime, not to the project's source content.
+                    // Keep every other file, including .gitignore and local
+                    // config, without treating all ignored paths as exempt.
+                    if dir.file_name().is_some_and(|name|name==".svode")
+                        && matches!(entry.file_name().to_str(),Some(
+                            "index.db"|"index.db-wal"|"index.db-shm"|"routines.db"|"routines.db-wal"|"routines.db-shm"|
+                            "write.lock"|"variables.lock"
+                        )) {continue;}
+                    let kind=entry.file_type().unwrap();
+                    if kind.is_dir(){visit(root,&path,out)}
+                    else if kind.is_file(){out.insert(path.strip_prefix(root).unwrap().to_path_buf(),fs::read(path).unwrap());}
+                }
+            }
+            let mut out=std::collections::BTreeMap::new();visit(root,root,&mut out);out
+        }
+        let git_state=||{
+            let read=|args:&[&str]| {
+                let output=Command::new("git").arg("-C").arg(&project).env("GIT_OPTIONAL_LOCKS","0").args(args).output().unwrap();
+                assert!(output.status.success());output.stdout
+            };
+            (read(&["rev-parse","HEAD"]),read(&["status","--porcelain"]))
+        };
+        let original_git=git_state();
+        let other_status=||Command::new("git").arg("-C").arg(&other).env("GIT_OPTIONAL_LOCKS","0")
+            .args(["status","--porcelain"]).output().unwrap().stdout;
+        let original_other_git=other_status();
+        let original_files=files(&project);
+        let original_other_files=files(&other);
+        let compare_files=|root:&Path,expected:&std::collections::BTreeMap<PathBuf,Vec<u8>>| {
+            let actual=files(root);
+            let changed=actual.keys().chain(expected.keys()).filter(|path|actual.get(*path)!=expected.get(*path)).collect::<std::collections::BTreeSet<_>>();
+            assert!(changed.is_empty(),"project content changed at {root:?}: {changed:?}");
+        };
+        let assert_unchanged=||{
+            assert_eq!(git_state(),original_git,"session custody never publishes to Git");
+            assert_eq!(other_status(),original_other_git,"foreign Git status unchanged");
+            compare_files(&project,&original_files);
+            compare_files(&other,&original_other_files);
+            assert!(!project.join("session-attachments").exists());
+        };
+        let journal=release.with_extension("prompts.jsonl");
+        let intent=json!({
+            "target":{"kind":"new","agent":agent,"spaceId":child},
+            "parts":[{"type":"text","text":"Compare "},{"type":"device","slot":0,"name":"A.txt"},
+                {"type":"device","slot":1,"name":"Shot.png"},{"type":"file","path":"notes/folder/","name":"Folder"}],
+            "files":[{"name":"A.txt","sizeBytes":3},{"name":"Shot.png","sizeBytes":8}],
+            "settings":[],"hold":null,"mark":null,
+        });
+        let prepare=|attempt| object(json!({"attempt":attempt,"intent":intent}));
+        let canceled=first.operation_key().key;
+        let prep=first.call(scope.clone(),"session_attachments_prepare",prepare(canceled)).await.unwrap();
+        let token=prep["uploadTokens"][0].as_str().unwrap();
+        assert!(second.upload_bytes(scope.clone(),Capability::SessionAttachments,token.into(),std::io::Cursor::new(b"abc"),3,std::future::pending()).await.is_err());
+        assert!(first.upload_bytes(other_scope.clone(),Capability::SessionAttachments,token.into(),std::io::Cursor::new(b"abc"),3,std::future::pending()).await.is_err());
+        first.upload_bytes(scope.clone(),Capability::SessionAttachments,token.into(),std::io::Cursor::new(b"abc"),3,std::future::pending()).await.unwrap();
+        assert!(first.call_keyed(scope.clone(),"session_attachments_send",object(json!({"attempt":canceled})),svode_runtime::channel::OperationKey {instance_id:first.hello().instance_id,key:canceled}).await.is_err());
+        call(&first,scope.clone(),"session_attachments_cancel",json!({"attempt":canceled})).await;
+        assert_eq!(call(&second,scope.clone(),"session_attachments_check",json!({"attempt":canceled})).await["status"],"not_sent");
+        assert!(!journal.exists());
+        let absent=first.operation_key().key;
+        assert_eq!(call(&second,scope.clone(),"session_attachments_check",json!({"attempt":absent})).await["status"],"not_sent");
+        assert!(first.call(scope.clone(),"session_attachments_prepare",prepare(absent)).await.is_err());
+        let attempt=first.operation_key().key;
+        let prep=first.call(scope.clone(),"session_attachments_prepare",prepare(attempt)).await.unwrap();
+        for (slot, payload) in [b"abc".as_slice(), b"\x89PNG\r\n\x1a\n".as_slice()].into_iter().enumerate() {
+            first.upload_bytes(scope.clone(),Capability::SessionAttachments,prep["uploadTokens"][slot].as_str().unwrap().into(),
+                std::io::Cursor::new(payload),payload.len() as u64,std::future::pending()).await.unwrap();
+        }
+        assert!(!journal.exists(),"upload alone never dispatches a prompt");
+        let key=svode_runtime::channel::OperationKey{instance_id:first.hello().instance_id,key:attempt};
+        let mut task=tokio::spawn({
+            let first=first.clone();let scope=scope.clone();
+            async move {first.call_keyed(scope,"session_attachments_send",object(json!({"attempt":attempt})),key).await}
+        });
+        let entered = release.with_extension("new-entered");
+        tokio::select! {
+            _=wait_for_file(&entered)=>{},
+            result=&mut task=>panic!("send ended before provider creation: {result:?}"),
+        }
+        first.disconnect();
+        let _=task.await.unwrap();
+        // The accepted host job proceeds without its original renderer or channel.
+        fs::write(&release,[]).unwrap();
+        let accepted=timeout(Duration::from_secs(10),async {
+            loop {
+                let outcome=call(&second,scope.clone(),"session_attachments_check",json!({"attempt":attempt})).await;
+                if outcome["status"]=="accepted" {break outcome;}
+                assert_eq!(outcome["status"],"pending","{outcome:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        wait_for_file(&journal).await;
+        let session:SessionKey=serde_json::from_value(accepted["session"].clone()).unwrap();
+        let prompt:Value=serde_json::from_str(fs::read_to_string(&journal).unwrap().lines().next().unwrap()).unwrap();
+        let links:Vec<_>=prompt.as_array().unwrap().iter().filter(|piece|piece["type"]=="resource_link").collect();
+        assert_eq!(links.len(),3);
+        for (slot, bytes) in [b"abc".as_slice(), b"\x89PNG\r\n\x1a\n".as_slice()].into_iter().enumerate() {
+            let path=url::Url::parse(links[slot]["uri"].as_str().unwrap()).unwrap().to_file_path().unwrap();
+            assert!(path.starts_with(installation.config().canonicalize().unwrap()));
+            assert!(!path.starts_with(&project));
+            assert_eq!(fs::read(path).unwrap(),bytes);
+        }
+        assert!(links[2]["uri"].as_str().unwrap().ends_with("/notes/folder/"));
+        assert!(second.call(other_scope.clone(),"session_attachments_check",object(json!({"attempt":attempt}))).await.is_err());
+        assert!(second.call(scope.clone(),"session_attachments_prepare",prepare(attempt)).await.is_err());
+        let mut activity=second.follow(scope.clone(),Capability::AgentSessions,session.origin_storage_key(),None).await.unwrap();
+        let PositionedItem::Snapshot{value,..}=activity.next().await.unwrap().unwrap() else {panic!("snapshot")};
+        let user=value["items"].as_array().unwrap().iter().find(|item|item["kind"]=="user_message").unwrap();
+        let refs:Vec<_>=user["segments"].as_array().unwrap().iter().filter_map(|segment|segment["uri"].as_str()).filter(|uri|uri.starts_with("svode-session-attachment:")).map(str::to_owned).collect();
+        assert_eq!(refs.len(),2);
+        let store=host.session_attachments();
+        assert_eq!(fs::read(store.resolve("project",&session,&refs[0]).unwrap()).unwrap(),b"abc");
+        assert!(store.resolve("other",&session,&refs[0]).is_err());
+        drop(activity);
+        let opened=call(&second,scope.clone(),"agent_runtime_open_session",json!({"sessionId":accepted["sessionId"],"intent":"send","settings":[]})).await;
+        assert_eq!(opened["outcome"],"opened");
+        let continuation=second.operation_key().key;
+        let followup=json!({"target":{"kind":"existing","session":session},"parts":[{"type":"text","text":"Next "},{"type":"device","slot":0,"name":"Next.txt"}],
+            "files":[{"name":"Next.txt","sizeBytes":4}],"settings":[],"hold":null,"mark":null});
+        let prepared=second.call(scope.clone(),"session_attachments_prepare",object(json!({"attempt":continuation,"intent":followup}))).await.unwrap();
+        second.upload_bytes(scope.clone(),Capability::SessionAttachments,prepared["uploadTokens"][0].as_str().unwrap().into(),
+            std::io::Cursor::new(b"next"),4,std::future::pending()).await.unwrap();
+        let continued=second.call_keyed(scope.clone(),"session_attachments_send",object(json!({"attempt":continuation})),svode_runtime::channel::OperationKey{instance_id:second.hello().instance_id,key:continuation}).await.unwrap();
+        assert_eq!(continued["status"],"accepted");
+        assert_eq!(continued["session"],accepted["session"]);
+        assert_ne!(continued["turnId"],accepted["turnId"]);
+        timeout(Duration::from_secs(4),async{while fs::read_to_string(&journal).unwrap().lines().count()<2 {tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+        // A regular host folder link has no upload or session custody effect.
+        let mut activity=second.follow(scope.clone(),Capability::AgentSessions,session.origin_storage_key(),None).await.unwrap();
+        let mut snap=snapshot(activity.next().await.unwrap().unwrap());
+        while snap.turn.phase!=TurnPhase::None {
+            if let Some(PositionedItem::Delta {value,..})=activity.next().await.unwrap() {
+                let delta: SessionDelta=serde_json::from_value(value).unwrap();assert!(snap.apply(&delta));
+            }
+        }
+        drop(activity);
+        assert!(second.call_keyed(scope.clone(),"agent_runtime_prompt",object(json!({"session":session,"prompt":[{"type":"file","path":"README.md/","name":"Not a folder"}]})),second.operation_key()).await.is_err());
+        second.call_keyed(scope.clone(),"agent_runtime_prompt",object(json!({"session":session,"prompt":[{"type":"text","text":"Host references only"},{"type":"file","path":"notes/folder/","name":"Folder"},{"type":"file","path":"./","name":"Project"}]})),second.operation_key()).await.unwrap();
+        timeout(Duration::from_secs(4),async{while fs::read_to_string(&journal).unwrap().lines().count()<3 {tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+        let last:Value=serde_json::from_str(fs::read_to_string(&journal).unwrap().lines().last().unwrap()).unwrap();
+        assert!(last[1]["uri"].as_str().unwrap().ends_with("/notes/folder/"));
+        assert!(last[2]["uri"].as_str().unwrap().ends_with("/project/"));
+        assert_unchanged();
+        // The same owner can check the original key after a runtime restart.
+        let old=second.hello().instance_id;
+        drop(second);
+        server.kill().await.unwrap();
+        let mut server=installation.command(&[&project,&other]).stdout(Stdio::null()).spawn().unwrap();
+        let returned=connect(&installation,&mut server).await;
+        assert_ne!(old,returned.hello().instance_id);
+        assert_eq!(call(&returned,scope.clone(),"session_attachments_check",json!({"attempt":attempt})).await,accepted);
+        assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(),3,"readback never resends a prompt");
+        let reloaded=RuntimeHost::open(installation.config()).unwrap();
+        let desc=call(&returned,scope.clone(),"session_attachments_describe",json!({"session":session,"reference":refs[1]})).await;
+        assert_eq!(desc,json!({"reference":refs[1],"name":"Shot.png","sizeBytes":8}));
+        assert!(returned.call(other_scope.clone(),"session_attachments_describe",object(json!({"session":session,"reference":refs[1]}))).await.is_err());
+        // Reopen the provider's own persisted replay, not a client-side copy.
+        call(&returned,RequestAddress::Host,"agent_sessions_hold_catalog",json!({})).await;
+        timeout(Duration::from_secs(8),async {
+            loop {
+                let rows=call(&returned,scope.clone(),"agent_sessions_list",json!({})).await;
+                if rows["sessions"].as_array().unwrap().iter().any(|row|row["id"]==accepted["sessionId"]){break;}
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("provider replay catalogue restored");
+        let opened=call(&returned,scope.clone(),"agent_runtime_open_session",json!({"sessionId":accepted["sessionId"],"intent":"confirmed","settings":[]})).await;
+        assert_eq!(opened["outcome"],"opened","{opened:?}");
+        let reopened:SessionKey=serde_json::from_value(opened["session"].clone()).unwrap();
+        assert_eq!(reopened,session);
+        let mut replay=returned.follow(scope.clone(),Capability::AgentSessions,reopened.origin_storage_key(),None).await.unwrap();
+        let PositionedItem::Snapshot{value,..}=replay.next().await.unwrap().unwrap() else {panic!("replay snapshot")};
+        let replay_refs:Vec<_>=value["items"].as_array().unwrap().iter().flat_map(|item|
+            item["segments"].as_array().into_iter().flatten().filter_map(|segment|segment["uri"].as_str()))
+            .filter(|uri|uri.starts_with("svode-session-attachment:")).collect();
+        assert!(replay_refs.contains(&refs[0].as_str()) && replay_refs.contains(&refs[1].as_str()),"{replay_refs:?}");
+        assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(),3);
+        drop(replay);
+        let path=reloaded.session_attachments().resolve("project",&session,&refs[1]).unwrap();
+        assert_eq!(fs::read(path).unwrap(),b"\x89PNG\r\n\x1a\n");
+        assert_unchanged();
+        server.kill().await.unwrap();
+    }).await.expect("bounded chat attachment fixture");
 }

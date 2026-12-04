@@ -13,6 +13,7 @@ use tauri::Manager;
 pub(crate) enum DesktopRequest {
     Runtime(Request),
     Import(crate::attachments::managed_import::ManagedImportRequest),
+    ChatAttachments(super::remote::session_attachments::DeviceChatRequest),
     Window(WindowConnectionRequest),
 }
 

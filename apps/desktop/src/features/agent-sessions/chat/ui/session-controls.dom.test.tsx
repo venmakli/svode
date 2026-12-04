@@ -94,6 +94,9 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     turnId: "turn-1",
   });
   let startAnswer: () => unknown = defaultStartAnswer;
+  let attachmentSendAnswer: (payload: Record<string,unknown>) => unknown = () => ({status:"unknown"});
+  let attachmentCheckAnswer: () => unknown = () => ({status:"unknown"});
+  let pickerAnswer: () => unknown = () => null;
   let recognition: () => unknown = () => null;
   /** How the next opening in the chat ends. */
   /** `attach`: an opening other than reading; `intent` says which. */
@@ -157,6 +160,13 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
       return declarationsAnswer();
     }
     if (command === "agent_runtime_start_session") return startAnswer();
+    if (command === "send_chat_attachments") return attachmentSendAnswer(payload);
+    if (command === "check_chat_attachments") return attachmentCheckAnswer();
+    if (command === "cancel_chat_attachments") return null;
+    if (command === "plugin:dialog|open") return pickerAnswer();
+    if (command === "native_clipboard_file_paths") return [];
+    if (command === "save_pasted_image") return "/device/pasted.png";
+    if (command === "path_exists") return true;
     if (command === "agent_setup_chat_agents") {
       return {
         agents: chatAgents.map(({ id, name }) => ({
@@ -202,6 +212,7 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
   );
   const {
     newSessionDraftKey,
+    appendComposerDraftText,
     readComposerDraft,
     sessionDraftKey,
     writeComposerDraft,
@@ -236,6 +247,9 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
       });
       promptAnswer = () => "turn-2";
       startAnswer = defaultStartAnswer;
+      attachmentSendAnswer = () => ({status:"unknown"});
+      attachmentCheckAnswer = () => ({status:"unknown"});
+      pickerAnswer = () => null;
       recognition = () => null;
       openAnswer = () => ({ outcome: "opened", session: key, liveness: "free" });
       messages.length = 0;
@@ -347,6 +361,115 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     expect(lastCall("agent_runtime_start_session")?.cwd).toBe(child);
     expect(started).toEqual(["codex:d1"]);
     expect(calls.filter(({ command }) => command === "agent_default_set")).toHaveLength(0);
+  });
+
+  controlsTest("remote picker and clipboard image keep device badges without host upload; stale picker cannot retarget a draft", async () => {
+    const project='svode-remote:["machine-a","project"]';
+    Object.assign(spaceState,{activeRootId:project,activeRootPath:project,rootSpaces:[{id:project,path:project,name:"Remote",status:"ready"}]});
+    Object.assign(runtime,{remote:true,connected:true,available:true});
+    setActiveCopySession(974);
+    defaultAgentAnswer=()=>({agent:"codex",settings:[]});
+    const key=newSessionDraftKey(project);
+    const screen=()=> <NewSessionDraft spacePath={project} onStarted={()=>{}} onOpenAgentSettings={()=>{}}/>;
+    const root=await mount(screen());
+    pickerAnswer=()=>["/device/chosen.txt"];
+    await openMenu(buttonByLabel(m.sessions_chat_attach()));
+    await click(menuItem(m.sessions_chat_attach_disk_file()));
+    expect(readComposerDraft(key)?.parts).toContainEqual({type:"attachment",attachment:{path:"/device/chosen.txt",name:"chosen.txt",source:"device"}});
+    const paste=new window.Event("paste",{bubbles:true,cancelable:true});
+    Object.defineProperty(paste,"clipboardData",{value:{types:["Files"],files:[new File([new Uint8Array([1,2,3])],"screen.png",{type:"image/png"})],getData:()=>""}});
+    await act(async()=>{field().dispatchEvent(paste)});await settle();
+    expect(readComposerDraft(key)?.parts).toContainEqual({type:"attachment",attachment:{path:"/device/pasted.png",name:"pasted.png",source:"device"}});
+    expect(calls.some(({command})=>command==="send_chat_attachments")).toBe(false);
+    let picked!: (value:unknown)=>void;
+    pickerAnswer=()=>new Promise((done)=>{picked=done});
+    await openMenu(buttonByLabel(m.sessions_chat_attach()));
+    await click(menuItem(m.sessions_chat_attach_disk_file()));
+    await show(root,projectScreen);
+    await act(async()=>picked(["/device/stale.txt"]));await settle();
+    expect(readComposerDraft(key)?.parts?.some(part=>part.type==="attachment"&&part.attachment.path==="/device/stale.txt")).toBe(false);
+  });
+
+  controlsTest("remote new-draft attachments wait for Send, retain cancelled text and explicitly check the original key", async () => {
+    const project = 'svode-remote:["machine-a","project"]';
+    Object.assign(spaceState, { activeRootId: project, activeRootPath: project,
+      rootSpaces: [{id:project,path:project,name:"Remote",status:"ready"}] });
+    Object.assign(runtime, { remote:true, connected:true, available:true });
+    setActiveCopySession(976);
+    defaultAgentAnswer = () => ({ agent: "codex", settings: [] });
+    const draftId = newSessionDraftKey(project);
+    const parts = [
+      {type:"text" as const,text:"Compare "},
+      {type:"attachment" as const,attachment:{path:"/device/a.txt",name:"A.txt",source:"device" as const}},
+      {type:"attachment" as const,attachment:{path:"/device/paste.png",name:"Shot.png",source:"device" as const}},
+      {type:"attachment" as const,attachment:{path:project+"/folder/",name:"Folder",source:"host" as const}},
+    ];
+    writeComposerDraft(draftId,{parts});
+    let resolve!: (value:unknown)=>void;
+    attachmentSendAnswer = (payload) => {
+      const channel=payload.channel as {id:number};
+      setTimeout(()=>runCallback(channel.id,{index:0,message:{phase:"uploading",sentBytes:5,totalBytes:10}}));
+      return new Promise((done)=>{resolve=done;});
+    };
+    const started: string[]=[];
+    const draft=()=> <NewSessionDraft spacePath={project} onStarted={(result)=>started.push(result.sessionId)} onOpenAgentSettings={()=>{}}/>;
+    await mount(draft());
+    expect(calls.some(({command})=>command==="send_chat_attachments")).toBe(false);
+    await click(buttonByLabel(m.sessions_chat_send()));
+    expect(document.body.textContent).toContain(m.sessions_chat_attachment_uploading({progress:50}));
+    const sent=lastCall("send_chat_attachments")!;
+    expect(sent.projectPath).toBe(project);
+    expect(sent.intent).toMatchObject({target:{kind:"new",agent:"codex",cwd:project},parts:[
+      {type:"text",text:"Compare "},{type:"device",path:"/device/a.txt",name:"A.txt"},
+      {type:"device",path:"/device/paste.png",name:"Shot.png"},{type:"host",path:project+"/folder/",name:"Folder"},
+    ]});
+    await click(buttonByLabel(m.sessions_chat_attachment_cancel()));
+    expect(lastCall("cancel_chat_attachments")?.attempt).toBe(sent.attempt);
+    await act(async()=>resolve({status:"not_sent",reason:"attachment_cancelled"}));await settle();
+    expect(readComposerDraft(draftId)?.parts).toEqual(parts);
+    expect(started).toEqual([]);
+    attachmentSendAnswer=()=>({status:"unknown"});
+    await click(buttonByLabel(m.sessions_chat_send()));
+    const pending=lastCall("send_chat_attachments")!;
+    expect(pending.attempt).not.toBe(sent.attempt);
+    expect(readComposerDraft(draftId)?.sending?.attachment?.attempt).toBe(pending.attempt as string);
+    expect(document.body.textContent).toContain(m.sessions_chat_attachment_unknown());
+    await act(async()=>appendComposerDraftText(draftId,()=>"Later draft"));
+    attachmentCheckAnswer=()=>({status:"accepted",session:key,sessionId:"codex:accepted",turnId:"turn"});
+    await click(buttonByLabel(m.sessions_chat_attachment_check()));
+    expect(lastCall("check_chat_attachments")?.attempt).toBe(pending.attempt);
+    expect(calls.filter(({command})=>command==="send_chat_attachments")).toHaveLength(2);
+    expect(calls.filter(({command})=>command==="agent_runtime_start_session")).toHaveLength(0);
+    expect(started).toEqual(["codex:accepted"]);
+    expect(readComposerDraft(sessionDraftKey("codex:accepted"))?.parts).toEqual([{type:"text",text:"Later draft"}]);
+  });
+
+  controlsTest("remote existing-session attachment unknown survives remount; check cannot replay or lose its draft", async () => {
+    const project = 'svode-remote:["machine-a","project"]';
+    Object.assign(spaceState,{activeRootId:project,activeRootPath:project});
+    Object.assign(runtime,{remote:true,connected:true,available:true});
+    setActiveCopySession(977);
+    const draftId=sessionDraftKey("codex:s1");
+    const parts=[{type:"text" as const,text:"Keep "},{type:"attachment" as const,attachment:{path:"/device/file.txt",name:"file",source:"device" as const}}];
+    writeComposerDraft(draftId,{parts});
+    const root=await mount(existingChat());
+    await click(buttonByLabel(m.sessions_chat_send()));
+    const pending=lastCall("send_chat_attachments")!;
+    expect(pending.intent).toMatchObject({target:{kind:"existing",session:key}});
+    expect(readComposerDraft(draftId)?.sending?.attachment?.attempt).toBe(pending.attempt as string);
+    await show(root,projectScreen);
+    await show(root,existingChat());
+    expect(document.body.textContent).toContain(m.sessions_chat_attachment_unknown());
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(true);
+    attachmentCheckAnswer=()=>({status:"unknown"});
+    await click(buttonByLabel(m.sessions_chat_attachment_check()));
+    expect(readComposerDraft(draftId)?.parts).toEqual(parts);
+    attachmentCheckAnswer=()=>({status:"not_sent",reason:"attachment_transfer_interrupted"});
+    await click(buttonByLabel(m.sessions_chat_attachment_check()));
+    expect(readComposerDraft(draftId)?.sending).toBeNull();
+    expect(readComposerDraft(draftId)?.parts).toEqual(parts);
+    expect(calls.filter(({command})=>command==="send_chat_attachments")).toHaveLength(1);
+    expect(calls.filter(({command})=>command==="agent_runtime_prompt")).toHaveLength(0);
   });
 
   controlsTest("remote root draft refreshes readiness on reconnect, with capability denial authoritative", async () => {

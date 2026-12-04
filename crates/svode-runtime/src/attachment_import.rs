@@ -635,8 +635,11 @@ pub struct DeviceImportReader {
     proof: Arc<DeviceProof>,
 }
 impl DeviceImportReader {
+    pub fn source_current(&self) -> bool {
+        self.proof.valid()
+    }
     pub fn source_valid(&self) -> bool {
-        self.remaining == 0 && self.proof.valid()
+        self.remaining == 0 && self.source_current()
     }
 }
 impl AsyncRead for DeviceImportReader {

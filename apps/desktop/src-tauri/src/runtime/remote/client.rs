@@ -1460,7 +1460,9 @@ impl RemoteProject {
         if let Some(parts) = params.get_mut("prompt").and_then(Value::as_array_mut) {
             for part in parts {
                 if part["kind"] == "file" || part["type"] == "file" {
-                    part["path"] = self.relative_value(&part["path"])?;
+                    part["path"] = json!(self.relative_prompt_file(
+                        part["path"].as_str().ok_or(RuntimeError::AddressDenied)?
+                    )?);
                 }
             }
         }

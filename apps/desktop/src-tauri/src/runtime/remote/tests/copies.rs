@@ -24,6 +24,10 @@ struct ServedCopy {
     terminal_caps: AtomicBool,
     collection_caps: AtomicBool,
     import_caps: AtomicBool,
+    chat_caps: AtomicBool,
+    chat_prepared: Mutex<Option<Value>>,
+    chat_accepted: Mutex<Option<Value>>,
+    gate_chat_prepare: AtomicBool,
     uploaded: Mutex<Vec<u8>>,
     structure_caps: AtomicBool,
     storage_caps: AtomicBool,
@@ -57,6 +61,10 @@ impl ServedCopy {
             terminal_caps: AtomicBool::new(false),
             collection_caps: AtomicBool::new(false),
             import_caps: AtomicBool::new(false),
+            chat_caps: AtomicBool::new(false),
+            chat_prepared: Mutex::new(None),
+            chat_accepted: Mutex::new(None),
+            gate_chat_prepare: AtomicBool::new(false),
             uploaded: Mutex::new(Vec::new()),
             structure_caps: AtomicBool::new(false),
             storage_caps: AtomicBool::new(false),
@@ -115,6 +123,9 @@ impl ServedCopy {
         }
         if self.import_caps.load(Ordering::Relaxed) {
             capabilities.push(Capability::AttachmentImport);
+        }
+        if self.chat_caps.load(Ordering::Relaxed) {
+            capabilities.push(Capability::SessionAttachments);
         }
         if self.structure_caps.load(Ordering::Relaxed) {
             capabilities.extend([Capability::Spaces, Capability::Index]);
@@ -208,8 +219,15 @@ impl ServedCopy {
                 assert_eq!(address["project"], json!(self.address));
             }
             if request["type"] == "upload" {
-                assert_eq!(request["capability"], "attachment_import");
-                assert_eq!(request["object"], "fixture-import-token");
+                match request["capability"].as_str() {
+                    Some("attachment_import") => {
+                        assert_eq!(request["object"], "fixture-import-token")
+                    }
+                    Some("session_attachments") => {
+                        assert_eq!(request["object"], "fixture-chat-token")
+                    }
+                    _ => panic!("unexpected upload capability"),
+                }
                 assert_eq!(address["scope"], "project");
                 let stream = request["transfer"]["streamId"].as_u64().unwrap();
                 let length = request["transfer"]["length"].as_u64().unwrap();
@@ -255,6 +273,14 @@ impl ServedCopy {
             }
             let operation = request.get("operation").unwrap_or(&request["type"]);
             let params = request.get("params").unwrap_or(&Value::Null);
+            if operation == "session_attachments_send" && request["type"] == "request" {
+                assert_eq!(params["attempt"], request["key"]["key"]);
+                let value = json!({"status":"accepted","session":{"agent":"fixture","namespace":"acp","sessionId":"new-session"},
+                    "sessionId":"fixture:new-session","turnId":"turn"});
+                *self.chat_accepted.lock().unwrap() = Some(value);
+                // The effect exists, but the initiating renderer loses its acknowledgement.
+                return;
+            }
             if operation == "attachments_import_file" && request["type"] == "request" {
                 assert_eq!(params["spaceId"], "same/child:space");
                 assert_eq!(params["contentPath"], "Plan.md");
@@ -597,6 +623,21 @@ impl ServedCopy {
                     assert_eq!(params["spaceId"], "same/child:space");
                     json!({"status":"metadata","runtimeType":"process","ownerDirectory":"."})
                 }
+                "session_attachments_prepare" => {
+                    *self.chat_prepared.lock().unwrap() = Some(params.clone());
+                    if self.gate_chat_prepare.load(Ordering::Relaxed) {
+                        self.reading.notify_one();
+                        self.respond.notified().await;
+                    }
+                    json!({"uploadTokens":["fixture-chat-token"]})
+                }
+                "session_attachments_cancel" => Value::Null,
+                "session_attachments_check" => self
+                    .chat_accepted
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| json!({"status":"unknown"})),
                 "attachments_import_prepare" => {
                     assert_eq!(params["spaceId"], "same/child:space");
                     assert_eq!(params["contentPath"], "Plan.md");
@@ -2576,4 +2617,90 @@ async fn playback_bridge_seeks_on_real_channel_and_retires_stalled_copy() {
     ));
     assert_eq!(a.playback_ranges.load(Ordering::Relaxed), 2);
     assert_eq!(b.playback_ranges.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn chat_send_reads_only_device_bytes_and_checks_the_original_copy() {
+    use crate::runtime::remote::session_attachments::DeviceIntent;
+    let fixture = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(fixture.path(), "Left", "left");
+    let right = ServedCopy::new(fixture.path(), "Right", "right");
+    left.chat_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key_left = routes.prepare_copy(left.address.clone(), left.connector());
+    let key_right = routes.prepare_copy(right.address.clone(), right.connector());
+    let route = choose(&routes, &key_left).await;
+    let child = child_key(&routes, &key_left).await;
+    let file = fixture.path().join("device-source.txt");
+    std::fs::write(&file, b"device bytes").unwrap();
+    let intent = || {
+        serde_json::from_value::<DeviceIntent>(json!({
+        "target":{"kind":"new","agent":"fixture","cwd":child},
+        "parts":[{"type":"text","text":"Read "},{"type":"device","path":file,"name":"Device.txt"},{"type":"host","path":format!("{child}/folder/"),"name":"Folder"}],
+        "settings":[],"hold":null,"mark":null,
+    })).unwrap()
+    };
+    let other = routes.project_copy(&key_right).unwrap();
+    other.config().await.unwrap();
+    routes.bind("other-window", other.clone());
+    assert!(matches!(
+        other
+            .send_chat_attachments(uuid::Uuid::new_v4(), intent(), None, &|| false)
+            .await,
+        Err(RuntimeError::RemoteCapabilityUnavailable { .. })
+    ));
+    left.gate_chat_prepare.store(true, Ordering::Relaxed);
+    let changed = tokio::spawn({
+        let route = route.clone();
+        let intent = intent();
+        async move {
+            route
+                .send_chat_attachments(uuid::Uuid::new_v4(), intent, None, &|| false)
+                .await
+        }
+    });
+    left.reading.notified().await;
+    std::fs::write(&file, b"device bytes changed").unwrap();
+    left.respond.notify_one();
+    assert_eq!(changed.await.unwrap().unwrap()["status"], "not_sent");
+    assert!(left.chat_accepted.lock().unwrap().is_none());
+    assert!(left.uploaded.lock().unwrap().is_empty());
+    left.gate_chat_prepare.store(false, Ordering::Relaxed);
+    std::fs::write(&file, b"device bytes").unwrap();
+    let attempt = uuid::Uuid::new_v4();
+    let outcome = route
+        .send_chat_attachments(attempt, intent(), None, &|| false)
+        .await
+        .unwrap();
+    assert_eq!(outcome["status"], "unknown");
+    let prepared = left.chat_prepared.lock().unwrap().clone().unwrap();
+    assert_eq!(prepared["attempt"], json!(attempt));
+    assert_eq!(prepared["intent"]["target"]["spaceId"], "same/child:space");
+    assert_eq!(
+        prepared["intent"]["parts"][1],
+        json!({"type":"device","slot":0,"name":"Device.txt"})
+    );
+    assert_eq!(
+        prepared["intent"]["files"][0],
+        json!({"name":"device-source.txt","sizeBytes":12})
+    );
+    assert!(
+        !prepared
+            .to_string()
+            .contains(&file.to_string_lossy().to_string())
+    );
+    assert_eq!(&*left.uploaded.lock().unwrap(), b"device bytes");
+    assert!(right.uploaded.lock().unwrap().is_empty());
+    let checked = tokio::time::timeout(Duration::from_secs(6), route.check_chat_send(attempt))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checked["status"], "accepted");
+    assert!(
+        checked["sessionId"]
+            .as_str()
+            .unwrap()
+            .starts_with("svode-remote:")
+    );
+    assert!(right.chat_prepared.lock().unwrap().is_none());
 }

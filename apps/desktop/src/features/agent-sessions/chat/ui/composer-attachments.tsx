@@ -25,6 +25,7 @@ import { InputGroupButton } from "@/components/ui/input-group";
 import { getSpaceSnapshot, useSpace } from "@/features/space";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
+  droppedPathAttachments,
   pickDiskFiles,
   readClipboardFilePaths,
   savePastedImage,
@@ -50,7 +51,7 @@ export function AttachmentElementView(
     <PlateElement {...props} as="span">
       <span contentEditable={false}>
         <AttachmentBadge
-          attachment={{ path: element.path, name: element.name }}
+          attachment={attachmentOf(element.path, element.name, element.source)}
         />
       </span>
       {props.children}
@@ -203,12 +204,13 @@ export function AttachMenu({
   editor,
   disabled,
   commands,
+  captureIntake,
 }: {
   editor: PlateEditor;
   disabled: boolean;
   commands: boolean;
+  captureIntake: () => () => boolean;
 }) {
-  const remote = useSpace((state) => isRemoteCopyKey(state.activeRootPath));
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -228,14 +230,15 @@ export function AttachMenu({
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
         <DropdownMenuItem
-          disabled={remote}
           onSelect={() => {
+            const current = captureIntake();
             void pickDiskFiles().then((attachments) => {
+              if (!current()) return;
               const caret = editor.selection;
               focusBeforeChanges(editor);
               if (!caret) editor.tf.select(editor.api.end([]));
               insertAttachments(editor, attachments);
-            });
+            }).catch(() => toast.error(m.sessions_chat_attachment_source_unavailable()));
           }}
         >
           <HardDrive />
@@ -270,6 +273,7 @@ export function AttachMenu({
 export function pasteAttachments(
   editor: PlateEditor,
   event: ClipboardEvent<HTMLDivElement>,
+  current: () => boolean = () => true,
 ) {
   const data = event.clipboardData;
   const linked = data
@@ -277,28 +281,35 @@ export function pasteAttachments(
     .split(/\r?\n/)
     .flatMap((uri) => {
       const path = fileUriToPath(uri.trim());
-      return path ? [attachmentOf(path)] : [];
+      return path ? [attachmentOf(path, undefined, "device")] : [];
     });
   if (!data.types.includes("Files") && linked.length === 0) return;
   event.preventDefault();
-  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) {
-    toast.error(m.runtime_error_remote_surface_unavailable());
-    return;
-  }
+  const remote = isRemoteCopyKey(getSpaceSnapshot().activeRootPath);
   const images = Array.from(data.files).filter((file) =>
     file.type.startsWith("image/"),
   );
   const text = data.getData("text/plain");
   void (async () => {
     let attachments = (await readClipboardFilePaths().catch(() => [])).map(
-      (path) => attachmentOf(path),
+      (path) => attachmentOf(path, undefined, "device"),
     );
     if (attachments.length === 0) attachments = linked;
+    if (remote && attachments.length) {
+      const result = await droppedPathAttachments(attachments.map(({path}) => path), true);
+      if (!current()) return;
+      if (!result.ok) {
+        toast.error(result.folders ? m.sessions_chat_device_folder_refused() :
+          m.sessions_chat_drop_unavailable({name: result.unavailable.join(", ")}));
+        return;
+      }
+      attachments = result.attachments;
+    }
     if (attachments.length === 0) {
       for (const image of images) {
         try {
           const path = await savePastedImage(image);
-          attachments.push(attachmentOf(path));
+          attachments.push(attachmentOf(path, undefined, "device"));
         } catch (error) {
           toast.error(
             m.sessions_chat_paste_failed({
@@ -308,6 +319,7 @@ export function pasteAttachments(
         }
       }
     }
+    if (!current()) return;
     if (attachments.length > 0) {
       insertAttachments(editor, attachments);
     } else if (text) {

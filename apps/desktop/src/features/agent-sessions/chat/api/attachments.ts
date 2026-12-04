@@ -43,7 +43,8 @@ export async function localPathKind(path: string): Promise<PathKindDto | null> {
   return (await pathKind(path))?.kind ?? null;
 }
 
-export async function attachmentExists(path: string): Promise<boolean> {
+export async function attachmentExists(path: string, device = false): Promise<boolean> {
+  if (device) return !isRemoteCopyKey(path) && pathExists(path);
   const projectPath = getSpaceSnapshot().activeRootPath;
   if (!isRemoteCopyKey(projectPath)) return isRemoteCopyKey(path) ? false : pathExists(path);
   if (!isRemoteCopyKey(path) || !projectPath) return false;
@@ -80,11 +81,10 @@ export function homeFolder(): Promise<string | null> {
 
 /** Files the user picks on disk; nothing when the dialog is cancelled. */
 export async function pickDiskFiles(): Promise<Attachment[]> {
-  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) return [];
   const picked = await openDialog({ multiple: true, directory: false });
   if (!picked) return [];
   return (Array.isArray(picked) ? picked : [picked]).map((path) =>
-    attachmentOf(path),
+    attachmentOf(path, undefined, "device"),
   );
 }
 
@@ -129,7 +129,7 @@ export async function searchMentionTargets(
     const path = joinPath(item.spacePath, item.path);
     return {
       kind: "page",
-      attachment: { path, name: item.title || item.path },
+      attachment: attachmentOf(path, item.title || item.path, "host"),
       location: location(path),
       icon: item.icon || null,
     };
@@ -137,7 +137,7 @@ export async function searchMentionTargets(
   for (const path of files) {
     targets.push({
       kind: "file",
-      attachment: attachmentOf(path),
+      attachment: attachmentOf(path, undefined, "host"),
       location: location(path),
       icon: null,
     });
@@ -151,29 +151,28 @@ export async function searchMentionTargets(
  */
 export type DroppedAttachments =
   | { ok: true; attachments: Attachment[] }
-  | { ok: false; unavailable: string[] };
+  | { ok: false; unavailable: string[]; folders?: boolean };
 
 /** Files and folders of the OS: a folder links its directory. */
 export async function droppedPathAttachments(
   paths: string[],
+  remote = isRemoteCopyKey(getSpaceSnapshot().activeRootPath),
 ): Promise<DroppedAttachments> {
-  if (isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) {
-    return { ok: false, unavailable: paths.map(fileName) };
-  }
   const kinds = await Promise.all(paths.map((path) => readableKind(path)));
-  const unavailable = paths.filter((_, index) => kinds[index] === null);
+  const unavailable = paths.filter((_, index) => kinds[index] === null || (remote && kinds[index] === "directory"));
   if (unavailable.length > 0) {
     return {
       ok: false,
       unavailable: unavailable.map((path) => fileName(path)),
+      ...(remote && kinds.includes("directory") ? { folders: true } : {}),
     };
   }
   return {
     ok: true,
     attachments: paths.map((path, index) =>
       kinds[index] === "directory"
-        ? folderAttachment(path)
-        : attachmentOf(path),
+        ? folderAttachment(path, undefined, "device")
+        : attachmentOf(path, undefined, "device"),
     ),
   };
 }
@@ -210,8 +209,8 @@ export async function droppedResourceAttachment(
       ok: true,
       attachments: [
         attachmentKind(path) === "page"
-          ? attachmentOf(path, title)
-          : attachmentOf(path),
+          ? attachmentOf(path, title, "host")
+          : attachmentOf(path, undefined, "host"),
       ],
     };
   }
@@ -219,17 +218,17 @@ export async function droppedResourceAttachment(
     // A page with its own directory is its README.
     const readme = joinPath(path, "README.md");
     if ((await readableKind(readme, resource.projectPath)) === "file") {
-      return { ok: true, attachments: [attachmentOf(readme, name)] };
+      return { ok: true, attachments: [attachmentOf(readme, name, "host")] };
     }
   }
-  return { ok: true, attachments: [folderAttachment(path, name)] };
+  return { ok: true, attachments: [folderAttachment(path, name, "host")] };
 }
 
 const IMAGE_PREVIEW_LIMIT = 10 * 1024 * 1024;
 
 /** A thumbnail of a local image within a size bound; null beyond it. */
-export async function readImagePreview(path: string): Promise<Blob | null> {
-  if (isRemoteCopyKey(path) || isRemoteCopyKey(getSpaceSnapshot().activeRootPath)) return null;
+export async function readImagePreview(path: string, device = false): Promise<Blob | null> {
+  if (isRemoteCopyKey(path) || (!device && isRemoteCopyKey(getSpaceSnapshot().activeRootPath))) return null;
   const source = await inspectManagedImportSource(path);
   if (source.sizeBytes > IMAGE_PREVIEW_LIMIT) return null;
   return readLocalFile(path);

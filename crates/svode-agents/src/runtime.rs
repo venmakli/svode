@@ -1868,6 +1868,38 @@ impl AgentRuntime {
         hold: Option<TurnHold>,
         version_work: Option<svode_core::git::version_context::VersionWork>,
     ) -> Result<String, AgentRuntimeError> {
+        self.prompt_admitted(key, parts, mark, origin, hold, version_work, None)
+    }
+
+    pub fn prompt_holding_admitted(
+        &self,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+    ) -> Result<String, AgentRuntimeError> {
+        self.prompt_admitted(
+            key,
+            parts,
+            mark,
+            None,
+            hold,
+            svode_core::git::version_context::VersionWork::current(),
+            admission,
+        )
+    }
+
+    pub(crate) fn prompt_admitted(
+        &self,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        origin: Option<&PendingSessionOrigin>,
+        hold: Option<TurnHold>,
+        version_work: Option<svode_core::git::version_context::VersionWork>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+    ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
         if session.writer.lock().unwrap().is_none() {
@@ -1890,6 +1922,9 @@ impl AgentRuntime {
             }
             if let Some(origin) = origin {
                 record_origin(key, origin)?;
+            }
+            if let Some(admission) = admission {
+                admission.claim(key, &turn_id)?;
             }
             projection.begin_turn(&turn_id, &text, segments);
         }

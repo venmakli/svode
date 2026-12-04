@@ -2,7 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useRef,
   type RefObject,
 } from "react";
@@ -36,7 +36,7 @@ export const ComposerDropProvider = ComposerDropContext.Provider;
 /** The composer field takes the drops of the surface around it while mounted. */
 export function useComposerDropReceiver(receiver: ComposerDropReceiver | null) {
   const receiverRef = useContext(ComposerDropContext);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!receiverRef || !receiver) return;
     receiverRef.current = receiver;
     return () => {
@@ -56,20 +56,21 @@ export function useChatDrop(refusal: string | null) {
   const receiverRef = useRef<ComposerDropReceiver | null>(null);
   const onDrop = useCallback(
     async (dropped: DroppedResources, point: LogicalPoint) => {
+      const receiver = receiverRef.current;
+      if (!receiver) return;
       const result =
         dropped.kind === "paths"
           ? await droppedPathAttachments(dropped.paths)
           : await droppedResourceAttachment(dropped.resource);
       if (!result.ok) {
         toast.error(
-          m.sessions_chat_drop_unavailable({
+          result.folders ? m.sessions_chat_device_folder_refused() : m.sessions_chat_drop_unavailable({
             name: result.unavailable.join(", "),
           }),
         );
         return;
       }
-      const receiver = receiverRef.current;
-      if (!receiver) throw new Error("The composer went before the drop was read");
+      if (receiverRef.current !== receiver) return;
       receiver.insert(result.attachments, point);
     },
     [],

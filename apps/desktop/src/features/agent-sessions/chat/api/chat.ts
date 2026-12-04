@@ -32,6 +32,7 @@ export type {
   AgentPendingInteractionDto,
   AgentQuestionFieldDto,
   AgentRuntimeErrorCode,
+  AgentTurnMarkDto,
   AgentSessionCommandDto,
   AgentSessionKeyDto,
   AgentSessionOpeningDto,

@@ -149,6 +149,27 @@ export function invokeManagedAttachment<T>(
   );
 }
 
+/** Device paths are accepted only by this typed, Send-time adapter. */
+export function sendChatAttachments<T, TProgress>(
+  request: { projectPath: string; attempt: string; intent: Record<string, unknown> },
+  copySession: number | undefined,
+  onProgress: (progress: TProgress) => void,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) return Promise.reject(new RuntimeCopySupersededError(m.runtime_error_restarted()));
+  const channel = new NativeChannel<TProgress>(onProgress);
+  const cancel = () => void invokeRuntimeRequest({
+    type: "cancel_chat_attachments", projectPath: request.projectPath, attempt: request.attempt,
+  }).catch(() => undefined);
+  signal.addEventListener("abort", cancel, { once: true });
+  return invokeRuntimeRequest<T>({ type: "send_chat_attachments", ...request }, { channel }, copySession)
+    .finally(() => signal.removeEventListener("abort", cancel));
+}
+
+export function checkChatAttachments<T>(projectPath: string, attempt: string): Promise<T> {
+  return invokeRuntimeRequest<T>({ type: "check_chat_attachments", projectPath, attempt });
+}
+
 async function invokeRuntimeRequest<T>(
   request: Record<string, unknown>,
   transport: Record<string, unknown> = {},
@@ -162,6 +183,8 @@ async function invokeRuntimeRequest<T>(
   // renderer selection. Its caller handles the scoped UI handoff.
   const preserveImportOutcome =
     request.type === "managed_attachment_import" ||
+    request.type === "send_chat_attachments" ||
+    request.type === "check_chat_attachments" ||
     request.operation === "terminal_spawn_session";
   try {
     const result = await (send

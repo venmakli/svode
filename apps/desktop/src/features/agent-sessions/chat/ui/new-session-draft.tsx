@@ -172,6 +172,7 @@ export function NewSessionDraft({
               parts={draft.draft.parts}
               onPartsChange={draft.setParts}
               onSend={() => void draft.send()}
+              onCheckAttachmentSend={draft.checkAttachmentOutcome}
               onStop={() => undefined}
               running={false}
               cancelling={false}

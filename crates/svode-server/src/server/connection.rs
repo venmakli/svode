@@ -99,6 +99,8 @@ impl ClientPlacement {
                 .expect("ContentSource has a complete channel binding"),
             svode_runtime::attachment_import::Operation::bind_channel(host.clone())
                 .expect("AttachmentImport has a complete channel binding"),
+            svode_runtime::session_attachments::Operation::bind_channel(host.clone())
+                .expect("SessionAttachments has a complete channel binding"),
             svode_runtime::app_manifest::Operation::bind_channel(host.clone())
                 .expect("AppManifest has a complete channel binding"),
             svode_runtime::app_process::Operation::bind_channel(host.clone())
@@ -152,6 +154,10 @@ impl ClientPlacement {
 
 impl Drop for ClientPlacement {
     fn drop(&mut self) {
+        self.placement
+            .identity()
+            .session_attachments()
+            .release_consumer(&self.terminal_connection);
         self.placement
             .git_service()
             .release_client(&self.terminal_connection);
@@ -721,7 +727,20 @@ impl AgentHost for ClientPlacement {
             .into_iter()
             .map(|part| match part {
                 PromptPart::File { path, name } => {
-                    let path = contained_file(root, path.to_str().ok_or_else(outside_project)?)?;
+                    let value = path.to_str().ok_or_else(outside_project)?;
+                    let folder = value.ends_with(['/', '\\']);
+                    let relative = value.trim_end_matches(['/', '\\']);
+                    let path = if relative == "." {
+                        root.canonicalize()?
+                    } else {
+                        contained_file(root, relative)?
+                    };
+                    if folder && !path.is_dir() {
+                        return Err(AgentRuntimeError::FileUnavailable {
+                            path: relative.into(),
+                        }
+                        .into());
+                    }
                     Ok(PromptPart::File { path, name })
                 }
                 text => Ok(text),
@@ -842,7 +861,20 @@ impl ChannelStreamProvider for ProjectPlacement {
                     Some((item, (None, deltas)))
                 },
             );
-            Ok(StreamSource::positioned(items))
+            let project_id =
+                svode_runtime::session_attachments::project_id(self.identity(), project)?;
+            let attachments = self.identity().session_attachments().clone();
+            use futures_util::StreamExt;
+            Ok(StreamSource::positioned(items.map(move |mut item| {
+                match &mut item {
+                    PositionedItem::Snapshot { value, .. }
+                    | PositionedItem::Delta { value, .. } => {
+                        attachments.project_history(&project_id, &session, value)
+                    }
+                    PositionedItem::Gap => {}
+                }
+                item
+            })))
         })
     }
 }
@@ -879,6 +911,12 @@ impl svode_runtime::spaces::SpaceHost for ClientPlacement {
     }
 }
 
+impl svode_runtime::session_attachments::SessionAttachmentHost for ClientPlacement {
+    fn attachment_consumer(&self) -> &str {
+        &self.terminal_connection
+    }
+}
+
 impl svode_runtime::attachment_import::AttachmentImportHost for ClientPlacement {
     fn attachment_imports(&self) -> &svode_runtime::attachment_import::AttachmentImports {
         &self.imports
@@ -900,14 +938,17 @@ impl svode_runtime::attachment_import::AttachmentImportHost for ClientPlacement 
 impl svode_runtime::channel::ChannelUploadProvider for ClientPlacement {
     fn receive<'a>(
         &'a self,
-        _caller: &'a svode_runtime::Connection,
+        caller: &'a svode_runtime::Connection,
         target: &'a ResolvedAddress,
         capability: Capability,
         object: &'a str,
         bytes: svode_runtime::channel::ByteStream,
     ) -> futures_util::future::BoxFuture<'a, Result<(), RuntimeError>> {
         Box::pin(async move {
-            if capability != Capability::AttachmentImport {
+            if !matches!(
+                capability,
+                Capability::AttachmentImport | Capability::SessionAttachments
+            ) {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
             let ResolvedAddress::Project(project) = target else {
@@ -917,6 +958,17 @@ impl svode_runtime::channel::ChannelUploadProvider for ClientPlacement {
                 std::fs::canonicalize(project).map_err(|_| RuntimeError::AddressDenied)?;
             if !self.placement.serves(&project) {
                 return Err(RuntimeError::AddressDenied);
+            }
+            if capability == Capability::SessionAttachments {
+                let host = self.placement.identity();
+                if caller.identity().participant_id != host.identity().owner().participant_id {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                let id = svode_runtime::session_attachments::project_id(host, &project)?;
+                return host
+                    .session_attachments()
+                    .receive(&self.terminal_connection, &id, object, bytes)
+                    .await;
             }
             self.imports
                 .receive(

@@ -12,7 +12,7 @@ use svode_agents::host::session_types::{DraftAgent, OpenIntent, SessionOpening};
 use svode_agents::host::sessions::{AgentClientId, AgentSessionHost, SessionStart};
 use svode_agents::identity::SessionKey;
 use svode_agents::interaction::{AnswerOutcome, InteractionAnswer};
-use svode_agents::prompt::PromptPart;
+use svode_agents::prompt::{PromptAdmission, PromptPart};
 use svode_agents::turns::{TurnHold, TurnMark};
 use svode_agents::{AgentCheck, SettingValue};
 use svode_core::agent_adapters::AgentId;
@@ -82,6 +82,68 @@ pub trait AgentHost: Sync {
     ) -> impl Future<Output = Result<(), AppError>> + Send;
 }
 
+pub(crate) async fn prompt_resolved(
+    host: &impl AgentHost,
+    session: &SessionKey,
+    project: Option<&Path>,
+    prompt: &[PromptPart],
+    mark: Option<TurnMark>,
+    admission: Option<&dyn PromptAdmission>,
+) -> Result<String, AppError> {
+    let state = host.sessions();
+    let cwd = state.runtime().session_workdir(session)?;
+    let claim = host
+        .claim_turn(&cwd, project, &session.agent, Some(session))
+        .await?;
+    host.prepare_turn(&cwd, mark).await?;
+    Ok(state
+        .runtime()
+        .prompt_holding_admitted(session, prompt, mark, claim, admission)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_resolved(
+    host: &impl AgentHost,
+    agent: &str,
+    cwd: &Path,
+    settings: &[SettingValue],
+    prompt: &[PromptPart],
+    hold: Option<u64>,
+    mark: Option<TurnMark>,
+    project: Option<PathBuf>,
+    admission: Option<Arc<dyn PromptAdmission>>,
+) -> Result<StartedSession, AppError> {
+    session_dir(cwd)?;
+    let source = AgentId::parse(agent)
+        .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
+    let claim = host
+        .claim_turn(cwd, project.as_deref(), agent, None)
+        .await?;
+    host.prepare_turn(cwd, mark).await?;
+    let origin = begin_session_origin(host.identity_host(), project, cwd.to_owned()).await?;
+    match Box::pin(host.sessions().start_session_admitted(
+        host.agent_client(),
+        agent,
+        cwd,
+        settings,
+        prompt,
+        hold,
+        mark,
+        origin,
+        claim,
+        admission,
+    ))
+    .await?
+    {
+        SessionStart::Started { session, turn_id } => Ok(StartedSession::Started {
+            session_id: catalog_session_id(&source, &session),
+            session,
+            turn_id,
+        }),
+        SessionStart::Unavailable { reason } => Ok(StartedSession::Unavailable { reason }),
+    }
+}
+
 impl<T: AgentHost> AgentRuntimeOperations for T {
     /// Opens a delivery of the session's snapshot and deltas; returns its id.
     async fn agent_runtime_subscribe(&self, session: SessionKey) -> Result<u64, RuntimeError> {
@@ -91,9 +153,28 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
             .ok_or_else(|| RuntimeError::InvalidParameters {
                 message: "A runtime stream channel is required".into(),
             })?;
+        let project = match state.runtime().session_workdir(&session) {
+            Ok(cwd) => self
+                .session_project(&cwd, None)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|project| {
+                    crate::session_attachments::project_id(self.identity_host(), &project).ok()
+                }),
+            Err(_) => None,
+        };
+        let attachments = self.identity_host().session_attachments().clone();
+        let key = session.clone();
         Ok(state
             .subscribe(self.agent_client(), &session, move |message| {
-                stream.send(message)
+                let Ok(mut value) = serde_json::to_value(message) else {
+                    return false;
+                };
+                if let Some(project) = &project {
+                    attachments.project_history(project, &key, &mut value["value"]);
+                }
+                stream.send(value)
             })
             .map_err(AppError::from)?)
     }
@@ -144,20 +225,15 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         self.authorize_session(&session, project_path.as_deref())
             .await?;
         let prompt = self.resolve_prompt(prompt, project_path.as_deref().map(Path::new))?;
-        let state = self.sessions();
-        let cwd = state.runtime().session_workdir(&session)?;
-        let claim = self
-            .claim_turn(
-                &cwd,
-                project_path.as_deref().map(Path::new),
-                &session.agent,
-                Some(&session),
-            )
-            .await?;
-        self.prepare_turn(&cwd, mark).await?;
-        Ok(state
-            .runtime()
-            .prompt_holding(&session, &prompt, mark, claim)?)
+        prompt_resolved(
+            self,
+            &session,
+            project_path.as_deref().map(Path::new),
+            &prompt,
+            mark,
+            None,
+        )
+        .await
     }
 
     /// Changes a declared setting of the session (C6); returns once the agent
@@ -253,40 +329,15 @@ impl<T: AgentHost> AgentRuntimeOperations for T {
         mark: Option<TurnMark>,
         project_path: Option<String>,
     ) -> Result<StartedSession, AppError> {
-        let connections = self.sessions();
         session_dir(&cwd)?;
-        let source = AgentId::parse(&agent)
-            .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
         let project = self
             .session_project(&cwd, project_path.as_deref().map(Path::new))
             .await?;
         let prompt = self.resolve_prompt(prompt, project.as_deref())?;
-        let claim = self
-            .claim_turn(&cwd, project.as_deref(), &agent, None)
-            .await?;
-        self.prepare_turn(&cwd, mark).await?;
-        let origin = begin_session_origin(self.identity_host(), project, cwd.clone()).await?;
-        match connections
-            .start_session_holding(
-                self.agent_client(),
-                &agent,
-                &cwd,
-                &settings,
-                &prompt,
-                hold,
-                mark,
-                origin,
-                claim,
-            )
-            .await?
-        {
-            SessionStart::Started { session, turn_id } => Ok(StartedSession::Started {
-                session_id: catalog_session_id(&source, &session),
-                session,
-                turn_id,
-            }),
-            SessionStart::Unavailable { reason } => Ok(StartedSession::Unavailable { reason }),
-        }
+        start_resolved(
+            self, &agent, &cwd, &settings, &prompt, hold, mark, project, None,
+        )
+        .await
     }
 
     /// Opens a listed session of the project in the chat (Stage 10 `04`,

@@ -1,3 +1,5 @@
+import { getActiveCopySession } from "@/platform/runtime/copy-address";
+import { useSpace } from "@/features/space";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   agentRuntimeErrorCode,
@@ -14,6 +16,7 @@ import { draftValues, sessionDraftKey } from "../model/composer";
 import { attachPlan, withDraftValue } from "../model/session-controls";
 import {
   cancelSendConfirmation,
+  checkSessionAttachmentOutcome,
   errorMessage,
   registerSessionSendTarget,
   resumeSessionSend,
@@ -41,9 +44,11 @@ export function useSessionComposer(
   const subscribe = useCallback((listener: () => void) =>
     subscribeSessionSend(draftKey, listener), [draftKey]);
   const sendState = useSyncExternalStore(subscribe, () => sessionSendState(draftKey));
+  const projectPath = useSpace((state) => state.activeRootPath);
+  const copySession = getActiveCopySession();
   const target = useMemo(
-    () => ({ draftKey, sessionId, session, activity, attach, sessionValues }),
-    [activity, attach, draftKey, session, sessionId, sessionValues],
+    () => ({ draftKey, sessionId, session, activity, attach, sessionValues, projectPath, copySession }),
+    [activity, attach, draftKey, session, sessionId, sessionValues, projectPath, copySession],
   );
   useLayoutEffect(() => registerSessionSendTarget(target), [target]);
 
@@ -106,6 +111,7 @@ export function useSessionComposer(
     plan,
     choose,
     sending: sendState.busy || Boolean(draft.sending),
+    checkAttachmentOutcome: draft.sending?.attachment ? () => checkSessionAttachmentOutcome(target) : undefined,
     running,
     cancelling,
     refusal: sendState.refusal ?? stopRefusal,

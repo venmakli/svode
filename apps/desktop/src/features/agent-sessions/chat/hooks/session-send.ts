@@ -1,5 +1,6 @@
 import * as m from "@/paraglide/messages.js";
 import { getActiveCopySession } from "@/platform/runtime/copy-address";
+import { getSpaceSnapshot } from "@/features/space";
 import { signalSessionMessage } from "@/features/navigation";
 import {
   agentRuntimeErrorCode,
@@ -10,7 +11,8 @@ import {
   type AgentSettingValueDto,
 } from "../api/chat";
 import { createSessionActivity, type SessionActivity } from "../api/session-activity";
-import { isDraftBlank, promptParts } from "../model/attachments";
+import { isDraftBlank, normalizeDraftParts, promptParts } from "../model/attachments";
+import { attachmentRefusal, attachmentSendParts, checkAttachmentSend, holdUnknownAttachmentSend, runAttachmentSend } from "./chat-attachment-send";
 import {
   beginDraftSend,
   draftSendActive,
@@ -70,6 +72,8 @@ export interface SessionSendTarget {
   draftKey: string;
   sessionId: string;
   session: AgentSessionKeyDto;
+  projectPath: string | null;
+  copySession: number | undefined;
   activity: SessionActivity | null;
   attach?: (settings: AgentSettingValueDto[], confirmed: boolean) => Promise<AttachOutcome>;
   sessionValues: AgentSettingValueDto[];
@@ -119,6 +123,8 @@ export async function sendSessionDraft(
   const { draftKey, session, attach, sessionValues } = target;
   const draft = readComposerDraft(draftKey);
   if (!draft || isDraftBlank(draft.parts) || draft.sending || draftSendActive(draftKey)) return;
+  const current = () => getSpaceSnapshot().activeRootPath === target.projectPath && getActiveCopySession() === target.copySession;
+  if (!current()) return;
   const confirmation = sessionSendState(draftKey).confirmation;
   const shownWriter = target.activity?.getSnapshot().snapshot?.writer;
   if (confirmation && !confirmed && shownWriter && shownWriter !== "acp") {
@@ -126,6 +132,12 @@ export async function sendSessionDraft(
     return;
   }
 
+  let attachmentParts;
+  try { attachmentParts = attachmentSendParts(draft.parts, target.projectPath); }
+  catch (error) {
+    setSendState(draftKey, { ...IDLE, refusal: refused(error) });
+    return;
+  }
   const attempt = startSend(target);
   const unsent = { notSent: dictated || draft.notSent };
   try {
@@ -167,6 +179,17 @@ export async function sendSessionDraft(
     }
 
     const previousTurnId = snapshot.turn.turnId;
+    if (!current()) { attempt.keep(unsent); return; }
+    if (attachmentParts && target.projectPath) {
+      const outcome = await runAttachmentSend(draftKey, target.projectPath, target.copySession,
+        { kind: "existing", session }, attachmentParts, [], null, draft.mark, previousTurnId);
+      if (outcome.status === "accepted") attempt.accept();
+      else if (outcome.status === "not_sent") {
+        attempt.keep({ notSent: true }, { ...IDLE, refusal: { code: null, message: attachmentRefusal(outcome.reason) } });
+        recheckAttachments();
+      } else attempt.unknown();
+      return;
+    }
     updateComposerDraft(draftKey, {
       sending: { previousTurnId },
       notSent: false,
@@ -191,7 +214,7 @@ export async function sendSessionDraft(
 /** Reconcile a prompt interrupted by a reload, without submitting it again. */
 export function resumeSessionSend(target: SessionSendTarget) {
   const sending = readComposerDraft(target.draftKey)?.sending;
-  if (!sending || draftSendActive(target.draftKey)) return;
+  if (!sending || sending.attachment || draftSendActive(target.draftKey)) return;
   const attempt = startSend(target);
   attempt.reconcile(sending.previousTurnId);
 }
@@ -216,12 +239,14 @@ function startSend(target: SessionSendTarget) {
     settled = true;
     window.clearTimeout(deadline);
     stop();
-    updateComposerDraft(draftKey, (draft) =>
-      endDraftSend(
-        draftKey,
-        accepted ? { parts: [] } : { ...draft, sending: null, ...change },
-      ),
-    );
+    updateComposerDraft(draftKey, (draft) => {
+      const attachment = draft.sending?.attachment;
+      const after = attachment?.afterParts ?? [];
+      return endDraftSend(draftKey, accepted
+        ? { parts: after, mark: attachment?.afterMark }
+        : { ...draft, parts: normalizeDraftParts([...draft.parts, ...after]),
+            ...(attachment?.afterMark ? {mark: attachment.afterMark} : {}), sending: null, ...change });
+    });
     setSendState(draftKey, state);
     if (accepted && getActiveCopySession() === copySession) signalSessionMessage(sessionId);
   };
@@ -230,6 +255,14 @@ function startSend(target: SessionSendTarget) {
     activity,
     accept: () => finish(true),
     keep: (change: Partial<ComposerDraft>, state?: SendState) => finish(false, change, state),
+    unknown() {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(deadline);
+      stop();
+      holdUnknownAttachmentSend(draftKey);
+      setSendState(draftKey, IDLE);
+    },
     reconcile(previousTurnId: string | null, refresh = false) {
       if (settled) return;
       // A fresh snapshot can show the accepted turn even if its delta was lost.
@@ -244,6 +277,31 @@ function startSend(target: SessionSendTarget) {
       if (!settled) deadline = window.setTimeout(() => finish(false, { notSent: true }), RECONCILE_MS);
     },
   };
+}
+
+export async function checkSessionAttachmentOutcome(target: SessionSendTarget) {
+  const result = await checkAttachmentSend(target.draftKey);
+  if (!result) return;
+  const { outcome } = result;
+  if (outcome.status === "pending" || outcome.status === "unknown") return;
+  let applied = false;
+  updateComposerDraft(target.draftKey, (draft) => {
+    const attachment = draft.sending?.attachment;
+    if (attachment?.attempt !== result.pending.attempt) return draft;
+    applied = true;
+    const after = attachment.afterParts ?? [];
+    return outcome.status === "accepted"
+      ? { parts: after, mark: attachment.afterMark }
+      : { ...draft, parts: normalizeDraftParts([...draft.parts, ...after]),
+          ...(attachment.afterMark ? {mark:attachment.afterMark} : {}), sending: null, notSent: true };
+  });
+  if (!applied) return;
+  if (outcome.status === "accepted" && getActiveCopySession() === target.copySession
+      && getSpaceSnapshot().activeRootPath === target.projectPath) signalSessionMessage(target.sessionId);
+  if (outcome.status === "not_sent") {
+    setSendState(target.draftKey, { ...IDLE, refusal: { code: null, message: attachmentRefusal(outcome.reason) } });
+    recheckAttachments();
+  }
 }
 
 function readSnapshot(activity: SessionActivity): Promise<AgentSessionSnapshotDto | null> {

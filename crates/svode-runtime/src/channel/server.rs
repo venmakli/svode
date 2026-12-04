@@ -411,6 +411,18 @@ impl Server<'_> {
                     }
                 };
                 if let Some(key) = key {
+                    // A session attachment attempt is the durable Send key,
+                    // not an independently replayable staging token.
+                    if group.capability == Capability::SessionAttachments
+                        && operation == "session_attachments_send"
+                        && params
+                            .get("attempt")
+                            .and_then(Value::as_str)
+                            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                            != Some(key.key)
+                    {
+                        return Err(RuntimeError::OperationKeyMismatch);
+                    }
                     (group.authorize_outcome)(resolved.clone()).await?;
                     let (params, digest) = outcomes::fingerprint(params).await?;
                     let work = Work::Operation {

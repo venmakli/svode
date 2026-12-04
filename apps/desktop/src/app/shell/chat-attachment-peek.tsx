@@ -27,6 +27,7 @@ import { usePeekNavigation } from "@/features/scope-surfaces";
 import type { HeldMedia, LocalMediaFile } from "@/features/media/app-shell";
 import { useSpace } from "@/features/space";
 import { openPath } from "@/platform/native/shell";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { PeekSheet } from "@/shared/ui/peek-sheet";
 import { chatAttachmentRoute, htmlRoute } from "./chat-attachment-route";
 import { CompactScopePeek } from "./compact-scope-peek";
@@ -89,11 +90,15 @@ export function ChatAttachmentPeekProvider({
   )?.path;
   const open = useCallback(
     async (attachment: ChatAttachment) => {
+      // Retained session sources get their own exact viewer in 3.9g.1;
+      // they can never be passed to the local shell as a path.
+      if (attachment.source === "retained") return;
       rememberSource();
-      const location = locateChatAttachment(attachment.path, [
-        ...rootSpaces,
-        ...spaces,
-      ]);
+      // A device draft file remains on this device even while the chosen
+      // artifact copy is remote. It is not an issued remote project path.
+      const location = attachment.source === "device" && isRemoteCopyKey(activeRootId)
+        ? null
+        : locateChatAttachment(attachment.path, [...rootSpaces, ...spaces]);
       const found = chatAttachmentRoute(attachment.path, location);
       const route =
         found.kind === "html"
