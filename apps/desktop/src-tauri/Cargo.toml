@@ -26,7 +26,7 @@ svode-mcp = { path = "../../../crates/svode-mcp" }
 svode-runtime = { path = "../../../crates/svode-runtime" }
 svode-speech = { path = "../../../crates/svode-speech", default-features = false }
 svode-tools = { path = "../../../crates/svode-tools" }
-tauri = { version = "2.12.5", features = ["protocol-asset"] }
+tauri = { version = "2.12.5" }
 tauri-plugin-shell = "2.6.0"
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-opener = "2.7.2"
