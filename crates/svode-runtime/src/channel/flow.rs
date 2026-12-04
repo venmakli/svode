@@ -78,6 +78,7 @@ struct ReceiveSlot {
     length: Option<u64>,
     state: Mutex<Receiving>,
     changed: Notify,
+    terminal: Notify,
 }
 
 struct Block {
@@ -254,6 +255,7 @@ impl Link {
             state: Mutex::default(),
             length,
             changed: Notify::new(),
+            terminal: Notify::new(),
         });
         slots.incoming.insert(stream_id, slot.clone());
         slots.last_received_id = stream_id;
@@ -358,6 +360,7 @@ impl Link {
                     return Err(ChannelError::InvalidFlow);
                 }
                 state.end = Some(reason);
+                slot.terminal.notify_waiters();
                 if state.stopped {
                     drop(state);
                     self.release(stream_id);
@@ -672,6 +675,31 @@ impl ByteStream {
         })
         .await
         .map_err(|_| ChannelError::Closed)?
+    }
+
+    /// Observe a failed terminal while a caller is processing an already
+    /// delivered block. Completion is not failure; buffered valid bytes may
+    /// still be written. This does not compete with the reader's notification.
+    pub fn failed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let slot = self.slot.clone();
+        let link = self.link.clone();
+        async move {
+            loop {
+                let notified = slot.terminal.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if slot
+                    .state
+                    .lock()
+                    .unwrap()
+                    .end
+                    .is_some_and(|end| end != StreamEnd::Complete)
+                {
+                    return;
+                }
+                tokio::select! { ()=link.until_closed()=>return, _=&mut notified=>{} }
+            }
+        }
     }
 
     /// Read and confirm delivery of the next block.

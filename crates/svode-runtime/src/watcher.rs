@@ -75,7 +75,7 @@ pub(crate) struct FileWatcher {
     handles: Arc<Mutex<HashMap<String, WatcherHandle>>>,
 }
 
-pub(crate) struct WatchLease {
+pub struct WatchLease {
     watcher: FileWatcher,
     space: String,
     generation: Arc<AtomicBool>,
@@ -105,6 +105,31 @@ impl Drop for WatchLease {
             handles.remove(&self.space);
         }
     }
+}
+
+/// A live web root holds the same Space observation as the tree, even if
+/// no tree consumer remains. No second path watcher for project roots.
+pub async fn lease_source_watch(
+    host: impl WatchHost,
+    project: PathBuf,
+    space: PathBuf,
+) -> Result<WatchLease, AppError> {
+    let executor = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let runtime = host.project_runtime();
+        let (current, _gate) = executor.block_on(runtime.observation_gate(&space));
+        if current.as_deref() != Some(project.as_path())
+            || !executor.block_on(runtime.serves_observed_space(&project, &space))
+        {
+            return Err(AppError::SpaceNotFound(user_facing_path(&space)));
+        }
+        runtime
+            .watchers()
+            .clone()
+            .watch(user_facing_path(&space), host, executor)
+    })
+    .await
+    .map_err(|error| AppError::General(error.to_string()))?
 }
 
 impl FileWatcher {
@@ -175,11 +200,14 @@ impl FileWatcher {
         let worker_stopped = stopped.clone();
         let sp = space.clone();
         let root_schema_present = has_direct_schema(&space_path);
+        // Retain the admitted directory spelling across its own deletion.
+        let canonical_space_root = space_path.canonicalize().map_err(AppError::from)?;
         std::thread::spawn(move || {
             debounce_loop(
                 event_rx,
                 &worker_stopped,
                 &sp,
+                &canonical_space_root,
                 &host,
                 &executor,
                 root_schema_present,
@@ -221,6 +249,7 @@ fn debounce_loop(
     event_rx: mpsc::Receiver<Event>,
     stopped: &AtomicBool,
     space: &str,
+    canonical_space_root: &Path,
     host: &impl WatchHost,
     executor: &tokio::runtime::Handle,
     mut root_schema_present: bool,
@@ -247,10 +276,11 @@ fn debounce_loop(
                 }
 
                 if !stopped.load(Ordering::Acquire) {
-                    process_events(
+                    process_events_at(
                         &events,
                         stopped,
                         space,
+                        canonical_space_root,
                         host,
                         executor,
                         &mut root_schema_present,
@@ -264,10 +294,35 @@ fn debounce_loop(
 }
 
 /// Process a batch of debounced events.
+#[cfg(test)]
 fn process_events(
     events: &[Event],
     stopped: &AtomicBool,
     space: &str,
+    host: &impl WatchHost,
+    executor: &tokio::runtime::Handle,
+    root_schema_present: &mut bool,
+    attachments_generation: &mut u64,
+) {
+    let canonical = Path::new(space)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(space));
+    process_events_at(
+        events,
+        stopped,
+        space,
+        &canonical,
+        host,
+        executor,
+        root_schema_present,
+        attachments_generation,
+    )
+}
+fn process_events_at(
+    events: &[Event],
+    stopped: &AtomicBool,
+    space: &str,
+    canonical_space_root: &Path,
     host: &impl WatchHost,
     executor: &tokio::runtime::Handle,
     root_schema_present: &mut bool,
@@ -283,6 +338,7 @@ fn process_events(
         process_published_events(
             events,
             space,
+            canonical_space_root,
             project.as_deref(),
             host,
             executor,
@@ -298,6 +354,7 @@ fn process_events(
 fn process_published_events(
     events: &[Event],
     space: &str,
+    admitted_canonical_root: &Path,
     observed_project: Option<&Path>,
     host: &impl WatchHost,
     executor: &tokio::runtime::Handle,
@@ -334,10 +391,7 @@ fn process_published_events(
     // Open static Apps and HTML Documents reload from their roots,
     // git-ignored files included, so their check comes before any tree
     // filtering.
-    let canonical_space_root = host
-        .has_byte_sources()
-        .then(|| std::fs::canonicalize(space_root).ok())
-        .flatten();
+    let canonical_space_root = host.has_byte_sources().then_some(admitted_canonical_root);
     let mut byte_sources = ByteSourceChanges::default();
     for event in events.iter().filter(|event| changes_files(event)) {
         for (path_index, path) in event.paths.iter().enumerate() {

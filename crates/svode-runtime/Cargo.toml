@@ -6,6 +6,7 @@ description = "Operation registry and client contract for Svode runtimes."
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 indexmap = { version = "2.13", features = ["serde"] }
 jsonc-parser = { version = "0.34", features = ["serde"] }

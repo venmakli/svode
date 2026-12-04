@@ -27,6 +27,10 @@ pub enum StreamQuery {
         offset: u64,
         length: u64,
     },
+    WebResource {
+        object: String,
+        ticket: String,
+    },
     Positioned {
         object: String,
         after: Option<u64>,

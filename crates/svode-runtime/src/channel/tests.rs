@@ -911,7 +911,9 @@ impl ChannelStreamProvider for Fixture {
                         Ok(source)
                     }
                 }
-                StreamQuery::ByteRange { .. } => Err(RuntimeError::AddressDenied),
+                StreamQuery::ByteRange { .. } | StreamQuery::WebResource { .. } => {
+                    Err(RuntimeError::AddressDenied)
+                }
                 StreamQuery::Positioned { object, after } => match object.as_str() {
                     "activity" => {
                         let done = self.finished_file.clone();

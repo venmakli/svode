@@ -172,6 +172,10 @@ impl ChannelClient {
         self.link.is_closed()
     }
 
+    pub async fn closed(&self) {
+        self.link.until_closed().await;
+    }
+
     pub fn disconnect(&self) {
         self.link.close();
     }
@@ -432,6 +436,21 @@ impl ChannelClient {
                 offset,
                 length,
             },
+        )
+        .await
+    }
+
+    /// Consume one prepared exact resource of an issued web root.
+    pub async fn open_web_resource(
+        &self,
+        address: RequestAddress,
+        object: String,
+        ticket: String,
+    ) -> Result<ByteStream, ChannelError> {
+        self.open_stream(
+            address,
+            Capability::ContentSource,
+            StreamQuery::WebResource { object, ticket },
         )
         .await
     }

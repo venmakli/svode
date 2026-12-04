@@ -20,6 +20,7 @@ import * as m from "@/paraglide/messages.js";
 export function ReadyAppViewport({
   session,
   sourceRevision = 0,
+  onReloadStatic,
   onRestart,
   onStop,
   onRerunSetup,
@@ -31,6 +32,7 @@ export function ReadyAppViewport({
   // Changed files of a static App recreate the iframe like Reload, without
   // covering it with the loading state.
   sourceRevision?: number;
+  onReloadStatic?: () => void;
   onRestart(): void;
   onStop(): void;
   onRerunSetup(): void;
@@ -51,6 +53,10 @@ export function ReadyAppViewport({
         title={m.app_viewport_error_title()}
         description={m.app_viewport_error_description()}
         onRetry={() => {
+          if (session.runtimeType === "static" && onReloadStatic) {
+            onReloadStatic();
+            return;
+          }
           setFrameState("loading");
           setFrameKey((key) => key + 1);
         }}
@@ -147,6 +153,10 @@ export function ReadyAppViewport({
                 variant="secondary"
                 aria-label={m.app_reload()}
                 onClick={() => {
+                  if (session.runtimeType === "static" && onReloadStatic) {
+                    onReloadStatic();
+                    return;
+                  }
                   setFrameState("loading");
                   setFrameKey((key) => key + 1);
                 }}

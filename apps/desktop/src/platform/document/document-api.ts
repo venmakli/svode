@@ -5,7 +5,17 @@ import {
   type ContentSourceHandle,
 } from "@/platform/content-source/content-source-api";
 import { invokeCommand } from "@/platform/native/invoke";
-import { listen, type UnlistenFn } from "@/platform/native/events";
+import { type UnlistenFn } from "@/platform/native/events";
+import { invokeRuntime } from "@/platform/runtime/client";
+import {
+  openWebViewport,
+  revokeWebViewport,
+  setWebViewportTheme,
+  listenWebSourceChanged,
+  type WebSource,
+  type WebViewport,
+  type WebTheme,
+} from "@/platform/content-source/web-source-api";
 import type { ExternalAppDto } from "@/platform/project-openers";
 
 export type DocumentFormatDto =
@@ -81,26 +91,9 @@ export function revealDocumentExternal(
   return invokeCommand("document_reveal_external", { ...input });
 }
 
-export type HtmlThemeDto = "light" | "dark";
-
-/** A file inside a Space of the project, or a local file outside it. */
-export type HtmlDocumentSourceDto =
-  | {
-      kind: "space";
-      projectPath: string;
-      spaceId: string | null;
-      targetPath: string;
-    }
-  | { kind: "local"; path: string };
-
-export interface HtmlDocumentServingDto {
-  capabilityToken: string;
-  /** The entry file on the loopback origin of this serving. */
-  viewportUrl: string;
-  sizeBytes: number;
-  /** RFC 3339 UTC modification time of the file. */
-  modifiedAt: string;
-}
+export type HtmlThemeDto = WebTheme;
+export type HtmlDocumentSourceDto = WebSource;
+export type HtmlDocumentServingDto = WebViewport;
 
 /** Why an HTML Document is not served. */
 export type HtmlDocumentFailureKindDto =
@@ -109,7 +102,9 @@ export type HtmlDocumentFailureKindDto =
   | "unsupported_format"
   | "path_unresolved"
   | "source_inaccessible"
-  | "resource_limit";
+  | "resource_limit"
+  | "capability_unavailable"
+  | "runtime_unavailable";
 
 export interface HtmlDocumentFailureDto {
   kind: HtmlDocumentFailureKindDto;
@@ -123,10 +118,7 @@ export function serveHtmlDocument(
   source: HtmlDocumentSourceDto,
   theme: HtmlThemeDto,
 ): Promise<HtmlDocumentServingDto> {
-  return invokeCommand<HtmlDocumentServingDto>("html_document_serve", {
-    source,
-    theme,
-  });
+  return openWebViewport(source, theme);
 }
 
 /** The theme the next load of the entry file gets. */
@@ -134,31 +126,26 @@ export function setHtmlDocumentTheme(
   capabilityToken: string,
   theme: HtmlThemeDto,
 ): Promise<void> {
-  return invokeCommand("html_document_set_theme", { capabilityToken, theme });
+  return setWebViewportTheme(capabilityToken, theme);
 }
 
 export function revokeHtmlDocument(capabilityToken: string): Promise<void> {
-  return invokeCommand("html_document_revoke", { capabilityToken });
+  return revokeWebViewport(capabilityToken);
 }
 
 /** A file of the served root behind `capabilityToken` changed. */
 export function listenHtmlDocumentChanges(
   capabilityToken: string,
-  onChange: () => void,
+  onChange: (invalid: boolean) => void,
 ): Promise<UnlistenFn> {
-  return listen<{ capabilityToken: string }>(
-    "document:html-source-changed",
-    (event) => {
-      if (event.payload.capabilityToken === capabilityToken) onChange();
-    },
-  );
+  return listenWebSourceChanged(capabilityToken, onChange);
 }
 
 /** The App directory, relative to its Space, whose files include the HTML file; null outside Apps. */
 export function findHtmlDocumentApp(
   input: DocumentSourceInputDto,
 ): Promise<string | null> {
-  return invokeCommand<string | null>("html_document_app_directory", {
+  return invokeRuntime<string | null>("content_source_html_app_directory", {
     ...input,
   });
 }

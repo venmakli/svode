@@ -43,6 +43,7 @@ pub trait ProjectHost {
     fn space_unready(&self, key: IndexKey) -> impl Future<Output = ()> + Send;
     fn publish(&self, signal: ProjectSignal);
     fn commit_creations(&self, project: &Path);
+    fn retire_web_sources(&self, _project: &Path) {}
     fn admit_index_work(
         &self,
         _project: &Path,
@@ -379,6 +380,7 @@ impl ProjectRuntime {
         if !should_close() {
             return;
         }
+        host.retire_web_sources(project);
         if stop_apps {
             self.apps.stop_project(project);
         }

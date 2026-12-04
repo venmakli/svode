@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import * as m from "@/paraglide/messages.js";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 import type { ExternalOpenBinding } from "@/features/external-open";
 
 import {
@@ -46,11 +48,20 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
   const theme = useEffectiveTheme();
   const themeRef = useRef(theme);
   const tokenRef = useRef<string | null>(null);
+  const generationRef = useRef(0);
   const [state, setState] = useState<HtmlDocumentState>({ phase: "serving" });
+  const [requestKey, setRequestKey] = useState(0);
+  const [connectionLost, setConnectionLost] = useState(false);
   const [source, setSource] = useState<DocumentSourceDescriptor | null>(null);
   const [externalOpenError, setExternalOpenError] = useState<string | null>(
     null,
   );
+
+  const retire = useCallback(() => {
+    generationRef.current += 1;
+    tokenRef.current = null;
+    setSource(null);
+  }, []);
 
   useEffect(
     () => () => {
@@ -60,35 +71,51 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
   );
 
   useEffect(() => {
+    if (connectionLost) return;
     let cancelled = false;
+    const generation = ++generationRef.current;
+    const current = () => !cancelled && generationRef.current === generation;
+    let inspectionRevision = 0;
+    let issuedToken: string | null = null;
     let unlisten: (() => void) | null = null;
 
     const fail = (error: unknown) => {
-      if (cancelled) return;
+      if (!current()) return;
       setSource(null);
       setState({ phase: "failed", failure: failureOf(error) });
     };
     // The facts of the file, for ⓘ and the source; a missing or refused
     // file replaces the page.
     const inspect = async () => {
-      const descriptor = await loadDocumentDescriptor(stableTarget);
-      if (!cancelled) setSource(descriptor);
-      else void releaseDocumentSource(descriptor);
+      const ticket = ++inspectionRevision;
+      try {
+        const descriptor = await loadDocumentDescriptor(stableTarget);
+        if (current() && ticket === inspectionRevision) {
+          setSource(descriptor);
+          return true;
+        }
+        void releaseDocumentSource(descriptor);
+        return false;
+      } catch (error) {
+        if (current() && ticket === inspectionRevision) throw error;
+        return false;
+      }
     };
 
     void (async () => {
       try {
         const servedTheme = themeRef.current;
         const serving = await serveDocumentPage(stableTarget, servedTheme);
-        if (cancelled) {
+        if (!current()) {
           revokeDocumentPage(serving.capabilityToken);
           return;
         }
+        issuedToken = serving.capabilityToken;
         tokenRef.current = serving.capabilityToken;
         if (themeRef.current !== servedTheme) {
           await setDocumentPageTheme(serving.capabilityToken, themeRef.current);
           // The cleanup revoked this serving meanwhile.
-          if (cancelled) return;
+          if (!current()) return;
         }
         setState({
           phase: "ready",
@@ -97,9 +124,16 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
         });
         const stop = await subscribeDocumentPageChanges(
           serving.capabilityToken,
-          () => {
-            void inspect().then(() => {
-              if (cancelled) return;
+          (invalid) => {
+            if (!current()) return;
+            if (invalid) {
+              retire();
+              setState({ phase: "serving" });
+              setRequestKey((key) => key + 1);
+              return;
+            }
+            void inspect().then((inspected) => {
+              if (!current() || !inspected) return;
               // A file that is back shows its page again.
               setState((current) =>
                 current.phase === "ready"
@@ -113,9 +147,11 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
             }, fail);
           },
         );
-        if (cancelled) stop();
-        else unlisten = stop;
-        await inspect();
+        if (!current()) stop();
+        else {
+          unlisten = stop;
+          await inspect();
+        }
       } catch (error) {
         fail(error);
       }
@@ -124,11 +160,63 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
     return () => {
       cancelled = true;
       unlisten?.();
-      const token = tokenRef.current;
-      tokenRef.current = null;
-      if (token) revokeDocumentPage(token);
+      if (tokenRef.current === issuedToken) tokenRef.current = null;
+      if (issuedToken) revokeDocumentPage(issuedToken);
     };
-  }, [stableTarget]);
+  }, [stableTarget, requestKey, connectionLost, retire]);
+
+  const projectPath =
+    stableTarget.kind === "local"
+      ? stableTarget.sourceScope?.projectPath
+      : stableTarget.projectPath;
+  useEffect(() => {
+    if (!projectPath) return;
+    let closed = false;
+    let unlisten: (() => void) | undefined;
+    void listenScopedSignal(
+      { kind: "project", project: projectPath },
+      (signal) => {
+        if (closed) return;
+        if (
+          signal.name === "runtime:refresh" &&
+          signal.payload.projectPath === projectPath
+        ) {
+          retire();
+          setConnectionLost(false);
+          setState({ phase: "serving" });
+          setRequestKey((key) => key + 1);
+        }
+        if (
+          signal.name === "runtime:connection" &&
+          signal.payload.projectPath === projectPath
+        ) {
+          if (
+            ["connected", "restarted"].includes(signal.payload.status.phase)
+          ) {
+            setConnectionLost(false);
+            return;
+          }
+          setConnectionLost(true);
+          retire();
+          setState({
+            phase: "failed",
+            failure: {
+              kind: "refused",
+              reason: "runtime_unavailable",
+              detail: m.page_save_reason_disconnected(),
+            },
+          });
+        }
+      },
+    ).then((stop) => {
+      if (closed) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      closed = true;
+      unlisten?.();
+    };
+  }, [projectPath, retire]);
 
   // The theme comes into the page on its next load.
   useEffect(() => {
@@ -152,12 +240,10 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
   }, [theme]);
 
   const reload = useCallback(() => {
-    setState((current) =>
-      current.phase === "ready"
-        ? { ...current, revision: current.revision + 1 }
-        : current,
-    );
-  }, []);
+    retire();
+    setState({ phase: "serving" });
+    setRequestKey((key) => key + 1);
+  }, [retire]);
 
   const externalOpen = useMemo<ExternalOpenBinding>(
     () => ({

@@ -105,6 +105,13 @@ impl SignalSubscriber {
         }
     }
 
+    /// Send capability-private change evidence to its issuing connection only.
+    pub fn send_owned(&self, signal: &Signal) {
+        if self.interested(signal.target()) {
+            (self.send)(signal);
+        }
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }

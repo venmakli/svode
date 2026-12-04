@@ -27,7 +27,7 @@ export function AppSurface({
     owner,
     variablesOpen,
   );
-  const sourceRevision = useAppSourceReload(session);
+  const sourceRevision = useAppSourceReload(session, retry);
 
   return (
     <AppViewport
@@ -184,6 +184,7 @@ export function AppViewport({
       key={session.viewportUrl}
       session={session}
       sourceRevision={sourceRevision}
+      onReloadStatic={onRetry}
       onRestart={onRestart}
       onStop={onStop}
       onRerunSetup={onRerunSetup}

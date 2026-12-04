@@ -5,13 +5,21 @@ import {
   type FileEventDto,
 } from "@/platform/filesystem/file-events-api";
 import { invokeCommand } from "@/platform/native/invoke";
-import { listen } from "@/platform/native/events";
+import {
+  openWebViewport,
+  revokeWebViewport,
+  listenWebSourceChanged,
+} from "@/platform/content-source/web-source-api";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   listenRuntimeSpaceRefresh,
   listenScopedSignal,
 } from "@/platform/runtime/signals";
-import { invokeRuntime } from "@/platform/runtime/client";
+import {
+  invokeRuntime,
+  RemoteRuntimeActionError,
+  RuntimeCapabilityUnavailableError,
+} from "@/platform/runtime/client";
 export { listenAppVariablesChanged } from "@/platform/settings/app-variables-api";
 import type {
   VariableOwnerDto,
@@ -69,6 +77,7 @@ export type AppManifestInspectionDto =
       status: "metadata";
       ownerDirectory: string;
       runtimeType: AppRuntimeTypeDto;
+      refreshError?: string;
     }
   | {
       status: "invalid";
@@ -130,15 +139,64 @@ function backendOwner(owner: AppOwnerDto) {
   };
 }
 
-export function inspectAppManifest(
+export async function inspectAppManifest(
   owner: AppOwnerDto,
 ): Promise<AppManifestInspectionDto> {
-  return invokeRuntime<AppManifestInspectionDto>(
-    isRemoteCopyKey(owner.projectPath)
-      ? "app_manifest_metadata"
-      : "app_manifest_inspect",
+  if (!isRemoteCopyKey(owner.projectPath))
+    return invokeRuntime<AppManifestInspectionDto>(
+      "app_manifest_inspect",
+      backendOwner(owner),
+    );
+  const metadata = await invokeRuntime<AppManifestInspectionDto>(
+    "app_manifest_metadata",
     backendOwner(owner),
   );
+  if (metadata.status !== "metadata" || metadata.runtimeType !== "static")
+    return metadata;
+  try {
+    const viewport = await openWebViewport(
+      {
+        kind: "project",
+        profile: "static_app",
+        projectPath: owner.projectPath,
+        spaceId: backendSpaceId(owner),
+        targetPath: owner.ownerPath,
+      },
+      "light",
+    );
+    return {
+      status: "ready",
+      runtimeType: "static",
+      ownerDirectory: metadata.ownerDirectory,
+      viewportUrl: viewport.viewportUrl,
+      capabilityToken: viewport.capabilityToken,
+    };
+  } catch (error) {
+    if (
+      error instanceof RemoteRuntimeActionError ||
+      error instanceof RuntimeCapabilityUnavailableError
+    )
+      return { ...metadata, refreshError: error.message };
+    const kind =
+      typeof error === "object" && error !== null && "kind" in error
+        ? error.kind
+        : null;
+    if (
+      typeof kind === "string" &&
+      [
+        "static_public_root_unavailable",
+        "static_entry_unavailable",
+        "static_manifest_unavailable",
+      ].includes(kind)
+    )
+      return {
+        status: "unavailable",
+        runtimeType: "static",
+        ownerDirectory: metadata.ownerDirectory,
+        reason: kind,
+      };
+    throw error;
+  }
 }
 
 export function controlAppProcess(
@@ -152,7 +210,7 @@ export function controlAppProcess(
 }
 
 export function revokeAppSource(capabilityToken: string): Promise<void> {
-  return invokeCommand("app_source_revoke", { capabilityToken });
+  return revokeWebViewport(capabilityToken);
 }
 
 export function openAppOwnerDirectory(owner: AppOwnerDto): Promise<void> {
@@ -188,11 +246,9 @@ export function listenAppManifestChanges(
 // A file of the static App source behind `capabilityToken` changed.
 export function listenAppSourceChanges(
   capabilityToken: string,
-  onChange: () => void,
+  onChange: (invalid: boolean) => void,
 ): Promise<() => void> {
-  return listen<{ capabilityToken: string }>("app:source-changed", (event) => {
-    if (event.payload.capabilityToken === capabilityToken) onChange();
-  });
+  return listenWebSourceChanged(capabilityToken, onChange);
 }
 
 // A process change made outside this surface, such as by an agent through MCP.

@@ -13,7 +13,7 @@ use super::super::items::modified_at;
 use super::super::model::MarkdownPreview;
 use super::DEFAULT_PREVIEW_BYTES;
 use super::io::{inspect, path_string};
-use crate::attachments::format::{AttachmentAvailability, classify_binary_extension};
+use crate::attachments::format::{AttachmentAvailability, classify_attachment_file};
 use crate::page::identity::ArtifactKind;
 
 const MAX_BRANCH_ENTRIES: usize = 512;
@@ -174,6 +174,8 @@ pub fn resolve_skill_file(
     let canonical = candidate.canonicalize().ok();
     let resolved = canonical.filter(|canonical| {
         parent.canonicalize().ok().as_deref() == Some(parent)
+            && fs::symlink_metadata(&candidate)
+                .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
             && canonical.starts_with(&root)
             && canonical.is_file()
             && file_kind(&name).is_some_and(|(found, _, _)| found == kind)
@@ -271,7 +273,7 @@ fn file_kind(name: &str) -> Option<(SkillFileKind, String, AttachmentAvailabilit
             AttachmentAvailability::Available,
         ));
     }
-    let (kind, availability) = classify_binary_extension(&format)?;
+    let (kind, availability) = classify_attachment_file(Path::new(name), false)?;
     let kind = if kind == ArtifactKind::Document {
         SkillFileKind::Document
     } else {
@@ -393,6 +395,34 @@ mod tests {
             ]
         );
         assert_eq!(references.files[1].size_bytes, None);
+    }
+
+    #[test]
+    fn html_is_a_listed_document_with_the_same_skill_boundary() {
+        let (_temp, root) = skill();
+        let file = root.join("references/report.HTM");
+        fs::write(&file, "<p>report").unwrap();
+        let branch = list_skill_files(&root, "references").unwrap();
+        let html = branch
+            .files
+            .iter()
+            .find(|file| file.path == "references/report.HTM")
+            .unwrap();
+        assert_eq!(html.kind, SkillFileKind::Document);
+        assert_eq!(html.format, "htm");
+        assert_eq!(html.availability, AttachmentAvailability::Limited);
+        assert_eq!(
+            resolve_skill_file(&root, "references/report.HTM", SkillFileKind::Document).unwrap(),
+            file
+        );
+        assert!(resolve_skill_file(&root, "references/report.HTM", SkillFileKind::Media).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, root.join("references/alias.htm")).unwrap();
+            assert!(
+                resolve_skill_file(&root, "references/alias.htm", SkillFileKind::Document).is_err()
+            );
+        }
     }
 
     #[test]

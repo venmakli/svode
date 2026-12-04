@@ -466,6 +466,8 @@ struct ContentBinding {
     length: u64,
     mime: String,
     playback: bool,
+    web: bool,
+    revision: watch::Sender<u64>,
     retired: watch::Sender<bool>,
 }
 
@@ -484,6 +486,7 @@ pub(crate) struct RemoteProject {
     reconnect_wake: tokio::sync::Notify,
     content_sources: Mutex<HashMap<String, ContentBinding>>,
     playback_reads: Arc<tokio::sync::Semaphore>,
+    web_reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl RemoteProject {
@@ -513,6 +516,7 @@ impl RemoteProject {
             reconnect_wake: tokio::sync::Notify::new(),
             content_sources: Mutex::default(),
             playback_reads: Arc::new(tokio::sync::Semaphore::new(1)),
+            web_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -534,6 +538,7 @@ impl RemoteProject {
             reconnect_wake: tokio::sync::Notify::new(),
             content_sources: Mutex::default(),
             playback_reads: Arc::new(tokio::sync::Semaphore::new(1)),
+            web_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -625,6 +630,9 @@ impl RemoteProject {
             .get(token)
             .cloned()
             .ok_or(RuntimeError::AddressDenied)?;
+        if binding.web {
+            return Err(RuntimeError::AddressDenied);
+        }
         self.require_client(&*self.state.lock().await, &binding.client)?;
         let mut retired = binding.retired.subscribe();
         let read = async {
@@ -718,6 +726,180 @@ impl RemoteProject {
         self.ensure_content_binding_current(token, &binding.client)
             .await?;
         result
+    }
+
+    pub(crate) async fn validate_web_content(&self, token: &str) -> Result<(), RuntimeError> {
+        let binding = self
+            .content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|b| b.web)
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        let verified = async {
+            self.ensure_content_binding_current(token, &binding.client)
+                .await?;
+            binding
+                .client
+                .call(
+                    self.project_target(),
+                    "content_source_validate",
+                    serde_json::Map::from_iter([("capabilityToken".into(), json!(token))]),
+                )
+                .await
+                .map_err(channel_error)?;
+            self.ensure_content_binding_current(token, &binding.client)
+                .await
+        }
+        .await;
+        if verified.is_err() {
+            self.release_content_token(token);
+        }
+        verified
+    }
+
+    pub(crate) fn web_lifetime(
+        &self,
+        token: &str,
+    ) -> Result<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>, RuntimeError> {
+        let binding = self
+            .content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|b| b.web)
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        let mut retired = binding.retired.subscribe();
+        Ok(Box::pin(async move {
+            tokio::select! {
+                _ = retired.wait_for(|value| *value) => {},
+                () = binding.client.closed() => {},
+            }
+        }))
+    }
+
+    pub(crate) fn receive_web_signal(
+        &self,
+        token: &str,
+        client: &ChannelClient,
+        invalid: bool,
+    ) -> bool {
+        let mut sources = self.content_sources.lock().unwrap();
+        let Some(binding) = sources.get(token).filter(|b| {
+            b.web && std::ptr::eq(Arc::as_ptr(&b.client), client) && !*b.retired.borrow()
+        }) else {
+            return false;
+        };
+        binding.revision.send_modify(|revision| *revision += 1);
+        if invalid {
+            if let Some(binding) = sources.remove(token) {
+                self.revoke_released_content(token.to_owned(), binding);
+            }
+        }
+        true
+    }
+    pub(crate) fn release_web_content(&self) {
+        let retired = {
+            let mut all = self.content_sources.lock().unwrap();
+            let ids = all
+                .iter()
+                .filter(|(_, b)| b.web)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            ids.into_iter()
+                .filter_map(|id| all.remove(&id).map(|b| (id, b)))
+                .collect::<Vec<_>>()
+        };
+        for (token, binding) in retired {
+            self.revoke_released_content(token, binding);
+        }
+    }
+
+    pub(crate) async fn web_resource(
+        &self,
+        token: &str,
+        relative: &str,
+        theme: svode_runtime::content_source::web::Theme,
+        head: bool,
+    ) -> Result<
+        (
+            svode_runtime::content_source::web::WebResourceDescriptor,
+            Option<(
+                svode_runtime::channel::ByteStream,
+                tokio::sync::OwnedSemaphorePermit,
+                std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+            )>,
+        ),
+        RuntimeError,
+    > {
+        let binding = self
+            .content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|b| b.web)
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        // Requests from parallel browser resource fetches wait locally; the
+        // host gets at most one active web transfer per connection.
+        let permit = self
+            .web_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        self.ensure_content_binding_current(token, &binding.client)
+            .await?;
+        let mut revision = binding.revision.subscribe();
+        let current_revision = *revision.borrow_and_update();
+        let client = &binding.client;
+        let value = client
+            .call(
+                self.project_target(),
+                "content_source_web_resource",
+                serde_json::Map::from_iter([
+                    ("capabilityToken".into(), json!(token)),
+                    ("relative".into(), json!(relative)),
+                    ("theme".into(), json!(theme)),
+                    ("head".into(), json!(head)),
+                ]),
+            )
+            .await
+            .map_err(channel_error)?;
+        self.ensure_content_binding_current(token, client).await?;
+        let facts: svode_runtime::content_source::web::WebResourceDescriptor =
+            serde_json::from_value(value).map_err(|_| RuntimeError::AddressDenied)?;
+        if !svode_runtime::content_source::web::allowed_web_mime(&facts.mime) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        if *revision.borrow() != current_revision {
+            return Err(RuntimeError::AddressDenied);
+        }
+        if head {
+            if facts.ticket.is_some() {
+                return Err(RuntimeError::AddressDenied);
+            }
+            return Ok((facts, None));
+        }
+        let ticket = facts.ticket.as_ref().ok_or(RuntimeError::AddressDenied)?;
+        let stream = client
+            .open_web_resource(self.project_target(), token.into(), ticket.clone())
+            .await
+            .map_err(channel_error)?;
+        self.ensure_content_binding_current(token, client).await?;
+        if *revision.borrow() != current_revision || stream.length() != Some(facts.length) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let failed = stream.failed();
+        let cancelled = Box::pin(async move {
+            tokio::select! {
+                _=revision.wait_for(|value|*value!=current_revision)=>{},
+                ()=failed=>{},
+            }
+        });
+        Ok((facts, Some((stream, permit, cancelled))))
     }
 
     pub(super) fn close(self: &Arc<Self>) {

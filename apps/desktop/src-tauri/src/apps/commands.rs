@@ -1,18 +1,17 @@
-use std::fs;
 use std::path::Path;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
-use super::AppSourceState;
 use super::launch::resolve_runtime_environment;
+use super::{AppSourceState, SourceOwner};
 use crate::AppError;
 use crate::project_runtime::ProjectRuntimeState;
 use crate::runtime::LocalRuntime;
 use crate::space::app_variables::publish_variables_changed;
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::{
-    APP_MANIFEST_NAME, AppManifestDiagnostic, AppProcessRuntime, AppRuntimeType, ValidatedRuntime,
+    AppManifestDiagnostic, AppProcessRuntime, AppRuntimeType, ValidatedRuntime,
     read_and_validate_manifest, resolve_app_owner,
 };
 use svode_core::system_path;
@@ -26,6 +25,10 @@ use svode_runtime::apps::launch::{
 use svode_runtime::apps::process::{AppProcessAdmission, AppProcessSnapshot, AppProcessState};
 use svode_runtime::apps::{
     AppManifestInspection, AppOperations, AppProcessDetails, AppProcessLogs,
+};
+use svode_runtime::content_source::{
+    ContentSourceOperations,
+    web::{Theme, WebSourceKind},
 };
 use svode_runtime::variables::catalog::{AppEnvironment, clear_owner_usage};
 #[cfg(test)]
@@ -136,72 +139,70 @@ impl AppOperations for LocalRuntime<'_> {
                     LaunchRequest::InspectOrLaunch,
                 )
             }
-            ValidatedRuntime::Static { public_root, entry } => {
+            ValidatedRuntime::Static { .. } => {
                 process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
                 clear_variable_usage(app, &settings_state, &owner.owner_path).await;
-                let declared_root = owner.owner_path.join(&public_root);
-                let root_metadata = fs::symlink_metadata(&declared_root);
-                if !matches!(root_metadata, Ok(ref metadata) if metadata.is_dir() && !metadata.file_type().is_symlink())
-                {
-                    return Ok(AppManifestInspection::Unavailable {
-                        owner_directory,
-                        runtime_type: AppRuntimeType::Static,
-                        reason: "static_public_root_unavailable",
-                        browser_url: None,
-                        process: None,
-                        missing_variables: Vec::new(),
-                        variables_problem: None,
-                    });
-                }
-                let canonical_root = fs::canonicalize(&declared_root)?;
-                if !canonical_root.starts_with(&owner.owner_path) {
-                    return Ok(AppManifestInspection::Invalid {
-                        owner_directory,
-                        diagnostics: vec![AppManifestDiagnostic {
-                            code: "path_escape",
-                            path: "runtime.publicRoot".to_string(),
-                            message: "publicRoot escapes the App owner directory".to_string(),
-                        }],
-                    });
-                }
-                let declared_entry = canonical_root.join(&entry);
-                let entry_metadata = fs::symlink_metadata(&declared_entry);
-                if !matches!(entry_metadata, Ok(ref metadata) if metadata.is_file() && !metadata.file_type().is_symlink())
-                {
-                    return Ok(AppManifestInspection::Unavailable {
-                        owner_directory,
-                        runtime_type: AppRuntimeType::Static,
-                        reason: "static_entry_unavailable",
-                        browser_url: None,
-                        process: None,
-                        missing_variables: Vec::new(),
-                        variables_problem: None,
-                    });
-                }
-                let canonical_entry = fs::canonicalize(&declared_entry)?;
-                if !canonical_entry.starts_with(&canonical_root) {
-                    return Ok(AppManifestInspection::Invalid {
-                        owner_directory,
-                        diagnostics: vec![AppManifestDiagnostic {
-                            code: "path_escape",
-                            path: "runtime.entry".to_string(),
-                            message: "entry escapes runtime.publicRoot".to_string(),
-                        }],
-                    });
-                }
-                let (token, viewport_url) = source_state
-                    .issue(
-                        canonical_root,
-                        owner.owner_path.join(APP_MANIFEST_NAME),
-                        &entry,
-                        self.webview_label,
+                let source = match self
+                    .content_source_web_issue(
+                        project_path,
+                        space_id,
+                        owner_path,
+                        WebSourceKind::StaticApp,
+                        None,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(source) => source,
+                    Err(svode_runtime::RuntimeError::Operation { evidence, .. }) => {
+                        let reason = match evidence["kind"].as_str() {
+                            Some("static_public_root_unavailable") => {
+                                "static_public_root_unavailable"
+                            }
+                            Some("static_entry_unavailable") => "static_entry_unavailable",
+                            Some("path_unresolved") => {
+                                return Ok(AppManifestInspection::Invalid {
+                                    owner_directory,
+                                    diagnostics: vec![AppManifestDiagnostic {
+                                        code: "path_escape",
+                                        path: "runtime.publicRoot".into(),
+                                        message: "static source escapes its owner".into(),
+                                    }],
+                                });
+                            }
+                            _ => "static_entry_unavailable",
+                        };
+                        return Ok(AppManifestInspection::Unavailable {
+                            owner_directory,
+                            runtime_type: AppRuntimeType::Static,
+                            reason,
+                            browser_url: None,
+                            process: None,
+                            missing_variables: Vec::new(),
+                            variables_problem: None,
+                        });
+                    }
+                    Err(error) => return Err(AppError::General(format!("{error:?}"))),
+                };
+                let bridge = source_state
+                    .issue(
+                        source,
+                        SourceOwner::embedded(
+                            app,
+                            self.window_label,
+                            self.webview_label,
+                            self.source_epoch,
+                            Some(owner.project_path),
+                            Some(self.host.clone()),
+                        ),
+                        Theme::Light,
+                    )
+                    .await
+                    .map_err(|e| AppError::General(format!("{e:?}")))?;
                 Ok(AppManifestInspection::Ready {
                     owner_directory,
                     runtime_type: AppRuntimeType::Static,
-                    viewport_url,
-                    capability_token: Some(token),
+                    viewport_url: bridge.viewport_url,
+                    capability_token: Some(bridge.capability_token),
                     process: None,
                 })
             }
@@ -386,11 +387,6 @@ async fn clear_variable_usage(
 }
 
 #[tauri::command]
-pub(crate) fn app_source_revoke(state: State<'_, AppSourceState>, capability_token: String) {
-    state.revoke(&capability_token);
-}
-
-#[tauri::command]
 pub(crate) fn app_open_owner_directory(
     app: AppHandle,
     project_path: String,
@@ -403,7 +399,7 @@ pub(crate) fn app_open_owner_directory(
             system_path::user_facing_path(&owner.owner_path),
             None::<&str>,
         )
-        .map_err(|error| AppError::General(error.to_string()))
+        .map_err(|error| AppError::General(format!("{error:?}")))
 }
 
 #[tauri::command]
@@ -415,7 +411,7 @@ pub(crate) fn app_open_browser(app: AppHandle, url: String) -> Result<(), AppErr
     }
     app.opener()
         .open_url(url, None::<&str>)
-        .map_err(|error| AppError::General(error.to_string()))
+        .map_err(|error| AppError::General(format!("{error:?}")))
 }
 
 #[cfg(test)]

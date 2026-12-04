@@ -24,6 +24,14 @@ export function mockNativeIpc(
         | { type: "send_chat_attachments"; projectPath: string; attempt: string; intent: unknown }
         | { type: "cancel_chat_attachments"; projectPath: string; attempt: string }
         | { type: "check_chat_attachments"; projectPath: string; attempt: string }
+        | { type: "open_web_viewport"; source: unknown; theme: unknown }
+        | {
+            type: "set_web_viewport_theme";
+            capabilityToken: string;
+            theme: unknown;
+          }
+        | { type: "revoke_web_viewport"; capabilityToken: string }
+        | { type: "validate_web_viewport"; capabilityToken: string }
         | { type: "connect_signals" }
         | { type: "set_signal_interest" };
       channel?: { onmessage: (signal: RuntimeSignal) => void };
@@ -34,6 +42,15 @@ export function mockNativeIpc(
       return 1;
     }
     if (input.request.type === "set_signal_interest") return null;
+    if (
+      input.request.type === "open_web_viewport" ||
+      input.request.type === "set_web_viewport_theme" ||
+      input.request.type === "revoke_web_viewport" ||
+      input.request.type === "validate_web_viewport"
+    ) {
+      const { type, ...params } = input.request;
+      return handler(type, params);
+    }
     if (input.request.type === "managed_attachment_import")
       return handler(input.request.type, input.request.params);
     if (input.request.type === "check_attachment_import")

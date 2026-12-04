@@ -7,7 +7,10 @@ export const APP_SOURCE_RELOAD_DELAY_MS = 300;
 
 // Counts settled changes of the files an open static App serves; each new
 // value is one reload of its viewport.
-export function useAppSourceReload(session: AppSession): number {
+export function useAppSourceReload(
+  session: AppSession,
+  onInvalid: () => void,
+): number {
   const capabilityToken =
     session.status === "ready" && session.runtimeType === "static"
       ? session.capabilityToken
@@ -19,22 +22,31 @@ export function useAppSourceReload(session: AppSession): number {
     let disposed = false;
     let timer: number | undefined;
     let unlisten: (() => void) | undefined;
-    void listenAppSourceChanges(capabilityToken, () => {
+    void listenAppSourceChanges(capabilityToken, (invalid) => {
+      if (disposed) return;
+      if (invalid) {
+        onInvalid();
+        return;
+      }
       window.clearTimeout(timer);
-      timer = window.setTimeout(
-        () => setRevision((value) => value + 1),
-        APP_SOURCE_RELOAD_DELAY_MS,
-      );
-    }).then((next) => {
-      if (disposed) next();
-      else unlisten = next;
-    });
+      timer = window.setTimeout(() => {
+        if (!disposed) setRevision((value) => value + 1);
+      }, APP_SOURCE_RELOAD_DELAY_MS);
+    })
+      .then((next) => {
+        if (disposed) next();
+        else unlisten = next;
+      })
+      .catch((error: unknown) => {
+        if (!disposed)
+          console.warn("Failed to subscribe to App source:", error);
+      });
     return () => {
       disposed = true;
       window.clearTimeout(timer);
       unlisten?.();
     };
-  }, [capabilityToken]);
+  }, [capabilityToken, onInvalid]);
 
   return revision;
 }

@@ -48,7 +48,6 @@ pub(super) struct ClientPlacement {
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
     removal_access: Option<ProjectAccess>,
-    sources: svode_runtime::content_source::ContentSourceState,
     imports: svode_runtime::attachment_import::AttachmentImports,
     context_handles:
         std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
@@ -75,7 +74,6 @@ impl ClientPlacement {
             clone_progress: Default::default(),
             removal_access: removal_access.clone(),
             context_handles: Default::default(),
-            sources: Default::default(),
             imports: Default::default(),
         });
         let mut capabilities = vec![
@@ -158,6 +156,9 @@ impl Drop for ClientPlacement {
             .identity()
             .session_attachments()
             .release_consumer(&self.terminal_connection);
+        self.placement
+            .sources()
+            .retire_channel(&self.terminal_connection);
         self.placement
             .git_service()
             .release_client(&self.terminal_connection);
@@ -392,7 +393,7 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
         epoch: u64,
     ) {
         use svode_core::agent_context::model::ContextItemKind;
-        self.sources.publish_skill_handles(
+        self.placement.sources().publish_skill_handles(
             &self.terminal_connection,
             self.context(),
             snapshot,
@@ -424,7 +425,8 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
         if !self.placement.serves(project) {
             return None;
         }
-        self.sources
+        self.placement
+            .sources()
             .skill_handle(&self.terminal_connection, project, target, item_id)
     }
     fn admits_context_handle(&self, item_id: &str) -> bool {
@@ -985,13 +987,47 @@ impl svode_runtime::channel::ChannelUploadProvider for ClientPlacement {
 
 impl svode_runtime::content_source::ContentSourceHost for ClientPlacement {
     fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {
-        &self.sources
+        self.placement.sources()
     }
     fn source_consumer(&self) -> &str {
         &self.terminal_connection
     }
     fn admits_source_project(&self, project: &Path) -> bool {
         self.placement.serves(project)
+    }
+    async fn web_source_watch(
+        &self,
+        project: &Path,
+        space: &Path,
+    ) -> Result<Option<svode_runtime::watcher::WatchLease>, RuntimeError> {
+        svode_runtime::watcher::lease_source_watch(
+            self.placement.clone(),
+            project.to_path_buf(),
+            space.to_path_buf(),
+        )
+        .await
+        .map(Some)
+        .map_err(RuntimeError::from)
+    }
+    fn web_source_notifier(
+        &self,
+        project: &Path,
+        _space_id: Option<&str>,
+    ) -> Result<svode_runtime::content_source::web::Notify, RuntimeError> {
+        let subscriber = self.subscriber.clone();
+        let project_path = svode_core::system_path::user_facing_path(project);
+        Ok(Arc::new(move |token, invalid| {
+            if let Some(subscriber) = &subscriber {
+                subscriber.send_owned(&Signal::WebSource {
+                    name: "content:web-changed",
+                    payload: svode_runtime::signals::WebSourceChange {
+                        project_path: project_path.clone(),
+                        capability_token: token.into(),
+                        invalid,
+                    },
+                });
+            }
+        }))
     }
 }
 
@@ -1024,16 +1060,28 @@ impl ChannelStreamProvider for ClientPlacement {
                 let ResolvedAddress::Project(project) = target else {
                     return Err(RuntimeError::AddressDenied);
                 };
+                if let StreamQuery::WebResource { object, ticket } = query {
+                    let file = self.placement.sources().open_web_resource(
+                        &self.terminal_connection,
+                        Some(project),
+                        object,
+                        ticket,
+                    )?;
+                    let length = file.length();
+                    let cancelled = file.cancelled();
+                    return Ok(StreamSource::bytes(file, Some(length)).with_cancellation(cancelled));
+                }
                 let file = match query {
                     StreamQuery::Bytes { object } => {
-                        self.sources
+                        self.placement
+                            .sources()
                             .open(&self.terminal_connection, project, object)?
                     }
                     StreamQuery::ByteRange {
                         object,
                         offset,
                         length,
-                    } => self.sources.open_range(
+                    } => self.placement.sources().open_range(
                         &self.terminal_connection,
                         project,
                         object,

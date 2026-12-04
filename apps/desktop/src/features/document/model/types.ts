@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import type { ExternalOpenTarget } from "@/features/external-open";
 import type { DocxDocument } from "@silurus/ooxml/docx";
@@ -40,6 +41,12 @@ export interface LocalDocumentFile {
    * which is served from its directory.
    */
   sourceScope?: { projectPath: string; spacePath: string };
+  skillHtmlSource?: {
+    projectPath: string;
+    spaceId: string | null;
+    itemId: string;
+    targetPath: string;
+  };
   path: string;
   inspect(): Promise<DocumentSourceDescriptor>;
   read(expectedGeneration: string): Promise<Uint8Array>;
@@ -217,8 +224,8 @@ export function documentPartCount(
 
 export function documentTargetKey(target: DocumentTarget) {
   return target.kind === "local"
-    ? `local\0${target.sourceScope?.projectPath ?? ""}\0${target.sourceScope?.spacePath ?? ""}\0${normalizeRuntimePath(target.path)}`
-    : `${normalizeRuntimePath(target.spacePath)}\0${target.path}`;
+    ? `local\0${target.sourceScope?.projectPath ?? ""}\0${target.sourceScope?.spacePath ?? ""}\0${target.skillHtmlSource?.itemId ?? ""}\0${normalizeRuntimePath(target.path)}`
+    : `${normalizeRuntimePath(target.projectPath)}\0${target.spaceId ?? ""}\0${normalizeRuntimePath(target.spacePath)}\0${target.path}`;
 }
 
 export function documentFormatFromPath(path: string): DocumentFormat | null {
@@ -261,6 +268,7 @@ export function documentHasInlinePreview(format: DocumentFormat) {
 }
 
 export function normalizeRuntimePath(value: string) {
+  if (isRemoteCopyKey(value)) return value;
   const normalized = value.replaceAll("\\", "/").replace(/\/+$/u, "");
   return /^[A-Za-z]:\//u.test(normalized)
     ? normalized.toLowerCase()

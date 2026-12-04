@@ -72,8 +72,11 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     inspectFailure: object | null;
     sizeBytes: number;
     generation: string;
-    /** Holds `html_document_serve` until it resolves. */
+    /** Holds `open_web_viewport` until it resolves. */
     serveGate: Promise<void> | null;
+    inspectGate: Promise<void> | null;
+    sourceToken: string;
+    invalidBeforeSubscribe: boolean;
     /** The file as it is on disk, and the encoding Rust names for it. */
     sourceBytes: Uint8Array;
     encoding: string | undefined;
@@ -89,6 +92,9 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       sizeBytes: SOURCE.length,
       generation: "g1",
       serveGate: null,
+      inspectGate: null,
+      sourceToken: "source-token",
+      invalidBeforeSubscribe: false,
       sourceBytes: new TextEncoder().encode(SOURCE),
       encoding: "utf-8",
       ...overrides,
@@ -109,7 +115,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       async (command, args) => {
         calls.push({ command, args: (args ?? {}) as Record<string, unknown> });
         switch (command) {
-          case "html_document_serve":
+          case "open_web_viewport":
             if (fixture.serveGate) await fixture.serveGate;
             if (fixture.serveFailure) throw fixture.serveFailure;
             served += 1;
@@ -119,22 +125,31 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
               sizeBytes: fixture.sizeBytes,
               modifiedAt: "2026-11-02T10:00:00Z",
             };
-          case "content_source_issue":
-            if (fixture.inspectFailure) throw fixture.inspectFailure;
+          case "content_source_issue": {
+            const snapshot = { ...fixture };
+            if (snapshot.inspectGate) await snapshot.inspectGate;
+            if (snapshot.inspectFailure) throw snapshot.inspectFailure;
             return {
               format: "html",
-              sizeBytes: fixture.sizeBytes,
-              generation: fixture.generation,
-              capabilityToken: "source-token",
+              sizeBytes: snapshot.sizeBytes,
+              generation: snapshot.generation,
+              capabilityToken: snapshot.sourceToken,
               modifiedAt: "2026-11-02T10:00:00Z",
-              encoding: fixture.encoding,
+              encoding: snapshot.encoding,
             };
+          }
           case "content_source_revoke":
             return null;
           case "document_list_external_apps":
             return [];
-          case "html_document_set_theme":
-          case "html_document_revoke":
+          case "validate_web_viewport":
+            if (fixture.invalidBeforeSubscribe) {
+              fixture.invalidBeforeSubscribe = false;
+              throw { class: "address_denied" };
+            }
+            return null;
+          case "set_web_viewport_theme":
+          case "revoke_web_viewport":
           case "list_project_openers":
             return command === "list_project_openers" ? [] : null;
           default:
@@ -165,6 +180,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       /** The main area: the top bar elements go to its header. */
       main?: boolean;
       strict?: boolean;
+      project?: string;
     } = {},
   ) {
     const { emit, TooltipProvider, ThemeProvider, DocumentSurface } =
@@ -174,9 +190,9 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     const surface = props.main ? (
       <DocumentSurface
         path="reports/report.html"
-        projectPath="/project"
+        projectPath={props.project ?? "/project"}
         spaceId={null}
-        spacePath="/project"
+        spacePath={props.project ?? "/project"}
         renderMainHeader={({ objectActions, viewTools }) => (
           <header data-main-header>
             <nav>reports / report.html</nav>
@@ -188,9 +204,9 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     ) : (
       <DocumentSurface
         path="reports/report.html"
-        projectPath="/project"
+        projectPath={props.project ?? "/project"}
         spaceId={null}
-        spacePath="/project"
+        spacePath={props.project ?? "/project"}
         onClose={props.onClose ?? (() => {})}
         onOpenFullPage={props.onOpenFullPage}
       />
@@ -242,9 +258,10 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       "allow-downloads allow-forms allow-modals allow-popups allow-same-origin allow-scripts",
     );
     expect(page.getAttribute("referrerpolicy")).toBe("no-referrer");
-    expect(commands("html_document_serve")[0].args).toEqual({
+    expect(commands("open_web_viewport")[0].args).toEqual({
       source: {
-        kind: "space",
+        kind: "project",
+        profile: "html",
         projectPath: "/project",
         spaceId: null,
         targetPath: "reports/report.html",
@@ -257,22 +274,22 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     expect(button("Preview")?.getAttribute("data-state")).toBe("on");
 
     // A file of the root changed: the page loads again, without a skeleton.
-    const token = commands("html_document_serve").length;
+    const token = commands("open_web_viewport").length;
     fixture.generation = "g2";
     await act(async () => {
-      await view.emit("document:html-source-changed", {
+      await view.emit("content:web-changed", {
         capabilityToken: `token-${served}`,
       });
     });
     await act(settle);
     expect(frame() !== page).toBe(true);
     expect(skeleton()).toBeNull();
-    expect(commands("html_document_serve").length).toBe(token);
+    expect(commands("open_web_viewport").length).toBe(token);
 
     // Another serving's change is not this page's.
     const current = frame();
     await act(async () => {
-      await view.emit("document:html-source-changed", {
+      await view.emit("content:web-changed", {
         capabilityToken: "token-other",
       });
     });
@@ -280,9 +297,27 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     expect(frame()).toBe(current);
 
     // Reload.
+    const priorToken = "token-" + served;
     await act(async () => button("Reload")!.click());
+    await act(settle);
     expect(frame() !== current).toBe(true);
-    expect(skeleton()).toBeNull();
+    expect(commands("open_web_viewport").length).toBe(token + 1);
+    expect(
+      commands("revoke_web_viewport").some(
+        (call) => call.args.capabilityToken === priorToken,
+      ),
+    ).toBe(true);
+    await view.unmount();
+  });
+
+  test("invalidation between issue and listener installation reacquires a fresh viewport", async () => {
+    reset({ invalidBeforeSubscribe: true });
+    const view = await render();
+    expect(servedTokens()).toHaveLength(2);
+    expect(revokedTokens()).toContain(servedTokens()[0]);
+    expect(frame()?.getAttribute("src")).toBe(
+      `http://127.0.0.1:${4000 + served}/report.html`,
+    );
     await view.unmount();
   });
 
@@ -295,7 +330,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       doc.documentElement.className = "dark";
     });
     await act(settle);
-    expect(commands("html_document_set_theme").at(-1)?.args).toEqual({
+    expect(commands("set_web_viewport_theme").at(-1)?.args).toEqual({
       capabilityToken: `token-${served}`,
       theme: "dark",
     });
@@ -309,19 +344,19 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     reset();
     const view = await render();
     const token = `token-${served}`;
-    expect(commands("html_document_revoke").length).toBe(0);
+    expect(commands("revoke_web_viewport").length).toBe(0);
     await view.unmount();
-    expect(commands("html_document_revoke").map((call) => call.args)).toEqual([
+    expect(commands("revoke_web_viewport").map((call) => call.args)).toEqual([
       { capabilityToken: token },
     ]);
   });
 
   const servedTokens = () =>
     calls
-      .filter((call) => call.command === "html_document_serve")
+      .filter((call) => call.command === "open_web_viewport")
       .map((_, index, all) => `token-${served - all.length + index + 1}`);
   const revokedTokens = () =>
-    commands("html_document_revoke").map((call) => call.args.capabilityToken);
+    commands("revoke_web_viewport").map((call) => call.args.capabilityToken);
 
   test("keeps one serving under StrictMode and none after it closes", async () => {
     reset();
@@ -343,7 +378,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     let release = () => {};
     reset({ serveGate: new Promise<void>((resolve) => (release = resolve)) });
     const view = await render();
-    expect(commands("html_document_serve").length).toBe(1);
+    expect(commands("open_web_viewport").length).toBe(1);
     await view.unmount();
     expect(revokedTokens()).toEqual([]);
     await act(async () => release());
@@ -384,6 +419,55 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     await large.unmount();
   });
 
+  test("a terminal web invalidation clears raw source and discards a delayed inspection", async () => {
+    reset();
+    const view = await render();
+    await loadFrame();
+    await act(async () => button("Source")!.click());
+    await act(settle);
+    expect(doc.querySelector("[data-source-file]")?.textContent).toBe(SOURCE);
+    const oldToken = `token-${served}`;
+    let releaseInspection = () => {};
+    let releaseServing = () => {};
+    fixture.inspectGate = new Promise<void>((resolve) => {
+      releaseInspection = resolve;
+    });
+    fixture.sourceToken = "delayed-old";
+    await act(async () => {
+      await view.emit("content:web-changed", {
+        capabilityToken: oldToken,
+        invalid: false,
+      });
+    });
+    fixture.inspectGate = null;
+    fixture.sourceToken = "fresh-source";
+    fixture.generation = "fresh";
+    fixture.serveGate = new Promise<void>((resolve) => {
+      releaseServing = resolve;
+    });
+    await act(async () => {
+      await view.emit("content:web-changed", {
+        capabilityToken: oldToken,
+        invalid: true,
+      });
+      releaseInspection();
+    });
+    await act(settle);
+    expect(doc.querySelector("[data-source-file]")).toBeNull();
+    expect(
+      commands("content_source_revoke").some(
+        (call) => call.args.capabilityToken === "delayed-old",
+      ),
+    ).toBe(true);
+    fixture.sourceBytes = new TextEncoder().encode("<p>Fresh</p>");
+    await act(async () => releaseServing());
+    await act(settle);
+    expect(doc.querySelector("[data-source-file]")?.textContent).toBe(
+      "<p>Fresh</p>",
+    );
+    await view.unmount();
+  });
+
   test("shows the source in the encoding of its page", async () => {
     const text = "<title>Привет</title>";
     const utf16 = new Uint8Array([
@@ -420,6 +504,36 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       ]).toEqual([encoding, text]);
       await view.unmount();
     }
+  });
+
+  test("a remote HTML viewer uses its project source and old peer displays capability refusal without local actions", async () => {
+    const project = 'svode-remote:["host","copy"]';
+    reset();
+    const view = await render({ project });
+    expect(commands("open_web_viewport")[0].args).toEqual({
+      source: {
+        kind: "project",
+        profile: "html",
+        projectPath: project,
+        spaceId: null,
+        targetPath: "reports/report.html",
+      },
+      theme: "light",
+    });
+    expect(frame()).not.toBeNull();
+    expect(doc.querySelector("[data-external-open-primary]")).toBeNull();
+    await view.unmount();
+    reset({
+      serveFailure: {
+        class: "remote_capability_unavailable",
+        update_host: true,
+      },
+    });
+    const unsupported = await render({ project });
+    expect(frame()).toBeNull();
+    expect(doc.body.textContent).toContain("Update Svode on the host.");
+    expect(doc.querySelector("[data-external-open-primary]")).toBeNull();
+    await unsupported.unmount();
   });
 
   test("names every refusal and keeps Open with", async () => {
@@ -459,7 +573,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     await loadFrame();
     fixture.inspectFailure = { kind: "source_missing", message: "missing" };
     await act(async () => {
-      await view.emit("document:html-source-changed", {
+      await view.emit("content:web-changed", {
         capabilityToken: `token-${served}`,
       });
     });
@@ -469,7 +583,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
     // The file is back.
     fixture.inspectFailure = null;
     await act(async () => {
-      await view.emit("document:html-source-changed", {
+      await view.emit("content:web-changed", {
         capabilityToken: `token-${served}`,
       });
     });

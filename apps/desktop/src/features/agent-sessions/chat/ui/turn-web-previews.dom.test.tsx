@@ -64,7 +64,7 @@ if (process.env.SVODE_TURN_WEB_PREVIEWS_DOM !== "1") {
       };
     }
     if (command === "media_revoke_source") return null;
-    if (command === "html_document_app_directory") {
+    if (command === "content_source_html_app_directory") {
       appLookups.push(payload.targetPath as string);
       if (spaceIsApp) return ".";
       return payload.targetPath === "tools/dash/index.html"

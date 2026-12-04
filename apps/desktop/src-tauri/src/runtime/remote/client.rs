@@ -1345,6 +1345,8 @@ impl RemoteProject {
             "attachments_list"
                 | "app_manifest_metadata"
                 | "content_source_issue"
+                | "content_source_web_issue"
+                | "content_source_html_app_directory"
                 | "app_process_status"
                 | "app_process_control_host"
                 | "reindex_space"
@@ -1383,8 +1385,10 @@ impl RemoteProject {
             }
         }
         if self.is_external() {
-            if operation == "content_source_issue"
-                && let Some(item) = params.get_mut("itemId")
+            if matches!(
+                operation,
+                "content_source_issue" | "content_source_web_issue"
+            ) && let Some(item) = params.get_mut("itemId")
                 && !item.is_null()
             {
                 self.un_scope_related(item, "context-item")?;
@@ -1638,6 +1642,37 @@ impl RemoteProject {
                             length,
                             mime,
                             playback: playback_source,
+                            web: false,
+                            revision: tokio::sync::watch::channel(0).0,
+                            retired: tokio::sync::watch::channel(false).0,
+                        },
+                    );
+                }
+                if operation == "content_source_web_issue" {
+                    let token = value["capabilityToken"]
+                        .as_str()
+                        .ok_or(RuntimeError::AddressDenied)?
+                        .to_owned();
+                    let entry = value["entry"].as_str().ok_or(RuntimeError::AddressDenied)?;
+                    if svode_core::git::path::normalize_repo_relative(
+                        entry,
+                        svode_core::git::path::RootMode::Reject,
+                    )
+                    .ok()
+                    .as_deref()
+                        != Some(entry)
+                    {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    self.content_sources.lock().unwrap().insert(
+                        token,
+                        super::ContentBinding {
+                            client: client.clone(),
+                            length: 0,
+                            mime: String::new(),
+                            playback: false,
+                            web: true,
+                            revision: tokio::sync::watch::channel(0).0,
                             retired: tokio::sync::watch::channel(false).0,
                         },
                     );
@@ -1756,6 +1791,15 @@ impl RemoteProject {
             }
             Err(error) => return Err(channel_error(error)),
         };
+        if operation == "content_source_web_issue" {
+            // A host invalidation can precede the issue reply; the private
+            // token notification cannot be bound until that reply arrives.
+            // Re-prove the host's root after installation, before exposing it.
+            let token = value["capabilityToken"]
+                .as_str()
+                .ok_or(RuntimeError::AddressDenied)?;
+            self.validate_web_content(token).await?;
+        }
         if operation == "terminal_spawn_session"
             && key.is_none_or(|key| value["attemptId"] != json!(key.key))
         {

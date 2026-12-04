@@ -9,7 +9,7 @@ use svode_core::page::nonce::WriteNonceRegistry;
 use svode_runtime::project_runtime::{ProjectHost, ProjectRuntime};
 use svode_runtime::signals::{ProjectSignal, Signal};
 use svode_runtime::watcher::{ByteSourceChanges, WatchHost};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::AppError;
 use crate::runtime::RuntimeSignals;
@@ -206,6 +206,12 @@ impl ProjectRuntimeState {
 pub(crate) struct DesktopProjectHost(pub(crate) AppHandle);
 
 impl ProjectHost for DesktopProjectHost {
+    fn retire_web_sources(&self, project: &Path) {
+        self.0
+            .state::<svode_runtime::content_source::ContentSourceState>()
+            .retire_web_project(project);
+    }
+
     fn git(&self) -> Option<&svode_runtime::git::service::GitService> {
         Some(crate::git::delivery::service(&self.0).inner().as_ref())
     }
@@ -285,38 +291,23 @@ impl WatchHost for DesktopProjectHost {
     }
 
     fn has_byte_sources(&self) -> bool {
-        self.0.state::<crate::apps::AppSourceState>().is_serving()
+        self.0
+            .state::<svode_runtime::content_source::ContentSourceState>()
+            .has_web_sources()
     }
-
     fn collect_byte_source_changes(
         &self,
         path: &Path,
         removed_directory: bool,
         changes: &mut ByteSourceChanges,
     ) {
-        let sources = self.0.state::<crate::apps::AppSourceState>();
-        changes
-            .apps
-            .extend(sources.sources_changed_by(path, removed_directory));
-        changes
-            .documents
-            .extend(sources.documents_changed_by(path, removed_directory));
+        self.0
+            .state::<svode_runtime::content_source::ContentSourceState>()
+            .collect_web_changes(path, removed_directory, changes);
     }
-
     fn publish_byte_source_changes(&self, changes: ByteSourceChanges) {
-        for (event, tokens) in [
-            (crate::apps::APP_SOURCE_CHANGED_EVENT, changes.apps),
-            (
-                crate::apps::DOCUMENT_SOURCE_CHANGED_EVENT,
-                changes.documents,
-            ),
-        ] {
-            for capability_token in tokens {
-                let _ = self.0.emit(
-                    event,
-                    serde_json::json!({ "capabilityToken": capability_token }),
-                );
-            }
-        }
+        self.0
+            .state::<svode_runtime::content_source::ContentSourceState>()
+            .publish_web_changes(changes);
     }
 }

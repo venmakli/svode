@@ -1,3 +1,4 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { FileText, FileWarning, RefreshCw } from "lucide-react";
 
@@ -63,13 +64,18 @@ export function HtmlDocumentSurface({
   renderMainHeader?: (header: {
     objectActions?: ReactNode;
     viewTools?: ReactNode;
-    openWith: OpenWithGroup;
+    openWith?: OpenWithGroup;
   }) => ReactNode;
 }) {
   const page = useHtmlDocument(target);
   const [view, setView] = useState<HtmlView>("preview");
   const openWith = useExternalOpenGroup(page.externalOpen);
   const { state } = page;
+  const remote = isRemoteCopyKey(
+    target.kind === "local"
+      ? target.sourceScope?.projectPath
+      : target.projectPath,
+  );
   const refusedBySize =
     state.phase === "failed" &&
     state.failure.kind === "refused" &&
@@ -128,12 +134,16 @@ export function HtmlDocumentSurface({
       info={info}
       viewTools={viewTools}
       changes={changes}
-      openWith={<OpenWithControl groups={[openWith]} />}
+      openWith={remote ? undefined : <OpenWithControl groups={[openWith]} />}
       onExpand={onOpenFullPage}
       onClose={onClose}
     />
   ) : (
-    renderMainHeader?.({ objectActions: info, viewTools, openWith })
+    renderMainHeader?.({
+      objectActions: info,
+      viewTools,
+      openWith: remote ? undefined : openWith,
+    })
   );
 
   return (
@@ -162,7 +172,8 @@ export function HtmlDocumentSurface({
           ) : (
             <HtmlRefusedState
               reason={state.failure.reason}
-              externalOpen={page.externalOpen}
+              detail={state.failure.detail}
+              externalOpen={remote ? undefined : page.externalOpen}
             />
           )
         ) : null}
@@ -298,10 +309,12 @@ function HtmlMissingState({ path }: { path: string }) {
 
 function HtmlRefusedState({
   reason,
+  detail,
   externalOpen,
 }: {
   reason: HtmlDocumentRefusal;
-  externalOpen: ExternalOpenBinding;
+  detail?: string;
+  externalOpen?: ExternalOpenBinding;
 }) {
   return (
     <Empty className="h-full border-0">
@@ -310,15 +323,19 @@ function HtmlRefusedState({
           <FileWarning />
         </EmptyMedia>
         <EmptyTitle>{m.html_document_refused_title()}</EmptyTitle>
-        <EmptyDescription>{refusalDescription(reason)}</EmptyDescription>
+        <EmptyDescription>
+          {detail ?? refusalDescription(reason)}
+        </EmptyDescription>
       </EmptyHeader>
-      <EmptyContent className="flex-row justify-center">
-        <ExternalOpenButton
-          {...externalOpen}
-          presentation="text"
-          variant="default"
-        />
-      </EmptyContent>
+      {externalOpen ? (
+        <EmptyContent className="flex-row justify-center">
+          <ExternalOpenButton
+            {...externalOpen}
+            presentation="text"
+            variant="default"
+          />
+        </EmptyContent>
+      ) : null}
     </Empty>
   );
 }
@@ -333,6 +350,10 @@ function refusalDescription(reason: HtmlDocumentRefusal) {
       return m.html_document_refused_unreadable();
     case "resource_limit":
       return m.html_document_refused_size();
+    case "capability_unavailable":
+      return m.runtime_error_remote_surface_update_host();
+    case "runtime_unavailable":
+      return m.page_save_reason_disconnected();
     case "unsupported_format":
       return m.html_document_refused_format();
   }

@@ -98,16 +98,6 @@ export function DocumentSurface({
   );
   const chrome = { changes, onClose, onOpenFullPage, renderMainHeader };
   const title = documentDisplayName(target.path);
-  if (
-    target.kind !== "local" &&
-    isRemoteCopyKey(target.projectPath) &&
-    documentFormatFromPath(target.path) === "html"
-  )
-    return (
-      <div className="p-6 text-muted-foreground">
-        {m.runtime_error_remote_surface_unavailable()}
-      </div>
-    );
   return documentFormatFromPath(target.path) === "html" ? (
     <HtmlDocumentSurface
       key={documentTargetKey(target)}

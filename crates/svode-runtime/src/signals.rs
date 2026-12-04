@@ -269,6 +269,10 @@ pub enum Signal {
         name: &'static str,
         payload: AppProcessInvalidation,
     },
+    WebSource {
+        name: &'static str,
+        payload: WebSourceChange,
+    },
     Attachments {
         name: &'static str,
         payload: AttachmentsInvalidation,
@@ -277,6 +281,14 @@ pub enum Signal {
         name: &'static str,
         payload: RoutineInvalidationPayload,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSourceChange {
+    pub project_path: String,
+    pub capability_token: String,
+    pub invalid: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,6 +381,7 @@ impl Signal {
         match self {
             Self::File { .. } | Self::Relocation { .. } => Capability::Pages,
             Self::Attachments { .. } => Capability::Attachments,
+            Self::WebSource { .. } => Capability::ContentSource,
             Self::AppProcess { .. } => Capability::AppProcess,
             Self::Routine { .. } => Capability::RoutineDefinitions,
             Self::Project(
@@ -444,6 +457,7 @@ impl Signal {
                 }
             },
             Self::AppProcess { payload, .. } => SignalTarget::Project(&payload.project_path),
+            Self::WebSource { payload, .. } => SignalTarget::Project(&payload.project_path),
             Self::Attachments { payload, .. } => SignalTarget::ProjectSpace {
                 project: &payload.project_path,
                 space: &payload.evidence.space_path,

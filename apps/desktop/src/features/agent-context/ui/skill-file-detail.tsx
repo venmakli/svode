@@ -69,19 +69,6 @@ export function createSkillFileScreen({
       ),
     };
   }
-  // Remote HTML keeps its separate 3.9d.1 gate. Media now uses the
-  // same issued Skill source as documents/images.
-  if (remote && /\.html?$/i.test(file.path))
-    return {
-      content: (
-        <Alert>
-          <AlertDescription>
-            {m.runtime_error_remote_surface_unavailable()}
-          </AlertDescription>
-        </Alert>
-      ),
-      identity: { icon: <FileText />, name: file.name },
-    };
   const externalOpen = remote
     ? {
         preferenceKey: file.path,
@@ -107,6 +94,12 @@ export function createSkillFileScreen({
               inspect: source.inspectDocument,
               path: remote ? `${item.id}/${file.path}` : file.canonicalPath,
               sourceScope: { projectPath, spacePath },
+              skillHtmlSource: {
+                projectPath,
+                spaceId,
+                itemId: item.id,
+                targetPath: file.path,
+              },
               read: source.readDocument,
             }}
             onClose={onClose}

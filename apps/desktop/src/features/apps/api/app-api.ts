@@ -44,7 +44,7 @@ export function listenAppProcessChanges(
 
 export function listenAppSourceChanges(
   capabilityToken: string,
-  onChange: () => void,
+  onChange: (invalid: boolean) => void,
 ): Promise<() => void> {
   return listenAppSourceChangesDto(capabilityToken, onChange);
 }

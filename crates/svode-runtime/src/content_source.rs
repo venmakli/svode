@@ -4,6 +4,8 @@ pub mod document;
 pub mod html_encoding;
 pub mod media;
 pub mod range;
+pub mod web;
+pub mod web_html;
 
 use crate::agent_context::{
     host::ContextHost,
@@ -40,6 +42,18 @@ operations! {
     trait ContentSourceOperations {
         Issue => content_source_issue(project_path: String, space_id: Option<String>, target_path: String, kind: SourceKind, item_id: Option<String>, document_path: Option<String>)
             -> SourceDescriptor, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        WebIssue => content_source_web_issue(project_path: String, space_id: Option<String>, target_path: String, kind: web::WebSourceKind, item_id: Option<String>)
+            -> web::WebSourceDescriptor, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        WebResource => content_source_web_resource(project_path: String, capability_token: String, relative: String, theme: web::Theme, head: bool)
+            -> web::WebResourceDescriptor, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        HtmlAppDirectory => content_source_html_app_directory(project_path: String, space_id: Option<String>, target_path: String)
+            -> Option<String>, RuntimeError; Project, Read;
             |p| Address::Project(&p.project_path);
             @channel ["projectPath" => project_path];
         Validate => content_source_validate(project_path: String, capability_token: String)
@@ -127,16 +141,19 @@ struct Source {
     terminal: watch::Sender<Option<StreamEnd>>,
 }
 
-/// The shared source holder: one instance per authenticated channel on the
-/// host or one window-labelled instance on the embedded runtime. Nothing is
-/// retained across a connection's lifetime.
+/// The shared source holder of a runtime placement, including its web roots.
+/// Admission and retirement bind each token to its issuing authenticated
+/// channel or embedded webview label; nothing survives that consumer's lifetime.
 #[derive(Default)]
 pub struct ContentSourceState {
     sources: Mutex<HashMap<String, Arc<Source>>>,
+    web: web::WebSources,
     epochs: Mutex<HashMap<String, u64>>,
     issued_skills: Mutex<IssuedSkillHandles>,
     // Leave the remaining shared stream slots available for live operations.
     playback_reads: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    web_reads: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    web_prepares: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 type SkillScope = (String, PathBuf, PathBuf);
 type IssuedSkillHandles = HashMap<SkillScope, HashMap<String, SkillReadAdmission>>;
@@ -246,6 +263,7 @@ impl ContentSourceState {
         Ok(source)
     }
     pub fn revoke(&self, consumer: &str, project: &Path, token: &str) {
+        self.web.revoke(consumer, Some(project), token);
         let Ok(project) = fs::canonicalize(project) else {
             return;
         };
@@ -262,6 +280,7 @@ impl ContentSourceState {
     pub fn revoke_consumer(&self, consumer: &str) {
         let mut epochs = self.epochs.lock().unwrap();
         *epochs.entry(consumer.into()).or_default() += 1;
+        self.web.revoke_consumer(consumer);
         self.issued_skills
             .lock()
             .unwrap()
@@ -275,12 +294,24 @@ impl ContentSourceState {
             }
         });
     }
+    /// The connection's consumer id will never be reused. Its final
+    /// owner has dropped, so no late admission can still run.
+    pub fn retire_channel(&self, consumer: &str) {
+        self.revoke_consumer(consumer);
+        self.epochs.lock().unwrap().remove(consumer);
+        self.playback_reads.lock().unwrap().remove(consumer);
+        self.web_reads.lock().unwrap().remove(consumer);
+        self.web_prepares.lock().unwrap().remove(consumer);
+    }
     pub fn validate(
         &self,
         consumer: &str,
         project: &Path,
         token: &str,
     ) -> Result<(), RuntimeError> {
+        if let Some(result) = self.web.validate(consumer, Some(project), token) {
+            return result;
+        }
         let source = self.get(consumer, project, token)?;
         source
             .resolve_target()
@@ -615,9 +646,70 @@ pub trait ContentSourceHost: ContextHost + IndexHost {
         self.sources().epoch(self.source_consumer())
     }
     fn admits_source_project(&self, project: &Path) -> bool;
+    fn web_source_watch(
+        &self,
+        _project: &Path,
+        _space: &Path,
+    ) -> impl std::future::Future<Output = Result<Option<crate::watcher::WatchLease>, RuntimeError>> + Send
+    {
+        async { Ok(None) }
+    }
+    fn web_source_notifier(
+        &self,
+        _project: &Path,
+        _space_id: Option<&str>,
+    ) -> Result<web::Notify, RuntimeError> {
+        Ok(Arc::new(|_, _| {}))
+    }
 }
 
 impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
+    async fn content_source_web_issue(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        target_path: String,
+        kind: web::WebSourceKind,
+        item_id: Option<String>,
+    ) -> Result<web::WebSourceDescriptor, RuntimeError> {
+        web::issue_project_web(self, project_path, space_id, target_path, kind, item_id).await
+    }
+    async fn content_source_web_resource(
+        &self,
+        project_path: String,
+        capability_token: String,
+        relative: String,
+        theme: web::Theme,
+        head: bool,
+    ) -> Result<web::WebResourceDescriptor, RuntimeError> {
+        let project = fs::canonicalize(project_path).map_err(|_| RuntimeError::AddressDenied)?;
+        if !self.admits_source_project(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.sources()
+            .prepare_web_resource(
+                self.source_consumer(),
+                Some(&project),
+                &capability_token,
+                &relative,
+                theme,
+                head,
+            )
+            .await
+    }
+    async fn content_source_html_app_directory(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        target_path: String,
+    ) -> Result<Option<String>, RuntimeError> {
+        let project = fs::canonicalize(project_path).map_err(|_| RuntimeError::AddressDenied)?;
+        if !self.admits_source_project(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        web::html_app_directory(&project, space_id.as_deref(), &target_path)
+    }
+
     async fn content_source_issue(
         &self,
         project_path: String,

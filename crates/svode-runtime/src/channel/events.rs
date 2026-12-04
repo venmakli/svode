@@ -309,6 +309,10 @@ fn notification(
             Some("app-process:changed".into()),
             json!({ "ownerPath": payload.relative_owner }),
         ),
+        Signal::WebSource { payload, .. } => (
+            Some("content:web-changed".into()),
+            json!({ "capabilityToken": payload.capability_token, "invalid": payload.invalid }),
+        ),
         Signal::Attachments { payload, .. } => (
             Some("attachments:invalidated".into()),
             json!({

@@ -5347,6 +5347,7 @@ name = "svode-runtime"
 version = "0.0.1"
 dependencies = [
  "chrono",
+ "dirs 6.0.0",
  "futures-util",
  "indexmap 2.13.0",
  "jsonc-parser",

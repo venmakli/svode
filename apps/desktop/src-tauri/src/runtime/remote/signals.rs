@@ -48,6 +48,7 @@ impl RemoteProject {
                 Capability::PersonalViewQuery,
             ],
             Capability::ProjectDetails => &[
+                Capability::ContentSource,
                 Capability::Git,
                 Capability::AppProcess,
                 Capability::Actors,
@@ -199,7 +200,12 @@ impl RemoteProject {
                     let routes = app.state::<RemoteRoutes>();
                     // A response from a window's retired route is never delivered.
                     routes.with_current(&label, &current, || {
-                        app.state::<RuntimeSignals>().deliver_remote(&label, signal);
+                        if signal["name"] == "content:web-changed" {
+                            use tauri::Emitter;
+                            let _ = app.emit_to(&label, crate::apps::WEB_SOURCE_CHANGED_EVENT, signal["payload"].clone());
+                        } else {
+                            app.state::<RuntimeSignals>().deliver_remote(&label, signal);
+                        }
                     });
                 }) => {},
             }
@@ -330,9 +336,22 @@ impl RemoteProject {
             mut evidence,
         } = signal
         else {
+            self.release_web_content();
             self.reload_spaces(client).await?;
             return Some(self.refresh_signal().await);
         };
+        if name == "content:web-changed" {
+            if address != self.project_target()
+                || !self.receive_web_signal(
+                    evidence["capabilityToken"].as_str()?,
+                    client,
+                    evidence["invalid"].as_bool()?,
+                )
+            {
+                return None;
+            }
+            return Some(json!({"name":name,"payload":evidence}));
+        }
         if address == RequestAddress::Host
             && matches!(
                 name.as_str(),

@@ -22,10 +22,20 @@ test("a series of changes in the static App source reloads its iframe once witho
           request:
             | { type: "connect_signals" }
             | { type: "set_signal_interest"; enabled: boolean }
+            | { type: "revoke_web_viewport"; capabilityToken: string }
+            | { type: "validate_web_viewport"; capabilityToken: string }
             | { type: "call"; operation: string; params: unknown };
         };
         if (request.type === "connect_signals") return 1;
         if (request.type === "set_signal_interest") return null;
+        if (request.type === "validate_web_viewport") return null;
+        if (request.type === "revoke_web_viewport") {
+          commands.push(request.type);
+          expect(["token-graph", "token-graph-2"]).toContain(
+            request.capabilityToken,
+          );
+          return null;
+        }
         if (
           request.operation === "watch_space" ||
           request.operation === "unwatch_space"
@@ -39,14 +49,9 @@ test("a series of changes in the static App source reloads its iframe once witho
           ownerDirectory: "/repo/space/graph",
           runtimeType: "static",
           viewportUrl: "http://127.0.0.1:42001/graph.html",
-          capabilityToken: "token-graph",
+          capabilityToken:
+            inspectedOwners.length === 1 ? "token-graph" : "token-graph-2",
         };
-      }
-      if (command === "app_source_revoke") {
-        expect((args as { capabilityToken: string }).capabilityToken).toBe(
-          "token-graph",
-        );
-        return null;
       }
       throw new Error(`Unexpected command: ${command}`);
     },
@@ -58,9 +63,12 @@ test("a series of changes in the static App source reloads its iframe once witho
   ]);
   const root = createRoot(dom.window.document.getElementById("app")!);
   const document = dom.window.document;
-  const sourceChanged = (capabilityToken: string) =>
+  const sourceChanged = (capabilityToken: string, invalid = false) =>
     act(async () => {
-      await emitNativeEvent("app:source-changed", { capabilityToken });
+      await emitNativeEvent("content:web-changed", {
+        capabilityToken,
+        invalid,
+      });
       await nextTurn();
     });
 
@@ -120,12 +128,27 @@ test("a series of changes in the static App source reloads its iframe once witho
 
     await act(() => wait(APP_SOURCE_RELOAD_DELAY_MS * 2));
     expect(document.querySelector("iframe")).toBe(secondFrame);
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('button[aria-label="Reload page"]')!
+        .click();
+      await nextTurn();
+      await nextTurn();
+    });
+    const freshFrame = document.querySelector("iframe");
+    expect(freshFrame).not.toBe(secondFrame);
+    expect(inspectedOwners).toHaveLength(2);
+    // A retired root's late invalidation cannot reload another serving.
+    await sourceChanged("token-graph", true);
+    await act(() => wait(APP_SOURCE_RELOAD_DELAY_MS + 50));
+    expect(document.querySelector("iframe")).toBe(freshFrame);
+    expect(inspectedOwners).toHaveLength(2);
   } finally {
     await act(async () => {
       root.unmount();
       await nextTurn();
     });
-    expect(commands.includes("app_source_revoke")).toBe(true);
+    expect(commands.includes("revoke_web_viewport")).toBe(true);
     clearNativeMocks();
     restoreGlobals();
     dom.window.close();

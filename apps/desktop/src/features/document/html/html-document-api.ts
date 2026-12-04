@@ -1,3 +1,7 @@
+import {
+  RemoteRuntimeActionError,
+  RuntimeCapabilityUnavailableError,
+} from "@/platform/runtime/client";
 import { filePreferenceKey } from "@/features/external-open";
 import {
   findHtmlDocumentApp,
@@ -29,7 +33,7 @@ export type HtmlDocumentRefusal = Exclude<
 
 export type HtmlDocumentFailure =
   | { kind: "missing" }
-  | { kind: "refused"; reason: HtmlDocumentRefusal };
+  | { kind: "refused"; reason: HtmlDocumentRefusal; detail?: string };
 
 export class HtmlDocumentError extends Error {
   constructor(readonly failure: HtmlDocumentFailure) {
@@ -63,13 +67,34 @@ export function setDocumentPageTheme(
 
 export function subscribeDocumentPageChanges(
   capabilityToken: string,
-  onChange: () => void,
+  onChange: (invalid: boolean) => void,
 ): Promise<() => void> {
   return listenHtmlDocumentChanges(capabilityToken, onChange);
 }
 
 function htmlDocumentFailure(error: unknown): HtmlDocumentFailure {
   if (error instanceof HtmlDocumentError) return error.failure;
+  if (error instanceof RuntimeCapabilityUnavailableError)
+    return {
+      kind: "refused",
+      reason: "capability_unavailable",
+      detail: error.message,
+    };
+  if (error instanceof RemoteRuntimeActionError) {
+    const cause = error.cause;
+    const category =
+      typeof cause === "object" && cause !== null && "class" in cause
+        ? cause.class
+        : null;
+    return {
+      kind: "refused",
+      reason:
+        category === "remote_connection_unavailable"
+          ? "runtime_unavailable"
+          : "capability_unavailable",
+      detail: error.message,
+    };
+  }
   const kind =
     typeof error === "object" && error !== null && "kind" in error
       ? error.kind
@@ -88,14 +113,18 @@ function htmlDocumentFailure(error: unknown): HtmlDocumentFailure {
 }
 
 function servingSource(target: DocumentTarget): HtmlDocumentSourceDto {
-  return target.kind === "local"
-    ? { kind: "local", path: target.path }
-    : {
-        kind: "space",
-        projectPath: target.projectPath,
-        spaceId: target.spaceId,
-        targetPath: target.path,
-      };
+  if (target.kind === "local") {
+    return target.skillHtmlSource
+      ? { kind: "project", profile: "skill_html", ...target.skillHtmlSource }
+      : { kind: "local", path: target.path };
+  }
+  return {
+    kind: "project",
+    profile: "html",
+    projectPath: target.projectPath,
+    spaceId: target.spaceId,
+    targetPath: target.path,
+  };
 }
 
 /**

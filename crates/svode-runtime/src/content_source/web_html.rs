@@ -1,7 +1,4 @@
-//! HTML Documents (Stage 11 `06`): which file is shown and from which root,
-//! how its entry file is answered, and how changes of a root outside the
-//! project are observed. The loopback server itself is the one of static
-//! Apps.
+//! HTML document source policy shared by embedded and standalone hosts.
 
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
@@ -11,23 +8,23 @@ use std::time::{Duration, UNIX_EPOCH};
 use chrono::{DateTime, SecondsFormat, Utc};
 use notify::event::RemoveKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::repo_path::{RootMode, normalize_repo_relative, repo_relative_from_base};
-use svode_core::system_path;
-use svode_runtime::attachments::source::resolve_registered_owner;
-use svode_runtime::content_source::document::{
+use crate::attachments::source::resolve_registered_owner;
+use crate::content_source::document::{
     DocumentSourceError, map_io_error, reject_registered_space_boundary,
 };
 #[cfg(test)]
-use svode_runtime::content_source::html_encoding::{CHARSET_PRESCAN_BYTES, html_source_encoding};
-use svode_runtime::content_source::html_encoding::{EntryEncoding, HTML_DOCUMENT_LIMIT, UTF8_BOM};
+use crate::content_source::html_encoding::{CHARSET_PRESCAN_BYTES, html_source_encoding};
+use crate::content_source::html_encoding::{EntryEncoding, HTML_DOCUMENT_LIMIT, UTF8_BOM};
+use svode_core::git::path::{RootMode, normalize_repo_relative, repo_relative_from_base};
+use svode_core::system_path;
 
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum HtmlTheme {
+pub enum HtmlTheme {
     Light,
     Dark,
 }
@@ -49,7 +46,7 @@ impl HtmlTheme {
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
-pub(crate) enum HtmlDocumentInput {
+pub enum HtmlDocumentInput {
     Space {
         project_path: String,
         space_id: Option<String>,
@@ -91,7 +88,7 @@ pub(crate) fn resolve_html_document(
         } => {
             let owner = resolve_registered_owner(Path::new(project_path), space_id.as_deref())
                 .map_err(|error| match error {
-                    crate::AppError::FileNotFound(_) => DocumentSourceError::SourceMissing,
+                    crate::error::AppError::FileNotFound(_) => DocumentSourceError::SourceMissing,
                     _ => DocumentSourceError::PathUnresolved,
                 })?;
             let space_root = fs::canonicalize(&owner.space_path).map_err(map_io_error)?;
@@ -162,7 +159,12 @@ pub(crate) fn html_app_directory(
     let normalized = normalize_repo_relative(target_path, RootMode::Reject)
         .map_err(|_| DocumentSourceError::PathUnresolved)?;
     require_html_extension(Path::new(&normalized))?;
+    reject_registered_space_boundary(&owner.space_path, &normalized)
+        .map_err(|_| DocumentSourceError::PathUnresolved)?;
     let candidate = owner.space_path.join(&normalized);
+    if candidate.exists() {
+        reject_symlink_components(&owner.space_path, Path::new(&normalized))?;
+    }
     let Some(directory) = candidate.parent() else {
         return Ok(None);
     };
@@ -178,7 +180,7 @@ pub(crate) fn html_app_directory(
 /// local files the chat shows as Documents; other files open in their
 /// system application. A network share is not a local file: not even
 /// resolved, since that reaches the server.
-pub(crate) fn resolve_local_html(path: &Path) -> Result<PathBuf, DocumentSourceError> {
+pub fn resolve_local_html(path: &Path) -> Result<PathBuf, DocumentSourceError> {
     if !path.is_absolute() || system_path::is_network_path(&path.to_string_lossy()) {
         return Err(DocumentSourceError::PathUnresolved);
     }
@@ -193,7 +195,7 @@ pub(crate) fn resolve_local_html(path: &Path) -> Result<PathBuf, DocumentSourceE
     fs::canonicalize(path).map_err(map_io_error)
 }
 
-fn require_html_extension(path: &Path) -> Result<(), DocumentSourceError> {
+pub(super) fn require_html_extension(path: &Path) -> Result<(), DocumentSourceError> {
     let html = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -207,7 +209,10 @@ fn require_html_extension(path: &Path) -> Result<(), DocumentSourceError> {
     }
 }
 
-fn reject_symlink_components(root: &Path, relative: &Path) -> Result<(), DocumentSourceError> {
+pub(super) fn reject_symlink_components(
+    root: &Path,
+    relative: &Path,
+) -> Result<(), DocumentSourceError> {
     let mut current = root.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
@@ -243,16 +248,13 @@ fn is_mount_point(_directory: &Path) -> bool {
     false
 }
 
-/// The canonical wide roots of this device that exist.
-pub(crate) fn device_wide_roots(app: &tauri::AppHandle) -> Vec<PathBuf> {
-    use tauri::Manager;
-    let paths = app.path();
+/// Host directories whose broad contents are never made a page root.
+pub(super) fn device_wide_roots() -> Vec<PathBuf> {
     let mut roots = vec![
-        paths.home_dir().ok(),
-        paths.desktop_dir().ok(),
-        paths.document_dir().ok(),
-        paths.download_dir().ok(),
-        paths.temp_dir().ok(),
+        dirs::home_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
         Some(std::env::temp_dir()),
     ];
     #[cfg(unix)]
@@ -427,7 +429,7 @@ fn find(content: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn decode_utf16(content: &[u8], little_endian: bool) -> String {
+pub(super) fn decode_utf16(content: &[u8], little_endian: bool) -> String {
     let units = content.chunks_exact(2).map(|pair| {
         if little_endian {
             u16::from_le_bytes([pair[0], pair[1]])
@@ -443,8 +445,7 @@ fn decode_utf16(content: &[u8], little_endian: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::config::write_space_config;
-    use crate::space::types::SpaceConfig;
+    use svode_core::space_config::{SpaceConfig, write as write_space_config};
 
     fn write_project(path: &Path) {
         fs::create_dir_all(path).unwrap();

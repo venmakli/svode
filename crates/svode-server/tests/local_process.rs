@@ -5873,3 +5873,123 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         server.kill().await.unwrap();
     }).await.expect("bounded chat attachment fixture");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_roots_deliver_exact_resources_without_host_listener_and_observe_ignored_changes() {
+    use svode_runtime::channel::{SignalNotification, StreamEnd};
+    timeout(Duration::from_secs(65),async{
+        let installation=Installation::isolated();
+        let fixture=tempfile::tempdir().unwrap();
+        let root=fixture.path().join("host-project");let foreign=fixture.path().join("foreign");
+        let child_id=make_project(&root,"Web source",Some("notes")).unwrap();make_project(&foreign,"Foreign",None);
+        let reports=root.join("notes/reports");fs::create_dir_all(reports.join("data")).unwrap();
+        fs::write(reports.join("entry.html"),b"<meta charset=windows-1252><p>host fragment \xe9</p>").unwrap();
+        fs::write(reports.join("style.css"),"body{color:red}").unwrap();
+        fs::write(reports.join("data/ignored.json"),"{\"value\":1}").unwrap();
+        fs::write(reports.join(".secret"),"hidden").unwrap();
+        fs::write(root.join("notes/wide.html"),"wide").unwrap();
+        fs::write(root.join("notes/secret.txt"),"outside").unwrap();
+        fs::write(root.join(".gitignore"),"notes/reports/data/ignored.json\n").unwrap();
+        #[cfg(unix)]std::os::unix::fs::symlink(root.join("notes/secret.txt"),reports.join("linked.txt")).unwrap();
+        let app=root.join("notes/dash");let public=app.join("public");fs::create_dir_all(public.join("nested")).unwrap();
+        let manifest=app.join("app.yaml");
+        fs::write(&manifest,"runtime:\n  type: static\n  publicRoot: public\n  entry: nested/index.html\n").unwrap();
+        fs::write(public.join("nested/index.html"),"<html><script src='/main.js'></script>HOST STATIC</html>").unwrap();
+        fs::write(public.join("main.js"),"export const value=1;").unwrap();
+        fs::write(app.join("secret.txt"),"App owner private").unwrap();
+        let skill=root.join(".agents/skills/demo");fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"),"---\nname: demo\ndescription: Hosted HTML fixture\n---\nSkill").unwrap();
+        fs::write(skill.join("guide.html"),"<p>Skill HTML</p>").unwrap();
+        fs::write(skill.join("guide.css"),"body{}").unwrap();
+        acp::install(&installation.data,installation.config(),fixture.path(),&fixture.path().join("release-turn"));
+        let host=RuntimeHost::open(installation.config()).unwrap();
+        let address=register(&installation,&root,"web",&host);let other=register(&installation,&foreign,"foreign",&host);
+        let scope=project_scope(&address);let child=space_scope(&address,Some(child_id.clone()));
+        let mut server=installation.command(&[&root,&foreign]).stdout(Stdio::null()).spawn().unwrap();
+        let first=connect(&installation,&mut server).await;let second=connect(&installation,&mut server).await;
+        first.set_signal_interest(scope.clone(),Capability::ContentSource,true).await.unwrap();
+        second.set_signal_interest(scope.clone(),Capability::ContentSource,true).await.unwrap();
+        let issue=|kind:&str,path:&str|json!({"kind":kind,"spaceId":child_id,"targetPath":path,"itemId":null});
+        let source=call(&first,scope.clone(),"content_source_web_issue",issue("html","reports/entry.html")).await;
+        assert_eq!(source["entry"],"entry.html");assert!(!source.to_string().contains(root.to_str().unwrap()));assert!(source.get("viewportUrl").is_none());
+        let token=source["capabilityToken"].as_str().unwrap();
+        call(&first,scope.clone(),"content_source_validate",json!({"capabilityToken":token})).await;
+        assert!(second.call(scope.clone(),"content_source_validate",object(json!({"capabilityToken":token}))).await.is_err());
+        let prepared=|token:&str,path:&str,head:bool|json!({"capabilityToken":token,"relative":path,"theme":"dark","head":head});
+        let descriptor=call(&first,scope.clone(),"content_source_web_resource",prepared(token,"",true)).await;
+        assert_eq!(descriptor["mime"],"text/html; charset=windows-1252");assert!(descriptor["ticket"].is_null());
+        async fn bytes(client:&ChannelClient,scope:RequestAddress,token:&str,path:&str)->Vec<u8>{
+            let descriptor=call(client,scope.clone(),"content_source_web_resource",json!({"capabilityToken":token,"relative":path,"theme":"dark","head":false})).await;
+            let mut reader=client.open_web_resource(scope,token.into(),descriptor["ticket"].as_str().unwrap().into()).await.unwrap();
+            let mut bytes=vec![];while let Some(chunk)=reader.read().await.unwrap(){bytes.extend(chunk);}
+            assert_eq!(bytes.len() as u64,descriptor["length"].as_u64().unwrap());bytes
+        }
+        let fragment=bytes(&first,scope.clone(),token,"").await;
+        assert_eq!(fragment.len() as u64,descriptor["length"].as_u64().unwrap());
+        assert!(String::from_utf8_lossy(&fragment).contains("data-theme=\"dark\""));assert!(fragment.contains(&0xe9));
+        assert_eq!(bytes(&first,scope.clone(),token,"style.css").await,b"body{color:red}");
+        for path in ["/etc/hosts","../secret.txt",".secret","linked.txt"]{
+            assert!(first.call(scope.clone(),"content_source_web_resource",object(prepared(token,path,false))).await.is_err());
+        }
+        assert!(second.call(scope.clone(),"content_source_web_resource",object(prepared(token,"",false))).await.is_err());
+        assert!(first.call(project_scope(&other),"content_source_web_resource",object(prepared(token,"",false))).await.is_err());
+        let wide=call(&first,scope.clone(),"content_source_web_issue",issue("html","wide.html")).await;
+        assert!(first.call(scope.clone(),"content_source_web_resource",object(prepared(wide["capabilityToken"].as_str().unwrap(),"secret.txt",false))).await.is_err());
+        let static_source=call(&first,scope.clone(),"content_source_web_issue",issue("static_app","dash")).await;
+        let static_token=static_source["capabilityToken"].as_str().unwrap();assert_eq!(static_source["entry"],"nested/index.html");
+        assert_eq!(bytes(&first,scope.clone(),static_token,"main.js").await,b"export const value=1;");
+        let static_entry=bytes(&first,scope.clone(),static_token,"").await;assert!(String::from_utf8_lossy(&static_entry).contains("HOST STATIC"));assert!(!String::from_utf8_lossy(&static_entry).contains("data-theme"));
+        assert!(first.call(scope.clone(),"content_source_web_resource",object(prepared(static_token,"../secret.txt",false))).await.is_err());
+        assert_eq!(call(&first,scope.clone(),"content_source_html_app_directory",json!({"spaceId":child_id,"targetPath":"dash/public/nested/index.html"})).await,"dash");
+        let catalog=call(&first,child.clone(),"agent_context_get_items",json!({})).await;
+        let skill_id=catalog["items"].as_array().unwrap().iter().find(|v|v["kind"]=="skill"&&v["name"]=="demo").unwrap()["id"].clone();
+        let skill_request=json!({"kind":"skill_html","spaceId":child_id,"itemId":skill_id,"targetPath":"guide.html"});
+        assert!(second.call(scope.clone(),"content_source_web_issue",object(skill_request.clone())).await.is_err());
+        let skill_source=call(&first,scope.clone(),"content_source_web_issue",skill_request).await;let skill_token=skill_source["capabilityToken"].as_str().unwrap();
+        assert_eq!(bytes(&first,scope.clone(),skill_token,"guide.css").await,b"body{}");
+        // An allowed but ignored resource changes while its stream has
+        // withheld all credit. No provider/Git user setup involved.
+        let old=call(&first,scope.clone(),"content_source_web_resource",prepared(token,"data/ignored.json",false)).await;
+        let old_ticket=old["ticket"].as_str().unwrap();
+        let mut stalled=first.open_web_resource(scope.clone(),token.into(),old_ticket.into()).await.unwrap();
+        assert!(first.open_web_resource(scope.clone(),token.into(),old_ticket.into()).await.is_err());
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        fs::write(reports.join("data/ignored.json"),"{\"value\":22}").unwrap();
+        timeout(Duration::from_secs(8),async{
+            loop{if let SignalNotification::Changed{address,name,evidence}=first.next_signal().await.unwrap(){if address==scope&&name=="content:web-changed"&&evidence["capabilityToken"]==token{assert_eq!(evidence["invalid"],false);break;}}}
+        }).await.expect("ignored resource watcher publishes only the issued token");
+        timeout(Duration::from_secs(2),stalled.failed()).await.expect("zero-credit invalidation retires old stream");
+        assert!(matches!(stalled.read().await,Err(ChannelError::StreamClosed(StreamEnd::SourceFailed))));drop(stalled);
+        assert_eq!(bytes(&first,scope.clone(),token,"data/ignored.json").await,b"{\"value\":22}");
+        assert!(timeout(Duration::from_millis(300),second.next_signal()).await.is_err(),"another consumer must not receive token");
+        // Manifest retarget cannot expand the source to owner or a child root.
+        fs::write(&manifest,"runtime:\n  type: static\n  publicRoot: .\n  entry: secret.txt\n").unwrap();
+        assert!(first.call(scope.clone(),"content_source_web_resource",object(prepared(static_token,"secret.txt",true))).await.is_err());
+        call(&first,scope.clone(),"content_source_revoke",json!({"capabilityToken":token})).await;
+        assert!(first.call(scope.clone(),"content_source_web_resource",object(prepared(token,"",true))).await.is_err());
+        // Retire an idle Skill serving by changing its catalogue proof, not its HTML/CSS bytes.
+        fs::remove_file(skill.join("SKILL.md")).unwrap();
+        let refreshed=call(&first,child.clone(),"agent_context_refresh_items",json!({})).await;
+        assert!(!refreshed["items"].as_array().unwrap().iter().any(|v|v["kind"]=="skill"&&v["name"]=="demo"));
+        timeout(Duration::from_secs(8),async{
+            loop{if let SignalNotification::Changed{name,evidence,..}=first.next_signal().await.unwrap(){if name=="content:web-changed"&&evidence["capabilityToken"]==skill_token&&evidence["invalid"]==true{break;}}}
+        }).await.expect("idle Skill proof invalidation");
+        assert_eq!(fs::read(skill.join("guide.css")).unwrap(),b"body{}");
+        assert!(first.call(scope.clone(),"content_source_web_resource",object(prepared(skill_token,"guide.css",true))).await.is_err());
+        // Registration loss with the same directory bytes also revokes idle root.
+        let wide_token=wide["capabilityToken"].as_str().unwrap();
+        let config=svode_core::space_config::read(&root).unwrap();let mut removed=config.clone();removed.spaces=Some(vec![]);
+        svode_core::space_config::write(&root,&removed).unwrap();
+        timeout(Duration::from_secs(8),async{
+            loop{if let SignalNotification::Changed{name,evidence,..}=first.next_signal().await.unwrap(){if name=="content:web-changed"&&evidence["capabilityToken"]==wide_token&&evidence["invalid"]==true{break;}}}
+        }).await.expect("idle registered Space invalidation");
+        assert_eq!(fs::read(root.join("notes/wide.html")).unwrap(),b"wide");
+        svode_core::space_config::write(&root,&config).unwrap();
+        assert!(first.call(scope.clone(),"content_source_web_resource",object(prepared(wide_token,"",true))).await.is_err());
+        assert!(first.call(scope.clone(),"content_source_validate",object(json!({"capabilityToken":wide_token}))).await.is_err());
+        first.disconnect();drop(first);
+        let fresh=connect(&installation,&mut server).await;
+        assert!(fresh.call(scope,"content_source_web_resource",object(prepared(skill_token,"guide.css",true))).await.is_err());
+        server.kill().await.unwrap();
+    }).await.expect("isolated R2 web resource owner fixture");
+}

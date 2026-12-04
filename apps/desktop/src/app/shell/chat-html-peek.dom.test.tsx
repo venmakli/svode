@@ -37,11 +37,11 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
       const args = (raw ?? {}) as Record<string, unknown>;
       calls.push({ command, args });
       switch (command) {
-        case "html_document_app_directory":
+        case "content_source_html_app_directory":
           return String(args.targetPath).startsWith("tools/dash/")
             ? "tools/dash"
             : null;
-        case "html_document_serve":
+        case "open_web_viewport":
           served += 1;
           return {
             capabilityToken: `token-${served}`,
@@ -155,17 +155,18 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
     await render(<Opener />);
     calls.length = 0;
     await openAttachment("/project/reports/report.html");
-    expect(commands("html_document_app_directory")).toEqual([
+    expect(commands("content_source_html_app_directory")).toEqual([
       {
         projectPath: "/project",
         spaceId: null,
         targetPath: "reports/report.html",
       },
     ]);
-    expect(commands("html_document_serve")).toEqual([
+    expect(commands("open_web_viewport")).toEqual([
       {
         source: {
-          kind: "space",
+          kind: "project",
+          profile: "html",
           projectPath: "/project",
           spaceId: null,
           targetPath: "reports/report.html",
@@ -184,7 +185,7 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
     });
     await settle();
     expect(htmlPeek()).toBe(undefined);
-    expect(commands("html_document_revoke")).toEqual([
+    expect(commands("revoke_web_viewport")).toEqual([
       { capabilityToken: `token-${served}` },
     ]);
     await dom.render(null);
@@ -195,8 +196,8 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
     calls.length = 0;
     const path = "/private/tmp/claude/scratchpad/dash.HTM";
     await openAttachment(path);
-    expect(commands("html_document_app_directory")).toEqual([]);
-    expect(commands("html_document_serve")).toEqual([
+    expect(commands("content_source_html_app_directory")).toEqual([]);
+    expect(commands("open_web_viewport")).toEqual([
       { source: { kind: "local", path }, theme: "light" },
     ]);
     expect(commands("html_document_local_inspect")).toEqual([{ path }]);
@@ -212,7 +213,7 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
     });
     await settle();
     expect(htmlPeek()).toBe(undefined);
-    expect(commands("html_document_revoke")).toEqual([
+    expect(commands("revoke_web_viewport")).toEqual([
       { capabilityToken: `token-${served}` },
     ]);
     await dom.render(null);
@@ -222,14 +223,14 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
     await render(<Opener />);
     calls.length = 0;
     await openAttachment(`${APP_FILES}public/index.html`);
-    expect(commands("html_document_app_directory")).toEqual([
+    expect(commands("content_source_html_app_directory")).toEqual([
       {
         projectPath: "/project",
         spaceId: null,
         targetPath: "tools/dash/public/index.html",
       },
     ]);
-    expect(commands("html_document_serve")).toEqual([]);
+    expect(commands("open_web_viewport")).toEqual([]);
     expect(htmlPeek()).toBe(undefined);
     // The peek of its App owner, as the tree opens it.
     expect(commands("get_scope_owner_facts")).toEqual([
@@ -244,7 +245,7 @@ if (process.env.SVODE_CHAT_HTML_PEEK_DOM !== "1") {
     calls.length = 0;
     await openAttachment("/Users/me/guide.pdf");
     expect(commands("plugin:shell|open").length).toBe(1);
-    expect(commands("html_document_serve")).toEqual([]);
+    expect(commands("open_web_viewport")).toEqual([]);
     await dom.render(null);
   });
 

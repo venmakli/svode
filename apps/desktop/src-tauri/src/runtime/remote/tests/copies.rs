@@ -40,6 +40,9 @@ struct ServedCopy {
     reading: Notify,
     gate_content_validate: AtomicBool,
     playback_supported: AtomicBool,
+    web_supported: AtomicBool,
+    web_invalidated_at_issue: AtomicBool,
+    web_streams: std::sync::atomic::AtomicUsize,
     gate_playback_range: AtomicBool,
     playback_ranges: std::sync::atomic::AtomicUsize,
     playback_stopped: AtomicBool,
@@ -77,6 +80,9 @@ impl ServedCopy {
             reading: Notify::new(),
             gate_content_validate: AtomicBool::new(false),
             playback_supported: AtomicBool::new(false),
+            web_supported: AtomicBool::new(false),
+            web_invalidated_at_issue: AtomicBool::new(false),
+            web_streams: std::sync::atomic::AtomicUsize::new(0),
             gate_playback_range: AtomicBool::new(false),
             playback_ranges: std::sync::atomic::AtomicUsize::new(0),
             playback_stopped: AtomicBool::new(false),
@@ -166,6 +172,44 @@ impl ServedCopy {
             if request["type"] == "open_stream" {
                 assert_eq!(request["address"]["project"], json!(self.address));
                 assert_eq!(request["capability"], "content_source");
+                if request["query"]["kind"] == "web_resource" {
+                    assert_eq!(request["query"]["object"], "web-token");
+                    let bytes = match request["query"]["ticket"].as_str() {
+                        Some("entry") => b"HOST WEB".as_slice(),
+                        Some("css") => b"body{}".as_slice(),
+                        Some("stalled") => b"partial".as_slice(),
+                        _ => panic!("unknown prepared ticket"),
+                    };
+                    let stalled = request["query"]["ticket"] == "stalled";
+                    let length = if stalled { 1000 } else { bytes.len() };
+                    self.web_streams.fetch_add(1, Ordering::Relaxed);
+                    let stream = next_stream;
+                    next_stream += 2;
+                    assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"stream","stream_id":stream,"length":length}})).await);
+                    let credit = read_frame(&mut channel).await.unwrap().unwrap();
+                    assert!(
+                        matches!(credit,Frame::Json(ref event) if event["type"]=="stream_credit"&&event["consumed"]==0)
+                    );
+                    write_frame(
+                        &mut channel,
+                        &Frame::Binary {
+                            stream_id: stream,
+                            offset: 0,
+                            payload: bytes.to_vec(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let reason = if stalled {
+                        self.reading.notify_one();
+                        self.respond.notified().await;
+                        "source_failed"
+                    } else {
+                        "complete"
+                    };
+                    assert!(send(&mut channel,json!({"type":"stream_end","stream_id":stream,"offset":bytes.len(),"reason":reason})).await);
+                    continue;
+                }
                 assert_eq!(request["query"]["kind"], "byte_range");
                 assert_eq!(request["query"]["object"], "playback-token");
                 assert_eq!(request["query"]["offset"], 67_108_870);
@@ -345,6 +389,19 @@ impl ServedCopy {
                 && !self.playback_supported.load(Ordering::Relaxed)
             {
                 assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"invalid_parameters","message":"unknown source kind"}}})).await);
+                continue;
+            }
+            if operation == "content_source_web_issue"
+                && !self.web_supported.load(Ordering::Relaxed)
+            {
+                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"capability_unavailable"}}})).await);
+                continue;
+            }
+            if operation == "content_source_validate"
+                && params["capabilityToken"] == "web-token"
+                && self.web_invalidated_at_issue.load(Ordering::Relaxed)
+            {
+                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"address_denied"}}})).await);
                 continue;
             }
             let value = match operation.as_str().unwrap() {
@@ -662,10 +719,28 @@ impl ServedCopy {
                     assert_eq!(params["targetPath"], "../.assets/cover.png");
                     json!({"capabilityToken":"test-content-token","sizeBytes":4,"mimeType":"image/png","sourceSpaceRelative":".","sourcePath":".assets/cover.png"})
                 }
+                "content_source_web_issue" => {
+                    assert_eq!(params["spaceId"], "same/child:space");
+                    assert_eq!(params["targetPath"], "dash");
+                    assert_eq!(params["kind"], "static_app");
+                    assert!(params.get("projectPath").is_none());
+                    json!({"capabilityToken":"web-token","entry":"nested/index.html","sizeBytes":null,"modifiedAt":null})
+                }
+                "content_source_web_resource" => {
+                    assert_eq!(params["capabilityToken"], "web-token");
+                    let (ticket, length, mime) = match params["relative"].as_str() {
+                        Some("") => ("entry", 8, "text/html; charset=utf-8"),
+                        Some("styles/main.css") => ("css", 6, "text/css; charset=utf-8"),
+                        Some("stalled") => ("stalled", 1000, "application/octet-stream"),
+                        Some("badmime") => ("css", 6, "text/html\r\nInvalid"),
+                        _ => panic!("unexpected relative resource"),
+                    };
+                    json!({"ticket":if params["head"]==true{Value::Null}else{json!(ticket)},"length":length,"mime":mime})
+                }
                 "content_source_validate" | "content_source_revoke" => {
                     assert!(matches!(
                         params["capabilityToken"].as_str(),
-                        Some("test-content-token" | "playback-token")
+                        Some("test-content-token" | "playback-token" | "web-token")
                     ));
                     if operation == "content_source_validate"
                         && self.gate_content_validate.load(Ordering::Relaxed)
@@ -2703,4 +2778,111 @@ async fn chat_send_reads_only_device_bytes_and_checks_the_original_copy() {
             .starts_with("svode-remote:")
     );
     assert!(right.chat_prepared.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn web_resource_bridge_uses_exact_route_and_stalled_terminal_failure() {
+    use svode_runtime::content_source::web::Theme;
+    let fixture = tempfile::tempdir().unwrap();
+    let host = ServedCopy::new(&fixture.path().join("host"), "host", "host");
+    let other = ServedCopy::new(&fixture.path().join("other"), "other", "other");
+    host.collection_caps.store(true, Ordering::Relaxed);
+    other.collection_caps.store(true, Ordering::Relaxed);
+    host.web_supported.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let key = routes.prepare_copy(host.address.clone(), host.connector());
+    let other_key = routes.prepare_copy(other.address.clone(), other.connector());
+    let route = choose(&routes, &key).await;
+    let space = child_key(&routes, &key).await;
+    let foreign = routes.project_copy(&other_key).unwrap();
+    foreign.config().await.unwrap();
+    routes.bind("other-window", foreign.clone());
+    let request = json!({"projectPath":key,"spaceId":space,"kind":"static_app","targetPath":"dash","itemId":null});
+    let issued = route
+        .call("content_source_web_issue", request.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(issued["entry"], "nested/index.html");
+    assert!(
+        !issued
+            .to_string()
+            .contains(fixture.path().to_str().unwrap())
+    );
+    let head = route
+        .web_resource("web-token", "styles/main.css", Theme::Light, true)
+        .await
+        .unwrap();
+    assert_eq!(head.0.mime, "text/css; charset=utf-8");
+    assert_eq!(head.0.length, 6);
+    assert!(head.1.is_none());
+    assert_eq!(host.web_streams.load(Ordering::Relaxed), 0);
+    assert!(
+        foreign
+            .web_resource("web-token", "", Theme::Light, false)
+            .await
+            .is_err()
+    );
+    assert!(route.read_content("web-token", false, None).await.is_err());
+    assert!(
+        route
+            .web_resource("web-token", "badmime", Theme::Light, false)
+            .await
+            .is_err()
+    );
+    let (_, body) = route
+        .web_resource("web-token", "styles/main.css", Theme::Dark, false)
+        .await
+        .unwrap();
+    let (mut reader, permit, _cancel) = body.unwrap();
+    assert_eq!(reader.read().await.unwrap().unwrap(), b"body{}");
+    assert!(reader.read().await.unwrap().is_none());
+    drop(reader);
+    drop(permit);
+    let (_, body) = route
+        .web_resource("web-token", "stalled", Theme::Light, false)
+        .await
+        .unwrap();
+    let (mut reader, permit, cancelled) = body.unwrap();
+    let (bytes, confirmation) = reader.read_unconfirmed().await.unwrap().unwrap();
+    assert_eq!(bytes, b"partial");
+    tokio::time::timeout(Duration::from_secs(2), host.reading.notified())
+        .await
+        .unwrap();
+    // No confirmation: the output socket has not accepted its block.
+    host.respond.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), cancelled)
+        .await
+        .expect("terminal failure interrupts processing an already delivered block");
+    drop(confirmation);
+    drop(reader);
+    drop(permit);
+    let stopped = route.web_lifetime("web-token").unwrap();
+    route.release_content_token("web-token");
+    tokio::time::timeout(Duration::from_secs(2), stopped)
+        .await
+        .unwrap();
+    assert!(
+        route
+            .web_resource("web-token", "", Theme::Light, true)
+            .await
+            .is_err()
+    );
+    // An invalidation preceding the response cannot leave a listener
+    // installed for an already retired host root, even without the signal.
+    host.web_invalidated_at_issue.store(true, Ordering::Relaxed);
+    assert!(
+        route
+            .call("content_source_web_issue", request.clone(), None)
+            .await
+            .is_err()
+    );
+    assert!(route.web_lifetime("web-token").is_err());
+    host.web_invalidated_at_issue
+        .store(false, Ordering::Relaxed);
+    host.web_supported.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        route.call("content_source_web_issue", request, None).await,
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
+    assert_eq!(host.web_streams.load(Ordering::Relaxed), 2);
 }

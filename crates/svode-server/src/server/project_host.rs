@@ -40,6 +40,7 @@ struct Installation {
     setup: AgentSetupHost,
     variables: svode_runtime::variables::VariableState,
     context: svode_runtime::agent_context::state::AgentContextState,
+    sources: svode_runtime::content_source::ContentSourceState,
     mcp: svode_runtime::mcp::host::McpConfigState,
     agents: Arc<AgentSessionHost>,
     terminals: svode_runtime::terminal::TerminalManager,
@@ -107,6 +108,7 @@ impl ProjectPlacement {
                 setup,
                 variables: Default::default(),
                 context: svode_runtime::agent_context::state::AgentContextState::new(),
+                sources: Default::default(),
                 mcp: svode_runtime::mcp::host::McpConfigState::new(),
                 agents,
                 terminals,
@@ -135,6 +137,10 @@ impl ProjectPlacement {
 
     pub(super) fn terminals(&self) -> &svode_runtime::terminal::TerminalManager {
         &self.0.terminals
+    }
+
+    pub(super) fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {
+        &self.0.sources
     }
 
     pub(super) fn context(&self) -> &svode_runtime::agent_context::state::AgentContextState {
@@ -338,6 +344,10 @@ impl ProjectPlacement {
 }
 
 impl ProjectHost for ProjectPlacement {
+    fn retire_web_sources(&self, project: &Path) {
+        self.sources().retire_web_project(project);
+    }
+
     fn git(&self) -> Option<&GitService> {
         Some(&self.0.git)
     }
@@ -417,18 +427,19 @@ impl WatchHost for ProjectPlacement {
     }
 
     fn has_byte_sources(&self) -> bool {
-        false
+        self.sources().has_web_sources()
     }
-
     fn collect_byte_source_changes(
         &self,
-        _path: &Path,
-        _removed: bool,
-        _changes: &mut ByteSourceChanges,
+        path: &Path,
+        removed: bool,
+        changes: &mut ByteSourceChanges,
     ) {
+        self.sources().collect_web_changes(path, removed, changes);
     }
-
-    fn publish_byte_source_changes(&self, _changes: ByteSourceChanges) {}
+    fn publish_byte_source_changes(&self, changes: ByteSourceChanges) {
+        self.sources().publish_web_changes(changes);
+    }
 }
 
 struct GitPlacement {

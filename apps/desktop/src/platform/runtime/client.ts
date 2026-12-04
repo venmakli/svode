@@ -170,6 +170,19 @@ export function checkChatAttachments<T>(projectPath: string, attempt: string): P
   return invokeRuntimeRequest<T>({ type: "check_chat_attachments", projectPath, attempt });
 }
 
+/** Device-only isolated presentation; source operations are not exposed to
+ * the renderer. Cleanup identifies the original token, not the current copy. */
+export function invokeWebViewport<T>(
+  request: Record<string, unknown>,
+  projectPath?: string,
+): Promise<T> {
+  return invokeRuntimeRequest<T>(
+    request,
+    {},
+    isRemoteCopyKey(projectPath) ? getActiveCopySession() : undefined,
+  );
+}
+
 async function invokeRuntimeRequest<T>(
   request: Record<string, unknown>,
   transport: Record<string, unknown> = {},

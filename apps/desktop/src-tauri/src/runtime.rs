@@ -54,6 +54,7 @@ const CAPABILITIES: &[Capability] = &[
 
 pub(crate) mod copy_address;
 mod git_transfer;
+mod web_viewport;
 mod window_connection;
 
 use window_connection::DesktopRequest;
@@ -119,6 +120,27 @@ impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
         self.app
             .state::<crate::app_windows::AppWindowState>()
             .admits_content_project(self.host, self.window_label, project)
+    }
+    async fn web_source_watch(
+        &self,
+        project: &Path,
+        space: &Path,
+    ) -> Result<Option<svode_runtime::watcher::WatchLease>, RuntimeError> {
+        svode_runtime::watcher::lease_source_watch(
+            DesktopProjectHost(self.app.clone()),
+            project.to_path_buf(),
+            space.to_path_buf(),
+        )
+        .await
+        .map(Some)
+        .map_err(RuntimeError::from)
+    }
+    fn web_source_notifier(
+        &self,
+        _project: &Path,
+        _space_id: Option<&str>,
+    ) -> Result<svode_runtime::content_source::web::Notify, RuntimeError> {
+        Ok(web_viewport::notifier(self.app, self.webview_label))
     }
 }
 
@@ -466,6 +488,12 @@ pub(crate) async fn runtime_request(
             .await?;
             return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
         }
+        DesktopRequest::Viewport(request) => {
+            let result =
+                Box::pin(request.handle(app, label, window_label, copy_session, source_epoch))
+                    .await?;
+            return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+        }
         DesktopRequest::Window(request) => {
             let result = request.handle(app, window_label, copy_session).await?;
             return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
@@ -486,6 +514,10 @@ pub(crate) async fn runtime_request(
             // is internal to that adapter, not a second renderer wire.
             if operation.starts_with("attachments_import_")
                 || operation.starts_with("session_attachments_")
+                || matches!(
+                    operation.as_str(),
+                    "content_source_web_issue" | "content_source_web_resource"
+                )
             {
                 return Err(RuntimeError::CapabilityUnavailable);
             }

@@ -215,7 +215,7 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
     let reads = 0;
     mockNativeIpc(
       async (command, args) => {
-        if (command === "html_document_app_directory") {
+        if (command === "content_source_html_app_directory") {
           htmlQuestions.push(args);
           await htmlAnswered;
           const { targetPath } = args as { targetPath: string };
@@ -362,7 +362,8 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
         f.query("[data-scope-owner]")?.getAttribute("data-scope-owner"),
       ).toBe("collection-directory:tasks/README.md:collection");
       schema = false;
-      const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
+      const { emitNativeTestEvent: emit } =
+        await import("@/platform/native/testing");
       await act(async () => {
         await emit("file:deleted", {
           space: spacePath,
@@ -703,7 +704,8 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
         hasApp: false,
       };
     });
-    const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
+    const { emitNativeTestEvent: emit } =
+      await import("@/platform/native/testing");
     const vanish = async (path: string, eventPath = path) => {
       gone.add(path);
       await act(async () => {
@@ -953,7 +955,8 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
       await f.settle();
       expect(selectedTab()).toBe("Readme");
       const mounts = scopeMounts;
-      const { emitNativeTestEvent: emit } = await import("@/platform/native/testing");
+      const { emitNativeTestEvent: emit } =
+        await import("@/platform/native/testing");
       readme = false;
       await act(async () => {
         await emit("file:deleted", {

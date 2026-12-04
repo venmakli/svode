@@ -1,3 +1,5 @@
+import * as m from "@/paraglide/messages.js";
+import { listenScopedSignal } from "@/platform/runtime/signals";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   RemoteRuntimeActionError,
@@ -99,6 +101,48 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
       unlisten?.();
     };
   }, [ownerPath, projectPath, refresh, spaceId, spacePath]);
+
+  useEffect(() => {
+    if (!isRemoteCopyKey(projectPath)) return;
+    let closed = false;
+    let unlisten: (() => void) | undefined;
+    void listenScopedSignal(
+      { kind: "project", project: projectPath },
+      (signal) => {
+        if (
+          closed ||
+          signal.name !== "runtime:connection" ||
+          signal.payload.projectPath !== projectPath ||
+          ["connected", "restarted"].includes(signal.payload.status.phase)
+        )
+          return;
+        operationRef.current += 1;
+        setResult((current) => {
+          if (
+            current.key !== sessionKey ||
+            (current.session.status !== "loading" &&
+              (current.session.status !== "ready" ||
+                current.session.runtimeType !== "static"))
+          )
+            return current;
+          return {
+            key: sessionKey,
+            session: {
+              status: "error",
+              reason: m.page_save_reason_disconnected(),
+            },
+          };
+        });
+      },
+    ).then((stop) => {
+      if (closed) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      closed = true;
+      unlisten?.();
+    };
+  }, [projectPath, sessionKey]);
 
   const session = useMemo<AppSession>(
     () => (result.key === sessionKey ? result.session : { status: "loading" }),
@@ -206,7 +250,10 @@ export function useAppSession(owner: AppOwner, variablesOpen = false) {
       runProcessControl("retry");
       return;
     }
-    refresh(!isRemoteCopyKey(projectPath));
+    refresh(
+      (session.status === "ready" && session.runtimeType === "static") ||
+        !isRemoteCopyKey(projectPath),
+    );
   }, [projectPath, refresh, runProcessControl, session]);
 
   return {
