@@ -21,10 +21,6 @@ impl GitState {
         &self.0
     }
 
-    pub(crate) fn detected(&self) -> Option<&GitCli> {
-        self.0.detected()
-    }
-
     pub(crate) fn require_cli(&self) -> Result<GitCli, AppError> {
         Ok(self.0.require_cli()?)
     }

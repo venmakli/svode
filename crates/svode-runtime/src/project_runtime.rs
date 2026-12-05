@@ -93,6 +93,24 @@ impl Default for ProjectRuntime {
     }
 }
 
+/// A provisioning operation retains the same physical claim as project service
+/// without publishing operational stores. The ProjectAccess owner serializes
+/// preparation against explicit opening/retirement.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct PreparationClaim<'a> {
+    runtime: &'a ProjectRuntime,
+    inserted: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for PreparationClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(project) = self.inserted.take() {
+            self.runtime.claims.lock().unwrap().remove(&project);
+        }
+    }
+}
+
 impl ProjectRuntime {
     pub fn index(&self) -> &IndexRuntimeState {
         &self.index
@@ -278,6 +296,31 @@ impl ProjectRuntime {
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
         self.open_project_locked(host, project).await
+    }
+
+    /// Register an already acquired physical lease for the Git host's
+    /// authorization checks during preparation. Do not open stores or replace
+    /// a previously served project's claim.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn preparation_claim(
+        &self,
+        project: &Path,
+        claim: crate::local::ProjectLease,
+    ) -> Result<PreparationClaim<'_>, crate::error::AppError> {
+        let path = project.canonicalize()?;
+        claim.validate(&path)?;
+        let mut claims = self.claims.lock().unwrap();
+        let inserted = if let Some(existing) = claims.get(&path) {
+            existing.validate(&path)?;
+            None
+        } else {
+            claims.insert(path.clone(), claim);
+            Some(path)
+        };
+        Ok(PreparationClaim {
+            runtime: self,
+            inserted,
+        })
     }
 
     /// Retain ownership over preparation, watchers, stores and their cleanup.

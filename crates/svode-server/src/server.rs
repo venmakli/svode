@@ -31,7 +31,7 @@ use svode_runtime::local::{
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
-use access::ProjectAccess;
+use access::{CallerAuthority, ProjectAccess};
 use connection::ClientPlacement;
 use project_host::ProjectPlacement;
 
@@ -542,7 +542,8 @@ async fn serve(
                                 // A bare Interface authenticates the local OS account.
                                 // Explicit local opening doesn't depend on service mode.
                                 owner_device.is_none().then(|| access.clone()),
-                                owner_device.is_some().then(|| access.clone()),
+                                Some(access.clone()),
+                                if owner_device.is_some() { CallerAuthority::OwnerDevice } else { CallerAuthority::Local },
                                 owner_device.unwrap_or_else(||caller.identity()).device_id.to_string(),
                                 owner_device.unwrap_or_else(||caller.identity()),
                             );
@@ -551,7 +552,12 @@ async fn serve(
                                     .with_owner_profile(runtime.clone(), caller)
                                     .with_project_selection(runtime.clone(), move |selection| {
                                         let access = access.clone();
-                                        async move { access.select(selection).await }
+                                        async move {
+                                            match access.select(selection, CallerAuthority::OwnerDevice, false, None).await? {
+                                                svode_runtime::project_open::LocalSelectionOutcome::Opened { address } => Ok(address),
+                                                svode_runtime::project_open::LocalSelectionOutcome::ConfigUnreadable { .. } => Err(svode_runtime::RuntimeError::AddressDenied),
+                                            }
+                                        }
                                     }),
                                 None => registry.with_project_catalogue(runtime.clone()),
                             }

@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use tauri::ipc::Invoke;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -10,22 +9,17 @@ use crate::app_windows::{WindowBinding, WindowView};
 use crate::commands::{blocking, ordered};
 use crate::error::AppError;
 use crate::git::GitState;
-use crate::git::access::{RepositoryAccessSnapshot, require_repository_mutation};
-use crate::git::commands::init_repo_with_policy;
+use crate::git::access::require_repository_mutation;
 use crate::index::IndexKey;
 use crate::project_runtime::ProjectRuntimeState;
 use crate::routines::RoutineSchedulerState;
 use crate::runtime::LocalRuntime;
-use crate::space::{config, settings, types::*};
-use svode_core::git::autocommit::{AutocommitService, SystemCommitKind};
-use svode_core::git::local_repair;
+use crate::space::{settings, types::*};
 use svode_core::project::registry::{self, RegistryEntry};
 use svode_core::project::root as project_create;
-use svode_core::project::scaffold;
 use svode_core::system_path;
 use svode_runtime::project_provisioning::{
-    self, ProjectProvisioningOperations, import_existing_submodules_if_possible,
-    read_registered_config, root_project_info,
+    self, ProjectProvisioningOperations, read_registered_config, root_project_info,
 };
 use svode_runtime::projects::{
     EnterProjectResult, LocalPath, ProjectOperations, ProjectWindowRequest, SpaceInfo,
@@ -52,30 +46,6 @@ impl ProjectEntry {
     fn records_open(self) -> bool {
         self == Self::Open
     }
-}
-
-fn automatic_repairs_allowed(
-    result: Result<RepositoryAccessSnapshot, AppError>,
-    repository: &Path,
-) -> bool {
-    match result {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::info!(
-                repository = %repository.display(),
-                error_kind = error.kind(),
-                "skipping automatic tracked repository repairs"
-            );
-            false
-        }
-    }
-}
-
-async fn allow_automatic_repository_repairs(app: &AppHandle, repository: &Path) -> bool {
-    automatic_repairs_allowed(
-        require_repository_mutation(app, repository).await,
-        repository,
-    )
 }
 
 /// The window follows a change of `spaces` it made itself; the watcher
@@ -163,7 +133,6 @@ async fn enter_project(
     app: &AppHandle,
     window_label: &str,
     git_state: &GitState,
-    autocommit: &AutocommitService,
     project_runtime: &ProjectRuntimeState,
     config_dir: &Path,
     sp_ref: RegistryEntry,
@@ -210,7 +179,7 @@ async fn enter_project(
             if opening_claim.is_some() {
                 // Check the source before preparing the embedded project.
                 read_registered_config(&project_path)?;
-                prepare_project(app, git_state, autocommit, &project_path).await?;
+                prepare_project(app, git_state, &project_path).await?;
             }
             if app.get_webview_window(window_label).is_none() {
                 return Err(AppError::General(
@@ -288,53 +257,14 @@ async fn enter_project(
 async fn prepare_project(
     app: &AppHandle,
     git_state: &GitState,
-    autocommit: &AutocommitService,
     project_path: &Path,
 ) -> Result<(), AppError> {
-    let project_path = project_path.to_path_buf();
-    let readme_existed_before = project_path.join("README.md").exists();
-    let has_git = project_path.join(".git").exists();
-    let repairs_allowed = !has_git || allow_automatic_repository_repairs(app, &project_path).await;
-    let gitignore_changed = if repairs_allowed {
-        crate::git::delivery::repair_scope(app, &project_path, &project_path).await?
-            == local_repair::RepairOutcome::Changed
-    } else {
-        false
-    };
-    // An imported submodule waits for its creation commit, which opening the
-    // project makes (05 «Коммиты создания» n. 2).
-    if repairs_allowed {
-        import_existing_submodules_if_possible(git_state.runtime(), &project_path).await;
-    }
-    if gitignore_changed {
-        if let Err(e) = autocommit
-            .commit_system_now(
-                project_path.clone(),
-                project_path.clone(),
-                SystemCommitKind::Gitignore,
-            )
-            .await
-        {
-            tracing::warn!("commit .gitignore repair failed for project open: {e}");
-        }
-    }
-
-    // A config that cannot be read leaves the project without a README repair.
-    let (cfg, config_unreadable) = read_registered_config(&project_path)?;
-    let readme_created = if repairs_allowed && config_unreadable.is_none() {
-        scaffold::ensure_scope_readme(&project_path, &cfg.name)?
-    } else {
-        false
-    };
-    if readme_created && project_path.join(".git").exists() && !readme_existed_before {
-        if let Err(e) = autocommit
-            .commit_scope_readme(project_path.clone(), project_path.clone())
-            .await
-        {
-            tracing::warn!("commit README scaffold failed for project open: {e}");
-        }
-    }
-    Ok(())
+    project_provisioning::prepare_project(
+        git_state.runtime(),
+        crate::git::delivery::service(app).inner().as_ref(),
+        project_path,
+    )
+    .await
 }
 
 // --- Spaces ---
@@ -384,7 +314,6 @@ impl ProjectOperations for LocalRuntime<'_> {
     async fn open_project_folder(&self, path: String) -> Result<SpaceInfo, AppError> {
         let app = self.app.clone();
         let git_state = self.app.state::<GitState>();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
         let config_dir = app
             .path()
             .app_config_dir()
@@ -411,107 +340,27 @@ impl ProjectOperations for LocalRuntime<'_> {
 
         let _opening_claim = crate::project_runtime::claim_project(&app, sp_path).await?;
 
-        // Track whether `.svode/` was present before we touched the folder —
-        // only commit scaffold when we created it or added the scope README.
-        let svode_existed_before = sp_path.join(".svode").join("config.json").exists();
-        let readme_existed_before = sp_path.join("README.md").exists();
-
-        let had_git_before = sp_path.join(".git").exists();
-        let preauthorized_readme_repair =
-            had_git_before && svode_existed_before && !readme_existed_before;
-        if preauthorized_readme_repair {
-            require_repository_mutation(&app, sp_path).await?;
-        }
-        let project_create::OpenedProject {
-            id,
-            config: mut cfg,
-            config_unreadable,
-        } = project_create::open_folder(&config_dir, sp_path)?;
-        refresh_recent_projects_menu(&app);
-        app.state::<RoutineSchedulerState>().sync(&app);
-        let repairs_allowed = !had_git_before
-            || !svode_existed_before
-            || preauthorized_readme_repair
-            || allow_automatic_repository_repairs(&app, sp_path).await;
-        let gitignore_changed = if had_git_before && repairs_allowed {
-            crate::git::delivery::repair_scope(&app, sp_path, sp_path).await?
-                == local_repair::RepairOutcome::Changed
-        } else {
-            false
-        };
-        let imported_submodules = if repairs_allowed {
-            import_existing_submodules_if_possible(git_state.runtime(), sp_path).await
-        } else {
-            0
-        };
-        if imported_submodules > 0 {
-            cfg = config::read_space_config(sp_path)?;
-        }
-
-        if !had_git_before {
-            if let Some(cli) = git_state.detected() {
-                let lock = git_state.get_lock(sp_path).await;
-                let _guard = lock.lock().await;
-                if let Err(e) = init_repo_with_policy(cli, sp_path).await {
-                    tracing::warn!("git init failed for opened folder: {e}");
-                }
-            }
-        }
-
-        // If the folder was already a git repo but we just scaffolded .svode/
-        // or README.md into it, commit the scaffold on top of HEAD.
-        let readme_created = !readme_existed_before && sp_path.join("README.md").exists();
-        if had_git_before && (!svode_existed_before || readme_created) {
-            let commit_result = if !svode_existed_before && readme_existed_before {
-                autocommit
-                    .commit_scaffold(sp_path.to_path_buf(), sp_path.to_path_buf())
-                    .await
-            } else if !svode_existed_before {
-                autocommit
-                    .commit_scaffold_with_readme(sp_path.to_path_buf(), sp_path.to_path_buf())
-                    .await
-            } else {
-                autocommit
-                    .commit_scope_readme(sp_path.to_path_buf(), sp_path.to_path_buf())
-                    .await
-            };
-            if let Err(e) = commit_result {
-                tracing::warn!("commit_scaffold failed for opened folder: {e}");
-            }
-        } else if had_git_before
-            && gitignore_changed
-            && let Err(e) = autocommit
-                .commit_system_now(
-                    sp_path.to_path_buf(),
-                    sp_path.to_path_buf(),
-                    SystemCommitKind::Gitignore,
-                )
-                .await
-        {
-            tracing::warn!("commit .gitignore repair failed for opened folder: {e}");
-        }
-
-        crate::git::delivery::repair_project(&app, sp_path).await;
-
-        Ok(root_project_info(
-            id,
+        project_provisioning::open_folder(
+            git_state.runtime(),
+            crate::git::delivery::service(&app).inner().as_ref(),
+            &config_dir,
             sp_path,
-            &cfg,
-            None,
-            config_unreadable,
-        ))
+            || {
+                refresh_recent_projects_menu(&app);
+                app.state::<RoutineSchedulerState>().sync(&app);
+            },
+        )
+        .await
     }
     async fn open_project(&self, id: String) -> Result<EnterProjectResult, AppError> {
         let project = self.registered_project(id).await?;
         let app = self.app.clone();
         let git_state = self.app.state::<GitState>();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
         let project_runtime = self.app.state::<ProjectRuntimeState>();
         enter_project(
             &app,
             self.window_label,
             &git_state,
-            &autocommit,
             &project_runtime,
             self.host.config_dir(),
             project,
@@ -527,7 +376,6 @@ impl ProjectOperations for LocalRuntime<'_> {
     ) -> Result<EnterProjectResult, AppError> {
         let app = self.app.clone();
         let git_state = self.app.state::<GitState>();
-        let autocommit = self.app.state::<Arc<AutocommitService>>();
         let project_runtime = self.app.state::<ProjectRuntimeState>();
         let request = decode_window_request(request)?;
         let project = self.registered_project(id).await?;
@@ -535,7 +383,6 @@ impl ProjectOperations for LocalRuntime<'_> {
             &app,
             self.window_label,
             &git_state,
-            &autocommit,
             &project_runtime,
             self.host.config_dir(),
             project,
@@ -768,7 +615,6 @@ fn decode_window_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::access::RepositoryAccessStatus;
     use svode_runtime::projects::PathKind;
     use svode_runtime::spaces::project_probe_path;
 
@@ -874,32 +720,6 @@ mod tests {
         };
         assert_eq!(file_kind, unreadable(PathKind::File));
         assert_eq!(folder_kind, unreadable(PathKind::Directory));
-    }
-
-    #[test]
-    fn automatic_open_repairs_are_skipped_when_access_gate_denies() {
-        let repository = Path::new("/project");
-        assert!(!automatic_repairs_allowed(
-            Err(AppError::RepositoryAccessDenied {
-                repository_id: "repo".to_string(),
-                status: "read_only".to_string(),
-                reason: "auth_required".to_string(),
-                blockers: Vec::new(),
-            }),
-            repository,
-        ));
-        assert!(automatic_repairs_allowed(
-            Ok(RepositoryAccessSnapshot {
-                repository_id: "repo".to_string(),
-                generation: 1,
-                status: RepositoryAccessStatus::Local,
-                reason: None,
-                checked_at: None,
-                expires_at: None,
-                last_known_status: None,
-            }),
-            repository,
-        ));
     }
 
     #[test]

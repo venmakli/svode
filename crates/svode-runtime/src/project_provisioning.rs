@@ -16,7 +16,10 @@ use svode_core::git::{
 };
 use svode_core::index::resolver::SpaceStatus;
 use svode_core::project::root as project_create;
-use svode_core::project::{registry::RegistryEntry, scaffold::folder_name};
+use svode_core::project::{
+    registry::RegistryEntry,
+    scaffold::{self, folder_name},
+};
 use svode_core::space_config::{SpaceConfig, SpaceConfigError, SpaceRef, Unreadable};
 use svode_core::storage::lfs::LfsState;
 use svode_core::system_path;
@@ -77,7 +80,191 @@ pub async fn create(
     Ok(root_project_info(id, &created.path, &config, None, None))
 }
 
-/// A remote clone is not a registered project until preparation ends.
+fn automatic_repairs_allowed(result: Result<(), AppError>, repository: &Path) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::info!(
+                repository = %repository.display(),
+                error_kind = error.kind(),
+                "skipping automatic tracked repository repairs"
+            );
+            false
+        }
+    }
+}
+
+/// Explicit opening of a selected native folder: initialize if needed,
+/// retain existing bytes/identity and repair only with host Git permission.
+pub async fn open_folder(
+    runtime: &GitRuntime,
+    git: &GitService,
+    config_dir: &Path,
+    sp_path: &Path,
+    registered: impl FnOnce() + Send,
+) -> Result<SpaceInfo, AppError> {
+    use svode_core::git::host::GitHost;
+    // Track whether `.svode/` was present before we touched the folder —
+    // only commit scaffold when we created it or added the scope README.
+    let svode_existed_before = sp_path.join(".svode").join("config.json").exists();
+    let readme_existed_before = sp_path.join("README.md").exists();
+
+    let had_git_before = sp_path.join(".git").exists();
+    let preauthorized_readme_repair =
+        had_git_before && svode_existed_before && !readme_existed_before;
+    if preauthorized_readme_repair {
+        git.authorize_repository(sp_path).await?;
+    }
+    let project_create::OpenedProject {
+        id,
+        config: mut cfg,
+        config_unreadable,
+    } = project_create::open_folder(config_dir, sp_path)?;
+    registered();
+    let repairs_allowed = !had_git_before
+        || !svode_existed_before
+        || preauthorized_readme_repair
+        || automatic_repairs_allowed(
+            git.authorize_repository(sp_path).await.map_err(Into::into),
+            sp_path,
+        );
+    let gitignore_changed = if had_git_before && repairs_allowed {
+        git.repair_scope(sp_path, sp_path).await? == local_repair::RepairOutcome::Changed
+    } else {
+        false
+    };
+    let imported_submodules = if repairs_allowed {
+        import_existing_submodules_if_possible(runtime, sp_path).await
+    } else {
+        0
+    };
+    if imported_submodules > 0 {
+        cfg = svode_core::space_config::read(sp_path)?;
+    }
+
+    if !had_git_before {
+        if let Some(cli) = runtime.detected() {
+            let lock = runtime.get_lock(sp_path).await;
+            let _guard = lock.lock().await;
+            if let Err(e) = ops::init_with_optional_scaffold_commit(
+                cli,
+                sp_path,
+                svode_core::git::policy::effective_user_policy(sp_path).auto_commit_structural,
+            )
+            .await
+            {
+                tracing::warn!("git init failed for opened folder: {e}");
+            }
+        }
+    }
+
+    // If the folder was already a git repo but we just scaffolded .svode/
+    // or README.md into it, commit the scaffold on top of HEAD.
+    let autocommit = git.autocommit();
+    let readme_created = !readme_existed_before && sp_path.join("README.md").exists();
+    if had_git_before && (!svode_existed_before || readme_created) {
+        let commit_result = if !svode_existed_before && readme_existed_before {
+            autocommit
+                .commit_scaffold(sp_path.to_path_buf(), sp_path.to_path_buf())
+                .await
+        } else if !svode_existed_before {
+            autocommit
+                .commit_scaffold_with_readme(sp_path.to_path_buf(), sp_path.to_path_buf())
+                .await
+        } else {
+            autocommit
+                .commit_scope_readme(sp_path.to_path_buf(), sp_path.to_path_buf())
+                .await
+        };
+        if let Err(e) = commit_result {
+            tracing::warn!("commit_scaffold failed for opened folder: {e}");
+        }
+    } else if had_git_before
+        && gitignore_changed
+        && let Err(e) = autocommit
+            .commit_system_now(
+                sp_path.to_path_buf(),
+                sp_path.to_path_buf(),
+                SystemCommitKind::Gitignore,
+            )
+            .await
+    {
+        tracing::warn!("commit .gitignore repair failed for opened folder: {e}");
+    }
+
+    git.repair_project(sp_path).await;
+
+    Ok(root_project_info(
+        id,
+        sp_path,
+        &cfg,
+        None,
+        config_unreadable,
+    ))
+}
+
+/// Preserve the root-project open repair policy before serving a selected copy.
+pub async fn prepare_project(
+    runtime: &GitRuntime,
+    git: &GitService,
+    project_path: &Path,
+) -> Result<(), AppError> {
+    use svode_core::git::host::GitHost;
+    let autocommit = git.autocommit();
+    let project_path = project_path.to_path_buf();
+    let readme_existed_before = project_path.join("README.md").exists();
+    let has_git = project_path.join(".git").exists();
+    let repairs_allowed = !has_git
+        || automatic_repairs_allowed(
+            git.authorize_repository(&project_path)
+                .await
+                .map_err(Into::into),
+            &project_path,
+        );
+    let gitignore_changed = if repairs_allowed {
+        git.repair_scope(&project_path, &project_path).await?
+            == local_repair::RepairOutcome::Changed
+    } else {
+        false
+    };
+    // An imported submodule waits for its creation commit, which opening the
+    // project makes (05 «Коммиты создания» n. 2).
+    if repairs_allowed {
+        import_existing_submodules_if_possible(runtime, &project_path).await;
+    }
+    if gitignore_changed {
+        if let Err(e) = autocommit
+            .commit_system_now(
+                project_path.clone(),
+                project_path.clone(),
+                SystemCommitKind::Gitignore,
+            )
+            .await
+        {
+            tracing::warn!("commit .gitignore repair failed for project open: {e}");
+        }
+    }
+
+    // A config that cannot be read leaves the project without a README repair.
+    let (cfg, config_unreadable) = read_registered_config(&project_path)?;
+    let readme_created = if repairs_allowed && config_unreadable.is_none() {
+        scaffold::ensure_scope_readme(&project_path, &cfg.name)?
+    } else {
+        false
+    };
+    if readme_created && project_path.join(".git").exists() && !readme_existed_before {
+        if let Err(e) = autocommit
+            .commit_scope_readme(project_path.clone(), project_path.clone())
+            .await
+        {
+            tracing::warn!("commit README scaffold failed for project open: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Local clones preserve their existing early registration, including a
+/// later repair error. Paired owner-device clones register after preparation.
 #[derive(Clone, Copy)]
 pub enum CloneRegistration {
     BeforeRepairs,
@@ -115,15 +302,15 @@ pub async fn clone<G: Send>(
     svode_core::git::version_context::admit_repositories([path.to_path_buf()]).await?;
     let scaffold = svode_core::project::scaffold::open(
         path,
-        &svode_core::project::scaffold::folder_name(path),
+        &folder_name(path),
         "",
         "",
         svode_core::project::scaffold::Storage::Own,
     )?;
     let mut cfg = scaffold.config;
     let config_unreadable = scaffold.config_unreadable;
-    // Embedded's existing recent-menu and scheduler notification follows
-    // early registration. Host preparation stays private until complete.
+    // Local catalogue/menu/scheduler observers keep their early registration
+    // semantics. Paired preparation remains private until complete.
     let early_id = if matches!(registration, CloneRegistration::BeforeRepairs) {
         let id = svode_core::project::registry::register(config_dir, path)?;
         registered();
@@ -382,6 +569,21 @@ pub fn has_schema_capability(path: &Path, status: SpaceStatus) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_open_repairs_are_skipped_when_access_gate_denies() {
+        let repository = Path::new("/project");
+        assert!(!automatic_repairs_allowed(
+            Err(AppError::RepositoryAccessDenied {
+                repository_id: "repo".to_string(),
+                status: "read_only".to_string(),
+                reason: "auth_required".to_string(),
+                blockers: Vec::new(),
+            }),
+            repository,
+        ));
+        assert!(automatic_repairs_allowed(Ok(()), repository,));
+    }
+
     use super::*;
 
     #[test]

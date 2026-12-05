@@ -572,9 +572,41 @@ async fn prepared_client_only_host_and_windows_use_exact_local_process() {
                 .unwrap()
                 .success()
         );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .args(["add", "-A"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .args([
+                    "-c",
+                    "user.name=Route fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    "Source fixture"
+                ])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
         registry::add(&config, id, project.to_str().unwrap()).unwrap();
     }
     symlink(root.join("first"), root.join("alias")).unwrap();
+    let malformed = root.join("malformed");
+    fs::create_dir_all(malformed.join(".svode")).unwrap();
+    fs::write(malformed.join(".svode/config.json"), b"{").unwrap();
+    registry::add(&config, "malformed", malformed.to_str().unwrap()).unwrap();
     let routes = RemoteRoutes::client_only(config.clone());
     assert!(routes.is_client_only());
     assert!(matches!(
@@ -668,6 +700,7 @@ async fn prepared_client_only_host_and_windows_use_exact_local_process() {
 
 async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     use local::LocalHostIntent::{ExplicitStart, JoinOnly};
+    use local::RegisteredLocalOpening;
 
     let config = svode_core::runtime::device::config_dir().unwrap();
     let initial_registry = registry::read(&config).unwrap();
@@ -724,7 +757,7 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     assert!(!missing.exists());
     assert!(routes.window("missing").is_none());
     assert_eq!(registry::read(&config).unwrap(), initial_registry);
-    let other = RemoteRoutes::client_only(config);
+    let other = RemoteRoutes::client_only(config.clone());
     assert!(matches!(
         other
             .open_local_project(
@@ -742,14 +775,28 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         .open_local_project("first", host, alias.clone())
         .await
         .unwrap();
-    let second = routes
-        .open_local_project(
+    let second_address = ProjectAddress {
+        machine_id: first.machine_id(),
+        project_id: "copy-2".into(),
+    };
+    let RegisteredLocalOpening::Opened {
+        route: second,
+        project: snapshot,
+    } = routes
+        .open_local_registered_project(
             "second",
             routes.local_host(JoinOnly).await.unwrap(),
-            second_path.clone(),
+            second_address.clone(),
+            false,
         )
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("valid registered selection must hydrate");
+    };
+    assert_eq!(snapshot.id, "copy-2");
+    assert_eq!(Path::new(&snapshot.path), second_path);
+    assert_eq!(registry::read(&config).unwrap(), initial_registry);
     assert!(!first.is_external() && !second.is_external());
     assert_eq!(first.machine_id(), second.machine_id());
     assert_eq!(first.address.project_id, "copy-1");
@@ -833,6 +880,147 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         fs::read_to_string(root.join("second/notes/note.md")).unwrap(),
         "Local second\n"
     );
+    // Provision new storage on the local host even while a remote window
+    // exists. Preserve the returned registration ID for subsequent actions.
+    let provision = routes.local_host(JoinOnly).await.unwrap();
+    let new_path = root.join("created");
+    assert_eq!(
+        provision
+            .provisioning_call("project_target_exists", json!({"path":new_path}), None)
+            .await
+            .unwrap(),
+        false
+    );
+    let created = provision
+        .provisioning_call(
+            "create_project",
+            json!({"name":"Created", "icon":"", "description":null, "path":new_path}),
+            None,
+        )
+        .await
+        .unwrap();
+    let created_address = ProjectAddress {
+        machine_id: first.machine_id(),
+        project_id: created["id"].as_str().unwrap().into(),
+    };
+    // Explicit registered selection records the exact ID; Home activation
+    // above did not. Reopening an already served copy has no new index job.
+    let RegisteredLocalOpening::Opened {
+        route: opened_route,
+        project: selected,
+    } = routes
+        .open_local_registered_project(
+            "second-open",
+            routes.local_host(JoinOnly).await.unwrap(),
+            second_address.clone(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("valid registered selection must hydrate");
+    };
+    assert_eq!(selected.id, second_address.project_id);
+    assert_eq!(
+        registry::read(&config).unwrap().last_active,
+        Some(selected.id)
+    );
+    // Retarget a bound window to an unreadable config. The result retains
+    // the exact fallback snapshot/reason but must not retain the previous
+    // window's route or build stores for malformed project data.
+    let malformed_address = ProjectAddress {
+        machine_id: first.machine_id(),
+        project_id: "malformed".into(),
+    };
+    let RegisteredLocalOpening::ConfigUnreadable { project: fallback } = routes
+        .open_local_registered_project(
+            "second-open",
+            routes.local_host(JoinOnly).await.unwrap(),
+            malformed_address.clone(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("degraded registered outcome expected");
+    };
+    assert_eq!(fallback.id, malformed_address.project_id);
+    assert_eq!(
+        fallback.config_unreadable,
+        Some(svode_core::space_config::Unreadable::NotJson)
+    );
+    assert!(routes.window("second-open").is_none());
+    assert!(opened_route.live().is_err());
+    assert!(registry::read(&config).unwrap().last_active.as_deref() == Some("malformed"));
+    assert_eq!(
+        fs::read(root.join("malformed/.svode/config.json")).unwrap(),
+        b"{"
+    );
+    assert!(!root.join("malformed/.svode/index.db").exists());
+    assert!(matches!(
+        provision.provisioning_call("delete_project", json!({"id":created_address.project_id,"hostAddress":second_address,"deleteFiles":false}),None).await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    // The new project remains unserved: registration itself must not open
+    // index stores. Its exact removal cannot race its own index startup.
+    assert!(!new_path.join(".svode/index.db").exists());
+    provision
+        .provisioning_call(
+            "delete_project",
+            json!({"id":created_address.project_id,"deleteFiles":true}),
+            None,
+        )
+        .await
+        .unwrap();
+    provision
+        .check_local_removal(&created_address, Some(&new_path))
+        .await
+        .unwrap();
+    assert!(!new_path.exists());
+    let malformed_path = root.join("malformed");
+    provision
+        .provisioning_call(
+            "delete_project",
+            json!({"id":malformed_address.project_id,"deleteFiles":false}),
+            None,
+        )
+        .await
+        .unwrap();
+    provision
+        .check_local_removal(&malformed_address, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        provision
+            .check_local_removal(&malformed_address, Some(&malformed_path))
+            .await,
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
+    assert_eq!(
+        fs::read(malformed_path.join(".svode/config.json")).unwrap(),
+        b"{"
+    );
+
+    // Clone progress follows the retained host connection. Disposing the
+    // presentation sink is not a cancellation or replay of accepted work.
+    let clone_path = root.join("adapter-clone");
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let progress = svode_runtime::stream::Stream::new(move |message| {
+        let _ = send.send(serde_json::from_str::<Value>(&message).unwrap());
+        false
+    });
+    let cloned=provision.provisioning_call(
+        "project_clone",
+        json!({"url":format!("file://{}",root.join("first").display()),"targetPath":clone_path,"progressId":null}),
+        Some(&progress),
+    ).await.unwrap();
+    assert_eq!(receive.try_recv().unwrap()["spacePath"], json!(clone_path));
+    assert_eq!(
+        fs::read_to_string(clone_path.join("notes/note.md")).unwrap(),
+        "Local first\n"
+    );
+    assert_ne!(cloned["id"], first.address.project_id);
+
     first.close();
     second.close();
     remote.close();

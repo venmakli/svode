@@ -14,6 +14,8 @@ use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result
 use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, Scope};
 
 pub const OPEN_OPERATION: &str = "local_project_open";
+pub const OPEN_FOLDER_OPERATION: &str = "open_project_folder";
+pub const LOCAL_SELECT_OPERATION: &str = "local_project_select";
 pub const LIST_OPERATION: &str = "list_host_projects";
 /// Full Home projection from one registry snapshot.
 pub const LIST_LOCAL_PROJECTS_OPERATION: &str = "list_projects";
@@ -25,6 +27,16 @@ pub const SELECT_OPERATION: &str = "select_host_project";
 #[serde(deny_unknown_fields)]
 struct OpenParameters {
     path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalSelectParameters {
+    address: ProjectAddress,
+    #[serde(rename = "expectedPath")]
+    expected_path: PathBuf,
+    #[serde(rename = "recordOpen")]
+    record_open: bool,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +56,20 @@ pub enum ProjectSelection {
     Path { path: PathBuf },
 }
 
+/// Local explicit selection can preserve the historical unreadable-config
+/// window without falsely admitting normal project operations or stores.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalSelectionOutcome {
+    Opened {
+        address: ProjectAddress,
+    },
+    ConfigUnreadable {
+        address: ProjectAddress,
+        project: Box<crate::projects::SpaceInfo>,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KnownProject {
@@ -53,21 +79,52 @@ pub struct KnownProject {
 
 /// Only the standalone local placement binds this operation. Its socket
 /// authenticates the operating-system account before requesting a registry.
-pub fn bind<F, T>(owner: F) -> ChannelCapability
+pub fn bind<F, T, G, U, H, V>(owner: F, folder: G, registered: H) -> ChannelCapability
 where
     F: Fn(PathBuf) -> T + Send + Sync + 'static,
     T: Future<Output = Result<ProjectAddress, RuntimeError>> + Send + 'static,
+    G: Fn(PathBuf) -> U + Send + Sync + 'static,
+    U: Future<Output = Result<crate::projects::SpaceInfo, RuntimeError>> + Send + 'static,
+    H: Fn(ProjectAddress, PathBuf, bool) -> V + Send + Sync + 'static,
+    V: Future<Output = Result<LocalSelectionOutcome, RuntimeError>> + Send + 'static,
 {
     let owner = Arc::new(owner);
+    let folder = Arc::new(folder);
+    let registered = Arc::new(registered);
     ChannelCapability {
         capability: Capability::LocalProjectOpen,
-        select: |name| (name == OPEN_OPERATION).then_some((Scope::Host, Kind::Create)),
-        dispatch: Box::new(move |_, invocation| {
+        select: |name| match name {
+            OPEN_OPERATION | OPEN_FOLDER_OPERATION | LOCAL_SELECT_OPERATION => {
+                Some((Scope::Host, Kind::Create))
+            }
+            _ => None,
+        },
+        dispatch: Box::new(move |name, invocation| {
             let owner = owner.clone();
+            let folder = folder.clone();
+            let registered = registered.clone();
+            let is_folder = name == OPEN_FOLDER_OPERATION;
+            let is_registered = name == LOCAL_SELECT_OPERATION;
             Box::pin(async move {
-                let params: OpenParameters = decode_parameters(host_parameters(invocation)?)?;
+                let params = host_parameters(invocation)?;
+                if is_registered {
+                    let LocalSelectParameters {
+                        address,
+                        expected_path,
+                        record_open,
+                    } = decode_parameters(params)?;
+                    if !expected_path.is_absolute() {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    return project_reply(registered(address, expected_path, record_open).await?)
+                        .await;
+                }
+                let params: OpenParameters = decode_parameters(params)?;
                 if !params.path.is_absolute() {
                     return Err(RuntimeError::AddressDenied);
+                }
+                if is_folder {
+                    return project_reply(folder(params.path).await?).await;
                 }
                 project_reply(owner(params.path).await?).await
             })

@@ -240,6 +240,30 @@ pub fn touch_last_opened(dir: &Path, id: &str) -> Result<(), RegistryError> {
     })
 }
 
+/// Record an explicit opening of the exact selected registration in one
+/// list write. A stale selection must not stamp a replacement path or leave
+/// `last_active` pointing at a missing registry ID.
+pub fn record_opened_exact(
+    dir: &Path,
+    id: &str,
+    expected_path: &Path,
+) -> Result<(), RegistryError> {
+    let expected = system_path::user_facing_path(expected_path);
+    mutate(dir, |registry| {
+        let mut entries = registry.spaces.iter_mut().filter(|entry| entry.id == id);
+        let entry = entries.next().ok_or(RegistryError::NotRegistered)?;
+        if entries.next().is_some() || id.is_empty() {
+            return Err(RegistryError::Ambiguous);
+        }
+        if entry.path != expected {
+            return Err(RegistryError::NotRegistered);
+        }
+        entry.last_opened = Some(chrono::Utc::now().to_rfc3339());
+        registry.last_active = Some(id.to_owned());
+        Ok(())
+    })?
+}
+
 /// The one entry whose folder is `path`; reading never registers a Project.
 pub fn find_by_path(dir: &Path, path: &Path) -> Result<RegistryEntry, RegistryError> {
     let path = path.canonicalize()?;
@@ -440,6 +464,39 @@ mod tests {
         assert_eq!(first, again);
         assert_ne!(first, other);
         assert_eq!(read(dir.path()).unwrap().spaces.len(), 2);
+    }
+
+    #[test]
+    fn explicit_open_records_only_the_exact_current_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        add(dir.path(), "a", "/a").unwrap();
+        add(dir.path(), "b", "/b").unwrap();
+        let before = read(dir.path()).unwrap();
+        assert!(matches!(
+            record_opened_exact(dir.path(), "a", Path::new("/b")),
+            Err(RegistryError::NotRegistered)
+        ));
+        assert!(matches!(
+            record_opened_exact(dir.path(), "missing", Path::new("/a")),
+            Err(RegistryError::NotRegistered)
+        ));
+        assert_eq!(read(dir.path()).unwrap(), before);
+        record_opened_exact(dir.path(), "a", Path::new("/a")).unwrap();
+        let opened = read(dir.path()).unwrap();
+        assert_eq!(opened.last_active.as_deref(), Some("a"));
+        assert!(opened.spaces[0].last_opened.is_some());
+        assert!(opened.spaces[1].last_opened.is_none());
+
+        mutate(dir.path(), |registry| {
+            registry.spaces.push(RegistryEntry::new("a", "/c"));
+        })
+        .unwrap();
+        let ambiguous = read(dir.path()).unwrap();
+        assert!(matches!(
+            record_opened_exact(dir.path(), "a", Path::new("/a")),
+            Err(RegistryError::Ambiguous)
+        ));
+        assert_eq!(read(dir.path()).unwrap(), ambiguous);
     }
 
     #[test]

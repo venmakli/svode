@@ -808,12 +808,33 @@ async fn desktop_registry_entry_requires_explicit_open_and_does_not_stay_approve
 async fn standalone_explicit_open_survives_service_restart() {
     let installation = Installation::isolated(RuntimeKind::Standalone);
     let (path, project) = installation.project("opened");
+    let (local_path, local) = installation.project("client-only");
     let (owned, _) = installation.project("desktop-owned");
     let owner = LocalOwner::embedded(&installation.runtime).unwrap();
     let _lease = owner.claim_project(&owned).unwrap();
     installation.seed(&[]).await;
     let mut process = installation.serve();
     let first = installation.connect().await;
+    // New explicit OS-local Client Only selection serves the project but is
+    // not the old CLI command that explicitly approves service startup.
+    let selected = first
+        .call_keyed(
+            RequestAddress::Host,
+            svode_runtime::project_open::LOCAL_SELECT_OPERATION,
+            json!({"address":local,"expectedPath":local_path,"recordOpen":true})
+                .as_object()
+                .unwrap()
+                .clone(),
+            first.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected, json!({"outcome":"opened","address":local}));
+    assert_eq!(project_name(&first, &local).await.unwrap(), "client-only");
+    assert_eq!(
+        installation.control(&["service", "status"]).await["projects"],
+        json!([])
+    );
     let output = installation
         .command()
         .args(["start", "--project"])
@@ -843,6 +864,10 @@ async fn standalone_explicit_open_survives_service_restart() {
     assert_eq!(first.hello().machine, second.hello().machine);
     assert_ne!(first.hello().instance_id, second.hello().instance_id);
     assert_eq!(project_name(&second, &project).await.unwrap(), "opened");
+    assert!(matches!(
+        project_name(&second, &local).await,
+        Err(ChannelError::Operation(RuntimeError::AddressDenied))
+    ));
     installation.control(&["stop"]).await;
     assert!(restarted.wait().await.unwrap().success());
 }

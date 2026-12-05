@@ -1,4 +1,3 @@
-use crate::AppError;
 use crate::index::update::IndexUpdateState;
 use crate::index::{IndexKey, IndexState};
 use std::path::Path;
@@ -16,17 +15,6 @@ pub(crate) async fn invalidate_actor_space(app: &AppHandle, space: &Path) {
 
 fn publish_repository_access(app: &AppHandle, snapshot: &super::access::RepositoryAccessSnapshot) {
     super::access::emit_repository_access_changed(app, &snapshot.repository_id);
-}
-
-pub(crate) fn auto_commit_structural_enabled(space_path: &Path) -> bool {
-    svode_core::git::policy::effective_user_policy(space_path).auto_commit_structural
-}
-
-pub(crate) async fn init_repo_with_policy(cli: &GitCli, path: &Path) -> Result<(), AppError> {
-    Ok(
-        ops::init_with_optional_scaffold_commit(cli, path, auto_commit_structural_enabled(path))
-            .await?,
-    )
 }
 
 /// The interface language of the author now: version messages are written

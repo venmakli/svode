@@ -383,9 +383,9 @@ async fn local_control_admits_distinct_existing_projects_after_host_only_handsha
         assert_eq!(status(&client).await.unwrap().guarantees.mode, RuntimeMode::OnDemand);
         let capabilities = &client.hello().capabilities;
         assert!(capabilities.contains(&Capability::LocalProjectOpen));
-        for remote_only in [Capability::ProjectSelection, Capability::ProjectRemoval, Capability::ProjectProvisioning] {
-            assert!(!capabilities.contains(&remote_only));
-        }
+        assert!(!capabilities.contains(&Capability::ProjectSelection));
+        assert!(capabilities.contains(&Capability::ProjectRemoval));
+        assert!(capabilities.contains(&Capability::ProjectProvisioning));
         let observer = LocalOwner::embedded(&host).unwrap();
         // The registered copies are still passive after the host handshake.
         // No lease, operational index/routines store or project request is
@@ -612,13 +612,13 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
                     .contains(&Capability::ProjectSelection)
             );
             assert!(
-                !client
+                client
                     .hello()
                     .capabilities
                     .contains(&Capability::ProjectProvisioning)
             );
             assert!(
-                !client
+                client
                     .hello()
                     .capabilities
                     .contains(&Capability::ProjectRemoval)
@@ -980,6 +980,8 @@ async fn exercise_owner_devices() {
         Capability::PersonalViewQuery,
         Capability::Terminals,
         Capability::AgentSessions,
+        Capability::ProjectProvisioning,
+        Capability::ProjectRemoval,
         Capability::LocalProjectOpen,
         Capability::Lifecycle,
         Capability::ProjectCatalogue,
@@ -1206,6 +1208,8 @@ async fn exercise_process() {
             Capability::PersonalViewQuery,
             Capability::Terminals,
             Capability::AgentSessions,
+            Capability::ProjectProvisioning,
+            Capability::ProjectRemoval,
             Capability::LocalProjectOpen,
             Capability::Lifecycle,
             Capability::ProjectCatalogue
@@ -1465,7 +1469,7 @@ async fn exercise_process() {
         first
             .call(RequestAddress::Host, "delete_project", removing.clone())
             .await,
-        Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        Err(ChannelError::Operation(RuntimeError::Operation {code,..})) if code == "project_live_work"
     ));
 
     assert!(matches!(
@@ -4331,6 +4335,242 @@ async fn participant_navigation_and_view_query_are_shared_without_git_or_private
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_provisioning_preserves_folder_identity_authority_and_outcomes() {
+    use svode_runtime::channel::OperationOutcome;
+    use svode_runtime::project_open::{
+        LOCAL_SELECT_OPERATION, OPEN_FOLDER_OPERATION, SELECT_OPERATION,
+    };
+    timeout(Duration::from_secs(70), async {
+        let home = tempfile::Builder::new().prefix("sv-pv-").tempdir_in("/tmp").unwrap();
+        let mut installation = Installation::isolated_in(home.path());
+        fs::write(home.path().join(".gitconfig"), "[user]\n    name = Local Fixture\n    email = local@example.test\n").unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        // A real clone followed by a controlled local-only checkout makes
+        // tracked repair writable without a hidden network access probe.
+        // Only the failed-repair target takes this fixture path.
+        let real_git = svode_core::page::dates::detect_git_binary().unwrap();
+        let bin = fixture.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let wrapper = bin.join("git");
+        let failed_checkout = fixture.path().join("failed-repair");
+        let clone_target = fixture.path().join("clone");
+        let clone_entered = fixture.path().join("clone-entered");
+        let clone_release = fixture.path().join("clone-release");
+        svode_testkit::write_executable(&wrapper, format!(r#"#!/bin/sh
+if [ "$3" = clone ] && [ "$7" = '{}' ]; then
+  : > '{}'
+  while [ ! -e '{}' ]; do sleep 0.02; done
+fi
+if [ "$3" = clone ] && [ "$7" = '{}' ]; then
+  '{}' "$@" || exit $?
+  exec '{}' -C "$7" remote remove origin
+fi
+exec '{}' "$@"
+"#, clone_target.display(), clone_entered.display(), clone_release.display(), failed_checkout.display(), real_git.display(), real_git.display(), real_git.display())).unwrap();
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        installation.environment.push(("PATH".into(), path));
+        let raw = fixture.path().join("raw");
+        let raw_alias = fixture.path().join("alias");
+        fs::create_dir(&raw).unwrap();
+        fs::write(raw.join("Keep.md"), b"original bytes").unwrap();
+        std::os::unix::fs::symlink(&raw, &raw_alias).unwrap();
+        let (mut process, local) = start_empty_demand(&installation).await;
+        let control = LocalControl::new(installation.config(), "provision-test");
+        let reader = control.join_only().await.unwrap().unwrap();
+        let host = RequestAddress::Host;
+        async fn keyed(client: &ChannelClient, operation: &str, params: Value) -> Result<Value, ChannelError> {
+            client.call_keyed(RequestAddress::Host, operation, object(params), client.operation_key()).await
+        }
+        assert!(local.hello().capabilities.contains(&Capability::ProjectProvisioning));
+        assert!(local.hello().capabilities.contains(&Capability::ProjectRemoval));
+        let identity = call(&local, host.clone(), "get_git_identity", json!({})).await;
+        assert_eq!(identity["global"]["name"], "Local Fixture");
+        let device_dir = tempfile::tempdir().unwrap();
+        let device = RuntimeHost::open(device_dir.path()).unwrap();
+        let (paired, _bridge) = open_owner_bridge(
+            &installation,
+            &DeviceIdentity { id: device.identity().owner().device_id, name: "Paired".into() },
+            Some(&local.hello().machine), SUPPORTED_GENERATIONS,
+        ).await;
+        let paired = paired.unwrap();
+        paired.confirm_owner_profile(&ParticipantProfile{name:"Remote Fixture".into(), email:"remote@example.test".into()}).await.unwrap();
+        assert!(paired.call(host.clone(), "get_git_identity", Map::new()).await.is_err());
+        assert!(keyed(&paired, OPEN_FOLDER_OPERATION, json!({"path":raw})).await.is_err());
+
+        let missing = fixture.path().join("missing");
+        assert!(keyed(&local, OPEN_FOLDER_OPERATION, json!({"path":missing})).await.is_err());
+        assert!(!missing.exists());
+        assert!(keyed(&local, OPEN_FOLDER_OPERATION, json!({"path":raw.join("Keep.md")})).await.is_err());
+        // Concurrent alias/path preparation must serialize against the same
+        // physical claim and registration rather than publish two owners.
+        let (opened, alias) = tokio::join!(
+            keyed(&local, OPEN_FOLDER_OPERATION, json!({"path":raw})),
+            keyed(&reader, OPEN_FOLDER_OPERATION, json!({"path":raw_alias}))
+        );
+        let opened = opened.unwrap();
+        let alias = alias.unwrap();
+        let id = opened["id"].as_str().unwrap().to_owned();
+        let address = ProjectAddress {machine_id:local.hello().machine.id, project_id:id.clone()};
+        assert_eq!(opened["path"], json!(raw.canonicalize().unwrap()));
+        assert_eq!(fs::read(raw.join("Keep.md")).unwrap(), b"original bytes");
+        assert!(raw.join(".svode/config.json").is_file());
+        assert!(raw.join(".git").exists());
+        assert!(!raw.join(".svode/index.db").exists());
+        assert_eq!(alias["id"],id);
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(), 1);
+        let wrong_path = fixture.path().join("other");
+        assert!(keyed(&local, LOCAL_SELECT_OPERATION, json!({"address":address,"expectedPath":wrong_path,"recordOpen":true})).await.is_err());
+        assert!(keyed(&local, SELECT_OPERATION, json!({"kind":"registered","address":address})).await.is_err());
+        let path=opened["path"].clone();
+        assert_eq!(keyed(&local, LOCAL_SELECT_OPERATION, json!({"address":address,"expectedPath":path,"recordOpen":false})).await.unwrap(),json!({"outcome":"opened","address":address}));
+        let reg=registry::read(installation.config()).unwrap();
+        assert!(reg.last_active.is_none());
+        assert!(reg.spaces[0].last_opened.is_none());
+        assert_eq!(keyed(&local, LOCAL_SELECT_OPERATION, json!({"address":address,"expectedPath":path,"recordOpen":true})).await.unwrap(),json!({"outcome":"opened","address":address}));
+        let reg=registry::read(installation.config()).unwrap();
+        assert_eq!(reg.last_active.as_deref(),Some(id.as_str()));
+        assert!(reg.spaces[0].last_opened.is_some());
+        assert_eq!(call(&local,space_scope(&address,None),"read_page",json!({"path":"Keep.md"})).await["body"],"original bytes");
+        let unknown = ProjectAddress{machine_id:local.hello().machine.id,project_id:"not-registered".into()};
+        assert!(keyed(&local,LOCAL_SELECT_OPERATION,json!({"address":unknown,"expectedPath":path,"recordOpen":true})).await.is_err());
+
+        // Preserve the old fallback result for an existing unreadable root
+        // without falsely admitting a normal project route or store.
+        let malformed=fixture.path().join("malformed");
+        fs::create_dir_all(malformed.join(".svode")).unwrap();
+        fs::write(malformed.join(".svode/config.json"), b"{").unwrap();
+        let malformed_open=keyed(&local,OPEN_FOLDER_OPERATION,json!({"path":malformed})).await.unwrap();
+        assert_eq!(malformed_open["configUnreadable"]["kind"],"notJson");
+        let malformed_id=malformed_open["id"].as_str().unwrap().to_owned();
+        let malformed_address=ProjectAddress{machine_id:local.hello().machine.id,project_id:malformed_id.clone()};
+        let fallback=keyed(&local,LOCAL_SELECT_OPERATION,json!({"address":malformed_address,"expectedPath":malformed_open["path"],"recordOpen":true})).await.unwrap();
+        assert_eq!(fallback["outcome"],"config_unreadable");
+        assert_eq!(fallback["address"],json!(malformed_address));
+        assert_eq!(fallback["project"]["id"],malformed_id);
+        assert_eq!(fallback["project"]["configUnreadable"]["kind"],"notJson");
+        assert_eq!(registry::read(installation.config()).unwrap().last_active.as_deref(),Some(malformed_id.as_str()));
+        assert!(registry::find(installation.config(),&malformed_id).unwrap().unwrap().last_opened.is_some());
+        assert_eq!(fs::read(malformed.join(".svode/config.json")).unwrap(),b"{");
+        assert!(!malformed.join(".svode/index.db").exists());
+        assert!(local.call(space_scope(&malformed_address,None),"read_page",object(json!({"path":"README.md"}))).await.is_err());
+        reader.call(host.clone(),"delete_project",object(json!({"id":malformed_id,"hostAddress":malformed_address,"deleteFiles":false}))).await.unwrap();
+        assert_eq!(fs::read(malformed.join(".svode/config.json")).unwrap(),b"{");
+
+        // A pre-existing checkout is authorized through the actual temporary
+        // project claim, not merely an operation/capability flag.
+        let existing=fixture.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&existing).args(["init","-q"]).status().unwrap().success());
+        fs::write(existing.join("Existing.md"),b"preserve").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&existing).args(["add","."]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&existing).args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Fixture"]).status().unwrap().success());
+        let created=keyed(&local,"create_project",json!({"name":"Existing","icon":"","description":null,"path":existing})).await.unwrap();
+        assert_eq!(fs::read(existing.join("Existing.md")).unwrap(),b"preserve");
+        assert!(existing.join(".svode/config.json").exists());
+        assert!(!existing.join(".svode/index.db").exists());
+        assert_ne!(created["id"],id);
+        let clone_origin=fixture.path().join("origin");
+        make_project(&clone_origin, "Clone source", None);
+        fs::write(clone_origin.join("Origin.md"),b"clone exact bytes").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["add","."]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Fixture"]).status().unwrap().success());
+        let url=format!("file://{}",clone_origin.display());
+        assert!(keyed(&local,"project_clone",json!({"url":url,"targetPath":existing,"progressId":null})).await.is_err());
+        let target=fixture.path().join("clone");
+        let clone_key=local.operation_key();
+        let progress_id=clone_key.key.to_string();
+        {
+            let mut progress=local.follow(host.clone(),Capability::ProjectProvisioning,progress_id.clone(),None).await.unwrap();
+            let request=local.call_keyed(host.clone(),"project_clone",object(json!({"url":url,"targetPath":target,"progressId":progress_id})),clone_key);
+            tokio::pin!(request);
+            tokio::select! {
+                _ = wait_for_file(&clone_entered) => {},
+                result = &mut request => panic!("Clone returned before its fixture gate: {result:?}"),
+            }
+            // This is a genuinely accepted clone on another physical copy,
+            // not a stale request: unrelated deletion remains independent.
+            let existing_address = ProjectAddress {machine_id:reader.hello().machine.id, project_id:created["id"].as_str().unwrap().into()};
+            reader.call(host.clone(),"delete_project",object(json!({"id":existing_address.project_id,"hostAddress":existing_address,"deleteFiles":true}))).await.unwrap();
+            assert!(!existing.exists());
+            fs::write(&clone_release, []).unwrap();
+            loop {
+                tokio::select! {
+                    biased;
+                    item=progress.next()=>match item.unwrap() {
+                        Some(PositionedItem::Snapshot{value,..}|PositionedItem::Delta{value,..}) if value.is_object()=>{
+                            assert_eq!(value["spacePath"],json!(target));
+                            break;
+                        },
+                        Some(_)=>{},
+                        None=>panic!("Missing clone progress"),
+                    },
+                    result=&mut request=>panic!("Clone returned before progress: {result:?}"),
+                }
+            }
+            // Drop the waiter after the real operation was accepted; only
+            // the original key may confirm its outcome on the same host.
+        }
+        drop(local);
+        let cloned=loop {
+            match reader.operation_outcome(host.clone(),"project_clone",clone_key).await.unwrap() {
+                OperationOutcome::Completed{value}=>break value,
+                OperationOutcome::Running=>tokio::time::sleep(Duration::from_millis(20)).await,
+                other=>panic!("Clone outcome not confirmed: {other:?}"),
+            }
+        };
+        assert_eq!(fs::read(target.join("Origin.md")).unwrap(),b"clone exact bytes");
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),2);
+        // The old local clone registers after checkout/scaffold, before
+        // tracked repair. A failing repair must retain that exact registry ID
+        // and checkout bytes, without publishing operational stores.
+        let broken_ignore = clone_origin.join(".gitignore");
+        if broken_ignore.is_file() { fs::remove_file(&broken_ignore).unwrap(); }
+        fs::create_dir(&broken_ignore).unwrap();
+        fs::write(broken_ignore.join("Keep"), b"failed repair source bytes").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["add","-f","."]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&clone_origin).args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Broken ignore for fixture"]).status().unwrap().success());
+        let failed_target = fixture.path().join("failed-repair");
+        assert!(keyed(&reader,"project_clone",json!({"url":url,"targetPath":failed_target,"progressId":null})).await.is_err());
+        let failed_registration = registry::find_by_path(installation.config(), &failed_target).unwrap();
+        assert_eq!(fs::read(failed_target.join(".gitignore/Keep")).unwrap(), b"failed repair source bytes");
+        assert!(!failed_target.join(".svode/index.db").exists());
+        let failed_address = ProjectAddress{machine_id:reader.hello().machine.id,project_id:failed_registration.id};
+        reader.call(host.clone(),"delete_project",object(json!({"id":failed_address.project_id,"hostAddress":failed_address,"deleteFiles":false}))).await.unwrap();
+        assert!(failed_target.is_dir());
+        assert!(!installation.config().join(".rt/service.json").exists());
+        let clone_addr=ProjectAddress{ machine_id:reader.hello().machine.id, project_id:cloned["id"].as_str().unwrap().into()};
+        assert!(reader.call(host.clone(),"delete_project",object(json!({"id":id,"hostAddress":clone_addr,"deleteFiles":false}))).await.is_err());
+        // Settle the accepted work by graceful shutdown, not a timer or
+        // automatic replay. Background index maintenance deliberately does
+        // not appear in RuntimeLifecycle's interruptible-work inventory.
+        loop {
+            let status = call(&reader, host.clone(), STATUS_OPERATION, json!({})).await;
+            if status["work"].as_array().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(call(&reader, host.clone(), STOP_OPERATION, json!({})).await, json!({"outcome":"stopping"}));
+        assert!(process.wait().await.unwrap().success());
+        drop(reader);
+        let (mut process, reader) = start_empty_demand(&installation).await;
+        assert_ne!(reader.hello().instance_id, clone_key.instance_id);
+        assert!(matches!(reader.operation_outcome(host.clone(), "project_clone", clone_key).await.unwrap(), OperationOutcome::Unknown));
+        let registry_before = fs::read(registry::file(installation.config())).unwrap();
+        let denied = reader.call(host.clone(),"delete_project",object(json!({"id":clone_addr.project_id,"hostAddress":clone_addr,"deleteFiles":true}))).await;
+        assert!(matches!(denied,Err(ChannelError::Operation(RuntimeError::Operation {code,..})) if code == "repository_access_denied"));
+        assert_eq!(fs::read(registry::file(installation.config())).unwrap(), registry_before);
+        assert_eq!(fs::read(target.join("Origin.md")).unwrap(), b"clone exact bytes");
+        for address in [clone_addr, address] {
+            reader.call(host.clone(),"delete_project",object(json!({"id":address.project_id,"hostAddress":address,"deleteFiles":false}))).await.unwrap();
+        }
+        assert_eq!(fs::read(target.join("Origin.md")).unwrap(), b"clone exact bytes");
+        assert_eq!(fs::read(raw.join("Keep.md")).unwrap(),b"original bytes");
+        assert!(registry::read(installation.config()).unwrap().spaces.is_empty());
+        assert!(!installation.config().join(".rt/service.json").exists());
+        process.kill().await.unwrap();
+    }).await.expect("local provisioning fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authenticated_owner_provisions_projects_with_keyed_outcomes_and_host_progress() {
     timeout(Duration::from_secs(70), async {
         use svode_runtime::channel::OperationOutcome;
@@ -4344,8 +4584,8 @@ async fn authenticated_owner_provisions_projects_with_keyed_outcomes_and_host_pr
         assert!(Command::new("git").arg("-C").arg(&origin).args(["-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-qm","Fixture"]).status().unwrap().success());
         let url = format!("file://{}", origin.display());
         let (mut process, local) = start_empty_demand(&installation).await;
-        assert!(!local.hello().capabilities.contains(&Capability::ProjectProvisioning));
-        assert!(local.call(RequestAddress::Host,"project_target_exists",object(json!({"path":origin}))).await.is_err());
+        assert!(local.hello().capabilities.contains(&Capability::ProjectProvisioning));
+        assert_eq!(call(&local,RequestAddress::Host,"project_target_exists",json!({"path":origin})).await,true);
         let device = |name:&str| DeviceIdentity{
             id:RuntimeHost::open(tempfile::tempdir().unwrap().path()).unwrap().identity().owner().device_id,
             name:name.into()
@@ -7052,6 +7292,22 @@ exec '{}' "$@"
         let second=second.unwrap();
         let target=fixture.path().join("clone");
         let url="https://fixture.invalid/repository.git";
+        // Bare OS-local Interface uses the same credential owner but not a
+        // paired device's profile or another connection's refusal receipt.
+        let local_target=fixture.path().join("local-auth-clone");
+        let local_params=json!({"targetPath":local_target,"remoteUrl":url});
+        let local_attempt=json!({"url":url,"targetPath":local_target,"progressId":null});
+        let refused=local.call_keyed(RequestAddress::Host,"project_clone",object(local_attempt.clone()),local.operation_key()).await.unwrap_err();
+        assert!(matches!(refused,ChannelError::Operation(RuntimeError::Operation{ref code,..}) if code=="git_auth_required"));
+        let local_plan=call(&local,RequestAddress::Host,"git_credential_plan_clone",local_params.clone()).await;
+        assert_eq!(local_plan["machineName"],json!(local.hello().machine.name));
+        let second_local=LocalControl::new(installation.config(),"local-provision-credentials").join_only().await.unwrap().unwrap();
+        assert!(second_local.call(RequestAddress::Host,"git_credential_plan_clone",object(local_params.clone())).await.is_err());
+        let mut local_save=local_params;local_save["planId"]=local_plan["planId"].clone();local_save["username"]=json!("fixture-user");local_save["password"]=json!("synthetic-token");
+        assert!(second_local.call(RequestAddress::Host,"git_credential_save_clone",object(local_save.clone())).await.is_err());
+        assert!(first.call(RequestAddress::Host,"git_credential_save_clone",object(local_save)).await.is_err());
+        assert!(!local_target.exists());
+        assert!(!home.join(".git-credentials").exists());
         let parameters=json!({"targetPath":target,"remoteUrl":url});
         assert!(first.call(RequestAddress::Host,"git_credential_plan_clone",object(parameters.clone())).await.is_err());
         let attempt=json!({"url":url,"targetPath":target,"progressId":null});
@@ -7082,6 +7338,12 @@ exec '{}' "$@"
         assert!(cloned["id"].is_string());
         assert!(target.join("Note.md").is_file());
         assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),1);
+        // A new explicit local key after the known refusal may now clone
+        // with the actual host credential; no unknown outcome is retried.
+        let local_clone=local.call_keyed(RequestAddress::Host,"project_clone",object(local_attempt),local.operation_key()).await.unwrap();
+        assert_ne!(local_clone["id"],cloned["id"]);
+        assert_eq!(fs::read_to_string(local_target.join("Note.md")).unwrap(),"synthetic");
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(),2);
         // The independent child-clone portion operates in a genuine local
         // writable parent, not on the root clone's read-only file origin.
         assert!(Command::new(&real).arg("-C").arg(&target).args(["remote","remove","origin"]).env("HOME",&home).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",home.join(".gitconfig")).status().unwrap().success());

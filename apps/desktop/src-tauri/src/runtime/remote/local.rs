@@ -2,17 +2,20 @@
 //! is created in the client; the production default changes only in 7.6.
 
 mod catalogue;
+mod provisioning;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
 use svode_runtime::identity::ProjectAddress;
 use svode_runtime::local::control::{ControlError, LocalControl};
+use svode_runtime::project_open::LocalSelectionOutcome;
+use svode_runtime::projects::SpaceInfo;
 use svode_runtime::{Address, Capability, Kind, RuntimeError, Scope};
 
-use super::{RemoteProject, RemoteRoutes, channel_error, decode, external_channel_open_error};
+use super::{RemoteProject, RemoteRoutes, channel_error, external_channel_open_error};
 
 #[allow(dead_code, reason = "prepared target, used by later 7.3 consumers")]
 pub(crate) enum LocalHostIntent<'a> {
@@ -29,6 +32,37 @@ pub(crate) enum LocalHostIntent<'a> {
 pub(crate) struct LocalHostRoute {
     control: Arc<LocalControl>,
     channel: ChannelClient,
+}
+
+enum OpeningIntent {
+    Path(PathBuf),
+    Registered {
+        address: ProjectAddress,
+        record_open: bool,
+    },
+}
+
+/// The next window-lifecycle slice can represent the existing
+/// unreadable-config alert and recheck explicitly, without a normal route.
+#[allow(dead_code, reason = "prepared local window outcome; consumed by 7.3c")]
+pub(crate) enum RegisteredLocalOpening {
+    Opened {
+        route: Arc<RemoteProject>,
+        project: Box<SpaceInfo>,
+    },
+    ConfigUnreadable {
+        project: Box<SpaceInfo>,
+    },
+}
+
+enum LocalOpening {
+    Opened {
+        route: Arc<RemoteProject>,
+        snapshot: Option<Box<SpaceInfo>>,
+    },
+    ConfigUnreadable {
+        project: Box<SpaceInfo>,
+    },
 }
 
 // Dormant entrypoints consumed by the following 7.3/7.4 slices and activated
@@ -77,26 +111,85 @@ impl RemoteRoutes {
         host: LocalHostRoute,
         path: PathBuf,
     ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        match self
+            .open_selected_local_project(window, host, OpeningIntent::Path(path))
+            .await?
+        {
+            LocalOpening::Opened { route, .. } => Ok(route),
+            LocalOpening::ConfigUnreadable { .. } => Err(RuntimeError::AddressDenied),
+        }
+    }
+
+    /// Open a registered ID (not a rediscovered folder), then hydrate the
+    /// existing exact local route. Home activation does not record an open.
+    pub(crate) async fn open_local_registered_project(
+        &self,
+        window: &str,
+        host: LocalHostRoute,
+        address: ProjectAddress,
+        record_open: bool,
+    ) -> Result<RegisteredLocalOpening, RuntimeError> {
+        match self
+            .open_selected_local_project(
+                window,
+                host,
+                OpeningIntent::Registered {
+                    address,
+                    record_open,
+                },
+            )
+            .await?
+        {
+            LocalOpening::Opened { route, snapshot } => Ok(RegisteredLocalOpening::Opened {
+                route,
+                project: snapshot.expect("registered opening returns its exact source snapshot"),
+            }),
+            LocalOpening::ConfigUnreadable { project } => {
+                Ok(RegisteredLocalOpening::ConfigUnreadable { project })
+            }
+        }
+    }
+
+    async fn open_selected_local_project(
+        &self,
+        window: &str,
+        host: LocalHostRoute,
+        intent: OpeningIntent,
+    ) -> Result<LocalOpening, RuntimeError> {
         if !self
             .local_control
             .as_ref()
             .is_some_and(|control| Arc::ptr_eq(control, &host.control))
-            || !path.is_absolute()
         {
             return Err(RuntimeError::AddressDenied);
         }
-        let LocalHostRoute { control, channel } = host;
+        let machine_id = host.channel.hello().machine.id;
         for capability in [
             Capability::LocalProjectOpen,
             Capability::ProjectDetails,
             Capability::Pages,
         ] {
-            if !channel.hello().capabilities.contains(&capability) {
+            if !host.channel.hello().capabilities.contains(&capability) {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
         }
         let attempt = self.begin_copy_opening(window);
         let opened = async {
+            // Preserve the opening generation across the registered snapshot
+            // read, not only after its reply arrives.
+            let (path, selection) = match intent {
+                OpeningIntent::Path(path) => (path, None),
+                OpeningIntent::Registered {
+                    address,
+                    record_open,
+                } => {
+                    let snapshot = host.registered_snapshot(&address).await?;
+                    (PathBuf::from(&snapshot.path), Some((address, record_open)))
+                }
+            };
+            if !path.is_absolute() {
+                return Err(RuntimeError::AddressDenied);
+            }
             // Native folder intent: resolve the local selected path for client
             // presentation/alias translation only. Server admission still owns
             // the registered address and project lease.
@@ -107,23 +200,36 @@ impl RemoteRoutes {
             // When native path normalization fails, still let the server report
             // its own missing/invalid-folder error instead of synthesizing one.
             let request_path = canonical.as_ref().unwrap_or(&path);
-            let key = channel.operation_key();
-            let reply = channel
-                .call_keyed(
-                    RequestAddress::Host,
-                    svode_runtime::project_open::OPEN_OPERATION,
-                    Map::from_iter([("path".into(), json!(request_path))]),
-                    key,
-                )
-                .await
-                .map_err(|error| match error {
-                    ChannelError::Closed | ChannelError::UnexpectedReply => {
-                        RuntimeError::CreationOutcomeUnknown { key }
+            let mut snapshot = None;
+            let address = if let Some((address, record_open)) = selection {
+                match host.select_registered(&address, &path, record_open).await? {
+                    LocalSelectionOutcome::Opened { address: opened } if opened == address => {
+                        // Preparation can import existing submodules and
+                        // explicit open stamps the registry. Deliver the
+                        // post-open projection, still fenced to the chosen path.
+                        let current = host.registered_snapshot(&opened).await?;
+                        if Path::new(&current.path) != path {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                        snapshot = Some(Box::new(current));
+                        opened
                     }
-                    error => channel_error(error),
-                })?;
-            let address = decode::<ProjectAddress>(reply)?;
-            if address.machine_id != channel.hello().machine.id {
+                    LocalSelectionOutcome::ConfigUnreadable {
+                        address: opened,
+                        project,
+                    } if opened == address
+                        && project.id == address.project_id
+                        && Path::new(&project.path) == path
+                        && project.config_unreadable.is_some() =>
+                    {
+                        return Ok(LocalOpening::ConfigUnreadable { project });
+                    }
+                    _ => return Err(RuntimeError::AddressDenied),
+                }
+            } else {
+                host.open_project_path(request_path).await?
+            };
+            if address.machine_id != machine_id {
                 return Err(RuntimeError::AddressDenied);
             }
             let canonical = match canonical {
@@ -136,6 +242,7 @@ impl RemoteRoutes {
                         .map_err(|_| RuntimeError::AddressDenied)?
                 }
             };
+            let LocalHostRoute { control, channel } = host;
             let route = Arc::new(RemoteProject::local(
                 path, canonical, address, control, None,
             ));
@@ -143,13 +250,22 @@ impl RemoteRoutes {
                 let mut state = route.state.lock().await;
                 route.install_channel(&mut state, channel, None).await?;
             }
-            Ok::<_, RuntimeError>(route)
+            Ok::<_, RuntimeError>(LocalOpening::Opened { route, snapshot })
         }
         .await;
         self.finish_copy_opening(window, attempt, || {
-            let route = opened?;
-            self.bind(window, route.clone());
-            Ok(route)
+            let outcome = opened?;
+            match &outcome {
+                LocalOpening::Opened { route, .. } => self.bind(window, route.clone()),
+                LocalOpening::ConfigUnreadable { .. } => {
+                    // The degraded selection is valid but cannot inherit the
+                    // previous project's operational route.
+                    if let Some(previous) = self.windows.lock().unwrap().remove(window) {
+                        previous.close();
+                    }
+                }
+            }
+            Ok(outcome)
         })
     }
 }

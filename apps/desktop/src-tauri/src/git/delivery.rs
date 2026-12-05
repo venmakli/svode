@@ -174,14 +174,6 @@ pub(crate) async fn repair_scope_best_effort(app: &AppHandle, project: &Path, sp
     service(app).repair_scope_best_effort(project, space).await;
 }
 
-pub(crate) async fn repair_scope(
-    app: &AppHandle,
-    project: &Path,
-    space: &Path,
-) -> Result<svode_core::git::local_repair::RepairOutcome, crate::AppError> {
-    Ok(service(app).repair_scope(project, space).await?)
-}
-
 pub(crate) async fn repair_project(app: &AppHandle, root: &Path) {
     service(app).repair_project(root).await;
 }

@@ -256,8 +256,10 @@ impl ProjectPlacement {
     }
 
     pub(super) fn serves(&self, path: &Path) -> bool {
-        path.canonicalize()
-            .is_ok_and(|path| self.projects().owns_project(&path))
+        path.canonicalize().is_ok_and(|path| {
+            self.projects().owns_project(&path)
+                && self.projects().project_for_path(&path).as_ref() == Some(&path)
+        })
     }
 
     pub(super) fn admit_runtime_work(

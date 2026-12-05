@@ -9,10 +9,24 @@ use svode_runtime::RuntimeError;
 use svode_runtime::error::AppError;
 use svode_runtime::identity::{ProjectAddress, ProjectAddressError};
 use svode_runtime::local::{LocalOwner, ProjectLease, try_lock_startup};
-use svode_runtime::project_open::ProjectSelection;
+use svode_runtime::project_open::{LocalSelectionOutcome, ProjectSelection};
 use tokio::sync::Mutex;
 
 use super::{Result, project_host::ProjectPlacement, service};
+
+/// The accepting server establishes this from authenticated connection
+/// identity, never from an operation's capability or request fields.
+#[derive(Clone, Copy)]
+pub(super) enum CallerAuthority {
+    Local,
+    OwnerDevice,
+}
+
+impl CallerAuthority {
+    pub(super) fn is_local(self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct ProjectAccess {
@@ -20,7 +34,7 @@ pub(super) struct ProjectAccess {
     owner: LocalOwner,
     hosted: Arc<Mutex<BTreeMap<String, HostedProject>>>,
     provisioning: Arc<Mutex<()>>,
-    preparing_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    path_work: Arc<std::sync::Mutex<PathWork>>,
 }
 
 struct HostedProject {
@@ -30,11 +44,45 @@ struct HostedProject {
     transient: bool,
 }
 
-struct PreparingPath(Arc<std::sync::Mutex<Option<PathBuf>>>);
+#[derive(Default)]
+struct PathWork {
+    preparing: Option<PathBuf>,
+    removing: Option<PathBuf>,
+}
+
+struct PreparingPath(Arc<std::sync::Mutex<PathWork>>);
 
 impl Drop for PreparingPath {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        self.0.lock().unwrap().preparing = None;
+    }
+}
+
+struct RemovingPath(Arc<std::sync::Mutex<PathWork>>);
+
+impl Drop for RemovingPath {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().removing = None;
+    }
+}
+
+/// Preserve the physical admission key across creation/removal of a
+/// destination, including a new tree below an existing directory alias.
+fn admission_path(path: &Path) -> PathBuf {
+    let mut current = path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(mut physical) = current.canonicalize() {
+            for name in missing.into_iter().rev() {
+                physical.push(name);
+            }
+            return physical;
+        }
+        let Some((parent, name)) = current.parent().zip(current.file_name()) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        current = parent;
     }
 }
 
@@ -45,7 +93,7 @@ impl ProjectAccess {
             owner,
             hosted: Arc::default(),
             provisioning: Arc::default(),
-            preparing_path: Arc::default(),
+            path_work: Arc::default(),
         }
     }
 
@@ -53,18 +101,18 @@ impl ProjectAccess {
         &self,
         path: PathBuf,
     ) -> std::result::Result<ProjectAddress, AppError> {
-        if self.is_preparing(&path) {
-            return Err(AppError::General(
-                "The project is still being prepared on this host.".into(),
-            ));
-        }
-        self.open_project(path, None, |_| Ok(())).await
+        let _gate = self.provisioning.lock().await;
+        self.open_project(path, None, false, |_| Ok(())).await
     }
 
     pub(super) async fn select(
         &self,
         selection: ProjectSelection,
-    ) -> std::result::Result<ProjectAddress, RuntimeError> {
+        authority: CallerAuthority,
+        record_open: bool,
+        expected_path: Option<PathBuf>,
+    ) -> std::result::Result<LocalSelectionOutcome, RuntimeError> {
+        let _gate = self.provisioning.lock().await;
         let host = self.placement.identity();
         // Local startup commands already hold this lock when calling the
         // legacy open operation. Owner selection takes it before project access.
@@ -83,41 +131,91 @@ impl ProjectAccess {
                         }
                         ProjectAddressError::Space(error) => AppError::from(error).into(),
                     })?;
+                if expected_path
+                    .as_ref()
+                    .is_some_and(|expected| expected != Path::new(&entry.path))
+                {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 (PathBuf::from(entry.path), Some(address.project_id))
             }
         };
-        if self.is_preparing(&path) {
-            return Err(AppError::General(
-                "The project is still being prepared on this host.".into(),
-            )
-            .into());
+        let selected_path = path.clone();
+        // The old embedded open still returned its fallback project snapshot
+        // when an existing config was unreadable. Retain that explicit
+        // selection under the physical lease, but do not open or publish
+        // operational stores for an unresolvable project.
+        let _local_claim = if authority.is_local() {
+            let canonical = path.canonicalize().map_err(AppError::from)?;
+            let claim = self
+                .owner
+                .claim_project(&canonical)
+                .map_err(AppError::from)?;
+            claim.validate(&path).map_err(AppError::from)?;
+            let id = check_registration(host.config_dir(), &canonical, expected.as_deref())?;
+            let entry = registry::resolve_id(host.config_dir(), &id)
+                .map_err(|error| registry_error(error, &id))?;
+            if Path::new(&entry.path) != selected_path {
+                return Err(RuntimeError::AddressDenied);
+            }
+            let (cfg, unreadable) =
+                svode_runtime::project_provisioning::read_registered_config(&path)?;
+            if unreadable.is_some() {
+                if record_open {
+                    registry::record_opened_exact(host.config_dir(), &id, &selected_path)
+                        .map_err(AppError::from)?;
+                }
+                let project = svode_runtime::project_provisioning::root_project_info(
+                    id.clone(),
+                    &path,
+                    &cfg,
+                    entry.last_opened,
+                    unreadable,
+                );
+                return Ok(LocalSelectionOutcome::ConfigUnreadable {
+                    address: host.local_project_address(id),
+                    project: Box::new(project),
+                });
+            }
+            Some(claim)
+        } else {
+            None
+        };
+        let address = self
+            .open_project(path, expected.as_deref(), authority.is_local(), |id| {
+                if authority.is_local() {
+                    if record_open {
+                        registry::record_opened_exact(host.config_dir(), id, &selected_path)?;
+                    }
+                    Ok(())
+                } else {
+                    service::record_selection(&startup, host, id)
+                        .map_err(|error| AppError::Storage(error.to_string()))
+                }
+            })
+            .await?;
+        Ok(LocalSelectionOutcome::Opened { address })
+    }
+
+    /// Preparation and retirement enter the same short path fence. Accept
+    /// the existing maintenance lease before publishing preparation, so
+    /// exact-target retirement observes its ordinary live-work evidence.
+    /// Unrelated project retirement never waits on the provisioning mutex.
+    fn prepare_path(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<(PreparingPath, Option<svode_runtime::lifecycle::WorkLease>), AppError>
+    {
+        let mut work = self.path_work.lock().unwrap();
+        let path_key = admission_path(path);
+        if work.removing.as_ref() == Some(&path_key) {
+            return Err(AppError::PathNotAccessible(
+                svode_core::system_path::user_facing_path(path),
+            ));
         }
-        Ok(self
-            .open_project(path, expected.as_deref(), |id| {
-                service::record_selection(&startup, host, id)
-                    .map_err(|error| AppError::Storage(error.to_string()))
-            })
-            .await?)
-    }
-
-    fn prepare_path(&self, path: &Path) -> PreparingPath {
-        *self.preparing_path.lock().unwrap() = Some(path.to_path_buf());
-        PreparingPath(self.preparing_path.clone())
-    }
-
-    fn is_preparing(&self, path: &Path) -> bool {
-        self.preparing_path
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|active| {
-                active == path
-                    || active
-                        .canonicalize()
-                        .ok()
-                        .zip(path.canonicalize().ok())
-                        .is_some_and(|(a, b)| a == b)
-            })
+        let lease = self.existing_lease(path)?;
+        work.preparing = Some(path_key);
+        Ok((PreparingPath(self.path_work.clone()), lease))
     }
 
     // A stale registry row may exist for an unprepared destination. Retain
@@ -158,6 +256,39 @@ impl ProjectAccess {
         }
     }
 
+    pub(super) async fn open_folder(
+        &self,
+        path: PathBuf,
+    ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
+        let _gate = self.provisioning.lock().await;
+        if !path.is_dir() {
+            return Err(AppError::PathNotAccessible(
+                svode_core::system_path::user_facing_path(&path),
+            ));
+        }
+        let path = path.canonicalize()?;
+        let config = self.placement.identity().config_dir();
+        let (_preparing, _lease) = self.prepare_path(&path)?;
+        // A selected alias is the existing physical registration, not a new
+        // spelling that can create a second registry ID.
+        let chosen = match registry::find_by_path(config, &path) {
+            Ok(entry) => PathBuf::from(entry.path),
+            Err(registry::RegistryError::NotRegistered) => path.clone(),
+            Err(error) => return Err(error.into()),
+        };
+        let claim = self.owner.claim_project(&path)?;
+        claim.validate(&chosen)?;
+        let _claim = self.placement.projects().preparation_claim(&path, claim)?;
+        svode_runtime::project_provisioning::open_folder(
+            self.placement.git_runtime(),
+            self.placement.git_service(),
+            config,
+            &chosen,
+            || {},
+        )
+        .await
+    }
+
     pub(super) async fn create_project(
         &self,
         name: String,
@@ -166,14 +297,21 @@ impl ProjectAccess {
         path: PathBuf,
     ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
         let _gate = self.provisioning.lock().await;
-        let _preparing = self.prepare_path(&path);
-        let _lease = self.existing_lease(&path)?;
+        let (_preparing, _lease) = self.prepare_path(&path)?;
         // Existing folders can be initialized, as in Desktop. Respect any
         // other runtime's existing claim before touching their files.
-        let claim = if path.is_dir() {
-            Some(self.owner.claim_project(&path)?)
+        let (path, claim) = if path.is_dir() {
+            let claim = self.owner.claim_project(&path)?;
+            let path = match registry::find_by_path(self.placement.identity().config_dir(), &path) {
+                Ok(entry) => PathBuf::from(entry.path),
+                Err(registry::RegistryError::NotRegistered) => path,
+                Err(error) => return Err(error.into()),
+            };
+            claim.validate(&path)?;
+            let held = self.placement.projects().preparation_claim(&path, claim)?;
+            (path, Some(held))
         } else {
-            None
+            (path, None)
         };
         let project = svode_runtime::project_provisioning::create(
             self.placement.git_runtime(),
@@ -194,10 +332,10 @@ impl ProjectAccess {
         url: &str,
         path: &Path,
         progress: Option<&svode_runtime::stream::Stream>,
+        authority: CallerAuthority,
     ) -> std::result::Result<svode_runtime::projects::SpaceInfo, AppError> {
         let _gate = self.provisioning.lock().await;
-        let preparing = self.prepare_path(path);
-        let _lease = self.existing_lease(path)?;
+        let (preparing, lease) = self.prepare_path(path)?;
         let project = svode_runtime::project_provisioning::clone(
             self.placement.git_runtime(),
             self.placement.git_service(),
@@ -205,12 +343,30 @@ impl ProjectAccess {
             url,
             path,
             progress,
-            svode_runtime::project_provisioning::CloneRegistration::AfterRepairs,
-            || Ok(self.owner.claim_project(path)?),
+            if authority.is_local() {
+                svode_runtime::project_provisioning::CloneRegistration::BeforeRepairs
+            } else {
+                svode_runtime::project_provisioning::CloneRegistration::AfterRepairs
+            },
+            || {
+                let claim = self.owner.claim_project(path)?;
+                let preparation = if authority.is_local() {
+                    Some(
+                        self.placement
+                            .projects()
+                            .preparation_claim(path, claim.clone())?,
+                    )
+                } else {
+                    None
+                };
+                Ok((claim, preparation))
+            },
             || {},
         )
         .await?;
+        drop(lease);
         drop(preparing);
+        drop(_gate);
         // The existing opening owner records approvals and serves the new
         // clone. The background LFS materializer needs that exact served
         // project address. A later window opening attaches to this claim.
@@ -218,11 +374,25 @@ impl ProjectAccess {
             .placement
             .identity()
             .local_project_address(project.id.clone());
-        if let Err(error) = self.select(ProjectSelection::Registered { address }).await {
-            tracing::warn!(?error, "clone registered but could not start its service");
-        } else if let Ok(root) = path.canonicalize() {
-            self.placement
-                .download_lfs(svode_core::index::IndexKey::Root(root));
+        match self
+            .select(
+                ProjectSelection::Registered { address },
+                authority,
+                false,
+                None,
+            )
+            .await
+        {
+            Ok(LocalSelectionOutcome::Opened { .. }) => {
+                if let Ok(root) = path.canonicalize() {
+                    self.placement
+                        .download_lfs(svode_core::index::IndexKey::Root(root));
+                }
+            }
+            Ok(LocalSelectionOutcome::ConfigUnreadable { .. }) => {}
+            Err(error) => {
+                tracing::warn!(?error, "clone registered but could not start its service")
+            }
         }
         Ok(project)
     }
@@ -231,10 +401,15 @@ impl ProjectAccess {
         &self,
         path: PathBuf,
         expected: Option<&str>,
+        prepare: bool,
         approve: impl FnOnce(&str) -> std::result::Result<(), AppError>,
     ) -> std::result::Result<ProjectAddress, AppError> {
         let path = path.canonicalize()?;
-        space_config::read(&path)?;
+        if prepare {
+            svode_runtime::project_provisioning::read_registered_config(&path)?;
+        } else {
+            space_config::read(&path)?;
+        }
         let mut hosted = self.hosted.lock().await;
         let host = self.placement.identity();
         let config = host.config_dir();
@@ -245,6 +420,18 @@ impl ProjectAccess {
                 check_registration(config, &path, Some(id))?;
             } else {
                 registered(config, &path)?;
+            }
+            if prepare {
+                let _preparation = self
+                    .placement
+                    .projects()
+                    .preparation_claim(&path, claim.clone())?;
+                svode_runtime::project_provisioning::prepare_project(
+                    self.placement.git_runtime(),
+                    self.placement.git_service(),
+                    &path,
+                )
+                .await?;
             }
             self.open_claimed(&path, claim).await?;
         }
@@ -307,7 +494,23 @@ impl ProjectAccess {
                 .unwrap_or(registered_path),
             Err(error) => return Err(error.into()),
         };
-        let mut retirement = lifecycle.begin_project_retirement(address.clone(), &project)?;
+        // Do not wait through accepted same-project preparation and then
+        // reinterpret the removal. Different projects keep their normal
+        // retirement path independently of the provisioning mutex.
+        let (mut retirement, _removing) = {
+            let mut work = self.path_work.lock().unwrap();
+            let key = admission_path(&project);
+            let retirement = lifecycle.begin_project_retirement(address.clone(), &project)?;
+            if work.preparing.as_ref() == Some(&key) {
+                // A newly registered folder/clone may not have had a
+                // maintenance lease at the start of provisioning yet.
+                return Err(AppError::General(
+                    "The project is still being prepared on this host.".into(),
+                ));
+            }
+            work.removing = Some(key);
+            (retirement, RemovingPath(self.path_work.clone()))
+        };
         // A registration can outlast service or its directory. Never open
         // it just to remove it; retain or acquire the exclusive project claim.
         let claim = if project.exists() {
@@ -472,5 +675,26 @@ fn registry_error(error: registry::RegistryError, id: &str) -> AppError {
     match error {
         registry::RegistryError::NotRegistered => AppError::SpaceNotFound(id.to_owned()),
         error => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admission_path;
+
+    #[test]
+    fn admission_key_is_stable_across_missing_alias_parent_creation_and_removal() {
+        let fixture = tempfile::tempdir().unwrap();
+        let physical = fixture.path().join("physical");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir(&physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let through_alias = alias.join("new/project");
+        let expected = physical.canonicalize().unwrap().join("new/project");
+        assert_eq!(admission_path(&through_alias), expected);
+        std::fs::create_dir_all(&through_alias).unwrap();
+        assert_eq!(admission_path(&through_alias), expected);
+        std::fs::remove_dir_all(physical.join("new")).unwrap();
+        assert_eq!(admission_path(&through_alias), expected);
     }
 }

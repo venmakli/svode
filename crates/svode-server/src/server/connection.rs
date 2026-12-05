@@ -35,7 +35,10 @@ use svode_runtime::{
 };
 use tokio::runtime::Handle;
 
-use super::{access::ProjectAccess, project_host::ProjectPlacement};
+use super::{
+    access::{CallerAuthority, ProjectAccess},
+    project_host::ProjectPlacement,
+};
 
 static NEXT_TERMINAL_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -43,13 +46,13 @@ pub(super) struct ClientPlacement {
     placement: ProjectPlacement,
     client: AgentClientId,
     terminal_connection: String,
-    local_git_config: bool,
+    authority: CallerAuthority,
     credential_identity: String,
     source_caller: svode_core::runtime::identity::CallerIdentity,
     subscriber: Option<Arc<SignalSubscriber>>,
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
-    removal_access: Option<ProjectAccess>,
+    provisioning_access: Option<ProjectAccess>,
     imports: svode_runtime::attachment_import::AttachmentImports,
     context_handles:
         std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
@@ -61,7 +64,8 @@ impl ClientPlacement {
         subscriber: Option<Arc<SignalSubscriber>>,
         lifecycle: Lifecycle,
         local_access: Option<ProjectAccess>,
-        removal_access: Option<ProjectAccess>,
+        provisioning_access: Option<ProjectAccess>,
+        authority: CallerAuthority,
         credential_identity: String,
         source_caller: svode_core::runtime::identity::CallerIdentity,
     ) -> ChannelRegistry {
@@ -72,13 +76,13 @@ impl ClientPlacement {
             terminal_connection: NEXT_TERMINAL_CLIENT
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 .to_string(),
-            local_git_config: removal_access.is_none(),
+            authority,
             credential_identity,
             source_caller,
             subscriber,
             lifecycle: lifecycle.clone(),
             clone_progress: Default::default(),
-            removal_access: removal_access.clone(),
+            provisioning_access: provisioning_access.clone(),
             context_handles: Default::default(),
             imports: Default::default(),
         });
@@ -132,7 +136,7 @@ impl ClientPlacement {
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
-        if removal_access.is_some() {
+        if provisioning_access.is_some() {
             capabilities.push(
                 svode_runtime::project_provisioning::Operation::bind_channel(host.clone())
                     .expect("complete project provisioning binding"),
@@ -143,10 +147,33 @@ impl ClientPlacement {
             );
         }
         if let Some(access) = local_access {
-            capabilities.push(svode_runtime::project_open::bind(move |path| {
-                let access = access.clone();
-                async move { access.open(path).await.map_err(RuntimeError::from) }
-            }));
+            let folder = access.clone();
+            let registered = access.clone();
+            capabilities.push(svode_runtime::project_open::bind(
+                move |path| {
+                    let access = access.clone();
+                    async move { access.open(path).await.map_err(RuntimeError::from) }
+                },
+                move |path| {
+                    let access = folder.clone();
+                    async move { access.open_folder(path).await.map_err(RuntimeError::from) }
+                },
+                move |address, expected_path, record_open| {
+                    let access = registered.clone();
+                    async move {
+                        access
+                            .select(
+                                svode_runtime::project_open::ProjectSelection::Registered {
+                                    address,
+                                },
+                                CallerAuthority::Local,
+                                record_open,
+                                Some(expected_path),
+                            )
+                            .await
+                    }
+                },
+            ));
         }
         ChannelRegistry::new(capabilities)
             .with_git_runtime(host.placement.git_runtime_handle())
@@ -228,7 +255,7 @@ impl svode_runtime::git::operations_host::GitOperationHost for ClientPlacement {
         &self.terminal_connection
     }
     fn local_git_config_allowed(&self) -> bool {
-        self.local_git_config
+        self.authority.is_local()
     }
     // These placements are created only for the authenticated local OS
     // owner or the personal SSH owner device. Agent projection is denied.
@@ -459,7 +486,7 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
 
 impl svode_runtime::actors::host::ActorHost for ClientPlacement {
     fn actor_local_git_config_allowed(&self) -> bool {
-        self.local_git_config
+        self.authority.is_local()
     }
     fn actor_git(&self) -> &svode_core::git::state::GitRuntime {
         self.placement.git_runtime()
@@ -1164,7 +1191,7 @@ impl svode_runtime::project_removal::ProjectRemovalOperations for ClientPlacemen
         let address = host_address
             .filter(|address| address.project_id == id)
             .ok_or_else(|| AppError::PathNotAccessible(id.clone()))?;
-        self.removal_access
+        self.provisioning_access
             .as_ref()
             .ok_or(AppError::RuntimeCapabilityUnavailable)?
             .remove_project(&self.lifecycle, address, delete_files.unwrap_or(false))
@@ -1362,7 +1389,7 @@ impl svode_runtime::personal_view::PersonalViewOperations for ClientPlacement {
     }
 }
 
-// Project provisioning is exposed only to authenticated owner-device channels.
+// Provisioning access is independent of the authenticated caller authority.
 impl svode_runtime::project_provisioning::ProjectProvisioningOperations for ClientPlacement {
     async fn create_project(
         &self,
@@ -1373,7 +1400,7 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
     ) -> Result<svode_runtime::projects::SpaceInfo, AppError> {
         let path = host_provision_path(&path)?;
         let access = self
-            .removal_access
+            .provisioning_access
             .as_ref()
             .ok_or_else(|| AppError::PathNotAccessible(path.display().to_string()))?;
         access.create_project(name, icon, description, path).await
@@ -1386,7 +1413,7 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
     ) -> Result<svode_runtime::projects::SpaceInfo, AppError> {
         let path = host_provision_path(&target_path)?;
         let access = self
-            .removal_access
+            .provisioning_access
             .as_ref()
             .ok_or_else(|| AppError::PathNotAccessible(target_path.clone()))?;
         if host_target_exists(&path)? {
@@ -1402,7 +1429,9 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
             .git_service()
             .credentials()
             .clear_clone(&self.terminal_connection, &target);
-        let result = access.clone_project(&url, &path, progress.as_ref()).await;
+        let result = access
+            .clone_project(&url, &path, progress.as_ref(), self.authority)
+            .await;
         if matches!(&result, Err(AppError::GitAuthRequired(_))) {
             self.placement
                 .git_service()
@@ -1416,7 +1445,7 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
         target_path: String,
         remote_url: String,
     ) -> Result<svode_runtime::git::credentials::Plan, AppError> {
-        if self.removal_access.is_none() {
+        if self.provisioning_access.is_none() {
             return Err(AppError::RuntimeCapabilityUnavailable);
         }
         let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
@@ -1439,7 +1468,7 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
         username: String,
         password: String,
     ) -> Result<(), AppError> {
-        if self.removal_access.is_none() {
+        if self.provisioning_access.is_none() {
             return Err(AppError::RuntimeCapabilityUnavailable);
         }
         let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
@@ -1462,7 +1491,7 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
         remote_url: String,
         plan_id: String,
     ) -> Result<svode_runtime::git::credentials::SaveOutcome, AppError> {
-        if self.removal_access.is_none() {
+        if self.provisioning_access.is_none() {
             return Err(AppError::RuntimeCapabilityUnavailable);
         }
         let target = svode_runtime::git::credentials::root_clone_target(&target_path, &remote_url)?;
@@ -1478,7 +1507,7 @@ impl svode_runtime::project_provisioning::ProjectProvisioningOperations for Clie
     }
     async fn project_target_exists(&self, path: String) -> Result<bool, AppError> {
         let path = host_provision_path(&path)?;
-        if self.removal_access.is_none() {
+        if self.provisioning_access.is_none() {
             return Err(AppError::PathNotAccessible(path.display().to_string()));
         }
         host_target_exists(&path)
@@ -1564,6 +1593,6 @@ impl svode_runtime::terminal::TerminalPlacement for ClientPlacement {
     }
 
     fn allows_device_paths(&self) -> bool {
-        self.removal_access.is_none()
+        self.authority.is_local()
     }
 }
