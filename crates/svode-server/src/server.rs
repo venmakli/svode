@@ -519,7 +519,9 @@ async fn serve(
                                 placement.clone(),
                                 subscriber,
                                 lifecycle,
-                                (permanent && owner_device.is_none()).then(|| access.clone()),
+                                // A bare Interface authenticates the local OS account.
+                                // Explicit local opening doesn't depend on service mode.
+                                owner_device.is_none().then(|| access.clone()),
                                 owner_device.is_some().then(|| access.clone()),
                                 owner_device.unwrap_or_else(||caller.identity()).device_id.to_string(),
                                 owner_device.unwrap_or_else(||caller.identity()),

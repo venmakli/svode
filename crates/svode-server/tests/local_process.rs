@@ -305,6 +305,223 @@ async fn local_control_join_only_holds_the_host_and_never_restarts_it() {
     .unwrap();
 }
 
+async fn open_local_project(
+    client: &ChannelClient,
+    path: &Path,
+) -> Result<ProjectAddress, ChannelError> {
+    let value = client
+        .call_keyed(
+            RequestAddress::Host,
+            svode_runtime::project_open::OPEN_OPERATION,
+            object(json!({"path":path})),
+            client.operation_key(),
+        )
+        .await?;
+    Ok(serde_json::from_value(value).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_control_admits_distinct_existing_projects_after_host_only_handshake() {
+    timeout(Duration::from_secs(35), async {
+        use svode_runtime::project_open::{LIST_OPERATION, OPEN_OPERATION};
+
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let a = fixture.path().join("a");
+        let b = fixture.path().join("b");
+        let alias = fixture.path().join("alias");
+        make_project(&a, "Same name", None);
+        make_project(&b, "Same name", None);
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        fs::write(a.join("README.md"), "First copy body").unwrap();
+        fs::write(b.join("README.md"), "Second copy body").unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let first = register(&installation, &a, "first-copy", &host);
+        let second = register(&installation, &b, "second-copy", &host);
+        let registry_file = registry::file(installation.config());
+        let before = fs::read(&registry_file).unwrap();
+
+        let (mut server, startup) = start_empty_demand(&installation).await;
+        let control = LocalControl::new(installation.config(), "local-open-test");
+        let client = control.join_only().await.unwrap().unwrap();
+        assert_eq!(client.hello().instance_id, startup.hello().instance_id);
+        assert_eq!(client.hello().caller, host.identity().owner());
+        drop(startup);
+        assert_eq!(status(&client).await.unwrap().guarantees.mode, RuntimeMode::OnDemand);
+        let capabilities = &client.hello().capabilities;
+        assert!(capabilities.contains(&Capability::LocalProjectOpen));
+        for remote_only in [Capability::ProjectSelection, Capability::ProjectRemoval, Capability::ProjectProvisioning] {
+            assert!(!capabilities.contains(&remote_only));
+        }
+        let observer = LocalOwner::embedded(&host).unwrap();
+        // The registered copies are still passive after the host handshake.
+        // No lease, operational index/routines store or project request is
+        // admitted until the explicit host operation.
+        for (path, address) in [(&a, &first), (&b, &second)] {
+            assert!(!path.join(".svode/index.db").exists());
+            assert!(!path.join(".svode/routines.db").exists());
+            drop(observer.claim_project(path).unwrap());
+            assert!(matches!(
+                client.set_signal_interest(space_scope(address, None), Capability::Pages, true).await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+            assert!(matches!(
+                client.call(space_scope(address, None), "read_page", object(json!({"path":"README.md"}))).await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+        }
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert!(!installation.config().join(".rt/service.json").exists());
+
+        // Reuse the existing local admission operation, including its key
+        // requirement. A path alias must keep the issued registry address.
+        assert!(matches!(
+            client.call(RequestAddress::Host, OPEN_OPERATION, object(json!({"path":alias}))).await,
+            Err(ChannelError::Operation(RuntimeError::OperationKeyRequired))
+        ));
+        assert_eq!(open_local_project(&client, &alias).await.unwrap(), first);
+        assert_eq!(
+            call(&client, space_scope(&first, None), "read_page", json!({"path":"README.md"})).await["body"],
+            "First copy body"
+        );
+        assert!(matches!(
+            client.call(space_scope(&second, None), "read_page", object(json!({"path":"README.md"}))).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        assert!(!b.join(".svode/index.db").exists());
+        assert_eq!(open_local_project(&client, &b).await.unwrap(), second);
+        assert_eq!(open_local_project(&client, &a).await.unwrap(), first);
+        for (path, address, body) in [(&a, &first, "First copy body"), (&b, &second, "Second copy body")] {
+            assert_eq!(
+                call(&client, space_scope(address, None), "read_page", json!({"path":"README.md"})).await["body"],
+                body
+            );
+            assert!(path.join(".svode/index.db").exists());
+            assert!(matches!(
+                observer.claim_project(path),
+                Err(LocalError::ProjectOwned(owner)) if owner.instance_id == client.hello().instance_id
+            ));
+        }
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert!(!installation.config().join(".rt/service.json").exists());
+
+        // The old raw SSH bridge and direct socket share the OS-account
+        // Interface role. The paired Desktop OwnerHello still uses only
+        // its existing owner-device registry and never gets local opening.
+        let (bare, _bare_bridge) = connect_bridge(&installation, &["--join-only"]).await;
+        assert_eq!(bare.hello().caller, client.hello().caller);
+        assert!(bare.hello().capabilities.contains(&Capability::LocalProjectOpen));
+        let device = RuntimeHost::open(fixture.path().join("device").as_path()).unwrap();
+        let (paired, _paired_bridge) = open_owner_bridge(
+            &installation,
+            &DeviceIdentity {
+                id: device.identity().owner().device_id,
+                name: "SSH fixture".into(),
+            },
+            Some(&client.hello().machine),
+            SUPPORTED_GENERATIONS,
+        ).await;
+        let paired = paired.unwrap();
+        assert_ne!(paired.hello().caller.device_id, client.hello().caller.device_id);
+        assert!(paired.hello().capabilities.contains(&Capability::ProjectSelection));
+        assert!(paired.hello().capabilities.contains(&Capability::ProjectProvisioning));
+        assert!(paired.hello().capabilities.contains(&Capability::ProjectRemoval));
+        assert!(!paired.hello().capabilities.contains(&Capability::LocalProjectOpen));
+        assert!(matches!(
+            open_local_project(&paired, &a).await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
+        assert_eq!(
+            call(&paired, RequestAddress::Host, LIST_OPERATION, json!({})).await.as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert!(!installation.config().join(".rt/service.json").exists());
+        server.kill().await.unwrap();
+    }).await.expect("bounded native local admission fixture");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unknown_owner() {
+    timeout(Duration::from_secs(35), async {
+        use std::os::unix::fs::MetadataExt;
+
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let busy = fixture.path().join("busy");
+        let ambiguous = fixture.path().join("ambiguous");
+        let ambiguous_alias = fixture.path().join("ambiguous-alias");
+        let absent = fixture.path().join("missing");
+        let discovered = fixture.path().join("not-yet-registered");
+        make_project(&busy, "Busy", None);
+        make_project(&ambiguous, "Ambiguous", None);
+        make_project(&discovered, "New to registry", None);
+        std::os::unix::fs::symlink(&ambiguous, &ambiguous_alias).unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let existing = register(&installation, &busy, "busy", &host);
+        register(&installation, &absent, "missing", &host);
+        register(&installation, &ambiguous, "ambiguous", &host);
+        register(&installation, &ambiguous_alias, "ambiguous-alias", &host);
+        let registry_file = registry::file(installation.config());
+        let before = fs::read(&registry_file).unwrap();
+
+        let (mut server, startup) = start_empty_demand(&installation).await;
+        let control = LocalControl::new(installation.config(), "local-open-test");
+        let client = control.join_only().await.unwrap().unwrap();
+        drop(startup);
+
+        assert!(matches!(
+            open_local_project(&client, Path::new("relative")).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        assert!(matches!(
+            open_local_project(&client, &absent).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "io"
+        ));
+        assert!(matches!(
+            open_local_project(&client, &ambiguous_alias).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "storage"
+        ));
+        assert!(!ambiguous.join(".svode/index.db").exists());
+
+        let owner = LocalOwner::embedded(&host).unwrap();
+        let hold = owner.claim_project(&busy).unwrap();
+        assert!(matches!(
+            open_local_project(&client, &busy).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "project_runtime_owned"
+        ));
+        // Simulate incomplete ownership evidence in *this isolated fixture*
+        // while the physical claim remains live. Missing evidence is never
+        // proof that a live claim can be taken over.
+        let metadata = fs::metadata(&busy).unwrap();
+        let record = installation.config().join(".rt").join(format!("p-{:x}-{:x}", metadata.dev(), metadata.ino()));
+        fs::write(record, b"").unwrap();
+        assert!(matches!(
+            open_local_project(&client, &busy).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "project_runtime_ownership_unavailable"
+        ));
+        assert!(!busy.join(".svode/index.db").exists());
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert!(!absent.exists());
+
+        // A new explicit open may proceed when the actual lease releases,
+        // not when metadata happens to look stale. The same ID is retained.
+        drop(hold);
+        assert_eq!(open_local_project(&client, &busy).await.unwrap(), existing);
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        // Preserve existing explicit opening of an existing, valid folder
+        // outside the registry. Nothing was registered by passive startup.
+        assert!(matches!(registry::find_by_path(installation.config(), &discovered), Err(registry::RegistryError::NotRegistered)));
+        assert!(!discovered.join(".svode/index.db").exists());
+        let address = open_local_project(&client, &discovered).await.unwrap();
+        assert_eq!(registry::find_by_path(installation.config(), &discovered).unwrap().id, address.project_id);
+        assert_eq!(open_local_project(&client, &discovered).await.unwrap(), address);
+        assert_eq!(registry::read(installation.config()).unwrap().spaces.len(), 5);
+        assert!(!installation.config().join(".rt/service.json").exists());
+        server.kill().await.unwrap();
+    }).await.expect("bounded local project admission failure/recovery fixture");
+}
+
 async fn start_empty_demand(installation: &Installation) -> (Child, ChannelClient) {
     // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
     let launch = local::lock_startup(installation.config()).await.unwrap();
@@ -404,6 +621,7 @@ async fn exercise_owner_devices() {
         Capability::PersonalViewQuery,
         Capability::Terminals,
         Capability::AgentSessions,
+        Capability::LocalProjectOpen,
         Capability::Lifecycle,
     ];
     assert_eq!(direct.hello().capabilities, local_capabilities);
@@ -628,6 +846,7 @@ async fn exercise_process() {
             Capability::PersonalViewQuery,
             Capability::Terminals,
             Capability::AgentSessions,
+            Capability::LocalProjectOpen,
             Capability::Lifecycle
         ]
     );
