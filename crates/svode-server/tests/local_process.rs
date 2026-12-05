@@ -5688,6 +5688,26 @@ async fn linking_reads_registered_copies_without_opening_or_writing_either_host(
 /// custody, launch a second prompt, or publish a partial batch to the agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
+    // The synthetic provider creates the journal before flushing a JSONL
+    // record. Accepted custody is not evidence that the provider has already
+    // published that complete record; wait for the observable line boundary.
+    async fn wait_for_complete_prompts(journal: &Path, count: usize) -> String {
+        timeout(Duration::from_secs(4), async {
+            loop {
+                match fs::read_to_string(journal) {
+                    Ok(text) if text.ends_with('\n') && text.lines().count() >= count => {
+                        return text;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("fixture prompt journal: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("complete synthetic provider prompt record")
+    }
     timeout(Duration::from_secs(80), async {
         let installation = Installation::isolated();
         let fixture = tempfile::tempdir().unwrap();
@@ -5816,9 +5836,8 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
-        wait_for_file(&journal).await;
         let session:SessionKey=serde_json::from_value(accepted["session"].clone()).unwrap();
-        let prompt:Value=serde_json::from_str(fs::read_to_string(&journal).unwrap().lines().next().unwrap()).unwrap();
+        let prompt:Value=serde_json::from_str(wait_for_complete_prompts(&journal,1).await.lines().next().unwrap()).unwrap();
         let links:Vec<_>=prompt.as_array().unwrap().iter().filter(|piece|piece["type"]=="resource_link").collect();
         assert_eq!(links.len(),3);
         for (slot, bytes) in [b"abc".as_slice(), shot.as_slice()].into_iter().enumerate() {
@@ -5851,7 +5870,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         assert_eq!(continued["status"],"accepted");
         assert_eq!(continued["session"],accepted["session"]);
         assert_ne!(continued["turnId"],accepted["turnId"]);
-        timeout(Duration::from_secs(4),async{while fs::read_to_string(&journal).unwrap().lines().count()<2 {tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+        wait_for_complete_prompts(&journal,2).await;
         // A regular host folder link has no upload or session custody effect.
         let mut activity=second.follow(scope.clone(),Capability::AgentSessions,session.origin_storage_key(),None).await.unwrap();
         let mut snap=snapshot(activity.next().await.unwrap().unwrap());
@@ -5863,8 +5882,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         drop(activity);
         assert!(second.call_keyed(scope.clone(),"agent_runtime_prompt",object(json!({"session":session,"prompt":[{"type":"file","path":"README.md/","name":"Not a folder"}]})),second.operation_key()).await.is_err());
         second.call_keyed(scope.clone(),"agent_runtime_prompt",object(json!({"session":session,"prompt":[{"type":"text","text":"Host references only"},{"type":"file","path":"notes/folder/","name":"Folder"},{"type":"file","path":"./","name":"Project"}]})),second.operation_key()).await.unwrap();
-        timeout(Duration::from_secs(4),async{while fs::read_to_string(&journal).unwrap().lines().count()<3 {tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
-        let last:Value=serde_json::from_str(fs::read_to_string(&journal).unwrap().lines().last().unwrap()).unwrap();
+        let last:Value=serde_json::from_str(wait_for_complete_prompts(&journal,3).await.lines().last().unwrap()).unwrap();
         assert!(last[1]["uri"].as_str().unwrap().ends_with("/notes/folder/"));
         assert!(last[2]["uri"].as_str().unwrap().ends_with("/project/"));
         assert_unchanged();
