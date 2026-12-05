@@ -1255,6 +1255,7 @@ async fn exercise_owner_devices() {
         Capability::ProjectRemoval,
         Capability::LocalProjectOpen,
         Capability::Lifecycle,
+        Capability::LocalAgentSignIn,
         Capability::ProjectCatalogue,
         Capability::LocalAutomationHold,
     ];
@@ -1286,6 +1287,13 @@ async fn exercise_owner_devices() {
         assert_ne!(client.hello().caller.device_id, local.device_id);
         assert_eq!(client.hello().instance_id, instance);
         assert_eq!(client.owner_profile_at_handshake(), None);
+        // Private native sign-in belongs only to the authenticated local OS client.
+        assert!(
+            !client
+                .hello()
+                .capabilities
+                .contains(&Capability::LocalAgentSignIn)
+        );
     }
 
     let profile = ParticipantProfile {
@@ -1484,6 +1492,7 @@ async fn exercise_process() {
             Capability::ProjectRemoval,
             Capability::LocalProjectOpen,
             Capability::Lifecycle,
+            Capability::LocalAgentSignIn,
             Capability::ProjectCatalogue,
             Capability::LocalAutomationHold
         ]
