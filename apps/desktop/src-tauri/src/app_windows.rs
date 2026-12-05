@@ -731,6 +731,9 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             remember_last_view(app);
         }
         WindowEvent::Destroyed => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            app.state::<crate::runtime::remote::RemoteRoutes>()
+                .detach_sign_in_window(&label);
             app.state::<crate::runtime::remote::RemoteRoutes>()
                 .linked
                 .release_window(app, &label);

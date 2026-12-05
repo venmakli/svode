@@ -1,6 +1,7 @@
 import {
   killTerminal as killTerminalCommand,
   openTerminalAttachment,
+  isHostedPrivateSignInTerminal,
   takeoverTerminal,
   detachPanelRoute,
   listTerminals as listTerminalSessions,
@@ -26,7 +27,12 @@ import type {
   TerminalResourcePathDto,
 } from "@/platform/terminal";
 
-export { openTerminalAttachment, takeoverTerminal, detachPanelRoute };
+export {
+  openTerminalAttachment,
+  takeoverTerminal,
+  detachPanelRoute,
+  isHostedPrivateSignInTerminal,
+};
 
 export type {
   TerminalErrorEvent,

@@ -52,7 +52,7 @@ export function AddressedTerminalPane({
   containerClassName?: string;
   onRetry(): Promise<unknown>;
   onClose(): Promise<unknown>;
-  onTakeover(): Promise<unknown>;
+  onTakeover?(): Promise<unknown>;
 }) {
   const {
     containerRef,
@@ -122,7 +122,7 @@ export function AddressedTerminalPane({
                   {m.terminal_retry_attachment()}
                 </Button>
               )}
-              {readOnly && tab.ptyId && (
+              {readOnly && tab.ptyId && onTakeover && (
                 <Button
                   size="sm"
                   variant="outline"

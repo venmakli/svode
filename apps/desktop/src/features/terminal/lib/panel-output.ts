@@ -30,6 +30,7 @@ interface PanelReceiver {
   state: PanelConnection;
   position: number;
   channelBacked: boolean;
+  privateHost: boolean;
   onExit: () => void;
   panelOwned: boolean;
   managedViews: number;
@@ -112,7 +113,7 @@ function receive(
       writable: live && Boolean(writer?.grant),
       owner: writer?.name ?? null,
       gap: receiver.state.gap || gap,
-      error: null,
+      error: message.value.error ?? null,
       takingOver: false,
     });
     if (!live) reportExit(id, receiver);
@@ -184,6 +185,7 @@ function createReceiver(
   id: string,
   panelOwned: boolean,
   onExit: () => void,
+  privateHost = false,
 ): PanelReceiver {
   const receiver: PanelReceiver = {
     state: {
@@ -196,6 +198,7 @@ function createReceiver(
     },
     position: 0,
     channelBacked: false,
+    privateHost,
     onExit,
     panelOwned,
     managedViews: 0,
@@ -223,10 +226,10 @@ export async function restorePanelOutput(
 
 /** Multiple surfaces of the same PTY on one device share its position and
  * attachment; the xterm output bus still selects the last attached view. */
-export function holdManagedOutput(id: string): () => void {
+export function holdManagedOutput(id: string, privateHost = false): () => void {
   let receiver = receivers.get(id);
   if (!receiver) {
-    receiver = createReceiver(id, false, () => {});
+    receiver = createReceiver(id, false, () => {}, privateHost);
     void connectPanelOutput(id, receiver).catch(() => {});
   }
   receiver.managedViews += 1;
@@ -266,7 +269,9 @@ async function connectPanelOutput(
 
 /** On an explicit retry/selection, free the long-lived byte-channel streams
  * held by other panel tabs before reopening the selected one. Their PTYs and
- * renderer histories stay alive. Ordinary embedded views are not detached. */
+ * renderer histories stay alive. Ordinary embedded views are not detached.
+ * Private sign-in uses the separate retained host connection; its retry
+ * must not disturb the ordinary project attachments. */
 export async function retryPanelOutput(
   id: string,
 ): Promise<boolean | undefined> {
@@ -278,25 +283,27 @@ export async function retryPanelOutput(
   )
     return;
   update(id, receiver, { phase: "connecting", writable: false, error: null });
-  await Promise.all(
-    [...receivers.entries()]
-      .filter(
-        ([other, view]) =>
-          other !== id &&
-          view.channelBacked &&
-          (view.state.phase === "connected" ||
-            view.state.phase === "reconnecting"),
-      )
-      .map(([other, view]) => {
-        update(other, view, {
-          phase: "detached",
-          writable: false,
-          owner: null,
-          takingOver: false,
-        });
-        return detachPanelRoute(other);
-      }),
-  );
+  if (!receiver.privateHost)
+    await Promise.all(
+      [...receivers.entries()]
+        .filter(
+          ([other, view]) =>
+            other !== id &&
+            !view.privateHost &&
+            view.channelBacked &&
+            (view.state.phase === "connected" ||
+              view.state.phase === "reconnecting"),
+        )
+        .map(([other, view]) => {
+          update(other, view, {
+            phase: "detached",
+            writable: false,
+            owner: null,
+            takingOver: false,
+          });
+          return detachPanelRoute(other);
+        }),
+    );
   if (!current(id, receiver)) return false;
   return connectPanelOutput(id, receiver);
 }

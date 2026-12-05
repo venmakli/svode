@@ -2,9 +2,11 @@
 //! is created in the client; the production default changes only in 7.6.
 
 mod catalogue;
+mod device_agents;
 mod git;
 pub(super) mod home;
 mod provisioning;
+pub(crate) mod sign_in;
 mod variables;
 
 use std::path::{Path, PathBuf};
@@ -401,7 +403,7 @@ impl LocalHostRoute {
                         // A Global Variables call has no project scope/context.
                         // The registry's nested projectPath fields are optional
                         // in this Host address form; nothing is stripped here.
-                        || (route.capability == Capability::Variables
+                        || (matches!(route.capability, Capability::Variables | Capability::Mcp)
                             && route.scope == Scope::HostOrProject
                             && route.channel_fields.is_some()))
                     && route.relative_fields.is_empty()
@@ -417,9 +419,14 @@ impl LocalHostRoute {
         {
             return Err(RuntimeError::CapabilityUnavailable);
         }
-        let Value::Object(params) = params else {
+        let Value::Object(mut params) = params else {
             return Err(RuntimeError::AddressDenied);
         };
+        if declaration.capability == Capability::Mcp
+            && params.get("projectPath").is_some_and(Value::is_null)
+        {
+            params.remove("projectPath");
+        }
         let key = (declaration.kind == Kind::Create).then(|| self.channel.operation_key());
         let reply = match key {
             Some(key) => {

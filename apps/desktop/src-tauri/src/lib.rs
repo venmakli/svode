@@ -110,6 +110,8 @@ pub fn run() {
                     routes
                         .linked
                         .release_window(webview.app_handle(), webview.window().label());
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    routes.detach_sign_in_window(webview.window().label());
                 }
                 webview
                     .state::<runtime::RuntimeSignals>()
@@ -281,6 +283,9 @@ pub fn run() {
             commands::project_openers::open_artifact_in_app,
             commands::project_openers::open_artifact_in_tool,
             agent_setup::commands::agent_setup_sign_in,
+            agent_setup::commands::agent_setup_sign_in_attach,
+            agent_setup::commands::agent_setup_sign_in_detach,
+            agent_setup::commands::agent_setup_sign_in_control,
             storage::commands::read_file_for_upload,
             storage::commands::open_asset_external,
             terminal::commands::managed_terminal_resize,

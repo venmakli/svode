@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 pub trait McpHost: Sync {
     fn mcp_config(&self) -> &McpConfigState;
-    fn mcp_project(&self, selected: Option<&str>) -> Option<PathBuf>;
+    fn mcp_project(&self, selected: Option<&str>) -> Result<Option<PathBuf>, AppError>;
     /// Observe the transitional Desktop bridge only in a Desktop placement.
     /// Standalone placements have no Desktop bridge to observe.
     fn mcp_desktop_bridge_probe(
@@ -42,7 +42,7 @@ impl<T: McpHost + Sync> McpOperations for T {
     ) -> Result<ConnectionsStatus, AppError> {
         let state = self.mcp_config();
         let _guard = state.operation_lock.lock().await;
-        let machine = machine(self.mcp_project(project_path.as_deref()).as_deref()).await?;
+        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
         let (changed, errors) = reconcile(&machine).await;
         if changed {
             self.emit_mcp_changed();
@@ -83,7 +83,7 @@ impl<T: McpHost + Sync> McpOperations for T {
     ) -> Result<ConnectionsStatus, AppError> {
         let state = self.mcp_config();
         let _guard = state.operation_lock.lock().await;
-        let machine = machine(self.mcp_project(project_path.as_deref()).as_deref()).await?;
+        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
         let changed = svode_connect::remove_shared_skill(&machine).map_err(app_error)?;
         if changed {
             self.emit_mcp_changed();
@@ -92,7 +92,7 @@ impl<T: McpHost + Sync> McpOperations for T {
     }
 
     async fn mcp_run_doctor(&self, project_path: Option<String>) -> Result<DoctorReport, AppError> {
-        let machine = machine(self.mcp_project(project_path.as_deref()).as_deref()).await?;
+        let machine = machine(self.mcp_project(project_path.as_deref())?.as_deref()).await?;
         let bridge = self.mcp_desktop_bridge_probe().await;
         Ok(svode_connect::doctor(&machine, bridge.as_ref()))
     }
@@ -107,7 +107,7 @@ async fn change_client(
 ) -> Result<ConnectionsStatus, AppError> {
     let client = Client::parse(client).map_err(app_error)?;
     let _guard = state.operation_lock.lock().await;
-    let machine = machine(host.mcp_project(project_path.as_deref()).as_deref()).await?;
+    let machine = machine(host.mcp_project(project_path.as_deref())?.as_deref()).await?;
     // A step may run the agent's own command, which can take seconds.
     let changed = blocking(&machine, move |machine| step(machine, client)).await?;
     if changed {

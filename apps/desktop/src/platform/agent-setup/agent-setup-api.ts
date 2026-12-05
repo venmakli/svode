@@ -5,8 +5,11 @@ import type {
   AgentLaunchUnavailableDto,
   AgentSettingValueDto,
 } from "@/platform/agent-runtime/agent-runtime-api";
-import { invokeCommand } from "@/platform/native/invoke";
-import { invokeLinkedSession, invokeRuntime } from "@/platform/runtime/client";
+import {
+  invokeLinkedSession,
+  invokeRuntime,
+  invokeRuntimeDeviceCommand,
+} from "@/platform/runtime/client";
 import { listenScopedSignal } from "@/platform/runtime/signals";
 import type { TerminalSession } from "@/platform/terminal";
 
@@ -119,12 +122,12 @@ export function removeAgentAdapter(agent: string): Promise<AgentSetupDto> {
 
 /** Opens a terminal that runs the agent's own sign-in command. */
 export function signInAgent(agent: string): Promise<TerminalSession> {
-  return invokeCommand<TerminalSession>("agent_setup_sign_in", { agent }).then(
-    (session) => {
-      bindPrivateSignInTerminal(session.ptyId);
-      return session;
-    },
-  );
+  return invokeRuntimeDeviceCommand<TerminalSession>("agent_setup_sign_in", {
+    agent,
+  }).then((session) => {
+    bindPrivateSignInTerminal(session.ptyId, session.hostInstanceId);
+    return session;
+  });
 }
 
 /** What the user enters for a custom ACP agent. */

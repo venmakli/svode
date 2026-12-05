@@ -670,6 +670,20 @@ pub(crate) async fn runtime_request(
             {
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(result) = app
+                .state::<remote::RemoteRoutes>()
+                .try_prepared_host_device_agents(
+                    window_label,
+                    &operation,
+                    &params,
+                    copy_session,
+                    app.package_info(),
+                )
+                .await?
+            {
+                return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+            }
             let navigation = if operation.starts_with("navigation_") {
                 remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
                     .await?
@@ -875,15 +889,6 @@ pub(crate) async fn runtime_request(
                 && matches!(&scope, svode_runtime::signals::SignalScope::ExecutionHost)
             {
                 subscriber.set_signal_interest(scope.clone(), enabled)?;
-                // Other execution-host capabilities still use their local
-                // project connection while their Home consumers migrate.
-                if let Some(remote) = app
-                    .state::<remote::RemoteRoutes>()
-                    .window(window_label)
-                    .filter(|route| !route.is_external())
-                {
-                    remote.set_interest(scope, enabled).await?;
-                }
                 return Ok(Response::new(InvokeResponseBody::Json("null".into())));
             }
             if let Some(remote) = app

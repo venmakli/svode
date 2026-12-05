@@ -175,11 +175,29 @@ impl ClientPlacement {
                 },
             ));
         }
-        ChannelRegistry::new(capabilities)
+        let registry = ChannelRegistry::new(capabilities)
             .with_git_runtime(host.placement.git_runtime_handle())
             .with_lifecycle(lifecycle)
             .with_streams(host.clone())
-            .with_uploads(host)
+            .with_uploads(host.clone());
+        if authority.is_local() {
+            registry.with_local_sign_in(
+                host.placement.setup().clone(),
+                host.placement.terminals().clone(),
+                host.placement.runtime_handle(),
+                host.terminal_connection.clone(),
+                {
+                    let signals = host.placement.signals().clone();
+                    Arc::new(move || {
+                        signals.publish(&Signal::DeviceAgents(
+                            svode_runtime::signals::DeviceAgentSignal::EnabledChanged(()),
+                        ))
+                    })
+                },
+            )
+        } else {
+            registry
+        }
     }
 }
 
@@ -590,8 +608,13 @@ impl svode_runtime::mcp::host::McpHost for ClientPlacement {
     fn mcp_config(&self) -> &svode_runtime::mcp::host::McpConfigState {
         self.placement.mcp()
     }
-    fn mcp_project(&self, selected: Option<&str>) -> Option<PathBuf> {
-        selected.map(PathBuf::from)
+    fn mcp_project(&self, selected: Option<&str>) -> Result<Option<PathBuf>, AppError> {
+        if selected.is_none() && !self.authority.is_local() {
+            // Paired callers retain the existing exact project-context
+            // integration surface, not the new own-device Home intent.
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        Ok(selected.map(PathBuf::from))
     }
     fn emit_mcp_changed(&self) {
         self.placement
@@ -1149,6 +1172,26 @@ impl ChannelStreamProvider for ClientPlacement {
                     && matches!(target, ResolvedAddress::Host)
             {
                 return self.clone_progress.open(target, query);
+            }
+            if capability == Capability::LocalAgentSignIn {
+                let (ResolvedAddress::Host, StreamQuery::Positioned { object, after }) =
+                    (target, query)
+                else {
+                    return Err(RuntimeError::AddressDenied);
+                };
+                if !self.authority.is_local() {
+                    return Err(RuntimeError::CapabilityUnavailable);
+                }
+                let client = svode_runtime::terminal::TerminalClient {
+                    connection: self.terminal_connection.clone(),
+                    device: self.placement.identity().identity().owner().device_id,
+                    name: self.placement.identity().identity().machine.name.clone(),
+                };
+                return Ok(self
+                    .placement
+                    .terminals()
+                    .open_local_sign_in(client, object, after.unwrap_or(0))?
+                    .into_source());
             }
             if capability == Capability::Terminals {
                 let (ResolvedAddress::Project(project), StreamQuery::Positioned { object, after }) =

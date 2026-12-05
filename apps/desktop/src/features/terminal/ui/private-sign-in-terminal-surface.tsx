@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   killTerminal,
+  isHostedPrivateSignInTerminal,
   onTerminalError,
   onTerminalExit,
 } from "@/features/terminal/api/terminal";
@@ -11,6 +12,12 @@ import type { TerminalTab } from "@/features/terminal/model/types";
 import { cn } from "@/shared/lib/utils";
 import * as m from "@/paraglide/messages.js";
 import { TerminalDropOverlay } from "./terminal-drop-overlay";
+import { AddressedTerminalPane } from "./terminal-pane";
+import {
+  holdManagedOutput,
+  retryPanelOutput,
+  subscribeAddressedTerminalExit,
+} from "../lib/panel-output";
 
 interface PrivateSignInTerminalSurfaceProps {
   ptyId: string;
@@ -39,8 +46,11 @@ export function PrivateSignInTerminalSurface({
   className,
   containerClassName,
 }: PrivateSignInTerminalSurfaceProps) {
+  const Instance = isHostedPrivateSignInTerminal(ptyId)
+    ? HostedSignInTerminalInstance
+    : PrivateSignInTerminalSurfaceInstance;
   return (
-    <PrivateSignInTerminalSurfaceInstance
+    <Instance
       key={ptyId}
       ptyId={ptyId}
       title={title}
@@ -53,14 +63,19 @@ export function PrivateSignInTerminalSurface({
 }
 
 export async function closePrivateSignInTerminalSurface(ptyId: string) {
-  clearTerminalOutput(ptyId);
+  const hosted = isHostedPrivateSignInTerminal(ptyId);
+  if (!hosted) clearTerminalOutput(ptyId);
   await killTerminal(ptyId);
+  if (hosted) clearTerminalOutput(ptyId);
 }
 
 /** Calls the listener with the pty id of every managed terminal that exits. */
 export function subscribePrivateSignInTerminalExit(
   listener: (ptyId: string) => void,
 ): () => void {
+  const stopHosted = subscribeAddressedTerminalExit((id) => {
+    if (isHostedPrivateSignInTerminal(id)) listener(id);
+  });
   let unlisten: (() => void) | null = null;
   let cancelled = false;
   void onTerminalExit((event) => listener(event.ptyId))
@@ -73,8 +88,49 @@ export function subscribePrivateSignInTerminalExit(
     });
   return () => {
     cancelled = true;
+    stopHosted();
     unlisten?.();
   };
+}
+
+/** Same positioned renderer as a project PTY, without a public tab or
+ * takeover action. The private attempt's host owns its output and writer. */
+function HostedSignInTerminalInstance({
+  ptyId,
+  title,
+  active,
+  autoFocus,
+  className,
+  containerClassName,
+}: PrivateSignInTerminalSurfaceInstanceProps) {
+  useLayoutEffect(() => holdManagedOutput(ptyId, true), [ptyId]);
+  const tab = useMemo<TerminalTab>(
+    () => ({
+      id: ptyId,
+      ptyId,
+      title,
+      cwd: "",
+      scope: "project",
+      scopeId: "agent-session",
+      status: "ready",
+      error: null,
+      createdAt: "",
+    }),
+    [ptyId, title],
+  );
+  return (
+    <div className={cn("relative h-full overflow-hidden", className)}>
+      <AddressedTerminalPane
+        tab={tab}
+        active={active}
+        panelOpen={active}
+        autoFocus={autoFocus}
+        containerClassName={containerClassName}
+        onRetry={() => retryPanelOutput(ptyId)}
+        onClose={() => closePrivateSignInTerminalSurface(ptyId)}
+      />
+    </div>
+  );
 }
 
 function PrivateSignInTerminalSurfaceInstance({

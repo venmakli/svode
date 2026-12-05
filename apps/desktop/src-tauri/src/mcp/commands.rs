@@ -27,6 +27,23 @@ pub fn mcp_set_active_context(
     active_space_id: Option<String>,
     active_space_path: Option<String>,
 ) -> Result<ActiveProjectContext, AppError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let routes = window.state::<crate::runtime::remote::RemoteRoutes>();
+        if routes.is_client_only() {
+            let result = routes.set_prepared_mcp_context(
+                &state,
+                window.label(),
+                &project_path,
+                active_space_id,
+                active_space_path,
+            );
+            if result.is_err() {
+                state.clear_window(window.label());
+            }
+            return result;
+        }
+    }
     if let Err(error) = crate::project_runtime::require_embedded_project(
         window.app_handle(),
         Path::new(&project_path),
@@ -43,13 +60,13 @@ impl McpHost for LocalRuntime<'_> {
     fn mcp_config(&self) -> &McpConfigState {
         self.app.state::<McpConfigState>().inner()
     }
-    fn mcp_project(&self, selected: Option<&str>) -> Option<PathBuf> {
-        selected.map(PathBuf::from).or_else(|| {
+    fn mcp_project(&self, selected: Option<&str>) -> Result<Option<PathBuf>, AppError> {
+        Ok(selected.map(PathBuf::from).or_else(|| {
             self.app
                 .state::<ActiveProjectState>()
                 .get()
                 .map(|context| PathBuf::from(context.project_path))
-        })
+        }))
     }
     async fn mcp_desktop_bridge_probe(&self) -> Option<svode_connect::BridgeProbe> {
         Some(svode_mcp::bridge::probe().await)

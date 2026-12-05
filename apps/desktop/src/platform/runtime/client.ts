@@ -45,6 +45,21 @@ export function invokeRuntime<T>(
   return invokeRuntimeCall(operation, params, { connectionId });
 }
 
+/** A native presentation command with a runtime-owned source already
+ * captured by its arguments. Use the existing runtime error vocabulary,
+ * without inferring or retargeting the action from the current project. */
+export function invokeRuntimeDeviceCommand<T>(
+  command: string,
+  params: Record<string, unknown>,
+): Promise<T> {
+  return invokeRuntimeRequest<T>(
+    { type: "device_command" },
+    {},
+    undefined,
+    () => invokeCommand<T>(command, params),
+  );
+}
+
 /** An inactive Home row explicitly names its saved copy, not the
  * window's currently open copy. The native adapter recognizes only the
  * supported saved-copy navigation operations. */

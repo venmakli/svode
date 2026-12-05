@@ -393,7 +393,9 @@ impl RemoteProject {
                     | "app-settings:variables-changed"
             )
         {
-            return Some(json!({ "name": name, "payload": null }));
+            // The retained own-installation Home channel already relays
+            // installation-wide invalidations; only external copies relay here.
+            return (!self.is_prepared_local()).then(|| json!({ "name": name, "payload": null }));
         }
         if matches!(
             name.as_str(),

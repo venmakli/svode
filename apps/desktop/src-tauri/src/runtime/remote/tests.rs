@@ -2,6 +2,7 @@ mod admission;
 mod catalogue;
 mod copies;
 mod data;
+mod device_agents;
 mod git;
 mod recovery;
 mod routines;

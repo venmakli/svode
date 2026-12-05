@@ -144,6 +144,7 @@ pub enum Capability {
     AttachmentImport,
     SessionAttachments,
     DeviceAgents,
+    LocalAgentSignIn,
     AgentContext,
     Actors,
     Routines,

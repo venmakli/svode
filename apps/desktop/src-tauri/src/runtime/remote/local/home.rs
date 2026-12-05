@@ -7,7 +7,7 @@ use serde_json::{Map, json};
 use svode_runtime::channel::{RequestAddress, SignalNotification};
 use svode_runtime::git::GitSignal;
 use svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD;
-use svode_runtime::signals::{ProjectSignal, Signal, VariablesChange};
+use svode_runtime::signals::{DeviceAgentSignal, ProjectSignal, Signal, VariablesChange};
 use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
@@ -112,6 +112,15 @@ impl RemoteRoutes {
                 .map_err(channel_error)?;
         }
 
+        for capability in [Capability::DeviceAgents, Capability::Mcp] {
+            if host.channel.hello().capabilities.contains(&capability) {
+                host.channel
+                    .set_signal_interest(RequestAddress::Host, capability, true)
+                    .await
+                    .map_err(channel_error)?;
+            }
+        }
+
         let deliverable = Arc::new(Mutex::new(true));
         let relay = tokio::spawn({
             let host = host.clone();
@@ -126,10 +135,17 @@ impl RemoteRoutes {
                 let catalogue = || publish(Signal::Project(ProjectSignal::RegistryChanged(())));
                 let variables = || publish(Signal::variables(VariablesChange::Unspecified(())));
                 let git_identity = || publish(Signal::Git(GitSignal::GlobalIdentityChanged(())));
+                let custom = || publish(Signal::DeviceAgents(DeviceAgentSignal::CustomChanged(())));
+                let enabled =
+                    || publish(Signal::DeviceAgents(DeviceAgentSignal::EnabledChanged(())));
+                let mcp = || publish(Signal::mcp_status_changed());
                 let invalidate = || {
                     catalogue();
                     variables();
                     git_identity();
+                    custom();
+                    enabled();
+                    mcp();
                 };
                 invalidate();
                 loop {
@@ -153,6 +169,16 @@ impl RemoteRoutes {
                         }) if name == "git-identity:global-changed" && evidence.is_null() => {
                             git_identity()
                         }
+                        Ok(SignalNotification::Changed {
+                            address: RequestAddress::Host,
+                            name,
+                            evidence,
+                        }) if evidence.is_null() => match name.as_str() {
+                            "agents:custom-changed" => custom(),
+                            "agents:enabled-changed" => enabled(),
+                            "mcp:status-changed" => mcp(),
+                            _ => (),
+                        },
                         Ok(SignalNotification::Refresh) => invalidate(),
                         Ok(_) => {}
                         // The server has dropped this hold. Invalidate the

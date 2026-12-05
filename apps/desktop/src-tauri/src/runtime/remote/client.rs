@@ -1195,6 +1195,12 @@ impl RemoteProject {
                 let target = if declaration.channel_fields.is_none() && !declaration.channel_stream
                 {
                     Err(RuntimeError::CapabilityUnavailable)
+                } else if declaration.capability == Capability::Mcp
+                    && matches!(address, Address::Host)
+                {
+                    // Existing selected-copy default: the caller chose this
+                    // exact project context. Home uses the explicit host route.
+                    Ok(self.project_target())
                 } else {
                     self.target(address, declaration.scope)
                 };

@@ -123,6 +123,10 @@ impl ProjectPlacement {
         &self.0.identity
     }
 
+    pub(super) fn runtime_handle(&self) -> Arc<RuntimeHost> {
+        self.0.identity.clone()
+    }
+
     pub(super) fn projects(&self) -> &ProjectRuntime {
         &self.0.projects
     }

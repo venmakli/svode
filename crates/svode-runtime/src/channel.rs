@@ -276,6 +276,13 @@ impl ResolvedAddress {
             .ok_or(RuntimeError::AddressDenied)
     }
 
+    pub(crate) fn optional_project_path(&self) -> Result<Value, RuntimeError> {
+        match self {
+            Self::Host => Ok(Value::Null),
+            _ => self.project_path(),
+        }
+    }
+
     pub(crate) fn space_set(&self) -> Result<Value, RuntimeError> {
         Ok(Value::Array(vec![self.space_path()?]))
     }

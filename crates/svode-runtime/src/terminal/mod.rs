@@ -1,4 +1,5 @@
 mod attachment;
+pub mod local_sign_in;
 pub use attachment::{PanelSubscription, TerminalClient};
 pub(crate) mod operations;
 pub use operations::{
@@ -110,7 +111,8 @@ pub enum TerminalEvent {
 type PanelRegistry = Arc<Mutex<HashMap<String, PanelEntry>>>;
 
 /// Addressed panel and Agent Sessions terminals share one attachment/tail
-/// owner. Private sign-in remains outside this registry until 3.9e.2.
+/// owner. Local sign-in shares the stream owner but never has a project
+/// address, ordinary catalogue entry or cross-participant takeover.
 struct PanelEntry {
     owner: PanelOwner,
     created_at: String,
@@ -119,6 +121,8 @@ struct PanelEntry {
     // The live session is owned by TerminalProcess. Move its final
     // descriptor here on exit, so restoration cannot launch another shell.
     ended: Option<TerminalSession>,
+    // Private attempts retain only a sanitized final failure in memory.
+    private_exit_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,8 +175,26 @@ impl TerminalProject {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalOrigin {
+    Project(TerminalProject),
+    LocalSignIn {
+        owner: Uuid,
+        agent: AgentAdapterKind,
+    },
+}
+
+impl TerminalOrigin {
+    fn project(&self) -> Option<&TerminalProject> {
+        match self {
+            Self::Project(project) => Some(project),
+            Self::LocalSignIn { .. } => None,
+        }
+    }
+}
+
 struct PanelOwner {
-    project: TerminalProject,
+    origin: TerminalOrigin,
     space_id: Option<String>,
     name: String,
     kind: TerminalViewKind,
@@ -184,6 +206,7 @@ enum TerminalViewKind {
     Panel,
     PendingSession,
     Resume,
+    SignIn,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize, Clone)]
@@ -275,6 +298,7 @@ struct TerminalProcess {
     session: TerminalSession,
     /// The project the terminal is opened from, given to its shell.
     mcp_project_path: Option<String>,
+    private_sign_in: bool,
     shell_kind: TerminalShellKind,
     child: Box<dyn PtyChild + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -415,7 +439,7 @@ enum TerminalShellKind {
     Cmd,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalResourcePath {
     pub version: u8,
@@ -518,7 +542,7 @@ impl TerminalManager {
             rows,
             project_claim,
             Some(PanelOwner {
-                project: project.clone(),
+                origin: TerminalOrigin::Project(project.clone()),
                 space_id,
                 name,
                 kind: TerminalViewKind::Panel,
@@ -542,7 +566,7 @@ impl TerminalManager {
             .lock()
             .unwrap()
             .get(pty_id)
-            .is_some_and(|entry| &entry.owner.project == project)
+            .is_some_and(|entry| entry.owner.origin.project() == Some(project))
         {
             Ok(())
         } else {
@@ -568,7 +592,7 @@ impl TerminalManager {
         let mut list = panels
             .iter()
             .filter_map(|(id, entry)| {
-                if &entry.owner.project != project || entry.owner.kind != kind {
+                if entry.owner.origin.project() != Some(project) || entry.owner.kind != kind {
                     return None;
                 }
                 let live = sessions.get(id).map(|process| &process.session);
@@ -663,7 +687,7 @@ impl TerminalManager {
             rows,
             claim,
             Some(PanelOwner {
-                project: project.clone(),
+                origin: TerminalOrigin::Project(project.clone()),
                 space_id,
                 name: title,
                 kind: TerminalViewKind::PendingSession,
@@ -767,8 +791,8 @@ impl TerminalManager {
                 "The terminal project is being removed".into(),
             ));
         }
-        if let Some(owner) = &panel {
-            owner.project.validate()?;
+        if let Some(project) = panel.as_ref().and_then(|owner| owner.origin.project()) {
+            project.validate()?;
         }
         let size = pty_size(cols, rows);
         let shell = default_shell();
@@ -829,6 +853,9 @@ impl TerminalManager {
         let process = TerminalProcess {
             session: session.clone(),
             mcp_project_path,
+            private_sign_in: panel
+                .as_ref()
+                .is_some_and(|owner| owner.kind == TerminalViewKind::SignIn),
             shell_kind: shell.kind,
             child,
             master: pair.master,
@@ -859,6 +886,7 @@ impl TerminalManager {
                     tail: Default::default(),
                     attachments: Default::default(),
                     ended: None,
+                    private_exit_error: None,
                 },
             );
         }
@@ -923,7 +951,7 @@ impl TerminalManager {
             DEFAULT_AGENT_TERMINAL_ROWS,
             project_claim,
             Some(PanelOwner {
-                project,
+                origin: TerminalOrigin::Project(project),
                 space_id,
                 name: spawn.title.clone().unwrap_or_else(|| "Session".into()),
                 kind: TerminalViewKind::Resume,
@@ -980,7 +1008,8 @@ impl TerminalManager {
         let entry = panels
             .get(pty_id)
             .filter(|entry| {
-                &entry.owner.project == project && entry.owner.kind != TerminalViewKind::Resume
+                entry.owner.origin.project() == Some(project)
+                    && entry.owner.kind != TerminalViewKind::Resume
             })
             .ok_or_else(|| session_not_found(pty_id))?;
         self.hold_existing_session_writer(pty_id, &session.source, &session.source_session_id)?;
@@ -1228,19 +1257,26 @@ impl TerminalManager {
                 tracing::warn!(%error, "could not stop terminal {id}");
             }
         }
-        self.panels
-            .lock()
-            .unwrap()
-            .retain(|_, entry| system_path::user_facing_path(&entry.owner.project.root) != path);
+        self.panels.lock().unwrap().retain(|_, entry| {
+            entry
+                .owner
+                .origin
+                .project()
+                .is_none_or(|project| system_path::user_facing_path(&project.root) != path)
+        });
     }
 
     /// Project retirement on a separate host is fenced by Lifecycle. Once
     /// retirement commits there can only be ended panel records to forget.
     pub fn forget_retired_project(&self, project: &ProjectAddress) {
-        self.panels
-            .lock()
-            .unwrap()
-            .retain(|_, entry| entry.owner.project.address != *project || entry.ended.is_none());
+        self.panels.lock().unwrap().retain(|_, entry| {
+            entry
+                .owner
+                .origin
+                .project()
+                .is_none_or(|owner| owner.address != *project)
+                || entry.ended.is_none()
+        });
     }
 
     pub fn kill_all(&self) {
@@ -1401,12 +1437,16 @@ impl TerminalManager {
     /// The live PTYs with the running processes under their shells
     /// (DF-163 R2); the process table is read only when a PTY lives.
     pub fn live_pty_processes(&self) -> Result<Vec<LivePtyProcesses>, AppError> {
-        let shells = self
+        let sessions = self
             .sessions
             .lock()
-            .map_err(|_| AppError::General("Terminal state lock poisoned".to_string()))?
+            .map_err(|_| AppError::General("Terminal state lock poisoned".to_string()))?;
+        let shells = sessions
             .iter()
             .filter_map(|(pty_id, process)| {
+                if process.private_sign_in {
+                    return None;
+                }
                 Some((
                     pty_id.clone(),
                     process.session.cwd.clone(),
@@ -1414,6 +1454,7 @@ impl TerminalManager {
                 ))
             })
             .collect::<Vec<_>>();
+        drop(sessions);
         let pids = shells.iter().map(|(_, _, pid)| *pid).collect::<Vec<_>>();
         let mut trees = process_tree::descendants(&pids);
         Ok(shells
@@ -1613,6 +1654,7 @@ impl TerminalManager {
                 rows: size.rows,
             },
             mcp_project_path: Some(system_path::user_facing_path(cwd)),
+            private_sign_in: false,
             shell_kind: shell.kind,
             child,
             master: pair.master,
@@ -1719,18 +1761,27 @@ fn spawn_reader_loop(
                 generic,
                 decoder.finish(),
             );
-            let process = sessions.lock().ok().and_then(|mut sessions| {
-                let process = sessions.remove(&pty_id);
-                if let Some(process) = &process {
-                    if let Some(entry) = panels.lock().unwrap().get_mut(&pty_id) {
-                        entry.ended = Some(process.session.clone());
-                        entry.end();
+            let private = sessions
+                .lock()
+                .unwrap()
+                .get(&pty_id)
+                .is_some_and(|process| process.private_sign_in);
+            if private {
+                local_sign_in::settle_private_sign_in(&sessions, &panels, &pty_id);
+            } else {
+                let process = sessions.lock().ok().and_then(|mut sessions| {
+                    let process = sessions.remove(&pty_id);
+                    if let Some(process) = &process {
+                        if let Some(entry) = panels.lock().unwrap().get_mut(&pty_id) {
+                            entry.ended = Some(process.session.clone());
+                            entry.end();
+                        }
                     }
+                    process
+                });
+                if let Some(mut process) = process {
+                    let _ = process.child.wait();
                 }
-                process
-            });
-            if let Some(mut process) = process {
-                let _ = process.child.wait();
             }
 
             finish_reader_surface(&agent_surfaces, &pty_id);

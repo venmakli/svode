@@ -1,49 +1,165 @@
-//! Thin commands over agent setup. Reading setup runs only the bounded
-//! version, sign-in and Node.js checks: it starts no ACP process and
-//! installs nothing. Install, update and removal are explicit actions.
+//! Thin native presentation adapter. Host preparation and terminal work
+//! are admitted through the retained local installation in Client Only.
 
+use serde_json::{Value, json};
 use svode_agents::host::AgentSetupHost;
-use svode_agents::registry::AdapterRuntimeRegistry;
-use svode_core::agent_adapters::{AgentAdapterKind, resolve_space_executable};
-
-use tauri::{AppHandle, Manager, State, Window};
+use svode_core::agent_adapters::AgentAdapterKind;
+use svode_runtime::RuntimeError;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use svode_runtime::stream::Stream;
+use svode_runtime::terminal::{TerminalManager, TerminalResourcePath, local_sign_in};
+use tauri::{AppHandle, Manager, Window, ipc::Channel};
+use uuid::Uuid;
 
 use crate::error::AppError;
-use svode_runtime::terminal::{TerminalManager, TerminalSession};
+use crate::runtime::remote::RemoteRoutes;
 
-/// Opens a terminal in the home directory with the agent's own sign-in
-/// command. The agent keeps its credentials; Svode never sees them (A5).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn renderer_error(error: RuntimeError) -> Value {
+    // Keep the previous native operation error vocabulary for Providers.
+    match error {
+        RuntimeError::Operation { evidence, .. } => evidence,
+        RuntimeError::CapabilityUnavailable => json!(AppError::RuntimeCapabilityUnavailable),
+        other => json!(other),
+    }
+}
+
+/// Opens the agent's own sign-in terminal. No credentials are Svode data.
 #[tauri::command]
 pub async fn agent_setup_sign_in(
     app: AppHandle,
     window: Window,
-    terminals: State<'_, TerminalManager>,
     agent: AgentAdapterKind,
-) -> Result<TerminalSession, AppError> {
-    if app
-        .state::<crate::runtime::remote::RemoteRoutes>()
+) -> Result<Value, Value> {
+    let routes = app.state::<RemoteRoutes>();
+    if routes
         .window(window.label())
         .is_some_and(|route| route.is_external())
     {
-        return Err(AppError::RuntimeCapabilityUnavailable);
+        return Err(json!(AppError::RuntimeCapabilityUnavailable));
     }
-    let target = app.state::<AgentSetupHost>().settings_target().await?;
-    let executable = resolve_space_executable(
-        agent,
-        &target.cwd,
-        &target.cwd,
-        target.search_path.as_deref(),
-    )
-    .ok_or_else(|| AppError::AgentCliNotFound(agent.executable().to_string()))?;
-    let args = AdapterRuntimeRegistry
-        .sign_in_arguments(agent)
-        .ok_or_else(|| {
-            AppError::General(format!("{} has no sign-in command", agent.display_name()))
-        })?;
-    terminals.spawn_command_shell(
-        crate::terminal::delivery(&app),
-        target.cwd.to_string_lossy().into_owned(),
-        &executable.to_string_lossy(),
-        &args,
-    )
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if routes.is_client_only() {
+        return routes
+            .start_local_sign_in(window.label(), agent)
+            .await
+            .map(|session| json!(session))
+            .map_err(renderer_error);
+    }
+    // Compatibility owner until the atomic Desktop cutover, not a fallback
+    // from a failed prepared route.
+    let setup = app.state::<AgentSetupHost>();
+    let (cwd, executable, args) = local_sign_in::plan_sign_in(setup.inner(), agent)
+        .await
+        .map_err(|error| json!(error))?;
+    app.state::<TerminalManager>()
+        .spawn_command_shell(crate::terminal::delivery(&app), cwd, &executable, &args)
+        .map(|session| json!(session))
+        .map_err(|error| json!(error))
+}
+
+#[tauri::command]
+pub async fn agent_setup_sign_in_attach(
+    app: AppHandle,
+    window: Window,
+    host_instance_id: Uuid,
+    pty_id: String,
+    after: u64,
+    channel: Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<Uuid, RuntimeError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return app
+        .state::<RemoteRoutes>()
+        .attach_local_sign_in(
+            window.label(),
+            host_instance_id,
+            pty_id,
+            after,
+            Stream::new(move |json| {
+                channel
+                    .send(tauri::ipc::InvokeResponseBody::Json(json))
+                    .is_ok()
+            }),
+        )
+        .await;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, window, host_instance_id, pty_id, after, channel);
+        Err(RuntimeError::CapabilityUnavailable)
+    }
+}
+
+#[tauri::command]
+pub fn agent_setup_sign_in_detach(app: AppHandle, window: Window, subscription: Uuid) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    app.state::<RemoteRoutes>()
+        .detach_local_sign_in(window.label(), subscription);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (app, window, subscription);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum SignInControl {
+    Write {
+        grant: Uuid,
+        data: String,
+    },
+    Resize {
+        grant: Uuid,
+        cols: u16,
+        rows: u16,
+    },
+    Close,
+    Paths {
+        grant: Uuid,
+        paths: Vec<String>,
+    },
+    Resources {
+        grant: Uuid,
+        resources: Vec<TerminalResourcePath>,
+    },
+}
+
+#[tauri::command]
+pub async fn agent_setup_sign_in_control(
+    app: AppHandle,
+    host_instance_id: Uuid,
+    pty_id: String,
+    control: SignInControl,
+) -> Result<Value, RuntimeError> {
+    let (operation, params) = match control {
+        SignInControl::Write { grant, data } => (
+            local_sign_in::WRITE,
+            json!({"ptyId": pty_id, "grant": grant, "data": data}),
+        ),
+        SignInControl::Resize { grant, cols, rows } => (
+            local_sign_in::RESIZE,
+            json!({"ptyId": pty_id, "grant": grant, "cols": cols, "rows": rows}),
+        ),
+        SignInControl::Close => (local_sign_in::CLOSE, json!({"ptyId": pty_id})),
+        SignInControl::Paths { grant, paths } => (
+            local_sign_in::PATHS,
+            json!({"ptyId": pty_id, "grant": grant, "paths": paths}),
+        ),
+        SignInControl::Resources { grant, resources } => (
+            local_sign_in::RESOURCES,
+            json!({"ptyId": pty_id, "grant": grant, "resources": resources}),
+        ),
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return app
+        .state::<RemoteRoutes>()
+        .call_local_sign_in(host_instance_id, operation, params)
+        .await;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, host_instance_id, operation, params);
+        Err(RuntimeError::CapabilityUnavailable)
+    }
 }

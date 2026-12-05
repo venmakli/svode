@@ -170,15 +170,19 @@ impl PanelEntry {
             .iter()
             .filter(|chunk| chunk.position > boundary)
             .collect::<Vec<_>>();
+        let mut value = json!({
+            "attachmentId": attachment,
+            "writer": writer_value(self.attachments.writer.as_ref(), attachment),
+            "chunks": chunks,
+            "gap": gap,
+            "live": self.ended.is_none(),
+        });
+        if let Some(error) = &self.private_exit_error {
+            value["error"] = json!(error);
+        }
         PositionedItem::Snapshot {
             position: self.tail.position,
-            value: json!({
-                "attachmentId": attachment,
-                "writer": writer_value(self.attachments.writer.as_ref(), attachment),
-                "chunks": chunks,
-                "gap": gap,
-                "live": self.ended.is_none(),
-            }),
+            value,
         }
     }
 }
@@ -299,10 +303,27 @@ impl TerminalManager {
         after: u64,
         local: bool,
     ) -> Result<PanelSubscription, AppError> {
+        self.attach_origin(
+            &TerminalOrigin::Project(project.clone()),
+            pty_id,
+            client,
+            after,
+            local,
+        )
+    }
+
+    pub(super) fn attach_origin(
+        &self,
+        origin: &TerminalOrigin,
+        pty_id: &str,
+        client: TerminalClient,
+        after: u64,
+        local: bool,
+    ) -> Result<PanelSubscription, AppError> {
         let mut panels = self.panels.lock().unwrap();
         let entry = panels
             .get_mut(pty_id)
-            .filter(|entry| &entry.owner.project == project)
+            .filter(|entry| &entry.owner.origin == origin)
             .ok_or_else(|| session_not_found(pty_id))?;
         let id = Uuid::new_v4();
         let (sender, receiver) = if local {
@@ -381,7 +402,7 @@ impl TerminalManager {
         let mut panels = self.panels.lock().unwrap();
         for entry in panels
             .values_mut()
-            .filter(|entry| &entry.owner.project == project)
+            .filter(|entry| entry.owner.origin.project() == Some(project))
         {
             if entry.attachments.owns(id, connection) {
                 entry.detach(id);
@@ -399,7 +420,7 @@ impl TerminalManager {
         let mut panels = self.panels.lock().unwrap();
         let entry = panels
             .get_mut(pty_id)
-            .filter(|entry| &entry.owner.project == project && entry.ended.is_none())
+            .filter(|entry| entry.owner.origin.project() == Some(project) && entry.ended.is_none())
             .ok_or_else(|| session_not_found(pty_id))?;
         if !entry.attachments.owns(id, connection) {
             return Err(writer_refused());
@@ -409,9 +430,9 @@ impl TerminalManager {
         Ok(())
     }
 
-    fn grant(
+    pub(super) fn grant(
         &self,
-        project: &TerminalProject,
+        origin: &TerminalOrigin,
         pty_id: &str,
         connection: &str,
         id: Uuid,
@@ -419,7 +440,7 @@ impl TerminalManager {
         let panels = self.panels.lock().unwrap();
         let entry = panels
             .get(pty_id)
-            .filter(|entry| &entry.owner.project == project && entry.ended.is_none())
+            .filter(|entry| &entry.owner.origin == origin && entry.ended.is_none())
             .ok_or_else(|| session_not_found(pty_id))?;
         let grant = entry
             .attachments
@@ -438,7 +459,24 @@ impl TerminalManager {
         grant: Uuid,
         data: String,
     ) -> Result<impl Future<Output = Result<(), AppError>> + Send + use<>, AppError> {
-        let fence = self.grant(project, pty_id, connection, grant)?;
+        self.write_attached(
+            &TerminalOrigin::Project(project.clone()),
+            pty_id,
+            connection,
+            grant,
+            data,
+        )
+    }
+
+    pub(super) fn write_attached(
+        &self,
+        origin: &TerminalOrigin,
+        pty_id: &str,
+        connection: &str,
+        grant: Uuid,
+        data: String,
+    ) -> Result<impl Future<Output = Result<(), AppError>> + Send + use<>, AppError> {
+        let fence = self.grant(origin, pty_id, connection, grant)?;
         let (done, written) = tokio::sync::oneshot::channel();
         self.queue_write_fenced(pty_id, data, Some(fence), move |result| {
             let _ = done.send(result);
@@ -460,13 +498,32 @@ impl TerminalManager {
         cols: u16,
         rows: u16,
     ) -> Result<(), AppError> {
+        self.resize_attached(
+            &TerminalOrigin::Project(project.clone()),
+            pty_id,
+            connection,
+            grant,
+            cols,
+            rows,
+        )
+    }
+
+    pub(super) fn resize_attached(
+        &self,
+        origin: &TerminalOrigin,
+        pty_id: &str,
+        connection: &str,
+        grant: Uuid,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), AppError> {
         // Same lock ordering as list/reader finish. Writer selection cannot
         // change between grant verification and resize.
         let mut sessions = self.sessions.lock().unwrap();
         let panels = self.panels.lock().unwrap();
         let entry = panels
             .get(pty_id)
-            .filter(|entry| &entry.owner.project == project)
+            .filter(|entry| &entry.owner.origin == origin)
             .ok_or_else(|| session_not_found(pty_id))?;
         if !entry.attachments.writer.as_ref().is_some_and(|writer| {
             writer.id == grant && entry.attachments.owns(writer.attachment, connection)
@@ -510,7 +567,7 @@ mod tests {
             "pty".into(),
             PanelEntry {
                 owner: PanelOwner {
-                    project: project.clone(),
+                    origin: TerminalOrigin::Project(project.clone()),
                     name: "test".into(),
                     space_id: None,
                     kind: TerminalViewKind::Panel,
@@ -520,6 +577,7 @@ mod tests {
                 tail: Default::default(),
                 attachments: Default::default(),
                 ended: None,
+                private_exit_error: None,
             },
         );
         (manager, project)
@@ -562,13 +620,29 @@ mod tests {
             .attach_panel(&project, "pty", a.clone(), 0, true)
             .unwrap();
         let old = grant(&snapshot(&mut first).await["writer"]);
-        let fence = manager.grant(&project, "pty", &a.connection, old).unwrap();
+        let fence = manager
+            .grant(
+                &TerminalOrigin::Project(project.clone()),
+                "pty",
+                &a.connection,
+                old,
+            )
+            .unwrap();
         let mut second = manager
             .attach_panel(&project, "pty", b.clone(), 0, false)
             .unwrap();
         let readonly = snapshot(&mut second).await;
         assert_eq!(readonly["writer"], json!({"name":"A","grant":null}));
-        assert!(manager.grant(&project, "pty", &b.connection, old).is_err());
+        assert!(
+            manager
+                .grant(
+                    &TerminalOrigin::Project(project.clone()),
+                    "pty",
+                    &b.connection,
+                    old
+                )
+                .is_err()
+        );
         assert!(
             manager
                 .takeover_panel(&project, "pty", &a.connection, second.id())
@@ -580,7 +654,16 @@ mod tests {
         assert_eq!(writer(&mut first).await, json!({"name":"B","grant":null}));
         let new = grant(&writer(&mut second).await);
         assert!(!fence.load(Ordering::Acquire));
-        assert!(manager.grant(&project, "pty", &a.connection, old).is_err());
+        assert!(
+            manager
+                .grant(
+                    &TerminalOrigin::Project(project.clone()),
+                    "pty",
+                    &a.connection,
+                    old
+                )
+                .is_err()
+        );
         // A write queued before a grant was revoked cannot reach the PTY
         // when dequeued after takeover.
         let mut output = Vec::new();
@@ -606,19 +689,42 @@ mod tests {
         let restored = grant(&writer(&mut second).await);
         assert_ne!(restored, new);
         assert_ne!(restored, full_grant);
-        assert!(manager.grant(&project, "pty", &b.connection, new).is_err());
+        assert!(
+            manager
+                .grant(
+                    &TerminalOrigin::Project(project.clone()),
+                    "pty",
+                    &b.connection,
+                    new
+                )
+                .is_err()
+        );
 
         manager.detach_client(&b.connection);
         assert!(
             manager
-                .grant(&project, "pty", &b.connection, restored)
+                .grant(
+                    &TerminalOrigin::Project(project.clone()),
+                    "pty",
+                    &b.connection,
+                    restored
+                )
                 .is_err()
         );
         // Explicit control can be obtained by the remaining device.
         manager
             .takeover_panel(&project, "pty", &a.connection, first.id())
             .unwrap();
-        assert!(manager.grant(&project, "pty", &a.connection, old).is_err());
+        assert!(
+            manager
+                .grant(
+                    &TerminalOrigin::Project(project.clone()),
+                    "pty",
+                    &a.connection,
+                    old
+                )
+                .is_err()
+        );
     }
 
     #[tokio::test]

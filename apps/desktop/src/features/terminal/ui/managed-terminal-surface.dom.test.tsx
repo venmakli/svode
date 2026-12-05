@@ -102,6 +102,8 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     detachPanelRoute: (ptyId: string) => {
       attachments.delete(ptyId);
     },
+    isHostedPrivateSignInTerminal: (ptyId: string) =>
+      ptyId.startsWith("hosted-sign-in"),
     spawnTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
     spawnManagedTerminal: async () => ({ ptyId: "spawned", cwd: "/" }),
     writeTerminal: async (ptyId: string, data: string) => {
@@ -123,6 +125,11 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   }));
 
   const { ManagedTerminalSurface } = await import("./managed-terminal-surface");
+  const {
+    PrivateSignInTerminalSurface,
+    subscribePrivateSignInTerminalExit,
+    closePrivateSignInTerminalSurface,
+  } = await import("./private-sign-in-terminal-surface");
   const { TerminalPane } = await import("./terminal-pane");
   const { restorePanelOutput, stopPanelOutput } =
     await import("../lib/panel-output");
@@ -388,5 +395,125 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
     await unmountView(view);
     expect(attachments.has(ptyId)).toBe(false);
     expect(killed).not.toContain(ptyId);
+  });
+  test("host private sign-in uses positioned replay and private writer, never ordinary takeover", async () => {
+    const ptyId = "hosted-sign-in-fixture";
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const exits: string[] = [];
+    const stop = subscribePrivateSignInTerminalExit((id) => exits.push(id));
+    await act(async () =>
+      root.render(<PrivateSignInTerminalSurface ptyId={ptyId} />),
+    );
+    await settle();
+    expect(inputOf(ptyId)).toEqual([]); // no replay-generated reply
+    const emit = attachments.get(ptyId)!;
+    await act(async () =>
+      emit({
+        kind: "snapshot",
+        position: 2,
+        value: {
+          attachmentId: "private",
+          writer: { name: "This device", grant: null },
+          chunks: [{ position: 2, data: TERMINAL_REQUESTS }],
+          live: true,
+          gap: true,
+          channelBacked: true,
+        },
+      }),
+    );
+    await settle();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain(
+      "This device",
+    );
+    expect(host.querySelector("button")).toBeNull(); // no takeover control
+    await typeInto(host, "x");
+    expect(inputOf(ptyId)).toEqual([]);
+    await act(async () =>
+      emit({
+        kind: "delta",
+        position: 3,
+        value: {
+          type: "writer",
+          writer: { name: "This device", grant: "new" },
+        },
+      }),
+    );
+    await settle();
+    await typeInto(host, "y");
+    expect(inputOf(ptyId)).toEqual(["y"]);
+    const other = await mountView("ordinary-during-sign-in-retry");
+    await act(async () =>
+      attachments.get("ordinary-during-sign-in-retry")!({
+        kind: "snapshot",
+        position: 2,
+        value: {
+          attachmentId: "ordinary",
+          writer: { name: "local", grant: "ordinary" },
+          chunks: [],
+          live: true,
+          gap: false,
+          channelBacked: true,
+        },
+      }),
+    );
+    await act(async () => emit({ kind: "unavailable" }));
+    await act(async () => host.querySelector("button")!.click());
+    await settle();
+    expect(attachments.has("ordinary-during-sign-in-retry")).toBe(true);
+    await act(async () =>
+      attachments.get(ptyId)!({
+        kind: "snapshot",
+        position: 3,
+        value: {
+          attachmentId: "private",
+          writer: { name: "local", grant: "private" },
+          chunks: [],
+          live: true,
+          gap: false,
+          channelBacked: true,
+        },
+      }),
+    );
+    await act(async () =>
+      attachments.get("ordinary-during-sign-in-retry")!({
+        kind: "unavailable",
+      }),
+    );
+    await act(async () => other.host.querySelector("button")!.click());
+    await settle();
+    expect(attachments.has(ptyId)).toBe(true);
+    await unmountView(other);
+    await act(async () =>
+      attachments.get(ptyId)!({
+        kind: "delta",
+        position: 4,
+        value: { type: "exit" },
+      }),
+    );
+    expect(exits).toEqual([ptyId]);
+    await act(async () =>
+      emit({
+        kind: "snapshot",
+        position: 5,
+        value: {
+          attachmentId: "settled",
+          writer: null,
+          chunks: [],
+          live: false,
+          gap: false,
+          error: "fixture failure",
+        },
+      }),
+    );
+    expect(host.querySelector('[role="status"]')?.textContent).toContain(
+      "fixture failure",
+    );
+    await closePrivateSignInTerminalSurface(ptyId);
+    expect(killed).toContain(ptyId);
+    stop();
+    await unmountView({ host, root });
+    expect(attachments.has(ptyId)).toBe(false);
   });
 }

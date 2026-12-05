@@ -59,12 +59,17 @@ if (process.env.SVODE_TERMINAL_PROJECT_TEST !== "1") {
     },
   });
   mock.module("@/platform/runtime/client", () => ({
+    invokeRuntimeDeviceCommand: async () => {
+      throw new Error("unexpected device runtime command");
+    },
     RuntimeCapabilityUnavailableError: Error,
     invokeLinkedSession: async () => {
       throw new Error("Artifact terminal must not use linked-session routing");
     },
     openLinkedSessionStream: async () => {
-      throw new Error("Artifact terminal must not attach through linked-session routing");
+      throw new Error(
+        "Artifact terminal must not attach through linked-session routing",
+      );
     },
     openRuntimeStream: async (
       name: string,
@@ -141,6 +146,7 @@ if (process.env.SVODE_TERMINAL_PROJECT_TEST !== "1") {
     },
   }));
   mock.module("@/platform/native/invoke", () => ({
+    NativeChannel: class {},
     invokeCommand: async () => {
       throw new Error("generic terminal used native compatibility");
     },
