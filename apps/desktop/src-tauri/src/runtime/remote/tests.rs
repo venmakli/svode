@@ -4,6 +4,7 @@ mod copies;
 mod data;
 mod git;
 mod recovery;
+mod routines;
 mod storage;
 use super::*;
 

@@ -1453,6 +1453,11 @@ impl RemoteProject {
         use svode_core::git::path::{RootMode, normalize_repo_relative};
         let relative = normalize_repo_relative(relative, RootMode::Allow)
             .map_err(|_| RuntimeError::AddressDenied)?;
+        // Signals compare the exact issued Space key, including root.
+        // Joining the root marker onto a native path would publish `root/.`.
+        if relative == "." {
+            return Ok(self.root_key());
+        }
         if !self.is_external() {
             return Ok(self.root.join(relative).to_string_lossy().into_owned());
         }
@@ -1474,11 +1479,7 @@ impl RemoteProject {
                 format!("{key}/{rest}")
             });
         }
-        Ok(if relative == "." {
-            self.root_key()
-        } else {
-            format!("{}/{relative}", self.root_key())
-        })
+        Ok(format!("{}/{relative}", self.root_key()))
     }
 
     /// Scope a host-emitted project-contained path without consulting client

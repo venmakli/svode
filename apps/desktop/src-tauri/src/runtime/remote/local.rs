@@ -81,6 +81,7 @@ impl DegradedSelection {
                 | Capability::Spaces
                 | Capability::Index
                 | Capability::ProjectDetails
+                | Capability::RoutineDefinitions
         ) {
             return None;
         }
