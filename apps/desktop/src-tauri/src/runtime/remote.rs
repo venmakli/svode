@@ -75,6 +75,11 @@ pub(crate) struct RemoteRoutes {
     local_control: Option<Arc<LocalControl>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_home: tokio::sync::Mutex<Option<local::home::LocalHomeConnection>>,
+    // A degraded selection is a window's exact source evidence, never an
+    // operational project route. Only an explicit registered recheck can
+    // replace it with a hydrated route.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    local_degraded: Mutex<HashMap<String, local::DegradedSelection>>,
 }
 
 impl RemoteRoutes {
@@ -302,6 +307,17 @@ impl RemoteRoutes {
             {
                 return Err(RuntimeError::AddressDenied);
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if bound.is_none()
+                && let Some(error) = self
+                    .local_degraded
+                    .lock()
+                    .unwrap()
+                    .get(window)
+                    .and_then(|source| source.data_error(address, operation.capability))
+            {
+                return Err(error);
+            }
             return bound
                 .filter(|remote| remote.matches(address, operation))
                 .cloned()
@@ -379,7 +395,10 @@ impl RemoteRoutes {
     }
 
     pub(crate) fn bind(&self, label: &str, remote: Arc<RemoteProject>) {
-        if let Some(previous) = self.windows.lock().unwrap().insert(label.into(), remote) {
+        let mut windows = self.windows.lock().unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.local_degraded.lock().unwrap().remove(label);
+        if let Some(previous) = windows.insert(label.into(), remote) {
             previous.close();
         }
     }
@@ -387,6 +406,15 @@ impl RemoteRoutes {
     pub(crate) fn release_project(&self, project_id: &str) -> bool {
         let mut windows = self.windows.lock().unwrap();
         let before = windows.len();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let degraded_removed = {
+            let mut degraded = self.local_degraded.lock().unwrap();
+            let before = degraded.len();
+            degraded.retain(|_, source| source.address.project_id != project_id);
+            degraded.len() != before
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let degraded_removed = false;
         windows.retain(|_, remote| {
             let bound_key = if remote.is_external() {
                 remote.root.to_str()
@@ -400,7 +428,7 @@ impl RemoteRoutes {
                 true
             }
         });
-        windows.len() != before
+        windows.len() != before || degraded_removed
     }
 }
 

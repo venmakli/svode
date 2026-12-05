@@ -896,6 +896,11 @@ pub(crate) async fn runtime_request(
                 subscriber.set_signal_interest(scope, enabled)?;
                 return Ok(Response::new(InvokeResponseBody::Json("null".into())));
             }
+            // A missing/mismatched prepared route must not acquire an embedded
+            // host merely because a window subscribes before its data read.
+            if app.state::<remote::RemoteRoutes>().is_client_only() {
+                return Err(RuntimeError::AddressDenied);
+            }
             if app
                 .state::<remote::RemoteRoutes>()
                 .separate_address(&scope.address())

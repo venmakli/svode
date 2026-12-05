@@ -41,6 +41,7 @@ enum OpeningIntent {
     Registered {
         address: ProjectAddress,
         record_open: bool,
+        expected_path: Option<PathBuf>,
     },
 }
 
@@ -57,12 +58,57 @@ pub(crate) enum RegisteredLocalOpening {
     },
 }
 
+/// The selected registration and the host-reported configuration failure.
+#[derive(Clone)]
+pub(super) struct DegradedSelection {
+    pub(super) address: ProjectAddress,
+    pub(super) project: SpaceInfo,
+}
+
+impl DegradedSelection {
+    pub(super) fn data_error(
+        &self,
+        target: &svode_runtime::Address<'_>,
+        capability: Capability,
+    ) -> Option<RuntimeError> {
+        use svode_core::space_config::SpaceConfigError;
+        use svode_runtime::Address;
+        if !matches!(
+            capability,
+            Capability::Pages
+                | Capability::Collections
+                | Capability::Spaces
+                | Capability::Index
+                | Capability::ProjectDetails
+        ) {
+            return None;
+        }
+        // Nothing beneath an unreadable root has an issued Space identity.
+        // Preserve the exact existing config error for this root alone.
+        let is_root = |path: &str| Path::new(path) == Path::new(&self.project.path);
+        let matches = match target {
+            Address::Project(project) => is_root(project),
+            Address::Space { space, project } | Address::SpaceConfig { space, project } => {
+                is_root(space) && project.is_none_or(is_root)
+            }
+            _ => false,
+        };
+        if !matches {
+            return None;
+        }
+        self.project.config_unreadable.clone().map(|reason| {
+            svode_runtime::error::AppError::from(SpaceConfigError::Unreadable(reason)).into()
+        })
+    }
+}
+
 enum LocalOpening {
     Opened {
         route: Arc<RemoteProject>,
         snapshot: Option<Box<SpaceInfo>>,
     },
     ConfigUnreadable {
+        address: ProjectAddress,
         project: Box<SpaceInfo>,
     },
 }
@@ -138,6 +184,7 @@ impl RemoteRoutes {
                 OpeningIntent::Registered {
                     address,
                     record_open,
+                    expected_path: None,
                 },
             )
             .await?
@@ -146,7 +193,43 @@ impl RemoteRoutes {
                 route,
                 project: snapshot.expect("registered opening returns its exact source snapshot"),
             }),
-            LocalOpening::ConfigUnreadable { project } => {
+            LocalOpening::ConfigUnreadable { project, .. } => {
+                Ok(RegisteredLocalOpening::ConfigUnreadable { project })
+            }
+        }
+    }
+
+    /// Recheck the exact selected degraded registration, not a new path
+    /// found under the same ID. A recheck never records another open.
+    pub(crate) async fn recheck_local_registered_project(
+        &self,
+        window: &str,
+        host: LocalHostRoute,
+    ) -> Result<RegisteredLocalOpening, RuntimeError> {
+        let selection = self
+            .local_degraded
+            .lock()
+            .unwrap()
+            .get(window)
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        match self
+            .open_selected_local_project(
+                window,
+                host,
+                OpeningIntent::Registered {
+                    address: selection.address,
+                    record_open: false,
+                    expected_path: Some(PathBuf::from(selection.project.path)),
+                },
+            )
+            .await?
+        {
+            LocalOpening::Opened { route, snapshot } => Ok(RegisteredLocalOpening::Opened {
+                route,
+                project: snapshot.expect("registered recheck returns its exact source snapshot"),
+            }),
+            LocalOpening::ConfigUnreadable { project, .. } => {
                 Ok(RegisteredLocalOpening::ConfigUnreadable { project })
             }
         }
@@ -179,16 +262,36 @@ impl RemoteRoutes {
         let opened = async {
             // Preserve the opening generation across the registered snapshot
             // read, not only after its reply arrives.
-            let (path, selection) = match intent {
-                OpeningIntent::Path(path) => (path, None),
-                OpeningIntent::Registered {
-                    address,
-                    record_open,
-                } => {
-                    let snapshot = host.registered_snapshot(&address).await?;
-                    (PathBuf::from(&snapshot.path), Some((address, record_open)))
-                }
-            };
+            let (path, selection) =
+                match intent {
+                    OpeningIntent::Path(path) => (path, None),
+                    OpeningIntent::Registered {
+                        address,
+                        record_open,
+                        expected_path,
+                    } => {
+                        // The recheck may have been queued just as a window
+                        // completed a different opening. Capture the same
+                        // degraded selection under the new opening attempt,
+                        // before the first host request.
+                        if let Some(expected) = &expected_path
+                            && !self.local_degraded.lock().unwrap().get(window).is_some_and(
+                                |source| {
+                                    source.address == address
+                                        && Path::new(&source.project.path) == expected
+                                },
+                            )
+                        {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                        let snapshot = host.registered_snapshot(&address).await?;
+                        let path = PathBuf::from(&snapshot.path);
+                        if expected_path.is_some_and(|expected| expected != path) {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                        (path, Some((address, record_open)))
+                    }
+                };
             if !path.is_absolute() {
                 return Err(RuntimeError::AddressDenied);
             }
@@ -224,7 +327,7 @@ impl RemoteRoutes {
                         && Path::new(&project.path) == path
                         && project.config_unreadable.is_some() =>
                     {
-                        return Ok(LocalOpening::ConfigUnreadable { project });
+                        return Ok(LocalOpening::ConfigUnreadable { address, project });
                     }
                     _ => return Err(RuntimeError::AddressDenied),
                 }
@@ -259,12 +362,20 @@ impl RemoteRoutes {
             let outcome = opened?;
             match &outcome {
                 LocalOpening::Opened { route, .. } => self.bind(window, route.clone()),
-                LocalOpening::ConfigUnreadable { .. } => {
+                LocalOpening::ConfigUnreadable { address, project } => {
                     // The degraded selection is valid but cannot inherit the
                     // previous project's operational route.
-                    if let Some(previous) = self.windows.lock().unwrap().remove(window) {
+                    let mut windows = self.windows.lock().unwrap();
+                    if let Some(previous) = windows.remove(window) {
                         previous.close();
                     }
+                    self.local_degraded.lock().unwrap().insert(
+                        window.to_owned(),
+                        DegradedSelection {
+                            address: address.clone(),
+                            project: project.as_ref().clone(),
+                        },
+                    );
                 }
             }
             Ok(outcome)

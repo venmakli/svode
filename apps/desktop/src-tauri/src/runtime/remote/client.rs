@@ -939,14 +939,19 @@ impl RemoteProject {
     }
 
     fn scope_space_response(&self, row: &mut Value) -> Result<(), RuntimeError> {
-        if !self.is_external() {
-            return Ok(());
-        }
         let id = row["id"]
             .as_str()
             .ok_or(RuntimeError::AddressDenied)?
             .to_owned();
-        let key = space_key(&self.address, &id);
+        let key = if self.is_external() {
+            space_key(&self.address, &id)
+        } else {
+            let path = row["path"].as_str().ok_or(RuntimeError::AddressDenied)?;
+            self.root
+                .join(self.relative(Path::new(path))?)
+                .to_string_lossy()
+                .into_owned()
+        };
         self.spaces.lock().unwrap().insert(id.clone(), key.clone());
         if let Some(folder) = row["relativePath"].as_str() {
             self.space_folders
@@ -954,7 +959,9 @@ impl RemoteProject {
                 .unwrap()
                 .insert(id, folder.to_owned());
         }
-        row["id"] = json!(&key);
+        if self.is_external() {
+            row["id"] = json!(&key);
+        }
         row["path"] = json!(&key);
         Ok(())
     }
@@ -1008,6 +1015,22 @@ impl RemoteProject {
                     *path = json!(
                         self.artifact_key(path.as_str().ok_or(RuntimeError::AddressDenied)?)?
                     );
+                }
+            }
+            "resolve_doc_link" if !self.is_external() => {
+                if let Some(path) = value["targetSpacePath"].as_str() {
+                    value["targetSpacePath"] =
+                        json!(self.root.join(self.relative(Path::new(path))?));
+                }
+            }
+            "search_project_pages_by_title" if !self.is_external() => {
+                if let Some(items) = value["items"].as_array_mut() {
+                    for item in items {
+                        let path = item["spacePath"]
+                            .as_str()
+                            .ok_or(RuntimeError::AddressDenied)?;
+                        item["spacePath"] = json!(self.root.join(self.relative(Path::new(path))?));
+                    }
                 }
             }
             "resolve_doc_link" if self.is_external() => {
