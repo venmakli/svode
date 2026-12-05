@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::agent_actors::executor::{ExecutorResolution, ExecutorSource};
 use crate::index::IndexKey;
+use crate::runtime::identity::CallerIdentity;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +14,8 @@ pub enum RoutineRunTerminalStatus {
     Done,
     Failed,
     Stopped,
+    Interrupted,
+    NeedsInput,
     Unknown,
 }
 
@@ -21,6 +25,8 @@ impl RoutineRunTerminalStatus {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+            Self::NeedsInput => "needs_input",
             Self::Unknown => "unknown",
         }
     }
@@ -30,32 +36,16 @@ impl RoutineRunTerminalStatus {
             "done" => Some(Self::Done),
             "failed" => Some(Self::Failed),
             "stopped" => Some(Self::Stopped),
+            "interrupted" => Some(Self::Interrupted),
+            "needs_input" => Some(Self::NeedsInput),
             "unknown" => Some(Self::Unknown),
             _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutineRunRow {
-    pub routine_run_id: String,
-    pub routine_id: String,
-    pub owner_path: String,
-    pub launch_id: String,
-    pub source: String,
-    pub source_session_id: Option<String>,
-    pub agent_session_id: String,
-    pub created_at: String,
-    pub terminal_status: Option<RoutineRunTerminalStatus>,
-    pub terminal_exit_code: Option<i32>,
-    pub terminal_reason: Option<String>,
-    pub terminal_observed_at: Option<String>,
-    pub session_status: Option<String>,
-    pub launch: RoutineRunLaunch,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_refusal: Option<RoutineLaunchRefusal>,
-}
+/// The row and domain record are the same projection of the operational store.
+pub type RoutineRunRow = RoutineRunRecord;
 
 /// Why a run's agent was launched in a managed terminal instead of ACP: a
 /// closed set (Stage 10 `02` "Routine launch through ACP"). Runs of earlier
@@ -102,6 +92,8 @@ impl RoutineTerminalChoice {
 )]
 pub enum RoutineRunLaunch {
     Acp,
+    /// An action executed by the runtime without an Agent Session.
+    Runtime,
     Terminal {
         reason: Option<RoutineTerminalChoice>,
         /// Bounded text of the agent or connection behind the reason.
@@ -113,6 +105,7 @@ impl RoutineRunLaunch {
     pub fn transport(&self) -> &'static str {
         match self {
             Self::Acp => "acp",
+            Self::Runtime => "runtime",
             Self::Terminal { .. } => "terminal",
         }
     }
@@ -126,6 +119,7 @@ impl RoutineRunLaunch {
     ) -> Self {
         match transport {
             Some("acp") => Self::Acp,
+            Some("runtime") => Self::Runtime,
             _ => Self::Terminal {
                 reason: reason.and_then(RoutineTerminalChoice::parse),
                 detail,
@@ -596,6 +590,150 @@ pub enum RoutineActionType {
     UpdateProperties,
 }
 
+/// Immutable identity of the runtime which admitted the run. A missing
+/// liveness observation is not permission for another instance to settle it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineExecutionOwner {
+    pub machine_id: Uuid,
+    pub instance_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RoutineExecutionTrigger {
+    Manual,
+    Schedule {
+        nominal_civil_time: String,
+        due_at: String,
+    },
+    Event {
+        event: CollectionEvent,
+        entry_path: String,
+    },
+}
+
+impl RoutineExecutionTrigger {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Schedule { .. } => "schedule",
+            Self::Event { .. } => "event",
+        }
+    }
+}
+
+impl From<&super::schedule::ScheduleOccurrence> for RoutineExecutionTrigger {
+    fn from(occurrence: &super::schedule::ScheduleOccurrence) -> Self {
+        Self::Schedule {
+            nominal_civil_time: occurrence.nominal_civil_time.clone(),
+            due_at: occurrence
+                .due_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RoutineRunInitiator {
+    Explicit { caller: CallerIdentity },
+    Automatic { participant_id: Uuid },
+}
+
+impl RoutineRunInitiator {
+    pub fn participant_id(&self) -> Uuid {
+        match self {
+            Self::Explicit { caller } => caller.participant_id,
+            Self::Automatic { participant_id } => *participant_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RoutineExecutionAgent {
+    Agent {
+        actor_id: String,
+        agent: Option<String>,
+    },
+    Runtime,
+}
+
+/// New, durably admitted records carry this metadata. Its absence denotes a
+/// legacy row, not a failed or reconstructed admission.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineRunAdmission {
+    pub project_id: String,
+    pub owner: RoutineOwnerDescriptor,
+    pub executor: RoutineExecutionAgent,
+    pub trigger: RoutineExecutionTrigger,
+    pub initiator: RoutineRunInitiator,
+    pub runtime: RoutineExecutionOwner,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutinePendingInputKind {
+    Permission,
+    Question,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "code",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RoutineRunReasonCode {
+    LaunchRefused {
+        reason: RoutineLaunchRefusalReason,
+    },
+    DispatchBlocked {
+        reason: RoutineDispatchBlockedCode,
+    },
+    DispatchFailed,
+    AgentError,
+    ActionError,
+    Cancelled,
+    RuntimeStopped,
+    OwnerLost,
+    ConnectionLost,
+    WaitLimit {
+        kind: RoutinePendingInputKind,
+        subject: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineRunLiveState {
+    Running,
+    RequiresAction,
+}
+
+impl RoutineRunLiveState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::RequiresAction => "requires_action",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutineRunRecord {
@@ -613,7 +751,24 @@ pub struct RoutineRunRecord {
     pub terminal_observed_at: Option<String>,
     pub session_status: Option<String>,
     pub launch: RoutineRunLaunch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_refusal: Option<RoutineLaunchRefusal>,
+    #[serde(default)]
+    pub trigger_type: String,
+    #[serde(default)]
+    pub definition_fingerprint: String,
+    #[serde(default)]
+    pub definition_json: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<RoutineRunAdmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_key: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_prompt_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<RoutineRunReasonCode>,
 }
 
 /// The host's evidence of live launches: runs whose ACP session holds its
@@ -635,11 +790,16 @@ impl RoutineRunRecord {
     pub fn has_live_writer(&self, live: &RoutineLiveEvidence) -> bool {
         match self.launch {
             RoutineRunLaunch::Acp => live.live_acp_run_ids.contains(&self.routine_run_id),
-            RoutineRunLaunch::Terminal { .. } => false,
+            RoutineRunLaunch::Terminal { .. } | RoutineRunLaunch::Runtime => false,
         }
     }
 
     pub fn blocks_relaunch(&self, live: &RoutineLiveEvidence) -> bool {
+        if self.admission.is_some() {
+            // Only settlement can unblock a durably admitted run. Absence of
+            // an in-memory writer cannot prove the action has stopped.
+            return self.terminal_status.is_none();
+        }
         match self.session_status.as_deref() {
             Some("done" | "failed" | "stopped") => false,
             Some(_) => self.has_live_writer(live),
@@ -647,11 +807,26 @@ impl RoutineRunRecord {
                 Some(
                     RoutineRunTerminalStatus::Done
                     | RoutineRunTerminalStatus::Failed
-                    | RoutineRunTerminalStatus::Stopped,
+                    | RoutineRunTerminalStatus::Stopped
+                    | RoutineRunTerminalStatus::Interrupted
+                    | RoutineRunTerminalStatus::NeedsInput,
                 ) => false,
                 Some(RoutineRunTerminalStatus::Unknown) | None => self.has_live_writer(live),
             },
         }
+    }
+
+    /// For historical readers an unfinished legacy row without current
+    /// liveness evidence is unknown, never a fabricated successful outcome.
+    /// An unresolved durable row is not a legacy unknown.
+    pub fn historical_outcome(
+        &self,
+        live: &RoutineLiveEvidence,
+    ) -> Option<RoutineRunTerminalStatus> {
+        self.terminal_status.or_else(|| {
+            (self.admission.is_none() && !self.has_live_writer(live))
+                .then_some(RoutineRunTerminalStatus::Unknown)
+        })
     }
 
     pub fn to_ref(&self, live: &RoutineLiveEvidence) -> RoutineRunRef {
@@ -660,7 +835,11 @@ impl RoutineRunRecord {
             launch_id: self.launch_id.clone(),
             agent_session_id: self.agent_session_id.clone(),
             source_session_id: self.source_session_id.clone(),
-            active: self.blocks_relaunch(live),
+            active: if self.admission.is_some() {
+                self.terminal_status.is_none() && self.has_live_writer(live)
+            } else {
+                self.blocks_relaunch(live)
+            },
             refusal: self.launch_refusal.clone(),
         }
     }

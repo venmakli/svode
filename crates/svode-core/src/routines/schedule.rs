@@ -8,7 +8,7 @@ use super::model::{MissedRuns, RoutineTimeBasis};
 
 const LIVE_SLOT_TOLERANCE_SECONDS: i64 = 90;
 const DST_GAP_SEARCH_MINUTES: i64 = 180;
-const NOMINAL_FORMAT: &str = "%Y-%m-%dT%H:%M";
+pub(super) const NOMINAL_FORMAT: &str = "%Y-%m-%dT%H:%M";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleOccurrence {

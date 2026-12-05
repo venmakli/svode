@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 
 use super::RoutineStoreError;
 use crate::index::db::{self, QuarantineReason};
@@ -45,7 +47,7 @@ pub async fn open_pool(
     match connect(db_path, false).await {
         Ok(pool) => match schema_status(&pool).await {
             Ok(SchemaStatus::Current) => {
-                add_run_launch_columns(&pool).await?;
+                add_run_columns(&pool).await?;
                 Ok(OpenOutcome {
                     pool,
                     recovery: None,
@@ -78,7 +80,7 @@ pub async fn reopen_current_pool(db_path: &Path) -> Result<SqlitePool, RoutineSt
     let pool = connect(db_path, false).await?;
     match schema_status(&pool).await? {
         SchemaStatus::Current => {
-            add_run_launch_columns(&pool).await?;
+            add_run_columns(&pool).await?;
             Ok(pool)
         }
         SchemaStatus::Uninitialized | SchemaStatus::Unsupported(_) => {
@@ -120,6 +122,7 @@ async fn connect(db_path: &Path, create_if_missing: bool) -> Result<SqlitePool, 
         .filename(db_path)
         .create_if_missing(create_if_missing)
         .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
         .busy_timeout(Duration::from_secs(5))
         .pragma("cache_size", "-4000");
     Ok(SqlitePoolOptions::new()
@@ -156,32 +159,45 @@ async fn schema_status(pool: &SqlitePool) -> Result<SchemaStatus, RoutineStoreEr
     })
 }
 
-/// Columns of how a run's agent was launched, or why its launch was
-/// refused before the first prompt (JSON), added to stores created without
-/// them. The schema version stays, so earlier Svode versions keep opening
-/// the store and ignore the columns; their rows read as terminal launches
-/// without a reason.
-const RUN_LAUNCH_COLUMNS: [&str; 4] = [
+/// Nullable columns added to existing stores without bumping the version.
+/// Earlier readers ignore them. Writer activation is a separate gate: this
+/// additive schema alone cannot protect against a runtime unaware of admission.
+const RUN_COLUMNS: [&str; 8] = [
     "launch_transport",
     "terminal_choice",
     "terminal_choice_detail",
     "launch_refusal",
+    "admission_json",
+    "operation_key",
+    "first_prompt_at",
+    "reason_code_json",
 ];
 
-async fn add_run_launch_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
+const RUN_ADMISSION_INDEXES: [&str; 2] = [
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_operation_key ON routine_runs(owner_path, routine_id, operation_key) WHERE operation_key IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE admission_json IS NOT NULL AND terminal_status IS NULL",
+];
+
+async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
+    // Serialise additive migration across independent processes.
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let present =
         sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('routine_runs')")
-            .fetch_all(pool)
+            .fetch_all(&mut *transaction)
             .await?;
-    for column in RUN_LAUNCH_COLUMNS {
+    for column in RUN_COLUMNS {
         if !present.iter().any(|name| name == column) {
             sqlx::query(&format!(
                 "ALTER TABLE routine_runs ADD COLUMN {column} TEXT"
             ))
-            .execute(pool)
+            .execute(&mut *transaction)
             .await?;
         }
     }
+    for statement in RUN_ADMISSION_INDEXES {
+        sqlx::query(statement).execute(&mut *transaction).await?;
+    }
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -238,7 +254,11 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             launch_transport TEXT,
             terminal_choice TEXT,
             terminal_choice_detail TEXT,
-            launch_refusal TEXT
+            launch_refusal TEXT,
+            admission_json TEXT,
+            operation_key TEXT,
+            first_prompt_at TEXT,
+            reason_code_json TEXT
         )
         "#,
         "CREATE INDEX idx_routine_runs_owner_routine ON routine_runs(owner_path, routine_id, created_at DESC)",
@@ -292,6 +312,9 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
         "CREATE INDEX idx_routine_event_queue_event ON routine_event_queue(event_key)",
     ];
     for statement in ddl {
+        sqlx::query(statement).execute(pool).await?;
+    }
+    for statement in RUN_ADMISSION_INDEXES {
         sqlx::query(statement).execute(pool).await?;
     }
     sqlx::query("INSERT INTO schema_version (version) VALUES (?)")

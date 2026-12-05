@@ -1,0 +1,787 @@
+use super::*;
+use crate::routines::model::{
+    CollectionEvent, RoutineActionTarget, RoutineLiveEvidence, RoutinePendingInputKind,
+};
+use crate::routines::storage;
+use crate::runtime::identity::CallerIdentity;
+
+const ACCEPTED: &str = "2026-12-05T12:00:00Z";
+const LATER: &str = "2026-12-05T12:00:01Z";
+const ENDED: &str = "2026-12-05T12:00:02Z";
+
+fn time(value: &str) -> DateTime<Utc> {
+    value.parse().unwrap()
+}
+
+fn owner() -> RoutineOwnerDescriptor {
+    RoutineOwnerDescriptor {
+        kind: RoutineOwnerKind::Project,
+        space_id: "root".into(),
+        owner_path: ".".into(),
+    }
+}
+
+fn definition() -> RoutineDefinition {
+    RoutineDefinition {
+        name: Some("Example".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Manual,
+        action: RoutineAction::RunAgent {
+            executor: "actor".into(),
+        },
+        body: "Example".into(),
+    }
+}
+
+fn metadata() -> RoutineRunAdmission {
+    RoutineRunAdmission {
+        project_id: "project".into(),
+        owner: owner(),
+        executor: RoutineExecutionAgent::Agent {
+            actor_id: "actor".into(),
+            agent: Some("codex".into()),
+        },
+        trigger: RoutineExecutionTrigger::Manual,
+        initiator: RoutineRunInitiator::Explicit {
+            caller: CallerIdentity {
+                participant_id: Uuid::new_v4(),
+                device_id: Uuid::new_v4(),
+            },
+        },
+        runtime: RoutineExecutionOwner {
+            machine_id: Uuid::new_v4(),
+            instance_id: Uuid::new_v4(),
+        },
+    }
+}
+
+fn run<'a>(
+    id: &'a str,
+    definition: &'a RoutineDefinition,
+    admission: &'a RoutineRunAdmission,
+    key: Option<Uuid>,
+) -> NewAdmittedRoutineRun<'a> {
+    NewAdmittedRoutineRun {
+        routine_run_id: id,
+        routine_id: "routine",
+        definition_fingerprint: "fingerprint",
+        definition,
+        admission,
+        operation_key: key,
+        launch_id: Some(id),
+        accepted_at: time(ACCEPTED),
+    }
+}
+
+async fn pool(path: &std::path::Path) -> SqlitePool {
+    storage::open_pool(path, false).await.unwrap().pool
+}
+
+async fn record(pool: &SqlitePool, id: &str) -> RoutineRunRecord {
+    read_run_by_id(pool, id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn durable_key_returns_original_attempt_after_restart_and_rejects_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let first = pool(&path).await;
+    let def = definition();
+    let admission = metadata();
+    let key = Uuid::new_v4();
+    let RoutineRunAdmitResult::Admitted(accepted) =
+        admit_run(&first, run("accepted", &def, &admission, Some(key)))
+            .await
+            .unwrap()
+    else {
+        panic!("expected a record");
+    };
+    assert_eq!(accepted.admission.as_ref(), Some(&admission));
+    assert_eq!(
+        accepted.definition_json,
+        serde_json::to_string(&def).unwrap()
+    );
+    assert_eq!(accepted.definition_fingerprint, "fingerprint");
+    assert_eq!(accepted.created_at, ACCEPTED);
+    assert_eq!(accepted.trigger_type, "manual");
+    assert_eq!(accepted.operation_key, Some(key));
+    assert_eq!(accepted.launch_id, "accepted");
+    assert_eq!(accepted.agent_session_id, "codex:launch:accepted");
+    assert!(accepted.source_session_id.is_none());
+    assert_eq!(accepted.session_status.as_deref(), Some("running"));
+    assert!(accepted.blocks_relaunch(&RoutineLiveEvidence::default()));
+    assert!(!accepted.to_ref(&RoutineLiveEvidence::default()).active);
+    assert_eq!(
+        accepted.historical_outcome(&RoutineLiveEvidence::default()),
+        None
+    );
+    first.close().await;
+
+    let second = pool(&path).await;
+    let mut another_instance = admission.clone();
+    another_instance.runtime.instance_id = Uuid::new_v4();
+    let RoutineRunInitiator::Explicit { caller } = &mut another_instance.initiator else {
+        unreachable!();
+    };
+    caller.device_id = Uuid::new_v4();
+    assert_eq!(
+        admit_run(
+            &second,
+            run("duplicate", &def, &another_instance, Some(key))
+        )
+        .await
+        .unwrap(),
+        RoutineRunAdmitResult::Existing(accepted.clone())
+    );
+    assert_eq!(
+        read_run_by_key(&second, &owner(), "routine", key)
+            .await
+            .unwrap(),
+        Some(accepted.clone())
+    );
+    assert!(
+        read_run_by_id(&second, "duplicate")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut wrong = run("duplicate", &def, &another_instance, Some(key));
+    wrong.definition_fingerprint = "changed";
+    assert_eq!(
+        admit_run(&second, wrong).await.unwrap(),
+        RoutineRunAdmitResult::KeyMismatch
+    );
+    let mut another_participant = another_instance;
+    let RoutineRunInitiator::Explicit { caller } = &mut another_participant.initiator else {
+        unreachable!();
+    };
+    caller.participant_id = Uuid::new_v4();
+    assert_eq!(
+        admit_run(
+            &second,
+            run("duplicate", &def, &another_participant, Some(key))
+        )
+        .await
+        .unwrap(),
+        RoutineRunAdmitResult::KeyMismatch
+    );
+}
+
+#[tokio::test]
+async fn admission_is_atomic_against_independent_connections_and_transaction_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let left = pool(&path).await;
+    let right = pool(&path).await;
+    let def = definition();
+    let first_owner = metadata();
+    let mut second_owner = first_owner.clone();
+    second_owner.runtime.instance_id = Uuid::new_v4();
+
+    // A subsequent claim/queue failure must roll back the accepted record.
+    let mut transaction = left.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    assert!(matches!(
+        admit_run_in_transaction(&mut transaction, run("rollback", &def, &first_owner, None))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    transaction.rollback().await.unwrap();
+    assert!(read_run_by_id(&right, "rollback").await.unwrap().is_none());
+
+    let (a, b) = tokio::join!(
+        admit_run(&left, run("left", &def, &first_owner, Some(Uuid::new_v4()))),
+        admit_run(
+            &right,
+            run("right", &def, &second_owner, Some(Uuid::new_v4()))
+        )
+    );
+    match (a.unwrap(), b.unwrap()) {
+        (RoutineRunAdmitResult::Admitted(first), RoutineRunAdmitResult::Unsettled(second))
+        | (RoutineRunAdmitResult::Unsettled(second), RoutineRunAdmitResult::Admitted(first)) => {
+            assert_eq!(first, second);
+        }
+        other => panic!("expected one admission, got {other:?}"),
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+            .fetch_one(&left)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn first_settlement_wins_and_link_reconciliation_does_not_change_outcome() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let left = pool(&path).await;
+    let right = pool(&path).await;
+    let def = definition();
+    let admission = metadata();
+    let writer = admission.runtime;
+    let key = Uuid::new_v4();
+    admit_run(&left, run("run", &def, &admission, Some(key)))
+        .await
+        .unwrap();
+
+    let foreign = RoutineExecutionOwner {
+        instance_id: Uuid::new_v4(),
+        ..writer
+    };
+    let change = |state| RoutineRunChange::State(state);
+    assert_eq!(
+        change_admitted_run(
+            &right,
+            "run",
+            foreign,
+            time(LATER),
+            change(RoutineRunLiveState::RequiresAction)
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::WrongOwner
+    );
+    assert_eq!(
+        change_admitted_run(
+            &left,
+            "run",
+            writer,
+            time(LATER),
+            RoutineRunChange::FirstPrompt
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert_eq!(
+        change_admitted_run(
+            &left,
+            "run",
+            writer,
+            time(LATER),
+            change(RoutineRunLiveState::RequiresAction)
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert_eq!(
+        record(&left, "run").await.session_status.as_deref(),
+        Some("requires_action")
+    );
+    assert_eq!(
+        change_admitted_run(
+            &right,
+            "run",
+            writer,
+            time(ACCEPTED),
+            change(RoutineRunLiveState::Running)
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    let (a, b) = tokio::join!(
+        change_admitted_run(
+            &left,
+            "run",
+            writer,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Done,
+                reason: None,
+                detail: None,
+                refusal: None,
+            }
+        ),
+        change_admitted_run(
+            &right,
+            "run",
+            writer,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Stopped,
+                reason: Some(RoutineRunReasonCode::Cancelled),
+                detail: Some("explicit stop"),
+                refusal: None,
+            }
+        )
+    );
+    assert!(matches!(
+        (a.unwrap(), b.unwrap()),
+        (
+            RoutineRunChangeResult::Applied,
+            RoutineRunChangeResult::Settled
+        ) | (
+            RoutineRunChangeResult::Settled,
+            RoutineRunChangeResult::Applied
+        )
+    ));
+    let terminal = record(&left, "run").await;
+    assert_eq!(terminal.first_prompt_at.as_deref(), Some(LATER));
+    assert_eq!(terminal.terminal_observed_at.as_deref(), Some(ENDED));
+    assert!(!terminal.blocks_relaunch(&RoutineLiveEvidence::default()));
+    assert_eq!(
+        change_admitted_run(
+            &right,
+            "run",
+            writer,
+            time(ENDED),
+            change(RoutineRunLiveState::Running)
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Settled,
+    );
+    // The existing legacy entrypoints cannot alter the new row.
+    record_terminal_outcome(
+        &right,
+        "run",
+        RoutineRunTerminalStatus::Failed,
+        None,
+        "late",
+        LATER,
+    )
+    .await
+    .unwrap();
+    reconcile_agent_session(&right, "run", "wrong", "codex:wrong", "active", LATER)
+        .await
+        .unwrap();
+    assert_eq!(record(&left, "run").await, terminal);
+
+    assert_eq!(
+        change_admitted_run(
+            &right,
+            "run",
+            writer,
+            time(ENDED),
+            RoutineRunChange::LinkSession {
+                source_session_id: "real",
+                agent_session_id: "codex:real",
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    let linked = record(&left, "run").await;
+    let mut expected = terminal;
+    expected.source_session_id = Some("real".into());
+    expected.agent_session_id = "codex:real".into();
+    assert_eq!(linked, expected);
+    assert_eq!(
+        change_admitted_run(
+            &right,
+            "run",
+            writer,
+            time(ENDED),
+            RoutineRunChange::LinkSession {
+                source_session_id: "other",
+                agent_session_id: "codex:other",
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        admit_run(&left, run("duplicate", &def, &admission, Some(key)))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Existing(linked)
+    );
+    assert!(matches!(
+        admit_run(&left, run("new", &def, &admission, Some(Uuid::new_v4())))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+}
+
+#[tokio::test]
+async fn needs_input_keeps_closed_reason_and_bounded_utf8_detail() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = pool(&temp.path().join("routines.db")).await;
+    let admission = metadata();
+    admit_run(&pool, run("run", &definition(), &admission, None))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "run",
+            admission.runtime,
+            time(LATER),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Unknown,
+                reason: None,
+                detail: None,
+                refusal: None,
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "run",
+            admission.runtime,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::NeedsInput,
+                reason: Some(RoutineRunReasonCode::WaitLimit {
+                    kind: RoutinePendingInputKind::Question,
+                    subject: "文".repeat(600)
+                }),
+                detail: Some(&"😊".repeat(600)),
+                refusal: None,
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    let settled = record(&pool, "run").await;
+    assert_eq!(
+        settled.terminal_status,
+        Some(RoutineRunTerminalStatus::NeedsInput)
+    );
+    assert!(settled.terminal_reason.unwrap().len() <= REASON_TEXT_BYTES);
+    let Some(RoutineRunReasonCode::WaitLimit { kind, subject }) = settled.reason_code else {
+        panic!()
+    };
+    assert_eq!(kind, RoutinePendingInputKind::Question);
+    assert!(subject.len() <= REASON_TEXT_BYTES);
+}
+
+#[tokio::test]
+async fn property_action_keeps_trigger_target_and_has_no_session_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = pool(&temp.path().join("routines.db")).await;
+    let mut def = definition();
+    def.trigger = RoutineTrigger::Event {
+        event: CollectionEvent::FieldChanged,
+        match_: None,
+    };
+    def.action = RoutineAction::UpdateProperties {
+        target: RoutineActionTarget::TriggerItem,
+        set: std::collections::BTreeMap::new(),
+    };
+    let mut admission = metadata();
+    admission.owner = RoutineOwnerDescriptor {
+        kind: RoutineOwnerKind::Collection,
+        space_id: "space-one".into(),
+        owner_path: "tasks".into(),
+    };
+    admission.executor = RoutineExecutionAgent::Runtime;
+    admission.trigger = RoutineExecutionTrigger::Event {
+        event: CollectionEvent::FieldChanged,
+        entry_path: "tasks/one.md".into(),
+    };
+    admission.initiator = RoutineRunInitiator::Automatic {
+        participant_id: Uuid::new_v4(),
+    };
+
+    let mut new = run("property-run", &def, &admission, None);
+    new.launch_id = None;
+    let RoutineRunAdmitResult::Admitted(accepted) = admit_run(&pool, new).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(accepted.admission.as_ref(), Some(&admission));
+    assert_eq!(accepted.launch, RoutineRunLaunch::Runtime);
+    assert!(accepted.source_session_id.is_none());
+    assert!(accepted.agent_session_id.is_empty());
+    assert!(
+        runs_by_launch_identity(&pool, &["property-run".into()], &[String::new()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "property-run",
+            admission.runtime,
+            time(LATER),
+            RoutineRunChange::FirstPrompt
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "property-run",
+            admission.runtime,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Done,
+                reason: None,
+                detail: None,
+                refusal: None
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert_eq!(
+        record(&pool, "property-run").await.terminal_status,
+        Some(RoutineRunTerminalStatus::Done)
+    );
+}
+
+#[tokio::test]
+async fn original_schema_and_readers_remain_compatible_without_activating_writers() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let original = pool(&path).await;
+    for statement in [
+        "DROP INDEX idx_routine_runs_operation_key",
+        "DROP INDEX idx_routine_runs_unsettled",
+        "ALTER TABLE routine_runs DROP COLUMN admission_json",
+        "ALTER TABLE routine_runs DROP COLUMN operation_key",
+        "ALTER TABLE routine_runs DROP COLUMN first_prompt_at",
+        "ALTER TABLE routine_runs DROP COLUMN reason_code_json",
+    ] {
+        sqlx::query(statement).execute(&original).await.unwrap();
+    }
+    // Exact version-1 insert shape from the previous writer (not using new API).
+    let old_insert = "INSERT INTO routine_runs (routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, updated_at, launch_transport, terminal_status) VALUES (?, 'legacy', '.', 'manual', 'old', '{}', ?, 'codex', 'codex:old', ?, ?, 'acp', ?)";
+    for (id, status) in [("old-pending", None), ("old-stopped", Some("stopped"))] {
+        sqlx::query(old_insert)
+            .bind(id)
+            .bind(id)
+            .bind(ACCEPTED)
+            .bind(ACCEPTED)
+            .bind(status)
+            .execute(&original)
+            .await
+            .unwrap();
+    }
+    original.close().await;
+    let (a, b) = tokio::join!(pool(&path), pool(&path));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT version FROM schema_version")
+            .fetch_one(&a)
+            .await
+            .unwrap(),
+        1
+    );
+    let pending = record(&a, "old-pending").await;
+    assert!(pending.admission.is_none());
+    assert_eq!(pending.trigger_type, "manual");
+    assert!(pending.terminal_status.is_none());
+    assert_eq!(
+        pending.historical_outcome(&RoutineLiveEvidence::default()),
+        Some(RoutineRunTerminalStatus::Unknown)
+    );
+    assert_eq!(
+        record(&b, "old-stopped")
+            .await
+            .historical_outcome(&RoutineLiveEvidence::default()),
+        Some(RoutineRunTerminalStatus::Stopped)
+    );
+
+    let admission = metadata();
+    admit_run(
+        &a,
+        run("new", &definition(), &admission, Some(Uuid::new_v4())),
+    )
+    .await
+    .unwrap();
+    // The exact old SELECT projection still reads its columns. Legacy
+    // writer admission is gated separately, not claimed safe here.
+    let legacy_read = sqlx::query(
+        "SELECT routine_run_id, routine_id, owner_path, launch_id, source, source_session_id, agent_session_id, created_at, terminal_status, terminal_exit_code, terminal_reason, terminal_observed_at, session_status, launch_transport, terminal_choice, terminal_choice_detail, launch_refusal FROM routine_runs WHERE routine_run_id = 'new'"
+    ).fetch_one(&b).await.unwrap();
+    assert_eq!(legacy_read.get::<String, _>("launch_id"), "new");
+    assert_eq!(
+        legacy_read.get::<Option<String>, _>("terminal_status"),
+        None
+    );
+    // Earlier writers can still create legacy records while no new writer is activated.
+    sqlx::query(old_insert)
+        .bind("old-after-upgrade")
+        .bind("old-after-upgrade")
+        .bind(ACCEPTED)
+        .bind(ACCEPTED)
+        .bind("stopped")
+        .execute(&b)
+        .await
+        .unwrap();
+    assert!(record(&a, "old-after-upgrade").await.admission.is_none());
+}
+
+#[tokio::test]
+async fn damaged_new_metadata_does_not_become_a_legacy_row_or_unblock() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = pool(&temp.path().join("routines.db")).await;
+    let admission = metadata();
+    admit_run(&pool, run("run", &definition(), &admission, None))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE routine_runs SET admission_json = 'invalid json' WHERE routine_run_id = 'run'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(read_run_by_id(&pool, "run").await.is_err());
+    assert!(
+        admit_run(&pool, run("next", &definition(), &admission, None))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn execution_records_stay_in_existing_git_ignored_operational_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    crate::git::ops::ensure_svode_gitignore(root).unwrap();
+    let path = storage::database_path(root);
+    let pool = pool(&path).await;
+    admit_run(
+        &pool,
+        run("run", &definition(), &metadata(), Some(Uuid::new_v4())),
+    )
+    .await
+    .unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["check-ignore", "-q", ".svode/routines.db"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn scheduled_claim_keeps_nominal_trigger_and_pre_prompt_refusal() {
+    use crate::routines::model::{MissedRuns, RoutineLaunchRefusalReason, RoutineTimeBasis};
+    let temp = tempfile::tempdir().unwrap();
+    let pool = pool(&temp.path().join("routines.db")).await;
+    let mut def = definition();
+    def.trigger = RoutineTrigger::Schedule {
+        cron: "0 9 * * *".into(),
+        time_basis: RoutineTimeBasis::Fixed {
+            timezone: "UTC".into(),
+        },
+        missed_runs: MissedRuns::RunOnce,
+    };
+    let mut admission = metadata();
+    admission.trigger =
+        RoutineExecutionTrigger::from(&crate::routines::schedule::ScheduleOccurrence {
+            nominal_civil_time: "2026-12-05T09:00".into(),
+            due_at: time("2026-12-05T09:00:00Z"),
+        });
+    admission.initiator = RoutineRunInitiator::Automatic {
+        participant_id: Uuid::new_v4(),
+    };
+    admit_run(&pool, run("scheduled", &def, &admission, None))
+        .await
+        .unwrap();
+    let refusal = RoutineLaunchRefusal::new(
+        RoutineLaunchRefusalReason::ConnectionFailed,
+        None,
+        Some("codex".into()),
+    )
+    .with_detail("provider unavailable");
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "scheduled",
+            admission.runtime,
+            time(LATER),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Failed,
+                reason: Some(RoutineRunReasonCode::LaunchRefused {
+                    reason: refusal.reason
+                }),
+                detail: None,
+                refusal: Some(&refusal),
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    let failed = record(&pool, "scheduled").await;
+    assert_eq!(failed.admission.as_ref(), Some(&admission));
+    assert_eq!(failed.trigger_type, "schedule");
+    assert_eq!(
+        failed.terminal_status,
+        Some(RoutineRunTerminalStatus::Failed)
+    );
+    assert_eq!(failed.launch_refusal.as_ref(), Some(&refusal));
+    assert_eq!(failed.first_prompt_at, None);
+    assert_eq!(failed.agent_session_id, "codex:launch:scheduled");
+}
+
+#[tokio::test]
+async fn interrupted_is_distinct_from_human_stop_and_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = pool(&temp.path().join("routines.db")).await;
+    let admission = metadata();
+    admit_run(&pool, run("run", &definition(), &admission, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "run",
+            admission.runtime,
+            time(LATER),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Interrupted,
+                reason: Some(RoutineRunReasonCode::Cancelled),
+                detail: None,
+                refusal: None,
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "run",
+            admission.runtime,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Interrupted,
+                reason: Some(RoutineRunReasonCode::RuntimeStopped),
+                detail: None,
+                refusal: None,
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert_eq!(
+        record(&pool, "run")
+            .await
+            .historical_outcome(&RoutineLiveEvidence::default()),
+        Some(RoutineRunTerminalStatus::Interrupted)
+    );
+}

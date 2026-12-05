@@ -1,9 +1,14 @@
-use sqlx::{Row, SqlitePool};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
+use uuid::Uuid;
 
 use super::RoutineStoreError;
 use super::model::{
-    RoutineCatalogSnapshot, RoutineDefinition, RoutineLaunchRefusal, RoutineOwnerKind,
-    RoutineRunLaunch, RoutineRunRecord, RoutineRunRow, RoutineRunTerminalStatus,
+    RoutineAction, RoutineCatalogSnapshot, RoutineDefinition, RoutineExecutionAgent,
+    RoutineExecutionOwner, RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerDescriptor,
+    RoutineOwnerKind, RoutineRunAdmission, RoutineRunInitiator, RoutineRunLaunch,
+    RoutineRunLiveState, RoutineRunReasonCode, RoutineRunRecord, RoutineRunRow,
+    RoutineRunTerminalStatus, RoutineTrigger,
 };
 
 pub struct DefinitionRow {
@@ -319,20 +324,40 @@ pub struct NewRoutineRun<'a> {
 }
 
 pub async fn create_run(pool: &SqlitePool, run: NewRoutineRun<'_>) -> Result<(), sqlx::Error> {
+    insert_run(&mut *pool.acquire().await?, run, None).await
+}
+
+struct AdmissionColumns {
+    metadata: String,
+    operation_key: Option<String>,
+}
+
+async fn insert_run(
+    connection: &mut SqliteConnection,
+    run: NewRoutineRun<'_>,
+    admission: Option<AdmissionColumns>,
+) -> Result<(), sqlx::Error> {
     let (reason, detail) = match run.launch {
-        RoutineRunLaunch::Acp => (None, None),
+        RoutineRunLaunch::Acp | RoutineRunLaunch::Runtime => (None, None),
         RoutineRunLaunch::Terminal { reason, detail } => {
             (reason.map(|reason| reason.as_str()), detail.as_deref())
         }
     };
+    let session_status = admission
+        .as_ref()
+        .map(|_| RoutineRunLiveState::Running.as_str());
+    let (metadata, key) = admission.map_or((None, None), |columns| {
+        (Some(columns.metadata), columns.operation_key)
+    });
     sqlx::query(
         r#"
         INSERT INTO routine_runs (
             routine_run_id, routine_id, owner_path, trigger_type,
             definition_fingerprint, definition_json, launch_id, source,
             source_session_id, agent_session_id, created_at, updated_at,
-            launch_transport, terminal_choice, terminal_choice_detail
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            launch_transport, terminal_choice, terminal_choice_detail,
+            admission_json, operation_key, session_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(run.routine_run_id)
@@ -350,9 +375,446 @@ pub async fn create_run(pool: &SqlitePool, run: NewRoutineRun<'_>) -> Result<(),
     .bind(run.launch.transport())
     .bind(reason)
     .bind(detail)
-    .execute(pool)
+    .bind(metadata)
+    .bind(key)
+    .bind(session_status)
+    .execute(connection)
     .await?;
     Ok(())
+}
+
+/// The definition and the caller have been checked by the execution owner.
+/// There is no action or process launch until the admission transaction commits.
+pub struct NewAdmittedRoutineRun<'a> {
+    pub routine_run_id: &'a str,
+    pub routine_id: &'a str,
+    pub definition_fingerprint: &'a str,
+    pub definition: &'a RoutineDefinition,
+    pub admission: &'a RoutineRunAdmission,
+    pub operation_key: Option<Uuid>,
+    pub launch_id: Option<&'a str>,
+    pub accepted_at: DateTime<Utc>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RoutineRunAdmitResult {
+    Admitted(RoutineRunRecord),
+    Existing(RoutineRunRecord),
+    /// Existing admission without a terminal outcome; not proof of live work.
+    Unsettled(RoutineRunRecord),
+    KeyMismatch,
+}
+
+fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn encode_json(value: &impl serde::Serialize) -> Result<String, RoutineStoreError> {
+    serde_json::to_string(value).map_err(|error| RoutineStoreError::General(error.to_string()))
+}
+
+fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), RoutineStoreError> {
+    let metadata = run.admission;
+    let valid_owner = !metadata.owner.space_id.is_empty()
+        && !metadata.owner.owner_path.is_empty()
+        && (metadata.owner.kind == RoutineOwnerKind::Collection)
+            == (metadata.owner.owner_path != ".");
+    let valid_identity = !metadata.project_id.is_empty()
+        && !metadata.runtime.machine_id.is_nil()
+        && !metadata.runtime.instance_id.is_nil()
+        && !metadata.initiator.participant_id().is_nil();
+    let valid_trigger = match (
+        &metadata.trigger,
+        &metadata.initiator,
+        &run.definition.trigger,
+    ) {
+        (
+            RoutineExecutionTrigger::Manual,
+            RoutineRunInitiator::Explicit { caller },
+            RoutineTrigger::Manual | RoutineTrigger::Schedule { .. },
+        ) => !caller.device_id.is_nil() && run.operation_key.is_none_or(|key| !key.is_nil()),
+        (
+            RoutineExecutionTrigger::Schedule {
+                nominal_civil_time,
+                due_at,
+            },
+            RoutineRunInitiator::Automatic { .. },
+            RoutineTrigger::Schedule { .. },
+        ) => {
+            run.operation_key.is_none()
+                && NaiveDateTime::parse_from_str(
+                    nominal_civil_time,
+                    super::schedule::NOMINAL_FORMAT,
+                )
+                .is_ok()
+                && DateTime::parse_from_rfc3339(due_at).is_ok()
+        }
+        (
+            RoutineExecutionTrigger::Event { event, entry_path },
+            RoutineRunInitiator::Automatic { .. },
+            RoutineTrigger::Event { event: planned, .. },
+        ) => run.operation_key.is_none() && event == planned && !entry_path.is_empty(),
+        _ => false,
+    };
+    let valid_action = match (&run.definition.action, &metadata.executor) {
+        (
+            RoutineAction::RunAgent { executor },
+            RoutineExecutionAgent::Agent { actor_id, agent },
+        ) => {
+            !actor_id.is_empty()
+                && executor == actor_id
+                && agent.as_ref().is_none_or(|id| !id.is_empty())
+                && run.launch_id.is_some_and(|id| !id.is_empty())
+        }
+        (RoutineAction::UpdateProperties { .. }, RoutineExecutionAgent::Runtime) => {
+            run.launch_id.is_none()
+                && matches!(metadata.trigger, RoutineExecutionTrigger::Event { .. })
+        }
+        _ => false,
+    };
+    if !(valid_owner && valid_identity && valid_trigger && valid_action)
+        || run.routine_id.is_empty()
+        || run.routine_run_id.is_empty()
+        || run.definition_fingerprint.is_empty()
+    {
+        return Err(RoutineStoreError::General(
+            "invalid admitted Routine run".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn admit_run(
+    pool: &SqlitePool,
+    run: NewAdmittedRoutineRun<'_>,
+) -> Result<RoutineRunAdmitResult, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = admit_run_in_transaction(&mut transaction, run).await?;
+    transaction.commit().await?;
+    Ok(result)
+}
+
+/// The caller may combine this admission with its local claim/checkpoint or
+/// queue transition in the same write transaction. It must commit *all* of
+/// that evidence before dispatch; dropping/rolling back the transaction
+/// admits nothing. The unique indexes also protect independent connections.
+pub async fn admit_run_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    run: NewAdmittedRoutineRun<'_>,
+) -> Result<RoutineRunAdmitResult, RoutineStoreError> {
+    use RoutineRunAdmitResult::*;
+    let owner_path = &run.admission.owner.owner_path;
+    if let Some(key) = run.operation_key {
+        if let Some(previous) =
+            run_by_key(&mut *transaction, owner_path, run.routine_id, key).await?
+        {
+            let same_request = previous.admission.as_ref().is_some_and(|metadata| {
+                metadata.project_id == run.admission.project_id
+                    && metadata.owner == run.admission.owner
+                    && metadata.runtime.machine_id == run.admission.runtime.machine_id
+                    && metadata.initiator.participant_id()
+                        == run.admission.initiator.participant_id()
+                    && metadata.trigger == run.admission.trigger
+                    && previous.definition_fingerprint == run.definition_fingerprint
+            });
+            return Ok(if same_request {
+                Existing(previous)
+            } else {
+                KeyMismatch
+            });
+        }
+    }
+    validate_admission(&run)?;
+
+    let previous = sqlx::query(&format!(
+        "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? AND admission_json IS NOT NULL AND terminal_status IS NULL"
+    ))
+    .bind(owner_path)
+    .bind(run.routine_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if let Some(previous) = previous {
+        let previous = routine_run_from_row(previous)?;
+        if previous.admission.as_ref().is_none_or(|metadata| {
+            metadata.project_id != run.admission.project_id
+                || metadata.owner != run.admission.owner
+                || metadata.runtime.machine_id != run.admission.runtime.machine_id
+        }) {
+            return Err(RoutineStoreError::General(
+                "unsettled Routine run belongs to a different execution scope".into(),
+            ));
+        }
+        return Ok(Unsettled(previous));
+    }
+
+    let definition_json = encode_json(run.definition)?;
+    let accepted_at = timestamp(run.accepted_at);
+    let (launch, source, technical_session_id) = match &run.admission.executor {
+        RoutineExecutionAgent::Agent { agent, .. } => {
+            let source = agent.as_deref().unwrap_or_default();
+            let technical = agent
+                .as_ref()
+                .map(|agent| format!("{agent}:launch:{}", run.launch_id.unwrap()))
+                .unwrap_or_default();
+            (RoutineRunLaunch::Acp, source, technical)
+        }
+        RoutineExecutionAgent::Runtime => (RoutineRunLaunch::Runtime, "", String::new()),
+    };
+    // Version-1 stores require a unique non-null launch_id. Runtime actions
+    // use their own run id in that column; they never appear in session links.
+    insert_run(
+        transaction,
+        NewRoutineRun {
+            routine_run_id: run.routine_run_id,
+            routine_id: run.routine_id,
+            owner_path,
+            trigger_type: run.admission.trigger.as_str(),
+            definition_fingerprint: run.definition_fingerprint,
+            definition_json: &definition_json,
+            launch_id: run.launch_id.unwrap_or(run.routine_run_id),
+            source,
+            source_session_id: None,
+            agent_session_id: &technical_session_id,
+            created_at: &accepted_at,
+            launch: &launch,
+        },
+        Some(AdmissionColumns {
+            metadata: encode_json(run.admission)?,
+            operation_key: run.operation_key.map(|key| key.to_string()),
+        }),
+    )
+    .await?;
+    let admitted = run_by_id(transaction, run.routine_run_id)
+        .await?
+        .ok_or_else(|| RoutineStoreError::General("accepted Routine run missing".into()))?;
+    Ok(Admitted(admitted))
+}
+
+/// History access and authority are checked by the host against the exact
+/// copy and owner. Keys deliberately do not include the runtime instance.
+pub async fn read_run_by_key(
+    pool: &SqlitePool,
+    owner: &RoutineOwnerDescriptor,
+    routine_id: &str,
+    key: Uuid,
+) -> Result<Option<RoutineRunRecord>, RoutineStoreError> {
+    let record = run_by_key(
+        &mut *pool.acquire().await?,
+        &owner.owner_path,
+        routine_id,
+        key,
+    )
+    .await?;
+    Ok(record.filter(|record| {
+        record
+            .admission
+            .as_ref()
+            .is_some_and(|metadata| &metadata.owner == owner)
+    }))
+}
+
+async fn run_by_key(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    key: Uuid,
+) -> Result<Option<RoutineRunRecord>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? AND operation_key = ?"
+    ))
+    .bind(owner_path)
+    .bind(routine_id)
+    .bind(key.to_string())
+    .fetch_optional(connection)
+    .await?
+    .map(routine_run_from_row)
+    .transpose()
+}
+
+pub async fn read_run_by_id(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<RoutineRunRecord>, RoutineStoreError> {
+    Ok(run_by_id(&mut *pool.acquire().await?, id).await?)
+}
+
+async fn run_by_id(
+    connection: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<RoutineRunRecord>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT {RUN_PROJECTION} FROM routine_runs WHERE routine_run_id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(connection)
+    .await?
+    .map(routine_run_from_row)
+    .transpose()
+}
+
+/// The durable lifecycle writes carry the identity of the original execution
+/// owner. A new runtime may not impersonate it. The recovery proof and its
+/// specialised settlement path belong to the later recovery slice.
+pub enum RoutineRunChange<'a> {
+    State(RoutineRunLiveState),
+    FirstPrompt,
+    LinkSession {
+        source_session_id: &'a str,
+        agent_session_id: &'a str,
+    },
+    Settle {
+        status: RoutineRunTerminalStatus,
+        reason: Option<RoutineRunReasonCode>,
+        detail: Option<&'a str>,
+        refusal: Option<&'a RoutineLaunchRefusal>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineRunChangeResult {
+    Applied,
+    NotFound,
+    WrongOwner,
+    Settled,
+    InvalidTransition,
+}
+
+const REASON_TEXT_BYTES: usize = 512;
+
+fn bounded_text(text: &str) -> String {
+    let text = text.trim();
+    let mut end = text.len().min(REASON_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn valid_settlement(
+    status: RoutineRunTerminalStatus,
+    reason: Option<&RoutineRunReasonCode>,
+    refusal: Option<&RoutineLaunchRefusal>,
+) -> bool {
+    use RoutineRunReasonCode::*;
+    use RoutineRunTerminalStatus::*;
+    match (status, reason) {
+        (Done, None) => refusal.is_none(),
+        (Failed, Some(LaunchRefused { reason })) => {
+            refusal.is_some_and(|refusal| &refusal.reason == reason)
+        }
+        (Failed, Some(DispatchBlocked { .. } | DispatchFailed | AgentError | ActionError))
+        | (Stopped, Some(Cancelled))
+        | (Interrupted, Some(RuntimeStopped | OwnerLost | ConnectionLost))
+        | (NeedsInput, Some(WaitLimit { .. })) => refusal.is_none(),
+        _ => false,
+    }
+}
+
+/// One committed transition, guarded against stale or competing writers.
+/// Settlement is immutable; only confirmation of the same Agent Session
+/// link can change a settled row. No lifecycle signal is emitted by storage.
+pub async fn change_admitted_run(
+    pool: &SqlitePool,
+    id: &str,
+    writer: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    change: RoutineRunChange<'_>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(record) = run_by_id(&mut transaction, id).await? else {
+        return Ok(NotFound);
+    };
+    let Some(metadata) = record.admission.as_ref() else {
+        return Ok(WrongOwner);
+    };
+    if metadata.runtime != writer {
+        return Ok(WrongOwner);
+    }
+    if record.terminal_status.is_some() && !matches!(change, RoutineRunChange::LinkSession { .. }) {
+        return Ok(Settled);
+    }
+    let time = timestamp(observed_at);
+    if time < record.updated_at && !matches!(change, RoutineRunChange::LinkSession { .. }) {
+        return Ok(InvalidTransition);
+    }
+    match change {
+        RoutineRunChange::State(state) => {
+            if state == RoutineRunLiveState::RequiresAction
+                && record.launch != RoutineRunLaunch::Acp
+            {
+                return Ok(InvalidTransition);
+            }
+            sqlx::query("UPDATE routine_runs SET session_status = ?, updated_at = ? WHERE routine_run_id = ?")
+                .bind(state.as_str()).bind(&time).bind(id).execute(&mut *transaction).await?;
+        }
+        RoutineRunChange::FirstPrompt => {
+            if record.launch != RoutineRunLaunch::Acp || record.first_prompt_at.is_some() {
+                return Ok(InvalidTransition);
+            }
+            sqlx::query("UPDATE routine_runs SET first_prompt_at = ?, updated_at = ? WHERE routine_run_id = ?")
+                .bind(&time).bind(&time).bind(id).execute(&mut *transaction).await?;
+        }
+        RoutineRunChange::LinkSession {
+            source_session_id,
+            agent_session_id,
+        } => {
+            if record.launch != RoutineRunLaunch::Acp
+                || source_session_id.is_empty()
+                || agent_session_id.is_empty()
+                || record.source_session_id.as_deref().is_some_and(|previous| {
+                    previous != source_session_id || record.agent_session_id != agent_session_id
+                })
+            {
+                return Ok(InvalidTransition);
+            }
+            sqlx::query("UPDATE routine_runs SET source_session_id = ?, agent_session_id = ? WHERE routine_run_id = ?")
+                .bind(source_session_id).bind(agent_session_id).bind(id).execute(&mut *transaction).await?;
+        }
+        RoutineRunChange::Settle {
+            status,
+            mut reason,
+            detail,
+            refusal,
+        } => {
+            if !valid_settlement(status, reason.as_ref(), refusal) {
+                return Ok(InvalidTransition);
+            }
+            if refusal.is_some()
+                && (record.launch != RoutineRunLaunch::Acp || record.first_prompt_at.is_some())
+            {
+                return Ok(InvalidTransition);
+            }
+            if let Some(RoutineRunReasonCode::WaitLimit { subject, .. }) = &mut reason {
+                *subject = bounded_text(subject);
+                if subject.is_empty() || record.launch != RoutineRunLaunch::Acp {
+                    return Ok(InvalidTransition);
+                }
+            }
+            let refusal = refusal.map(|refusal| {
+                let mut refusal = refusal.clone();
+                refusal.detail = refusal.detail.as_deref().map(bounded_text);
+                refusal
+            });
+            let message = match &refusal {
+                Some(refusal) => Some(bounded_text(&refusal.message())),
+                None => detail.map(bounded_text),
+            };
+            sqlx::query(
+                "UPDATE routine_runs SET terminal_status = ?, terminal_reason = ?, reason_code_json = ?, launch_refusal = ?, terminal_observed_at = ?, session_status = NULL, updated_at = ? WHERE routine_run_id = ?"
+            )
+            .bind(status.as_str())
+            .bind(message)
+            .bind(reason.as_ref().map(encode_json).transpose()?)
+            .bind(refusal.as_ref().map(encode_json).transpose()?)
+            .bind(&time)
+            .bind(&time)
+            .bind(id)
+            .execute(&mut *transaction).await?;
+        }
+    }
+    transaction.commit().await?;
+    Ok(Applied)
 }
 
 pub async fn record_terminal_outcome(
@@ -368,7 +830,7 @@ pub async fn record_terminal_outcome(
         UPDATE routine_runs
         SET terminal_status = ?, terminal_exit_code = ?, terminal_reason = ?,
             terminal_observed_at = ?, session_status = NULL, updated_at = ?
-        WHERE routine_run_id = ?
+        WHERE routine_run_id = ? AND admission_json IS NULL
         "#,
     )
     .bind(status.as_str())
@@ -396,7 +858,7 @@ pub async fn record_launch_refusal(
         SET terminal_status = ?, terminal_exit_code = NULL, terminal_reason = ?,
             terminal_observed_at = ?, session_status = NULL, updated_at = ?,
             launch_refusal = ?
-        WHERE routine_run_id = ?
+        WHERE routine_run_id = ? AND admission_json IS NULL
         "#,
     )
     .bind(RoutineRunTerminalStatus::Failed.as_str())
@@ -422,7 +884,7 @@ pub async fn reconcile_agent_session(
         r#"
         UPDATE routine_runs
         SET source_session_id = ?, agent_session_id = ?, session_status = ?, updated_at = ?
-        WHERE routine_run_id = ?
+        WHERE routine_run_id = ? AND admission_json IS NULL
         "#,
     )
     .bind(source_session_id)
@@ -435,23 +897,16 @@ pub async fn reconcile_agent_session(
     Ok(())
 }
 
+const RUN_PROJECTION: &str = "routine_run_id, routine_id, owner_path, launch_id, source, source_session_id, agent_session_id, created_at, terminal_status, terminal_exit_code, terminal_reason, terminal_observed_at, session_status, launch_transport, terminal_choice, terminal_choice_detail, launch_refusal, trigger_type, definition_fingerprint, definition_json, updated_at, admission_json, operation_key, first_prompt_at, reason_code_json";
+
 pub async fn latest_run(
     pool: &SqlitePool,
     owner_path: &str,
     routine_id: &str,
 ) -> Result<Option<RoutineRunRow>, sqlx::Error> {
-    let row = sqlx::query(
-        r#"
-        SELECT routine_run_id, routine_id, owner_path, launch_id, source,
-               source_session_id, agent_session_id, created_at, terminal_status,
-               terminal_exit_code, terminal_reason, terminal_observed_at, session_status,
-               launch_transport, terminal_choice, terminal_choice_detail, launch_refusal
-        FROM routine_runs
-        WHERE owner_path = ? AND routine_id = ?
-        ORDER BY created_at DESC, routine_run_id DESC
-        LIMIT 1
-        "#,
-    )
+    let row = sqlx::query(&format!(
+        "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? ORDER BY created_at DESC, routine_run_id DESC LIMIT 1"
+    ))
     .bind(owner_path)
     .bind(routine_id)
     .fetch_optional(pool)
@@ -465,25 +920,7 @@ pub async fn latest_run_record(
     owner_path: &str,
     routine_id: &str,
 ) -> Result<Option<RoutineRunRecord>, RoutineStoreError> {
-    Ok(latest_run(pool, owner_path, routine_id)
-        .await?
-        .map(|row| RoutineRunRecord {
-            routine_run_id: row.routine_run_id,
-            routine_id: row.routine_id,
-            owner_path: row.owner_path,
-            launch_id: row.launch_id,
-            source: row.source,
-            source_session_id: row.source_session_id,
-            agent_session_id: row.agent_session_id,
-            created_at: row.created_at,
-            terminal_status: row.terminal_status,
-            terminal_exit_code: row.terminal_exit_code,
-            terminal_reason: row.terminal_reason,
-            terminal_observed_at: row.terminal_observed_at,
-            session_status: row.session_status,
-            launch: row.launch,
-            launch_refusal: row.launch_refusal,
-        }))
+    Ok(latest_run(pool, owner_path, routine_id).await?)
 }
 
 /// A run found by the launch identity of its session: the launch id the
@@ -526,7 +963,7 @@ async fn runs_where(
         let placeholders = vec!["?"; chunk.len()].join(", ");
         let sql = format!(
             "SELECT launch_id, routine_id, owner_path, agent_session_id, launch_transport, \
-             terminal_choice, terminal_choice_detail FROM routine_runs WHERE {column} IN ({placeholders})"
+             terminal_choice, terminal_choice_detail FROM routine_runs WHERE {column} IN ({placeholders}) AND COALESCE(launch_transport, '') <> 'runtime'"
         );
         let mut query = sqlx::query(&sql);
         for value in chunk {
@@ -568,9 +1005,34 @@ pub async fn last_launched_name(
         .and_then(|definition| definition.name))
 }
 
+fn decode_json<T: serde::de::DeserializeOwned>(
+    json: Option<String>,
+) -> Result<Option<T>, sqlx::Error> {
+    json.map(|json| {
+        serde_json::from_str(&json).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+    })
+    .transpose()
+}
+
 fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, sqlx::Error> {
-    let terminal_status = row.try_get::<Option<String>, _>("terminal_status")?;
-    Ok(RoutineRunRow {
+    let terminal_text = row.try_get::<Option<String>, _>("terminal_status")?;
+    let terminal_status = terminal_text
+        .as_deref()
+        .and_then(RoutineRunTerminalStatus::parse);
+    let admission: Option<RoutineRunAdmission> = decode_json(row.try_get("admission_json")?)?;
+    let operation_key = row
+        .try_get::<Option<String>, _>("operation_key")?
+        .map(|key| Uuid::parse_str(&key).map_err(|error| sqlx::Error::Decode(Box::new(error))))
+        .transpose()?;
+    let reason_code = decode_json(row.try_get("reason_code_json")?)?;
+    let refusal_json = row.try_get::<Option<String>, _>("launch_refusal")?;
+    let launch_refusal = if admission.is_some() {
+        decode_json(refusal_json)?
+    } else {
+        // A legacy refusal this version cannot read is no refusal.
+        refusal_json.and_then(|json| serde_json::from_str(&json).ok())
+    };
+    let record = RoutineRunRow {
         routine_run_id: row.try_get("routine_run_id")?,
         routine_id: row.try_get("routine_id")?,
         owner_path: row.try_get("owner_path")?,
@@ -579,19 +1041,74 @@ fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, s
         source_session_id: row.try_get("source_session_id")?,
         agent_session_id: row.try_get("agent_session_id")?,
         created_at: row.try_get("created_at")?,
-        terminal_status: terminal_status
-            .as_deref()
-            .and_then(RoutineRunTerminalStatus::parse),
+        terminal_status,
         terminal_exit_code: row.try_get("terminal_exit_code")?,
         terminal_reason: row.try_get("terminal_reason")?,
         terminal_observed_at: row.try_get("terminal_observed_at")?,
         session_status: row.try_get("session_status")?,
         launch: launch_from_row(&row)?,
-        // A refusal this version cannot read is no refusal.
-        launch_refusal: row
-            .try_get::<Option<String>, _>("launch_refusal")?
-            .and_then(|json| serde_json::from_str(&json).ok()),
-    })
+        launch_refusal,
+        trigger_type: row.try_get("trigger_type")?,
+        definition_fingerprint: row.try_get("definition_fingerprint")?,
+        definition_json: row.try_get("definition_json")?,
+        updated_at: row.try_get("updated_at")?,
+        admission,
+        operation_key,
+        first_prompt_at: row.try_get("first_prompt_at")?,
+        reason_code,
+    };
+    if let Some(metadata) = &record.admission {
+        let valid_scope = metadata.owner.owner_path == record.owner_path
+            && metadata.trigger.as_str() == record.trigger_type;
+        let valid_lifecycle = match record.terminal_status {
+            Some(status) => {
+                valid_settlement(
+                    status,
+                    record.reason_code.as_ref(),
+                    record.launch_refusal.as_ref(),
+                ) && record.terminal_observed_at.is_some()
+                    && record.session_status.is_none()
+            }
+            None => {
+                terminal_text.is_none()
+                    && record.terminal_observed_at.is_none()
+                    && record.reason_code.is_none()
+                    && record.launch_refusal.is_none()
+                    && matches!(
+                        record.session_status.as_deref(),
+                        Some("running" | "requires_action")
+                    )
+            }
+        };
+        let valid_action = match &metadata.executor {
+            RoutineExecutionAgent::Agent { agent, .. } => {
+                record.launch == RoutineRunLaunch::Acp
+                    && record.source == agent.as_deref().unwrap_or_default()
+            }
+            RoutineExecutionAgent::Runtime => {
+                record.launch == RoutineRunLaunch::Runtime
+                    && record.source.is_empty()
+                    && record.agent_session_id.is_empty()
+                    && record.source_session_id.is_none()
+                    && record.first_prompt_at.is_none()
+            }
+        };
+        if !(valid_scope && valid_lifecycle && valid_action) {
+            return Err(sqlx::Error::Protocol(
+                "invalid durable Routine run record".into(),
+            ));
+        }
+    } else if record.operation_key.is_some()
+        || record.first_prompt_at.is_some()
+        || record.reason_code.is_some()
+        || record.launch == RoutineRunLaunch::Runtime
+    {
+        // New-record evidence without its metadata is not a legacy row.
+        return Err(sqlx::Error::Protocol(
+            "missing durable Routine run admission".into(),
+        ));
+    }
+    Ok(record)
 }
 
 fn launch_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RoutineRunLaunch, sqlx::Error> {
@@ -984,3 +1501,7 @@ mod tests {
         assert!(!done.blocks_relaunch(&live));
     }
 }
+
+#[cfg(test)]
+#[path = "run_record_tests.rs"]
+mod run_record_tests;
