@@ -285,14 +285,14 @@ export function invokeWebViewport<T>(
   return invokeRuntimeRequest<T>(
     request,
     {},
-    isRemoteCopyKey(projectPath) ? getActiveCopySession() : undefined,
+    (isRemoteCopyKey(projectPath) || (request.type === "open_web_viewport" && (request.source as { kind?: string } | undefined)?.kind === "session")) ? getActiveCopySession() : undefined,
   );
 }
 
 /** Explicit session-source route; native checks exact captured lease and consumer.
  * Cleanup by token is intentionally independent of the current artifact copy. */
 export function invokeSessionContent<T>(request: Record<string, unknown>): Promise<T> {
-  return invokeRuntimeRequest<T>(request, {}, request.type === "session_content_issue" ? getActiveCopySession() : undefined);
+  return invokeRuntimeRequest<T>(request, {}, ["session_content_issue", "session_content_html_preview"].includes(String(request.type)) ? getActiveCopySession() : undefined);
 }
 
 async function invokeRuntimeRequest<T>(
@@ -308,6 +308,7 @@ async function invokeRuntimeRequest<T>(
   // renderer selection. Its caller handles the scoped UI handoff.
   const preserveImportOutcome =
     request.type === "session_content_issue" ||
+    (request.type === "open_web_viewport" && (request.source as { kind?: string } | undefined)?.kind === "session") ||
     request.type === "managed_attachment_import" ||
     request.type === "send_chat_attachments" ||
     request.type === "check_chat_attachments" ||

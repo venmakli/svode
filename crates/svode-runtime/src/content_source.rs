@@ -49,6 +49,18 @@ operations! {
             -> SourceDescriptor, RuntimeError; Project, Read;
             |p| Address::Project(&p.project_path);
             @channel ["projectPath" => project_path];
+        SessionHtmlPreview => content_source_session_html_preview(project_path: String, session: svode_agents::identity::SessionKey, reference: session::SessionSourceReference, expected_participant: uuid::Uuid)
+            -> bool, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        SessionWebIssue => content_source_session_web_issue(project_path: String, session: svode_agents::identity::SessionKey, reference: session::SessionSourceReference, expected_participant: uuid::Uuid)
+            -> web::WebSourceDescriptor, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        SessionWebRaw => content_source_session_web_raw(project_path: String, capability_token: String)
+            -> SourceDescriptor, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         WebIssue => content_source_web_issue(project_path: String, space_id: Option<String>, target_path: String, kind: web::WebSourceKind, item_id: Option<String>)
             -> web::WebSourceDescriptor, RuntimeError; Project, Read;
             |p| Address::Project(&p.project_path);
@@ -139,6 +151,7 @@ enum Target {
     },
     Session {
         proof: Box<session::SessionSourceProof>,
+        web: Option<web::WebRawAdmission>,
     },
 }
 
@@ -251,13 +264,46 @@ impl ContentSourceState {
             source_space_relative,
             source_path,
             display_name: match &source.target {
-                Target::Session { proof } => proof.display_name().map(str::to_owned),
+                Target::Session { proof, .. } => proof.display_name().map(str::to_owned),
                 _ => None,
             },
         };
         self.sources.lock().unwrap().insert(token, Arc::new(source));
         Ok(descriptor)
     }
+    /// Raw HTML is admitted only from an already issued session web root.
+    /// Its generation is independently checked by the same guarded file
+    /// owner; the root revision/retirement also fences its lifetime.
+    pub fn issue_session_web_raw(
+        &self,
+        consumer: &str,
+        project: &Path,
+        token: &str,
+        epoch: u64,
+    ) -> Result<SourceDescriptor, RuntimeError> {
+        let (proof, web) = self.web.session_raw(consumer, project, token)?;
+        let path = proof.resolve()?;
+        let inspected = inspect_local_document_source(&path).map_err(document_error)?;
+        if inspected.descriptor.format != document::DocumentFormat::Html
+            || !web.generation_matches(&inspected.descriptor.generation, &path)
+        {
+            return Err(source_changed_error());
+        }
+        let source = Source {
+            project: project.to_path_buf(),
+            consumer: consumer.into(),
+            target: Target::Session {
+                proof: Box::new(proof),
+                web: Some(web),
+            },
+            facts: SourceFacts::Document(inspected.descriptor),
+            file_identity: same_file::Handle::from_path(&path).map_err(|_| unavailable())?,
+            terminal: watch::channel(None).0,
+        };
+        source.resolve_target()?;
+        self.issue(source, epoch)
+    }
+
     fn get(
         &self,
         consumer: &str,
@@ -556,7 +602,9 @@ impl Source {
                 space_path,
                 ..
             } => (space_id, space_path),
-            Target::Session { proof } => return proof.scope_valid(),
+            Target::Session { proof, web } => {
+                return proof.scope_valid() && web.as_ref().is_none_or(|web| web.valid());
+            }
         };
         resolve_registered_owner(&self.project, space_id.as_deref())
             .is_ok_and(|owner| owner.space_path == *space_path)
@@ -612,13 +660,17 @@ impl Source {
                 }
                 path
             }
-            (Target::Session { proof }, facts) => {
+            (Target::Session { proof, web }, facts) => {
                 let path = proof.resolve()?;
                 match facts {
                     SourceFacts::Document(d) => {
                         let current =
                             inspect_local_document_source(&path).map_err(document_error)?;
-                        if current.descriptor.generation != d.generation {
+                        if current.descriptor.generation != d.generation
+                            || web
+                                .as_ref()
+                                .is_some_and(|web| !web.generation_matches(&d.generation, &path))
+                        {
                             return Err(source_changed_error());
                         }
                     }
@@ -811,7 +863,7 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm"))
         {
-            return Err(session::html_unavailable());
+            return Err(session::html_required(proof.display_name()));
         }
         let facts = if media::MediaFormat::from_path(&path).is_some() {
             let source = inspect_local_media_source(&path).map_err(media_error)?;
@@ -834,6 +886,7 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
             consumer: self.source_consumer().into(),
             target: Target::Session {
                 proof: Box::new(proof),
+                web: None,
             },
             facts,
             file_identity,
@@ -842,6 +895,53 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
         // Fence the inspection and issue with the same generation/identity.
         source.resolve_target()?;
         self.sources().issue(source, epoch)
+    }
+
+    async fn content_source_session_html_preview(
+        &self,
+        project_path: String,
+        session: svode_agents::identity::SessionKey,
+        reference: session::SessionSourceReference,
+        expected_participant: uuid::Uuid,
+    ) -> Result<bool, RuntimeError> {
+        if self
+            .session_source_owner()
+            .map(|owner| owner.participant_id)
+            != Some(expected_participant)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let proof =
+            session::SessionSourceProof::admit(self, Path::new(&project_path), session, reference)
+                .await?;
+        web::session_preview_eligible(&proof)
+    }
+
+    async fn content_source_session_web_issue(
+        &self,
+        project_path: String,
+        session: svode_agents::identity::SessionKey,
+        reference: session::SessionSourceReference,
+        expected_participant: uuid::Uuid,
+    ) -> Result<web::WebSourceDescriptor, RuntimeError> {
+        web::issue_session_web(self, project_path, session, reference, expected_participant).await
+    }
+
+    async fn content_source_session_web_raw(
+        &self,
+        project_path: String,
+        capability_token: String,
+    ) -> Result<SourceDescriptor, RuntimeError> {
+        let project = fs::canonicalize(project_path).map_err(|_| RuntimeError::AddressDenied)?;
+        if !self.admits_session_source_project(&project) || self.session_source_owner().is_none() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.sources().issue_session_web_raw(
+            self.source_consumer(),
+            &project,
+            &capability_token,
+            self.source_epoch(),
+        )
     }
 
     async fn content_source_web_issue(

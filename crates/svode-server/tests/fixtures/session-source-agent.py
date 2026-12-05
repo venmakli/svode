@@ -24,7 +24,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         session = message["params"]["sessionId"]
         outside = cwd.parent / "outside"
-        text = "[Document](../outside/Report.pdf%23final.pdf) [Media](../outside/track.wav) [HTML](../outside/ready.html) [Missing](../outside/missing.pdf) [LFS](../outside/lfs.pdf)"
+        text = "[Document](../outside/Report.pdf%23final.pdf) [Media](../outside/track.wav) [HTML](../outside/ready.html) [Broad](index.html) [Child](child/index.html) [Hidden](../outside/.hidden/hidden.html) [App](app/public/index.html) [Link](../outside/alias.html) [TooLarge](../outside/large.html) [ConfigBoundary](" + (cwd.parent / "config-boundary-path.txt").read_text().strip() + ") [Missing](../outside/missing.pdf) [LFS](../outside/lfs.pdf)"
         update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
         update(session, {"sessionUpdate": "tool_call", "toolCallId": "source-location", "title": "Output", "kind": "edit", "status": "completed", "locations": [{"path": str(outside / "Report.pdf")}]})
         result = {"stopReason": "end_turn"}

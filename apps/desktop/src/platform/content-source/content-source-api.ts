@@ -37,6 +37,11 @@ export interface SessionSourceIntent {
   expectedParticipant?: string;
 }
 
+/** A turn row's exact source metadata, without issuing any byte capability. */
+export function sessionHtmlPreview(intent: SessionSourceIntent): Promise<boolean> {
+  return invokeSessionContent<boolean>({type:"session_content_html_preview", ...intent});
+}
+
 export async function issueSessionContentSource<T>(
   intent: SessionSourceIntent,
 ): Promise<T & ContentSourceHandle & { displayName: string }> {

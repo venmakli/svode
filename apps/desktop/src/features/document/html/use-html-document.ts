@@ -1,3 +1,4 @@
+import { getRootOpeningEpoch } from "@/features/space";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import * as m from "@/paraglide/messages.js";
@@ -17,6 +18,7 @@ import {
 } from "../model/types";
 import {
   HtmlDocumentError,
+  inspectSessionHtmlSource,
   revokeDocumentPage,
   serveDocumentPage,
   setDocumentPageTheme,
@@ -48,6 +50,9 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
   const theme = useEffectiveTheme();
   const themeRef = useRef(theme);
   const tokenRef = useRef<string | null>(null);
+  const sessionHtml =
+    stableTarget.kind === "local" ? stableTarget.sessionHtmlSource : undefined;
+  const refreshSession = useRef<(() => void) | null>(null);
   const generationRef = useRef(0);
   const [state, setState] = useState<HtmlDocumentState>({ phase: "serving" });
   const [requestKey, setRequestKey] = useState(0);
@@ -74,11 +79,30 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
     if (connectionLost) return;
     let cancelled = false;
     const generation = ++generationRef.current;
-    const current = () => !cancelled && generationRef.current === generation;
+    const owned = () => !cancelled && generationRef.current === generation;
+    const current = () =>
+      owned() &&
+      (!sessionHtml || getRootOpeningEpoch() === sessionHtml.openingEpoch);
     let inspectionRevision = 0;
     let issuedToken: string | null = null;
     let unlisten: (() => void) | null = null;
 
+    const terminalSession = () => {
+      if (!owned()) return;
+      if (issuedToken) revokeDocumentPage(issuedToken);
+      issuedToken = null;
+      refreshSession.current = null;
+      retire();
+      setState({
+        phase: "failed",
+        failure: { kind: "refused", reason: "source_inaccessible" },
+      });
+    };
+    const epochWatch = sessionHtml
+      ? window.setInterval(() => {
+          if (owned() && !current()) terminalSession();
+        }, 250)
+      : undefined;
     const fail = (error: unknown) => {
       if (!current()) return;
       setSource(null);
@@ -89,7 +113,9 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
     const inspect = async () => {
       const ticket = ++inspectionRevision;
       try {
-        const descriptor = await loadDocumentDescriptor(stableTarget);
+        const descriptor = sessionHtml
+          ? await inspectSessionHtmlSource(stableTarget, issuedToken ?? "")
+          : await loadDocumentDescriptor(stableTarget);
         if (current() && ticket === inspectionRevision) {
           setSource(descriptor);
           return true;
@@ -104,6 +130,10 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
 
     void (async () => {
       try {
+        if (!current()) {
+          if (sessionHtml) terminalSession();
+          return;
+        }
         const servedTheme = themeRef.current;
         const serving = await serveDocumentPage(stableTarget, servedTheme);
         if (!current()) {
@@ -125,6 +155,11 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
         const stop = await subscribeDocumentPageChanges(
           serving.capabilityToken,
           (invalid) => {
+            if (!owned()) return;
+            if (sessionHtml && (invalid || !current())) {
+              terminalSession();
+              return;
+            }
             if (!current()) return;
             if (invalid) {
               retire();
@@ -150,6 +185,22 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
         if (!current()) stop();
         else {
           unlisten = stop;
+          if (sessionHtml)
+            refreshSession.current = () => {
+              if (!current() || !issuedToken) return;
+              void inspect().then((inspected) => {
+                if (current() && inspected)
+                  setState((previous) =>
+                    previous.phase === "ready"
+                      ? { ...previous, revision: previous.revision + 1 }
+                      : {
+                          phase: "ready",
+                          viewportUrl: serving.viewportUrl,
+                          revision: 0,
+                        },
+                  );
+              }, fail);
+            };
           await inspect();
         }
       } catch (error) {
@@ -159,11 +210,13 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
 
     return () => {
       cancelled = true;
+      if (epochWatch !== undefined) window.clearInterval(epochWatch);
+      refreshSession.current = null;
       unlisten?.();
       if (tokenRef.current === issuedToken) tokenRef.current = null;
       if (issuedToken) revokeDocumentPage(issuedToken);
     };
-  }, [stableTarget, requestKey, connectionLost, retire]);
+  }, [stableTarget, requestKey, connectionLost, retire, sessionHtml]);
 
   const projectPath =
     stableTarget.kind === "local"
@@ -240,10 +293,14 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
   }, [theme]);
 
   const reload = useCallback(() => {
+    if (sessionHtml) {
+      refreshSession.current?.();
+      return;
+    }
     retire();
     setState({ phase: "serving" });
     setRequestKey((key) => key + 1);
-  }, [retire]);
+  }, [retire, sessionHtml]);
 
   const externalOpen = useMemo<ExternalOpenBinding>(
     () => ({

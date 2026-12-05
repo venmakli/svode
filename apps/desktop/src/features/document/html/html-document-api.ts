@@ -1,3 +1,4 @@
+import { inspectSessionWebViewport } from "@/platform/content-source/web-source-api";
 import {
   RemoteRuntimeActionError,
   RuntimeCapabilityUnavailableError,
@@ -20,7 +21,11 @@ import {
   type HtmlThemeDto,
 } from "@/platform/document/document-api";
 
-import type { DocumentTarget, LocalDocumentFile } from "../model/types";
+import type {
+  DocumentSourceDescriptor,
+  DocumentTarget,
+  LocalDocumentFile,
+} from "../model/types";
 
 export type HtmlTheme = HtmlThemeDto;
 export type HtmlDocumentServing = HtmlDocumentServingDto;
@@ -112,8 +117,25 @@ function htmlDocumentFailure(error: unknown): HtmlDocumentFailure {
   }
 }
 
+export function inspectSessionHtmlSource(
+  target: DocumentTarget,
+  viewportToken: string,
+): Promise<DocumentSourceDescriptor> {
+  if (target.kind !== "local" || !target.sessionHtmlSource)
+    throw new HtmlDocumentError({
+      kind: "refused",
+      reason: "source_inaccessible",
+    });
+  return inspectSessionWebViewport<DocumentSourceDescriptor>(
+    viewportToken,
+    target.sessionHtmlSource.intent.projectPath,
+  );
+}
+
 function servingSource(target: DocumentTarget): HtmlDocumentSourceDto {
   if (target.kind === "local") {
+    if (target.sessionHtmlSource)
+      return { kind: "session", ...target.sessionHtmlSource.intent };
     return target.skillHtmlSource
       ? { kind: "project", profile: "skill_html", ...target.skillHtmlSource }
       : { kind: "local", path: target.path };

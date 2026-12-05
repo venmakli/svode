@@ -2,16 +2,27 @@ import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useEffect, useMemo, useState } from "react";
 import { htmlDocumentApp } from "@/features/document";
 import { normalizeGitStatusPath, useGitStore } from "@/features/git";
-import { useSpace } from "@/features/space";
+import { getRootOpeningEpoch, useSpace } from "@/features/space";
+import { sessionHtmlPreview } from "@/platform/content-source/content-source-api";
+import {
+  observedAttachment,
+  requiresSessionSource,
+  type SessionFileOrigin,
+} from "./use-session-file";
 import { attachmentExists } from "../api/attachments";
-import { locateAttachment } from "../model/attachments";
+import { locateAttachment, type Attachment } from "../model/attachments";
 import type { ChangedFile, TurnChanges } from "../model/changed-files";
-import { webPreviewCandidates, webPreviewFiles } from "../model/web-previews";
+import {
+  WEB_PREVIEW_LIMIT,
+  webPreviewCandidates,
+  webPreviewFiles,
+} from "../model/web-previews";
 
 export interface WebPreview {
   file: ChangedFile;
   /** The file is gone: its card does nothing. */
   removed: boolean;
+  attachment?: Attachment;
 }
 
 interface Resolved {
@@ -35,7 +46,9 @@ export function useWebPreviews(changes: TurnChanges | null): WebPreview[] {
     (space) => space.id === activeRootId,
   )?.path;
   const known = useMemo(() => [...rootSpaces, ...spaces], [rootSpaces, spaces]);
-  const candidates = webPreviewCandidates(changes, known).filter((file) => !isRemoteCopyKey(file.path));
+  const candidates = webPreviewCandidates(changes, known).filter(
+    (file) => !isRemoteCopyKey(file.path),
+  );
   const key = candidates.map((file) => file.path).join("\n");
 
   // The Git state of each candidate in the project; "" outside or clean.
@@ -101,4 +114,77 @@ export function useWebPreviews(changes: TurnChanges | null): WebPreview[] {
       removed: resolved.removed.has(file.path),
     }),
   );
+}
+
+/** Session rows must not inspect an active artifact path. The source host
+ * classifies only exactly observed HTML; no viewport or raw bytes are issued
+ * until the user opens a card. */
+export function useSessionWebPreviews(
+  changes: TurnChanges | null,
+  origin: SessionFileOrigin | null,
+): WebPreview[] {
+  const candidates = origin
+    ? (changes?.files ?? [])
+        .filter(
+          (file) =>
+            file.change !== "deleted" &&
+            /\.html?$/iu.test(file.name) &&
+            file.fileObservation &&
+            requiresSessionSource(origin, file.path),
+        )
+        .map((file) => ({
+          file,
+          attachment: observedAttachment(
+            origin,
+            file.fileObservation!.itemId,
+            { kind: "tool_location", path: file.fileObservation!.path },
+            file.path,
+            file.name,
+          ),
+        }))
+    : [];
+  const key = JSON.stringify(
+    candidates.map((candidate) => [
+      candidate.file.path,
+      candidate.file.change,
+      candidate.attachment.sessionFile,
+      candidate.attachment.openingEpoch,
+    ]),
+  );
+  const [resolved, setResolved] = useState<{
+    key: string;
+    paths: string[];
+  } | null>(null);
+  useEffect(() => {
+    if (!origin || key === "[]") return;
+    let disposed = false;
+    void (async () => {
+      const paths: string[] = [];
+      for (const candidate of candidates) {
+        if (
+          disposed ||
+          getRootOpeningEpoch() !== origin.openingEpoch ||
+          paths.length >= WEB_PREVIEW_LIMIT
+        )
+          break;
+        if (
+          await sessionHtmlPreview(candidate.attachment.sessionFile!).catch(
+            () => false,
+          )
+        )
+          paths.push(candidate.file.path);
+      }
+      if (!disposed && getRootOpeningEpoch() === origin.openingEpoch)
+        setResolved({ key, paths });
+    })();
+    return () => {
+      disposed = true;
+    };
+    // The exact observation/participant/lease/opening signature owns this read.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  if (resolved?.key !== key) return [];
+  return candidates
+    .filter((candidate) => resolved.paths.includes(candidate.file.path))
+    .map((candidate) => ({ ...candidate, removed: false }));
 }

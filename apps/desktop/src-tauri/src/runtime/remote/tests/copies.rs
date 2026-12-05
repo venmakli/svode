@@ -44,6 +44,7 @@ struct ServedCopy {
     web_supported: AtomicBool,
     web_invalidated_at_issue: AtomicBool,
     web_streams: std::sync::atomic::AtomicUsize,
+    session_raw_issued: AtomicU64,
     gate_playback_range: AtomicBool,
     export_playback: AtomicBool,
     playback_ranges: std::sync::atomic::AtomicUsize,
@@ -86,6 +87,7 @@ impl ServedCopy {
             web_supported: AtomicBool::new(false),
             web_invalidated_at_issue: AtomicBool::new(false),
             web_streams: std::sync::atomic::AtomicUsize::new(0),
+            session_raw_issued: AtomicU64::new(0),
             gate_playback_range: AtomicBool::new(false),
             export_playback: AtomicBool::new(false),
             playback_ranges: std::sync::atomic::AtomicUsize::new(0),
@@ -177,7 +179,10 @@ impl ServedCopy {
                 assert_eq!(request["address"]["project"], json!(self.address));
                 assert_eq!(request["capability"], "content_source");
                 if request["query"]["kind"] == "web_resource" {
-                    assert_eq!(request["query"]["object"], "web-token");
+                    assert!(matches!(
+                        request["query"]["object"].as_str(),
+                        Some("web-token" | "session-web-token")
+                    ));
                     let bytes = match request["query"]["ticket"].as_str() {
                         Some("entry") => b"HOST WEB".as_slice(),
                         Some("css") => b"body{}".as_slice(),
@@ -212,6 +217,34 @@ impl ServedCopy {
                         "complete"
                     };
                     assert!(send(&mut channel,json!({"type":"stream_end","stream_id":stream,"offset":bytes.len(),"reason":reason})).await);
+                    continue;
+                }
+                if request["query"]["kind"] == "bytes" {
+                    assert!(
+                        request["query"]["object"]
+                            .as_str()
+                            .is_some_and(|token| token.len() == 64
+                                && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    );
+                    let bytes = b"<p>Original HTML</p>";
+                    let stream = next_stream;
+                    next_stream += 2;
+                    assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"stream","stream_id":stream,"length":bytes.len()}})).await);
+                    let credit = read_frame(&mut channel).await.unwrap().unwrap();
+                    assert!(
+                        matches!(credit,Frame::Json(ref event) if event["type"]=="stream_credit"&&event["consumed"]==0)
+                    );
+                    write_frame(
+                        &mut channel,
+                        &Frame::Binary {
+                            stream_id: stream,
+                            offset: 0,
+                            payload: bytes.to_vec(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert!(send(&mut channel,json!({"type":"stream_end","stream_id":stream,"offset":bytes.len(),"reason":"complete"})).await);
                     continue;
                 }
                 assert_eq!(request["query"]["kind"], "byte_range");
@@ -436,8 +469,10 @@ impl ServedCopy {
                 assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"capability_unavailable"}}})).await);
                 continue;
             }
-            if operation == "content_source_web_issue"
-                && !self.web_supported.load(Ordering::Relaxed)
+            if matches!(
+                operation.as_str(),
+                Some("content_source_web_issue" | "content_source_session_web_issue")
+            ) && !self.web_supported.load(Ordering::Relaxed)
             {
                 assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"capability_unavailable"}}})).await);
                 continue;
@@ -801,6 +836,22 @@ impl ServedCopy {
                     assert_eq!(params["targetPath"], "../.assets/cover.png");
                     json!({"capabilityToken":"test-content-token","sizeBytes":4,"mimeType":"image/png","sourceSpaceRelative":".","sourcePath":".assets/cover.png"})
                 }
+                "content_source_session_web_issue" => {
+                    assert_eq!(params["session"]["sessionId"], "same");
+                    assert_eq!(
+                        params["expectedParticipant"],
+                        json!(*self.participant.lock().unwrap())
+                    );
+                    assert_eq!(
+                        params["reference"]["item"]["selector"]["path"],
+                        "/outside/report.html"
+                    );
+                    json!({"capabilityToken":"session-web-token","entry":"report.html","sizeBytes":20,"modifiedAt":null})
+                }
+                "content_source_session_web_raw" => {
+                    assert_eq!(params["capabilityToken"], "session-web-token");
+                    json!({"capabilityToken":format!("{:064x}",self.session_raw_issued.fetch_add(1,Ordering::Relaxed)+1),"sizeBytes":20,"mimeType":"application/octet-stream","family":"document","format":"html","generation":"g","encoding":"utf-8","displayName":"report.html"})
+                }
                 "content_source_web_issue" => {
                     assert_eq!(params["spaceId"], "same/child:space");
                     assert_eq!(params["targetPath"], "dash");
@@ -809,7 +860,10 @@ impl ServedCopy {
                     json!({"capabilityToken":"web-token","entry":"nested/index.html","sizeBytes":null,"modifiedAt":null})
                 }
                 "content_source_web_resource" => {
-                    assert_eq!(params["capabilityToken"], "web-token");
+                    assert!(matches!(
+                        params["capabilityToken"].as_str(),
+                        Some("web-token" | "session-web-token")
+                    ));
                     let (ticket, length, mime) = match params["relative"].as_str() {
                         Some("") => ("entry", 8, "text/html; charset=utf-8"),
                         Some("styles/main.css") => ("css", 6, "text/css; charset=utf-8"),
@@ -820,10 +874,20 @@ impl ServedCopy {
                     json!({"ticket":if params["head"]==true{Value::Null}else{json!(ticket)},"length":length,"mime":mime})
                 }
                 "content_source_validate" | "content_source_revoke" => {
-                    assert!(matches!(
-                        params["capabilityToken"].as_str(),
-                        Some("test-content-token" | "playback-token" | "web-token")
-                    ));
+                    assert!(
+                        matches!(
+                            params["capabilityToken"].as_str(),
+                            Some(
+                                "test-content-token"
+                                    | "playback-token"
+                                    | "web-token"
+                                    | "session-web-token"
+                            )
+                        ) || params["capabilityToken"]
+                            .as_str()
+                            .is_some_and(|token| token.len() == 64
+                                && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    );
                     if operation == "content_source_validate"
                         && self.gate_content_validate.load(Ordering::Relaxed)
                     {
@@ -3390,4 +3454,65 @@ async fn session_file_binding_never_downgrades_to_active_artifact_or_another_cop
             .is_err()
     );
     assert!(left_route.validate_session_content(token).await.is_err());
+}
+
+#[tokio::test]
+async fn session_html_raw_export_is_bound_to_exact_web_revision_and_copy() {
+    let fixture = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(&fixture.path().join("left"), "left", "left");
+    let right = ServedCopy::new(&fixture.path().join("right"), "right", "right");
+    for copy in [&left, &right] {
+        copy.agent_caps.store(true, Ordering::Relaxed);
+        copy.collection_caps.store(true, Ordering::Relaxed);
+    }
+    left.web_supported.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let a = routes.prepare_copy(left.address.clone(), left.connector());
+    let b = routes.prepare_copy(right.address.clone(), right.connector());
+    let ar = routes.project_copy(&a).unwrap();
+    let br = routes.project_copy(&b).unwrap();
+    ar.config().await.unwrap();
+    br.config().await.unwrap();
+    let issue = |copy: &ServedCopy, project: &str| {
+        let participant = copy.participant.lock().unwrap().clone();
+        json!({"projectPath":project,"expectedParticipant":participant,"session":{"agent":"fixture","namespace":"acp","sessionId":related_key(&copy.address,&format!("runtime-session:{participant}"),"same")},
+             "reference":{"kind":"activity","item":{"itemId":"item","selector":{"kind":"tool_location","path":related_key(&copy.address,"session-file","/outside/report.html")}}}})
+    };
+    assert!(
+        br.call("content_source_session_web_issue", issue(&right, &b), None)
+            .await
+            .is_err()
+    );
+    let web = ar
+        .call("content_source_session_web_issue", issue(&left, &a), None)
+        .await
+        .unwrap();
+    let parent = web["capabilityToken"].as_str().unwrap();
+    assert!(br.session_web_raw(parent).await.is_err());
+    let raw = ar.session_web_raw(parent).await.unwrap();
+    let token = raw["capabilityToken"].as_str().unwrap();
+    assert!(ar.read_content(token, true, None).await.is_err());
+    assert!(br.read_session_content(token, true, None).await.is_err());
+    let (_, _, bytes) = ar.read_session_content(token, false, None).await.unwrap();
+    assert_eq!(bytes, b"<p>Original HTML</p>");
+    let extent = ar.session_export_extent(token).await.unwrap();
+    let mut output = Vec::new();
+    ar.write_session_export(token, extent, &mut output)
+        .await
+        .unwrap();
+    assert_eq!(output, bytes);
+    ar.publish_session_export(token, || Ok(())).unwrap();
+    let client = ar.session_web_client(parent).unwrap();
+    assert!(ar.receive_web_signal(parent, &client, false));
+    assert!(ar.session_export_extent(token).await.is_err());
+    assert!(
+        ar.publish_session_export::<()>(token, || panic!("stale revision cannot publish"))
+            .is_err()
+    );
+    let raw2 = ar.session_web_raw(parent).await.unwrap();
+    let token2 = raw2["capabilityToken"].as_str().unwrap();
+    assert_ne!(token, token2);
+    ar.release_content_token(parent);
+    assert!(ar.session_export_extent(token2).await.is_err());
+    assert!(ar.session_web_raw(parent).await.is_err());
 }

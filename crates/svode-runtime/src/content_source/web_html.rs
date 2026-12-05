@@ -305,6 +305,7 @@ pub(crate) fn observe_outside(
     root: PathBuf,
     entry: PathBuf,
     single_file: bool,
+    accepts: impl Fn(&Path) -> bool + Send + 'static,
     on_change: impl Fn(Option<Instant>) + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
     let (changes, received) = mpsc::channel::<Option<Instant>>();
@@ -318,6 +319,7 @@ pub(crate) fn observe_outside(
         let removed_directory = matches!(event.kind, EventKind::Remove(RemoveKind::Folder));
         let resource_changed = event.paths.iter().any(|path| {
             is_document_change(&watched_root, &entry, single_file, path, removed_directory)
+                && accepts(path)
         });
         // The watched root can itself disappear. Its ordinary directory
         // metadata is not a web resource, but the owner must re-prove it.
@@ -897,6 +899,7 @@ mod tests {
             root.clone(),
             root.join("index.html"),
             false,
+            |_| true,
             move |resource_changed| {
                 if resource_changed.is_some() {
                     let _ = changed.send(());

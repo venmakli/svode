@@ -1,3 +1,4 @@
+import type { SessionSourceIntent } from "@/platform/content-source/content-source-api";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import type { ExternalOpenTarget } from "@/features/external-open";
@@ -42,6 +43,7 @@ export interface LocalDocumentFile {
    */
   sourceScope?: { projectPath: string; spacePath: string };
   sessionSourceKey?: string;
+  sessionHtmlSource?: { intent: SessionSourceIntent; openingEpoch: number };
   skillHtmlSource?: {
     projectPath: string;
     spaceId: string | null;

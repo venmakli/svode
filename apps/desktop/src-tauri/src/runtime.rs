@@ -559,6 +559,9 @@ pub(crate) async fn runtime_request(
                     "content_source_web_issue"
                         | "content_source_web_resource"
                         | "content_source_session_issue"
+                        | "content_source_session_web_issue"
+                        | "content_source_session_web_raw"
+                        | "content_source_session_html_preview"
                 )
             {
                 return Err(RuntimeError::CapabilityUnavailable);

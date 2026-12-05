@@ -11,12 +11,12 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 impl RemoteProject {
     fn export_binding(&self, token: &str, session: bool) -> Result<ContentBinding, RuntimeError> {
-        self.content_sources
-            .lock()
-            .unwrap()
+        let sources = self.content_sources.lock().unwrap();
+        sources
             .get(token)
             .filter(|binding| {
                 !binding.web
+                    && Self::content_binding_current(&sources, binding)
                     && binding.session == session
                     && !*binding.retired.borrow()
                     && !binding.client.is_closed()
@@ -204,6 +204,7 @@ impl RemoteProject {
         self.can_connect()?;
         let binding = sources.get(token).ok_or(RuntimeError::AddressDenied)?;
         if binding.web
+            || !Self::content_binding_current(&sources, binding)
             || binding.session != session
             || *binding.retired.borrow()
             || binding.client.is_closed()

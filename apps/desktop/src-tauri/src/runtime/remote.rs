@@ -491,6 +491,7 @@ struct ContentBinding {
     playback: bool,
     web: bool,
     session: bool,
+    web_parent: Option<(String, u64)>,
     revision: watch::Sender<u64>,
     retired: watch::Sender<bool>,
 }
@@ -592,9 +593,30 @@ impl RemoteProject {
     }
 
     pub(crate) fn release_content_token(&self, token: &str) {
-        let binding = self.content_sources.lock().unwrap().remove(token);
-        if let Some(binding) = binding {
-            self.revoke_released_content(token.to_owned(), binding);
+        let retired = {
+            let mut sources = self.content_sources.lock().unwrap();
+            let mut retired = Vec::new();
+            if let Some(binding) = sources.remove(token) {
+                let children: Vec<_> = sources
+                    .iter()
+                    .filter(|(_, item)| {
+                        item.web_parent
+                            .as_ref()
+                            .is_some_and(|(parent, _)| parent == token)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                retired.push((token.to_owned(), binding));
+                for child in children {
+                    if let Some(binding) = sources.remove(&child) {
+                        retired.push((child, binding));
+                    }
+                }
+            }
+            retired
+        };
+        for (token, binding) in retired {
+            self.revoke_released_content(token, binding);
         }
     }
 
@@ -613,19 +635,114 @@ impl RemoteProject {
         });
     }
 
+    fn content_binding_current(
+        bindings: &HashMap<String, ContentBinding>,
+        binding: &ContentBinding,
+    ) -> bool {
+        !*binding.retired.borrow()
+            && binding
+                .web_parent
+                .as_ref()
+                .is_none_or(|(parent, revision)| {
+                    bindings.get(parent).is_some_and(|web| {
+                        web.web
+                            && web.session
+                            && !*web.retired.borrow()
+                            && Arc::ptr_eq(&web.client, &binding.client)
+                            && *web.revision.borrow() == *revision
+                    })
+                })
+    }
+
+    /// The raw descriptor is requested only on the channel that issued the
+    /// session web root, and inherits its exact revision and retirement.
+    pub(super) fn session_web_client(
+        &self,
+        token: &str,
+    ) -> Result<Arc<ChannelClient>, RuntimeError> {
+        self.content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|binding| binding.web && binding.session && !*binding.retired.borrow())
+            .map(|binding| binding.client.clone())
+            .ok_or(RuntimeError::AddressDenied)
+    }
+
+    pub(super) async fn session_web_raw(
+        &self,
+        token: &str,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let web = self
+            .content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|binding| binding.web && binding.session)
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        self.ensure_content_binding_current(token, &web.client)
+            .await?;
+        let revision = *web.revision.borrow();
+        let value = web
+            .client
+            .call(
+                self.project_target(),
+                "content_source_session_web_raw",
+                serde_json::Map::from_iter([("capabilityToken".into(), json!(token))]),
+            )
+            .await
+            .map_err(channel_error)?;
+        let raw = value["capabilityToken"]
+            .as_str()
+            .filter(|raw| raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or(RuntimeError::AddressDenied)?
+            .to_owned();
+        let verified = value["format"] == "html"
+            && value["sourcePath"].is_null()
+            && value["sourceSpaceRelative"].is_null()
+            && value["displayName"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty() && !name.contains(['/', '\\']))
+            && value["sizeBytes"].as_u64().is_some();
+        let binding = ContentBinding {
+            client: web.client.clone(),
+            length: value["sizeBytes"].as_u64().unwrap_or_default(),
+            mime: "application/octet-stream".into(),
+            playback: false,
+            web: false,
+            session: true,
+            web_parent: Some((token.to_owned(), revision)),
+            revision: watch::channel(0).0,
+            retired: watch::channel(false).0,
+        };
+        let result = self
+            .ensure_content_binding_current(token, &web.client)
+            .await;
+        let mut sources = self.content_sources.lock().unwrap();
+        if result.is_err()
+            || !verified
+            || !Self::content_binding_current(&sources, &binding)
+            || sources.contains_key(&raw)
+        {
+            drop(sources);
+            self.revoke_released_content(raw, binding);
+            return Err(RuntimeError::AddressDenied);
+        }
+        sources.insert(raw, binding);
+        Ok(value)
+    }
+
     async fn ensure_content_binding_current(
         &self,
         token: &str,
         client: &Arc<ChannelClient>,
     ) -> Result<(), RuntimeError> {
         self.require_client(&*self.state.lock().await, client)?;
-        if !self
-            .content_sources
-            .lock()
-            .unwrap()
-            .get(token)
-            .is_some_and(|binding| Arc::ptr_eq(&binding.client, client))
-        {
+        let sources = self.content_sources.lock().unwrap();
+        if !sources.get(token).is_some_and(|binding| {
+            Arc::ptr_eq(&binding.client, client) && Self::content_binding_current(&sources, binding)
+        }) {
             return Err(RuntimeError::AddressDenied);
         }
         Ok(())
@@ -872,6 +989,21 @@ impl RemoteProject {
             return false;
         };
         binding.revision.send_modify(|revision| *revision += 1);
+        let children: Vec<_> = sources
+            .iter()
+            .filter(|(_, item)| {
+                item.web_parent
+                    .as_ref()
+                    .is_some_and(|(parent, _)| parent == token)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for child in children {
+            if let Some(binding) = sources.remove(&child) {
+                self.revoke_released_content(child, binding);
+            }
+        }
+
         if invalid {
             if let Some(binding) = sources.remove(token) {
                 self.revoke_released_content(token.to_owned(), binding);
@@ -880,19 +1012,16 @@ impl RemoteProject {
         true
     }
     pub(crate) fn release_web_content(&self) {
-        let retired = {
-            let mut all = self.content_sources.lock().unwrap();
-            let ids = all
-                .iter()
-                .filter(|(_, b)| b.web)
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
-            ids.into_iter()
-                .filter_map(|id| all.remove(&id).map(|b| (id, b)))
-                .collect::<Vec<_>>()
-        };
-        for (token, binding) in retired {
-            self.revoke_released_content(token, binding);
+        let ids = self
+            .content_sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, binding)| binding.web)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.release_content_token(&id);
         }
     }
 

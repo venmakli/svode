@@ -99,7 +99,7 @@ export function DocumentSurface({
   );
   const chrome = { changes, onClose, onOpenFullPage, renderMainHeader };
   const title = documentDisplayName(target.path);
-  return documentFormatFromPath(target.path) === "html" ? (
+  return (target.kind === "local" && target.sessionHtmlSource) || documentFormatFromPath(target.path) === "html" ? (
     <HtmlDocumentSurface
       key={documentTargetKey(target)}
       target={target}

@@ -49,6 +49,7 @@ pub(crate) struct SourceOwner {
     project: Option<PathBuf>,
     route: Option<Arc<RemoteProject>>,
     host: Option<Arc<svode_runtime::identity::RuntimeHost>>,
+    session: Option<crate::runtime::remote::session_content::SessionSourceRoute>,
 }
 
 impl SourceOwner {
@@ -68,6 +69,7 @@ impl SourceOwner {
             project,
             route: None,
             host,
+            session: None,
         }
     }
     pub(crate) fn remote(
@@ -85,9 +87,37 @@ impl SourceOwner {
             project: None,
             host: None,
             route: Some(route),
+            session: None,
         }
     }
+    pub(crate) fn session(
+        app: &AppHandle,
+        window: &str,
+        consumer: &str,
+        epoch: u64,
+        source: crate::runtime::remote::session_content::SessionSourceRoute,
+    ) -> Self {
+        Self {
+            app: app.clone(),
+            window: window.into(),
+            consumer: consumer.into(),
+            epoch,
+            project: source.web_embedded().map(|(project, _)| project.to_owned()),
+            route: source.web_remote(),
+            host: None,
+            session: Some(source),
+        }
+    }
+    fn source_consumer(&self) -> &str {
+        self.session
+            .as_ref()
+            .and_then(|source| source.web_embedded().map(|(_, consumer)| consumer))
+            .unwrap_or(&self.consumer)
+    }
     fn current(&self) -> bool {
+        if let Some(source) = &self.session {
+            return source.current(&self.app).is_ok();
+        }
         if self.app.state::<ContentSourceState>().epoch(&self.consumer) != self.epoch {
             return false;
         }
@@ -148,7 +178,7 @@ impl Endpoint {
                     route.validate_web_content(token).await?;
                 } else {
                     owner.app.state::<ContentSourceState>().validate_web(
-                        &owner.consumer,
+                        owner.source_consumer(),
                         owner.project.as_deref(),
                         token,
                     )?;
@@ -176,7 +206,7 @@ impl Endpoint {
                     return route.web_lifetime(token);
                 }
                 owner.app.state::<ContentSourceState>().web_lifetime(
-                    &owner.consumer,
+                    owner.source_consumer(),
                     owner.project.as_deref(),
                     token,
                 )?
@@ -195,6 +225,10 @@ impl Endpoint {
     fn revoke(&self, token: &str) {
         match self {
             Self::Window(owner) => {
+                if let Some(source) = &owner.session {
+                    source.release_web(&owner.app, token);
+                    return;
+                }
                 if let Some(route) = &owner.route {
                     route.release_content_token(token);
                 } else {
@@ -249,6 +283,7 @@ impl Endpoint {
                 let sources = owner.app.state::<ContentSourceState>();
                 self.embedded_resource(
                     &sources,
+                    owner.source_consumer(),
                     owner.project.as_deref(),
                     token,
                     relative,
@@ -264,6 +299,7 @@ impl Endpoint {
             } => {
                 self.embedded_resource(
                     sources,
+                    self.consumer(),
                     project.as_deref(),
                     token,
                     relative,
@@ -278,6 +314,7 @@ impl Endpoint {
     async fn embedded_resource(
         &self,
         sources: &ContentSourceState,
+        consumer: &str,
         project: Option<&Path>,
         token: &str,
         relative: &str,
@@ -293,13 +330,13 @@ impl Endpoint {
             return Err(RuntimeError::AddressDenied);
         }
         let facts = sources
-            .prepare_web_resource(self.consumer(), project, token, relative, theme, head)
+            .prepare_web_resource(consumer, project, token, relative, theme, head)
             .await?;
         let body = if head {
             None
         } else {
             let resource = sources.open_web_resource(
-                self.consumer(),
+                consumer,
                 project,
                 token,
                 facts.ticket.as_deref().ok_or(RuntimeError::AddressDenied)?,
@@ -395,7 +432,9 @@ impl AppSourceState {
             endpoint.revoke(&token);
             return Err(RuntimeError::AddressDenied);
         }
-        let lifetime = endpoint.lifetime(&token)?;
+        let lifetime = endpoint
+            .lifetime(&token)
+            .inspect_err(|_| endpoint.revoke(&token))?;
         let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await {
             Ok(listener) => listener,
             Err(_) => {
@@ -443,9 +482,29 @@ impl AppSourceState {
                 lifetime,
             )
             .await;
+            let retained = weak.upgrade().is_some_and(|servers| {
+                let mut servers = servers.lock().unwrap();
+                if servers
+                    .get(&served_token)
+                    .is_some_and(|s| Arc::ptr_eq(&s.endpoint, &endpoint))
+                {
+                    servers.remove(&served_token);
+                    true
+                } else {
+                    false
+                }
+            });
             endpoint.revoke(&served_token);
-            if let Some(servers) = weak.upgrade() {
-                servers.lock().unwrap().remove(&served_token);
+            if retained
+                && let Endpoint::Window(owner) = endpoint.as_ref()
+                && owner.session.is_some()
+            {
+                use tauri::Emitter;
+                let _ = owner.app.emit_to(
+                    &owner.consumer,
+                    super::WEB_SOURCE_CHANGED_EVENT,
+                    serde_json::json!({"capabilityToken":served_token,"invalid":true}),
+                );
             }
         });
         Ok(WebViewport {
@@ -455,6 +514,62 @@ impl AppSourceState {
             modified_at: descriptor.modified_at,
         })
     }
+    /// Source view/export only for this exact isolated session opening.
+    pub(crate) async fn inspect_session_raw(
+        &self,
+        consumer: &str,
+        token: &str,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let endpoint = self
+            .servers
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|s| s.endpoint.consumer() == consumer && !*s.shutdown.borrow())
+            .map(|s| s.endpoint.clone())
+            .ok_or(RuntimeError::AddressDenied)?;
+        #[cfg(not(test))]
+        let Endpoint::Window(owner) = endpoint.as_ref();
+        #[cfg(test)]
+        let Endpoint::Window(owner) = endpoint.as_ref() else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        let source = owner.session.as_ref().ok_or(RuntimeError::AddressDenied)?;
+        let value = source.issue_web_raw(&owner.app, token).await?;
+        let raw = value["capabilityToken"]
+            .as_str()
+            .ok_or(RuntimeError::AddressDenied)?;
+        let routes = owner.app.state::<RemoteRoutes>();
+        let binding = routes
+            .session_content
+            .get(consumer, raw)?
+            .ok_or(RuntimeError::AddressDenied)?;
+        if let Err(error) = binding.validate(&owner.app).await {
+            routes
+                .session_content
+                .release_token(&owner.app, consumer, raw);
+            return Err(error);
+        }
+        if !self
+            .servers
+            .lock()
+            .unwrap()
+            .get(token)
+            .is_some_and(|s| Arc::ptr_eq(&s.endpoint, &endpoint) && !*s.shutdown.borrow())
+            || !endpoint.current()
+        {
+            if let Some(raw) = value["capabilityToken"].as_str() {
+                owner
+                    .app
+                    .state::<RemoteRoutes>()
+                    .session_content
+                    .release_token(&owner.app, consumer, raw);
+            }
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(value)
+    }
+
     pub(crate) async fn validate(&self, consumer: &str, token: &str) -> Result<(), RuntimeError> {
         let endpoint = self
             .servers

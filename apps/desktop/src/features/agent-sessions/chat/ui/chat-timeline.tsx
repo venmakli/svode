@@ -196,10 +196,8 @@ function TurnView({
       <TurnGallery key={`gallery:${turn.id}`} session={session} turn={turn} />
     ) : null;
   const changes = turnChanges(turn);
-  const origin = useSessionFileOrigin(session);
-  const nativePreviews = changes && { ...changes, files: changes.files.filter(file => !requiresSessionSource(origin, file.path)) };
-  const webPreviewsRow = nativePreviews && nativePreviews.files.length > 0 ? (
-    <TurnWebPreviews key={`web-previews:${turn.id}`} changes={nativePreviews} />
+  const webPreviewsRow = changes && changes.files.length > 0 ? (
+    <TurnWebPreviews key={`web-previews:${turn.id}`} changes={changes} session={session} />
   ) : null;
   const changesRow = changes ? (
     <MessageScrollerItem key={changedFilesKey(turn)}>

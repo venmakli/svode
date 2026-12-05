@@ -87,6 +87,10 @@ enum Admission {
     Local {
         path: PathBuf,
     },
+    Session {
+        proof: Box<super::session::SessionSourceProof>,
+        scope: SessionWebScope,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +119,7 @@ struct WebSource {
     root_identity: same_file::Handle,
     entry: PathBuf,
     entry_relative: String,
+    session_version: Mutex<Option<SessionEntryVersion>>,
     profile: Profile,
     admission: Admission,
     admitted_at: OnceLock<Instant>,
@@ -282,6 +287,161 @@ fn resolve_document(
     })
 }
 
+/// The actual registered boundary of an admitted session file. Custody
+/// and a file in another registered copy are deliberately single-file.
+#[derive(Clone, PartialEq, Eq)]
+struct SessionWebScope {
+    registered: Option<PathBuf>,
+    space: Option<PathBuf>,
+    space_id: Option<String>,
+    single_file: bool,
+}
+
+fn resolve_session_document(
+    proof: &super::session::SessionSourceProof,
+) -> Result<(super::web_html::ResolvedHtmlDocument, SessionWebScope), RuntimeError> {
+    let candidate = proof.original_candidate()?;
+    let entry = proof.resolve()?;
+    let registered = proof.registered_project(&entry)?;
+    let mut wide = device_wide_roots();
+    wide.push(proof.project().to_owned());
+    // Check the literal candidate's final component before canonicalization.
+    let local = resolve_html_document(
+        &HtmlDocumentInput::Local {
+            path: candidate.to_string_lossy().into_owned(),
+        },
+        &wide,
+    )
+    .map_err(document_error)?;
+    if local.entry != entry {
+        return Err(source_changed_error());
+    }
+    let mut space = None;
+    let mut space_id = None;
+    let doc = if registered.as_deref() == Some(proof.project()) && !proof.is_custody() {
+        let relative = entry.strip_prefix(proof.project()).map_err(|_| denied())?;
+        let config = svode_core::space_config::read(proof.project()).map_err(|_| denied())?;
+        let first = relative.components().next().ok_or_else(denied)?.as_os_str();
+        let child = config
+            .spaces
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|child| first == std::ffi::OsStr::new(&child.path));
+        let owner = resolve_registered_owner(proof.project(), child.map(|child| child.id.as_str()))
+            .map_err(|_| denied())?;
+        let relative = path_to_repo_path(
+            entry
+                .strip_prefix(&owner.space_path)
+                .map_err(|_| denied())?,
+            RootMode::Reject,
+        )
+        .map_err(|_| denied())?;
+        let doc = resolve_html_document(
+            &HtmlDocumentInput::Space {
+                project_path: proof.project().to_string_lossy().into_owned(),
+                space_id: owner.space_id.clone(),
+                target_path: relative,
+            },
+            &wide,
+        )
+        .map_err(document_error)?;
+        if doc.entry != entry {
+            return Err(source_changed_error());
+        }
+        space = Some(owner.space_path);
+        space_id = owner.space_id;
+        doc
+    } else {
+        local
+    };
+    // The same raw Document policy rejects unavailable LFS content.
+    super::inspect_local_document_source(&entry).map_err(document_error)?;
+    let single_file = doc.single_file
+        || proof.is_custody()
+        || (registered.is_some() && registered.as_deref() != Some(proof.project()));
+    Ok((
+        doc,
+        SessionWebScope {
+            registered,
+            space,
+            space_id,
+            single_file,
+        },
+    ))
+}
+
+/// A turn's preview row is metadata only, not a resource capability. Its
+/// candidate must be a real supported, observable non-App HTML entry.
+pub(super) fn session_preview_eligible(
+    proof: &super::session::SessionSourceProof,
+) -> Result<bool, RuntimeError> {
+    let (document, scope) = resolve_session_document(proof)?;
+    if scope
+        .registered
+        .as_deref()
+        .is_some_and(|project| project != proof.project())
+    {
+        return Ok(false);
+    }
+    if let Some(space) = &scope.space {
+        let relative = document.entry.strip_prefix(space).map_err(|_| denied())?;
+        if relative.parent().is_some_and(has_hidden_component) {
+            return Ok(false);
+        }
+        let relative = path_to_repo_path(relative, RootMode::Reject).map_err(|_| denied())?;
+        return Ok(
+            html_app_directory(proof.project(), scope.space_id.as_deref(), &relative)?.is_none(),
+        );
+    }
+    Ok(!document.entry.parent().is_some_and(has_hidden_component))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SessionEntryVersion {
+    identity: Arc<same_file::Handle>,
+    generation: String,
+}
+fn session_entry_version(path: &Path) -> Result<SessionEntryVersion, RuntimeError> {
+    let identity = same_file::Handle::from_path(path).map_err(|_| missing())?;
+    let inspected = super::inspect_local_document_source(path).map_err(document_error)?;
+    if same_file::Handle::from_path(path).ok().as_ref() != Some(&identity) {
+        return Err(source_changed_error());
+    }
+    Ok(SessionEntryVersion {
+        identity: Arc::new(identity),
+        generation: inspected.descriptor.generation,
+    })
+}
+
+/// Raw source view/export borrows an already admitted web root and its exact
+/// revision. A revoked or revised viewport cannot renew an independent grant.
+#[derive(Clone)]
+pub(super) struct WebRawAdmission {
+    source: Arc<WebSource>,
+    revision: u64,
+    version: SessionEntryVersion,
+}
+impl WebRawAdmission {
+    pub(super) fn generation_matches(&self, generation: &str, path: &Path) -> bool {
+        self.version.generation == generation
+            && same_file::Handle::from_path(path).ok().as_ref()
+                == Some(self.version.identity.as_ref())
+            && self.source.validate_scope().is_ok()
+            && self.valid()
+    }
+    pub(super) fn valid(&self) -> bool {
+        self.source.live().is_ok()
+            && same_file::Handle::from_path(&self.source.root)
+                .ok()
+                .as_ref()
+                == Some(&self.source.root_identity)
+            && *self.source.revision.borrow() == self.revision
+            && self.source.session_version.lock().unwrap().as_ref() == Some(&self.version)
+            && *self.source.revision.borrow() == self.revision
+    }
+}
+
 impl WebSources {
     fn issue(
         &self,
@@ -304,6 +464,11 @@ impl WebSources {
         };
         let id = token();
         let outside = resolved.outside;
+        let session_version = if matches!(&resolved.admission, Admission::Session { .. }) {
+            Some(session_entry_version(&resolved.entry)?)
+        } else {
+            None
+        };
         let source = Arc::new(WebSource {
             consumer: consumer.into(),
             project,
@@ -311,6 +476,7 @@ impl WebSources {
             root: resolved.root,
             entry: resolved.entry,
             entry_relative: entry_relative.clone(),
+            session_version: Mutex::new(session_version),
             profile: resolved.profile,
             admission: resolved.admission,
             admitted_at: OnceLock::new(),
@@ -325,6 +491,7 @@ impl WebSources {
         source.validate_scope()?;
         if outside {
             let weak = Arc::downgrade(&source);
+            let filter = weak.clone();
             let notify_id = id.clone();
             let Profile::Document { single_file } = source.profile else {
                 unreachable!()
@@ -333,6 +500,13 @@ impl WebSources {
                 source.root.clone(),
                 source.entry.clone(),
                 single_file,
+                move |path| {
+                    filter.upgrade().is_some_and(|source| {
+                        source.session_resource_allowed(
+                            &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+                        )
+                    })
+                },
                 move |resource_received_at| {
                     if let Some(source) = weak.upgrade() {
                         let invalid = source.validate_scope().is_err();
@@ -374,6 +548,26 @@ impl WebSources {
                 }
             });
         }
+        if matches!(&source.admission, Admission::Session { .. }) {
+            let weak = Arc::downgrade(&source);
+            let mut terminal = source.terminal.subscribe();
+            let observed = id.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _=terminal.wait_for(Option::is_some)=>break,
+                        ()=tokio::time::sleep(std::time::Duration::from_millis(250))=>{},
+                    }
+                    let Some(source) = weak.upgrade() else {
+                        break;
+                    };
+                    if source.validate_scope().is_err() {
+                        source.changed(&observed, true);
+                        break;
+                    }
+                }
+            });
+        }
         if source.validate_scope().is_err() {
             // A watcher may have retired this source before insertion. Its
             // callback cannot remove a token which was not yet published.
@@ -406,6 +600,36 @@ impl WebSources {
             .cloned()
             .ok_or(RuntimeError::AddressDenied)
     }
+    pub(super) fn session_raw(
+        &self,
+        consumer: &str,
+        project: &Path,
+        token: &str,
+    ) -> Result<(super::session::SessionSourceProof, WebRawAdmission), RuntimeError> {
+        let source = self.get(consumer, Some(project), token)?;
+        source.validate_scope()?;
+        let Admission::Session { proof, .. } = &source.admission else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        let proof = proof.as_ref().clone();
+        let revision = *source.revision.borrow();
+        let version = source
+            .session_version
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(RuntimeError::AddressDenied)?;
+        let raw = WebRawAdmission {
+            source,
+            revision,
+            version,
+        };
+        if session_entry_version(&raw.source.entry)? != raw.version || !raw.valid() {
+            return Err(source_changed_error());
+        }
+        Ok((proof, raw))
+    }
+
     pub(super) fn validate(
         &self,
         consumer: &str,
@@ -526,6 +750,37 @@ impl Drop for WebSources {
 }
 
 impl ContentSourceState {
+    pub fn issue_session_web(
+        &self,
+        consumer: &str,
+        epoch: u64,
+        proof: super::session::SessionSourceProof,
+        notify: Notify,
+    ) -> Result<WebSourceDescriptor, RuntimeError> {
+        let (doc, scope) = resolve_session_document(&proof)?;
+        let project = proof.project().to_owned();
+        let resolved = Resolved {
+            outside: true, // exact direct observer, even for a file in a linked Space
+            size_bytes: Some(doc.size_bytes),
+            modified_at: Some(doc.modified_at),
+            root: doc.root,
+            entry: doc.entry,
+            profile: Profile::Document {
+                single_file: scope.single_file,
+            },
+            admission: Admission::Session {
+                proof: Box::new(proof),
+                scope,
+            },
+        };
+        let epochs = self.epochs.lock().unwrap();
+        if epochs.get(consumer).copied().unwrap_or_default() != epoch {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.web
+            .issue(consumer, Some(project), resolved, notify, vec![])
+    }
+
     pub fn issue_local_web(
         &self,
         consumer: &str,
@@ -660,6 +915,36 @@ impl ContentSourceState {
             source,
         })
     }
+}
+
+pub(super) async fn issue_session_web(
+    host: &(impl ContentSourceHost + Sync),
+    project_path: String,
+    session: svode_agents::identity::SessionKey,
+    reference: super::session::SessionSourceReference,
+    expected_participant: uuid::Uuid,
+) -> Result<WebSourceDescriptor, RuntimeError> {
+    if host
+        .session_source_owner()
+        .map(|owner| owner.participant_id)
+        != Some(expected_participant)
+    {
+        return Err(RuntimeError::AddressDenied);
+    }
+    let epoch = host.source_epoch();
+    let proof = super::session::SessionSourceProof::admit(
+        host,
+        Path::new(&project_path),
+        session,
+        reference,
+    )
+    .await?;
+    let notify = host.web_source_notifier(proof.project(), None)?;
+    if !host.admits_session_source_project(proof.project()) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    host.sources()
+        .issue_session_web(host.source_consumer(), epoch, proof, notify)
 }
 
 pub async fn issue_project_web(
@@ -840,6 +1125,11 @@ impl WebSource {
                             entry==*entry_path
                     })
             }
+            Admission::Session { proof, scope } => {
+                resolve_session_document(proof).is_ok_and(|(document, current)| {
+                    document.entry == self.entry && document.root == self.root && &current == scope
+                })
+            }
             Admission::Local { path } => {
                 // The absolute carve-out retains the exact directory; no
                 // fresh absolute path can be introduced by resource requests.
@@ -860,8 +1150,18 @@ impl WebSource {
         }
         // Permissible changes invalidate in-flight reads, not the visible
         // App/root selection. A lost scope permanently retires the token.
-        let invalid = force_invalid || self.validate_scope().is_err();
+        let mut invalid = force_invalid || self.validate_scope().is_err();
         self.revision.send_modify(|rev| *rev += 1);
+        if !invalid && matches!(&self.admission, Admission::Session { .. }) {
+            match session_entry_version(&self.entry) {
+                Ok(version) => {
+                    *self.session_version.lock().unwrap() = Some(version);
+                }
+                Err(_) => {
+                    invalid = true;
+                }
+            }
+        }
         self.prepared.lock().unwrap().clear();
         if invalid {
             self.terminate(StreamEnd::SourceFailed);
@@ -908,6 +1208,24 @@ impl WebSource {
             }
         }
     }
+    fn session_resource_allowed(&self, path: &Path) -> bool {
+        let Admission::Session { proof, scope } = &self.admission else {
+            return true;
+        };
+        if !proof.permits_web_resource(path)
+            || proof.registered_project(path).ok().as_ref() != Some(&scope.registered)
+        {
+            return false;
+        }
+        scope.space.as_ref().is_none_or(|space| {
+            path.strip_prefix(space)
+                .ok()
+                .and_then(|relative| path_to_repo_path(relative, RootMode::Reject).ok())
+                .is_some_and(|relative| {
+                    super::document::reject_registered_space_boundary(space, &relative).is_ok()
+                })
+        })
+    }
     fn resolve_resource(&self, relative: &str) -> Result<PathBuf, RuntimeError> {
         self.validate_scope()?;
         let relative = if relative.is_empty() {
@@ -947,10 +1265,20 @@ impl WebSource {
             super::document::reject_registered_space_boundary(space, &rel)
                 .map_err(document_error)?;
         }
+        if !self.session_resource_allowed(&canonical) {
+            return Err(denied());
+        }
         if let Profile::Document { single_file } = self.profile {
             if canonical != self.entry && (single_file || has_hidden_component(served)) {
                 return Err(missing());
             }
+        }
+        if matches!(&self.admission, Admission::Session { .. })
+            && canonical == self.entry
+            && self.session_version.lock().unwrap().as_ref()
+                != Some(&session_entry_version(&canonical)?)
+        {
+            return Err(source_changed_error());
         }
         Ok(canonical)
     }

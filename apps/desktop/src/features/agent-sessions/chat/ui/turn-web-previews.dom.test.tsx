@@ -38,6 +38,8 @@ if (process.env.SVODE_TURN_WEB_PREVIEWS_DOM !== "1") {
     sessionId: "s1",
   };
   const appLookups: string[] = [];
+  const sessionLookups: Array<Record<string, unknown>> = [];
+  const existenceLookups: string[] = [];
   /** The Space is itself an App: every file of it belongs to that App. */
   let spaceIsApp = false;
   const gone = new Set(["/project/gone.html", "/project/old.html"]);
@@ -71,7 +73,13 @@ if (process.env.SVODE_TURN_WEB_PREVIEWS_DOM !== "1") {
         ? "tools/dash"
         : null;
     }
+    if (command === "session_content_html_preview") {
+      sessionLookups.push(payload);
+      const reference = payload.reference as { item: { itemId: string } };
+      return !["w2", "w3", "w5"].includes(reference.item.itemId);
+    }
     if (command === "path_exists") {
+      existenceLookups.push(payload.path as string);
       const exists = !gone.has(payload.path as string);
       return existsGate ? existsGate.then(() => exists) : exists;
     }
@@ -102,6 +110,8 @@ if (process.env.SVODE_TURN_WEB_PREVIEWS_DOM !== "1") {
   registerRootSpace({ id: "root", name: "Project", path: "/project" } as never);
 
   const opened: string[] = [];
+  const openedAttachments: Array<import("../model/attachments").Attachment> =
+    [];
 
   function item(
     id: string,
@@ -241,7 +251,7 @@ if (process.env.SVODE_TURN_WEB_PREVIEWS_DOM !== "1") {
   }
 
   const mounted: Root[] = [];
-  async function mount() {
+  async function mount(source = key, state = snapshot()) {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
@@ -251,9 +261,12 @@ if (process.env.SVODE_TURN_WEB_PREVIEWS_DOM !== "1") {
         <ThemeProvider theme="light" setTheme={() => {}}>
           <TooltipProvider>
             <AttachmentOpenerContext.Provider
-              value={(attachment) => opened.push(attachment.path)}
+              value={(attachment) => {
+                opened.push(attachment.path);
+                openedAttachments.push(attachment);
+              }}
             >
-              <ChatTimeline session={key} snapshot={snapshot()} />
+              <ChatTimeline session={source} snapshot={state} />
             </AttachmentOpenerContext.Provider>
           </TooltipProvider>
         </ThemeProvider>,
@@ -326,6 +339,60 @@ if (process.env.SVODE_TURN_WEB_PREVIEWS_DOM !== "1") {
     }
   });
 
+  test("a foreign source classifies exact observed HTML, without active-artifact probes", async () => {
+    try {
+      sessionLookups.length = 0;
+      appLookups.length = 0;
+      existenceLookups.length = 0;
+      openedAttachments.length = 0;
+      const source = {
+        ...key,
+        projectPath: 'svode-remote:["B","p"]',
+        lease: "lease-b",
+      };
+      const state = snapshot();
+      // Remote paths are opaque; the source projection separately provides
+      // the display name and the original observation key.
+      for (const entry of state.items) {
+        if (entry.kind !== "tool_call") continue;
+        entry.locations = entry.locations.map((location) => ({
+          ...location,
+          sourceName: location.path.split("/").at(-1),
+          sourceRef: "ref:" + location.path,
+          path: 'svode-remote:["B","' + location.path + '"]',
+        }));
+      }
+      await mount(source, state);
+      const firstTurn = turnItems("Build the pages", "Only notes").flatMap(
+        cards,
+      );
+      expect(firstTurn.map((card) => card.getAttribute("aria-label"))).toEqual(
+        ["a.html", "b.html", "d.html"].map((name) => `${name}, ${preview}`),
+      );
+      expect(appLookups).toEqual([]);
+      expect(existenceLookups).toEqual([]);
+      await click(firstTurn[0]);
+      expect(openedAttachments.at(-1)?.sessionFile).toMatchObject({
+        projectPath: source.projectPath,
+        lease: "lease-b",
+        session: { sessionId: key.sessionId },
+        reference: {
+          kind: "activity",
+          item: {
+            itemId: "w1",
+            selector: { kind: "tool_location", path: "ref:/project/a.html" },
+          },
+        },
+      });
+      expect(
+        sessionLookups.every(
+          (lookup) => lookup.projectPath === source.projectPath,
+        ),
+      ).toBe(true);
+    } finally {
+      await unmountAll();
+    }
+  });
   test("a turn without HTML files and a running turn have no Web preview", async () => {
     try {
       await mount();

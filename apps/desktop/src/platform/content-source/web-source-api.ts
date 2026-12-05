@@ -1,4 +1,8 @@
 import { listen } from "@/platform/native/events";
+import type {
+  SessionSourceIntent,
+  ContentSourceHandle,
+} from "./content-source-api";
 import { invokeWebViewport } from "@/platform/runtime/client";
 
 export type WebTheme = "light" | "dark";
@@ -11,7 +15,8 @@ export type WebSource =
       profile: "html" | "skill_html" | "static_app";
       itemId?: string;
     }
-  | { kind: "local"; path: string };
+  | { kind: "local"; path: string }
+  | ({ kind: "session" } & SessionSourceIntent);
 
 export interface WebViewport {
   capabilityToken: string;
@@ -23,8 +28,20 @@ export interface WebViewport {
 export function openWebViewport(source: WebSource, theme: WebTheme) {
   return invokeWebViewport<WebViewport>(
     { type: "open_web_viewport", source, theme },
-    source.kind === "project" ? source.projectPath : undefined,
+    source.kind !== "local" ? source.projectPath : undefined,
   );
+}
+
+/** The host issues raw bytes from the exact live session viewport revision. */
+export async function inspectSessionWebViewport<T>(
+  capabilityToken: string,
+  projectPath: string,
+): Promise<T & ContentSourceHandle> {
+  const source = await invokeWebViewport<T & ContentSourceHandle>({
+    type: "inspect_session_web_viewport",
+    capabilityToken,
+  });
+  return { ...source, contentProjectPath: projectPath, sessionSource: true };
 }
 
 export function setWebViewportTheme(capabilityToken: string, theme: WebTheme) {

@@ -51,6 +51,7 @@ export function mockNativeIpc(
             attempt: string;
           }
         | { type: "session_content_issue"; projectPath: string; session: unknown; reference: unknown; lease?: string; expectedParticipant?: string }
+        | { type: "session_content_html_preview"; projectPath: string; session: unknown; reference: unknown; lease?: string; expectedParticipant?: string }
         | { type: "session_content_validate"; capabilityToken: string }
         | { type: "session_content_revoke"; capabilityToken: string }
         | { type: "open_web_viewport"; source: unknown; theme: unknown }
@@ -61,6 +62,7 @@ export function mockNativeIpc(
           }
         | { type: "revoke_web_viewport"; capabilityToken: string }
         | { type: "validate_web_viewport"; capabilityToken: string }
+        | { type: "inspect_session_web_viewport"; capabilityToken: string }
         | { type: "prepare_git_credentials"; target: unknown }
         | {
             type: "save_git_credentials";
@@ -90,12 +92,14 @@ export function mockNativeIpc(
     }
     if (
       input.request.type === "session_content_issue" ||
+      input.request.type === "session_content_html_preview" ||
       input.request.type === "session_content_validate" ||
       input.request.type === "session_content_revoke" ||
       input.request.type === "open_web_viewport" ||
       input.request.type === "set_web_viewport_theme" ||
       input.request.type === "revoke_web_viewport" ||
-      input.request.type === "validate_web_viewport"
+      input.request.type === "validate_web_viewport" ||
+      input.request.type === "inspect_session_web_viewport"
     ) {
       const { type, ...params } = input.request;
       return handler(type, params);

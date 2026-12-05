@@ -64,12 +64,12 @@ pub fn unavailable() -> RuntimeError {
     )
 }
 
-pub fn html_unavailable() -> RuntimeError {
+pub fn html_required(name: Option<&str>) -> RuntimeError {
     RuntimeError::operation(
         "content_source",
         serde_json::json!({
             "kind":"capability_unavailable", "reason":"session_html_unavailable",
-            "message":"HTML in session sources is not supported yet"
+            "displayName":name, "message":"HTML requires an isolated session viewport"
         }),
     )
 }
@@ -199,6 +199,34 @@ impl SessionSourceProof {
             Evidence::Activity { candidate, .. } => candidate.clone(),
             Evidence::Custody { .. } => self.canonical.clone(),
         })
+    }
+
+    pub(super) fn is_custody(&self) -> bool {
+        matches!(&self.evidence, Evidence::Custody { .. })
+    }
+
+    pub(super) fn permits_web_resource(&self, path: &Path) -> bool {
+        if self.is_custody() {
+            path == self.canonical
+        } else {
+            !path.starts_with(&self.config_dir)
+        }
+    }
+
+    /// Canonical registered project containing a path, if any. Resource
+    /// requests may not introduce authority over another registered copy.
+    pub(super) fn registered_project(&self, path: &Path) -> Result<Option<PathBuf>, RuntimeError> {
+        let registry = registry::read(&self.config_dir).map_err(|_| unavailable())?;
+        Ok(registry
+            .spaces
+            .into_iter()
+            .filter_map(|entry| {
+                let path = PathBuf::from(entry.path);
+                path.is_absolute()
+                    .then(|| path.canonicalize().unwrap_or(path))
+            })
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count()))
     }
 
     pub fn display_name(&self) -> Option<&str> {

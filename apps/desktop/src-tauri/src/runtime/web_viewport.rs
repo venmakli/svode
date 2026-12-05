@@ -35,6 +35,9 @@ pub(crate) enum WebViewportRequest {
     ValidateWebViewport {
         capability_token: String,
     },
+    InspectSessionWebViewport {
+        capability_token: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +58,13 @@ pub(crate) enum WebViewportSource {
     Local {
         path: String,
     },
+    Session {
+        project_path: String,
+        session: svode_agents::identity::SessionKey,
+        reference: svode_runtime::content_source::session::SessionSourceReference,
+        lease: Option<uuid::Uuid>,
+        expected_participant: Option<uuid::Uuid>,
+    },
 }
 
 impl WebViewportRequest {
@@ -70,6 +80,9 @@ impl WebViewportRequest {
         let sources = app.state::<ContentSourceState>();
         let routes = app.state::<super::remote::RemoteRoutes>();
         match self {
+            Self::InspectSessionWebViewport { capability_token } => {
+                state.inspect_session_raw(label, &capability_token).await
+            }
             Self::ValidateWebViewport { capability_token } => {
                 state.validate(label, &capability_token).await?;
                 Ok(Value::Null)
@@ -179,6 +192,30 @@ impl WebViewportRequest {
                                 ),
                             )
                         }
+                    }
+                    WebViewportSource::Session {
+                        project_path,
+                        session,
+                        reference,
+                        lease,
+                        expected_participant,
+                    } => {
+                        let source = super::remote::session_content::SessionSourceRoute::admit(
+                            app,
+                            label,
+                            window,
+                            epoch,
+                            copy_session,
+                            &project_path,
+                            lease,
+                            expected_participant,
+                        )
+                        .await?;
+                        let descriptor = source.issue_web(app, session, reference).await?;
+                        (
+                            descriptor,
+                            SourceOwner::session(app, window, label, epoch, source),
+                        )
                     }
                     WebViewportSource::Local { path } => {
                         if copy_session.is_some()

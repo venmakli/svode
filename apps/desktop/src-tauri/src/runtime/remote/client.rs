@@ -1308,7 +1308,12 @@ impl RemoteProject {
         if declaration.capability == Capability::AgentSessions {
             self.un_scope_agent_call(&client, operation, params)?;
         }
-        if operation == "content_source_session_issue" {
+        if matches!(
+            operation,
+            "content_source_session_issue"
+                | "content_source_session_web_issue"
+                | "content_source_session_html_preview"
+        ) {
             self.un_scope_session_source_reference(&client, params)?;
         }
         if declaration.capability == Capability::Navigation {
@@ -1696,12 +1701,16 @@ impl RemoteProject {
                             playback: playback_source,
                             web: false,
                             session: operation == "content_source_session_issue",
+                            web_parent: None,
                             revision: tokio::sync::watch::channel(0).0,
                             retired: tokio::sync::watch::channel(false).0,
                         },
                     );
                 }
-                if operation == "content_source_web_issue" {
+                if matches!(
+                    operation,
+                    "content_source_web_issue" | "content_source_session_web_issue"
+                ) {
                     let token = value["capabilityToken"]
                         .as_str()
                         .ok_or(RuntimeError::AddressDenied)?
@@ -1725,7 +1734,8 @@ impl RemoteProject {
                             mime: String::new(),
                             playback: false,
                             web: true,
-                            session: false,
+                            session: operation == "content_source_session_web_issue",
+                            web_parent: None,
                             revision: tokio::sync::watch::channel(0).0,
                             retired: tokio::sync::watch::channel(false).0,
                         },
@@ -1845,7 +1855,10 @@ impl RemoteProject {
             }
             Err(error) => return Err(channel_error(error)),
         };
-        if operation == "content_source_web_issue" {
+        if matches!(
+            operation,
+            "content_source_web_issue" | "content_source_session_web_issue"
+        ) {
             // A host invalidation can precede the issue reply; the private
             // token notification cannot be bound until that reply arrives.
             // Re-prove the host's root after installation, before exposing it.

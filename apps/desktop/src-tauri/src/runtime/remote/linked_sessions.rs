@@ -80,6 +80,7 @@ pub(super) struct Lease {
     placement: Placement,
     owner: Mutex<Option<svode_runtime::agent_sessions::CatalogOwner>>,
     retired: tokio::sync::watch::Sender<bool>,
+    web_signals: Mutex<Option<std::sync::Weak<svode_runtime::channel::ChannelClient>>>,
 }
 
 impl Lease {
@@ -111,6 +112,63 @@ impl Lease {
     }
     pub(super) fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// A linked source follows exactly its issuing channel, never a
+    /// background reconnect or a second receiver for the same channel.
+    pub(super) fn follow_web_signals(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        host: &Arc<RuntimeHost>,
+        label: &str,
+        client: Arc<svode_runtime::channel::ChannelClient>,
+    ) {
+        let Some(remote) = self.remote().cloned() else {
+            return;
+        };
+        let mut watched = self.web_signals.lock().unwrap();
+        if watched
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|current| Arc::ptr_eq(&current, &client))
+        {
+            return;
+        }
+        *watched = Some(Arc::downgrade(&client));
+        drop(watched);
+        let lease = self.clone();
+        let app = app.clone();
+        let host = host.clone();
+        let label = label.to_owned();
+        let mut retired = lease.retired.subscribe();
+        tauri::async_runtime::spawn(async move {
+            use svode_runtime::channel::SignalNotification;
+            tokio::select! {
+                _=retired.wait_for(|retired| *retired)=>{},
+                _=async {
+                    while let Ok(signal) = client.next_signal().await {
+                        let SignalNotification::Changed { address, name, evidence } = signal else {
+                            if remote.require_client(&*remote.state.lock().await,&client).is_ok() { remote.release_web_content(); }
+                            continue;
+                        };
+                        if name == "project:retired" && address == remote.project_target() {
+                            if remote.require_client(&*remote.state.lock().await, &client).is_ok() {
+                                remote.release_web_content();
+                                client.disconnect();
+                            }
+                            break;
+                        }
+                        if name=="content:web-changed" && address==remote.project_target()
+                            && app.state::<RemoteRoutes>().linked.current(&app,&host,&lease)
+                            && let (Some(token),Some(invalid))=(evidence["capabilityToken"].as_str(),evidence["invalid"].as_bool())
+                            && remote.receive_web_signal(token,&client,invalid) {
+                            use tauri::Emitter;
+                            let _=app.emit_to(&label,crate::apps::WEB_SOURCE_CHANGED_EVENT,evidence);
+                        }
+                    }
+                }=>{},
+            }
+        });
     }
 
     fn close(&self, app: &AppHandle) {
@@ -467,6 +525,7 @@ impl LinkedSessions {
             placement,
             owner: Mutex::new(None),
             retired: tokio::sync::watch::channel(false).0,
+            web_signals: Default::default(),
         });
         let mut leases = self.0.lock().unwrap();
         if associate(app, host, association).is_err()
@@ -914,6 +973,7 @@ impl LinkedSessionRequest {
                             placement,
                             owner: Mutex::new(None),
                             retired: tokio::sync::watch::channel(false).0,
+                            web_signals: Default::default(),
                         })
                     })
                 } else {

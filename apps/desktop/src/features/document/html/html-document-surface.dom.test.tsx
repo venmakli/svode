@@ -126,6 +126,7 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
               sizeBytes: fixture.sizeBytes,
               modifiedAt: "2026-11-02T10:00:00Z",
             };
+          case "inspect_session_web_viewport":
           case "content_source_issue": {
             const snapshot = { ...fixture };
             if (snapshot.inspectGate) await snapshot.inspectGate;
@@ -185,13 +186,70 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
       main?: boolean;
       strict?: boolean;
       project?: string;
+      session?: boolean;
+      twoSession?: boolean;
     } = {},
   ) {
     const { emit, TooltipProvider, ThemeProvider, DocumentSurface } =
       await setup();
     const container = doc.getElementById("app")!;
     let root: Root;
-    const surface = props.main ? (
+    const sessionFile = props.session
+      ? {
+          path: "report.html",
+          sessionSourceKey: "personal-html",
+          sessionHtmlSource: {
+            openingEpoch: (
+              await import("@/features/space")
+            ).getRootOpeningEpoch(),
+            intent: {
+              projectPath: 'svode-remote:["host","copy"]',
+              session: {
+                agent: "fixture",
+                namespace: "acp" as const,
+                sessionId: "exact",
+              },
+              reference: {
+                kind: "activity" as const,
+                item: {
+                  itemId: "item",
+                  selector: {
+                    kind: "text" as const,
+                    literal: "../outside/report.html",
+                    syntax: "link" as const,
+                  },
+                },
+              },
+              expectedParticipant: "participant",
+              lease: "source-lease",
+            },
+          },
+          inspect: async () => {
+            throw new Error("not independent raw");
+          },
+          read: async () => {
+            throw new Error("not local read");
+          },
+          externalOpen: {
+            preferenceKey: "html",
+            listApps: async () => [],
+            open: async () => {
+              throw new Error("not external open");
+            },
+          },
+        }
+      : null;
+    const surface = sessionFile ? (
+      <>
+        <DocumentSurface file={sessionFile} onClose={() => {}} />
+        {props.twoSession && (
+          <DocumentSurface
+            file={{ ...sessionFile, sessionSourceKey: "personal-html-second" }}
+            onClose={() => {}}
+          />
+        )}
+      </>
+    ) : props.main ? (
       <DocumentSurface
         path="reports/report.html"
         projectPath={props.project ?? "/project"}
@@ -311,6 +369,102 @@ if (process.env.SVODE_HTML_DOCUMENT_DOM !== "1") {
         (call) => call.args.capabilityToken === priorToken,
       ),
     ).toBe(true);
+    await view.unmount();
+  });
+
+  test("session HTML uses the isolated exact source, paired raw save and terminal retirement", async () => {
+    reset();
+    const view = await render({ session: true });
+    const token = `token-${served}`;
+    expect(frame()).not.toBeNull();
+    expect(commands("open_web_viewport")[0]?.args.source).toMatchObject({
+      kind: "session",
+      projectPath: 'svode-remote:["host","copy"]',
+      lease: "source-lease",
+      expectedParticipant: "participant",
+      session: { sessionId: "exact" },
+      reference: { item: { itemId: "item" } },
+    });
+    expect(commands("inspect_session_web_viewport")[0]?.args).toEqual({
+      capabilityToken: token,
+    });
+    expect(commands("content_source_issue")).toHaveLength(0);
+    await loadFrame();
+    await act(async () => button("Source")!.click());
+    await act(settle);
+    expect(doc.querySelector("[data-source-file]")?.textContent).toBe(SOURCE);
+    await act(async () => {
+      button("Save a copy")!.click();
+      await settle();
+    });
+    expect(commands("save_content_copy")[0]?.args).toMatchObject({
+      capabilityToken: fixture.sourceToken,
+      filename: "report.html",
+    });
+    expect(doc.querySelector("[data-external-open-primary]")).toBeNull();
+    await act(async () => button("Preview")!.click());
+    await act(async () => button("Reload")!.click());
+    await act(settle);
+    expect(commands("open_web_viewport")).toHaveLength(1);
+    expect(commands("inspect_session_web_viewport").length).toBeGreaterThan(1);
+    await act(async () => {
+      await view.emit("content:web-changed", {
+        capabilityToken: token,
+        invalid: true,
+      });
+    });
+    await act(settle);
+    expect(frame()).toBeNull();
+    expect(revokedTokens()).toContain(token);
+    expect(commands("open_web_viewport")).toHaveLength(1);
+    expect(button("Save a copy")).toBeUndefined();
+    await view.unmount();
+  });
+
+  test("separate session openings of one HTML file retire independently", async () => {
+    reset();
+    const view = await render({ session: true, twoSession: true });
+    const urls = [...doc.querySelectorAll("iframe")].map((frame) =>
+      frame.getAttribute("src"),
+    );
+    expect(new Set(urls).size).toBe(2);
+    const [first, second] = servedTokens();
+    await act(async () => {
+      await view.emit("content:web-changed", {
+        capabilityToken: first,
+        invalid: true,
+      });
+    });
+    await act(settle);
+    expect(doc.querySelectorAll("iframe")).toHaveLength(1);
+    expect(revokedTokens()).toContain(first);
+    expect(revokedTokens()).not.toContain(second);
+    expect(servedTokens()).toHaveLength(2);
+    await view.unmount();
+    expect(revokedTokens()).toContain(second);
+  });
+
+  test("session issue arriving after close revokes that opening without raw admission", async () => {
+    let finish = () => {};
+    reset({
+      serveGate: new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    });
+    const view = await render({ session: true });
+    await view.unmount();
+    await act(async () => finish());
+    await act(settle);
+    expect(revokedTokens()).toEqual([`token-${served}`]);
+    expect(commands("inspect_session_web_viewport")).toHaveLength(0);
+  });
+
+  test("session retirement before subscription never silently acquires a new source", async () => {
+    reset({ invalidBeforeSubscribe: true });
+    const view = await render({ session: true });
+    expect(commands("open_web_viewport")).toHaveLength(1);
+    expect(frame()).toBeNull();
+    expect(revokedTokens()).toContain(`token-${served}`);
     await view.unmount();
   });
 

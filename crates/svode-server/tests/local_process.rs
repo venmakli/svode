@@ -5861,11 +5861,11 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         let opened=call(&second,scope.clone(),"agent_runtime_open_session",json!({"sessionId":accepted["sessionId"],"intent":"send","settings":[]})).await;
         assert_eq!(opened["outcome"],"opened");
         let continuation=second.operation_key().key;
-        let followup=json!({"target":{"kind":"existing","session":session},"parts":[{"type":"text","text":"Next "},{"type":"device","slot":0,"name":"Next.txt"}],
-            "files":[{"name":"Next.txt","sizeBytes":4}],"settings":[],"hold":null,"mark":null});
+        let followup=json!({"target":{"kind":"existing","session":session},"parts":[{"type":"text","text":"Next "},{"type":"device","slot":0,"name":"Next.html"}],
+            "files":[{"name":"Next.html","sizeBytes":8}],"settings":[],"hold":null,"mark":null});
         let prepared=second.call(scope.clone(),"session_attachments_prepare",object(json!({"attempt":continuation,"intent":followup}))).await.unwrap();
         second.upload_bytes(scope.clone(),Capability::SessionAttachments,prepared["uploadTokens"][0].as_str().unwrap().into(),
-            std::io::Cursor::new(b"next"),4,std::future::pending()).await.unwrap();
+            std::io::Cursor::new(b"<p>x</p>"),8,std::future::pending()).await.unwrap();
         let continued=second.call_keyed(scope.clone(),"session_attachments_send",object(json!({"attempt":continuation})),svode_runtime::channel::OperationKey{instance_id:second.hello().instance_id,key:continuation}).await.unwrap();
         assert_eq!(continued["status"],"accepted");
         assert_eq!(continued["session"],accepted["session"]);
@@ -5926,6 +5926,20 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
             item["segments"].as_array().into_iter().flatten().filter_map(|segment|segment["uri"].as_str()))
             .filter(|uri|uri.starts_with("svode-session-attachment:")).collect();
         assert!(replay_refs.contains(&refs[0].as_str()) && replay_refs.contains(&refs[1].as_str()),"{replay_refs:?}");
+        let html_ref=replay_refs.iter().find(|reference|reloaded.session_attachments().resolve("project",&session,reference).ok().is_some_and(|path|path.file_name().is_some_and(|name|name=="Next.html"))).expect("retained HTML replay");
+        let html_issue=json!({"session":session,"expectedParticipant":returned.hello().caller.participant_id,"reference":{"kind":"custody","reference":html_ref}});
+        let web=call(&returned,scope.clone(),"content_source_session_web_issue",html_issue.clone()).await;
+        let token=web["capabilityToken"].as_str().unwrap();
+        let raw=call(&returned,scope.clone(),"content_source_session_web_raw",json!({"capabilityToken":token})).await;
+        assert_eq!(read_content_bytes(&returned,scope.clone(),raw["capabilityToken"].as_str().unwrap()).await.unwrap(),b"<p>x</p>");
+        assert!(returned.call(other_scope.clone(),"content_source_session_web_issue",object(html_issue)).await.is_err());
+        let custody_path=reloaded.session_attachments().resolve("project",&session,html_ref).unwrap();
+        let sibling=custody_path.parent().unwrap().join("fixture.css");fs::write(&sibling,"synthetic sibling").unwrap();
+        assert!(returned.call(scope.clone(),"content_source_web_resource",object(json!({"capabilityToken":token,"relative":"fixture.css","theme":"dark","head":false}))).await.is_err());
+        fs::remove_file(sibling).unwrap();
+        call(&returned,scope.clone(),"content_source_revoke",json!({"capabilityToken":token})).await;
+        assert!(read_content_bytes(&returned,scope.clone(),raw["capabilityToken"].as_str().unwrap()).await.is_err());
+
         assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(),3);
         drop(replay);
         let path=reloaded.session_attachments().resolve("project",&session,&refs[1]).unwrap();
@@ -6433,19 +6447,40 @@ exec '{}' "$@"
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn personal_session_file_sources_follow_exact_host_item_owner_and_generation() {
     timeout(Duration::from_secs(60), async {
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = tempfile::Builder::new().prefix("svode-session-html-").tempdir().unwrap();
         let one = Installation::isolated();
         let two = Installation::isolated();
         let make = |name: &str, installation: &Installation, bytes: &[u8]| {
             let base = fixture.path().join(name);
             fs::create_dir_all(base.join("outside")).unwrap();
             let project=base.join("project");
-            make_project(&project,name,None);
+            make_project(&project,name,Some("child"));
             fs::write(project.join("Inside.pdf"),b"%PDF owned project").unwrap();
             let outside=base.join("outside");
             fs::write(outside.join("Report.pdf#final.pdf"),bytes).unwrap();
             fs::write(outside.join("Report.pdf"),b"%PDF decoy same prefix").unwrap();
-            fs::write(outside.join("ready.html"),b"<html>fixture</html>").unwrap();
+            fs::write(outside.join("ready.html"),format!("<html><link rel='stylesheet' href='nested/style.css'>HOST {name}</html>")).unwrap();
+            fs::create_dir_all(outside.join("nested")).unwrap();
+            fs::write(outside.join("nested/style.css"),format!("/* {name} */")).unwrap();
+            fs::write(outside.join("nested/large.css"),vec![b'x';4*1024*1024]).unwrap();
+            fs::create_dir_all(outside.join(".hidden")).unwrap();
+            fs::write(outside.join(".hidden/hidden.html"),"<p>hidden</p>").unwrap();
+            #[cfg(unix)] std::os::unix::fs::symlink(outside.join("ready.html"),outside.join("alias.html")).unwrap();
+            #[cfg(unix)] std::os::unix::fs::symlink(project.join("Inside.pdf"),outside.join("linked.pdf")).unwrap();
+            let large=outside.join("large.html");fs::write(&large,b"<html>").unwrap();fs::OpenOptions::new().write(true).open(large).unwrap().set_len(svode_runtime::content_source::html_encoding::HTML_DOCUMENT_LIMIT+1).unwrap();
+            fs::write(project.join("index.html"),"<p>Project root</p>").unwrap();
+            fs::write(project.join("secret.css"),"private").unwrap();
+            fs::write(project.join("child/index.html"),"<p>Space root</p>").unwrap();
+            fs::write(project.join("child/secret.css"),"private child").unwrap();
+            fs::create_dir_all(project.join("app/public")).unwrap();
+            fs::write(project.join("app/app.yaml"),"runtime:\n  type: static\n  publicRoot: public\n  entry: index.html\n").unwrap();
+            fs::write(project.join("app/public/index.html"),"<p>App</p>").unwrap();
+            // A synthetic file outside the registered project, in the same
+            // narrow directory as the private runtime config child.
+            let config_entry=installation.config().parent().unwrap().join(format!("{}.html",installation.id().to_string_lossy()));
+            fs::write(&config_entry,"<p>Config boundary fixture</p>").unwrap();
+            fs::write(installation.config().join("fixture-private.css"),"private config").unwrap();
+            fs::write(base.join("config-boundary-path.txt"),url::Url::from_file_path(&config_entry).unwrap().as_str()).unwrap();
             fs::write(outside.join("lfs.pdf"),format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1024\n","a".repeat(64))).unwrap();
             let track=outside.join("track.wav");
             fs::write(&track,b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00abcd").unwrap();
@@ -6534,6 +6569,79 @@ async fn personal_session_file_sources_follow_exact_host_item_owner_and_generati
 
         for literal in ["../outside/ready.html","../outside/missing.pdf","../outside/lfs.pdf"] {
             assert!(cb.call(bscope.clone(),"content_source_session_issue",object(issue(&ib,&cb,literal))).await.is_err(),"{literal}");
+        }
+        // Session HTML uses the same proof as ordinary files, but a separate
+        // isolated web origin. Raw bytes can only borrow that web revision.
+        let open_html=|state:&svode_agents::activity::SessionSnapshot,client:&ChannelClient,literal:&str| issue(state,client,literal);
+        let wa=call(&ca,ascope.clone(),"content_source_session_web_issue",open_html(&ia,&ca,"../outside/ready.html")).await;
+        let wb=call(&cb,bscope.clone(),"content_source_session_web_issue",open_html(&ib,&cb,"../outside/ready.html")).await;
+        let wt=wb["capabilityToken"].as_str().unwrap();let at=wa["capabilityToken"].as_str().unwrap();
+        assert_ne!(wt,at);assert_eq!(wb["entry"],"ready.html");assert!(wb.get("viewportUrl").is_none());
+        let raw=|token:&str|json!({"capabilityToken":token});
+        let raw_a=call(&ca,ascope.clone(),"content_source_session_web_raw",raw(at)).await;
+        let raw_b=call(&cb,bscope.clone(),"content_source_session_web_raw",raw(wt)).await;
+        let bt=raw_b["capabilityToken"].as_str().unwrap();
+        assert_eq!(raw_b["format"],"html");assert_eq!(raw_b["displayName"],"ready.html");
+        assert_eq!(read_content_bytes(&ca,ascope.clone(),raw_a["capabilityToken"].as_str().unwrap()).await.unwrap(),fs::read(ao.join("ready.html")).unwrap());
+        assert_eq!(read_content_bytes(&cb,bscope.clone(),bt).await.unwrap(),fs::read(bo.join("ready.html")).unwrap());
+        assert!(ca.call(ascope.clone(),"content_source_session_web_raw",object(raw(wt))).await.is_err());
+        assert!(cb.call(bscope.clone(),"content_source_session_web_raw",object(raw(bt))).await.is_err());
+        assert!(cb.call(project_scope(&foreign_address),"content_source_session_web_issue",object(open_html(&ib,&cb,"../outside/ready.html"))).await.is_err());
+        assert!(ca.call(ascope.clone(),"content_source_session_web_issue",object(open_html(&ib,&cb,"../outside/ready.html"))).await.is_err());
+        let mut wrong=open_html(&ib,&cb,"../outside/ready.html");wrong["reference"]["item"]["itemId"]=json!("missing-item");
+        assert!(cb.call(bscope.clone(),"content_source_session_web_issue",object(wrong)).await.is_err());
+        let mut wrong=open_html(&ib,&cb,"../outside/ready.html");wrong["session"]["sessionId"]=json!("foreign-session");
+        assert!(cb.call(bscope.clone(),"content_source_session_web_issue",object(wrong)).await.is_err());
+        let resource=|token:&str,path:&str,head:bool|json!({"capabilityToken":token,"relative":path,"theme":"dark","head":head});
+        async fn html_bytes(c:&ChannelClient,scope:RequestAddress,token:&str,path:&str)->Vec<u8>{
+            let d=call(c,scope.clone(),"content_source_web_resource",json!({"capabilityToken":token,"relative":path,"theme":"dark","head":false})).await;
+            let mut stream=c.open_web_resource(scope,token.into(),d["ticket"].as_str().unwrap().into()).await.unwrap();let mut bytes=vec![];
+            while let Some(block)=stream.read().await.unwrap(){bytes.extend(block);}bytes
+        }
+        let served=String::from_utf8(html_bytes(&cb,bscope.clone(),wt,"").await).unwrap();assert!(served.contains("HOST B")&&served.contains("data-theme=\"dark\""));
+        assert_eq!(html_bytes(&cb,bscope.clone(),wt,"nested/style.css").await,b"/* B */");
+        for denied in [".hidden/hidden.html","../Report.pdf","linked.pdf"] {
+            assert!(cb.call(bscope.clone(),"content_source_web_resource",object(resource(wt,denied,false))).await.is_err(),"{denied}");
+        }
+        for literal in ["index.html","child/index.html"] {
+            let broad=call(&cb,bscope.clone(),"content_source_session_web_issue",open_html(&ib,&cb,literal)).await;
+            assert!(cb.call(bscope.clone(),"content_source_web_resource",object(resource(broad["capabilityToken"].as_str().unwrap(),"secret.css",false))).await.is_err());
+        }
+        for literal in ["../outside/alias.html","../outside/large.html"] {
+            assert!(cb.call(bscope.clone(),"content_source_session_web_issue",object(open_html(&ib,&cb,literal))).await.is_err(),"{literal}");
+        }
+        assert_eq!(call(&cb,bscope.clone(),"content_source_session_html_preview",open_html(&ib,&cb,"../outside/ready.html")).await,true);
+        for literal in ["../outside/.hidden/hidden.html","app/public/index.html"] {
+            assert_eq!(call(&cb,bscope.clone(),"content_source_session_html_preview",open_html(&ib,&cb,literal)).await,false);
+        }
+        let config_literal=fs::read_to_string(b.parent().unwrap().join("config-boundary-path.txt")).unwrap();
+        let config_web=call(&cb,bscope.clone(),"content_source_session_web_issue",open_html(&ib,&cb,&config_literal)).await;
+        let config_token=config_web["capabilityToken"].as_str().unwrap();
+        let private=format!("{}/fixture-private.css",two.id().to_string_lossy());
+        assert!(cb.call(bscope.clone(),"content_source_web_resource",object(resource(config_token,&private,false))).await.is_err());
+        let config_raw=call(&cb,bscope.clone(),"content_source_session_web_raw",raw(config_token)).await;
+        fs::write(two.config().join("fixture-private.css"),"private config changed").unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(cb.call(bscope.clone(),"content_source_validate",object(raw(config_raw["capabilityToken"].as_str().unwrap()))).await.is_ok(),"denied resource does not invalidate admitted document");
+        // A second opening has independent token/root lifetime.
+        let another=call(&cb,bscope.clone(),"content_source_session_web_issue",open_html(&ib,&cb,"../outside/ready.html")).await;
+        let other=another["capabilityToken"].as_str().unwrap();assert_ne!(other,wt);
+        let prepared=call(&cb,bscope.clone(),"content_source_web_resource",resource(wt,"nested/large.css",false)).await;
+        let mut stalled=cb.open_web_resource(bscope.clone(),wt.into(),prepared["ticket"].as_str().unwrap().into()).await.unwrap();
+        fs::write(bo.join("ready.html"),"<html>HOST B changed</html>").unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(cb.call(bscope.clone(),"content_source_validate",object(raw(bt))).await.is_err());
+        timeout(Duration::from_secs(3),async{loop{match stalled.read().await{Err(ChannelError::StreamClosed(_))=>break,Ok(Some(_))=>{},other=>panic!("stale web stream: {other:?}")}}}).await.unwrap();
+        let changed=call(&cb,bscope.clone(),"content_source_session_web_raw",raw(wt)).await;
+        assert_eq!(read_content_bytes(&cb,bscope.clone(),changed["capabilityToken"].as_str().unwrap()).await.unwrap(),b"<html>HOST B changed</html>");
+        call(&cb,bscope.clone(),"content_source_revoke",raw(wt)).await;
+        assert!(cb.call(bscope.clone(),"content_source_session_web_raw",object(raw(wt))).await.is_err());
+        assert!(read_content_bytes(&cb,bscope.clone(),changed["capabilityToken"].as_str().unwrap()).await.is_err());
+        assert!(html_bytes(&cb,bscope.clone(),other,"").await.starts_with(b"<html"));
+        for (project,installation) in [(&a,&one),(&b,&two)] {
+            let literal=fs::read_to_string(project.parent().unwrap().join("config-boundary-path.txt")).unwrap();
+            let entry=url::Url::parse(&literal).unwrap().to_file_path().unwrap();
+            assert!(entry.starts_with(installation.config().parent().unwrap()));fs::remove_file(entry).unwrap();
         }
         fs::write(bo.join("new.pdf"),b"%PDF changed").unwrap();fs::rename(bo.join("new.pdf"),bo.join("Report.pdf#final.pdf")).unwrap();
         assert!(cb.call(bscope.clone(),"content_source_validate",object(json!({"capabilityToken":token}))).await.is_err());

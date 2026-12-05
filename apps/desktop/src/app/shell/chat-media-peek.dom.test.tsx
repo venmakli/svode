@@ -39,7 +39,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     mp3: ["audio", "audio/mpeg"],
   };
   let token = 0;
-  let sessionMode: "ready" | "old" | "pending" = "ready";
+  let sessionMode: "ready" | "old" | "pending" | "html" = "ready";
   let completeIssue: ((value: unknown) => void) | undefined;
   const sessionDescriptor = () => ({
     capabilityToken: `session-token-${++token}`, displayName: "Actual.png",
@@ -53,10 +53,44 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
       const args = (raw ?? {}) as Record<string, unknown>;
       calls.push({ command, args });
       if (command === "session_content_issue") {
+        if (sessionMode === "html")
+          throw {
+            class: "operation",
+            code: "content_source",
+            evidence: {
+              kind: "capability_unavailable",
+              reason: "session_html_unavailable",
+              displayName: "Actual.html",
+            },
+          };
         if (sessionMode === "old") throw {class:"capability_unavailable"};
         if (sessionMode === "pending") return new Promise(resolve => {completeIssue=resolve;});
         return sessionDescriptor();
       }
+      if (command === "open_web_viewport")
+        return {
+          capabilityToken: "html-" + ++token,
+          viewportUrl: "http://127.0.0.1:4020/Actual.html",
+          sizeBytes: 13,
+          modifiedAt: null,
+        };
+      if (command === "inspect_session_web_viewport")
+        return {
+          capabilityToken: "raw-" + token,
+          format: "html",
+          sizeBytes: 13,
+          generation: "g",
+          encoding: "utf-8",
+          modifiedAt: "2026-11-02T10:00:00Z",
+        };
+      if (
+        [
+          "validate_web_viewport",
+          "revoke_web_viewport",
+          "set_web_viewport_theme",
+        ].includes(command)
+      )
+        return null;
       if (command === "session_content_validate" || command === "session_content_revoke") return null;
       if (command === "media_create_local_source") {
         const format = String(args.path).split(".").at(-1)!;
@@ -501,6 +535,101 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     expect(commands("session_content_revoke").at(-1)).toEqual({capabilityToken:late.capabilityToken});
     expect(mediaPeek()).toBeUndefined();
     sessionMode="ready";
+    await dom.render(null);
+  });
+
+  test("observed and retained HTML open only the exact personal source in a document Peek", async () => {
+    await dom.render(
+      <TooltipProvider>
+        <ChatAttachmentPeekProvider>
+          <SessionPeek />
+        </ChatAttachmentPeekProvider>
+      </TooltipProvider>,
+    );
+    await settle();
+    sessionMode = "html";
+    const session = {
+      agent: "codex",
+      namespace: "acp" as const,
+      sessionId: "session-b",
+    };
+    const projectPath = 'svode-remote:["machine-b","project-b"]';
+    const references = [
+      {
+        kind: "activity" as const,
+        item: {
+          itemId: "message-b",
+          selector: {
+            kind: "text" as const,
+            syntax: "link" as const,
+            literal: "../outside/report.html",
+          },
+        },
+      },
+      {
+        kind: "activity" as const,
+        item: {
+          itemId: "user-b",
+          selector: {
+            kind: "user_link" as const,
+            uri: "file:///outside/report.html",
+          },
+        },
+      },
+      {
+        kind: "activity" as const,
+        item: {
+          itemId: "tool-b",
+          selector: { kind: "tool_location" as const, path: "opaque-source" },
+        },
+      },
+      { kind: "custody" as const, reference: "retained-html" },
+    ];
+    const openings = [];
+    for (const reference of references) {
+      const intent = {
+        projectPath,
+        session,
+        lease: "lease-b",
+        expectedParticipant: "participant-b",
+        reference,
+      };
+      calls.length = 0;
+      await act(async () =>
+        open!({
+          path: "opaque-source",
+          name: "Label.html",
+          source: "session",
+          openingEpoch: getRootOpeningEpoch(),
+          sessionFile: intent,
+        }),
+      );
+      await settle();
+      expect(identity()).toBe("Actual.html");
+      expect(commands("session_content_issue")).toEqual([intent]);
+      expect(commands("open_web_viewport")[0]?.source).toEqual({
+        kind: "session",
+        ...intent,
+      });
+      expect(commands("content_source_issue")).toEqual([]);
+      expect(commands("plugin:shell|open")).toEqual([]);
+      expect(mediaPeek()?.querySelector("iframe")).not.toBeNull();
+      const opening = commands("inspect_session_web_viewport")[0]
+        ?.capabilityToken;
+      expect(opening).toBeDefined();
+      openings.push(opening);
+      await click(
+        mediaPeek()!.querySelector<HTMLElement>(
+          `[aria-label="${m.peek_close()}"]`,
+        )!,
+      );
+      expect(commands("revoke_web_viewport")).toContainEqual({
+        capabilityToken: opening,
+      });
+      expect(doc.querySelector("iframe")).toBeNull();
+    }
+    expect(new Set(openings).size).toBe(references.length);
+    sessionMode = "ready";
     await dom.render(null);
   });
 

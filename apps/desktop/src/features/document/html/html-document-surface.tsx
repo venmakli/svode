@@ -72,7 +72,7 @@ export function HtmlDocumentSurface({
   const [view, setView] = useState<HtmlView>("preview");
   const openWith = useExternalOpenGroup(page.externalOpen);
   const { state } = page;
-  const remote = isRemoteCopyKey(
+  const remote = (target.kind === "local" && Boolean(target.sessionSourceKey)) || isRemoteCopyKey(
     target.kind === "local"
       ? target.sourceScope?.projectPath
       : target.projectPath,

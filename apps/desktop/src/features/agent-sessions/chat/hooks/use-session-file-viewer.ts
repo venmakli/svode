@@ -138,6 +138,46 @@ export function useSessionFileViewer(attachment: Attachment) {
         setResult({ attachment, attempt, state: { phase: "ready", viewer } });
       })
       .catch((error: unknown) => {
+        if (
+          current() &&
+          attachment.sessionFile &&
+          error &&
+          typeof error === "object" &&
+          "reason" in error &&
+          error.reason === "session_html_unavailable"
+        ) {
+          const name =
+            "displayName" in error && typeof error.displayName === "string"
+              ? error.displayName
+              : attachment.name;
+          const file: LocalDocumentFile = {
+            path: name,
+            sessionSourceKey: crypto.randomUUID(),
+            sessionHtmlSource: {
+              intent: attachment.sessionFile,
+              openingEpoch: attachment.openingEpoch!,
+            },
+            inspect: async () => {
+              throw { kind: "source_changed" };
+            },
+            read: async () => {
+              throw { kind: "source_changed" };
+            },
+            externalOpen: {
+              preferenceKey: filePreferenceKey(name),
+              listApps: async () => [],
+              open: async () => {
+                throw new Error(m.sessions_chat_source_unavailable());
+              },
+            },
+          };
+          setResult({
+            attachment,
+            attempt,
+            state: { phase: "ready", viewer: { kind: "document", file } },
+          });
+          return;
+        }
         if (!disposed)
           setResult({
             attachment,
