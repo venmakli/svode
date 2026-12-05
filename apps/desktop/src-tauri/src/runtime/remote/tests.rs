@@ -1,5 +1,6 @@
 mod admission;
 mod copies;
+mod recovery;
 use super::*;
 
 use std::fs;

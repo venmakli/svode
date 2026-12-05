@@ -80,11 +80,16 @@ impl WindowConnectionRequest {
                         .filter(|route| route.connection_status(&project_path).is_some())
                         .ok_or(RuntimeError::AddressDenied)?;
                     route.retry_connection().await?;
+                    if !routes.current(window, &route) {
+                        return Err(RuntimeError::AddressDenied);
+                    }
                     Ok(Value::Null)
                 }
                 Self::DisconnectProjectConnection { project_path } => {
                     let route = route
-                        .filter(|route| route.connection_status(&project_path).is_some())
+                        .filter(|route| {
+                            route.is_external() && route.connection_status(&project_path).is_some()
+                        })
                         .ok_or(RuntimeError::AddressDenied)?;
                     routes.suspend_machine(
                         route.machine_id(),
@@ -127,7 +132,9 @@ impl WindowConnectionRequest {
                     key,
                 } => {
                     let route = super::remote_call_route(app, window, &operation, &params)?
-                        .filter(|route| route.is_external() && copy_session == route.copy_session())
+                        .filter(|route| {
+                            route.uses_connection_recovery() && copy_session == route.copy_session()
+                        })
                         .ok_or(RuntimeError::AddressDenied)?;
                     let outcome = route
                         .check_collection_creation(&operation, params, key)
@@ -141,7 +148,8 @@ impl WindowConnectionRequest {
                     let original =
                         super::remote_call_route(app, window, "terminal_spawn_session", &params)?
                             .filter(|route| {
-                                route.is_external() && copy_session == route.copy_session()
+                                route.uses_connection_recovery()
+                                    && copy_session == route.copy_session()
                             })
                             .ok_or(RuntimeError::AddressDenied)?;
                     let outcome = original.check_terminal_creation(params, key).await;
@@ -152,7 +160,9 @@ impl WindowConnectionRequest {
                 }
                 Self::CheckPageCreation { params, key } => {
                     let route = super::remote_call_route(app, window, "create_page", &params)?
-                        .filter(|route| route.is_external() && copy_session == route.copy_session())
+                        .filter(|route| {
+                            route.uses_connection_recovery() && copy_session == route.copy_session()
+                        })
                         .ok_or(RuntimeError::AddressDenied)?;
                     let outcome = route.check_page_creation(params, key).await;
                     if !routes.current(window, &route) {

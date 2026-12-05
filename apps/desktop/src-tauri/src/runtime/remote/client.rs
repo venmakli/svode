@@ -150,7 +150,7 @@ impl RemoteProject {
         if let Some(client) = state.client.as_ref().filter(|client| !client.is_closed()) {
             return Ok(client.clone());
         }
-        if self.is_external()
+        if self.uses_connection_recovery()
             && let Some(error) = state.reconnect.denied()
         {
             return Err(error);
@@ -174,7 +174,7 @@ impl RemoteProject {
                 state.reconnect = ReconnectGate::default();
                 Ok(client)
             }
-            Err(error) if self.is_external() => Err(state.reconnect.failed(error)),
+            Err(error) if self.uses_connection_recovery() => Err(state.reconnect.failed(error)),
             Err(error) => Err(error.error),
         }
     }
@@ -241,7 +241,7 @@ impl RemoteProject {
         client: ChannelClient,
         owner: Option<OwnerIdentity>,
     ) -> Result<Arc<ChannelClient>, RuntimeError> {
-        if self.is_external() {
+        if self.uses_connection_recovery() {
             tokio::time::timeout(
                 Duration::from_secs(15),
                 self.hydrate_channel(state, client, owner),
@@ -378,7 +378,13 @@ impl RemoteProject {
                     .join_only()
                     .await
                     .map_err(super::local::control_error)?
-                    .ok_or(RuntimeError::RuntimeUnavailable)?;
+                    .ok_or_else(|| {
+                        if self.is_prepared_local() {
+                            ConnectionFailure::stopped_local()
+                        } else {
+                            RuntimeError::RuntimeUnavailable.into()
+                        }
+                    })?;
                 if owner.is_some_and(|owner| client.hello().instance_id != owner.instance_id) {
                     return Err(RuntimeError::AddressDenied.into());
                 }
@@ -386,7 +392,7 @@ impl RemoteProject {
             }
         };
         let hello = client.hello();
-        if self.is_external() && hello.machine.id != self.address.machine_id {
+        if self.uses_connection_recovery() && hello.machine.id != self.address.machine_id {
             return Err(ChannelError::Rejected(
                 svode_runtime::channel::Rejection::MachineChanged {
                     expected: self.address.machine_id,
@@ -1777,7 +1783,7 @@ impl RemoteProject {
             Err(ChannelError::Closed | ChannelError::UnexpectedReply) => {
                 match (key, recovery, declaration.kind) {
                     (Some(key), _, _)
-                        if self.is_external()
+                        if self.uses_connection_recovery()
                             && (operation == "create_page"
                                 || matches!(
                                     declaration.capability,
@@ -1787,18 +1793,18 @@ impl RemoteProject {
                         return Err(RuntimeError::CreationOutcomeUnknown { key });
                     }
                     (Some(key), _, _) => {
-                        let mut result = match self
-                            .recover_key(target.clone(), operation, key)
-                            .await
-                        {
-                            Err(
-                                RuntimeError::OperationOutcomeUnknown
-                                | RuntimeError::RuntimeUnavailable,
-                            ) if operation == "terminal_spawn_session" && self.is_external() => {
-                                return Err(RuntimeError::CreationOutcomeUnknown { key });
-                            }
-                            result => result?,
-                        };
+                        let mut result =
+                            match self.recover_key(target.clone(), operation, key).await {
+                                Err(
+                                    RuntimeError::OperationOutcomeUnknown
+                                    | RuntimeError::RuntimeUnavailable,
+                                ) if operation == "terminal_spawn_session"
+                                    && self.uses_connection_recovery() =>
+                                {
+                                    return Err(RuntimeError::CreationOutcomeUnknown { key });
+                                }
+                                result => result?,
+                            };
                         if declaration.capability == Capability::Terminals {
                             if operation == "terminal_spawn_session" {
                                 // recover_key proved the original instance; no
@@ -1806,6 +1812,9 @@ impl RemoteProject {
                                 self.scope_terminal_result(&client, operation, &mut result)?;
                             } else {
                                 let recovered_client = self.connect(None).await?;
+                                if recovered_client.hello().instance_id != key.instance_id {
+                                    return Err(RuntimeError::OperationOutcomeUnknown);
+                                }
                                 self.scope_terminal_result(
                                     &recovered_client,
                                     operation,
@@ -1819,6 +1828,9 @@ impl RemoteProject {
                             let client = self.connect(None).await?;
                             let mut state = self.state.lock().await;
                             self.require_client(&state, &client)?;
+                            if client.hello().instance_id != key.instance_id {
+                                return Err(RuntimeError::OperationOutcomeUnknown);
+                            }
                             self.scope_agent_result(
                                 &client,
                                 &mut state,
@@ -1867,7 +1879,17 @@ impl RemoteProject {
     }
 
     pub(in crate::runtime) async fn retry_connection(&self) -> Result<(), RuntimeError> {
-        self.state.lock().await.reconnect.retry_now();
+        {
+            let mut state = self.state.lock().await;
+            if self.is_prepared_local() {
+                // A local explicit retry can check whether another admitted
+                // client has restored the source. It still never launches
+                // or selects a project; that belongs to explicit admission.
+                state.reconnect = ReconnectGate::default();
+            } else {
+                state.reconnect.retry_now();
+            }
+        }
         let result = self.connect(None).await.map(|_| ());
         self.reconnect_wake.notify_one();
         result
@@ -1894,6 +1916,9 @@ impl RemoteProject {
             return Err(RuntimeError::OperationOutcomeUnknown);
         }
         let client = self.connect(None).await?;
+        if client.hello().instance_id != key.instance_id {
+            return Err(RuntimeError::OperationOutcomeUnknown);
+        }
         self.scope_terminal_result(&client, operation, &mut result)?;
         Ok(result)
     }
@@ -1947,14 +1972,18 @@ impl RemoteProject {
     ) -> Result<Value, RuntimeError> {
         tokio::time::timeout(OUTCOME_TIMEOUT, async {
             loop {
+                self.live()
+                    .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                 if let Ok(client) = self.connect(None).await {
                     if client.hello().instance_id != key.instance_id {
                         return Err(RuntimeError::OperationOutcomeUnknown);
                     }
-                    match client
+                    let outcome = client
                         .operation_outcome(target.clone(), operation, key)
-                        .await
-                    {
+                        .await;
+                    self.require_client(&*self.state.lock().await, &client)
+                        .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
+                    match outcome {
                         Ok(OperationOutcome::Completed { value }) => return Ok(value),
                         Ok(OperationOutcome::Failed { error }) => return Err(error),
                         Ok(OperationOutcome::Unknown) => {
@@ -1977,6 +2006,8 @@ impl RemoteProject {
     ) -> Result<Value, RuntimeError> {
         tokio::time::timeout(OUTCOME_TIMEOUT, async {
             loop {
+                self.live()
+                    .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                 if let Ok(client) = self.connect(None).await {
                     let path = request
                         .get("path")
@@ -1989,6 +2020,8 @@ impl RemoteProject {
                         )
                         .await
                     {
+                        self.require_client(&*self.state.lock().await, &client)
+                            .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                         // The read proves the current body and revision. It cannot
                         // prove a rename, backlink rewrite, or the write's nonce.
                         let body = request.get("content");

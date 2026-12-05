@@ -59,6 +59,15 @@ impl ConnectionFailure {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn stopped_local() -> Self {
+        Self {
+            error: RuntimeError::RuntimeUnavailable,
+            phase: ConnectionPhase::RuntimeStopped,
+            diagnostic: None,
+        }
+    }
+
     pub(super) fn hydration(error: RuntimeError) -> Self {
         if matches!(error, RuntimeError::AddressDenied) {
             // The handshake was authenticated, but the runtime does not
@@ -183,7 +192,7 @@ pub(super) struct ConnectionState {
 
 impl RemoteProject {
     pub(in crate::runtime) fn connection_status(&self, project_path: &str) -> Option<Value> {
-        (self.is_external() && self.root_key() == project_path).then(|| {
+        (self.uses_connection_recovery() && self.root_key() == project_path).then(|| {
             let mut value = json!(*self.connection_state.lock().unwrap());
             value["machineId"] = json!(self.address.machine_id);
             if let Some(phase) = *self.manually_paused.borrow() {
@@ -199,7 +208,7 @@ impl RemoteProject {
         result: Result<Value, RuntimeError>,
         package: &tauri::PackageInfo,
     ) -> Result<Value, RuntimeError> {
-        if !self.is_external() {
+        if !self.uses_connection_recovery() {
             return result;
         }
         match result {
@@ -236,7 +245,7 @@ impl RemoteProject {
         if let Some(machine_name) = machine_name {
             state.machine_name = Some(machine_name.into());
         }
-        if self.is_external() {
+        if self.uses_connection_recovery() {
             let mut status = json!(*state);
             status["machineId"] = json!(self.address.machine_id);
             let payload = json!({ "projectPath": self.root_key(), "status": status });

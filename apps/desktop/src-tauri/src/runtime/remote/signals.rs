@@ -199,7 +199,7 @@ impl RemoteProject {
                     }
                     let routes = app.state::<RemoteRoutes>();
                     // A response from a window's retired route is never delivered.
-                    routes.with_current(&label, &current, || {
+                    let _ = routes.with_current(&label, &current, || {
                         if signal["name"] == "content:web-changed" {
                             use tauri::Emitter;
                             let _ = app.emit_to(&label, crate::apps::WEB_SOURCE_CHANGED_EVENT, signal["payload"].clone());
@@ -216,6 +216,9 @@ impl RemoteProject {
         let mut previous: Option<Arc<ChannelClient>> = None;
         let mut manual = self.manually_paused.subscribe();
         loop {
+            if self.live().is_err() {
+                return;
+            }
             let phase = *manual.borrow_and_update();
             if let Some(phase) = phase {
                 self.publish_connection_state(phase, None, None, &deliver);
@@ -228,7 +231,7 @@ impl RemoteProject {
                     if manual.has_changed().unwrap_or(false) {
                         continue;
                     }
-                    if self.is_external() {
+                    if self.uses_connection_recovery() {
                         let state = self.state.lock().await;
                         if let Some(failure) = state.reconnect.failure() {
                             self.publish_connection_state(
@@ -264,19 +267,28 @@ impl RemoteProject {
             } else {
                 ConnectionPhase::Connected
             };
-            self.publish_connection_state(
-                phase,
-                Some(&client.hello().machine.name),
-                None,
-                &deliver,
-            );
-            if previous
-                .as_ref()
-                .is_some_and(|old| !Arc::ptr_eq(old, &client))
             {
-                deliver(self.refresh_signal().await);
+                let state = self.state.lock().await;
+                if self.require_client(&state, &client).is_err() {
+                    continue;
+                }
+                self.publish_connection_state(
+                    phase,
+                    Some(&client.hello().machine.name),
+                    None,
+                    &deliver,
+                );
+                if previous
+                    .as_ref()
+                    .is_some_and(|old| !Arc::ptr_eq(old, &client))
+                {
+                    // Hydration re-declared the interests before reading
+                    // snapshots. Only the current generation may request a
+                    // refresh of the renderer.
+                    deliver(self.refresh_for(&state));
+                }
+                previous = Some(client.clone());
             }
-            previous = Some(client.clone());
             while let Ok(signal) = client.next_signal().await {
                 if matches!(&signal, SignalNotification::Changed { address, name, .. } if address == &self.project_target() && name == "project:retired")
                 {
@@ -296,29 +308,30 @@ impl RemoteProject {
                     }
                 }
             }
-            if self.is_external() {
-                let mut state = self.state.lock().await;
-                if state
-                    .client
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, &client))
-                    && state.reconnect.failure().is_none()
-                {
-                    // Even channels that close immediately after hydration
-                    // must not create a hot retry loop.
-                    state
-                        .reconnect
-                        .failed(ConnectionFailure::from(RuntimeError::RuntimeUnavailable));
-                }
+            let mut state = self.state.lock().await;
+            if !state
+                .client
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &client))
+                || self.live().is_err()
+            {
+                continue;
+            }
+            if self.uses_connection_recovery() && state.reconnect.failure().is_none() {
+                // Even channels that close immediately after hydration
+                // must not create a hot retry loop.
+                state
+                    .reconnect
+                    .failed(ConnectionFailure::from(RuntimeError::RuntimeUnavailable));
             }
             self.publish_connection_state(ConnectionPhase::Reconnecting, None, None, &deliver);
         }
     }
 
-    async fn refresh_signal(&self) -> Value {
+    fn refresh_for(&self, state: &super::Connected) -> Value {
         let mut spaces: std::collections::BTreeSet<String> =
             self.spaces.lock().unwrap().values().cloned().collect();
-        spaces.extend(self.state.lock().await.watches.keys().cloned());
+        spaces.extend(state.watches.keys().cloned());
         json!({
             "name": "runtime:refresh",
             "payload": { "projectPath": self.root, "spaces": spaces }
@@ -336,9 +349,23 @@ impl RemoteProject {
             mut evidence,
         } = signal
         else {
-            self.release_web_content();
+            {
+                let state = self.state.lock().await;
+                let active = state.client.as_ref()?;
+                if !std::ptr::eq(active.as_ref(), client) {
+                    return None;
+                }
+                self.require_client(&state, active).ok()?;
+                self.release_web_content();
+            }
             self.reload_spaces(client).await?;
-            return Some(self.refresh_signal().await);
+            let state = self.state.lock().await;
+            let active = state.client.as_ref()?;
+            if !std::ptr::eq(active.as_ref(), client) {
+                return None;
+            }
+            self.require_client(&state, active).ok()?;
+            return Some(self.refresh_for(&state));
         };
         if name == "content:web-changed" {
             if address != self.project_target()

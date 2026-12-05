@@ -596,8 +596,9 @@ pub(crate) async fn runtime_request(
                 app.state::<remote::RemoteRoutes>()
                     .cancel_copy_opening(window_label);
             }
-            let stream = channel.map(|id| {
-                let channel: Channel<InvokeResponseBody> = id.channel_on(webview.clone());
+            let delivery =
+                channel.map(|id| -> Channel<InvokeResponseBody> { id.channel_on(webview.clone()) });
+            let stream = delivery.clone().map(|channel| {
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
             let navigation = if operation.starts_with("navigation_") {
@@ -673,6 +674,21 @@ pub(crate) async fn runtime_request(
                 {
                     return Err(RuntimeError::AddressDenied);
                 }
+                let stream = delivery.map(|channel| {
+                    let app = app.clone();
+                    let label = window_label.to_owned();
+                    let current = remote.clone();
+                    Stream::new(move |json| {
+                        // The delivery destination is a window, not an
+                        // everlasting copy identity. Fence frames even when
+                        // a local route has no opaque SSH copySession.
+                        app.state::<remote::RemoteRoutes>()
+                            .with_current(&label, &current, || {
+                                channel.send(InvokeResponseBody::Json(json)).is_ok()
+                            })
+                            .unwrap_or(false)
+                    })
+                });
                 let result = match &navigation {
                     Some(admission) => remote.call_navigation(&operation, params, admission).await,
                     None => remote.call(&operation, params, stream).await,

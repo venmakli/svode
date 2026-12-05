@@ -239,3 +239,107 @@ async fn prepared_local_host_rejects_a_foreign_identity_before_any_action() {
     let (result, ()) = tokio::join!(routes.local_host(local::LocalHostIntent::JoinOnly), serve);
     assert!(matches!(result, Err(RuntimeError::AddressDenied)));
 }
+
+#[tokio::test]
+async fn prepared_local_lost_create_requires_exact_key_readback_without_automatic_replay() {
+    use svode_runtime::channel::RequestAddress;
+
+    let dir = tempfile::Builder::new()
+        .prefix("sv-lost-local-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let LocalStart::Serve(listener) = start_or_connect(server.clone()).await.unwrap() else {
+        panic!()
+    };
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let address = ProjectAddress {
+        machine_id: server.identity().machine.id,
+        project_id: "project".into(),
+    };
+    let route = Arc::new(RemoteProject::local(
+        project.clone(),
+        project.clone(),
+        address.clone(),
+        Arc::new(LocalControl::new(dir.path(), "test")),
+        None,
+    ));
+    let expected = RequestAddress::Space {
+        project: address.clone(),
+        space_id: None,
+    };
+    let create = json!({"space":project,"parentPath":null,"title":"Once"});
+    let serve =
+        async {
+            let identity = server.identity();
+            let welcome =
+                async |channel: &mut LocalChannel| {
+                    let Some(Frame::Json(hello)) = read_frame(channel).await.unwrap() else {
+                        panic!()
+                    };
+                    assert_eq!(hello["type"], "hello");
+                    send(
+                        channel,
+                        json!({
+                            "type":"welcome", "generation":1, "build":"test",
+                            "machine":identity.machine, "instanceId":identity.instance_id,
+                            "capabilities":[Capability::Pages, Capability::ProjectDetails],
+                            "projection":"interface", "caller":identity.owner()
+                        }),
+                    )
+                    .await;
+                    for (name, value) in [("interest", Value::Null), ("list_spaces", json!([]))] {
+                        let Some(Frame::Json(request)) = read_frame(channel).await.unwrap() else {
+                            panic!()
+                        };
+                        assert_eq!(request.get("operation").unwrap_or(&request["type"]), name);
+                        send(channel, json!({
+                    "type":"reply", "id":request["id"], "instance_id":identity.instance_id,
+                    "outcome":{"status":"ok", "value":value}
+                })).await;
+                    }
+                };
+            let (mut channel, _) = listener.accept().await.unwrap();
+            welcome(&mut channel).await;
+            let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(request["operation"], "create_page");
+            assert_eq!(request["address"], json!(expected));
+            let key = request["key"].clone();
+            // The operation was accepted, but the reply is lost. A second
+            // connection may ask for the outcome, never dispatch create again.
+            drop(channel);
+            let (mut channel, _) = listener.accept().await.unwrap();
+            welcome(&mut channel).await;
+            let Some(Frame::Json(request)) = read_frame(&mut channel).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(request["type"], "operation_outcome");
+            assert_eq!(request["operation"], "create_page");
+            assert_eq!(request["address"], json!(expected));
+            assert_eq!(request["key"], key);
+            send(&mut channel, json!({
+            "type":"reply", "id":request["id"],"instance_id":identity.instance_id,
+            "outcome":{"status":"ok","value":{"status":"completed","value":{"path":"Once.md"}}}
+        })).await;
+            assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+        };
+    let call = async {
+        let result = route.call("create_page", create.clone(), None).await;
+        let Err(RuntimeError::CreationOutcomeUnknown { key }) = result else {
+            panic!("an accepted, unconfirmed local create needs an explicit key check: {result:?}")
+        };
+        assert_eq!(
+            route.check_page_creation(create, key).await.unwrap()["path"],
+            "Once.md"
+        );
+        route.close();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serve, call);
+    })
+    .await
+    .unwrap();
+}

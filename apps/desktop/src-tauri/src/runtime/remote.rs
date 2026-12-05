@@ -360,15 +360,20 @@ impl RemoteRoutes {
         action()
     }
 
-    fn with_current(&self, label: &str, remote: &RemoteProject, action: impl FnOnce()) {
+    pub(super) fn with_current<T>(
+        &self,
+        label: &str,
+        remote: &RemoteProject,
+        deliver: impl FnOnce() -> T,
+    ) -> Option<T> {
         let windows = self.windows.lock().unwrap();
-        if windows
+        // Signal and stream delivery are synchronous; the window cannot
+        // retarget between this source check and handing off the frame.
+        (windows
             .get(label)
             .is_some_and(|route| std::ptr::eq(route.as_ref(), remote))
-            && remote.live().is_ok()
-        {
-            action();
-        }
+            && remote.live().is_ok())
+        .then(deliver)
     }
 
     pub(crate) fn bind(&self, label: &str, remote: Arc<RemoteProject>) {
@@ -625,6 +630,25 @@ impl RemoteProject {
             playback_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             web_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         }
+    }
+
+    /// Client-only local routes use the same connection recovery contract as
+    /// external copies, without adopting their opaque path/copySession vocabulary.
+    pub(super) fn is_prepared_local(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return matches!(
+            &self.placement,
+            ProjectPlacement::Local {
+                compatibility_owner: None,
+                ..
+            }
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        false
+    }
+
+    pub(super) fn uses_connection_recovery(&self) -> bool {
+        self.is_external() || self.is_prepared_local()
     }
 
     pub(crate) fn is_external(&self) -> bool {
