@@ -1,28 +1,59 @@
-//! Private Unix transport and the installation's runtime ownership files.
+//! OS-private transport for the shared R2 channel. The existing standalone
+//! interface listener stays in service; the Agent endpoint is not started or
+//! advertised by either placement until the bridge migration.
 
-mod owner;
-
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
+use std::fmt;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{UnixListener, UnixStream};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::Connection;
+use crate::channel::{
+    ChannelClient, ChannelError, ChannelResources, ClientClass, ClientHello, SUPPORTED_GENERATIONS,
+    serve_channel,
+};
 use crate::identity::RuntimeHost;
+use crate::{ChannelRegistry, Connection, Projection};
 
-pub use owner::{LocalOwner, OwnerIdentity, Placement, ProjectLease};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use unix as platform;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use unix::{
+    LocalChannel, LocalListener, LocalOwner, LocalStart, LocalStartup, ProjectLease, connect,
+    lock_startup, server_lease_held, start_or_connect, try_lock_startup,
+};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    Desktop,
+    Standalone,
+}
+
+impl fmt::Display for Placement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Desktop => "Svode Desktop on this machine",
+            Self::Standalone => "the local standalone runtime",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerIdentity {
+    pub placement: Placement,
+    pub instance_id: Uuid,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocalError {
@@ -32,7 +63,7 @@ pub enum LocalError {
     UnsafePath(PathBuf),
     #[error("The local runtime socket path is invalid or exceeds the OS pathname limit: {0}")]
     SocketPath(PathBuf),
-    #[error("The local runtime socket peer belongs to a different OS account")]
+    #[error("The local runtime channel peer belongs to a different OS account")]
     WrongPeer,
     #[error("The running local runtime did not make its socket available: {0}")]
     Unavailable(io::Error),
@@ -50,359 +81,368 @@ pub enum LocalError {
     Task(#[from] tokio::task::JoinError),
 }
 
-#[derive(Clone)]
-struct StateDir {
-    path: PathBuf,
-    uid: u32,
-}
-
-impl StateDir {
-    fn open(config: &Path) -> Result<Self, LocalError> {
-        fs::create_dir_all(config)?;
-        let directory = Self::inspect_config(config)?;
-        match DirBuilder::new().mode(0o700).create(&directory.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        directory.verify_directory()
-    }
-
-    fn existing(config: &Path) -> Result<Self, LocalError> {
-        Self::inspect_config(config)?.verify_directory()
-    }
-
-    fn inspect_config(config: &Path) -> Result<Self, LocalError> {
-        // SAFETY: geteuid takes no parameters and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        let info = fs::metadata(config)?;
-        if info.uid() != uid || info.mode() & 0o022 != 0 {
-            return Err(LocalError::UnsafePath(config.to_path_buf()));
-        }
-        Ok(Self {
-            path: config.join(".rt"),
-            uid,
-        })
-    }
-
-    fn verify_directory(self) -> Result<Self, LocalError> {
-        let info = fs::symlink_metadata(&self.path)?;
-        self.verify(&self.path, &info, Metadata::is_dir)?;
-        Ok(self)
-    }
-
-    fn verify(
-        &self,
-        path: &Path,
-        info: &Metadata,
-        kind: impl FnOnce(&Metadata) -> bool,
-    ) -> Result<(), LocalError> {
-        if info.uid() != self.uid || info.mode() & 0o077 != 0 || !kind(info) {
-            return Err(LocalError::UnsafePath(path.to_path_buf()));
-        }
-        Ok(())
-    }
-
-    fn socket(&self) -> Result<PathBuf, LocalError> {
-        let path = self.path.join("s");
-        SocketAddr::from_pathname(&path).map_err(|_| LocalError::SocketPath(path.clone()))?;
-        Ok(path)
-    }
-
-    fn lock_file(&self, name: &str, create: bool) -> Result<File, LocalError> {
-        let path = self.path.join(name);
-        // Refuse symlinks and don't block on an unexpected FIFO.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
-        self.verify(&path, &file.metadata()?, |info| {
-            info.is_file() && info.nlink() == 1
-        })?;
-        Ok(file)
-    }
-
-    fn verify_socket(&self, path: &Path, info: &Metadata) -> Result<(), LocalError> {
-        if info.uid() != self.uid || !info.file_type().is_socket() {
-            return Err(LocalError::UnsafePath(path.to_path_buf()));
-        }
-        Ok(())
-    }
-
-    async fn connect(&self) -> Result<UnixStream, LocalError> {
-        let path = self.socket()?;
-        // An election winner can bind before chmod. The private parent
-        // already excludes other accounts during that interval.
-        self.verify_socket(&path, &fs::symlink_metadata(&path)?)?;
-        let stream = UnixStream::connect(&path).await?;
-        require_peer(&stream, self.uid)?;
-        Ok(stream)
+// Internal names, not a published discovery policy. Distinguish placements
+// without altering the existing standalone interface endpoint ("s").
+fn agent_endpoint(placement: Placement) -> &'static str {
+    match placement {
+        Placement::Desktop => "ad",
+        Placement::Standalone => "as",
     }
 }
 
-fn require_peer(stream: &UnixStream, uid: u32) -> Result<(), LocalError> {
-    if stream.peer_cred()?.uid() != uid {
-        return Err(LocalError::WrongPeer);
-    }
-    Ok(())
-}
-
-fn try_exclusive(file: &File) -> Result<bool, LocalError> {
-    match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
-/// The result of an explicit attempt to start the installation's separate runtime.
-pub enum LocalStart {
-    Serve(Box<LocalListener>),
-    Connected(UnixStream),
-}
-
-/// Join a running local runtime. This path never elects or starts a server.
-pub async fn connect(config_dir: &Path) -> Result<UnixStream, LocalError> {
-    let config = config_dir.to_owned();
-    let dir = tokio::task::spawn_blocking(move || StateDir::existing(&config)).await??;
-    dir.connect().await
-}
-
-/// Checks the server election lease, including startup and shutdown when a
-/// listener may be bound but cannot answer a handshake.
-pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
-    let config = config_dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        match StateDir::existing(&config).and_then(|dir| dir.lock_file("d", false)) {
-            Ok(lease) => Ok(!try_exclusive(&lease)?),
-            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    })
-    .await?
-}
-
-/// Serializes explicit launch requests and their manager configuration.
-pub struct LocalStartup {
-    _lock: File,
-    dir: PathBuf,
-}
-
-impl LocalStartup {
-    pub fn directory(&self) -> &Path {
-        &self.dir
-    }
-}
-
-pub async fn lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
-    startup_lock(config_dir, Duration::from_secs(20)).await
-}
-
-/// A running operation must not wait for a startup command that may be
-/// waiting for this runtime to retire.
-pub async fn try_lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
-    startup_lock(config_dir, Duration::ZERO).await
-}
-
-async fn startup_lock(config_dir: &Path, timeout: Duration) -> Result<LocalStartup, LocalError> {
-    let config = config_dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let dir = StateDir::open(&config)?;
-        let lock = dir.lock_file("start", true)?;
-        let deadline = Instant::now() + timeout;
-        while !try_exclusive(&lock)? {
-            if Instant::now() >= deadline {
-                return Err(LocalError::OwnershipBusy);
-            }
-            std::thread::sleep(RETRY_INTERVAL);
-        }
-        Ok(LocalStartup {
-            _lock: lock,
-            dir: dir.path,
-        })
-    })
-    .await?
-}
-
-/// Elect a single listener or attach to the current owner. A contender may
-/// see the election lock before the winner has bound its socket.
-pub async fn start_or_connect(host: Arc<RuntimeHost>) -> Result<LocalStart, LocalError> {
-    let config = host.config_dir().to_owned();
-    let dir = tokio::task::spawn_blocking(move || StateDir::open(&config)).await??;
-    dir.socket()?;
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    loop {
-        let try_dir = dir.clone();
-        let server = host.clone();
-        let bound =
-            tokio::task::spawn_blocking(move || BoundSocket::try_bind(&server, try_dir)).await??;
-        if let Some(bound) = bound {
-            return Ok(LocalStart::Serve(Box::new(LocalListener::new(
-                host, bound,
-            )?)));
-        }
-        match dir.connect().await {
-            Ok(stream) => return Ok(LocalStart::Connected(stream)),
-            Err(LocalError::Io(error))
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(LocalError::Unavailable(error));
-                }
-                tokio::time::sleep(RETRY_INTERVAL).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-struct BoundSocket {
-    listener: StdListener,
-    socket: SocketFile,
-    owner: LocalOwner,
-}
-
-impl BoundSocket {
-    fn try_bind(host: &RuntimeHost, dir: StateDir) -> Result<Option<Self>, LocalError> {
-        let election = dir.lock_file("d", true)?;
-        if !try_exclusive(&election)? {
-            return Ok(None);
-        }
-
-        let path = dir.socket()?;
-        // The directory protects an only-partly configured socket. Only the
-        // election winner may unlink one left by a terminated process.
-        match fs::symlink_metadata(&path) {
-            Ok(info) => {
-                // A process may have died between bind and chmod.
-                dir.verify_socket(&path, &info)?;
-                fs::remove_file(&path)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let owner = LocalOwner::new(host, dir, Placement::Standalone, Some(election))?;
-        let listener = StdListener::bind(&path)?;
-        let socket = SocketFile { path };
-        fs::set_permissions(&socket.path, Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        Ok(Some(Self {
-            listener,
-            socket,
-            owner,
-        }))
-    }
-}
-
-struct SocketFile {
-    path: PathBuf,
-}
-
-impl Drop for SocketFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-/// A running installation server. The socket and election lock remain held
-/// until the listener and any work using its owner have been released.
-pub struct LocalListener {
-    listener: UnixListener,
-    _socket: SocketFile,
-    owner: LocalOwner,
+/// Dormant OS-private Agent transport shared by the two runtime placements.
+/// Construction belongs to the placement, not to a client-provided class,
+/// participant or project. There is deliberately no startup/registration here.
+pub struct AgentListener {
+    listener: platform::AgentListener,
     host: Arc<RuntimeHost>,
 }
 
-impl LocalListener {
-    fn new(host: Arc<RuntimeHost>, bound: BoundSocket) -> Result<Self, LocalError> {
-        Ok(Self {
-            listener: UnixListener::from_std(bound.listener)?,
-            _socket: bound.socket,
-            owner: bound.owner,
-            host,
+impl AgentListener {
+    pub async fn bind(host: Arc<RuntimeHost>, placement: Placement) -> Result<Self, LocalError> {
+        let listener = platform::AgentListener::bind(host.config_dir(), placement).await?;
+        Ok(Self { listener, host })
+    }
+
+    pub async fn accept(&mut self) -> Result<AcceptedAgent, LocalError> {
+        Ok(AcceptedAgent {
+            stream: self.listener.accept().await?,
+            host: self.host.clone(),
         })
     }
+}
 
-    pub fn owner(&self) -> &LocalOwner {
-        &self.owner
-    }
+/// The accepting host obtained the stream only after verifying the OS peer.
+/// No caller can supply an identity or request the Interface projection.
+pub struct AcceptedAgent {
+    stream: platform::AgentStream,
+    host: Arc<RuntimeHost>,
+}
 
-    /// A connection can reach the shared protocol only after the OS peer's
-    /// account has been verified. The client hello confers no privileges.
-    pub async fn accept(&self) -> Result<(LocalChannel, Connection), LocalError> {
-        loop {
-            let (stream, _) = self.listener.accept().await?;
-            match require_peer(&stream, self.owner.uid()) {
-                Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotConnected => {
-                    // A client can abandon a startup probe before macOS
-                    // supplies its peer credentials.
-                    continue;
-                }
-                result => result?,
-            }
-            let channel = LocalChannel {
-                stream,
-                _owner: self.owner.clone(),
-            };
-            return Ok((channel, self.host.embedded_connection()));
-        }
+impl AcceptedAgent {
+    /// Admit the unmanaged owner on the existing byte-channel dispatcher.
+    /// No tools are bound/published until the complete bridge migration; the
+    /// empty Agent projection denies UI operations even with a Desktop hello.
+    pub async fn serve(self, build: &str) -> Result<(), ChannelError> {
+        let connection = Connection::authenticated(Projection::Agent, self.host.identity().owner());
+        serve_channel(
+            self.stream,
+            &self.host,
+            &connection,
+            &ChannelRegistry::new([]),
+            build,
+            |_, _, _| false,
+            ChannelResources::default(),
+        )
+        .await
     }
 }
 
-/// The authenticated server stream keeps the elected instance alive while it drains.
-pub struct LocalChannel {
-    stream: UnixStream,
-    _owner: LocalOwner,
+#[derive(Debug, thiserror::Error)]
+pub enum AgentConnectError {
+    #[error(transparent)]
+    Transport(#[from] LocalError),
+    #[error(transparent)]
+    Channel(#[from] ChannelError),
+    #[error("The local runtime did not authenticate an Agent connection")]
+    WrongProjection,
 }
 
-impl AsyncRead for LocalChannel {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+/// Connect only to an existing private Agent endpoint; never elect, start or
+/// fall back to another role. This entry point is not used by the legacy bridge.
+pub async fn connect_agent(
+    config: &Path,
+    placement: Placement,
+    build: &str,
+) -> Result<ChannelClient, AgentConnectError> {
+    let stream = platform::connect_agent(config, placement).await?;
+    let client = ChannelClient::connect(
+        stream,
+        ClientHello {
+            generations: SUPPORTED_GENERATIONS,
+            client_class: ClientClass::AgentBridge,
+            build: build.to_owned(),
+        },
+    )
+    .await?;
+    if client.hello().projection != Projection::Agent {
+        return Err(AgentConnectError::WrongProjection);
     }
-}
-
-impl AsyncWrite for LocalChannel {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, data)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
+    Ok(client)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Capability, RuntimeError,
+        channel::{Rejection, RequestAddress},
+    };
+    use serde_json::Map;
+    use svode_core::runtime::identity::DeviceIdentity;
+    use tokio::task::JoinHandle;
+
+    fn fixture() -> tempfile::TempDir {
+        // Keep the Unix socket pathname short enough for macOS sockaddr_un.
+        #[cfg(unix)]
+        return tempfile::Builder::new()
+            .prefix("agent-r2-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        #[cfg(windows)]
+        tempfile::tempdir().unwrap()
+    }
+
+    fn placements() -> &'static [Placement] {
+        #[cfg(unix)]
+        return &[Placement::Desktop, Placement::Standalone];
+        #[cfg(windows)]
+        &[Placement::Desktop]
+    }
+
+    async fn accept_one(listener: &mut AgentListener) -> JoinHandle<Result<(), ChannelError>> {
+        let accepted = listener.accept().await.unwrap();
+        tokio::spawn(async move { accepted.serve("test").await })
+    }
+
+    async fn assert_agent(client: &ChannelClient, host: &RuntimeHost) {
+        assert_eq!(client.hello().projection, Projection::Agent);
+        assert_eq!(client.hello().caller, host.identity().owner());
+        assert_eq!(client.hello().instance_id, host.identity().instance_id);
+        assert!(client.hello().capabilities.is_empty());
+        assert!(matches!(
+            client
+                .call(RequestAddress::Host, "attachments_list", Map::new())
+                .await,
+            Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
+        ));
+        assert!(matches!(
+            client
+                .set_signal_interest(RequestAddress::Host, Capability::Attachments, true)
+                .await,
+            Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
+        ));
+        assert!(matches!(
+            client
+                .open_bytes(
+                    RequestAddress::Host,
+                    Capability::Attachments,
+                    "object".into()
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::ProjectionDenied))
+        ));
+    }
 
     #[tokio::test]
-    async fn authenticate_kernel_peer_before_trusting_local_channel() {
-        let (first, second) = UnixStream::pair().unwrap();
-        // SAFETY: geteuid takes no parameters and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        assert!(require_peer(&first, uid).is_ok());
+    async fn dormant_local_agent_is_owner_scoped_and_supports_concurrent_clients_and_reconnect() {
+        for &placement in placements() {
+            let dir = fixture();
+            let config = dir.path().join("c");
+            let host = Arc::new(RuntimeHost::open(&config).unwrap());
+            // Mere runtime identity initialization does not expose a bridge.
+            assert!(connect_agent(&config, placement, "test").await.is_err());
+            let mut listener = AgentListener::bind(host.clone(), placement).await.unwrap();
+            assert!(matches!(
+                AgentListener::bind(host.clone(), placement).await,
+                Err(LocalError::OwnershipBusy)
+            ));
+
+            let (first, task1) = tokio::join!(
+                connect_agent(&config, placement, "test"),
+                accept_one(&mut listener)
+            );
+            let first = first.unwrap();
+            assert_agent(&first, &host).await;
+            let (second, task2) = tokio::join!(
+                connect_agent(&config, placement, "test"),
+                accept_one(&mut listener)
+            );
+            let second = second.unwrap();
+            assert_agent(&second, &host).await;
+            // Abrupt client disconnect cannot take the other link or listener down.
+            drop(first);
+            task1.await.unwrap().unwrap();
+            assert_agent(&second, &host).await;
+            second.close().await.unwrap();
+            task2.await.unwrap().unwrap();
+
+            let (reconnected, task3) = tokio::join!(
+                connect_agent(&config, placement, "test"),
+                accept_one(&mut listener)
+            );
+            let reconnected = reconnected.unwrap();
+            assert_agent(&reconnected, &host).await;
+            drop(listener);
+            // Retirement retains the endpoint lease while an accepted channel drains.
+            assert!(matches!(
+                AgentListener::bind(host.clone(), placement).await,
+                Err(LocalError::OwnershipBusy)
+            ));
+            reconnected.close().await.unwrap();
+            task3.await.unwrap().unwrap();
+            assert!(connect_agent(&config, placement, "test").await.is_err());
+
+            let restarted = Arc::new(RuntimeHost::open(&config).unwrap());
+            assert_ne!(
+                host.identity().instance_id,
+                restarted.identity().instance_id
+            );
+            let mut listener = AgentListener::bind(restarted.clone(), placement)
+                .await
+                .unwrap();
+            let (client, server) = tokio::join!(
+                connect_agent(&config, placement, "test"),
+                accept_one(&mut listener)
+            );
+            let client = client.unwrap();
+            assert_agent(&client, &restarted).await;
+            client.close().await.unwrap();
+            server.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn local_agent_role_cannot_be_upgraded_by_client_hello() {
+        let dir = fixture();
+        let config = dir.path().join("c");
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        let placement = Placement::Desktop;
+        let mut listener = AgentListener::bind(host.clone(), placement).await.unwrap();
+
+        let desktop_hello = || ClientHello {
+            generations: SUPPORTED_GENERATIONS,
+            client_class: ClientClass::Desktop,
+            build: "pretend-desktop".into(),
+        };
+        let (client, served) = tokio::join!(
+            async {
+                let stream = platform::connect_agent(&config, placement).await.unwrap();
+                ChannelClient::connect(stream, desktop_hello())
+                    .await
+                    .unwrap()
+            },
+            accept_one(&mut listener)
+        );
+        assert_agent(&client, &host).await;
+        client.close().await.unwrap();
+        served.await.unwrap().unwrap();
+
+        let (attempt, served) = tokio::join!(
+            async {
+                let stream = platform::connect_agent(&config, placement).await.unwrap();
+                ChannelClient::connect_owner(
+                    stream,
+                    desktop_hello(),
+                    DeviceIdentity {
+                        id: Uuid::new_v4(),
+                        name: "pretend-device".into(),
+                    },
+                    None,
+                )
+                .await
+            },
+            accept_one(&mut listener)
+        );
         assert!(matches!(
-            require_peer(&second, uid ^ 1),
-            Err(LocalError::WrongPeer)
+            attempt,
+            Err(ChannelError::Rejected(Rejection::OwnerIdentityUnavailable))
         ));
+        served.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_client_rejects_an_interface_welcome() {
+        let dir = fixture();
+        let config = dir.path().join("c");
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        let placement = Placement::Desktop;
+        let mut listener = platform::AgentListener::bind(&config, placement)
+            .await
+            .unwrap();
+        let (attempt, served) = tokio::join!(connect_agent(&config, placement, "test"), async {
+            let io = listener.accept().await.unwrap();
+            serve_channel(
+                io,
+                &host,
+                &host.embedded_connection(),
+                &ChannelRegistry::new([]),
+                "test",
+                |_, _, _| false,
+                ChannelResources::default(),
+            )
+            .await
+        });
+        assert!(matches!(attempt, Err(AgentConnectError::WrongProjection)));
+        served.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedded_and_standalone_dormant_agent_endpoints_can_coexist() {
+        let dir = fixture();
+        let config = dir.path().join("c");
+        let embedded = Arc::new(RuntimeHost::open(&config).unwrap());
+        let standalone = Arc::new(RuntimeHost::open(&config).unwrap());
+        let mut desktop = AgentListener::bind(embedded.clone(), Placement::Desktop)
+            .await
+            .unwrap();
+        let mut server = AgentListener::bind(standalone.clone(), Placement::Standalone)
+            .await
+            .unwrap();
+        // Existing standalone Interface placement retains and independently
+        // binds the original "s" socket (no migration of current consumers).
+        let LocalStart::Serve(interface) = start_or_connect(standalone.clone()).await.unwrap()
+        else {
+            panic!("standalone interface listener could not bind");
+        };
+        let (desktop_client, desktop_task) = tokio::join!(
+            connect_agent(&config, Placement::Desktop, "test"),
+            accept_one(&mut desktop)
+        );
+        let (server_client, server_task) = tokio::join!(
+            connect_agent(&config, Placement::Standalone, "test"),
+            accept_one(&mut server)
+        );
+        assert_agent(desktop_client.as_ref().unwrap(), &embedded).await;
+        assert_agent(server_client.as_ref().unwrap(), &standalone).await;
+
+        let (interface_client, interface_task) = tokio::join!(
+            async {
+                ChannelClient::connect(
+                    connect(&config).await.unwrap(),
+                    ClientHello {
+                        generations: SUPPORTED_GENERATIONS,
+                        client_class: ClientClass::Desktop,
+                        build: "test".into(),
+                    },
+                )
+                .await
+                .unwrap()
+            },
+            async {
+                let (io, connection) = interface.accept().await.unwrap();
+                let host = standalone.clone();
+                tokio::spawn(async move {
+                    serve_channel(
+                        io,
+                        &host,
+                        &connection,
+                        &ChannelRegistry::new([]),
+                        "test",
+                        |_, _, _| false,
+                        ChannelResources::default(),
+                    )
+                    .await
+                })
+            }
+        );
+        assert_eq!(interface_client.hello().projection, Projection::Interface);
+        interface_client.close().await.unwrap();
+        interface_task.await.unwrap().unwrap();
+        desktop_client.unwrap().close().await.unwrap();
+        server_client.unwrap().close().await.unwrap();
+        desktop_task.await.unwrap().unwrap();
+        server_task.await.unwrap().unwrap();
     }
 }

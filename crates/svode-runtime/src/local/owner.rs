@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -7,35 +6,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::identity::RuntimeHost;
 
-use super::{CONNECT_TIMEOUT, LocalError, RETRY_INTERVAL, StateDir, try_exclusive};
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Placement {
-    Desktop,
-    Standalone,
-}
-
-impl fmt::Display for Placement {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Desktop => "Svode Desktop on this machine",
-            Self::Standalone => "the local standalone runtime",
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OwnerIdentity {
-    pub placement: Placement,
-    pub instance_id: Uuid,
-}
+use super::{
+    CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, StateDir, try_exclusive,
+};
 
 /// One instance's exclusive project claims. Multiple consumers in this
 /// instance hold the same lease until the last active consumer leaves.

@@ -21,7 +21,7 @@ pub mod git;
 pub mod identity;
 pub mod index;
 pub mod lifecycle;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local;
 pub mod mcp;
 pub mod navigation;
