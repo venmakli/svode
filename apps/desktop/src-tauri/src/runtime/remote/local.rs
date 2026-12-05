@@ -4,6 +4,7 @@
 mod catalogue;
 pub(super) mod home;
 mod provisioning;
+mod variables;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -283,7 +284,13 @@ impl LocalHostRoute {
                 (matches!(address, Address::Host)
                     && matches!(route.scope, Scope::Host | Scope::HostOrProject)
                     && route.kind != Kind::Subscription
-                    && route.channel_fields == Some(&[])
+                    && (route.channel_fields == Some(&[])
+                        // A Global Variables call has no project scope/context.
+                        // The registry's nested projectPath fields are optional
+                        // in this Host address form; nothing is stripped here.
+                        || (route.capability == Capability::Variables
+                            && route.scope == Scope::HostOrProject
+                            && route.channel_fields.is_some()))
                     && route.relative_fields.is_empty()
                     && !route.channel_stream)
                     .then_some(route)

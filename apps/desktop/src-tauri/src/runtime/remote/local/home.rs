@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, json};
 use svode_runtime::channel::{RequestAddress, SignalNotification};
 use svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD;
-use svode_runtime::signals::{ProjectSignal, Signal};
+use svode_runtime::signals::{ProjectSignal, Signal, VariablesChange};
 use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
@@ -87,17 +87,37 @@ impl RemoteRoutes {
         // Subscribe before the first invalidation/read. A registry change
         // during the read cannot be lost between channel and snapshot.
         host.set_catalogue_interest(true).await?;
+        // Variables are installation-wide, not delivered by a specific
+        // project window. Older hosts without this capability can still
+        // provide the catalogue; a Variables action will report unavailable.
+        if host
+            .channel
+            .hello()
+            .capabilities
+            .contains(&Capability::Variables)
+        {
+            host.channel
+                .set_signal_interest(RequestAddress::Host, Capability::Variables, true)
+                .await
+                .map_err(channel_error)?;
+        }
 
         let deliverable = Arc::new(Mutex::new(true));
         let relay = tokio::spawn({
             let host = host.clone();
             let deliverable = deliverable.clone();
             async move {
-                let invalidate = || {
+                let publish = |signal| {
                     let active = deliverable.lock().unwrap();
                     if *active {
-                        deliver(Signal::Project(ProjectSignal::RegistryChanged(())));
+                        deliver(signal);
                     }
+                };
+                let catalogue = || publish(Signal::Project(ProjectSignal::RegistryChanged(())));
+                let variables = || publish(Signal::variables(VariablesChange::Unspecified(())));
+                let invalidate = || {
+                    catalogue();
+                    variables();
                 };
                 invalidate();
                 loop {
@@ -106,7 +126,14 @@ impl RemoteRoutes {
                             address: RequestAddress::Host,
                             name,
                             evidence,
-                        }) if name == "projects:changed" && evidence.is_null() => invalidate(),
+                        }) if name == "projects:changed" && evidence.is_null() => catalogue(),
+                        Ok(SignalNotification::Changed {
+                            address: RequestAddress::Host,
+                            name,
+                            evidence,
+                        }) if name == "app-settings:variables-changed" && evidence.is_null() => {
+                            variables()
+                        }
                         Ok(SignalNotification::Refresh) => invalidate(),
                         Ok(_) => {}
                         // The server has dropped this hold. Invalidate the

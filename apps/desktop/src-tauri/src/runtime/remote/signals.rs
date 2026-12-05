@@ -62,6 +62,11 @@ impl RemoteProject {
             _ => &[],
         };
         for &companion in companions {
+            // The prepared own-installation Home connection delivers
+            // Variables to all local windows, independent of project routes.
+            if companion == Capability::Variables && self.is_prepared_local() {
+                continue;
+            }
             if client.hello().capabilities.contains(&companion) {
                 client
                     .set_signal_interest(target.clone(), companion, enabled)

@@ -2,6 +2,7 @@ mod admission;
 mod catalogue;
 mod copies;
 mod recovery;
+mod storage;
 use super::*;
 
 use std::fs;

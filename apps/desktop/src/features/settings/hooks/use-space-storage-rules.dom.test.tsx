@@ -226,6 +226,23 @@ if (process.env.SVODE_STORAGE_RULES_TEST !== "1") {
     }
   });
 
+  test("local LFS uses the exact project's host availability rather than an unqualified Git read", async () => {
+    const h = await setup("local", {
+      lfsExtensions: ["png"],
+      lfsThresholdBytes: null,
+      localExtensions: [],
+    });
+    try {
+      expect(h.state.external).toBe(false);
+      expect(h.state.lfsAvailabilityLoaded).toBe(true);
+      expect(h.state.lfsAvailable).toBe(true);
+      expect(h.state.lfsVersion).toBe("host-fixture");
+      expect(h.commands).not.toContain("git_check_availability");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
   test("remote LFS uses selected host availability and shows auth only after explicit diagnostic", async () => {
     const h = await setup(
       "lfs-remote",

@@ -10,9 +10,7 @@ import {
 } from "@/platform/git/git-api";
 
 import {
-  getGitAvailability,
   getGitStatusSnapshot,
-  type GitAvailability,
   type GitStatus,
   type GitUserPolicy,
 } from "@/features/git";
@@ -77,10 +75,6 @@ export function getSettingsGitRemote(
 
 export function getSettingsGitStatus(spacePath: string): Promise<GitStatus> {
   return getGitStatusSnapshot(spacePath);
-}
-
-export function getSettingsGitAvailability(): Promise<GitAvailability> {
-  return getGitAvailability();
 }
 
 export function setGitRemote(

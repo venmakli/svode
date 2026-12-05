@@ -10,7 +10,6 @@ import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   diagnoseLfsRemote as diagnoseLfsRemoteApi,
   getLfsStatus,
-  getSettingsGitAvailability,
   listenLfsStateChanged,
   repairLfs as repairLfsApi,
   type LfsRemoteDiagnostic,
@@ -71,7 +70,7 @@ export function useSpaceStorageLfs({
         projectPath,
         spaceId: currentSpaceId,
       });
-      if (external && ownerKeyRef.current === ownerKey) {
+      if (ownerKeyRef.current === ownerKey) {
         setLfsAvailable(status.gitLfsAvailable === true);
         setLfsVersion(status.gitLfsVersion ?? null);
         setLfsAvailabilityLoaded(true);
@@ -86,7 +85,7 @@ export function useSpaceStorageLfs({
       }
     } catch (err) {
       console.warn("get_lfs_status failed:", err);
-      if (external && ownerKeyRef.current === ownerKey) {
+      if (ownerKeyRef.current === ownerKey) {
         setLfsAvailable(false);
         setLfsVersion(null);
         setLfsAvailabilityLoaded(false);
@@ -100,23 +99,7 @@ export function useSpaceStorageLfs({
         setLfsUnsent(null);
       }
     }
-  }, [projectPath, currentSpaceId, ownerKey, external]);
-
-  const loadLfsAvailability = useCallback(async () => {
-    const owner = ownerKeyRef.current;
-    try {
-      const avail = await getSettingsGitAvailability();
-      if (owner !== ownerKeyRef.current) return;
-      setLfsAvailable(avail.gitLfs);
-      setLfsVersion(avail.gitLfsVersion);
-    } catch {
-      if (owner !== ownerKeyRef.current) return;
-      setLfsAvailable(false);
-      setLfsVersion(null);
-    } finally {
-      if (owner === ownerKeyRef.current) setLfsAvailabilityLoaded(true);
-    }
-  }, []);
+  }, [projectPath, currentSpaceId, ownerKey]);
 
   useEffect(() => {
     if (!open) return;
@@ -124,8 +107,8 @@ export function useSpaceStorageLfs({
     setLfsAvailable(false);
     setLfsRemoteAuthOpen(false);
     setLfsRemoteAuthChallenge(null);
-    if (!external) void loadLfsAvailability();
-  }, [open, projectPath, external, loadLfsAvailability]);
+    setLfsVersion(null);
+  }, [open, projectPath, currentSpaceId]);
 
   const runLfsRemoteDiagnostic = useCallback(
     async (

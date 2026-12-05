@@ -152,6 +152,8 @@ if (process.env.SVODE_S3_TEST !== "1") {
                 ? "ready"
                 : "missing-creds",
             missing,
+            gitLfsAvailable: true,
+            gitLfsVersion: "3.7.1",
           };
         }
         if (command === "diagnose_lfs_policy")

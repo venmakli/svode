@@ -642,6 +642,20 @@ pub(crate) async fn runtime_request(
             {
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(result) = app
+                .state::<remote::RemoteRoutes>()
+                .try_prepared_host_variables(
+                    window_label,
+                    &operation,
+                    &params,
+                    copy_session,
+                    app.package_info(),
+                )
+                .await?
+            {
+                return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+            }
             let navigation = if operation.starts_with("navigation_") {
                 remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
                     .await?
@@ -839,6 +853,25 @@ pub(crate) async fn runtime_request(
             let subscriber = connection_id
                 .and_then(|id| signals.subscriber(label, id))
                 .ok_or_else(|| AppError::General("Runtime signal channel is closed".into()))?;
+            // Own-installation execution-host invalidations are relayed
+            // by the retained host. An external execution-host subscription
+            // must carry its exact copy session and use that project's route.
+            if app.state::<remote::RemoteRoutes>().is_client_only()
+                && copy_session.is_none()
+                && matches!(&scope, svode_runtime::signals::SignalScope::ExecutionHost)
+            {
+                subscriber.set_signal_interest(scope.clone(), enabled)?;
+                // Other execution-host capabilities still use their local
+                // project connection while their Home consumers migrate.
+                if let Some(remote) = app
+                    .state::<remote::RemoteRoutes>()
+                    .window(window_label)
+                    .filter(|route| !route.is_external())
+                {
+                    remote.set_interest(scope, enabled).await?;
+                }
+                return Ok(Response::new(InvokeResponseBody::Json("null".into())));
+            }
             if let Some(remote) = app
                 .state::<remote::RemoteRoutes>()
                 .window(window_label)

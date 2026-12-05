@@ -2291,6 +2291,55 @@ async fn storage_and_variables_are_scoped_to_the_selected_machine_and_nested_own
 }
 
 #[tokio::test]
+async fn prepared_host_variables_require_the_exact_external_copy_session() {
+    let fixture = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(&fixture.path().join("host-one"), "left", "left");
+    let right = ServedCopy::new(&fixture.path().join("host-two"), "right", "right");
+    left.storage_caps.store(true, Ordering::Relaxed);
+    right.storage_caps.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::client_only(fixture.path().join("local-installation"));
+    let left_key = routes.prepare_copy(left.address.clone(), left.connector());
+    let right_key = routes.prepare_copy(right.address.clone(), right.connector());
+    let package = tauri::PackageInfo {
+        name: "fixture".into(),
+        version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+        authors: "",
+        description: "",
+        crate_name: "",
+    };
+    let left_route = choose(&routes, &left_key).await;
+    let left_session = left_route.copy_session();
+    let host_call = async |session| {
+        routes
+            .try_prepared_host_variables(
+                "window",
+                "get_app_variables",
+                &json!({}),
+                session,
+                &package,
+            )
+            .await
+    };
+    assert_eq!(
+        host_call(left_session).await.unwrap().unwrap()["owners"][0]["label"],
+        "left"
+    );
+    // Retargeting never permits a request captured for the previous host.
+    let right_route = choose(&routes, &right_key).await;
+    assert!(matches!(
+        host_call(left_session).await,
+        Err(RuntimeError::RuntimeRestarted)
+    ));
+    assert_eq!(
+        host_call(right_route.copy_session())
+            .await
+            .unwrap()
+            .unwrap()["owners"][0]["label"],
+        "right"
+    );
+}
+
+#[tokio::test]
 async fn routine_definitions_resolve_the_issued_root_child_and_collection_owners() {
     let fixture = tempfile::tempdir().unwrap();
     let a = ServedCopy::new(&fixture.path().join("host-a"), "A", "Body A");

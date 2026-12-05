@@ -155,7 +155,9 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         let signals = crate::runtime::RuntimeSignals::default();
         signals.subscribe_for_test("home", SignalScope::Host, move |body| {
             let value = body.deserialize::<Value>().unwrap();
-            let _ = sender.send(value);
+            if value["name"] == "projects:changed" {
+                let _ = sender.send(value);
+            }
             Ok(())
         });
         assert!(matches!(
