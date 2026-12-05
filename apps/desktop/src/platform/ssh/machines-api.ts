@@ -1,3 +1,4 @@
+import { retryLocalHomeRuntime } from "@/platform/runtime/client";
 import { invokeCommand } from "@/platform/native/invoke";
 import type { ProjectConnectionPhase } from "@/platform/runtime/connection";
 import type {
@@ -56,6 +57,7 @@ export type MachineReportDto = {
   cleanupPending: boolean;
   connected: boolean;
   embedded: boolean;
+  localClient?: boolean;
 };
 
 export type StopOutcomeDto =
@@ -74,6 +76,11 @@ export function disconnectMachine(machineId: string) {
 
 export function forgetMachine(machineId: string) {
   return invokeCommand<void>("ssh_machine_forget", { machineId });
+}
+
+/** Explicit own-machine admission; reading Machine status never starts it. */
+export function connectLocalMachine(): Promise<void> {
+  return retryLocalHomeRuntime();
 }
 
 export function stopLocalMachine(confirmation: string) {

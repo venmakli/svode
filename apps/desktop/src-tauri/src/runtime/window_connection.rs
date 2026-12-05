@@ -29,6 +29,11 @@ pub(crate) enum DesktopRequest {
     deny_unknown_fields
 )]
 pub(crate) enum WindowConnectionRequest {
+    RetryLocalHome,
+    RecheckProjectConfiguration {
+        id: String,
+        explicit: bool,
+    },
     ProjectConnectionStatus {
         project_path: String,
     },
@@ -72,6 +77,29 @@ impl WindowConnectionRequest {
                 .window(window)
                 .filter(|route| copy_session.is_none() || copy_session == route.copy_session());
             match self {
+                Self::RetryLocalHome => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if routes.is_client_only() && copy_session.is_none() {
+                        super::remote::local::windows::ensure_home(app)
+                            .await
+                            .map_err(super::remote::local::windows::home_failure)?;
+                        return Ok(Value::Null);
+                    }
+                    if copy_session.is_none() {
+                        Ok(Value::Null)
+                    } else {
+                        Err(RuntimeError::AddressDenied)
+                    }
+                }
+                Self::RecheckProjectConfiguration { id, explicit } => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if routes.is_client_only() && copy_session.is_none() {
+                        return super::remote::local::windows::recheck(app, window, id, explicit)
+                            .await;
+                    }
+                    let _ = (id, explicit);
+                    Err(RuntimeError::AddressDenied)
+                }
                 Self::ProjectConnectionStatus { project_path } => Ok(route
                     .and_then(|route| route.connection_status(&project_path))
                     .unwrap_or(Value::Null)),
@@ -79,6 +107,13 @@ impl WindowConnectionRequest {
                     let route = route
                         .filter(|route| route.connection_status(&project_path).is_some())
                         .ok_or(RuntimeError::AddressDenied)?;
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if route.is_prepared_local() {
+                        super::remote::local::windows::retry_project(app, window, &route).await?;
+                    } else {
+                        route.retry_connection().await?;
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                     route.retry_connection().await?;
                     if !routes.current(window, &route) {
                         return Err(RuntimeError::AddressDenied);

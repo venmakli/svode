@@ -320,6 +320,7 @@
   "home_clone_action": "Клонировать",
   "home_clone_cancel": "Отмена",
   "home_cloning": "Клонируется...",
+  "home_project_list_failed": "Не удалось загрузить проекты",
   "home_projects": "Проекты",
   "home_project_start_chat": "Начать чат",
   "home_project_start_chat_in": "Начать чат в «{project}»",

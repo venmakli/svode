@@ -29,3 +29,31 @@ export function listenCurrentAppWindowEvent<T>(
     listener(received.payload),
   );
 }
+
+/** The native host enables this callback only in the prepared client placement. */
+export async function registerWindowCloseGuard(
+  guard: (attempt: number) => Promise<void>,
+): Promise<() => void> {
+  const listen = await listenCurrentAppWindowEvent<number>(
+    "app-windows:close-guard",
+    (attempt) => {
+      void guard(attempt).catch((error) =>
+        console.warn("Window close guard failed:", error),
+      );
+    },
+  );
+  try {
+    await invokeCommand<void>("register_window_close_guard");
+    return listen;
+  } catch (error) {
+    listen();
+    throw error;
+  }
+}
+
+export function completeWindowCloseGuard(attempt: number, allowed: boolean) {
+  return invokeCommand<void>("complete_window_close_guard", {
+    attempt,
+    allowed,
+  });
+}

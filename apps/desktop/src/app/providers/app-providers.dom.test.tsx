@@ -56,6 +56,9 @@ if (!scenario) {
     PageFilenameWarningDialog: () => null,
   }));
   bunMock.module("@/components/ui/sonner", () => ({ Toaster: () => null }));
+  bunMock.module("./window-close-guard", () => ({
+    useWindowCloseGuard: () => undefined,
+  }));
   bunMock.module("./settings-dialogs", () => ({
     SettingsDialogs: () => null,
   }));

@@ -161,6 +161,89 @@ if (process.env.SVODE_SPACE_CONFIG_ALERT_DOM !== "1") {
     clearNativeMocks();
   });
 
+  test("prepared degraded root recheck admits the exact window before loading stores", async () => {
+    useSpaceStore.setState(initialState, true);
+    const fallback = space("root", "/project", {
+      configUnreadable: { kind: "notJson" },
+    });
+    const repaired = space("root", "/project", { name: "Repaired" });
+    let listed = fallback;
+    const reads: string[] = [];
+    const rechecks: boolean[] = [];
+    const opening = (project: SpaceInfo, degradedRoute: boolean) => ({
+      kind: "opened",
+      config: {
+        name: project.name,
+        icon: project.icon,
+        description: project.description,
+      },
+      project,
+      degradedRoute,
+    });
+    mockNativeIpc(
+      (command, args) => {
+        if (command === "mcp_set_active_context") return null;
+        if (command !== "runtime_request")
+          throw new Error(`unexpected ${command}`);
+        const { request } = args as {
+          request: {
+            type: string;
+            operation?: string;
+            id?: string;
+            explicit?: boolean;
+          };
+        };
+        if (request.type === "recheck_project_configuration") {
+          expect(request.id).toBe("root");
+          rechecks.push(Boolean(request.explicit));
+          return opening(
+            request.explicit ? repaired : fallback,
+            !request.explicit,
+          );
+        }
+        if (request.operation === "list_projects") return [listed];
+        if (request.operation === "open_project")
+          return opening(fallback, true);
+        throw new Error(`unexpected ${request.operation}`);
+      },
+      { rawRuntimeRequests: true },
+    );
+    useSpaceStore.setState({
+      rootSpaces: [fallback],
+      rootsLoaded: true,
+      loadTreeChildren: async (id) => {
+        reads.push(`tree:${id}`);
+      },
+      loadExpandedPaths: async (id) => {
+        reads.push(`expand:${id}`);
+      },
+      loadSpaces: async (path) => {
+        reads.push(`spaces:${path}`);
+      },
+    });
+    expect(await useSpaceStore.getState().openRoot("root")).toBe("opened");
+    expect(useSpaceStore.getState().activeRootDegradedRoute).toBe(true);
+    expect(reads).toEqual([]);
+
+    // A repaired catalogue projection is not evidence of operational admission.
+    listed = repaired;
+    await useSpaceStore.getState().refreshRootSpaces();
+    expect(
+      useSpaceStore.getState().rootSpaces[0]?.configUnreadable,
+    ).toBeDefined();
+    await useSpaceStore.getState().recheckSpaceConfigs();
+    expect(rechecks).toEqual([false]);
+    expect(reads).toEqual([]);
+
+    await dom.render(<SpaceConfigAlert space={fallback} owner="project" />);
+    await click(m.space_config_unreadable_recheck());
+    expect(rechecks).toEqual([false, true]);
+    expect(useSpaceStore.getState().activeRootDegradedRoute).toBe(false);
+    expect(useSpaceStore.getState().activeRootName).toBe("Repaired");
+    expect(reads).toEqual(["tree:root", "expand:root", "spaces:/project"]);
+    clearNativeMocks();
+  });
+
   test("window focus reads an unreadable config again, a readable one is left alone", async () => {
     useSpaceStore.setState(initialState, true);
     let rechecked = 0;

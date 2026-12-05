@@ -61,7 +61,8 @@ export function MachineBlock({
   const [open, setOpen] = useState(!machine || !!focused);
   const heading = useRef<HTMLElement | null>(null);
   const status = useMachineStatus(machine?.machine.id, catalogRevision);
-  const { report, pending, error, refresh } = status;
+  const { report, pending, error, refresh, connect, connecting, connectError } =
+    status;
   const profile = useMachineProfile(
     machine?.machine.id ?? "",
     Boolean(machine && open),
@@ -82,7 +83,9 @@ export function MachineBlock({
   const phase = pending
     ? m.settings_machines_checking_status()
     : report
-      ? report.phase === "connected" && machine && !report.connected
+      ? report.phase === "connected" &&
+        (machine || report.localClient) &&
+        !report.connected
         ? m.settings_machines_available()
         : connectionLabel(report.phase)
       : m.settings_machines_unknown();
@@ -214,6 +217,26 @@ export function MachineBlock({
             </SettingsRow>
           </>
         )}
+        {!machine &&
+          report?.localClient &&
+          report.phase !== "stopping" &&
+          (!report.connected ||
+            !["connected", "restarted"].includes(report.phase)) && (
+            <SettingsRow
+              label={m.settings_machines_connection()}
+              error={connectError ?? undefined}
+            >
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={pending || connecting}
+                aria-busy={connecting || undefined}
+                onClick={() => void connect()}
+              >
+                {m.settings_machines_connect()}
+              </Button>
+            </SettingsRow>
+          )}
         {!machine && report?.lifecycle && (
           <SettingsRow
             label={m.settings_machines_stop()}

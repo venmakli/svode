@@ -557,7 +557,8 @@ pub(crate) async fn runtime_request(
                 let projects = app
                     .state::<remote::RemoteRoutes>()
                     .refresh_local_catalogue()
-                    .await?;
+                    .await
+                    .map_err(remote::local::windows::home_failure)?;
                 let handle = app.clone();
                 let projects = crate::commands::blocking(move || {
                     Ok(handle
@@ -620,6 +621,26 @@ pub(crate) async fn runtime_request(
                     }
                 })?;
                 return Ok(Response::new(InvokeResponseBody::Json(json)));
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if app.state::<remote::RemoteRoutes>().is_client_only() {
+                if matches!(operation.as_str(), "open_project" | "activate_home_project") {
+                    if copy_session.is_some() {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    let result =
+                        remote::local::windows::open_request(app, window_label, &operation, params)
+                            .await?;
+                    return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+                }
+                if copy_session.is_none()
+                    && matches!(
+                        operation.as_str(),
+                        "open_project_folder" | "create_project" | "project_clone"
+                    )
+                {
+                    remote::local::windows::ensure_home(app).await?;
+                }
             }
             if matches!(operation.as_str(), "open_project" | "activate_home_project") {
                 app.state::<remote::RemoteRoutes>()

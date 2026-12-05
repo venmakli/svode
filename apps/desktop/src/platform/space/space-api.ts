@@ -11,6 +11,8 @@ import {
   invokeRuntime,
   openRuntimeStream,
   removeRemoteProject,
+  retryLocalHomeRuntime,
+  recheckLocalProjectConfiguration,
 } from "@/platform/runtime/client";
 import type { CloneProgressDto } from "@/platform/git/git-types";
 import { listenCurrentAppWindowEvent } from "@/platform/native/window";
@@ -89,6 +91,17 @@ export type SpaceFileEventName =
 
 export function listProjects(): Promise<SpaceInfoDto[]> {
   return invokeRuntime<SpaceInfoDto[]>("list_projects");
+}
+
+export function retryHomeConnection(): Promise<void> {
+  return retryLocalHomeRuntime();
+}
+
+export function recheckProjectConfiguration(
+  id: string,
+  explicit: boolean,
+): Promise<EnterProjectResultDto> {
+  return recheckLocalProjectConfiguration(id, explicit);
 }
 
 export function openProject(id: string): Promise<EnterProjectResultDto> {

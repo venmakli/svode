@@ -320,6 +320,7 @@
   "home_clone_action": "Clone",
   "home_clone_cancel": "Cancel",
   "home_cloning": "Cloning...",
+  "home_project_list_failed": "Could not load the projects",
   "home_projects": "Projects",
   "home_project_start_chat": "Start chat",
   "home_project_start_chat_in": "Start chat in “{project}”",

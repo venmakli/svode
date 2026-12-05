@@ -72,6 +72,8 @@ pub(crate) struct MachineReport {
     pub(crate) cleanup_pending: bool,
     pub(crate) connected: bool,
     pub(crate) embedded: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_client: bool,
 }
 
 impl MachineReport {
@@ -88,6 +90,7 @@ impl MachineReport {
             cleanup_pending: false,
             connected: false,
             embedded: false,
+            local_client: false,
         }
     }
 
@@ -562,6 +565,35 @@ pub(crate) async fn ssh_machine_status(
 }
 
 async fn local_status(app: &AppHandle) -> Result<MachineReport, SshError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if app.state::<RemoteRoutes>().is_client_only() {
+        let mut report = MachineReport::blank(ConnectionPhase::RuntimeStopped);
+        report.local_client = true;
+        match app.state::<RemoteRoutes>().join_local_channel().await {
+            Ok(Some(channel)) => {
+                if let Err(error) = report.observe(&channel).await {
+                    report.diagnostic = Some(error.message);
+                    report.lifecycle = None;
+                }
+                report.connected = app
+                    .state::<RemoteRoutes>()
+                    .retained_local_home()
+                    .await
+                    .is_some();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if matches!(
+                    error,
+                    svode_runtime::RuntimeError::IncompatibleRuntime { .. }
+                ) {
+                    report.compatibility = Some(false);
+                }
+                report.phase = error.into();
+            }
+        }
+        return Ok(report);
+    }
     let mut report = MachineReport::blank(ConnectionPhase::Connected);
     report.embedded = true;
     report.version = Some(app.package_info().version.to_string());
@@ -630,6 +662,21 @@ pub(crate) async fn local_machine_stop(
     app: AppHandle,
     confirmation: Option<String>,
 ) -> Result<StopOutcome, SshError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if app.state::<RemoteRoutes>().is_client_only() {
+        let channel = app
+            .state::<RemoteRoutes>()
+            .join_local_channel()
+            .await
+            .map_err(|error| SshError::new("SSH_RUNTIME_UNAVAILABLE", format!("{error:?}")))?
+            .ok_or_else(|| {
+                SshError::new(
+                    "SSH_RUNTIME_STOPPED",
+                    "No separately served runtime is running on this computer.",
+                )
+            })?;
+        return stop_runtime(&channel, confirmation).await;
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(channel) = local_channel(&app).await? {
         return stop_runtime(&channel, confirmation).await;

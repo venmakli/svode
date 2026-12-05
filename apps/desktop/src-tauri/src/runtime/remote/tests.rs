@@ -709,8 +709,11 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
 
     let config = svode_core::runtime::device::config_dir().unwrap();
     let initial_registry = registry::read(&config).unwrap();
-    let routes = RemoteRoutes::client_only(config.clone());
-    let host = routes.local_host(ExplicitStart(binary)).await.unwrap();
+    let routes = RemoteRoutes::client_only_with_executable(config.clone(), binary.to_path_buf());
+    let host = routes
+        .local_host(routes.local_start_intent().unwrap())
+        .await
+        .unwrap();
     let identity = host.call("get_git_identity", json!({})).await.unwrap();
     assert_eq!(identity["global"]["name"], "Local Route Fixture");
     assert_eq!(identity["global"]["email"], "route@example.invalid");
@@ -930,6 +933,55 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         registry::read(&config).unwrap().last_active,
         Some(selected.id)
     );
+    // A same-ID explicit reopen must not replace the source generation or
+    // lose the already installed interests. Last-view remains the shared
+    // registry field and invalid IDs cannot become launch preferences.
+    use svode_core::project::registry::LastView;
+    let prefs = routes.local_host(JoinOnly).await.unwrap();
+    let generation = opened_route.state.lock().await.generation;
+    let RegisteredLocalOpening::Opened { route: reused, .. } = routes
+        .open_local_registered_project(
+            "second-open",
+            routes.local_host(JoinOnly).await.unwrap(),
+            second_address.clone(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&opened_route, &reused));
+    assert_eq!(reused.state.lock().await.generation, generation);
+    prefs
+        .write_last_view(LastView::Project {
+            project_id: "copy-2".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        prefs.last_view().await.unwrap().last_view,
+        Some(LastView::Project {
+            project_id: "copy-2".into()
+        })
+    );
+    assert_eq!(
+        registry::read(&config).unwrap().last_view,
+        prefs.last_view().await.unwrap().last_view
+    );
+    assert!(matches!(
+        prefs
+            .write_last_view(LastView::Project {
+                project_id: "not-registered".into()
+            })
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    prefs.write_last_view(LastView::Home).await.unwrap();
+    assert_eq!(
+        prefs.last_view().await.unwrap().last_view,
+        Some(LastView::Home)
+    );
     // Retarget a bound window to an unreadable config. The result retains
     // the exact fallback snapshot/reason but must not retain the previous
     // window's route or build stores for malformed project data.
@@ -1006,6 +1058,88 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         b"{"
     );
 
+    // Exact degraded recheck is fenced to the original window address and
+    // path and does not record a new explicit-open stamp. Repair is simulated
+    // by replacing the fixture's bytes (the later Git repair slice owns it).
+    let repair_path = root.join("recheck");
+    scaffold::scaffold(&repair_path, "Recoverable", "", "", scaffold::Storage::Own).unwrap();
+    let config_file = repair_path.join(".svode/config.json");
+    let good = fs::read(&config_file).unwrap();
+    fs::write(&config_file, b"{").unwrap();
+    registry::add(&config, "recheck", repair_path.to_str().unwrap()).unwrap();
+    let repair_address = ProjectAddress {
+        machine_id: first.machine_id(),
+        project_id: "recheck".into(),
+    };
+    let RegisteredLocalOpening::ConfigUnreadable { .. } = routes
+        .open_local_registered_project(
+            "repair",
+            routes.local_host(JoinOnly).await.unwrap(),
+            repair_address.clone(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    {
+        let degraded = routes.local_degraded.lock().unwrap();
+        let snapshot = degraded.get("repair").unwrap();
+        assert_eq!(snapshot.address, repair_address);
+        assert_eq!(PathBuf::from(&snapshot.project.path), repair_path);
+    }
+    assert!(routes.window("repair").is_none());
+    assert!(!repair_path.join(".svode/index.db").exists());
+    let last_opened = registry::find(&config, "recheck")
+        .unwrap()
+        .unwrap()
+        .last_opened;
+    fs::write(&config_file, good).unwrap();
+    let wrong = local::OpeningIntent::Registered {
+        address: repair_address.clone(),
+        record_open: false,
+        expected_path: Some(root.join("second")),
+    };
+    assert!(matches!(
+        routes
+            .prepare_local_opening(
+                "repair",
+                routes.local_host(JoinOnly).await.unwrap(),
+                wrong,
+                None
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let exact = local::OpeningIntent::Registered {
+        address: repair_address.clone(),
+        record_open: false,
+        expected_path: Some(repair_path.clone()),
+    };
+    let outcome = routes
+        .prepare_local_opening(
+            "repair",
+            routes.local_host(JoinOnly).await.unwrap(),
+            exact,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&outcome, local::LocalOpening::Opened { .. }));
+    routes.publish_local_opening("repair", &outcome);
+    assert!(routes.window("repair").is_some());
+    assert!(!routes.local_degraded.lock().unwrap().contains_key("repair"));
+    assert_eq!(
+        registry::find(&config, "recheck")
+            .unwrap()
+            .unwrap()
+            .last_opened,
+        last_opened
+    );
+    routes.detach_window("repair");
+    assert!(routes.window("repair").is_none());
+
     // Clone progress follows the retained host connection. Disposing the
     // presentation sink is not a cancellation or replay of accepted work.
     let clone_path = root.join("adapter-clone");
@@ -1026,7 +1160,37 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     );
     assert_ne!(cloned["id"], first.address.project_id);
 
-    first.close();
-    second.close();
-    remote.close();
+    routes
+        .retain_local_home(routes.local_start_intent().unwrap(), |_| {})
+        .await
+        .unwrap();
+    let home = routes.retained_local_home().await.unwrap();
+    let second_generation = second.state.lock().await.generation;
+    routes
+        .retry_prepared_route(
+            "second",
+            &second,
+            routes.local_host(JoinOnly).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.state.lock().await.generation, second_generation);
+    // Normal client exit is not Stop. A separately held observer still
+    // reaches the same server after all client-window and Home routes retire.
+    routes.begin_client_exit();
+    routes.detach_local_home().await;
+    assert!(routes.window("first").is_none());
+    assert!(first.live().is_err());
+    assert!(second.live().is_err());
+    assert!(remote.live().is_err());
+    assert!(home.list_registered_projects().await.is_err());
+    assert!(routes.local_start_intent().is_err());
+    assert!(matches!(
+        routes.local_host(ExplicitStart(binary)).await,
+        Err(RuntimeError::RuntimeUnavailable)
+    ));
+    assert_eq!(
+        provision.call("get_git_identity", json!({})).await.unwrap()["global"]["name"],
+        "Local Route Fixture"
+    );
 }

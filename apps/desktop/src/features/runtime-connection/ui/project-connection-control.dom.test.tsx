@@ -69,7 +69,11 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
             publish = channel?.onmessage;
             return 1;
           case "project_connection_status":
-            return request.projectPath === copy ? snapshot.promise : null;
+            return request.projectPath === copy
+              ? snapshot.promise
+              : request.projectPath === "/local/project"
+                ? { phase: "connected", machineName: null }
+                : null;
           case "disconnect_project_connection":
             disconnected = request.projectPath;
             return null;
@@ -226,8 +230,40 @@ if (process.env.SVODE_CONNECTION_CONTROL_TEST !== "1") {
           ?.textContent,
       ).toContain("bound to the original machine");
 
+      await act(async () => setActiveCopySession(undefined));
       await dom.render(
-        <ProjectConnectionControl projectPath="/embedded/project" />,
+        <ProjectConnectionControl key="local" projectPath="/local/project" />,
+      );
+      expect(trigger()).toBeNull(); // healthy own-machine work has no technical badge
+      const localStatus = (phase: string) =>
+        act(async () => {
+          publish?.({
+            name: "runtime:connection",
+            payload: {
+              projectPath: "/local/project",
+              status: { phase, machineName: null },
+            },
+          });
+        });
+      await localStatus("runtimeStopped");
+      expect(trigger()?.getAttribute("aria-label")).toBe(
+        "This computer, Runtime stopped",
+      );
+      await act(async () => trigger()?.click());
+      const localRetry = Array.from(
+        dom.document.querySelectorAll("button"),
+      ).find((button) => button.textContent === "Retry");
+      expect(localRetry).toBeDefined();
+      expect(reconnect()).toBeUndefined(); // no SSH login for this computer
+      await act(async () => localRetry?.click());
+      expect(retried).toBe("/local/project");
+      await localStatus("restarted");
+      expect(trigger()).toBeNull();
+      await dom.render(
+        <ProjectConnectionControl
+          key="embedded"
+          projectPath="/embedded/project"
+        />,
       );
       await update(copy, "connected");
       expect(trigger()).toBeNull();

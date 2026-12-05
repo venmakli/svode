@@ -70,14 +70,14 @@ impl RemoteRoutes {
         finish: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
         let mut attempts = self.copy_attempts.lock().unwrap();
-        if attempts.get(label) != Some(&attempt) {
+        if self.client_exiting.load(Ordering::SeqCst) || attempts.get(label) != Some(&attempt) {
             return Err(RuntimeError::RuntimeRestarted);
         }
         attempts.remove(label);
         finish()
     }
 
-    pub(in crate::runtime) fn cancel_copy_opening(&self, label: &str) {
+    pub(crate) fn cancel_copy_opening(&self, label: &str) {
         self.copy_attempts.lock().unwrap().remove(label);
     }
 

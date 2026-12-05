@@ -273,6 +273,8 @@ pub fn run() {
             app_windows::new_project_window,
             app_windows::open_project_window,
             app_windows::get_window_open_intent,
+            app_windows::register_window_close_guard,
+            app_windows::complete_window_close_guard,
             app_windows::show_home_in_current_window,
             app_windows::list_projects_in_other_windows,
             app_windows::send_project_window_request,
@@ -359,6 +361,12 @@ fn run_event_loop<T>(event_loop: impl FnOnce() -> T, emergency_stop: impl FnOnce
 /// processes, the agent process trees and the terminal processes. The
 /// speech recognizer exits by itself once its stdin closes.
 fn emergency_stop(app_handle: &tauri::AppHandle) {
+    let routes = app_handle.state::<runtime::remote::RemoteRoutes>();
+    if routes.is_client_only() {
+        routes.begin_client_exit();
+        app_handle.state::<ssh::inspection::Attempts>().cancel_all();
+        return;
+    }
     app_handle.state::<ssh::inspection::Attempts>().cancel_all();
     app_handle
         .state::<project_runtime::ProjectRuntimeState>()
@@ -372,6 +380,13 @@ fn emergency_stop(app_handle: &tauri::AppHandle) {
 /// and never waits for the tokio runtime: the waiting steps run on the exit
 /// thread for at most `exit_sequence::WAIT_DEADLINE`.
 fn shutdown_desktop(app_handle: &tauri::AppHandle) {
+    if app_handle
+        .state::<runtime::remote::RemoteRoutes>()
+        .is_client_only()
+    {
+        detach_desktop_client(app_handle);
+        return;
+    }
     tracing::info!("running desktop shutdown sequence");
     exit_sequence::run(
         || stop_before_exit_waits(app_handle),
@@ -380,6 +395,49 @@ fn shutdown_desktop(app_handle: &tauri::AppHandle) {
         || {
             force_stop_managed_processes(app_handle);
             if let Err(error) = native_file_drop::clear_materialized_file_drops(app_handle) {
+                tracing::warn!("failed to clear dropped-file cache during exit: {error}");
+            }
+        },
+    );
+}
+
+/// Prepared quitting only retires client connections, native recognizer and
+/// temporary file drops. Server jobs, project stores and Git stay with their
+/// owner; the old exit sequence remains exclusive to the embedded placement.
+fn detach_desktop_client(app: &tauri::AppHandle) {
+    let app_handle = app.clone();
+    exit_sequence::run(
+        || {
+            app.state::<runtime::remote::RemoteRoutes>()
+                .begin_client_exit();
+            app.state::<ssh::inspection::Attempts>().cancel_all();
+        },
+        vec![exit_sequence::WaitingStep::new(
+            "client connections",
+            move || {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    if let Some(view) = app_handle
+                        .state::<app_windows::AppWindowState>()
+                        .remembered_view()
+                        && let Err(error) = on_exit_thread(
+                            runtime::remote::local::windows::remember_view(&app_handle, view),
+                        )
+                    {
+                        tracing::warn!(?error, "failed to persist last client view during quit");
+                    }
+                    on_exit_thread(
+                        app_handle
+                            .state::<runtime::remote::RemoteRoutes>()
+                            .detach_local_home(),
+                    );
+                }
+                on_exit_thread(app_handle.state::<speech::SpeechState>().shutdown());
+            },
+        )],
+        exit_sequence::WAIT_DEADLINE,
+        || {
+            if let Err(error) = native_file_drop::clear_materialized_file_drops(app) {
                 tracing::warn!("failed to clear dropped-file cache during exit: {error}");
             }
         },

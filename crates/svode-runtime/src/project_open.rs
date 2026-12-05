@@ -15,6 +15,8 @@ use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, 
 
 pub const OPEN_OPERATION: &str = "local_project_open";
 pub const OPEN_FOLDER_OPERATION: &str = "open_project_folder";
+pub const LOCAL_LAST_VIEW_OPERATION: &str = "local_last_view";
+pub const LOCAL_SET_LAST_VIEW_OPERATION: &str = "local_set_last_view";
 pub const LOCAL_SELECT_OPERATION: &str = "local_project_select";
 pub const LIST_OPERATION: &str = "list_host_projects";
 /// Full Home projection from one registry snapshot.
@@ -79,7 +81,12 @@ pub struct KnownProject {
 
 /// Only the standalone local placement binds this operation. Its socket
 /// authenticates the operating-system account before requesting a registry.
-pub fn bind<F, T, G, U, H, V>(owner: F, folder: G, registered: H) -> ChannelCapability
+pub fn bind<F, T, G, U, H, V>(
+    runtime: Arc<RuntimeHost>,
+    owner: F,
+    folder: G,
+    registered: H,
+) -> ChannelCapability
 where
     F: Fn(PathBuf) -> T + Send + Sync + 'static,
     T: Future<Output = Result<ProjectAddress, RuntimeError>> + Send + 'static,
@@ -94,12 +101,20 @@ where
     ChannelCapability {
         capability: Capability::LocalProjectOpen,
         select: |name| match name {
+            LOCAL_LAST_VIEW_OPERATION => Some((Scope::Host, Kind::Read)),
+            LOCAL_SET_LAST_VIEW_OPERATION => Some((Scope::Host, Kind::Change)),
             OPEN_OPERATION | OPEN_FOLDER_OPERATION | LOCAL_SELECT_OPERATION => {
                 Some((Scope::Host, Kind::Create))
             }
             _ => None,
         },
         dispatch: Box::new(move |name, invocation| {
+            let runtime = runtime.clone();
+            let view_operation = matches!(
+                name,
+                LOCAL_LAST_VIEW_OPERATION | LOCAL_SET_LAST_VIEW_OPERATION
+            )
+            .then(|| name == LOCAL_SET_LAST_VIEW_OPERATION);
             let owner = owner.clone();
             let folder = folder.clone();
             let registered = registered.clone();
@@ -107,6 +122,9 @@ where
             let is_registered = name == LOCAL_SELECT_OPERATION;
             Box::pin(async move {
                 let params = host_parameters(invocation)?;
+                if let Some(write) = view_operation {
+                    return local_view_reply(runtime, write, params).await;
+                }
                 if is_registered {
                     let LocalSelectParameters {
                         address,
@@ -131,6 +149,59 @@ where
         }),
         authorize_outcome: Box::new(|address| Box::pin(std::future::ready(admit_host(&address)))),
     }
+}
+
+/// Device window intent is stored in the existing server-owned registry, not
+/// a second local-client store. Only the authenticated local Interface binds it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalLastView {
+    pub last_view: Option<svode_core::project::registry::LastView>,
+    pub last_active: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetLocalLastView {
+    view: svode_core::project::registry::LastView,
+}
+
+async fn local_view_reply(
+    runtime: Arc<RuntimeHost>,
+    write: bool,
+    params: Value,
+) -> Result<ChannelReply, RuntimeError> {
+    use svode_core::project::registry::{self, LastView};
+    if write {
+        let SetLocalLastView { view } = decode_parameters(params)?;
+        if matches!(view, LastView::Unknown(_)) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        tokio::task::spawn_blocking(move || {
+            if let LastView::Project { project_id } = &view {
+                runtime
+                    .resolve_project(&runtime.local_project_address(project_id.clone()))
+                    .map_err(|_| RuntimeError::AddressDenied)?;
+            }
+            registry::set_last_view(runtime.config_dir(), view)
+                .map_err(AppError::from)
+                .map_err(RuntimeError::from)
+        })
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+        return project_reply(()).await;
+    }
+    let _: ListParameters = decode_parameters(params)?;
+    let view = tokio::task::spawn_blocking(move || {
+        let registry = runtime.projects().map_err(AppError::from)?;
+        Ok::<_, AppError>(LocalLastView {
+            last_view: registry.last_view,
+            last_active: registry.last_active,
+        })
+    })
+    .await
+    .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+    project_reply(view).await
 }
 
 /// The read-only local Interface intentionally has no ProjectSelection

@@ -82,6 +82,11 @@ pub(crate) struct RemoteRoutes {
     // replace it with a hydrated route.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_degraded: Mutex<HashMap<String, local::DegradedSelection>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    local_executable: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    local_view_writes: tokio::sync::Mutex<()>,
+    client_exiting: std::sync::atomic::AtomicBool,
 }
 
 impl RemoteRoutes {
@@ -405,6 +410,42 @@ impl RemoteRoutes {
         }
     }
 
+    pub(crate) fn has_local_window(&self, project: &Path) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return self.windows.lock().unwrap().values().any(|route| route.is_prepared_local()
+            && (route.root == project || matches!(&route.placement, ProjectPlacement::Local { canonical, .. } if canonical == project)));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = project;
+            false
+        }
+    }
+
+    pub(crate) fn detach_window(&self, label: &str) {
+        self.cancel_copy_opening(label);
+        if let Some(route) = self.windows.lock().unwrap().remove(label) {
+            route.close();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.local_degraded.lock().unwrap().remove(label);
+    }
+
+    pub(crate) fn begin_client_exit(&self) {
+        self.client_exiting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut attempts = self.copy_attempts.lock().unwrap();
+        attempts.clear();
+        let windows = std::mem::take(&mut *self.windows.lock().unwrap());
+        for route in windows.into_values().chain(self.linked.remotes()) {
+            route.close();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.local_degraded.lock().unwrap().clear();
+            self.sign_in_views.lock().unwrap().clear();
+        }
+    }
+
     pub(crate) fn release_project(&self, project_id: &str) -> bool {
         let mut windows = self.windows.lock().unwrap();
         let before = windows.len();
@@ -516,7 +557,7 @@ pub(crate) async fn existing_folder(
     }
 }
 
-fn remote_open_error(error: RuntimeError) -> AppError {
+pub(crate) fn remote_open_error(error: RuntimeError) -> AppError {
     match error {
         RuntimeError::CapabilityUnavailable => AppError::RuntimeCapabilityUnavailable,
         RuntimeError::AddressDenied => {
@@ -666,7 +707,7 @@ impl RemoteProject {
 
     /// Client-only local routes use the same connection recovery contract as
     /// external copies, without adopting their opaque path/copySession vocabulary.
-    pub(super) fn is_prepared_local(&self) -> bool {
+    pub(in crate::runtime) fn is_prepared_local(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return matches!(
             &self.placement,

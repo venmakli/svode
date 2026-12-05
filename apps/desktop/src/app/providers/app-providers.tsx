@@ -11,6 +11,7 @@ import {
 } from "@/features/settings";
 import { DogfoodUpdatesProvider } from "@/features/updates";
 import { getBuildCommit } from "@/platform/build-info";
+import { useWindowCloseGuard } from "./window-close-guard";
 import { AppBootstrapScreen, IdentityGate } from "./identity-gate";
 
 /**
@@ -18,6 +19,7 @@ import { AppBootstrapScreen, IdentityGate } from "./identity-gate";
  * settings window and the other app-level dialogs.
  */
 export function AppProviders() {
+  useWindowCloseGuard();
   return (
     <TooltipProvider delayDuration={300}>
       <AppPreferencesProvider fallback={<AppBootstrapScreen />}>

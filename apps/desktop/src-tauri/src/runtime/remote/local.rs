@@ -8,6 +8,7 @@ pub(super) mod home;
 mod provisioning;
 pub(crate) mod sign_in;
 mod variables;
+pub(crate) mod windows;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,7 +40,7 @@ pub(crate) struct LocalHostRoute {
     channel: ChannelClient,
 }
 
-enum OpeningIntent {
+pub(super) enum OpeningIntent {
     Path(PathBuf),
     Registered {
         address: ProjectAddress,
@@ -106,7 +107,7 @@ impl DegradedSelection {
     }
 }
 
-enum LocalOpening {
+pub(super) enum LocalOpening {
     Opened {
         route: Arc<RemoteProject>,
         snapshot: Option<Box<SpaceInfo>>,
@@ -131,10 +132,51 @@ impl RemoteRoutes {
         }
     }
 
+    pub(crate) fn client_only_with_executable(config: PathBuf, executable: PathBuf) -> Self {
+        Self {
+            local_executable: Some(executable),
+            ..Self::client_only(config)
+        }
+    }
+
+    pub(crate) fn local_start_intent(&self) -> Result<LocalHostIntent<'_>, RuntimeError> {
+        if self
+            .client_exiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        self.local_executable
+            .as_deref()
+            .map(LocalHostIntent::ExplicitStart)
+            .ok_or(RuntimeError::RuntimeUnavailable)
+    }
+
+    pub(crate) async fn join_local_channel(&self) -> Result<Option<ChannelClient>, RuntimeError> {
+        if self
+            .client_exiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        self.local_control
+            .as_ref()
+            .ok_or(RuntimeError::AddressDenied)?
+            .join_only()
+            .await
+            .map_err(control_error)
+    }
+
     pub(crate) async fn local_host(
         &self,
         intent: LocalHostIntent<'_>,
     ) -> Result<LocalHostRoute, RuntimeError> {
+        if self
+            .client_exiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
         let control = self
             .local_control
             .as_ref()
@@ -245,6 +287,49 @@ impl RemoteRoutes {
         host: LocalHostRoute,
         intent: OpeningIntent,
     ) -> Result<LocalOpening, RuntimeError> {
+        let attempt = self.begin_copy_opening(window);
+        let opened = self
+            .prepare_local_opening(window, host, intent, self.window(window))
+            .await;
+        self.finish_copy_opening(window, attempt, || {
+            let outcome = opened?;
+            self.publish_local_opening(window, &outcome);
+            Ok(outcome)
+        })
+    }
+
+    pub(super) fn publish_local_opening(&self, window: &str, outcome: &LocalOpening) {
+        match outcome {
+            LocalOpening::Opened { route, .. } => {
+                if !self.current(window, route) {
+                    self.bind(window, route.clone());
+                } else {
+                    self.local_degraded.lock().unwrap().remove(window);
+                }
+            }
+            LocalOpening::ConfigUnreadable { address, project } => {
+                let mut windows = self.windows.lock().unwrap();
+                if let Some(previous) = windows.remove(window) {
+                    previous.close();
+                }
+                self.local_degraded.lock().unwrap().insert(
+                    window.into(),
+                    DegradedSelection {
+                        address: address.clone(),
+                        project: project.as_ref().clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) async fn prepare_local_opening(
+        &self,
+        window: &str,
+        host: LocalHostRoute,
+        intent: OpeningIntent,
+        reuse: Option<Arc<RemoteProject>>,
+    ) -> Result<LocalOpening, RuntimeError> {
         if !self
             .local_control
             .as_ref()
@@ -262,8 +347,7 @@ impl RemoteRoutes {
                 return Err(RuntimeError::CapabilityUnavailable);
             }
         }
-        let attempt = self.begin_copy_opening(window);
-        let opened = async {
+        async {
             // Preserve the opening generation across the registered snapshot
             // read, not only after its reply arrives.
             let (path, selection) =
@@ -351,6 +435,15 @@ impl RemoteRoutes {
                         .map_err(|_| RuntimeError::AddressDenied)?
                 }
             };
+            if let Some(route) = reuse.filter(|route| route.is_prepared_local()
+                && route.address == address && route.root == path
+                && matches!(&route.placement, super::ProjectPlacement::Local { canonical: admitted, .. } if admitted == &canonical)) {
+                // Explicit registration/stamping already succeeded on a
+                // verified host channel. Retain the same route's connection
+                // generation and interests, not a new source for the same ID.
+                route.restore_selected_local_channel(host.channel).await?;
+                return Ok(LocalOpening::Opened { route, snapshot });
+            }
             let LocalHostRoute { control, channel } = host;
             let route = Arc::new(RemoteProject::local(
                 path, canonical, address, control, None,
@@ -361,29 +454,7 @@ impl RemoteRoutes {
             }
             Ok::<_, RuntimeError>(LocalOpening::Opened { route, snapshot })
         }
-        .await;
-        self.finish_copy_opening(window, attempt, || {
-            let outcome = opened?;
-            match &outcome {
-                LocalOpening::Opened { route, .. } => self.bind(window, route.clone()),
-                LocalOpening::ConfigUnreadable { address, project } => {
-                    // The degraded selection is valid but cannot inherit the
-                    // previous project's operational route.
-                    let mut windows = self.windows.lock().unwrap();
-                    if let Some(previous) = windows.remove(window) {
-                        previous.close();
-                    }
-                    self.local_degraded.lock().unwrap().insert(
-                        window.to_owned(),
-                        DegradedSelection {
-                            address: address.clone(),
-                            project: project.as_ref().clone(),
-                        },
-                    );
-                }
-            }
-            Ok(outcome)
-        })
+        .await
     }
 }
 

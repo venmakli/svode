@@ -150,6 +150,7 @@ impl ClientPlacement {
             let folder = access.clone();
             let registered = access.clone();
             capabilities.push(svode_runtime::project_open::bind(
+                host.placement.runtime_handle(),
                 move |path| {
                     let access = access.clone();
                     async move { access.open(path).await.map_err(RuntimeError::from) }

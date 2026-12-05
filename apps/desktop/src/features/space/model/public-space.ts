@@ -7,7 +7,10 @@ export type SpacePublicState = Pick<
   SpaceState,
   | "rootSpaces"
   | "rootsLoaded"
+  | "rootListError"
+  | "retryRootSpaces"
   | "activeRootId"
+  | "activeRootDegradedRoute"
   | "activeRootName"
   | "activeRootIcon"
   | "activeRootPath"
@@ -49,7 +52,10 @@ function selectPublicState(state: SpaceState): SpacePublicState {
   return {
     rootSpaces: state.rootSpaces,
     rootsLoaded: state.rootsLoaded,
+    rootListError: state.rootListError,
+    retryRootSpaces: state.retryRootSpaces,
     activeRootId: state.activeRootId,
+    activeRootDegradedRoute: state.activeRootDegradedRoute,
     activeRootName: state.activeRootName,
     activeRootIcon: state.activeRootIcon,
     activeRootPath: state.activeRootPath,

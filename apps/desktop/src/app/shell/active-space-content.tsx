@@ -48,6 +48,23 @@ function findNodeInTree(
 }
 
 export function ActiveSpaceContent() {
+  const { activeRootId, activeRootDegradedRoute, rootSpaces } = useSpace();
+  const fallback = activeRootDegradedRoute
+    ? rootSpaces.find((project) => project.id === activeRootId)
+    : undefined;
+  if (fallback?.configUnreadable) {
+    // The server admitted this exact window snapshot, but no operational
+    // project route. Do not mount the README, artifacts or scope queries.
+    return (
+      <div className="h-full overflow-y-auto px-6 pt-4">
+        <SpaceConfigAlert space={fallback} owner="project" />
+      </div>
+    );
+  }
+  return <ActiveOperationalSpaceContent />;
+}
+
+function ActiveOperationalSpaceContent() {
   const { selection, activePathRetarget, transitionPending } =
     useActiveContentSelection();
   const collectionRouteState = useCollectionRouteState();

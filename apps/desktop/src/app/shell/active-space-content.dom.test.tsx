@@ -36,6 +36,7 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
   let tree: unknown[] = [];
   // An unloaded root tree has no entry in the store yet.
   let treeLoaded = true;
+  let degradedRoot = false;
   const renders: string[] = [];
   const describe = (owner: ScopeOwnerRef) =>
     `${owner.identityKind}:${owner.readmePath}:${owner.capabilities.join(",")}`;
@@ -56,10 +57,12 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
           lastOpened: null,
           status: "ready",
           lfsState: "n/a",
+          ...(degradedRoot ? { configUnreadable: { kind: "notJson" } } : {}),
         },
       ],
       spaces: [],
       activeRootId: "root",
+      activeRootDegradedRoute: degradedRoot,
       activeRootPath: spacePath,
     }),
   }));
@@ -510,6 +513,22 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
       } finally {
         await f.cleanup();
       }
+    }
+  });
+
+  test("a prepared degraded root shows only its fallback alert, not an operational owner", async () => {
+    const host = await fixture(() => {
+      throw new Error("no owner facts are read");
+    });
+    degradedRoot = true;
+    try {
+      await host.render();
+      expect(host.query('[role="alert"]')).not.toBeNull();
+      expect(host.reads()).toBe(0);
+      expect(host.query("[data-empty]")).toBeNull();
+    } finally {
+      degradedRoot = false;
+      await host.cleanup();
     }
   });
 

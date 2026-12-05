@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/popover";
 import * as m from "@/paraglide/messages.js";
 import { connectionLabel, connectionReason } from "../model/status-label";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { AddMachineDialog } from "@/features/settings";
 import { useProjectConnection } from "../hooks/use-project-connection";
@@ -39,9 +40,15 @@ export function ProjectConnectionControl({
   const [actionError, setActionError] = useState<string | null>(null);
   // A lost or not-yet-read connection must not hide the deliberate switch
   // to a different linked copy.
-  if (!status) return copySelector ? copySelector(() => {}) : null;
+  const local = !isRemoteCopyKey(projectPath);
+  if (!status || (local && ["connected", "restarted"].includes(status.phase)))
+    return copySelector ? copySelector(() => {}) : null;
   const { phase } = status;
-  const machine = status.machineName ?? m.runtime_connection_remote_machine();
+  const machine =
+    status.machineName ??
+    (local
+      ? m.settings_machines_this_computer()
+      : m.runtime_connection_remote_machine());
   const state = connectionLabel(phase);
   const accessibleName = m.runtime_connection_label({ machine, state });
   const reason = connectionReason(phase);
@@ -52,18 +59,19 @@ export function ProjectConnectionControl({
     phase === "rejected" ||
     phase === "missingCapability" ||
     phase === "updateHost" ||
-    phase === "updateClient";
+    phase === "updateClient" ||
+    (local && (phase === "runtimeStopped" || phase === "projectUnavailable"));
   const canRecover =
-    phase === "needsLogin" ||
-    phase === "runtimeStopped" ||
-    phase === "projectUnavailable" ||
-    phase === "disconnected";
-  const canDisconnect = ![
-    "machineRemoved",
-    "disconnected",
-    "runtimeStopped",
-    "stopping",
-  ].includes(phase);
+    !local &&
+    (phase === "needsLogin" ||
+      phase === "runtimeStopped" ||
+      phase === "projectUnavailable" ||
+      phase === "disconnected");
+  const canDisconnect =
+    !local &&
+    !["machineRemoved", "disconnected", "runtimeStopped", "stopping"].includes(
+      phase,
+    );
 
   return (
     <>
@@ -121,7 +129,7 @@ export function ProjectConnectionControl({
               variant="outline"
               onClick={() => {
                 setPopoverOpen(false);
-                onOpenMachineSettings(status.machineId);
+                onOpenMachineSettings(local ? undefined : status.machineId);
               }}
             >
               {m.settings_machines_open_settings()}

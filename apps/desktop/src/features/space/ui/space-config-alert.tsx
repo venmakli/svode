@@ -80,7 +80,7 @@ export function SpaceConfigAlert({
             aria-busy={checking || undefined}
             onClick={() => {
               setChecking(true);
-              void recheck().finally(() => setChecking(false));
+              void recheck(true).finally(() => setChecking(false));
             }}
           >
             {m.space_config_unreadable_recheck()}

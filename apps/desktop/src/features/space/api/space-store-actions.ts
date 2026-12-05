@@ -1,6 +1,9 @@
 import * as m from "@/paraglide/messages.js";
 import { confirmSpaceCreation } from "./space-creation";
-import { RuntimeCapabilityUnavailableError } from "@/platform/runtime/client";
+import {
+  LocalHomeConnectionError,
+  RuntimeCapabilityUnavailableError,
+} from "@/platform/runtime/client";
 import { createPage, type PageDto } from "@/platform/pages/pages-api";
 import {
   getNavigationExpandedPaths,
@@ -34,6 +37,8 @@ import {
   reorderSpaces,
   showHomeInCurrentWindow,
   activateHomeProject,
+  retryHomeConnection,
+  recheckProjectConfiguration,
 } from "@/platform/space/space-api";
 import type { ProjectWindowRequestDto } from "@/platform/space/space-types";
 import type { SpaceGitType } from "../model/types";
@@ -48,6 +53,14 @@ export function listenRootSpacesChanged(
   handler: (change: ProjectListChange) => void,
 ) {
   return listenProjectListChanged(handler);
+}
+
+export function retryRootCatalogue() {
+  return retryHomeConnection();
+}
+
+export function recheckDegradedRoot(id: string, explicit: boolean) {
+  return recheckProjectConfiguration(id, explicit);
 }
 
 export function openRootProject(id: string) {
@@ -83,6 +96,7 @@ export function createRootSpace(input: {
 }
 
 export function projectOpenFailureMessage(error: unknown): string | undefined {
+  if (error instanceof LocalHomeConnectionError) return error.message;
   if (error instanceof RuntimeCapabilityUnavailableError)
     return m.project_open_runtime_missing_capabilities();
 }

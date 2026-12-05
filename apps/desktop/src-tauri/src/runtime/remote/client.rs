@@ -182,9 +182,26 @@ impl RemoteProject {
     /// An explicitly authenticated saved-machine channel repairs this same
     /// window route; it never opens a new copy or resets its interests.
     pub(crate) async fn restore_channel(&self, channel: ChannelClient) -> Result<(), RuntimeError> {
+        if !self.is_external() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.restore_admitted_channel(channel).await
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) async fn restore_selected_local_channel(
+        &self,
+        channel: ChannelClient,
+    ) -> Result<(), RuntimeError> {
+        if !self.is_prepared_local() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.restore_admitted_channel(channel).await
+    }
+
+    async fn restore_admitted_channel(&self, channel: ChannelClient) -> Result<(), RuntimeError> {
         self.can_connect()?;
-        if !self.is_external()
-            || channel.hello().machine.id != self.address.machine_id
+        if channel.hello().machine.id != self.address.machine_id
             || channel.hello().projection != Projection::Interface
         {
             return Err(RuntimeError::AddressDenied);

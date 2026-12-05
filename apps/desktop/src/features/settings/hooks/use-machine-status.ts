@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
 import { getNativeErrorMessage } from "@/platform/native/errors";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { listenProjectConnection } from "@/platform/runtime/signals";
-import { readMachineStatus, type MachineReportDto } from "../api/machine-api";
+import {
+  connectLocalMachine,
+  readMachineStatus,
+  type MachineReportDto,
+} from "../api/machine-api";
 
 export function useMachineStatus(
   machineId: string | undefined,
   catalogRevision: number,
 ) {
   const [revision, setRevision] = useState(0);
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
   const key = JSON.stringify([machineId, catalogRevision, revision]);
   const [view, setView] = useState<{
     key: string;
@@ -30,12 +37,19 @@ export function useMachineStatus(
       canceled = true;
     };
   }, [machineId, key]);
+  const localClient = view?.report?.localClient === true;
   useEffect(() => {
-    if (!machineId) return;
+    if (!machineId && !localClient) return;
     let canceled = false;
     let release: (() => void) | undefined;
     void listenProjectConnection((notice) => {
-      if (!canceled && notice.status.machineId === machineId) refresh();
+      if (
+        !canceled &&
+        (machineId
+          ? notice.status.machineId === machineId
+          : !isRemoteCopyKey(notice.projectPath))
+      )
+        refresh();
     })
       .then((stop) => {
         if (canceled) stop();
@@ -46,8 +60,28 @@ export function useMachineStatus(
       canceled = true;
       release?.();
     };
-  }, [machineId, refresh]);
+  }, [machineId, localClient, refresh]);
+  const connect = async () => {
+    if (machineId || connecting || !view?.report?.localClient) return;
+    setConnectError(null);
+    setConnecting(true);
+    try {
+      await connectLocalMachine();
+    } catch (error) {
+      setConnectError(getNativeErrorMessage(error));
+    } finally {
+      setConnecting(false);
+      refresh();
+    }
+  };
+  const localRecovery = { connect, connecting, connectError };
   return view?.key === key
-    ? { report: view.report, error: view.error, pending: false, refresh }
-    : { report: null, error: null, pending: true, refresh };
+    ? {
+        report: view.report,
+        error: view.error,
+        pending: false,
+        refresh,
+        ...localRecovery,
+      }
+    : { report: null, error: null, pending: true, refresh, ...localRecovery };
 }

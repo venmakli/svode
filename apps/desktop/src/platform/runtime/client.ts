@@ -11,6 +11,7 @@ export class RuntimeCapabilityUnavailableError extends Error {}
 export class RemoteRuntimeActionError extends Error {}
 export class RuntimeOutcomeUnknownError extends Error {}
 export class RuntimeCopySupersededError extends Error {}
+export class LocalHomeConnectionError extends Error {}
 
 export function remoteActionFailureMessage(
   error: unknown,
@@ -310,6 +311,23 @@ export function invokeSessionContent<T>(request: Record<string, unknown>): Promi
   return invokeRuntimeRequest<T>(request, {}, ["session_content_issue", "session_content_html_preview"].includes(String(request.type)) ? getActiveCopySession() : undefined);
 }
 
+/** Deliberate recovery of the device's local Home connection, not a refresh. */
+export function retryLocalHomeRuntime(): Promise<void> {
+  return invokeRuntimeRequest({ type: "retry_local_home" });
+}
+
+/** Re-admit the currently bound degraded local project, without recording an open. */
+export function recheckLocalProjectConfiguration<T>(
+  id: string,
+  explicit: boolean,
+): Promise<T> {
+  return invokeRuntimeRequest({
+    type: "recheck_project_configuration",
+    id,
+    explicit,
+  });
+}
+
 async function invokeRuntimeRequest<T>(
   request: Record<string, unknown>,
   transport: Record<string, unknown> = {},
@@ -323,7 +341,8 @@ async function invokeRuntimeRequest<T>(
   // renderer selection. Its caller handles the scoped UI handoff.
   const preserveImportOutcome =
     request.type === "session_content_issue" ||
-    (request.type === "open_web_viewport" && (request.source as { kind?: string } | undefined)?.kind === "session") ||
+    (request.type === "open_web_viewport" &&
+      (request.source as { kind?: string } | undefined)?.kind === "session") ||
     request.type === "managed_attachment_import" ||
     request.type === "send_chat_attachments" ||
     request.type === "check_chat_attachments" ||
@@ -347,6 +366,29 @@ async function invokeRuntimeRequest<T>(
     if (error && typeof error === "object" && "class" in error) {
       switch (error.class) {
         case "operation":
+          if (
+            "code" in error &&
+            error.code === "LOCAL_HOME_CONNECTION_UNAVAILABLE"
+          ) {
+            const failure = (
+              error as {
+                evidence?: {
+                  failure?: { class?: string; update_host?: boolean };
+                };
+              }
+            ).evidence?.failure;
+            const message =
+              failure?.class === "incompatible_runtime"
+                ? failure.update_host
+                  ? m.runtime_connection_update_host()
+                  : m.runtime_connection_update_client()
+                : failure?.class === "capability_unavailable"
+                  ? m.runtime_error_capability_unavailable()
+                  : failure?.class === "address_denied"
+                    ? m.runtime_connection_reject_reason()
+                    : m.runtime_error_connection_unavailable();
+            throw new LocalHomeConnectionError(message, { cause: error });
+          }
           if ("evidence" in error) throw error.evidence;
           break;
         case "runtime_unavailable":

@@ -76,6 +76,12 @@ impl RemoteRoutes {
         deliver: impl Fn(Signal) + Send + Sync + 'static,
     ) -> Result<(), RuntimeError> {
         let mut home = self.local_home.lock().await;
+        if self
+            .client_exiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
         if home
             .as_ref()
             .is_some_and(|prior| !prior.host.channel.is_closed())
@@ -193,6 +199,14 @@ impl RemoteRoutes {
                 }
             }
         });
+        if self
+            .client_exiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            host.channel.disconnect();
+            relay.abort();
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
         *home = Some(LocalHomeConnection {
             host,
             relay,

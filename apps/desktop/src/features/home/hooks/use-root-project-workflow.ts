@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { useSpace } from "@/features/space";
+import { useSpace, useSpaceActions } from "@/features/space";
 import { useCloneRootProject } from "./use-clone-root-project";
 import { useCreateRootProject } from "./use-create-root-project";
 import { useDeleteRootProject } from "./use-delete-root-project";
@@ -16,6 +16,7 @@ export function useRootProjectWorkflow({
   onRootOpened,
 }: UseRootProjectWorkflowInput = {}) {
   const { loadRootSpaces, explicitHome } = useSpace();
+  const { getWindowOpenIntent } = useSpaceActions();
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [cloneDialogOpen, setCloneDialogOpen] = useState(false);
   const {
@@ -32,6 +33,9 @@ export function useRootProjectWorkflow({
 
   const initializeHome = useCallback(async () => {
     if (explicitHome) {
+      // A newly opened Home window is a deliberate startup intent. The
+      // project list refresh itself never starts the local server.
+      await getWindowOpenIntent();
       await loadRootSpaces();
       return false;
     }
@@ -41,7 +45,7 @@ export function useRootProjectWorkflow({
       await loadRootSpaces();
     }
     return opened;
-  }, [explicitHome, loadRootSpaces, openLastProject]);
+  }, [explicitHome, loadRootSpaces, openLastProject, getWindowOpenIntent]);
   const handleCreateProject = useCreateRootProject({
     openProject,
     setCreateDialogOpen,

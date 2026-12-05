@@ -4,6 +4,7 @@ import { FolderPlus, FolderOpen, FolderGit2 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { ProjectLoadingLogo } from "@/features/branding";
 import { useAppVersion } from "@/features/settings";
+import { HomeCatalogueError } from "./home-catalogue-error";
 import { EmptyState } from "./empty-state";
 import { RootProjectDialogs } from "./root-project-dialogs";
 import { useCreateProjectShortcut } from "../hooks/use-create-project-shortcut";
@@ -53,6 +54,8 @@ export function EmptyHome() {
             {m.home_version({ version })}
           </p>
         </div>
+
+        <HomeCatalogueError />
 
         {/* Action cards */}
         <div className="flex gap-3 mb-8">

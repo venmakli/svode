@@ -25,6 +25,7 @@ import {
 } from "../model/home-projects";
 import type { CloningProject } from "../model/root-project";
 import { homeShortcuts } from "../model/shortcuts";
+import { HomeCatalogueError } from "./home-catalogue-error";
 import { HomeProjectRow } from "./home-project-row";
 import { RootProjectDialogs } from "./root-project-dialogs";
 
@@ -117,6 +118,7 @@ export function HomeSidebar({
         </SidebarMenu>
 
         <NavigationSidebarGroup id="home-projects" label={m.home_projects()}>
+          <HomeCatalogueError sidebar />
           {workflow.cloningProject && (
             <CloningProjectRow project={workflow.cloningProject} />
           )}

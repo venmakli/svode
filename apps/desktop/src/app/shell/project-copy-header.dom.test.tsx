@@ -86,8 +86,8 @@ if (process.env.SVODE_LINKED_HEADER_DOM !== "1") {
       ProjectConnectionControl: ({
         copySelector,
       }: {
-        copySelector: (close: () => void) => React.ReactNode;
-      }) => copySelector(() => {}),
+        copySelector?: (close: () => void) => React.ReactNode;
+      }) => copySelector?.(() => {}) ?? null,
     }));
     const catalog: ProjectCopiesCatalog = {
       localMachineId: "local",

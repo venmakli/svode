@@ -8,7 +8,13 @@ import {
   isRemoteCopyKey,
   setActiveCopySession,
 } from "@/platform/runtime/copy-address";
-import { RuntimeOutcomeUnknownError } from "@/platform/runtime/client";
+import {
+  LocalHomeConnectionError,
+  RuntimeCopySupersededError,
+  RuntimeOutcomeUnknownError,
+} from "@/platform/runtime/client";
+import { getNativeErrorMessage } from "@/platform/native/errors";
+import * as m from "@/paraglide/messages.js";
 import { logTiming, nowMs } from "@/shared/lib/performance";
 import * as spaceActions from "../api/space-store-actions";
 import {
@@ -34,6 +40,8 @@ export interface SpaceState extends SpaceTreeState {
   // Root spaces (projects on the home page)
   rootSpaces: SpaceInfo[];
   rootsLoaded: boolean;
+  rootListError: string | null;
+  activeRootDegradedRoute: boolean;
   activeRootId: string | null;
   activeRootName: string | null;
   activeRootIcon: string | null;
@@ -53,6 +61,7 @@ export interface SpaceState extends SpaceTreeState {
 
   // Root (project) methods
   loadRootSpaces: () => Promise<SpaceInfo[]>;
+  retryRootSpaces: () => Promise<void>;
   /** Reads the project list again after it changed on disk. */
   refreshRootSpaces: () => Promise<void>;
   /** Opens the project's Space in this window; its active project only records the opening. */
@@ -107,7 +116,7 @@ export interface SpaceState extends SpaceTreeState {
   patchSpaceSchemaCapability: (spaceId: string, hasSchema: boolean) => void;
   patchSpaceAppCapability: (spaceId: string, hasApp: boolean) => void;
   /** Reads the configs of the active project and its spaces again. */
-  recheckSpaceConfigs: () => Promise<void>;
+  recheckSpaceConfigs: (explicit?: boolean) => Promise<void>;
 }
 
 /** The active project or one of its spaces has a config that cannot be read. */
@@ -187,7 +196,11 @@ function retainActiveCopy(
   projects: SpaceInfo[],
   current: SpaceState,
 ): SpaceInfo[] {
-  if (!isRemoteCopyKey(current.activeRootPath)) return projects;
+  if (
+    !isRemoteCopyKey(current.activeRootPath) &&
+    !current.activeRootDegradedRoute
+  )
+    return projects;
   const copy = current.rootSpaces.find(
     (project) => project.id === current.activeRootId,
   );
@@ -199,6 +212,8 @@ const NO_LFS: LfsStatus = { state: "n/a", missing: null, unsent: null };
 export const useSpaceStore = create<SpaceState>((set, get) => ({
   rootSpaces: [],
   rootsLoaded: false,
+  rootListError: null,
+  activeRootDegradedRoute: false,
   activeRootId: null,
   activeRootName: null,
   activeRootIcon: null,
@@ -218,15 +233,34 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     try {
       const projects = await spaceActions.listRootSpaces();
       if (epoch !== rootBindingEpoch) return get().rootSpaces;
-      set({ rootSpaces: retainActiveCopy(projects, get()), rootsLoaded: true });
+      set({
+        rootSpaces: retainActiveCopy(projects, get()),
+        rootsLoaded: true,
+        rootListError: null,
+      });
       return projects;
     } catch (err) {
       console.error("Failed to load projects:", err);
+      if (err instanceof LocalHomeConnectionError) {
+        if (epoch === rootBindingEpoch)
+          set({ rootsLoaded: true, rootListError: err.message });
+        return get().rootSpaces;
+      }
       if (epoch === rootBindingEpoch)
         set({ rootSpaces: retainActiveCopy([], get()), rootsLoaded: true });
       return [];
     } finally {
       set({ isLoadingRoots: false });
+    }
+  },
+
+  retryRootSpaces: async () => {
+    set({ isLoadingRoots: true });
+    try {
+      await spaceActions.retryRootCatalogue();
+      await get().loadRootSpaces();
+    } catch (err) {
+      set({ rootListError: getNativeErrorMessage(err), isLoadingRoots: false });
     }
   },
 
@@ -240,9 +274,12 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
         set({
           rootSpaces: retainActiveCopy(projects, get()),
           rootsLoaded: true,
+          rootListError: null,
         });
     } catch (err) {
       console.warn("Failed to read the project list again:", err);
+      if (epoch === rootBindingEpoch && err instanceof LocalHomeConnectionError)
+        set({ rootListError: err.message });
     }
   },
 
@@ -314,6 +351,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
             activeRootName: null,
             activeRootIcon: null,
             activeRootPath: null,
+            activeRootDegradedRoute: false,
             activeRootLfs: NO_LFS,
             spaces: [],
             spacesStatus: "pending",
@@ -530,9 +568,26 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
 
   // A project whose config reads again gets its name, icon and spaces
   // without reopening; its spaces are read again in either case.
-  recheckSpaceConfigs: async () => {
+  recheckSpaceConfigs: async (explicit = false) => {
     const { activeRootId, activeRootPath } = get();
     if (!activeRootId || !activeRootPath) return;
+    if (get().activeRootDegradedRoute) {
+      const opening = getRootOpeningEpoch();
+      await enterRoot(
+        activeRootId,
+        async () => {
+          const result = await spaceActions.recheckDegradedRoot(
+            activeRootId,
+            explicit,
+          );
+          if (opening !== getRootOpeningEpoch())
+            throw new RuntimeCopySupersededError(m.runtime_error_restarted());
+          return result;
+        },
+        { records: false },
+      );
+      return;
+    }
     let projects: SpaceInfo[];
     try {
       projects = await spaceActions.listRootSpaces();
@@ -606,6 +661,7 @@ async function enterRoot(
     const result = await enter();
     if (result.kind === "otherWindow") return "otherWindow";
     const { config, project } = result;
+    const degraded = result.degradedRoute === true;
     const remote = isRemoteCopyKey(project.path);
     const previous = store.getState().activeRootPath;
     const projects =
@@ -613,9 +669,11 @@ async function enterRoot(
         ? store.getState().rootSpaces
         : await store.getState().loadRootSpaces();
     const snapshots = upsertSpaceSnapshot(projects, project);
+    const routeChanged = store.getState().activeRootDegradedRoute !== degraded;
     const renewed = remote && getActiveCopySession() !== result.copySession;
     if (
       renewed ||
+      routeChanged ||
       store.getState().activeRootId !== id ||
       (records && store.getState().explicitHome)
     )
@@ -623,11 +681,16 @@ async function enterRoot(
     setActiveCopySession(result.copySession);
     const leaveHome = records ? { explicitHome: false } : {};
     if (store.getState().activeRootId === id) {
-      if (renewed) loadingSpaces++;
+      if (renewed || routeChanged) loadingSpaces++;
       store.setState({
         rootSpaces: snapshots,
         rootsLoaded: store.getState().rootsLoaded,
-        ...(renewed
+        activeRootDegradedRoute: degraded,
+        ...(result.degradedRoute !== undefined
+          ? { activeRootName: config.name, activeRootIcon: config.icon }
+          : {}),
+        ...(routeChanged ? createEmptyLoadedSpaceTreeState() : {}),
+        ...(renewed || routeChanged
           ? {
               spaces: [],
               spacesStatus: project.configUnreadable
@@ -638,7 +701,12 @@ async function enterRoot(
           : {}),
         ...leaveHome,
       });
-      if (renewed && !project.configUnreadable)
+      if (routeChanged && !degraded) {
+        syncMcpContext(store.getState(), null);
+        await store.getState().loadTreeChildren(id);
+        await store.getState().loadExpandedPaths(id);
+      }
+      if ((renewed || routeChanged) && !project.configUnreadable)
         await store.getState().loadSpaces(project.path);
       return "opened";
     }
@@ -653,6 +721,7 @@ async function enterRoot(
       activeRootName: config.name,
       activeRootIcon: config.icon,
       activeRootPath: project.path,
+      activeRootDegradedRoute: degraded,
       activeRootLfs: NO_LFS,
       activeSpaceId: null,
       spaces: [],
@@ -661,6 +730,7 @@ async function enterRoot(
       ...createEmptyLoadedSpaceTreeState(),
       ...leaveHome,
     });
+    if (degraded) return "opened";
     syncMcpContext(store.getState(), null);
     // Load the root content tree and spaces.
     // Grant the webview access to this project's `.assets/` via the

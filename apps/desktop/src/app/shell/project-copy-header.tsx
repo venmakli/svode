@@ -54,36 +54,28 @@ export function ProjectCopyHeader() {
   };
   return (
     <>
-      {isRemoteCopyKey(activeRootPath) ? (
-        <ProjectConnectionControl
-          key={activeRootPath}
-          projectPath={activeRootPath}
-          onOpenMachineSettings={(machineId) =>
-            useShellStore.getState().openAppSettings("machines", machineId)
-          }
-          copySelector={
-            choices.length > 1
-              ? (close) => (
-                  <CopySelector
-                    choices={choices}
-                    selected={activeRootId}
-                    onSelect={(key) => {
-                      close();
-                      select(key);
-                    }}
-                  />
-                )
-              : undefined
-          }
-        />
-      ) : choices.length > 1 ? (
-        <CopySelector
-          choices={choices}
-          selected={activeRootId}
-          onSelect={select}
-          compact
-        />
-      ) : null}
+      <ProjectConnectionControl
+        key={activeRootPath}
+        projectPath={activeRootPath}
+        onOpenMachineSettings={(machineId) =>
+          useShellStore.getState().openAppSettings("machines", machineId)
+        }
+        copySelector={
+          choices.length > 1
+            ? (close) => (
+                <CopySelector
+                  choices={choices}
+                  selected={activeRootId}
+                  onSelect={(key) => {
+                    close();
+                    select(key);
+                  }}
+                  compact={!isRemoteCopyKey(activeRootPath)}
+                />
+              )
+            : undefined
+        }
+      />
       {navigation.linkedCopy && (
         <AddMachineDialog
           key={navigation.linkedCopy}
