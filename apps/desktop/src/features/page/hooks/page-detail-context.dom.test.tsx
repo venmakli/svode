@@ -2345,3 +2345,95 @@ test("a title rename completed during cover preflight never opens a picker for t
     await view.cleanup();
   }
 });
+
+test("native Quit seals the actual metadata owner without blocking a previously accepted field save", async () => {
+  const { beginContentQuitHold } = await import("@/features/artifact");
+  const view = await readyHarness();
+  const delayed = deferred<void>();
+  let hold: ReturnType<typeof beginContentQuitHold> = null;
+  try {
+    view.delayFields(delayed.promise);
+    let accepted!: Promise<void>;
+    await act(async () => {
+      accepted = view
+        .context()
+        .updateField("description", "before Quit", { flush: true });
+      await turn();
+    });
+    hold = beginContentQuitHold(() => {});
+    expect(hold).not.toBeNull();
+    await expect(
+      view.context().updateField("description", "late edit", { flush: true }),
+    ).rejects.toThrow(/Quit/);
+    let ready = false;
+    await act(async () => {
+      delayed.resolve();
+      await accepted;
+      ready = await view.session().prepareForNavigation();
+    });
+    expect(ready).toBe(true);
+    expect(
+      view.fieldInputs.some((input) => input.value === "before Quit"),
+    ).toBe(true);
+    expect(view.fieldInputs.some((input) => input.value === "late edit")).toBe(
+      false,
+    );
+    expect(await hold!.prepare()).toBe("ready");
+    hold!.release();
+    await act(async () => {
+      await view
+        .context()
+        .updateField("description", "after cancel", { flush: true });
+    });
+    expect(
+      view.fieldInputs.some((input) => input.value === "after cancel"),
+    ).toBe(true);
+  } finally {
+    hold?.release();
+    await view.cleanup();
+  }
+});
+
+test("native cancellation dismisses only the existing failed-save question while retaining its draft", async () => {
+  const { beginContentQuitHold, registerSupplementalContentDeactivation } =
+    await import("@/features/artifact");
+  const view = await readyHarness();
+  const removeGuard = registerSupplementalContentDeactivation(async () =>
+    (await view.session().prepareToLeave())
+      ? ("ready" as const)
+      : ("blocked" as const),
+  );
+  let hold: ReturnType<typeof beginContentQuitHold> = null;
+  try {
+    view.failField(true);
+    await act(async () => {
+      await view
+        .context()
+        .updateField("description", "failed draft", { flush: true })
+        .catch(() => undefined);
+    });
+    hold = beginContentQuitHold(() => {});
+    let ready!: Promise<"ready" | "blocked">;
+    await act(async () => {
+      ready = hold!.prepare();
+      await turn();
+      await turn();
+    });
+    expect(
+      view.dom.window.document.querySelector(
+        "[data-page-discard-confirmation]",
+      ),
+    ).not.toBeNull();
+    await act(async () => {
+      hold!.release();
+      expect(await ready).toBe("blocked");
+    });
+    expect(view.context().metadataDrafts.get("description")?.value).toBe(
+      "failed draft",
+    );
+  } finally {
+    hold?.release();
+    removeGuard();
+    await view.cleanup();
+  }
+});

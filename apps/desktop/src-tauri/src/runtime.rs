@@ -544,6 +544,11 @@ pub(crate) async fn runtime_request(
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
+            let _topology = if operation == "delete_project" {
+                crate::native_quit::topology_change(app)?
+            } else {
+                None
+            };
             // The prepared client-only Home reads the server catalogue. The
             // production constructor is unchanged until the atomic cutover.
             #[cfg(any(target_os = "linux", target_os = "macos"))]

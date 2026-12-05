@@ -12,6 +12,7 @@ import {
 import { DogfoodUpdatesProvider } from "@/features/updates";
 import { getBuildCommit } from "@/platform/build-info";
 import { useWindowCloseGuard } from "./window-close-guard";
+import { useWindowQuitGuard } from "./window-quit-guard";
 import { AppBootstrapScreen, IdentityGate } from "./identity-gate";
 
 /**
@@ -20,6 +21,7 @@ import { AppBootstrapScreen, IdentityGate } from "./identity-gate";
  */
 export function AppProviders() {
   useWindowCloseGuard();
+  useWindowQuitGuard();
   return (
     <TooltipProvider delayDuration={300}>
       <AppPreferencesProvider fallback={<AppBootstrapScreen />}>

@@ -22,6 +22,7 @@ mod macos_fullscreen;
 pub mod mcp;
 mod media;
 mod native_file_drop;
+mod native_quit;
 mod navigation;
 mod process;
 mod project_list;
@@ -72,6 +73,7 @@ pub fn run() {
         .manage(routines::RoutineSchedulerState::new())
         .manage(project_list::ProjectListState::new())
         .manage(app_windows::AppWindowState::new())
+        .manage(native_quit::QuitCoordinator::default())
         .manage(space::settings::AppSettingsState::new())
         .manage(mcp::active::ActiveProjectState::new())
         .manage(svode_runtime::mcp::host::McpConfigState::new())
@@ -106,6 +108,10 @@ pub fn run() {
         })
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
+                native_quit::invalidate_window(webview.app_handle(), webview.window().label());
+                webview
+                    .state::<app_windows::AppWindowState>()
+                    .invalidate_close_guard(webview.window().label());
                 if let Some(routes) = webview.try_state::<runtime::remote::RemoteRoutes>() {
                     routes
                         .linked
@@ -156,6 +162,13 @@ pub fn run() {
             ));
             runtime::identity::EmbeddedHost::prepare(app.handle());
             app.manage(runtime::remote::RemoteRoutes::default());
+            // The atomic cutover will construct the prepared routes here.
+            // Installation fails before a dirty renderer can exist if the
+            // native Quit ingress cannot be verified.
+            native_quit::install(app.handle())?;
+            if native_quit::enabled(app.handle()) {
+                app_windows::rebuild_prepared_initial_menu(app.handle())?;
+            }
             app.manage(ssh::catalog::MachineCatalog::new(
                 &app.path().app_config_dir()?,
             ));
@@ -274,6 +287,10 @@ pub fn run() {
             app_windows::open_project_window,
             app_windows::get_window_open_intent,
             app_windows::register_window_close_guard,
+            native_quit::register_window_quit_guard,
+            native_quit::unregister_window_quit_guard,
+            native_quit::complete_window_quit_guard,
+            native_quit::window_quit_guard_status,
             app_windows::complete_window_close_guard,
             app_windows::show_home_in_current_window,
             app_windows::list_projects_in_other_windows,
@@ -325,8 +342,12 @@ pub fn run() {
             app.run(|app_handle, event| {
                 // Every normal exit path ends in `Exit`; macOS app-menu Quit and Windows
                 // File → Quit never emit `ExitRequested` (tauri#9198).
-                if let tauri::RunEvent::Exit = event {
-                    shutdown_desktop(app_handle);
+                match event {
+                    tauri::RunEvent::ExitRequested { api, code, .. } => {
+                        native_quit::on_exit_requested(app_handle, &api, code)
+                    }
+                    tauri::RunEvent::Exit => shutdown_desktop(app_handle),
+                    _ => {}
                 }
             });
         },

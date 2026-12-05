@@ -22,6 +22,7 @@ export type {
 } from "./model/types";
 export {
   getRootOpeningEpoch,
+  hasPendingRootEntry,
   getSpaceSnapshot,
   getSpaceTreeSyncSnapshot,
   registerRootSpace,

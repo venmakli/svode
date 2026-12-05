@@ -30,6 +30,12 @@ export {
   selectedContentSpaceId,
 } from "./model/selection-store";
 export {
+  beginContentQuitHold,
+  contentQuitToken,
+  isContentQuitHeld,
+  requireContentDraftEditable,
+  registerQuitDraftOwner,
+  isActiveContentAwaitingDecision,
   markActiveContentAwaitingDecision,
   registerActiveContentDeactivation,
 } from "./model/active-surface-deactivation";
@@ -66,3 +72,5 @@ export {
   registerSupplementalContentDeactivation,
   prepareActiveContentDeactivation,
 } from "./model/active-surface-deactivation";
+
+export { useContentQuitHeld } from "./hooks/use-content-quit-held";

@@ -1,6 +1,6 @@
 import { useShallow } from "zustand/shallow";
 import { useSpaceStore, type SpaceState } from "./space-store";
-export { getRootOpeningEpoch } from "./space-store";
+export { getRootOpeningEpoch, hasPendingRootEntry } from "./space-store";
 import type { SpaceInfo } from "./types";
 
 export type SpacePublicState = Pick<

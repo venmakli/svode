@@ -1,3 +1,4 @@
+import { requireContentDraftEditable } from "@/features/artifact";
 import { create } from "zustand";
 
 import type { GitResolutionFinding } from "@/features/git";
@@ -157,6 +158,7 @@ export function decidePageMergeProperty(
   key: string,
   decision: PageMergeDecision | null,
 ): void {
+  requireContentDraftEditable();
   update(spacePath, path, (state) => {
     const decisions = { ...state.decisions };
     if (decision) decisions[key] = decision;
@@ -171,6 +173,7 @@ export function acceptPageMerge(
   path: string,
   accepted: boolean,
 ): void {
+  requireContentDraftEditable();
   update(spacePath, path, (state) => ({
     ...state,
     accepted,

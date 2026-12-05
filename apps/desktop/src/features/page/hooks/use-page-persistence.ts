@@ -1,3 +1,4 @@
+import { requireContentDraftEditable } from "@/features/artifact";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
@@ -289,8 +290,9 @@ export function usePagePersistence({
   );
 
   const runMutation = useCallback(
-    (operation: () => Promise<void>) =>
-      enqueuePersistenceTask(async () => {
+    async (operation: () => Promise<void>) => {
+      requireContentDraftEditable();
+      return enqueuePersistenceTask(async () => {
         if (!(await flushPersistenceNow())) return;
         try {
           await operation();
@@ -298,7 +300,8 @@ export function usePagePersistence({
           if (await recoverWriteErrorRef.current(error, operation)) return;
           throw error;
         }
-      }),
+      });
+    },
     [enqueuePersistenceTask, flushPersistenceNow],
   );
 

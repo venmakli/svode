@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
+import { useContentQuitHeld } from "@/features/artifact";
 import { Plate, usePlateEditor } from "platejs/react";
 
 import { Editor, EditorContainer } from "@/components/ui/editor";
@@ -20,6 +21,10 @@ import { EditorMediaAdapterProvider } from "../ui/editor-media-adapter-provider"
 import { PageDeletionConflictDialog } from "../ui/page-deletion-conflict-dialog";
 import { TocSidebar } from "../ui/toc-sidebar";
 import { EditorKit } from "./editor-kit";
+import {
+  QuitDraftInputPlugin,
+  registerQuitGuardedEditor,
+} from "./quit-draft-input-plugin";
 import * as m from "@/paraglide/messages.js";
 
 const ENABLE_FIXED_FORMATTING_TOOLBAR = false;
@@ -86,8 +91,12 @@ export function PlateDocumentEditor({
   onCommitRefused,
 }: PlateDocumentEditorProps) {
   const editor = usePlateEditor({
-    plugins: EditorKit,
+    plugins: [...EditorKit, QuitDraftInputPlugin],
   });
+  const quitHeld = useContentQuitHeld();
+  useLayoutEffect(() => {
+    registerQuitGuardedEditor(editor);
+  }, [editor]);
   const usePageScroll = bodyOnly && pageScroll;
   const {
     adoptDocumentPath,
@@ -160,7 +169,11 @@ export function PlateDocumentEditor({
       prepareManagedImport={prepareManagedImport ?? flushPendingSource}
       onDocumentPathChange={adoptDocumentPath}
     >
-      <Plate editor={editor} onChange={handleChange} readOnly={readOnly}>
+      <Plate
+        editor={editor}
+        onChange={handleChange}
+        readOnly={readOnly || quitHeld}
+      >
         <div
           className={cn(
             "flex w-full flex-col",

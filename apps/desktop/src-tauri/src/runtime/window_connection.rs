@@ -72,6 +72,16 @@ impl WindowConnectionRequest {
         copy_session: Option<u64>,
     ) -> Result<Value, RuntimeError> {
         {
+            let _topology = if matches!(
+                &self,
+                Self::RemoveRemoteProject { .. }
+                    | Self::DisconnectProjectConnection { .. }
+                    | Self::RecheckProjectConfiguration { .. }
+            ) {
+                crate::native_quit::topology_change(app)?
+            } else {
+                None
+            };
             let routes = app.state::<super::remote::RemoteRoutes>();
             let route = routes
                 .window(window)

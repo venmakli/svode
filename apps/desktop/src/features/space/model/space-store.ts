@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import {
   changeActiveContentProject,
+  isContentQuitHeld,
   prepareActiveContentDeactivation,
 } from "@/features/artifact";
 import {
@@ -191,6 +192,12 @@ export function getRootOpeningEpoch(): number {
 }
 let copySwitchPending = false;
 let localOpenings = 0;
+let rootEntries = 0;
+
+/** A native binding can have changed before its renderer adopts the reply. */
+export function hasPendingRootEntry() {
+  return copySwitchPending || localOpenings !== 0 || rootEntries !== 0;
+}
 
 function retainActiveCopy(
   projects: SpaceInfo[],
@@ -569,6 +576,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   // A project whose config reads again gets its name, icon and spaces
   // without reopening; its spaces are read again in either case.
   recheckSpaceConfigs: async (explicit = false) => {
+    if (isContentQuitHeld()) return;
     const { activeRootId, activeRootPath } = get();
     if (!activeRootId || !activeRootPath) return;
     if (get().activeRootDegradedRoute) {
@@ -618,7 +626,7 @@ async function switchRoot(
   options: { records: boolean; beforeEnter?: () => Promise<boolean> },
 ): Promise<RootEntryResult> {
   const previous = useSpaceStore.getState().activeRootPath;
-  if (copySwitchPending) return "failed";
+  if (copySwitchPending || isContentQuitHeld()) return "failed";
   const changingCopy =
     previous !== id && (isRemoteCopyKey(previous) || isRemoteCopyKey(id));
   if (!changingCopy) {
@@ -656,7 +664,9 @@ async function enterRoot(
   enter: () => ReturnType<typeof spaceActions.openRootProject>,
   { records }: { records: boolean },
 ): Promise<RootEntryResult> {
+  if (isContentQuitHeld()) return "failed";
   const store = useSpaceStore;
+  rootEntries++;
   try {
     const result = await enter();
     if (result.kind === "otherWindow") return "otherWindow";
@@ -747,5 +757,7 @@ async function enterRoot(
     console.error("Failed to open project:", err);
     const failureMessage = spaceActions.projectOpenFailureMessage(err);
     return failureMessage ? { failureMessage } : "failed";
+  } finally {
+    rootEntries--;
   }
 }

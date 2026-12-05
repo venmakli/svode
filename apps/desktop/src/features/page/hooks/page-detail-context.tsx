@@ -1,3 +1,4 @@
+import { requireContentDraftEditable } from "@/features/artifact";
 import { PageCreationUnconfirmed } from "../lib/creation-outcome";
 import {
   createContext,
@@ -576,6 +577,7 @@ export function PageDetailProvider({
     [holdsError, pageSurface],
   );
   const createReadme = useCallback(async () => {
+    requireContentDraftEditable();
     try {
       return await ensureReadme();
     } catch (writeError) {
@@ -597,6 +599,7 @@ export function PageDetailProvider({
       fieldValue: unknown,
       options: SavePageFieldOptions = {},
     ) => {
+      requireContentDraftEditable();
       markLocalWrite(field);
       // While the file is gone a title is one more held draft, not a rename.
       if (

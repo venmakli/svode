@@ -261,6 +261,7 @@ pub(in crate::runtime) async fn open_copy(
     label: &str,
     key: &str,
 ) -> Result<CopyOpenResult, RuntimeError> {
+    let _topology = crate::native_quit::topology_change(app)?;
     let routes = app.state::<RemoteRoutes>();
     app.state::<crate::ssh::catalog::MachineCatalog>()
         .saved_project(key)

@@ -301,14 +301,28 @@ export function invokeWebViewport<T>(
   return invokeRuntimeRequest<T>(
     request,
     {},
-    (isRemoteCopyKey(projectPath) || (request.type === "open_web_viewport" && (request.source as { kind?: string } | undefined)?.kind === "session")) ? getActiveCopySession() : undefined,
+    isRemoteCopyKey(projectPath) ||
+      (request.type === "open_web_viewport" &&
+        (request.source as { kind?: string } | undefined)?.kind === "session")
+      ? getActiveCopySession()
+      : undefined,
   );
 }
 
 /** Explicit session-source route; native checks exact captured lease and consumer.
  * Cleanup by token is intentionally independent of the current artifact copy. */
-export function invokeSessionContent<T>(request: Record<string, unknown>): Promise<T> {
-  return invokeRuntimeRequest<T>(request, {}, ["session_content_issue", "session_content_html_preview"].includes(String(request.type)) ? getActiveCopySession() : undefined);
+export function invokeSessionContent<T>(
+  request: Record<string, unknown>,
+): Promise<T> {
+  return invokeRuntimeRequest<T>(
+    request,
+    {},
+    ["session_content_issue", "session_content_html_preview"].includes(
+      String(request.type),
+    )
+      ? getActiveCopySession()
+      : undefined,
+  );
 }
 
 /** Deliberate recovery of the device's local Home connection, not a refresh. */

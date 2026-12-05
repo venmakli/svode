@@ -57,3 +57,68 @@ export function completeWindowCloseGuard(attempt: number, allowed: boolean) {
     allowed,
   });
 }
+
+export interface WindowQuitTicket {
+  attempt: number;
+  registration: string;
+}
+
+/** The registration id belongs to this renderer, never to a reused label.
+ * Install both event listeners before registering with the native barrier. */
+export async function registerWindowQuitGuard(
+  registration: string,
+  begin: (ticket: WindowQuitTicket) => void,
+  end: (ticket: WindowQuitTicket) => void,
+): Promise<() => Promise<void>> {
+  const unlistenBegin = await listenCurrentAppWindowEvent<WindowQuitTicket>(
+    "app-windows:quit-guard",
+    begin,
+  );
+  let unlistenEnd: (() => void) | undefined;
+  const cleanup = () => {
+    unlistenBegin();
+    unlistenEnd?.();
+  };
+  try {
+    unlistenEnd = await listenCurrentAppWindowEvent<WindowQuitTicket>(
+      "app-windows:quit-guard-ended",
+      end,
+    );
+    const enabled = await invokeCommand<boolean>("register_window_quit_guard", {
+      registration,
+    });
+    if (!enabled) {
+      cleanup();
+      return async () => {};
+    }
+    return async () => {
+      await invokeCommand<void>("unregister_window_quit_guard", {
+        registration,
+      });
+      cleanup();
+    };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+export function completeWindowQuitGuard(
+  ticket: WindowQuitTicket,
+  ready: boolean,
+) {
+  return invokeCommand<void>("complete_window_quit_guard", {
+    ...ticket,
+    ready,
+  });
+}
+
+export function windowQuitGuardStatus(
+  ticket: WindowQuitTicket,
+  waiting: boolean,
+) {
+  return invokeCommand<boolean>("window_quit_guard_status", {
+    ...ticket,
+    waiting,
+  });
+}

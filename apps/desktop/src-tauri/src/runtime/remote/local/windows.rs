@@ -245,6 +245,7 @@ async fn enter(
     label: &str,
     entry: WindowEntry,
 ) -> Result<LocalWindowOpening, RuntimeError> {
+    let _topology = crate::native_quit::topology_change(app)?;
     let WindowEntry {
         id,
         view,

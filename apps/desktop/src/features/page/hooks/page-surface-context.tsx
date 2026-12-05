@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,8 +12,10 @@ import {
 import { toast } from "sonner";
 
 import {
+  contentQuitToken,
   markActiveContentAwaitingDecision,
   registerActiveContentDeactivation,
+  registerQuitDraftOwner,
 } from "@/features/artifact";
 import {
   repositoryAccessIsEditable,
@@ -226,18 +229,26 @@ function PageSurfaceSession({
   }, []);
 
   const prepareToLeave = useCallback(
-    async (action: PageLeaveAction = "leave") => {
+    (action: PageLeaveAction = "leave") => {
       if (leaveRef.current) return leaveRef.current;
-      if (await flushPersistence()) return true;
-      // A blocked save never cancels the navigation silently: the user keeps
-      // the draft or discards it and continues to the requested target.
-      leaveRef.current ??= new Promise<boolean>((resolve) => {
-        markActiveContentAwaitingDecision();
-        setConfirmation({ action, resolve, title: titleRef.current });
-      }).finally(() => {
-        leaveRef.current = null;
-      });
-      return leaveRef.current;
+      const quit = contentQuitToken();
+      // The entire leave flight (not just its decision) belongs to the
+      // source's current navigation. Quit must not join someone else's
+      // pending leave operation or cancel its existing dialog.
+      const request = Promise.resolve()
+        .then(async () => {
+          if (await flushPersistence()) return true;
+          if (quit !== null && contentQuitToken() !== quit) return false;
+          return new Promise<boolean>((resolve) => {
+            markActiveContentAwaitingDecision();
+            setConfirmation({ action, resolve, title: titleRef.current });
+          });
+        })
+        .finally(() => {
+          if (leaveRef.current === request) leaveRef.current = null;
+        });
+      leaveRef.current = request;
+      return request;
     },
     [flushPersistence, setConfirmation],
   );
@@ -261,6 +272,23 @@ function PageSurfaceSession({
       current.resolve(discarded && (await discard()));
     },
     [discard, setConfirmation],
+  );
+
+  const hasPendingLeave = useCallback(() => leaveRef.current !== null, []);
+  const cancelQuitDecision = useCallback(() => {
+    const current = confirmationRef.current;
+    if (!current) return;
+    setConfirmation(null);
+    current.resolve(false);
+  }, [setConfirmation]);
+  useLayoutEffect(
+    () =>
+      registerQuitDraftOwner(
+        holdsUnsavedWork,
+        cancelQuitDecision,
+        hasPendingLeave,
+      ),
+    [holdsUnsavedWork, cancelQuitDecision, hasPendingLeave],
   );
 
   useEffect(() => {

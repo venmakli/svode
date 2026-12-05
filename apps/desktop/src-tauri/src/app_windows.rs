@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -184,6 +184,17 @@ impl AppWindowState {
             .insert(label.to_string(), WindowOpenIntent::Home);
     }
 
+    pub(crate) fn quit_binding_snapshot(
+        &self,
+        labels: &BTreeSet<String>,
+    ) -> BTreeMap<String, Option<String>> {
+        let inner = self.lock();
+        labels
+            .iter()
+            .map(|label| (label.clone(), inner.window_projects.get(label).cloned()))
+            .collect()
+    }
+
     pub(crate) fn bound_project_id(&self, label: &str) -> Option<String> {
         self.lock().window_projects.get(label).cloned()
     }
@@ -267,7 +278,7 @@ impl AppWindowState {
         self.lock().last_focused_window = Some(label.to_string());
     }
 
-    fn last_focused_window(&self) -> Option<String> {
+    pub(crate) fn last_focused_window(&self) -> Option<String> {
         self.lock().last_focused_window.clone()
     }
 
@@ -291,19 +302,30 @@ impl AppWindowState {
         Some(ready.then_some(attempt))
     }
 
+    pub(crate) fn invalidate_close_guard(&self, label: &str) {
+        let mut inner = self.lock();
+        inner.close_guard_windows.remove(label);
+        inner.close_guard_attempts.remove(label);
+    }
+
     fn register_close_guard(&self, label: &str) -> Option<u64> {
         let mut inner = self.lock();
         inner.close_guard_windows.insert(label.into());
         inner.close_guard_attempts.get(label).copied()
     }
 
-    fn finish_close_guard(&self, label: &str, attempt: u64, allowed: bool) -> bool {
+    fn complete_close_guard(&self, label: &str, attempt: u64) -> bool {
         let mut inner = self.lock();
         if inner.close_guard_attempts.get(label) != Some(&attempt) {
             return false;
         }
         inner.close_guard_attempts.remove(label);
-        allowed
+        true
+    }
+
+    #[cfg(test)]
+    fn finish_close_guard(&self, label: &str, attempt: u64, allowed: bool) -> bool {
+        self.complete_close_guard(label, attempt) && allowed
     }
 
     pub(crate) fn remembered_view(&self) -> Option<LastView> {
@@ -397,6 +419,7 @@ pub fn new_project_window(app: AppHandle) -> Result<(), AppError> {
 
 #[tauri::command]
 pub async fn open_project_window(app: AppHandle, project_id: String) -> Result<(), AppError> {
+    let _topology = crate::native_quit::topology_change(&app)?;
     if crate::runtime::copy_address::is_remote_key(&project_id) {
         // A saved remote project must authenticate in its caller's dialog.
         // This entrypoint only focuses an already bound remote window.
@@ -446,19 +469,26 @@ pub(crate) fn complete_window_close_guard(
         .is_client_only()
         && app
             .state::<AppWindowState>()
-            .finish_close_guard(window.label(), attempt, allowed)
+            .complete_close_guard(window.label(), attempt)
     {
-        window
-            .destroy()
-            .map_err(|error| AppError::General(error.to_string()))?;
+        if !allowed {
+            crate::native_quit::cancel_close(&app, window.label());
+        } else if let Err(error) = window.destroy() {
+            crate::native_quit::cancel_close(&app, window.label());
+            return Err(AppError::General(error.to_string()));
+        }
     }
     Ok(())
 }
 
 fn emit_close_guard(app: &AppHandle, label: &str, attempt: u64) {
     if let Err(error) = app.emit_to(EventTarget::window(label), EVENT_CLOSE_GUARD, attempt) {
-        app.state::<AppWindowState>()
-            .finish_close_guard(label, attempt, false);
+        if app
+            .state::<AppWindowState>()
+            .complete_close_guard(label, attempt)
+        {
+            crate::native_quit::cancel_close(app, label);
+        }
         tracing::warn!(%error, "failed to ask the window's draft guard");
     }
 }
@@ -467,6 +497,12 @@ fn emit_close_guard(app: &AppHandle, label: &str, attempt: u64) {
 /// takes the last view: Home stays its view, a project is opened by its webview.
 #[tauri::command]
 pub async fn get_window_open_intent(app: AppHandle, window: Window) -> WindowOpenIntent {
+    let Ok(_topology) = crate::native_quit::topology_change(&app) else {
+        return app
+            .state::<AppWindowState>()
+            .intent_for_window(window.label())
+            .unwrap_or(WindowOpenIntent::Home);
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if app
         .state::<crate::runtime::remote::RemoteRoutes>()
@@ -558,9 +594,11 @@ fn launch_intent(
 }
 
 #[tauri::command]
-pub fn show_home_in_current_window(app: AppHandle, window: Window) {
+pub fn show_home_in_current_window(app: AppHandle, window: Window) -> Result<(), AppError> {
+    let _topology = crate::native_quit::topology_change(&app)?;
     app.state::<AppWindowState>().show_home(window.label());
     remember_last_view(&app);
+    Ok(())
 }
 
 /// Stores the view of the focused window as the last view when it changed.
@@ -603,6 +641,7 @@ pub fn send_project_window_request(
     project_id: String,
     request: ProjectWindowRequest,
 ) -> Result<bool, AppError> {
+    let _topology = crate::native_quit::topology_change(&app)?;
     match window_binding(&app, window.label(), &project_id) {
         WindowBinding::OtherWindow(owner) => {
             hand_off_to_project_window(&app, &owner, &request)?;
@@ -635,6 +674,11 @@ pub fn set_current_window_title(window: WebviewWindow, title: String) -> Result<
         .map_err(|error| AppError::General(error.to_string()))
 }
 
+pub(crate) fn rebuild_prepared_initial_menu(app: &AppHandle) -> tauri::Result<()> {
+    app.set_menu(build_initial_app_menu(app)?)?;
+    Ok(())
+}
+
 pub fn build_initial_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     build_app_menu(app, RecentProjectsMode::Skip)
 }
@@ -648,7 +692,36 @@ fn build_app_menu(
     let file = build_file_menu(app, recent_projects_mode)?;
     let mut file_inserted = false;
 
-    for item in default_menu.items()? {
+    for (index, item) in default_menu.items()?.into_iter().enumerate() {
+        #[cfg(target_os = "macos")]
+        if index == 0 && crate::native_quit::enabled(app) {
+            let submenu = item
+                .as_submenu()
+                .ok_or_else(|| std::io::Error::other("Tao application menu changed"))?;
+            let items = submenu.items()?;
+            // Tauri 2.12.5 default: the app submenu's last predefined item
+            // is Quit, whose direct terminate: bypasses ExitRequested.
+            let quit = items
+                .last()
+                .and_then(MenuItemKind::as_predefined_menuitem)
+                .ok_or_else(|| std::io::Error::other("Tao Quit menu changed"))?;
+            let title = quit.text()?;
+            if items.len() != 8 || !title.starts_with("Quit") {
+                return Err(
+                    std::io::Error::other("Could not identify native Quit menu item").into(),
+                );
+            }
+            submenu.remove(quit)?;
+            submenu.append(&MenuItem::with_id(
+                app,
+                crate::native_quit::MENU_QUIT,
+                title,
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = index;
         if is_file_submenu(&item) {
             menu.append(&file)?;
             file_inserted = true;
@@ -730,7 +803,19 @@ fn build_file_menu(
     )?)?;
 
     #[cfg(not(target_os = "macos"))]
-    file.append(&PredefinedMenuItem::quit(app, Some("Quit Svode"))?)?;
+    {
+        if crate::native_quit::enabled(app) {
+            file.append(&MenuItem::with_id(
+                app,
+                crate::native_quit::MENU_QUIT,
+                "Quit Svode",
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?)?;
+        } else {
+            file.append(&PredefinedMenuItem::quit(app, Some("Quit Svode"))?)?;
+        }
+    }
 
     Ok(file)
 }
@@ -816,6 +901,7 @@ pub fn bind_window_project(
         .state::<AppWindowState>()
         .bind_project(window_label, project_id, view);
     if let WindowBinding::Bound { previous } = &binding {
+        crate::native_quit::cancel_close(app, window_label);
         release_window_content(app, window_label);
         if let Some(previous) = previous {
             app.state::<svode_runtime::terminal::TerminalManager>()
@@ -830,6 +916,9 @@ pub fn bind_window_project(
 
 /// Retire client-local content consumers before publishing another source.
 pub(crate) fn release_window_content(app: &AppHandle, label: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    app.state::<crate::runtime::remote::RemoteRoutes>()
+        .detach_sign_in_window(label);
     app.state::<crate::runtime::remote::RemoteRoutes>()
         .linked
         .release_window(app, label);
@@ -925,6 +1014,13 @@ fn emit_project_windows_changed(app: &AppHandle) {
 }
 
 pub fn handle_menu_event(app: &AppHandle, id: &str) {
+    if id == crate::native_quit::MENU_QUIT {
+        crate::native_quit::request(app);
+        return;
+    }
+    let Ok(_topology) = crate::native_quit::topology_change(app) else {
+        return;
+    };
     match id {
         MENU_NEW_WINDOW => {
             if let Err(error) = open_home_window(app) {
@@ -978,6 +1074,15 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
                 .state::<crate::runtime::remote::RemoteRoutes>()
                 .is_client_only() =>
         {
+            if app.webview_windows().len() <= 1 {
+                api.prevent_close();
+                crate::native_quit::request(app);
+                return;
+            }
+            if !crate::native_quit::begin_close(app, &label) {
+                api.prevent_close();
+                return;
+            }
             if let Some(attempt) = window_state.begin_close_guard(&label) {
                 api.prevent_close();
                 if let Some(attempt) = attempt {
@@ -986,6 +1091,7 @@ pub fn handle_window_event(app: &AppHandle, window: &Window, event: &WindowEvent
             }
         }
         WindowEvent::Destroyed => {
+            crate::native_quit::invalidate_window(app, &label);
             let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
             if routes.is_client_only() {
                 routes.detach_window(&label);
@@ -1087,6 +1193,7 @@ pub fn handle_single_instance(app: &AppHandle, _args: Vec<String>, _cwd: String)
 }
 
 fn open_home_window(app: &AppHandle) -> Result<WebviewWindow, AppError> {
+    let _topology = crate::native_quit::topology_change(app)?;
     let state = app.state::<AppWindowState>();
     let label = state.next_home_label();
     state.register_home_window(&label);
@@ -1098,6 +1205,7 @@ async fn open_prepared_project_window(
     app: &AppHandle,
     project_id: &str,
 ) -> Result<WebviewWindow, AppError> {
+    let _topology = crate::native_quit::topology_change(app)?;
     let state = app.state::<AppWindowState>();
     let _opening = state.project_window_open.lock().await;
     if let Some(label) = state.project_window_label(project_id) {

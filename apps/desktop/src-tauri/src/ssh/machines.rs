@@ -701,6 +701,8 @@ pub(crate) async fn ssh_machine_disconnect(
 
 #[tauri::command]
 pub(crate) async fn ssh_machine_forget(app: AppHandle, machine_id: Uuid) -> Result<(), SshError> {
+    let _topology = crate::native_quit::topology_change(&app)
+        .map_err(|error| SshError::new("WINDOW_QUIT_PENDING", error.to_string()))?;
     let handle = app.clone();
     let removed = tokio::task::spawn_blocking(move || {
         handle.state::<MachineCatalog>().remove_machine(machine_id)

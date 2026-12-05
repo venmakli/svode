@@ -1,4 +1,7 @@
-import { registerSupplementalContentDeactivation } from "@/features/artifact";
+import {
+  isContentQuitHeld,
+  registerSupplementalContentDeactivation,
+} from "@/features/artifact";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import * as m from "@/paraglide/messages.js";
@@ -44,10 +47,10 @@ export function usePeekNavigation<T>(
       action: () => void | Promise<void>,
       leaveAction?: PeekLeaveAction,
     ) => {
-      if (pendingRef.current) return false;
+      if (pendingRef.current || isContentQuitHeld()) return false;
       pendingRef.current = true;
       try {
-        if (!(await prepare(leaveAction))) return false;
+        if (!(await prepare(leaveAction)) || isContentQuitHeld()) return false;
         await action();
         return true;
       } catch (error) {
@@ -73,7 +76,7 @@ export function usePeekNavigation<T>(
     queueMicrotask(() => {
       if (cancelled) return;
       const apply = () => {
-        if (cancelled) return;
+        if (cancelled || isContentQuitHeld()) return;
         setTarget(requested);
         if (!same) setSessionKey((key) => key + 1);
       };
