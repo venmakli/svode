@@ -515,17 +515,21 @@ async fn owner_selects_existing_projects_in_an_empty_on_demand_runtime() {
         let (owner, _bridge) = installation.connect_owner().await;
         assert_eq!(lifecycle(&owner).await.guarantees.mode, RuntimeMode::OnDemand);
         assert!(!local.hello().capabilities.contains(&Capability::ProjectSelection));
+        assert!(local.hello().capabilities.contains(&Capability::ProjectCatalogue));
+        assert!(!owner.hello().capabilities.contains(&Capability::ProjectCatalogue));
         assert!(!owner.hello().capabilities.contains(&Capability::LocalProjectOpen));
-        assert!(matches!(
-            local.call(RequestAddress::Host, LIST_OPERATION, Map::new()).await,
-            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
-        ));
+        assert!(known_projects(&local).await.is_empty());
         assert!(known_projects(&owner).await.is_empty());
         assert!(!registry::file(&installation.config).exists());
 
         let (closed_path, closed) = installation.project("closed");
         let records = known_projects(&owner).await;
         assert_eq!(records.len(), 1);
+        assert_eq!(known_projects(&local).await, records);
+        assert!(matches!(
+            select(&local, ProjectSelection::Registered { address: closed.clone() }).await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
         assert_eq!(records[0].address, closed);
         assert_eq!(
             Path::new(&records[0].path).canonicalize().unwrap(),
