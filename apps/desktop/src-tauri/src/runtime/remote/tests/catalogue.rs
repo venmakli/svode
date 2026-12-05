@@ -327,3 +327,136 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
     .await
     .expect("bounded prepared Home connection fixture");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_home_provisioning_keeps_clone_credential_workflow_on_one_admitted_host() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(binary) = binary() else { return };
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let fixture = tempfile::Builder::new().prefix("sv-hclone-").tempdir_in("/tmp").unwrap();
+        let root = fixture.path();
+        let home = root.join("home");
+        #[cfg(target_os = "macos")]
+        let config = home.join("Library/Application Support/svode-test");
+        #[cfg(target_os = "linux")]
+        let config = home.join("config/svode-test");
+        fs::create_dir_all(&config).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let origin = root.join("origin");
+        scaffold::scaffold(&origin, "Clone source", "", "", scaffold::Storage::Own).unwrap();
+        fs::write(origin.join("Note.md"), b"exact synthetic clone bytes").unwrap();
+        let real = svode_core::page::dates::detect_git_binary().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."][..],
+            &["-c", "user.name=Fixture", "-c", "user.email=fixture@invalid.test", "commit", "-qm", "seed"][..],
+        ] {
+            assert!(std::process::Command::new(&real).arg("-C").arg(&origin).args(args)
+                .env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig")).status().unwrap().success());
+        }
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let url = "https://fixture.invalid/home-clone.git";
+        // No network access: refuse only this synthetic URL until the host
+        // saves a genuine Git credential, then clone the exact local source.
+        svode_testkit::write_executable(&bin.join("git"), format!(r#"#!/bin/sh
+if [ "$3" = clone ] && [ "$6" = {url} ]; then
+  if [ ! -s "$HOME/.git-credentials" ]; then echo 'Authentication failed for synthetic repository' >&2; exit 128; fi
+  exec '{}' "$1" "$2" "$3" "$4" "$5" 'file://{}' "$7"
+fi
+exec '{}' "$@"
+"#, real.display(), origin.display(), real.display())).unwrap();
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+        let routes = RemoteRoutes::client_only(config.clone());
+        let target = root.join("clone");
+        let clone_params = json!({"url":url,"targetPath":target,"progressId":null});
+        let plan_params = json!({"remoteUrl":url,"targetPath":target});
+        let forbidden = root.join("not-created");
+        let create_params = json!({"name":"Not created","icon":"","description":null,"path":forbidden});
+        assert!(matches!(routes.try_local_home_provisioning("create_project", &create_params, None, None).await, Err(RuntimeError::RuntimeUnavailable)));
+        assert!(!forbidden.exists());
+        let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
+        fs::write(startup.directory().join("demand.json"), serde_json::to_vec(&json!({
+            "paths": [],
+            "guarantees": Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            }
+        })).unwrap()).unwrap();
+        drop(startup);
+        let mut server = Command::new(&binary).arg("--serve-on-demand")
+            .env("HOME", &home).env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("SVODE_PRODUCT_IDENTIFIER", "svode-test")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+            .env("PATH", path).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
+        // A different admitted host channel keeps the server alive: the
+        // workflow must not fall back to this or a new short JoinOnly route.
+        let observer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(host) = routes.local_host(local::LocalHostIntent::JoinOnly).await { break host; }
+                assert!(server.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        assert!(matches!(routes.try_local_home_provisioning("create_project", &create_params, None, None).await, Err(RuntimeError::RuntimeUnavailable)));
+        assert!(!forbidden.exists());
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, |_| {}).await.unwrap();
+        let retained = routes.retained_local_home().await.unwrap();
+        assert!(matches!(routes.try_local_home_provisioning("project_clone", &clone_params, None, Some(1)).await, Err(RuntimeError::AddressDenied)));
+        assert!(matches!(routes.try_local_home_provisioning("project_clone", &json!({"url":url,"targetPath":"svode-remote:fixture"}), None, None).await, Err(RuntimeError::AddressDenied)));
+        assert!(matches!(routes.try_local_home_provisioning("project_clone", &clone_params, None, None).await, Err(RuntimeError::Operation { ref code,.. }) if code=="git_auth_required"));
+        assert!(!target.exists());
+        assert!(observer.provisioning_call("git_credential_plan_clone", plan_params.clone(), None).await.is_err());
+        let plan=routes.try_local_home_provisioning("git_credential_plan_clone", &plan_params, None, None).await.unwrap().unwrap();
+        let mut check=plan_params;
+        check["planId"]=plan["planId"].clone();
+        let mut save=check.clone();
+        save["username"]=json!("fixture-user");
+        save["password"]=json!("synthetic-token");
+        assert!(observer.provisioning_call("git_credential_save_clone", save.clone(), None).await.is_err());
+        assert!(!home.join(".git-credentials").exists());
+        assert_eq!(routes.try_local_home_provisioning("git_credential_save_clone", &save, None, None).await.unwrap(), Some(Value::Null));
+        assert_eq!(routes.try_local_home_provisioning("git_credential_check_clone", &check, None, None).await.unwrap(), Some(json!("saved")));
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let progress = svode_runtime::stream::Stream::new(move |message| {
+            let _ = send.send(serde_json::from_str::<Value>(&message).unwrap());
+            true
+        });
+        let clone=routes.try_local_home_provisioning("project_clone", &clone_params, Some(&progress), None).await.unwrap().unwrap();
+        assert_eq!(receive.try_recv().unwrap()["spacePath"],json!(target));
+        assert_eq!(fs::read(target.join("Note.md")).unwrap(),b"exact synthetic clone bytes");
+        assert!(Arc::ptr_eq(&retained, &routes.retained_local_home().await.unwrap()));
+        // Successful explicit clone prepares the served copy for the host's
+        // LFS materializer. Unlike passive catalogue/hold admission this may
+        // initialize stores, but must not implicitly open a client window.
+        assert!(routes.window("home").is_none());
+        let clone_address=retained.registered_projects().await.unwrap().into_iter().find(|row| row.address.project_id==clone["id"].as_str().unwrap()).unwrap().address;
+        // Exercise removal on a separate newly created, unserved project.
+        // The explicit clone starts independent background index work; it
+        // would be wrong to replay a denied removal while that work lives.
+        let created=routes.try_local_home_provisioning("create_project", &create_params, None, None).await.unwrap().unwrap();
+        let address=retained.registered_projects().await.unwrap().into_iter().find(|row| row.address.project_id==created["id"].as_str().unwrap()).unwrap().address;
+        assert!(forbidden.join(".svode/config.json").exists());
+        assert_eq!(routes.try_local_home_provisioning("delete_project", &json!({"id":address.project_id,"deleteFiles":true}), None, None).await.unwrap(), Some(Value::Null));
+        retained.check_local_removal(&address, Some(&forbidden)).await.unwrap();
+        assert!(!forbidden.exists());
+        assert!(target.exists());
+        routes.detach_local_home().await;
+        assert!(routes.retained_local_home().await.is_none());
+        assert!(matches!(routes.try_local_home_provisioning("create_project", &create_params, None, None).await, Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_local_home_provisioning("git_credential_check_clone", &check, None, None).await, Err(RuntimeError::RuntimeUnavailable)));
+        assert!(!forbidden.exists());
+        let registrations=observer.registered_projects().await.unwrap();
+        assert_eq!(registrations.len(),1);
+        assert_eq!(registrations[0].address,clone_address);
+        assert!(!config.join(".rt/service.json").exists());
+        server.kill().await.unwrap();
+    }).await.expect("bounded retained Home provisioning fixture");
+}

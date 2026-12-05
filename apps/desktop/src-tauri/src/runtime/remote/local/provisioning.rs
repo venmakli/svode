@@ -15,11 +15,14 @@ use svode_runtime::stream::Stream;
 use svode_runtime::{Capability, RuntimeError};
 
 use super::LocalHostRoute;
-use crate::runtime::remote::{channel_error, decode};
+use crate::runtime::{
+    copy_address,
+    remote::{RemoteRoutes, channel_error, decode},
+};
 
 #[allow(
     dead_code,
-    reason = "prepared explicit local host workflows; retained Home route consumer follows 7.3b.3"
+    reason = "prepared explicit local host workflows; window selection and recovery UI follow 7.3c"
 )]
 impl LocalHostRoute {
     fn require(&self, capability: Capability) -> Result<(), RuntimeError> {
@@ -217,5 +220,45 @@ impl LocalHostRoute {
             }
             _ => Err(RuntimeError::AddressDenied),
         }
+    }
+}
+
+impl RemoteRoutes {
+    /// The renderer's own-installation provisioning workflow uses the Home
+    /// connection for clone, refusal receipt, credentials and progress. A
+    /// missing or detached Home cannot be replaced by a fresh short join or
+    /// the selected project window, even while another host client is alive.
+    pub(crate) async fn try_local_home_provisioning(
+        &self,
+        operation: &str,
+        params: &Value,
+        progress: Option<&Stream>,
+        copy_session: Option<u64>,
+    ) -> Result<Option<Value>, RuntimeError> {
+        if !self.is_client_only()
+            || !matches!(
+                operation,
+                OPEN_FOLDER_OPERATION
+                    | "create_project"
+                    | "project_clone"
+                    | "project_target_exists"
+                    | "delete_project"
+                    | "git_credential_plan_clone"
+                    | "git_credential_save_clone"
+                    | "git_credential_check_clone"
+            )
+        {
+            return Ok(None);
+        }
+        if copy_session.is_some() || copy_address::has_remote_path_argument(params) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let host = self
+            .retained_local_home()
+            .await
+            .ok_or(RuntimeError::RuntimeUnavailable)?;
+        host.provisioning_call(operation, params.clone(), progress)
+            .await
+            .map(Some)
     }
 }

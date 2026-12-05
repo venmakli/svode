@@ -630,6 +630,18 @@ pub(crate) async fn runtime_request(
             let stream = delivery.clone().map(|channel| {
                 Stream::new(move |json| channel.send(InvokeResponseBody::Json(json)).is_ok())
             });
+            // The prepared local host provisioning workflow keeps the
+            // admitted Home connection across clone and typed root-clone
+            // credential requests. No project-window route or embedded
+            // fallback can substitute that connection.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(result) = app
+                .state::<remote::RemoteRoutes>()
+                .try_local_home_provisioning(&operation, &params, stream.as_ref(), copy_session)
+                .await?
+            {
+                return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+            }
             let navigation = if operation.starts_with("navigation_") {
                 remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
                     .await?
