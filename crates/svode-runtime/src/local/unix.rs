@@ -147,6 +147,23 @@ pub async fn connect(config_dir: &Path) -> Result<UnixStream, LocalError> {
     dir.connect("s").await
 }
 
+/// Read-only evidence of a live elected server and its announced instance.
+pub(super) async fn verify_server_instance(
+    config_dir: &Path,
+    instance: uuid::Uuid,
+) -> Result<bool, LocalError> {
+    let config = config_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dir = StateDir::existing(&config)?;
+        let election = dir.lock_file("d", false)?;
+        if try_exclusive(&election)? {
+            return Ok(false);
+        }
+        owner::instance_alive(&dir, instance)
+    })
+    .await?
+}
+
 /// Checks the server election lease, including startup and shutdown when a
 /// listener may be bound but cannot answer a handshake.
 pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {

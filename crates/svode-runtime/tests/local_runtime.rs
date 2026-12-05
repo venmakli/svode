@@ -13,6 +13,7 @@ use svode_runtime::channel::{
     ChannelClient, ChannelResources, ClientClass, ClientHello, SUPPORTED_GENERATIONS, serve_channel,
 };
 use svode_runtime::identity::RuntimeHost;
+use svode_runtime::local::control::{ControlError, LocalControl};
 use svode_runtime::local::{self, LocalError, LocalOwner, LocalStart, OwnerIdentity, Placement};
 use uuid::Uuid;
 
@@ -418,4 +419,73 @@ async fn project_service_checks_the_claim_and_holds_it_through_lifecycle() {
     ));
     drop(live_turn);
     assert!(inspector.claim_project(&project).is_ok());
+}
+
+#[tokio::test]
+async fn local_control_refuses_unavailable_owner_until_its_lease_is_released() {
+    let fixture = Fixture::new();
+    let config = fixture.host.config_dir();
+    let control = LocalControl::new(config, "test");
+    let LocalStart::Serve(listener) = local::start_or_connect(fixture.host.clone()).await.unwrap()
+    else {
+        panic!("isolated listener")
+    };
+    // A missing endpoint cannot prove a runtime's owner stopped. Hold the
+    // actual election lease without a reachable socket.
+    fs::remove_file(fixture.state_path().join("s")).unwrap();
+    assert!(matches!(
+        control.join_only().await,
+        Err(ControlError::OwnerUnavailable)
+    ));
+    assert!(matches!(
+        control.status().await,
+        Err(ControlError::OwnerUnavailable)
+    ));
+    assert!(matches!(
+        control.stop(None).await,
+        Err(ControlError::OwnerUnavailable)
+    ));
+    drop(listener);
+    assert!(control.join_only().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn local_control_does_not_accept_a_handshake_for_another_local_caller() {
+    use svode_core::runtime::identity::CallerIdentity;
+    use svode_runtime::{Connection, Projection};
+
+    let fixture = Fixture::new();
+    let control = LocalControl::new(fixture.host.config_dir(), "test");
+    let LocalStart::Serve(listener) = local::start_or_connect(fixture.host.clone()).await.unwrap()
+    else {
+        panic!("isolated listener")
+    };
+    let host = fixture.host.clone();
+    let serving = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Synthetic mismatched authenticated caller in an isolated fixture:
+        // the client must validate the repository's existing local identity.
+        let connection = Connection::authenticated(
+            Projection::Interface,
+            CallerIdentity {
+                participant_id: host.identity().owner().participant_id,
+                device_id: Uuid::new_v4(),
+            },
+        );
+        let _ = serve_channel(
+            stream,
+            &host,
+            &connection,
+            &ChannelRegistry::new([]),
+            "test",
+            |_, _, _| false,
+            ChannelResources::default(),
+        )
+        .await;
+    });
+    assert!(matches!(
+        control.join_only().await,
+        Err(ControlError::UnknownOwner)
+    ));
+    serving.await.unwrap();
 }

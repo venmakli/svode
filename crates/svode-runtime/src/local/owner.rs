@@ -134,8 +134,7 @@ impl LocalOwner {
     /// Open the same persistent instance file used by its owner. An absent
     /// or unreadable file leaves the outcome unknown to the caller.
     pub fn instance_alive(&self, instance: Uuid) -> Result<bool, LocalError> {
-        let file = self.0.dir.lock_file(&instance_file(instance), false)?;
-        Ok(!try_exclusive(&file)?)
+        instance_alive(&self.0.dir, instance)
     }
 
     pub fn claim_project(&self, project: &Path) -> Result<ProjectLease, LocalError> {
@@ -216,6 +215,11 @@ impl LocalOwner {
             std::thread::sleep(RETRY_INTERVAL);
         }
     }
+}
+
+pub(super) fn instance_alive(dir: &StateDir, instance: Uuid) -> Result<bool, LocalError> {
+    let file = dir.lock_file(&instance_file(instance), false)?;
+    Ok(!try_exclusive(&file)?)
 }
 
 fn instance_file(instance: Uuid) -> String {

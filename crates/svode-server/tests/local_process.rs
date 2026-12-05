@@ -29,6 +29,7 @@ use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
     STATUS_OPERATION, STOP_OPERATION, StopOutcome, Supervisor, Work,
 };
+use svode_runtime::local::control::{LocalControl, status};
 use svode_runtime::local::{self, LocalError, LocalOwner, LocalStart, Placement};
 use svode_runtime::ssh_bridge::wait_for_ready;
 use svode_runtime::{Capability, RuntimeError, agent_sessions, pages, project_details};
@@ -220,6 +221,88 @@ async fn exercise_stdio_bridge() {
     assert_eq!(stopped, json!({"outcome": "stopping"}));
     assert!(runtime.wait().await.unwrap().success());
     assert!(second_bridge.wait().await.unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_control_join_only_holds_the_host_and_never_restarts_it() {
+    timeout(Duration::from_secs(25), async {
+        let installation = Installation::isolated();
+        let control = LocalControl::new(installation.config(), "local-control-test");
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(control.status().await.unwrap().is_none());
+        assert!(control.stop(None).await.unwrap().is_none());
+        assert!(!installation.config().join(".rt").exists());
+        assert!(!installation.config().join("runtime-identity.json").exists());
+
+        let (mut process, startup) = start_empty_demand(&installation).await;
+        let instance = startup.hello().instance_id;
+        let machine = startup.hello().machine.id;
+        let caller = startup.hello().caller;
+        let (first, second) = tokio::join!(control.join_only(), control.join_only());
+        let first = first.unwrap().unwrap();
+        let second = second.unwrap().unwrap();
+        for client in [&first, &second] {
+            assert_eq!(
+                client.hello().projection,
+                svode_runtime::Projection::Interface
+            );
+            assert_eq!(client.hello().instance_id, instance);
+            assert_eq!(client.hello().caller, caller);
+            assert_eq!(client.hello().machine.id, machine);
+        }
+        drop(startup);
+        drop(first);
+
+        // Even before any project is opened or host action made, the
+        // authenticated connection retains the on-demand instance.
+        tokio::time::sleep(Duration::from_millis(3400)).await;
+        assert!(process.try_wait().unwrap().is_none());
+        assert_eq!(status(&second).await.unwrap().instance_id, instance);
+        assert_eq!(
+            control.status().await.unwrap().unwrap().instance_id,
+            instance
+        );
+        assert!(
+            registry::read(installation.config())
+                .unwrap()
+                .spaces
+                .is_empty()
+        );
+        assert!(!installation.config().join(".rt/service.json").exists());
+        drop(second);
+
+        assert!(
+            timeout(Duration::from_secs(8), process.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(control.status().await.unwrap().is_none());
+        assert!(control.stop(None).await.unwrap().is_none());
+
+        let (mut process, startup) = start_empty_demand(&installation).await;
+        let next = control.join_only().await.unwrap().unwrap();
+        assert_ne!(next.hello().instance_id, instance);
+        assert_eq!(next.hello().machine.id, machine);
+        assert_eq!(next.hello().caller, caller);
+        drop(startup);
+        assert_eq!(
+            control.stop(None).await.unwrap(),
+            Some(StopOutcome::Stopping)
+        );
+        assert!(
+            timeout(Duration::from_secs(8), process.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert!(control.join_only().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
 }
 
 async fn start_empty_demand(installation: &Installation) -> (Child, ChannelClient) {

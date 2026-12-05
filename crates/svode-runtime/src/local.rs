@@ -18,6 +18,8 @@ use crate::identity::RuntimeHost;
 use crate::{ChannelRegistry, Connection, Projection};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod control;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use unix as platform;

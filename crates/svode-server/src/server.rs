@@ -23,13 +23,11 @@ use svode_runtime::channel::{
     SUPPORTED_GENERATIONS, serve_channel_with_registry,
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
-use svode_runtime::lifecycle::{
-    Lifecycle, LifecycleStatus, RuntimeMode, STATUS_OPERATION, STOP_OPERATION, StopOutcome,
-};
+use svode_runtime::lifecycle::{Lifecycle, RuntimeMode, StopOutcome};
+use svode_runtime::local::control::{connect_existing, request_stop, status};
 use svode_runtime::local::{
-    self, LocalError, LocalListener, LocalStart, ProjectLease, lock_startup, start_or_connect,
+    LocalError, LocalListener, LocalStart, ProjectLease, lock_startup, start_or_connect,
 };
-use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -221,23 +219,6 @@ async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<Local
     .await??)
 }
 
-async fn connect_existing(config: &Path) -> Result<Option<UnixStream>> {
-    match local::connect(config).await {
-        Ok(io) => Ok(Some(io)),
-        Err(LocalError::Io(error))
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::NotConnected
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 async fn join(config: &Path) -> Result<Option<ChannelClient>> {
     let Some(io) = connect_existing(config).await? else {
         return Ok(None);
@@ -362,28 +343,6 @@ async fn verify_projects(
         .map_err(|error| format!("Running runtime did not serve {}: {error}", path.display()))?;
     }
     Ok(())
-}
-
-async fn status(client: &ChannelClient) -> Result<LifecycleStatus> {
-    let value = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        client.call(RequestAddress::Host, STATUS_OPERATION, Map::new()),
-    )
-    .await??;
-    Ok(serde_json::from_value(value)?)
-}
-
-async fn request_stop(client: &ChannelClient, confirmation: Option<String>) -> Result<StopOutcome> {
-    let reply = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        client.call(
-            RequestAddress::Host,
-            STOP_OPERATION,
-            Map::from_iter([("confirmation".into(), json!(confirmation))]),
-        ),
-    )
-    .await??;
-    Ok(serde_json::from_value(reply)?)
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {

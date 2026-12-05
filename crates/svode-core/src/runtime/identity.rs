@@ -144,25 +144,39 @@ impl RuntimeIdentity {
     /// Observe the existing machine identity without initializing or changing
     /// an installation. A copied identity file is not evidence of this machine.
     pub fn read_machine(config_dir: &Path) -> Result<MachineIdentity, IdentityError> {
-        Self::read_machine_on(
+        Self::read_local(config_dir).map(|(machine, _)| machine)
+    }
+
+    /// Verify the existing local machine and OS-account caller without
+    /// assuming an operational instance or initializing on the client.
+    pub fn read_local(
+        config_dir: &Path,
+    ) -> Result<(MachineIdentity, CallerIdentity), IdentityError> {
+        Self::read_local_on(
             config_dir,
             platform::identity().map_err(IdentityError::Platform)?,
         )
     }
 
-    fn read_machine_on(
+    fn read_local_on(
         config_dir: &Path,
         platform: PlatformIdentity,
-    ) -> Result<MachineIdentity, IdentityError> {
+    ) -> Result<(MachineIdentity, CallerIdentity), IdentityError> {
         let stored: StoredIdentity =
             serde_json::from_slice(&fs::read(config_dir.join(IDENTITY_FILE))?)?;
         if stored.binding != binding(&platform) {
             return Err(IdentityError::Changed);
         }
-        Ok(MachineIdentity {
-            id: stored.machine_id,
-            name: platform.hostname,
-        })
+        Ok((
+            MachineIdentity {
+                id: stored.machine_id,
+                name: platform.hostname,
+            },
+            CallerIdentity {
+                participant_id: stored.owner_id,
+                device_id: stored.device_id,
+            },
+        ))
     }
 
     pub fn owner(&self) -> CallerIdentity {
@@ -457,18 +471,16 @@ mod tests {
     fn observing_machine_identity_never_creates_or_rebinds_it() {
         let config = tempfile::tempdir().unwrap();
         let path = config.path();
-        assert!(RuntimeIdentity::read_machine_on(path, platform(1, 1, "host")).is_err());
+        assert!(RuntimeIdentity::read_local_on(path, platform(1, 1, "host")).is_err());
         assert_eq!(fs::read_dir(path).unwrap().count(), 0);
         let host = RuntimeIdentity::load_on(path, platform(1, 1, "host")).unwrap();
         let bytes = fs::read(path.join(IDENTITY_FILE)).unwrap();
-        assert_eq!(
-            RuntimeIdentity::read_machine_on(path, platform(1, 1, "renamed"))
-                .unwrap()
-                .id,
-            host.machine.id
-        );
+        let (machine, caller) =
+            RuntimeIdentity::read_local_on(path, platform(1, 1, "renamed")).unwrap();
+        assert_eq!(machine.id, host.machine.id);
+        assert_eq!(caller, host.owner());
         assert!(matches!(
-            RuntimeIdentity::read_machine_on(path, platform(2, 1, "other")),
+            RuntimeIdentity::read_local_on(path, platform(2, 1, "other")),
             Err(IdentityError::Changed)
         ));
         assert_eq!(fs::read(path.join(IDENTITY_FILE)).unwrap(), bytes);
