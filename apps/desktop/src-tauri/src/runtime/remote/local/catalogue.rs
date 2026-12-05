@@ -95,6 +95,9 @@ impl RemoteRoutes {
     /// Home refresh is a read of the admitted local host, not a new startup
     /// intent. An unavailable host cannot substitute client-local files.
     pub(crate) async fn refresh_local_catalogue(&self) -> Result<Vec<SpaceInfo>, RuntimeError> {
+        if let Some(host) = self.retained_local_home().await {
+            return host.list_registered_projects().await;
+        }
         self.local_host(LocalHostIntent::JoinOnly)
             .await?
             .list_registered_projects()

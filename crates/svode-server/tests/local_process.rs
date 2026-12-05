@@ -881,6 +881,277 @@ async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_the
     .expect("bounded native catalogue fixture");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn local_home_automation_holds_follow_admitted_connections_and_not_work() {
+    use svode_runtime::lifecycle::local_automation::{
+        LOCAL_AUTOMATION_CONTEXT, LocalAutomationContext, SET_LOCAL_AUTOMATION_HOLD,
+    };
+    use svode_runtime::project_open::LIST_LOCAL_PROJECTS_OPERATION;
+
+    async fn set_hold(client: &ChannelClient, enabled: bool) {
+        assert_eq!(
+            call(
+                client,
+                RequestAddress::Host,
+                SET_LOCAL_AUTOMATION_HOLD,
+                json!({"enabled": enabled})
+            )
+            .await,
+            Value::Null
+        );
+    }
+    async fn context(client: &ChannelClient) -> LocalAutomationContext {
+        serde_json::from_value(
+            call(
+                client,
+                RequestAddress::Host,
+                LOCAL_AUTOMATION_CONTEXT,
+                json!({}),
+            )
+            .await,
+        )
+        .unwrap()
+    }
+    async fn set_and_context(client: &ChannelClient, enabled: bool) -> LocalAutomationContext {
+        set_hold(client, enabled).await;
+        context(client).await
+    }
+    async fn expect_connections(client: &ChannelClient, count: usize) -> LocalAutomationContext {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let current = context(client).await;
+                if current.active_connections == count {
+                    return current;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("server releases the individual connection hold")
+    }
+
+    timeout(Duration::from_secs(35), async {
+        let fixture = tempfile::Builder::new()
+            .prefix("sv-hold-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let installation = Installation::isolated_in(fixture.path());
+        let ready = fixture.path().join("registered");
+        let distinct = fixture.path().join("other");
+        let missing = fixture.path().join("missing");
+        let not_registered = fixture.path().join("discovered");
+        make_project(&ready, "Registered", None);
+        make_project(&distinct, "Other copy", None);
+        make_project(&not_registered, "Not registered", None);
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let first_address = register(&installation, &ready, "registered", &host);
+        let second_address = register(&installation, &distinct, "other", &host);
+        let missing_address = register(&installation, &missing, "missing", &host);
+        let registry_file = registry::file(installation.config());
+        let before = fs::read(&registry_file).unwrap();
+        let (mut server, first) = start_empty_demand(&installation).await;
+        let control = LocalControl::new(installation.config(), "home-automation-test");
+        let second = control.join_only().await.unwrap().unwrap();
+        let observer = ChannelClient::connect(
+            local::connect(installation.config()).await.unwrap(),
+            ClientHello {
+                generations: SUPPORTED_GENERATIONS,
+                client_class: ClientClass::Cli,
+                build: "short-cli-test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for client in [&first, &second, &observer] {
+            assert_eq!(client.hello().instance_id, first.hello().instance_id);
+            assert!(
+                client
+                    .hello()
+                    .capabilities
+                    .contains(&Capability::LocalAutomationHold)
+            );
+        }
+        assert_eq!(
+            context(&observer).await,
+            LocalAutomationContext {
+                active_connections: 0,
+                candidates: vec![]
+            }
+        );
+        // Passive catalogue/signals, not even a Desktop-class Hello, enrols no hold.
+        call(
+            &first,
+            RequestAddress::Host,
+            LIST_LOCAL_PROJECTS_OPERATION,
+            json!({}),
+        )
+        .await;
+        first
+            .set_signal_interest(RequestAddress::Host, Capability::ProjectCatalogue, true)
+            .await
+            .unwrap();
+        assert_eq!(context(&observer).await.active_connections, 0);
+        let device_host = RuntimeHost::open(fixture.path().join("device").as_path()).unwrap();
+        let (paired, bridge) = open_owner_bridge(
+            &installation,
+            &DeviceIdentity {
+                id: device_host.identity().owner().device_id,
+                name: "SSH fixture".into(),
+            },
+            Some(&first.hello().machine),
+            SUPPORTED_GENERATIONS,
+        )
+        .await;
+        let paired = paired.unwrap();
+        assert!(
+            !paired
+                .hello()
+                .capabilities
+                .contains(&Capability::LocalAutomationHold)
+        );
+        assert!(matches!(
+            paired
+                .call(
+                    RequestAddress::Host,
+                    SET_LOCAL_AUTOMATION_HOLD,
+                    object(json!({"enabled":true}))
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
+        assert_eq!(context(&observer).await.active_connections, 0);
+
+        let held = set_and_context(&first, true).await;
+        assert_eq!(held.active_connections, 1);
+        let expected = [
+            first_address.clone(),
+            second_address.clone(),
+            missing_address.clone(),
+        ];
+        assert_eq!(
+            held.candidates
+                .iter()
+                .map(|record| record.address.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            held.candidates[0].path,
+            svode_core::system_path::user_facing_path(&ready)
+        );
+        // A broken catalogue does not prevent the admitted client's hold.
+        fs::write(&registry_file, "{").unwrap();
+        set_hold(&first, true).await;
+        set_hold(&second, true).await;
+        assert!(matches!(
+            observer.call(RequestAddress::Host, LOCAL_AUTOMATION_CONTEXT, Map::new()).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "serde"
+        ));
+        set_hold(&second, false).await;
+        fs::write(&registry_file, &before).unwrap();
+        assert_eq!(context(&observer).await, held);
+        assert_eq!(
+            set_and_context(&first, true).await,
+            held,
+            "a connection owns at most one hold"
+        );
+        assert_eq!(set_and_context(&second, true).await.active_connections, 2);
+        assert_eq!(context(&observer).await.active_connections, 2);
+        assert!(
+            status(&observer).await.unwrap().work.is_empty(),
+            "client interest is not accepted work"
+        );
+
+        // Holding the Home context does not claim or open any project and
+        // does not change the independent permanent-service policy.
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert!(!installation.config().join(".rt/service.json").exists());
+        for (path, address) in [(&ready, &first_address), (&distinct, &second_address)] {
+            assert!(!path.join(".svode/index.db").exists());
+            assert!(!path.join(".svode/routines.db").exists());
+            assert!(matches!(
+                observer
+                    .call(project_scope(address), "list_spaces", Map::new())
+                    .await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+            let probe = LocalOwner::embedded(&host).unwrap();
+            drop(probe.claim_project(path).unwrap());
+        }
+
+        // The scheduler seam is a fresh registry projection, not an enrolled
+        // copy of the registry. External short data writers may change it.
+        registry::remove(installation.config(), "missing").unwrap();
+        let explicit = register(&installation, &not_registered, "newly-listed", &host);
+        let after = context(&observer).await;
+        assert_eq!(after.active_connections, 2);
+        assert_eq!(
+            after
+                .candidates
+                .iter()
+                .map(|record| record.address.clone())
+                .collect::<Vec<_>>(),
+            [first_address.clone(), second_address.clone(), explicit]
+        );
+        let updated_registry = fs::read(&registry_file).unwrap();
+
+        // Drop one client; the other continues to hold this context beyond
+        // idle grace without claiming a project window or accepting work.
+        drop(first);
+        assert_eq!(expect_connections(&observer, 1).await.candidates.len(), 3);
+        drop(paired);
+        drop(bridge);
+        drop(observer);
+        tokio::time::sleep(Duration::from_millis(3400)).await;
+        assert!(server.try_wait().unwrap().is_none());
+        let observer = control.join_only().await.unwrap().unwrap();
+        assert_eq!(context(&observer).await.active_connections, 1);
+        assert_eq!(set_and_context(&second, false).await.active_connections, 0);
+        assert!(context(&observer).await.candidates.is_empty());
+        assert!(status(&observer).await.unwrap().work.is_empty());
+        // Re-enrol then simulate abrupt disconnect of the final local
+        // Desktop. Paired/short observer connections are not eligibility.
+        assert_eq!(set_and_context(&second, true).await.active_connections, 1);
+        drop(second);
+        assert!(expect_connections(&observer, 0).await.candidates.is_empty());
+        assert_eq!(fs::read(&registry_file).unwrap(), updated_registry);
+        assert!(!installation.config().join(".rt/service.json").exists());
+        drop(observer);
+        assert!(
+            timeout(Duration::from_secs(8), server.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert!(control.join_only().await.unwrap().is_none());
+
+        let (mut next, client) = start_empty_demand(&installation).await;
+        assert_eq!(set_and_context(&client, true).await.active_connections, 1);
+        let report = status(&client).await.unwrap();
+        assert!(report.work.is_empty());
+        // Deliberate Stop remains independent of client interest.
+        assert_eq!(
+            control.stop(None).await.unwrap(),
+            Some(StopOutcome::Stopping)
+        );
+        assert!(
+            timeout(Duration::from_secs(8), next.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        timeout(Duration::from_secs(2), client.closed())
+            .await
+            .unwrap();
+        assert!(control.join_only().await.unwrap().is_none());
+        assert_eq!(fs::read(&registry_file).unwrap(), updated_registry);
+    })
+    .await
+    .expect("bounded native Home automation fixture");
+}
+
 async fn start_empty_demand(installation: &Installation) -> (Child, ChannelClient) {
     // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
     let launch = local::lock_startup(installation.config()).await.unwrap();
@@ -985,6 +1256,7 @@ async fn exercise_owner_devices() {
         Capability::LocalProjectOpen,
         Capability::Lifecycle,
         Capability::ProjectCatalogue,
+        Capability::LocalAutomationHold,
     ];
     assert_eq!(direct.hello().capabilities, local_capabilities);
     assert_eq!(direct.owner_profile_at_handshake(), None);
@@ -1212,7 +1484,8 @@ async fn exercise_process() {
             Capability::ProjectRemoval,
             Capability::LocalProjectOpen,
             Capability::Lifecycle,
-            Capability::ProjectCatalogue
+            Capability::ProjectCatalogue,
+            Capability::LocalAutomationHold
         ]
     );
 

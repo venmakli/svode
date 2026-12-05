@@ -1,0 +1,138 @@
+//! Prepared app-level Home connection. Its lifetime is independent of
+//! project windows and never starts the scheduler in the client.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Map, json};
+use svode_runtime::channel::{RequestAddress, SignalNotification};
+use svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD;
+use svode_runtime::signals::{ProjectSignal, Signal};
+use svode_runtime::{Capability, RuntimeError};
+
+use super::{LocalHostIntent, LocalHostRoute};
+use crate::runtime::remote::{RemoteRoutes, channel_error, decode};
+
+/// One retained channel and one signal reader, owned for the Desktop
+/// lifetime. The synchronous delivery fence prevents late notifications
+/// after this connection has been replaced or explicitly detached.
+pub(in crate::runtime::remote) struct LocalHomeConnection {
+    host: Arc<LocalHostRoute>,
+    relay: tokio::task::JoinHandle<()>,
+    deliverable: Arc<Mutex<bool>>,
+}
+
+impl Drop for LocalHomeConnection {
+    fn drop(&mut self) {
+        *self.deliverable.lock().unwrap() = false;
+        self.host.channel.disconnect();
+        self.relay.abort();
+    }
+}
+
+impl LocalHostRoute {
+    async fn set_local_automation_hold(&self, enabled: bool) -> Result<(), RuntimeError> {
+        if !self
+            .channel
+            .hello()
+            .capabilities
+            .contains(&Capability::LocalAutomationHold)
+        {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        let result = self
+            .channel
+            .call(
+                RequestAddress::Host,
+                SET_LOCAL_AUTOMATION_HOLD,
+                Map::from_iter([("enabled".into(), json!(enabled))]),
+            )
+            .await
+            .map_err(channel_error)?;
+        decode(result)
+    }
+}
+
+impl RemoteRoutes {
+    pub(crate) async fn retained_local_home(&self) -> Option<Arc<LocalHostRoute>> {
+        self.local_home
+            .lock()
+            .await
+            .as_ref()
+            .filter(|home| !home.host.channel.is_closed())
+            .map(|home| home.host.clone())
+    }
+
+    /// Only an admitted Desktop lifecycle (startup/explicit Retry, or
+    /// join-only recovery of that client) calls this. Ordinary catalogue
+    /// refreshes never enrol new automation or launch a server.
+    ///
+    /// The later setup consumer supplies the existing RuntimeSignals
+    /// publisher, not a window-specific callback.
+    #[allow(dead_code, reason = "prepared target, activated in 7.3c/7.6")]
+    pub(crate) async fn retain_local_home(
+        &self,
+        intent: LocalHostIntent<'_>,
+        deliver: impl Fn(Signal) + Send + Sync + 'static,
+    ) -> Result<(), RuntimeError> {
+        let mut home = self.local_home.lock().await;
+        if home
+            .as_ref()
+            .is_some_and(|prior| !prior.host.channel.is_closed())
+        {
+            return Ok(());
+        }
+        drop(home.take());
+        let host = Arc::new(self.local_host(intent).await?);
+        host.set_local_automation_hold(true).await?;
+        // Subscribe before the first invalidation/read. A registry change
+        // during the read cannot be lost between channel and snapshot.
+        host.set_catalogue_interest(true).await?;
+
+        let deliverable = Arc::new(Mutex::new(true));
+        let relay = tokio::spawn({
+            let host = host.clone();
+            let deliverable = deliverable.clone();
+            async move {
+                let invalidate = || {
+                    let active = deliverable.lock().unwrap();
+                    if *active {
+                        deliver(Signal::Project(ProjectSignal::RegistryChanged(())));
+                    }
+                };
+                invalidate();
+                loop {
+                    match host.next_host_signal().await {
+                        Ok(SignalNotification::Changed {
+                            address: RequestAddress::Host,
+                            name,
+                            evidence,
+                        }) if name == "projects:changed" && evidence.is_null() => invalidate(),
+                        Ok(SignalNotification::Refresh) => invalidate(),
+                        Ok(_) => {}
+                        // The server has dropped this hold. Invalidate the
+                        // snapshot, but do not relaunch or re-enrol through
+                        // the passive catalogue reader. Recovery uses the
+                        // same explicit lifecycle seam and JoinOnly.
+                        Err(_) => {
+                            invalidate();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        *home = Some(LocalHomeConnection {
+            host,
+            relay,
+            deliverable,
+        });
+        Ok(())
+    }
+
+    /// Full client detach/Quit releases the host connection independently
+    /// of project-window retargets. Never send Stop from this boundary.
+    #[allow(dead_code, reason = "prepared target, activated in 7.3c/7.6")]
+    pub(crate) async fn detach_local_home(&self) {
+        drop(self.local_home.lock().await.take());
+    }
+}

@@ -15,6 +15,8 @@ use crate::identity::ProjectAddress;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
 use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
 
+pub mod local_automation;
+
 pub const STATUS_OPERATION: &str = "runtime_lifecycle_status";
 pub const STOP_OPERATION: &str = "runtime_lifecycle_stop";
 
@@ -131,6 +133,7 @@ pub enum StopOutcome {
 
 #[derive(Default)]
 struct State {
+    local_automation_clients: usize,
     work_revision: u64,
     next_work_id: u64,
     work: BTreeMap<u64, Work>,

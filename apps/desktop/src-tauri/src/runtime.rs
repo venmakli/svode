@@ -841,6 +841,16 @@ pub(crate) async fn runtime_request(
             if copy_session.is_some() {
                 return Err(RuntimeError::RuntimeRestarted);
             }
+            // Home invalidations in the prepared client-only composition
+            // come from the retained host relay. Subscribing a renderer
+            // must never instantiate the old embedded host or enrol a new
+            // automation hold.
+            if app.state::<remote::RemoteRoutes>().is_client_only()
+                && matches!(&scope, svode_runtime::signals::SignalScope::Host)
+            {
+                subscriber.set_signal_interest(scope, enabled)?;
+                return Ok(Response::new(InvokeResponseBody::Json("null".into())));
+            }
             if app
                 .state::<remote::RemoteRoutes>()
                 .separate_address(&scope.address())
@@ -925,7 +935,7 @@ fn remote_call_route(
 
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct RuntimeSignals {
-    subscriptions: SignalSubscriptions,
+    subscriptions: Arc<SignalSubscriptions>,
     git_transfers: svode_runtime::git::service::GitTransfers,
     channels: std::sync::Mutex<
         std::collections::HashMap<String, Channel<tauri::ipc::InvokeResponseBody>>,
@@ -999,6 +1009,14 @@ impl RuntimeSignals {
 
     pub(crate) fn publish(&self, signal: &Signal) {
         self.subscriptions.publish(signal);
+    }
+
+    /// Reuse the exact renderer-interest owner for prepared Home relays,
+    /// without retaining an AppHandle (and thus the route owner itself).
+    #[allow(dead_code, reason = "prepared target, activated in 7.3c/7.6")]
+    pub(crate) fn home_catalogue_delivery(&self) -> impl Fn(Signal) + Send + Sync + 'static {
+        let subscriptions = self.subscriptions.clone();
+        move |signal| subscriptions.publish(&signal)
     }
 }
 

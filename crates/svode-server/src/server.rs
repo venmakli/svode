@@ -559,7 +559,9 @@ async fn serve(
                                             }
                                         }
                                     }),
-                                None => registry.with_project_catalogue(runtime.clone()),
+                                None => registry
+                                    .with_project_catalogue(runtime.clone())
+                                    .with_local_automation(runtime.clone()),
                             }
                         },
                         BUILD,

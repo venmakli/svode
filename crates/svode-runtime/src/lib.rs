@@ -153,6 +153,7 @@ pub enum Capability {
     ProjectDetails,
     LocalProjectOpen,
     ProjectCatalogue,
+    LocalAutomationHold,
     ProjectSelection,
     ProjectRemoval,
     ProjectProvisioning,

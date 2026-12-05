@@ -73,6 +73,8 @@ pub(crate) struct RemoteRoutes {
     // transitional placement until the atomic 7.6 cutover.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     local_control: Option<Arc<LocalControl>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    local_home: tokio::sync::Mutex<Option<local::home::LocalHomeConnection>>,
 }
 
 impl RemoteRoutes {
