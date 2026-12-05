@@ -51,7 +51,7 @@ export function useAttachmentAvailable(path: string, source?: Attachment["source
   );
   useEffect(() => {
     let cancelled = false;
-    if (source === "retained") return;
+    if (source === "retained" || source === "session") return;
     attachmentExists(path, source === "device")
       .then((available) => {
         if (!cancelled) setState({ path, available });
@@ -63,7 +63,7 @@ export function useAttachmentAvailable(path: string, source?: Attachment["source
       cancelled = true;
     };
   }, [path, check, source]);
-  return source === "retained" ? true : state?.path === path ? state.available : null;
+  return source === "retained" || source === "session" ? true : state?.path === path ? state.available : null;
 }
 
 /**
@@ -126,7 +126,7 @@ export function useAttachmentPreview(
   } | null>(null);
 
   useEffect(() => {
-    if (!open || attachment.source === "retained") return;
+    if (!open || attachment.source === "retained" || attachment.source === "session") return;
     const path = attachment.path;
     let cancelled = false;
     let url: string | null = null;
@@ -154,6 +154,6 @@ export function useAttachmentPreview(
     };
   }, [attachment.path, attachment.source, kind, open, pagePath, spacePath]);
 
-  if (attachment.source === "retained") return { state: "plain" };
+  if (attachment.source === "retained" || attachment.source === "session") return { state: "plain" };
   return preview?.path === attachment.path ? preview.value : { state: "loading" };
 }

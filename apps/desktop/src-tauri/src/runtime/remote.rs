@@ -47,6 +47,7 @@ mod import;
 pub(crate) mod linked_sessions;
 mod navigation_projection;
 pub(super) mod session_attachments;
+pub(crate) mod session_content;
 mod signals;
 pub(crate) mod status;
 mod terminal;
@@ -56,6 +57,7 @@ use status::{ConnectionPhase, ConnectionState, ReconnectGate};
 #[derive(Default)]
 pub(crate) struct RemoteRoutes {
     pub(crate) linked: linked_sessions::LinkedSessions,
+    pub(crate) session_content: session_content::SessionContentRoutes,
     windows: Mutex<HashMap<String, Arc<RemoteProject>>>,
     copies: Mutex<HashMap<String, CopySource>>,
     copy_attempts: Mutex<HashMap<String, u64>>,
@@ -488,6 +490,7 @@ struct ContentBinding {
     mime: String,
     playback: bool,
     web: bool,
+    session: bool,
     revision: watch::Sender<u64>,
     retired: watch::Sender<bool>,
 }
@@ -643,6 +646,37 @@ impl RemoteProject {
         ),
         RuntimeError,
     > {
+        self.read_bound_content(token, head, range, false).await
+    }
+    pub(super) async fn read_session_content(
+        &self,
+        token: &str,
+        head: bool,
+        range: Option<&str>,
+    ) -> Result<
+        (
+            String,
+            svode_runtime::content_source::range::ReadWindow,
+            Vec<u8>,
+        ),
+        RuntimeError,
+    > {
+        self.read_bound_content(token, head, range, true).await
+    }
+    async fn read_bound_content(
+        &self,
+        token: &str,
+        head: bool,
+        range: Option<&str>,
+        session: bool,
+    ) -> Result<
+        (
+            String,
+            svode_runtime::content_source::range::ReadWindow,
+            Vec<u8>,
+        ),
+        RuntimeError,
+    > {
         use svode_runtime::content_source::range::{RangeFailure, response_window};
         let binding = self
             .content_sources
@@ -651,7 +685,7 @@ impl RemoteProject {
             .get(token)
             .cloned()
             .ok_or(RuntimeError::AddressDenied)?;
-        if binding.web {
+        if binding.web || binding.session != session {
             return Err(RuntimeError::AddressDenied);
         }
         self.require_client(&*self.state.lock().await, &binding.client)?;
@@ -747,6 +781,30 @@ impl RemoteProject {
         self.ensure_content_binding_current(token, &binding.client)
             .await?;
         result
+    }
+
+    pub(super) async fn validate_session_content(&self, token: &str) -> Result<(), RuntimeError> {
+        let binding = self
+            .content_sources
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|binding| binding.session && !binding.web)
+            .cloned()
+            .ok_or(RuntimeError::AddressDenied)?;
+        self.ensure_content_binding_current(token, &binding.client)
+            .await?;
+        binding
+            .client
+            .call(
+                self.project_target(),
+                "content_source_validate",
+                serde_json::Map::from_iter([("capabilityToken".into(), json!(token))]),
+            )
+            .await
+            .map_err(channel_error)?;
+        self.ensure_content_binding_current(token, &binding.client)
+            .await
     }
 
     pub(crate) async fn validate_web_content(&self, token: &str) -> Result<(), RuntimeError> {

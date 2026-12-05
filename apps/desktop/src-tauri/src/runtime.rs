@@ -122,6 +122,25 @@ impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
             .state::<crate::app_windows::AppWindowState>()
             .admits_content_project(self.host, self.window_label, project)
     }
+    fn session_source_owner(&self) -> Option<svode_runtime::agent_sessions::CatalogOwner> {
+        Some(svode_runtime::agent_sessions::CatalogOwner::for_host(
+            self.host,
+        ))
+    }
+    fn admits_session_source_project(&self, project: &Path) -> bool {
+        if self.window_label.starts_with("linked-session:") {
+            let id = svode_core::project::registry::find_by_path(self.host.config_dir(), project)
+                .ok()
+                .map(|entry| entry.id);
+            return id.is_some_and(|id| {
+                self.app
+                    .state::<remote::RemoteRoutes>()
+                    .linked
+                    .local_consumer_current(self.app, self.host, self.window_label, &id)
+            });
+        }
+        self.admits_source_project(project)
+    }
     async fn web_source_watch(
         &self,
         project: &Path,
@@ -476,6 +495,12 @@ pub(crate) async fn runtime_request(
             let result = Box::pin(request.handle(app, window_label, source_epoch, stream)).await?;
             return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
         }
+        DesktopRequest::SessionContent(request) => {
+            let result =
+                Box::pin(request.handle(app, label, window_label, copy_session, source_epoch))
+                    .await?;
+            return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+        }
         DesktopRequest::Import(request) => {
             let result =
                 Box::pin(request.handle(app, label, window_label, copy_session, source_epoch))
@@ -531,7 +556,9 @@ pub(crate) async fn runtime_request(
                 || operation.starts_with("session_attachments_")
                 || matches!(
                     operation.as_str(),
-                    "content_source_web_issue" | "content_source_web_resource"
+                    "content_source_web_issue"
+                        | "content_source_web_resource"
+                        | "content_source_session_issue"
                 )
             {
                 return Err(RuntimeError::CapabilityUnavailable);

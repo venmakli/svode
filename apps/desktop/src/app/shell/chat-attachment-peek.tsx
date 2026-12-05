@@ -7,6 +7,8 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import * as m from "@/paraglide/messages.js";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   useOpenArtifact,
@@ -17,6 +19,7 @@ import {
   ChatHeldMediaOpenerContext,
   chatMediaFile,
   locateChatAttachment,
+  useSessionFileViewer,
   type ChatAttachment,
   type ChatAttachmentLocation,
 } from "@/features/agent-sessions";
@@ -59,7 +62,8 @@ type AttachmentPeekTarget =
       file: LocalDocumentFile;
     }
   /** Media of the chat without a file, or an image by its address (R2). */
-  | { kind: "held-media"; media: HeldMedia };
+  | { kind: "held-media"; media: HeldMedia }
+  | { kind: "session-file"; attachment: ChatAttachment };
 
 /**
  * Opens the attachment badges of the chat by `chatAttachmentRoute`: a peek
@@ -92,7 +96,12 @@ export function ChatAttachmentPeekProvider({
     async (attachment: ChatAttachment) => {
       // Retained session sources get their own exact viewer in 3.9g.1;
       // they can never be passed to the local shell as a path.
-      if (attachment.source === "retained") return;
+      if (attachment.sessionFile) {
+        rememberSource();
+        setTarget({ kind: "session-file", attachment });
+        return;
+      }
+      if (attachment.source === "retained" || attachment.source === "session" || isRemoteCopyKey(attachment.path)) return;
       rememberSource();
       // A device draft file remains on this device even while the chosen
       // artifact copy is remote. It is not an issued remote project path.
@@ -184,7 +193,7 @@ function ChatAttachmentPeek({
   const navigation = usePeekNavigation(requested, (target) =>
     target.kind === "held-media"
       ? `held\0${target.media.key}`
-      : target.attachment.path,
+      : target.kind === "session-file" ? `${JSON.stringify(target.attachment.sessionFile)}\0${target.attachment.openingEpoch}` : target.attachment.path,
   );
   const { target, leave } = navigation;
   const openArtifact = useOpenArtifact();
@@ -242,6 +251,8 @@ function ChatAttachmentPeek({
         <Suspense fallback={<Skeleton className="m-6 h-48" />}>
           <DocumentSurface file={target.file} onClose={close} />
         </Suspense>
+      ) : target?.kind === "session-file" ? (
+        <SessionFilePeek key={navigation.sessionKey} attachment={target.attachment} onClose={close} />
       ) : target?.kind === "held-media" ? (
         <Suspense fallback={<Skeleton className="m-6 h-48" />}>
           <MediaSurface held={target.media} onClose={close} />
@@ -283,4 +294,17 @@ function ChatAttachmentPeek({
       ) : null}
     </PeekSheet>
   );
+}
+
+
+function SessionFilePeek({ attachment, onClose }: { attachment: ChatAttachment; onClose: () => void }) {
+  const { state, retry } = useSessionFileViewer(attachment);
+  if (state.phase !== "ready") return <div className="flex flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground">
+    <p role="status">{state.phase === "loading" ? m.sessions_chat_source_loading() : state.reason}</p>
+    {state.phase === "failed" && <Button variant="outline" size="sm" onClick={retry}>{m.sessions_chat_source_retry()}</Button>}
+    <Button variant="ghost" size="sm" onClick={onClose}>{m.peek_close()}</Button>
+  </div>;
+  return <Suspense fallback={<Skeleton className="m-6 h-48" />}>
+    {state.viewer.kind === "media" ? <MediaSurface file={state.viewer.file} onClose={onClose} /> : <DocumentSurface file={state.viewer.file} onClose={onClose} />}
+  </Suspense>;
 }

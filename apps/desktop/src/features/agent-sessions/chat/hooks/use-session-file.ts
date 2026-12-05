@@ -1,0 +1,127 @@
+import { createContext, useContext } from "react";
+import { getRootOpeningEpoch, useSpace } from "@/features/space";
+import {
+  documentFormatFromPath,
+  documentHasInlinePreview,
+} from "@/features/document";
+import { mediaFormatFromPath } from "@/features/media";
+import { pathKey } from "@/shared/lib/local-paths";
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import type {
+  SessionFileSelector,
+  SessionSourceIntent,
+  SessionSourceReference,
+} from "@/platform/content-source/content-source-api";
+import type { AgentSessionKeyDto } from "../api/chat";
+import { useSessionExecution } from "../../hooks/session-execution-context";
+import type { Attachment } from "../model/attachments";
+
+/** Captured execution source (not the active artifact route). */
+export interface SessionFileOrigin {
+  intent: Omit<SessionSourceIntent, "reference">;
+  openingEpoch: number;
+  /** The existing device-local chat carve-out never applies to a linked host. */
+  remote: boolean;
+}
+
+export const SessionFileProjectContext = createContext<string | null>(null);
+
+export function useSessionFileOrigin(
+  session: AgentSessionKeyDto | null,
+): SessionFileOrigin | null {
+  const project = useSpace((state) => state.activeRootPath);
+  const linked = useSessionExecution();
+  const sessionProject = useContext(SessionFileProjectContext);
+  if (
+    !session ||
+    !(session.projectPath ?? sessionProject ?? linked?.projectPath ?? project)
+  )
+    return null;
+  const projectPath = (session.projectPath ??
+    sessionProject ??
+    linked?.projectPath ??
+    project)!;
+  const { agent, namespace, sessionId, lease } = session;
+  return {
+    intent: {
+      projectPath,
+      session: { agent, namespace, sessionId },
+      ...(lease ? { lease, expectedParticipant: linked?.participantId } : {}),
+    },
+    openingEpoch: getRootOpeningEpoch(),
+    remote:
+      Boolean(lease || linked) ||
+      projectPath !== project ||
+      isRemoteCopyKey(projectPath) ||
+      isRemoteCopyKey(sessionId),
+  };
+}
+
+export function sessionFileAttachment(
+  origin: SessionFileOrigin,
+  attachment: Attachment,
+  reference: SessionSourceReference,
+): Attachment {
+  return {
+    ...attachment,
+    source: attachment.source === "retained" ? "retained" : "session",
+    sessionFile: { ...origin.intent, reference },
+    openingEpoch: origin.openingEpoch,
+  };
+}
+
+export function observedAttachment(
+  origin: SessionFileOrigin,
+  itemId: string,
+  selector: SessionFileSelector,
+  path: string,
+  name: string,
+): Attachment {
+  return sessionFileAttachment(
+    origin,
+    { path, name },
+    { kind: "activity", item: { itemId, selector } },
+  );
+}
+
+export const SessionFileObservationContext = createContext<{
+  origin: SessionFileOrigin;
+  itemId: string;
+} | null>(null);
+export function useSessionFileObservation() {
+  return useContext(SessionFileObservationContext);
+}
+
+/** Determine presentation only; resolution and actual evidence are host-owned. */
+export function observedPathLike(literal: string): boolean {
+  const value = literal
+    .trim()
+    .replace(/(?:#L\d+(?:-L\d+)?|:\d+(?::\d+|-\d+)?)$/, "");
+  if (/^file:\/\//i.test(value) || /^[a-z]:[\\/]/i.test(value)) return true;
+  if (
+    !value ||
+    /^[a-z][a-z0-9+.-]*:/i.test(value) ||
+    value.startsWith("#") ||
+    /^[\\/]{2}/.test(value)
+  )
+    return false;
+  return /[\\/]/.test(value) || /\.[a-z0-9]{1,12}(?:[#:]|$)/i.test(value);
+}
+
+/** Keep current local project artifact navigation and unsupported local
+ * formats/folders. Own session's ordinary files outside that project use
+ * the exact shared source proof, never a fallback after a refusal. */
+export function requiresSessionSource(
+  origin: SessionFileOrigin | null,
+  path: string,
+): boolean {
+  if (!origin) return false;
+  if (origin.remote) return true;
+  const root = pathKey(origin.intent.projectPath).replace(/\/$/, "");
+  if (pathKey(path).startsWith(root + "/")) return false;
+  const document = documentFormatFromPath(path);
+  return !!(
+    mediaFormatFromPath(path) ||
+    (document && (document === "html" || documentHasInlinePreview(document)))
+  );
+}

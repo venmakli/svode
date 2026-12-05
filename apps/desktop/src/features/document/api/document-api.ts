@@ -69,6 +69,7 @@ function sourceHandle(
     ? {
         capabilityToken: descriptor.capabilityToken,
         contentProjectPath: descriptor.contentProjectPath,
+        ...(descriptor.sessionSource ? { sessionSource: true } : {}),
       }
     : null;
 }
@@ -143,6 +144,12 @@ export function subscribeDocumentInvalidated(
   target: DocumentTarget,
   handler: (refresh?: boolean) => void,
 ): Promise<() => void> {
+  if (target.kind === "local" && target.sessionSourceKey) {
+    // A session source need not be under a watched Space. Revalidate its
+    // admitted token; never retarget an old viewer to another copy.
+    const timer = setInterval(() => handler(), 1500);
+    return Promise.resolve(() => clearInterval(timer));
+  }
   if (target.kind === "local" && target.sourceScope) {
     const { projectPath, spacePath } = target.sourceScope;
     return listenScopedSignal(

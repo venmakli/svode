@@ -4,6 +4,7 @@ pub mod document;
 pub mod html_encoding;
 pub mod media;
 pub mod range;
+pub mod session;
 pub mod web;
 pub mod web_html;
 
@@ -41,6 +42,10 @@ operations! {
     capability ContentSource;
     trait ContentSourceOperations {
         Issue => content_source_issue(project_path: String, space_id: Option<String>, target_path: String, kind: SourceKind, item_id: Option<String>, document_path: Option<String>)
+            -> SourceDescriptor, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        SessionIssue => content_source_session_issue(project_path: String, session: svode_agents::identity::SessionKey, reference: session::SessionSourceReference, expected_participant: uuid::Uuid)
             -> SourceDescriptor, RuntimeError; Project, Read;
             |p| Address::Project(&p.project_path);
             @channel ["projectPath" => project_path];
@@ -114,6 +119,8 @@ pub struct SourceDescriptor {
     pub capability_token: String,
     pub source_space_relative: Option<String>,
     pub source_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -129,6 +136,9 @@ enum Target {
         proof: SkillReadAdmission,
         relative: String,
         kind: SkillFileKind,
+    },
+    Session {
+        proof: Box<session::SessionSourceProof>,
     },
 }
 
@@ -233,13 +243,17 @@ impl ContentSourceState {
                     .map_err(|_| RuntimeError::AddressDenied)?;
                 (Some(relative), Some(path.clone()))
             }
-            Target::Skill { .. } => (None, None),
+            Target::Skill { .. } | Target::Session { .. } => (None, None),
         };
         let descriptor = SourceDescriptor {
             facts: source.facts.clone(),
             capability_token: token.clone(),
             source_space_relative,
             source_path,
+            display_name: match &source.target {
+                Target::Session { proof } => proof.display_name().map(str::to_owned),
+                _ => None,
+            },
         };
         self.sources.lock().unwrap().insert(token, Arc::new(source));
         Ok(descriptor)
@@ -375,20 +389,38 @@ impl ContentSourceState {
         epoch: u64,
         action: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
+        self.with_current_file_at((consumer, epoch), project, token, None, action)
+    }
+
+    /// Session sources may be issued on a distinct private/linked consumer.
+    /// Keep both its epoch and the actual renderer epoch under one owner lock.
+    pub fn with_current_file_at<T>(
+        &self,
+        issued: (&str, u64),
+        project: &Path,
+        token: &str,
+        renderer: Option<(&str, u64)>,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
         let project = fs::canonicalize(project).map_err(|_| RuntimeError::AddressDenied)?;
-        self.with_current_epoch(consumer, epoch, || {
-            let sources = self.sources.lock().unwrap();
-            let source = sources
-                .get(token)
-                .filter(|source| source.consumer == consumer && source.project == project)
-                .ok_or(RuntimeError::AddressDenied)?;
-            source.require_readable()?;
-            source
-                .resolve_target()
-                .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
-            source.require_live()?;
-            action()
-        })
+        let epochs = self.epochs.lock().unwrap();
+        let current = |(consumer, epoch): (&str, u64)| {
+            epochs.get(consumer).copied().unwrap_or_default() == epoch
+        };
+        if !current(issued) || renderer.is_some_and(|expected| !current(expected)) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let sources = self.sources.lock().unwrap();
+        let source = sources
+            .get(token)
+            .filter(|source| source.consumer == issued.0 && source.project == project)
+            .ok_or(RuntimeError::AddressDenied)?;
+        source.require_readable()?;
+        source
+            .resolve_target()
+            .inspect_err(|_| source.terminate(StreamEnd::SourceFailed))?;
+        source.require_live()?;
+        action()
     }
 
     pub fn open(
@@ -524,6 +556,7 @@ impl Source {
                 space_path,
                 ..
             } => (space_id, space_path),
+            Target::Session { proof } => return proof.scope_valid(),
         };
         resolve_registered_owner(&self.project, space_id.as_deref())
             .is_ok_and(|owner| owner.space_path == *space_path)
@@ -579,6 +612,26 @@ impl Source {
                 }
                 path
             }
+            (Target::Session { proof }, facts) => {
+                let path = proof.resolve()?;
+                match facts {
+                    SourceFacts::Document(d) => {
+                        let current =
+                            inspect_local_document_source(&path).map_err(document_error)?;
+                        if current.descriptor.generation != d.generation {
+                            return Err(source_changed_error());
+                        }
+                    }
+                    SourceFacts::Media(d) => {
+                        resolve_capability_source(
+                            &media::MediaSourceTarget::Local { path: path.clone() },
+                            d,
+                        )
+                        .map_err(media_error)?;
+                    }
+                }
+                path
+            }
         };
         if same_file::Handle::from_path(&path).map_err(|_| unavailable())? != self.file_identity {
             return Err(source_changed_error());
@@ -616,12 +669,28 @@ impl GuardedFile {
         let mut terminal = self.source.terminal.subscribe();
         let skill = match &self.source.target {
             Target::Skill { proof, .. } => Some(proof.clone()),
-            Target::Project { .. } => None,
+            Target::Project { .. } | Target::Session { .. } => None,
         };
+        let session =
+            matches!(&self.source.target, Target::Session { .. }).then(|| self.source.clone());
         Box::pin(async move {
             tokio::select! {
                 reason=async {terminal.wait_for(Option::is_some).await.ok().and_then(|reason|*reason).unwrap_or(StreamEnd::Cancelled)}=>reason,
                 ()=async{if let Some(proof)=skill{proof.invalidated().await}else{std::future::pending::<()>().await}}=>StreamEnd::SourceFailed,
+                ()=async {
+                    if let Some(source)=session {
+                        // Session files may be outside watched project roots.
+                        // A changed generation or retired observation must
+                        // also end a zero-credit transfer, not revive later.
+                        loop {
+                            if source.resolve_target().is_err() {
+                                source.terminate(StreamEnd::SourceFailed);
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                    } else { std::future::pending::<()>().await }
+                }=>StreamEnd::SourceFailed,
             }
         })
     }
@@ -689,6 +758,14 @@ pub trait ContentSourceHost: ContextHost + IndexHost {
         self.sources().epoch(self.source_consumer())
     }
     fn admits_source_project(&self, project: &Path) -> bool;
+    /// Default denial: only an explicitly authenticated personal placement
+    /// may grant session references outside its artifact tree.
+    fn session_source_owner(&self) -> Option<crate::agent_sessions::CatalogOwner> {
+        None
+    }
+    fn admits_session_source_project(&self, project: &Path) -> bool {
+        self.admits_source_project(project)
+    }
     fn web_source_watch(
         &self,
         _project: &Path,
@@ -707,6 +784,66 @@ pub trait ContentSourceHost: ContextHost + IndexHost {
 }
 
 impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
+    async fn content_source_session_issue(
+        &self,
+        project_path: String,
+        session: svode_agents::identity::SessionKey,
+        reference: session::SessionSourceReference,
+        expected_participant: uuid::Uuid,
+    ) -> Result<SourceDescriptor, RuntimeError> {
+        if self
+            .session_source_owner()
+            .map(|owner| owner.participant_id)
+            != Some(expected_participant)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let epoch = self.source_epoch();
+        let proof =
+            session::SessionSourceProof::admit(self, Path::new(&project_path), session, reference)
+                .await?;
+        let path = proof.resolve()?;
+        // HTML has a separate isolated-origin source profile; ordinary
+        // bytes cannot bypass it. Legacy external-only documents stay
+        // unsupported on a session file viewer.
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm"))
+        {
+            return Err(session::html_unavailable());
+        }
+        let facts = if media::MediaFormat::from_path(&path).is_some() {
+            let source = inspect_local_media_source(&path).map_err(media_error)?;
+            let playback = source.descriptor.family != MediaFamily::Image;
+            media_facts(source.descriptor, playback)?
+        } else {
+            let source = inspect_local_document_source(&path).map_err(document_error)?;
+            if source.descriptor.format.source_limit().is_none() {
+                return Err(document_error(DocumentSourceError::UnsupportedFormat));
+            }
+            SourceFacts::Document(source.descriptor)
+        };
+        let file_identity = same_file::Handle::from_path(&path).map_err(|_| unavailable())?;
+        let project = proof.project().to_owned();
+        if !self.admits_session_source_project(&project) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let source = Source {
+            project,
+            consumer: self.source_consumer().into(),
+            target: Target::Session {
+                proof: Box::new(proof),
+            },
+            facts,
+            file_identity,
+            terminal: watch::channel(None).0,
+        };
+        // Fence the inspection and issue with the same generation/identity.
+        source.resolve_target()?;
+        self.sources().issue(source, epoch)
+    }
+
     async fn content_source_web_issue(
         &self,
         project_path: String,
@@ -1124,6 +1261,33 @@ mod scope_tests {
         let epoch = state.epoch("window-a");
         let descriptor = state.issue(make(), epoch).unwrap();
         let token = &descriptor.capability_token;
+        let renderer_epoch = state.epoch("actual-renderer");
+        state
+            .with_current_file_at(
+                ("window-a", epoch),
+                &project,
+                token,
+                Some(("actual-renderer", renderer_epoch)),
+                || Ok(()),
+            )
+            .unwrap();
+        state.revoke_consumer("actual-renderer");
+        assert!(
+            state
+                .with_current_file_at(
+                    ("window-a", epoch),
+                    &project,
+                    token,
+                    Some(("actual-renderer", renderer_epoch)),
+                    || -> Result<(), RuntimeError> {
+                        panic!("old renderer cannot publish a private source")
+                    }
+                )
+                .is_err()
+        );
+        // The private source epoch alone has not changed: the second fence
+        // must reject publication rather than relying on a token revocation.
+        assert!(state.validate("window-a", &project, token).is_ok());
         assert!(state.open_for_consumer("window-b", token).is_err());
         assert!(
             state

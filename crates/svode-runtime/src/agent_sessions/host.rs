@@ -260,6 +260,51 @@ impl AgentSessionCatalog {
             .await
     }
 
+    /// Read-only proof for a historical session predating durable origins.
+    /// Use the existing exact catalogue projection, without starting a
+    /// provider, refreshing source caches or writing a new origin.
+    pub(crate) async fn legacy_source_session(
+        &self,
+        project: PathBuf,
+        key: svode_agents::identity::SessionKey,
+        runtime: svode_agents::AgentRuntime,
+        terminals: Option<Arc<dyn CatalogTerminals>>,
+        owner: super::CatalogOwner,
+    ) -> Result<bool, AppError> {
+        let state = self.clone();
+        run_blocking(move || {
+            if state
+                .origins
+                .as_ref()
+                .is_none_or(|origins| origins.owner != owner)
+            {
+                return Ok(false);
+            }
+            let mut list = read_model::list_saved_sessions(
+                &state,
+                project.to_string_lossy().into_owned(),
+                terminal_surfaces(terminals.as_deref())?,
+                runtime.sessions(),
+            )?;
+            list.owner = Some(super::operations_host::project_owner_rows(
+                owner,
+                &mut list.sessions,
+            ));
+            Ok(list.owner == Some(owner)
+                && list
+                    .sessions
+                    .iter()
+                    .filter(|row| {
+                        row.owner == Some(owner)
+                            && row.capabilities.can_open_in_chat
+                            && super::types::catalog_session_key(row).as_ref() == Some(&key)
+                    })
+                    .count()
+                    == 1)
+        })
+        .await
+    }
+
     pub async fn hot_status(
         &self,
         project: PathBuf,

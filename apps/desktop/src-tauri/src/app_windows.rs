@@ -191,6 +191,21 @@ impl AppWindowState {
         std::fs::canonicalize(entry.path).ok()
     }
 
+    /// Hold the exact physical artifact binding through a synchronous
+    /// session-source delivery, without selecting or opening a project.
+    pub(crate) fn with_bound_project<T>(
+        &self,
+        label: &str,
+        id: &str,
+        action: impl FnOnce() -> Result<T, svode_runtime::RuntimeError>,
+    ) -> Result<T, svode_runtime::RuntimeError> {
+        let state = self.lock();
+        if state.window_projects.get(label).map(String::as_str) != Some(id) {
+            return Err(svode_runtime::RuntimeError::AddressDenied);
+        }
+        action()
+    }
+
     pub(crate) fn admits_content_project(
         &self,
         host: &svode_runtime::identity::RuntimeHost,
@@ -637,6 +652,9 @@ pub(crate) fn release_saved_binding(app: &AppHandle, project_id: &str) {
     let consumer = state.project_window_label(project_id);
     if state.release_project(project_id) {
         if let Some(label) = consumer {
+            app.state::<crate::runtime::remote::RemoteRoutes>()
+                .linked
+                .release_window(app, &label);
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
             app.state::<crate::apps::AppSourceState>()
@@ -654,6 +672,9 @@ pub fn release_project_window(app: &AppHandle, project_id: &str) {
     let consumer = state.project_window_label(project_id);
     if state.release_project(project_id) {
         if let Some(label) = consumer {
+            app.state::<crate::runtime::remote::RemoteRoutes>()
+                .linked
+                .release_window(app, &label);
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .revoke_consumer(&label);
             app.state::<crate::apps::AppSourceState>()

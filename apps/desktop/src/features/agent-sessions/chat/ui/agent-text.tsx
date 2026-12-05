@@ -11,6 +11,8 @@ import {
 } from "@/shared/ui/markdown-reader";
 import { openInSystem } from "../api/attachments";
 import type { AgentMediaSegmentDto, AgentSessionKeyDto } from "../api/chat";
+import { observedAttachment, observedPathLike, requiresSessionSource, SessionFileObservationContext, useSessionFileObservation, useSessionFileOrigin } from "../hooks/use-session-file";
+import { fileName } from "../model/attachments";
 import { useOpenAttachment } from "../hooks/use-attachment-opener";
 import {
   recheckAttachments,
@@ -51,12 +53,14 @@ export function AgentMessageContent({
   /** The agent is still writing it: its last line may grow. */
   streaming: boolean;
 }) {
+  const origin = useSessionFileOrigin(session);
+  const observation = origin ? { origin, itemId } : null;
   if (media.length === 0) {
-    return <AgentText text={text} streaming={streaming} />;
+    return <SessionFileObservationContext.Provider value={observation}><AgentText text={text} streaming={streaming} /></SessionFileObservationContext.Provider>;
   }
   const parts = agentMessageParts(itemId, text, media);
   return (
-    <div className="flex min-w-0 flex-col gap-3">
+    <SessionFileObservationContext.Provider value={observation}><div className="flex min-w-0 flex-col gap-3">
       {parts.map((part, index) =>
         part.type === "text" ? (
           <AgentText
@@ -68,7 +72,7 @@ export function AgentMessageContent({
           <ChatMediaView key={index} session={session} media={part.media} />
         ),
       )}
-    </div>
+    </div></SessionFileObservationContext.Provider>
   );
 }
 
@@ -131,6 +135,11 @@ function AgentTextLink({
 }) {
   const base = usePathBase();
   const target = linkTarget(href, base);
+  const observation = useSessionFileObservation();
+  if (observation && (observation.origin.remote ? observedPathLike(href) : target?.kind === "local" && requiresSessionSource(observation.origin, target.reference.path))) {
+    const { origin, itemId } = observation;
+    return <AttachmentBadge attachment={observedAttachment(origin, itemId, { kind: "text", literal: href, syntax: "link" }, href, label || fileName(href))} variant="outline" />;
+  }
   if (!target) return <span data-markdown-reader-blocked-link>{children}</span>;
   return target.kind === "web" ? (
     <WebLink url={target.url}>{children}</WebLink>
@@ -153,6 +162,11 @@ function AgentInlineCode({
   children: ReactNode;
 }) {
   const reference = inlineCodeReference(code, usePathBase());
+  const observation = useSessionFileObservation();
+  if (observation && (observation.origin.remote ? observedPathLike(code) : reference && requiresSessionSource(observation.origin, reference.path))) {
+    const { origin, itemId } = observation;
+    return <AttachmentBadge attachment={observedAttachment(origin, itemId, { kind: "text", literal: code, syntax: "inline_code" }, code, fileName(code))} variant="outline" />;
+  }
   if (!reference) return children;
   return <InlineCodePath reference={reference}>{children}</InlineCodePath>;
 }

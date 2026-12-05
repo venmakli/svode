@@ -110,6 +110,7 @@ pub(crate) struct Projection {
     snapshot: SessionSnapshot,
     sender: broadcast::Sender<SessionDelta>,
     details: HashMap<String, Detail>,
+    file_detail_revision: u64,
     /// Media data of items by segment index.
     media: HashMap<String, Vec<MediaData>>,
     tool_media: HashMap<String, ToolMedia>,
@@ -186,6 +187,7 @@ impl Projection {
             },
             sender,
             details: HashMap::new(),
+            file_detail_revision: 0,
             media: HashMap::new(),
             tool_media: HashMap::new(),
             tool_paths: HashMap::new(),
@@ -592,6 +594,34 @@ impl Projection {
             FailureSeverity::Error => ItemKind::Error,
         };
         self.put_text_item(id, kind, failure.text);
+    }
+
+    pub(crate) fn observed_file(&self, locator: &crate::session_files::ItemFile) -> Option<String> {
+        let item = self
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == locator.item_id)?;
+        let detail = if matches!(
+            locator.selector,
+            crate::session_files::FileSelector::Text { .. }
+                | crate::session_files::FileSelector::UserLink { .. }
+        ) {
+            self.detail(&locator.item_id)
+        } else {
+            DetailOutcome::Unavailable {
+                reason: UnavailableReason::NotProvided,
+            }
+        };
+        crate::session_files::observed_file(item, &detail, &locator.selector)
+    }
+
+    pub(crate) fn observation_revision(&self) -> (u64, u64) {
+        (self.snapshot.seq, self.file_detail_revision)
+    }
+
+    pub(crate) fn observation_changes(&self) -> broadcast::Receiver<SessionDelta> {
+        self.sender.subscribe()
     }
 
     pub(crate) fn detail(&self, item_id: &str) -> DetailOutcome {
@@ -1066,6 +1096,7 @@ impl Projection {
 
     /// Replaces the item's detail; returns the bytes the old one held.
     fn set_detail(&mut self, id: &str, detail: Detail) -> usize {
+        self.file_detail_revision = self.file_detail_revision.wrapping_add(1);
         self.track_detail(detail.size());
         let old = self
             .details
@@ -1136,6 +1167,7 @@ impl Projection {
         }
         for id in &item_ids {
             if let Some(detail) = self.details.remove(id) {
+                self.file_detail_revision = self.file_detail_revision.wrapping_add(1);
                 self.untrack_detail(detail.size());
             }
             self.take_media(id);

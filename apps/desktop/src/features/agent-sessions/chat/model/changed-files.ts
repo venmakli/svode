@@ -24,6 +24,7 @@ export interface ChangedFile {
   lines: LineCounts | null;
   /** The tool calls whose diffs make the file's diff of the turn, in order. */
   diffCalls: ToolCallItem[];
+  fileObservation?: { itemId: string; path: string };
 }
 
 export interface TurnChanges {
@@ -83,13 +84,14 @@ function add(
   if (!file) {
     file = {
       path: location.path,
-      name: fileName(location.path),
+      name: location.sourceName ?? fileName(location.path),
       change: null,
       lines: null,
       diffCalls: [],
     };
     files.push(file);
   }
+  file.fileObservation = { itemId: item.id, path: location.sourceRef ?? location.path };
   // A file the turn created stays created through its later edits.
   if (
     location.change &&

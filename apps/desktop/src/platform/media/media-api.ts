@@ -55,6 +55,7 @@ export interface MediaSourceSessionDto {
   requiresRangeRequests: boolean;
   capabilityToken: string;
   contentProjectPath?: string;
+  sessionSource?: boolean;
 }
 
 export async function createMediaSource(
@@ -97,9 +98,10 @@ export async function createLocalMediaSource(
 export function revokeMediaSource(
   capabilityToken: string,
   contentProjectPath?: string,
+  sessionSource?: boolean,
 ): Promise<void> {
   if (contentProjectPath)
-    return revokeContentSource({ capabilityToken, contentProjectPath });
+    return revokeContentSource({ capabilityToken, contentProjectPath, sessionSource });
   return invokeCommand("media_revoke_source", { capabilityToken });
 }
 

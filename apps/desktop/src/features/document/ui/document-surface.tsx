@@ -128,7 +128,7 @@ function PreviewDocumentSurface({
       }
     : undefined;
   const openWith = useExternalOpenGroup(session.externalOpen);
-  const remote = isRemoteCopyKey(
+  const remote = (target.kind === "local" && Boolean(target.sessionSourceKey)) || isRemoteCopyKey(
     target.kind === "local"
       ? target.sourceScope?.projectPath
       : target.projectPath,

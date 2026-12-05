@@ -14,6 +14,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { AttachmentBadge } from "./attachment-badge";
+import { observedAttachment, observedPathLike, requiresSessionSource, useSessionFileObservation } from "../hooks/use-session-file";
+import { linkTarget } from "../model/text-paths";
+import { fileName } from "../model/attachments";
 import { usePathBase } from "../hooks/use-path-base";
 import { useRevealedImage } from "../hooks/use-revealed-images";
 import type { ChatMedia } from "../model/media";
@@ -27,7 +31,21 @@ import * as m from "@/paraglide/messages.js";
  * that load nothing until the user asks.
  */
 export function TextImages({ images }: { images: TextImage[] }) {
-  const parts = textImageParts(images, usePathBase());
+  const base = usePathBase();
+  const observation = useSessionFileObservation();
+  if (observation) return <div className="my-2 flex min-w-0 flex-col gap-2" data-text-media>
+    {images.map((image, index) => {
+      const target = linkTarget(image.source, base);
+      const guarded = observation.origin.remote ? observedPathLike(image.source) : target?.kind === "local" && requiresSessionSource(observation.origin, target.reference.path);
+      return guarded ?
+      <AttachmentBadge key={index} attachment={observedAttachment(observation.origin, observation.itemId, { kind: "text", literal: image.source, syntax: "image" }, image.source, image.alt || fileName(image.source))} variant="outline" />
+      : <OrdinaryTextImages key={index} parts={textImageParts([image], { ...base, remote: observation.origin.remote })} />;
+    })}
+  </div>;
+  return <OrdinaryTextImages parts={textImageParts(images, base)} />;
+}
+
+function OrdinaryTextImages({ parts }: { parts: ReturnType<typeof textImageParts> }) {
   if (parts.length === 0) return null;
   return (
     <div className="my-2 flex min-w-0 flex-col gap-2" data-text-media>

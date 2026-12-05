@@ -66,6 +66,7 @@ import {
   SessionResumingState,
 } from "./session-states";
 import type { ComposerFocusRequest } from "../chat/hooks/use-composer-focus";
+import { SessionFileProjectContext } from "../chat/hooks/use-session-file";
 import { SessionCwdContext } from "../chat/hooks/use-path-base";
 import { SessionChat } from "../chat/ui/session-chat";
 import { OpenedSessionChat } from "../chat/ui/opened-session-chat";
@@ -299,7 +300,7 @@ export function AgentSessionContent({
     ) : null;
 
   return (
-    <SessionExecutionContext.Provider value={session?.linked}><ExternalTerminalAppProvider>
+    <SessionExecutionContext.Provider value={session?.linked}><SessionFileProjectContext.Provider value={session?.linked?.projectPath ?? session?.projectPath ?? null}><ExternalTerminalAppProvider>
       <div className="flex h-full min-h-0 flex-col">
         {renderChrome({
           view,
@@ -363,7 +364,7 @@ export function AgentSessionContent({
             : closeTerminal
         }
       />
-    </ExternalTerminalAppProvider></SessionExecutionContext.Provider>
+    </ExternalTerminalAppProvider></SessionFileProjectContext.Provider></SessionExecutionContext.Provider>
   );
 }
 

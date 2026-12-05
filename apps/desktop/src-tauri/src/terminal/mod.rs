@@ -64,7 +64,7 @@ impl TerminalPlacement for LocalRuntime<'_> {
                 .app
                 .state::<crate::runtime::remote::RemoteRoutes>()
                 .linked
-                .local_terminal_current(self.app, self.host, self.webview_label, project_id);
+                .local_consumer_current(self.app, self.host, self.webview_label, project_id);
         }
         self.app
             .state::<crate::app_windows::AppWindowState>()

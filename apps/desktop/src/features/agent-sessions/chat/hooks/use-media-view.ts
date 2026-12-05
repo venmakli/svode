@@ -41,7 +41,7 @@ export function useMediaView(
   const [state, setState] = useState<{ key: string; view: MediaView } | null>(
     null,
   );
-  const key = media.key;
+  const key = JSON.stringify([session?.projectPath,session?.lease,session?.agent,session?.namespace,session?.sessionId,media.key]);
   const path = media.path;
   const itemId = media.data?.itemId ?? null;
   const segmentId = media.data?.segmentId ?? null;

@@ -3304,5 +3304,10 @@
   "sessions_execution_machine": "Машина исполнения",
   "sessions_source_unavailable": "Машина недоступна · последняя связь {time}",
   "sessions_source_name": "Машина: {machine}",
-  "sessions_source_retry": "Повторить подключение"
+  "sessions_source_retry": "Повторить подключение",
+  "sessions_chat_source_unavailable": "Файл этой сессии недоступен.",
+  "sessions_chat_source_html_unavailable": "HTML с машины сессии пока не поддерживается.",
+  "sessions_chat_source_unsupported": "Этот формат файла нельзя просмотреть с машины сессии.",
+  "sessions_chat_source_retry": "Повторить",
+  "sessions_chat_source_loading": "Открываем файл сессии…"
 }

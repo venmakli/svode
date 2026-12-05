@@ -96,6 +96,7 @@ if (process.env.SVODE_COMPOSER_FOCUS_DOM !== "1") {
     spaces: [],
   };
   mock.module("@/features/space", () => ({
+    getRootOpeningEpoch: () => 0,
     getSpaceSnapshot: () => spaceState,
     useSpace: (selector?: (state: typeof spaceState) => unknown) =>
       selector ? selector(spaceState) : spaceState,

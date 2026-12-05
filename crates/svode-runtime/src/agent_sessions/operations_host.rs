@@ -682,7 +682,13 @@ fn session_dir(cwd: &std::path::Path) -> Result<(), AppError> {
 }
 
 fn project_owner(host: &RuntimeHost, rows: &mut [AgentSession]) -> super::CatalogOwner {
-    let owner = super::CatalogOwner::for_host(host);
+    project_owner_rows(super::CatalogOwner::for_host(host), rows)
+}
+
+pub(super) fn project_owner_rows(
+    owner: super::CatalogOwner,
+    rows: &mut [AgentSession],
+) -> super::CatalogOwner {
     for row in rows {
         row.owner = Some(owner);
     }

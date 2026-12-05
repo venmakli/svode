@@ -1245,6 +1245,9 @@ impl RemoteProject {
                 .ok_or(RuntimeError::AddressDenied)?;
             let binding = {
                 let mut sources = self.content_sources.lock().unwrap();
+                if sources.get(token).is_some_and(|binding| binding.session) {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 if operation == "content_source_revoke" {
                     sources.remove(token)
                 } else {
@@ -1304,6 +1307,9 @@ impl RemoteProject {
         }
         if declaration.capability == Capability::AgentSessions {
             self.un_scope_agent_call(&client, operation, params)?;
+        }
+        if operation == "content_source_session_issue" {
+            self.un_scope_session_source_reference(&client, params)?;
         }
         if declaration.capability == Capability::Navigation {
             if let Some(admission) = navigation {
@@ -1629,7 +1635,19 @@ impl RemoteProject {
                 if declaration.capability == Capability::Navigation {
                     self.scope_navigation_result(&client, operation, &mut value)?;
                 }
-                if operation == "content_source_issue" {
+                if matches!(
+                    operation,
+                    "content_source_issue" | "content_source_session_issue"
+                ) {
+                    if operation == "content_source_session_issue"
+                        && (!value["sourceSpaceRelative"].is_null()
+                            || !value["sourcePath"].is_null()
+                            || value["displayName"]
+                                .as_str()
+                                .is_none_or(|name| name.is_empty() || name.contains(['/', '\\'])))
+                    {
+                        return Err(RuntimeError::AddressDenied);
+                    }
                     if let Some(relative) = value["sourceSpaceRelative"].as_str() {
                         value["sourceSpacePath"] = json!(if relative == "." {
                             self.root_key()
@@ -1649,6 +1667,11 @@ impl RemoteProject {
                         .unwrap_or("application/octet-stream")
                         .to_owned();
                     let family = value["family"].as_str();
+                    let playback_source = if operation == "content_source_session_issue" {
+                        matches!(family, Some("audio" | "video"))
+                    } else {
+                        playback_source
+                    };
                     if playback_source {
                         if !matches!(family, Some("audio" | "video"))
                             || !svode_runtime::content_source::media::MediaFormat::supports_mime(
@@ -1672,6 +1695,7 @@ impl RemoteProject {
                             mime,
                             playback: playback_source,
                             web: false,
+                            session: operation == "content_source_session_issue",
                             revision: tokio::sync::watch::channel(0).0,
                             retired: tokio::sync::watch::channel(false).0,
                         },
@@ -1701,6 +1725,7 @@ impl RemoteProject {
                             mime: String::new(),
                             playback: false,
                             web: true,
+                            session: false,
                             revision: tokio::sync::watch::channel(0).0,
                             retired: tokio::sync::watch::channel(false).0,
                         },

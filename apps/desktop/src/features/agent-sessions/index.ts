@@ -85,4 +85,5 @@ export {
   type AttachmentLocation as ChatAttachmentLocation,
 } from "./chat/model/attachments";
 
+export { useSessionFileViewer } from "./chat/hooks/use-session-file-viewer";
 export {sessionReference} from "./model/target";

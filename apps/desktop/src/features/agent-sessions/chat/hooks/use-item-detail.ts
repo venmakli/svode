@@ -27,7 +27,7 @@ export function useItemDetail(
   } | null>(null);
   const requestRead = useRef<(() => void) | null>(null);
   const id = item?.id ?? null;
-  const key = id ? `${session.agent}\n${session.sessionId}\n${id}` : null;
+  const key = id ? JSON.stringify([session.projectPath, session.lease,session.agent,session.namespace,session.sessionId,id]) : null;
   useEffect(() => {
     if (!enabled || !id || !key) return;
     let cancelled = false;

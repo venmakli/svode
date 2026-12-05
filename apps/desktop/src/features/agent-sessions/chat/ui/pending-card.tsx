@@ -26,6 +26,7 @@ import type {
   AgentSessionKeyDto,
   AgentToolKindDto,
 } from "../api/chat";
+import { SessionFileObservationContext, useSessionFileOrigin } from "../hooks/use-session-file";
 import { useItemDetail } from "../hooks/use-item-detail";
 import { questionItems, questionValues } from "../model/question-form";
 import { AgentText } from "./agent-text";
@@ -206,6 +207,7 @@ function RequestSubject({
   item: Extract<AgentActivityItemDto, { kind: "tool_call" }>;
 }) {
   const detail = useItemDetail(session, item, item.hasDetail);
+  const origin = useSessionFileOrigin(session);
   // A plan approval names only the request, which the heading says.
   const title = item.tool === "switch_mode" ? "" : item.summary;
   if (!title && !item.hasDetail) return null;
@@ -226,11 +228,12 @@ function RequestSubject({
         (detail?.outcome === "available" ? (
           detail.blocks.map((block, index) =>
             block.type === "text" || block.type === "excerpt" ? (
-              <SubjectText
-                key={index}
-                text={block.type === "text" ? block.text : excerptText(block)}
-                markdown={item.tool === "switch_mode"}
-              />
+              <SessionFileObservationContext.Provider key={index} value={origin ? { origin, itemId:item.id } : null}>
+                <SubjectText
+                  text={block.type === "text" ? block.text : excerptText(block)}
+                  markdown={item.tool === "switch_mode"}
+                />
+              </SessionFileObservationContext.Provider>
             ) : (
               <DetailBlock key={index} block={block} />
             ),

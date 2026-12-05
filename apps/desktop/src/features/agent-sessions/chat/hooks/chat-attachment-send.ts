@@ -68,7 +68,7 @@ export function attachmentSendParts(
     if (remote && source === "host" && !isRemoteCopyKey(path))
       throw new Error(m.sessions_chat_attachment_source_unavailable());
     if(linkedSelection&&remote&&!source&&!isRemoteCopyKey(path))throw new Error(m.sessions_chat_attachment_source_unavailable());
-    if (source === "retained")
+    if (source === "retained" || source === "session" || part.attachment.sessionFile)
       throw new Error(m.sessions_chat_attachment_transfer_failed());
     if (source === "device" && isRemoteCopyKey(path))
       throw new Error(m.sessions_chat_attachment_source_unavailable());

@@ -625,7 +625,7 @@ fn collect_strings<'a>(value: &'a Value, strings: &mut Vec<&'a str>) {
 }
 
 /// An absolute path, or one from `~`, as a local path.
-fn expand_path(path: &str) -> Option<String> {
+pub(crate) fn expand_path(path: &str) -> Option<String> {
     if let Some(rest) = path.strip_prefix("~/") {
         let home = system_home_dir()?;
         return local_path(home.join(rest).to_str()?);

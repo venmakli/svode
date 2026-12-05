@@ -45,6 +45,7 @@ import type {
 import { useItemDetail } from "../hooks/use-item-detail";
 import { useLiveEdgeMarker } from "../hooks/use-live-edge-marker";
 import { RevealedImagesProvider } from "../hooks/use-revealed-images";
+import { requiresSessionSource, SessionFileObservationContext, sessionFileAttachment, useSessionFileOrigin } from "../hooks/use-session-file";
 import { messageParts } from "../model/attachments";
 import { AgentMessageContent, AgentText } from "./agent-text";
 import { ChatMediaView } from "./chat-media";
@@ -86,10 +87,10 @@ import * as m from "@/paraglide/messages.js";
  * there.
  */
 export function ChatTimeline(props: ChatTimelineProps) {
-  const { agent, sessionId } = props.session;
+  const { agent, namespace, sessionId, projectPath, lease } = props.session;
   return (
     // External images shown stay shown while the timeline is open (`08` R3).
-    <RevealedImagesProvider owner={`${agent}:${sessionId}`}>
+    <RevealedImagesProvider owner={JSON.stringify([projectPath,lease,agent,namespace,sessionId])}>
       <TimelineView {...props} />
     </RevealedImagesProvider>
   );
@@ -195,8 +196,10 @@ function TurnView({
       <TurnGallery key={`gallery:${turn.id}`} session={session} turn={turn} />
     ) : null;
   const changes = turnChanges(turn);
-  const webPreviewsRow = changes ? (
-    <TurnWebPreviews key={`web-previews:${turn.id}`} changes={changes} />
+  const origin = useSessionFileOrigin(session);
+  const nativePreviews = changes && { ...changes, files: changes.files.filter(file => !requiresSessionSource(origin, file.path)) };
+  const webPreviewsRow = nativePreviews && nativePreviews.files.length > 0 ? (
+    <TurnWebPreviews key={`web-previews:${turn.id}`} changes={nativePreviews} />
   ) : null;
   const changesRow = changes ? (
     <MessageScrollerItem key={changedFilesKey(turn)}>
@@ -365,8 +368,9 @@ function ItemText({
   const text = item.hasDetail
     ? (detailText(detail) ?? item.summary)
     : item.summary;
+  const origin = useSessionFileOrigin(session);
   if (!markdown) return <>{text}</>;
-  if (item.kind !== "agent_message") return <AgentText text={text} />;
+  if (item.kind !== "agent_message") return <SessionFileObservationContext.Provider value={origin ? { origin, itemId: item.id } : null}><AgentText text={text} /></SessionFileObservationContext.Provider>;
   // The summary is the start of a longer answer: one the detail cannot
   // show in full is marked so, not passed off as the whole answer.
   const notice =
@@ -409,7 +413,11 @@ function UserMessageText({
   const text = item.hasDetail
     ? (detailText(detail) ?? item.summary)
     : item.summary;
-  return messageParts(item.segments, text, isRemoteCopyKey(session.sessionId)).map((part, index) => {
+  const origin = useSessionFileOrigin(session);
+  const observe = origin ? (attachment: import("../model/attachments").Attachment, reference: import("@/platform/content-source/content-source-api").SessionSourceReference) =>
+    requiresSessionSource(origin, attachment.path) || attachment.source === "retained" ? sessionFileAttachment(origin, attachment, reference) : attachment
+    : undefined;
+  return messageParts(item.segments, text, origin?.remote ?? isRemoteCopyKey(session.sessionId), observe, item.id).map((part, index) => {
     switch (part.type) {
       case "text":
         return <span key={index}>{part.text}</span>;

@@ -563,6 +563,7 @@ async fn serve(
                                 (permanent && owner_device.is_none()).then(|| access.clone()),
                                 owner_device.is_some().then(|| access.clone()),
                                 owner_device.unwrap_or_else(||caller.identity()).device_id.to_string(),
+                                owner_device.unwrap_or_else(||caller.identity()),
                             );
                             match owner_device {
                                 Some(caller) => registry

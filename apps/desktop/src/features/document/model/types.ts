@@ -41,6 +41,7 @@ export interface LocalDocumentFile {
    * which is served from its directory.
    */
   sourceScope?: { projectPath: string; spacePath: string };
+  sessionSourceKey?: string;
   skillHtmlSource?: {
     projectPath: string;
     spaceId: string | null;
@@ -67,6 +68,7 @@ export interface DocumentSourceDescriptor {
   encoding?: string;
   capabilityToken?: string;
   contentProjectPath?: string;
+  sessionSource?: boolean;
 }
 
 export type DocumentFailureKind =
@@ -223,6 +225,7 @@ export function documentPartCount(
 }
 
 export function documentTargetKey(target: DocumentTarget) {
+  if (target.kind === "local" && target.sessionSourceKey) return `session\0${target.sessionSourceKey}`;
   return target.kind === "local"
     ? `local\0${target.sourceScope?.projectPath ?? ""}\0${target.sourceScope?.spacePath ?? ""}\0${target.skillHtmlSource?.itemId ?? ""}\0${normalizeRuntimePath(target.path)}`
     : `${normalizeRuntimePath(target.projectPath)}\0${target.spaceId ?? ""}\0${normalizeRuntimePath(target.spacePath)}\0${target.path}`;

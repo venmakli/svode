@@ -430,6 +430,12 @@ impl ServedCopy {
                 assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"invalid_parameters","message":"unknown source kind"}}})).await);
                 continue;
             }
+            if operation == "content_source_session_issue"
+                && !self.playback_supported.load(Ordering::Relaxed)
+            {
+                assert!(send(&mut channel,json!({"type":"reply","id":request["id"],"instance_id":instance_id,"outcome":{"status":"error","error":{"class":"capability_unavailable"}}})).await);
+                continue;
+            }
             if operation == "content_source_web_issue"
                 && !self.web_supported.load(Ordering::Relaxed)
             {
@@ -767,6 +773,19 @@ impl ServedCopy {
                     json!({"uploadToken":"fixture-import-token"})
                 }
                 "attachments_import_cancel" => Value::Null,
+                "content_source_session_issue" => {
+                    assert_eq!(params["session"]["sessionId"], "same");
+                    assert_eq!(
+                        params["expectedParticipant"],
+                        json!(*self.participant.lock().unwrap())
+                    );
+                    assert_eq!(
+                        params["reference"]["item"]["selector"]["path"],
+                        "/outside/host.wav"
+                    );
+                    assert!(params.get("projectPath").is_none());
+                    json!({"capabilityToken":"playback-token","sizeBytes":67_112_960,"mimeType":"audio/wav","family":"audio","format":"wav","generation":"g","requiresRangeRequests":true,"displayName":"host.wav"})
+                }
                 "content_source_issue"
                     if matches!(
                         params["kind"].as_str(),
@@ -3277,4 +3296,98 @@ async fn linked_session_join_with_empty_artifact_map_keeps_exact_copy_and_owner(
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn session_file_binding_never_downgrades_to_active_artifact_or_another_copy() {
+    let fixture = tempfile::tempdir().unwrap();
+    let left = ServedCopy::new(&fixture.path().join("left"), "left", "left");
+    let right = ServedCopy::new(&fixture.path().join("right"), "right", "right");
+    left.agent_caps.store(true, Ordering::Relaxed);
+    right.agent_caps.store(true, Ordering::Relaxed);
+    left.collection_caps.store(true, Ordering::Relaxed);
+    right.collection_caps.store(true, Ordering::Relaxed);
+    left.playback_supported.store(true, Ordering::Relaxed);
+    let routes = RemoteRoutes::default();
+    let left_key = routes.prepare_copy(left.address.clone(), left.connector());
+    let right_key = routes.prepare_copy(right.address.clone(), right.connector());
+    let left_route = routes.project_copy(&left_key).unwrap();
+    let right_route = routes.project_copy(&right_key).unwrap();
+    left_route.config().await.unwrap();
+    right_route.config().await.unwrap();
+    routes.bind("left-window", left_route.clone());
+    routes.bind("right-window", right_route.clone());
+    let issue = |copy: &ServedCopy, project: &str| {
+        let participant = copy.participant.lock().unwrap().clone();
+        json!({"projectPath":project,"expectedParticipant":participant,
+            "session":{"agent":"fixture","namespace":"acp","sessionId":related_key(&copy.address,&format!("runtime-session:{participant}"),"same")},
+            "reference":{"kind":"activity","item":{"itemId":"item","selector":{"kind":"media","segmentId":"track","path":related_key(&copy.address,"session-file","/outside/host.wav")}}}})
+    };
+    let left_issue = issue(&left, &left_key);
+    assert!(
+        right_route
+            .call(
+                "content_source_session_issue",
+                issue(&right, &right_key),
+                None
+            )
+            .await
+            .is_err(),
+        "old peer refuses the new intent"
+    );
+    assert!(
+        right_route
+            .call("content_source_session_issue", left_issue.clone(), None)
+            .await
+            .is_err()
+    );
+    let facts = left_route
+        .call("content_source_session_issue", left_issue.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(facts["displayName"], "host.wav");
+    assert!(facts.get("sourceSpacePath").is_none());
+    let token = facts["capabilityToken"].as_str().unwrap();
+    assert!(left_route.read_content(token, true, None).await.is_err());
+    assert!(
+        right_route
+            .read_session_content(token, true, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        left_route
+            .call(
+                "content_source_validate",
+                json!({"projectPath":left_key,"capabilityToken":token}),
+                None
+            )
+            .await
+            .is_err()
+    );
+    left_route.validate_session_content(token).await.unwrap();
+    let (mime, _, bytes) = left_route
+        .read_session_content(token, false, Some("bytes=67108870-67108873"))
+        .await
+        .unwrap();
+    assert_eq!(mime, "audio/wav");
+    assert_eq!(bytes, b"tail");
+    assert!(left_route.export_extent(token).await.is_err());
+    assert!(right_route.session_export_extent(token).await.is_err());
+    left.export_playback.store(true, Ordering::Relaxed);
+    let extent = left_route.session_export_extent(token).await.unwrap();
+    assert_eq!(extent.length, 67_112_960);
+    left_route
+        .write_session_export(token, extent, &mut tokio::io::sink())
+        .await
+        .unwrap();
+    left_route.publish_session_export(token, || Ok(())).unwrap();
+    left_route.release_content_token(token);
+    assert!(
+        left_route
+            .read_session_content(token, true, None)
+            .await
+            .is_err()
+    );
+    assert!(left_route.validate_session_content(token).await.is_err());
 }

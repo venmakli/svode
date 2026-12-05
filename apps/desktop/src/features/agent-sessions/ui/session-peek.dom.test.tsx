@@ -107,6 +107,7 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
     spaces: [] as { id: string; path: string; name: string; status: string }[],
   };
   mock.module("@/features/space", () => ({
+    getRootOpeningEpoch: () => 0,
     getSpaceSnapshot: () => spaceState,
     useSpace: (selector?: (state: typeof spaceState) => unknown) =>
       selector ? selector(spaceState) : spaceState,

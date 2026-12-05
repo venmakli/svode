@@ -119,6 +119,9 @@ async fn read(
     let sources = app.state::<ContentSourceState>();
     let epoch = sources.epoch(label);
     let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
+    if let Some(binding) = routes.session_content.get(label, token)? {
+        return binding.read(app, head, range).await;
+    }
     if let Some(route) = routes.window(window.label()) {
         let result = route.read_content(token, head, range).await;
         if !routes.current(window.label(), &route) || sources.epoch(label) != epoch {
@@ -136,43 +139,7 @@ async fn read(
         .bound_content_project(host, window.label())
         .ok_or(RuntimeError::AddressDenied)?;
     let source = sources;
-    let result = async {
-        let facts = source.metadata(label, &project, token)?;
-        let read_window = response_window(facts.size(), head, range, facts.playback())
-            .map_err(RangeFailure::runtime_error)?;
-        let mime = facts.mime().to_owned();
-        let mut bytes = Vec::new();
-        if !head {
-            let mut file = if read_window.partial {
-                source.open_range(
-                    label,
-                    &project,
-                    token,
-                    read_window.offset,
-                    read_window.length,
-                )?
-            } else {
-                source.open(label, &project, token)?
-            };
-            let cancelled = file.cancelled();
-            let result = tokio::select! {
-                biased;
-                _ = cancelled => Err(RuntimeError::AddressDenied),
-                result = file.read_to_end(&mut bytes) => {
-                    result.map_err(|_| svode_runtime::content_source::source_changed_error())
-                },
-            };
-            if let Err(error) = result {
-                source.validate(label, &project, token)?;
-                return Err(error);
-            }
-            if bytes.len() as u64 != read_window.length {
-                return Err(RuntimeError::RuntimeUnavailable);
-            }
-        }
-        Ok((mime, read_window, bytes))
-    }
-    .await;
+    let result = read_embedded(&source, label, &project, token, head, range).await;
     // A completed read is not permission to return bytes to a window that
     // has since retargeted, lost its binding or revoked the consumer.
     if routes.window(window.label()).is_some()
@@ -188,6 +155,57 @@ async fn read(
     {
         return Err(RuntimeError::AddressDenied);
     }
+    result
+}
+
+/// The same bounded local byte delivery for an ordinary or session-owned
+/// capability. The caller must separately fence its exact window/lease.
+pub(crate) async fn read_embedded(
+    source: &ContentSourceState,
+    consumer: &str,
+    project: &std::path::Path,
+    token: &str,
+    head: bool,
+    range: Option<&str>,
+) -> Result<(String, ReadWindow, Vec<u8>), RuntimeError> {
+    let result = async {
+        let facts = source.metadata(consumer, project, token)?;
+        let read_window = response_window(facts.size(), head, range, facts.playback())
+            .map_err(RangeFailure::runtime_error)?;
+        let mime = facts.mime().to_owned();
+        let mut bytes = Vec::new();
+        if !head {
+            let mut file = if read_window.partial {
+                source.open_range(
+                    consumer,
+                    project,
+                    token,
+                    read_window.offset,
+                    read_window.length,
+                )?
+            } else {
+                source.open(consumer, project, token)?
+            };
+            let cancelled = file.cancelled();
+            let result = tokio::select! {
+                biased;
+                _ = cancelled => Err(RuntimeError::AddressDenied),
+                result = file.read_to_end(&mut bytes) => {
+                    result.map_err(|_| svode_runtime::content_source::source_changed_error())
+                },
+            };
+            if let Err(error) = result {
+                source.validate(consumer, project, token)?;
+                return Err(error);
+            }
+            if bytes.len() as u64 != read_window.length {
+                return Err(RuntimeError::RuntimeUnavailable);
+            }
+        }
+        Ok((mime, read_window, bytes))
+    }
+    .await;
+    source.validate(consumer, project, token)?;
     result
 }
 

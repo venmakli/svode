@@ -45,6 +45,7 @@ pub(super) struct ClientPlacement {
     terminal_connection: String,
     local_git_config: bool,
     credential_identity: String,
+    source_caller: svode_core::runtime::identity::CallerIdentity,
     subscriber: Option<Arc<SignalSubscriber>>,
     lifecycle: Lifecycle,
     clone_progress: svode_runtime::spaces::CloneProgressStreams,
@@ -62,6 +63,7 @@ impl ClientPlacement {
         local_access: Option<ProjectAccess>,
         removal_access: Option<ProjectAccess>,
         credential_identity: String,
+        source_caller: svode_core::runtime::identity::CallerIdentity,
     ) -> ChannelRegistry {
         let client = placement.agents().open_client();
         let host = Arc::new(Self {
@@ -72,6 +74,7 @@ impl ClientPlacement {
                 .to_string(),
             local_git_config: removal_access.is_none(),
             credential_identity,
+            source_caller,
             subscriber,
             lifecycle: lifecycle.clone(),
             clone_progress: Default::default(),
@@ -1008,6 +1011,11 @@ impl svode_runtime::content_source::ContentSourceHost for ClientPlacement {
     }
     fn admits_source_project(&self, project: &Path) -> bool {
         self.placement.serves(project)
+    }
+    fn session_source_owner(&self) -> Option<svode_runtime::agent_sessions::CatalogOwner> {
+        let owner =
+            svode_runtime::agent_sessions::CatalogOwner::for_host(self.placement.identity());
+        (owner.participant_id == self.source_caller.participant_id).then_some(owner)
     }
     async fn web_source_watch(
         &self,

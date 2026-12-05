@@ -25,6 +25,8 @@ export interface ChatMedia {
   size: number | null;
   /** Absolute path of the local file. */
   path: string | null;
+  /** Exact path observation in the item; does not itself grant access. */
+  fileObservation?: { itemId: string; segmentId: string; path: string };
   /** The data the runtime holds without a file, read by item and segment. */
   data: { itemId: string; segmentId: string } | null;
   /**
@@ -41,10 +43,11 @@ export function chatMediaOf(
   return {
     key: `${itemId}:${segment.id}`,
     kind: segment.kind,
-    name: segment.name ?? (segment.path ? fileName(segment.path) : null),
+    name: segment.name ?? segment.sourceName ?? (segment.path ? fileName(segment.path) : null),
     mimeType: segment.mimeType,
     size: segment.size,
     path: segment.path,
+    ...(segment.path ? { fileObservation: { itemId, segmentId: segment.id, path: segment.sourceRef ?? segment.path } } : {}),
     data: segment.hasData ? { itemId, segmentId: segment.id } : null,
     url: null,
   };

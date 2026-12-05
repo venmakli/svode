@@ -363,6 +363,76 @@ pub struct AgentRuntime {
     inner: Arc<Inner>,
 }
 
+/// Weak proof of one exact live projection and its observed file reference.
+#[derive(Clone)]
+pub struct SessionFileProof {
+    runtime: AgentRuntime,
+    key: SessionKey,
+    session: Weak<Session>,
+    locator: crate::session_files::ItemFile,
+    observed: String,
+    cwd: PathBuf,
+    checked: Arc<Mutex<((u64, u64), bool)>>,
+}
+
+impl SessionFileProof {
+    pub fn observed(&self) -> &str {
+        &self.observed
+    }
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    fn current_session(&self) -> Option<Arc<Session>> {
+        let issued = self.session.upgrade()?;
+        let current = self.runtime.session(&self.key).ok()?;
+        (Arc::ptr_eq(&issued, &current)
+            && current.listed.load(Ordering::Acquire)
+            && !current.unprompted.load(Ordering::Acquire))
+        .then_some(current)
+    }
+
+    pub fn session_current(&self) -> bool {
+        self.current_session().is_some()
+    }
+
+    pub fn current(&self) -> bool {
+        self.current_session().is_some_and(|session| {
+            let projection = session.projection.lock().unwrap();
+            let revision = projection.observation_revision();
+            let mut checked = self.checked.lock().unwrap();
+            if checked.0 != revision {
+                *checked = (
+                    revision,
+                    projection.observed_file(&self.locator).as_ref() == Some(&self.observed),
+                );
+            }
+            checked.1
+        })
+    }
+
+    /// A retired projection or deleted/retargeted observation invalidates an
+    /// already opened byte stream, even while the reader waits for credit.
+    pub async fn invalidated(&self) {
+        let mut changes = match self.current_session() {
+            Some(session) => session.projection.lock().unwrap().observation_changes(),
+            None => return,
+        };
+        loop {
+            if !self.current() {
+                return;
+            }
+            tokio::select! {
+                changed = changes.recv() => match changed {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     config: RuntimeConfig,
@@ -2108,6 +2178,33 @@ impl AgentRuntime {
         Ok(SessionSubscription {
             snapshot: subscription.snapshot,
             deltas: subscription.deltas,
+        })
+    }
+
+    pub fn observe_session_file(
+        &self,
+        key: &SessionKey,
+        locator: crate::session_files::ItemFile,
+    ) -> Option<SessionFileProof> {
+        let session = self.session(key).ok()?;
+        if !session.listed.load(Ordering::Acquire) || session.unprompted.load(Ordering::Acquire) {
+            return None;
+        }
+        let (observed, revision) = {
+            let projection = session.projection.lock().unwrap();
+            (
+                projection.observed_file(&locator)?,
+                projection.observation_revision(),
+            )
+        };
+        Some(SessionFileProof {
+            runtime: self.clone(),
+            key: key.clone(),
+            session: Arc::downgrade(&session),
+            locator,
+            observed,
+            cwd: session.cwd.clone(),
+            checked: Arc::new(Mutex::new((revision, true))),
         })
     }
 

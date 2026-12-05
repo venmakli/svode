@@ -13,6 +13,7 @@ use tauri::Manager;
 pub(crate) enum DesktopRequest {
     Runtime(Request),
     LinkedSession(super::remote::linked_sessions::LinkedSessionRequest),
+    SessionContent(super::remote::session_content::SessionContentRequest),
     GitCredentials(super::git_credentials::GitCredentialRequest),
     Import(crate::attachments::managed_import::ManagedImportRequest),
     ChatAttachments(super::remote::session_attachments::DeviceChatRequest),

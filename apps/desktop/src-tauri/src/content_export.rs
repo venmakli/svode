@@ -187,6 +187,7 @@ pub(crate) enum ExportOutcome {
 enum Placement {
     Remote(Arc<RemoteProject>),
     Embedded(PathBuf),
+    Session(Arc<crate::runtime::remote::session_content::SessionContentBinding>),
 }
 struct Source {
     placement: Placement,
@@ -202,7 +203,9 @@ impl Source {
         let sources = app.state::<ContentSourceState>();
         let epoch = sources.epoch(label);
         let routes = app.state::<RemoteRoutes>();
-        let placement = if let Some(route) = routes.window(label) {
+        let placement = if let Some(binding) = routes.session_content.get(label, &token)? {
+            Placement::Session(binding)
+        } else if let Some(route) = routes.window(label) {
             Placement::Remote(route)
         } else {
             let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
@@ -236,6 +239,7 @@ impl Source {
             return Err(RuntimeError::AddressDenied);
         }
         match &self.placement {
+            Placement::Session(binding) => binding.current(app),
             Placement::Remote(route) if routes.current(label, route) => Ok(()),
             Placement::Embedded(_) if routes.window(label).is_none() => Ok(()),
             _ => Err(RuntimeError::AddressDenied),
@@ -249,6 +253,7 @@ impl Source {
         self.current_window(app, label)?;
         let extent = match &self.placement {
             Placement::Remote(route) => route.export_extent(&self.token).await?,
+            Placement::Session(binding) => binding.extent(app).await?,
             Placement::Embedded(project) => {
                 let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
                 let host = embedded
@@ -287,6 +292,7 @@ impl Source {
     ) -> Result<(), RuntimeError> {
         self.validate(app, label).await?;
         match &self.placement {
+            Placement::Session(binding) => binding.write_export(app, self.extent, writer).await?,
             Placement::Remote(route) => {
                 route.write_export(&self.token, self.extent, writer).await?
             }
@@ -326,6 +332,9 @@ impl Source {
         stage: Stage,
     ) -> Result<(), RuntimeError> {
         self.validate(app, label).await?;
+        if let Placement::Session(binding) = &self.placement {
+            return binding.publish_export(app, || attempt.publish(|| stage.publish()));
+        }
         let routes = app.state::<RemoteRoutes>();
         let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
         let host = if matches!(&self.placement, Placement::Embedded(_)) {
@@ -351,6 +360,7 @@ impl Source {
                             route.publish_export(&self.token, || stage.publish())
                         })
                 }
+                Placement::Session(_) => Err(RuntimeError::AddressDenied),
                 Placement::Embedded(project) => app
                     .state::<crate::app_windows::AppWindowState>()
                     .with_content_project(host.unwrap(), label, project, || {
@@ -367,7 +377,7 @@ impl Source {
     }
 }
 
-async fn copy_guarded(
+pub(crate) async fn copy_guarded(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> Result<u64, RuntimeError> {

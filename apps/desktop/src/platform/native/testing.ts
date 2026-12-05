@@ -50,6 +50,9 @@ export function mockNativeIpc(
             projectPath: string;
             attempt: string;
           }
+        | { type: "session_content_issue"; projectPath: string; session: unknown; reference: unknown; lease?: string; expectedParticipant?: string }
+        | { type: "session_content_validate"; capabilityToken: string }
+        | { type: "session_content_revoke"; capabilityToken: string }
         | { type: "open_web_viewport"; source: unknown; theme: unknown }
         | {
             type: "set_web_viewport_theme";
@@ -86,6 +89,9 @@ export function mockNativeIpc(
       return handler(type, params);
     }
     if (
+      input.request.type === "session_content_issue" ||
+      input.request.type === "session_content_validate" ||
+      input.request.type === "session_content_revoke" ||
       input.request.type === "open_web_viewport" ||
       input.request.type === "set_web_viewport_theme" ||
       input.request.type === "revoke_web_viewport" ||

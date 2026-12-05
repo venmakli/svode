@@ -73,6 +73,8 @@ export type AgentToolKindDto =
 /** A file a tool call works with, by its absolute path. */
 export interface AgentToolLocationDto {
   path: string;
+  sourceRef?: string;
+  sourceName?: string;
   /** How the call changes the file, when that is known. */
   change: "created" | "modified" | "deleted" | "moved" | null;
   /** Lines the call's diffs of the file add and remove; null without a diff. */
@@ -115,6 +117,8 @@ export interface AgentMediaSegmentDto {
   mimeType: string | null;
   /** Absolute path of the local file. */
   path: string | null;
+  sourceRef?: string;
+  sourceName?: string;
   /** Size in bytes the agent reported, or that of the data. */
   size: number | null;
   /** The runtime holds the data the agent sent without a file. */

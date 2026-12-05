@@ -289,6 +289,12 @@ export function invokeWebViewport<T>(
   );
 }
 
+/** Explicit session-source route; native checks exact captured lease and consumer.
+ * Cleanup by token is intentionally independent of the current artifact copy. */
+export function invokeSessionContent<T>(request: Record<string, unknown>): Promise<T> {
+  return invokeRuntimeRequest<T>(request, {}, request.type === "session_content_issue" ? getActiveCopySession() : undefined);
+}
+
 async function invokeRuntimeRequest<T>(
   request: Record<string, unknown>,
   transport: Record<string, unknown> = {},
@@ -301,6 +307,7 @@ async function invokeRuntimeRequest<T>(
   // An accepted import has an original owner independent of the current
   // renderer selection. Its caller handles the scoped UI handoff.
   const preserveImportOutcome =
+    request.type === "session_content_issue" ||
     request.type === "managed_attachment_import" ||
     request.type === "send_chat_attachments" ||
     request.type === "check_chat_attachments" ||

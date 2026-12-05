@@ -1,3 +1,5 @@
+import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import type { SessionSourceIntent, SessionSourceReference } from "@/platform/content-source/content-source-api";
 import type { TElement, Value } from "platejs";
 import type {
   AgentMessageSegmentDto,
@@ -18,7 +20,9 @@ export interface Attachment {
   path: string;
   name: string;
   /** Explicit origin of a draft file. Retained references are history-only. */
-  source?: "device" | "host" | "retained";
+  source?: "device" | "host" | "retained" | "session";
+  sessionFile?: SessionSourceIntent;
+  openingEpoch?: number;
   sourceProject?:string;
 }
 
@@ -167,7 +171,7 @@ export function draftParts(value: Value): DraftPart[] {
       ) {
         parts.push({
           type: "attachment",
-          attachment: attachmentOf(child.path, child.name, child.source === "device" || child.source === "host" ? child.source : undefined,typeof child.sourceProject==="string"?child.sourceProject:undefined),
+          attachment: attachmentOf(child.path, child.name, child.source === "device" || child.source === "host" || child.source === "session" || child.source === "retained" ? child.source : undefined,typeof child.sourceProject==="string"?child.sourceProject:undefined),
         });
       }
     }
@@ -204,16 +208,32 @@ export function messageParts(
   segments: AgentMessageSegmentDto[],
   text: string,
   remote = false,
+  observe?: (attachment: Attachment, reference: SessionSourceReference) => Attachment,
+  itemId?: string,
 ): MessagePart[] {
-  if (segments.length === 0) return textParts(text, remote);
+  if (segments.length === 0) return textParts(text, remote, observe, itemId);
   const parts: MessagePart[] = [];
   for (const segment of segments) {
     if (segment.type === "text") {
-      parts.push(...textParts(segment.text, remote));
+      parts.push(...textParts(segment.text, remote, observe, itemId));
       continue;
     }
-    if (segment.type === "link" && segment.uri?.startsWith("svode-session-attachment:")) {
-      parts.push({ type: "attachment", attachment: attachmentOf(segment.uri, segment.name, "retained") });
+    if (segment.uri?.startsWith("svode-session-attachment:")) {
+      const previous = parts.at(-1);
+      if (segment.type === "image" && previous?.type === "attachment" && previous.attachment.path === segment.uri) continue;
+      const attachment = attachmentOf(segment.uri, segment.name ?? undefined, "retained");
+      parts.push({ type: "attachment", attachment: observe ? observe(attachment, { kind: "custody", reference: segment.uri }) : attachment });
+      continue;
+    }
+    if (segment.type === "image" && parts.at(-1)?.type === "attachment" &&
+      attachmentKind((parts.at(-1) as Extract<MessagePart, { type: "attachment" }>).attachment.name) === "image" &&
+      segment.uri == null) continue;
+    if (observe && itemId && segment.uri && (remote || segment.uri.startsWith("file://")) &&
+      (isRemoteCopyKey(segment.uri) || segment.uri.startsWith("file://"))) {
+      const attachment = attachmentOf(remote ? segment.uri : fileUriToPath(segment.uri) ?? segment.uri, segment.name ?? undefined);
+      parts.push({ type: "attachment", attachment: observe(attachment, {
+        kind: "activity", item: { itemId, selector: { kind: "user_link", uri: segment.uri } },
+      }) });
       continue;
     }
     const path = !remote && segment.uri ? fileUriToPath(segment.uri) : null;
@@ -226,7 +246,7 @@ export function messageParts(
       const previous = parts.at(-1);
       const ofPrevious =
         previous?.type === "attachment" &&
-        attachmentKind(previous.attachment.source === "retained" ? previous.attachment.name : previous.attachment.path) === "image";
+        attachmentKind(previous.attachment.source === "retained" || previous.attachment.source === "session" ? previous.attachment.name : previous.attachment.path) === "image";
       if (!ofPrevious) parts.push({ type: "image", name: segment.name });
     } else {
       parts.push({ type: "text", text: `@${segment.name}` });
@@ -235,21 +255,23 @@ export function messageParts(
   return parts;
 }
 
-function textParts(text: string, remote = false): MessagePart[] {
-  if (remote) {
+function textParts(text: string, remote = false, observe?: (attachment: Attachment, reference: SessionSourceReference) => Attachment, itemId?: string): MessagePart[] {
+  if (remote && !observe) {
     return text ? [{ type: "text", text }] : [];
   }
   const parts: MessagePart[] = [];
   let last = 0;
   for (const match of text.matchAll(REPLAYED_LINK)) {
-    const path = fileUriToPath(match[2]);
+    const path = observe && remote ? match[2] : fileUriToPath(match[2]);
     if (!path) continue;
     if (match.index > last) {
       parts.push({ type: "text", text: text.slice(last, match.index) });
     }
     parts.push({
       type: "attachment",
-      attachment: attachmentOf(path, decodedName(match[1])),
+      attachment: observe && itemId ? observe(attachmentOf(path, decodedName(match[1])), {
+        kind: "activity", item: { itemId, selector: { kind: "user_link", uri: match[2] } },
+      }) : attachmentOf(path, decodedName(match[1])),
     });
     last = match.index + match[0].length;
   }

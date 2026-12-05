@@ -83,25 +83,46 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    fn root(&self) -> String {
+    pub(super) fn root(&self) -> String {
         match &self.placement {
             Placement::Remote(route) => route.root_key(),
             Placement::Embedded { root, .. } => root.to_string_lossy().into_owned(),
         }
     }
 
-    fn remote(&self) -> Option<&Arc<RemoteProject>> {
+    pub(super) fn remote(&self) -> Option<&Arc<RemoteProject>> {
         match &self.placement {
             Placement::Remote(route) => Some(route),
             _ => None,
         }
     }
 
+    pub(super) fn embedded_root(&self) -> Option<&Path> {
+        match &self.placement {
+            Placement::Embedded { root, .. } => Some(root),
+            _ => None,
+        }
+    }
+    pub(super) fn consumer(&self) -> &str {
+        &self.consumer
+    }
+    pub(super) fn owner(&self) -> Option<svode_runtime::agent_sessions::CatalogOwner> {
+        *self.owner.lock().unwrap()
+    }
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
     fn close(&self, app: &AppHandle) {
         self.retired.send_replace(true);
+        app.state::<RemoteRoutes>()
+            .session_content
+            .retire_lease(app, self.id);
         match &self.placement {
             Placement::Remote(route) => route.close(),
             Placement::Embedded { .. } => {
+                app.state::<svode_runtime::content_source::ContentSourceState>()
+                    .retire_channel(&self.consumer);
                 crate::agent_runtime::release_webview(app, &self.consumer);
                 app.state::<svode_runtime::terminal::TerminalManager>()
                     .detach_client(&self.consumer);
@@ -116,15 +137,19 @@ fn origin_bound(
     window: &str,
     association: &Association,
 ) -> bool {
-    let id = if association.origin.machine_id == host.identity().machine.id {
-        association.origin.project_id.clone()
-    } else {
-        crate::runtime::copy_address::project_key(&association.origin)
-    };
+    let id = origin_binding_id(host, association);
     app.state::<AppWindowState>()
         .bound_project_id(window)
         .as_deref()
         == Some(&id)
+}
+
+fn origin_binding_id(host: &RuntimeHost, association: &Association) -> String {
+    if association.origin.machine_id == host.identity().machine.id {
+        association.origin.project_id.clone()
+    } else {
+        crate::runtime::copy_address::project_key(&association.origin)
+    }
 }
 
 fn associate(
@@ -192,6 +217,89 @@ impl LinkedSessions {
             .filter(|lease| lease.window == window)
             .cloned()
             .ok_or(RuntimeError::AddressDenied)
+    }
+
+    pub(super) async fn admit_session_source(
+        &self,
+        app: &AppHandle,
+        host: &RuntimeHost,
+        window: &str,
+        id: Uuid,
+        root: &str,
+    ) -> Result<Arc<Lease>, RuntimeError> {
+        let lease = self.get(window, id)?;
+        if lease.root() != root
+            || lease.owner().is_none()
+            || !self.current(app, host, &lease)
+            || !artifact_available(app, host, &lease).await
+            || !self.current(app, host, &lease)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(lease)
+    }
+
+    pub(super) fn source_current(
+        &self,
+        app: &AppHandle,
+        host: &RuntimeHost,
+        lease: &Lease,
+        owner: svode_runtime::agent_sessions::CatalogOwner,
+    ) -> bool {
+        self.current(app, host, lease) && lease.owner() == Some(owner)
+    }
+
+    /// Serialize device publication with exact lease and membership retirement.
+    pub(super) fn with_current_source<T>(
+        &self,
+        app: &AppHandle,
+        host: &RuntimeHost,
+        lease: &Lease,
+        owner: svode_runtime::agent_sessions::CatalogOwner,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let leases = self.0.lock().unwrap();
+        if *lease.retired.borrow()
+            || !leases
+                .get(&lease.id)
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), lease))
+            || lease.owner() != Some(owner)
+            || !origin_bound(app, host, &lease.window, &lease.association)
+            || app
+                .state::<RemoteRoutes>()
+                .window(&lease.window)
+                .and_then(|route| route.copy_session())
+                != lease.origin_copy
+            || app
+                .state::<svode_runtime::content_source::ContentSourceState>()
+                .epoch(&lease.window)
+                != lease.epoch
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let association = &lease.association;
+        let routes = app.state::<RemoteRoutes>();
+        let artifacts = routes.window(&lease.window);
+        if artifacts.as_ref().and_then(|route| route.copy_session()) != lease.origin_copy {
+            return Err(RuntimeError::AddressDenied);
+        }
+        routes.publish_content_export(&lease.window, artifacts.as_deref(), || {
+            app.state::<AppWindowState>().with_bound_project(
+                &lease.window,
+                &origin_binding_id(host, association),
+                || {
+                    app.state::<MachineCatalog>().with_linked_member(
+                        host,
+                        association.group_id,
+                        &association.origin,
+                        &association.target,
+                        association.origin_admission,
+                        association.target_admission,
+                        action,
+                    )
+                },
+            )
+        })
     }
 
     pub(super) async fn admitted_remote(
@@ -274,6 +382,9 @@ impl LinkedSessions {
 
     pub(crate) fn release_window(&self, app: &AppHandle, window: &str) {
         self.retire(app, |lease| lease.window == window);
+        app.state::<RemoteRoutes>()
+            .session_content
+            .retire_window(app, window);
     }
 
     pub(crate) fn retire_unlinked(&self, app: &AppHandle, host: &RuntimeHost) {
@@ -282,7 +393,7 @@ impl LinkedSessions {
         });
     }
 
-    pub(crate) fn local_terminal_current(
+    pub(crate) fn local_consumer_current(
         &self,
         app: &AppHandle,
         host: &RuntimeHost,

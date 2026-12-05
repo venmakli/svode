@@ -145,6 +145,36 @@ impl RemoteProject {
         Ok(())
     }
 
+    pub(super) fn un_scope_session_source_reference(
+        &self,
+        client: &ChannelClient,
+        params: &mut Map<String, Value>,
+    ) -> Result<(), RuntimeError> {
+        let session = params
+            .get_mut("session")
+            .ok_or(RuntimeError::AddressDenied)?;
+        self.un_scope_session_key(client, session)?;
+        if self.is_external() {
+            let selector = &mut params
+                .get_mut("reference")
+                .ok_or(RuntimeError::AddressDenied)?["item"]["selector"];
+            let field = match selector["kind"].as_str() {
+                Some("user_link") => Some("uri"),
+                Some("tool_location" | "media") => Some("path"),
+                _ => None,
+            };
+            if let Some(field) = field
+                && let Some(value) = selector[field].as_str()
+                && crate::runtime::copy_address::is_remote_key(value)
+            {
+                selector[field] = json!(un_related_key(&self.address, "session-file", value)?);
+            }
+        }
+        // The host still proves the exact observation. An encoded path is
+        // never itself authority, nor is it expanded against the device.
+        Ok(())
+    }
+
     fn scope_session_path(&self, state: &Connected, path: &str) -> String {
         state
             .agent_project_root
@@ -158,7 +188,16 @@ impl RemoteProject {
             if let Some(entries) = item.get_mut(field).and_then(Value::as_array_mut) {
                 for entry in entries {
                     if let Some(path) = entry["path"].as_str() {
+                        let reference = related_key(&self.address, "session-file", path);
+                        let name = path
+                            .trim_end_matches(['/', '\\'])
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(path)
+                            .to_owned();
                         entry["path"] = json!(self.scope_session_path(state, path));
+                        entry["sourceRef"] = json!(reference);
+                        entry["sourceName"] = json!(name);
                     }
                 }
             }
@@ -169,9 +208,9 @@ impl RemoteProject {
         if let Some(segments) = item.get_mut("segments").and_then(Value::as_array_mut) {
             for segment in segments {
                 if let Some(uri) = segment["uri"].as_str()
-                    && !uri.starts_with("svode-session-attachment:")
-                    && !uri.starts_with("https://")
-                    && !uri.starts_with("http://")
+                    && uri
+                        .get(..7)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
                 {
                     segment["uri"] = json!(related_key(&self.address, "session-file", uri));
                 }

@@ -5765,11 +5765,12 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
             assert!(!project.join("session-attachments").exists());
         };
         let journal=release.with_extension("prompts.jsonl");
+        let shot = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0b\x49\x44\x41\x54\x78\xda\x63\xfc\xff\x1f\x00\x03\x03\x02\x00\xef\xbf\x97\x5b\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
         let intent=json!({
             "target":{"kind":"new","agent":agent,"spaceId":child},
             "parts":[{"type":"text","text":"Compare "},{"type":"device","slot":0,"name":"A.txt"},
                 {"type":"device","slot":1,"name":"Shot.png"},{"type":"file","path":"notes/folder/","name":"Folder"}],
-            "files":[{"name":"A.txt","sizeBytes":3},{"name":"Shot.png","sizeBytes":8}],
+            "files":[{"name":"A.txt","sizeBytes":3},{"name":"Shot.png","sizeBytes":shot.len()}],
             "settings":[],"hold":null,"mark":null,
         });
         let prepare=|attempt| object(json!({"attempt":attempt,"intent":intent}));
@@ -5788,7 +5789,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         assert!(first.call(scope.clone(),"session_attachments_prepare",prepare(absent)).await.is_err());
         let attempt=first.operation_key().key;
         let prep=first.call(scope.clone(),"session_attachments_prepare",prepare(attempt)).await.unwrap();
-        for (slot, payload) in [b"abc".as_slice(), b"\x89PNG\r\n\x1a\n".as_slice()].into_iter().enumerate() {
+        for (slot, payload) in [b"abc".as_slice(), shot.as_slice()].into_iter().enumerate() {
             first.upload_bytes(scope.clone(),Capability::SessionAttachments,prep["uploadTokens"][slot].as_str().unwrap().into(),
                 std::io::Cursor::new(payload),payload.len() as u64,std::future::pending()).await.unwrap();
         }
@@ -5820,7 +5821,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         let prompt:Value=serde_json::from_str(fs::read_to_string(&journal).unwrap().lines().next().unwrap()).unwrap();
         let links:Vec<_>=prompt.as_array().unwrap().iter().filter(|piece|piece["type"]=="resource_link").collect();
         assert_eq!(links.len(),3);
-        for (slot, bytes) in [b"abc".as_slice(), b"\x89PNG\r\n\x1a\n".as_slice()].into_iter().enumerate() {
+        for (slot, bytes) in [b"abc".as_slice(), shot.as_slice()].into_iter().enumerate() {
             let path=url::Url::parse(links[slot]["uri"].as_str().unwrap()).unwrap().to_file_path().unwrap();
             assert!(path.starts_with(installation.config().canonicalize().unwrap()));
             assert!(!path.starts_with(&project));
@@ -5878,8 +5879,16 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(),3,"readback never resends a prompt");
         let reloaded=RuntimeHost::open(installation.config()).unwrap();
         let desc=call(&returned,scope.clone(),"session_attachments_describe",json!({"session":session,"reference":refs[1]})).await;
-        assert_eq!(desc,json!({"reference":refs[1],"name":"Shot.png","sizeBytes":8}));
+        assert_eq!(desc,json!({"reference":refs[1],"name":"Shot.png","sizeBytes":shot.len()}));
         assert!(returned.call(other_scope.clone(),"session_attachments_describe",object(json!({"session":session,"reference":refs[1]}))).await.is_err());
+        let issue_custody=|client:&ChannelClient| json!({"session":session,"expectedParticipant":client.hello().caller.participant_id,"reference":{"kind":"custody","reference":refs[1]}});
+        let custody_source=call(&returned,scope.clone(),"content_source_session_issue",issue_custody(&returned)).await;
+        assert_eq!(custody_source["displayName"],"Shot.png");
+        assert_eq!(read_content_bytes(&returned,scope.clone(),custody_source["capabilityToken"].as_str().unwrap()).await.unwrap(),shot);
+        assert!(returned.call(other_scope.clone(),"content_source_session_issue",object(issue_custody(&returned))).await.is_err());
+        let mut wrong=issue_custody(&returned);wrong["session"]["sessionId"]=json!("not-the-session");
+        assert!(returned.call(scope.clone(),"content_source_session_issue",object(wrong)).await.is_err());
+
         // Reopen the provider's own persisted replay, not a client-side copy.
         call(&returned,RequestAddress::Host,"agent_sessions_hold_catalog",json!({})).await;
         timeout(Duration::from_secs(8),async {
@@ -5902,7 +5911,7 @@ async fn session_attachments_keep_custody_across_lost_reply_and_restart() {
         assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(),3);
         drop(replay);
         let path=reloaded.session_attachments().resolve("project",&session,&refs[1]).unwrap();
-        assert_eq!(fs::read(path).unwrap(),b"\x89PNG\r\n\x1a\n");
+        assert_eq!(fs::read(path).unwrap(),shot);
         assert_unchanged();
         server.kill().await.unwrap();
     }).await.expect("bounded chat attachment fixture");
@@ -6401,4 +6410,134 @@ exec '{}' "$@"
         assert!(target.join("child/Child.md").is_file());
         process.kill().await.unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn personal_session_file_sources_follow_exact_host_item_owner_and_generation() {
+    timeout(Duration::from_secs(60), async {
+        let fixture = tempfile::tempdir().unwrap();
+        let one = Installation::isolated();
+        let two = Installation::isolated();
+        let make = |name: &str, installation: &Installation, bytes: &[u8]| {
+            let base = fixture.path().join(name);
+            fs::create_dir_all(base.join("outside")).unwrap();
+            let project=base.join("project");
+            make_project(&project,name,None);
+            fs::write(project.join("Inside.pdf"),b"%PDF owned project").unwrap();
+            let outside=base.join("outside");
+            fs::write(outside.join("Report.pdf#final.pdf"),bytes).unwrap();
+            fs::write(outside.join("Report.pdf"),b"%PDF decoy same prefix").unwrap();
+            fs::write(outside.join("ready.html"),b"<html>fixture</html>").unwrap();
+            fs::write(outside.join("lfs.pdf"),format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1024\n","a".repeat(64))).unwrap();
+            let track=outside.join("track.wav");
+            fs::write(&track,b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00abcd").unwrap();
+            fs::OpenOptions::new().write(true).open(&track).unwrap().set_len(4*1024*1024).unwrap();
+            let agent=acp::install(&installation.data,installation.config(),&base,&base.join("unused-release"));
+            svode_testkit::write_executable(&base.join("test-acp"),include_str!("fixtures/session-source-agent.py")).unwrap();
+            (project,outside,agent)
+        };
+        let (a, ao, agent) = make("A",&one,b"%PDF machine A");
+        let (b, bo, _) = make("B",&two,b"%PDF machine B");
+        let foreign=fixture.path().join("foreign");make_project(&foreign,"Foreign",None);
+        let config_a:Value=serde_json::from_slice(&fs::read(one.config().join("agents.json")).unwrap()).unwrap();
+        let mut config_b:Value=serde_json::from_slice(&fs::read(two.config().join("agents.json")).unwrap()).unwrap();
+        config_b["customAgents"][0]["id"]=config_a["customAgents"][0]["id"].clone();
+        fs::write(two.config().join("agents.json"),serde_json::to_vec(&config_b).unwrap()).unwrap();
+        let ha=RuntimeHost::open(one.config()).unwrap();let hb=RuntimeHost::open(two.config()).unwrap();
+        let aa=register(&one,&a,"same-record",&ha);let bb=register(&two,&b,"same-record",&hb);
+        let foreign_address=register(&two,&foreign,"foreign",&hb);
+        let mut pa=one.command(&[&a]).stdout(Stdio::null()).spawn().unwrap();
+        let mut pb=two.command(&[&b,&foreign]).stdout(Stdio::null()).spawn().unwrap();
+        let ca=connect(&one,&mut pa).await;let cb=connect(&two,&mut pb).await;
+        let ascope=project_scope(&aa);let bscope=project_scope(&bb);
+        let sa=ca.call_keyed(space_scope(&aa,None),"agent_runtime_start_session",object(json!({"agent":agent,"settings":[],"hold":null,"mark":null,"prompt":[{"type":"text","text":"Show fixture"},{"type":"file","path":"Inside.pdf","name":"Inside.pdf"}]})),ca.operation_key()).await.unwrap();
+        let sb=cb.call_keyed(space_scope(&bb,None),"agent_runtime_start_session",object(json!({"agent":agent,"settings":[],"hold":null,"mark":null,"prompt":[{"type":"text","text":"Show fixture"},{"type":"file","path":"Inside.pdf","name":"Inside.pdf"}]})),cb.operation_key()).await.unwrap();
+        assert_eq!(sa["session"],sb["session"]);
+        let key:SessionKey=serde_json::from_value(sa["session"].clone()).unwrap();
+        let mut streams=(ca.follow(ascope.clone(),Capability::AgentSessions,key.origin_storage_key(),None).await.unwrap(),cb.follow(bscope.clone(),Capability::AgentSessions,key.origin_storage_key(),None).await.unwrap());
+        async fn complete(stream: &mut svode_runtime::channel::PositionedStream<'_>) -> svode_agents::activity::SessionSnapshot {
+            let mut state=snapshot(stream.next().await.unwrap().unwrap());
+            while state.turn.phase!=TurnPhase::None || !state.items.iter().any(|item|item.summary.contains("Document")) {
+                if let PositionedItem::Delta{value,..}=stream.next().await.unwrap().unwrap(){assert!(state.apply(&serde_json::from_value(value).unwrap()));}
+            }
+            state
+        }
+        let ia=complete(&mut streams.0).await; let ib=complete(&mut streams.1).await;
+        let item=|state:&svode_agents::activity::SessionSnapshot| state.items.iter().find(|item|item.summary.contains("Document")).unwrap().id.clone();
+        let issue=|state:&svode_agents::activity::SessionSnapshot, client:&ChannelClient,literal:&str| json!({"session":key,"expectedParticipant":client.hello().caller.participant_id,"reference":{"kind":"activity","item":{"itemId":item(state),"selector":{"kind":"text","syntax":"link","literal":literal}}}});
+        let ra=issue(&ia,&ca,"../outside/Report.pdf%23final.pdf");let rb=issue(&ib,&cb,"../outside/Report.pdf%23final.pdf");
+        let da=call(&ca,ascope.clone(),"content_source_session_issue",ra.clone()).await;
+        let db=call(&cb,bscope.clone(),"content_source_session_issue",rb.clone()).await;
+        assert_eq!(db["displayName"],"Report.pdf#final.pdf");
+        assert!(db["sourcePath"].is_null() && db["sourceSpaceRelative"].is_null());
+        assert_eq!(read_content_bytes(&ca,ascope.clone(),da["capabilityToken"].as_str().unwrap()).await.unwrap(),b"%PDF machine A");
+        let token=db["capabilityToken"].as_str().unwrap();
+        assert_eq!(read_content_bytes(&cb,bscope.clone(),token).await.unwrap(),b"%PDF machine B");
+        assert!(ca.open_bytes(ascope.clone(),Capability::ContentSource,token.into()).await.is_err());
+        assert!(cb.call(project_scope(&foreign_address),"content_source_session_issue",object(rb.clone())).await.is_err());
+        assert!(ca.call(ascope.clone(),"content_source_session_issue",object(rb.clone())).await.is_err());
+        let mut wrong=rb.clone();wrong["reference"]["item"]["itemId"]=json!("unissued");
+        assert!(cb.call(bscope.clone(),"content_source_session_issue",object(wrong)).await.is_err());
+        let mut wrong=rb.clone();wrong["session"]["sessionId"]=json!("unrelated");
+        assert!(cb.call(bscope.clone(),"content_source_session_issue",object(wrong)).await.is_err());
+        assert!(cb.call(bscope.clone(),"content_source_session_issue",object(issue(&ib,&cb,"../outside/Report.pdf"))).await.is_err());
+        let (tool, location)=ib.items.iter().find_map(|item| {
+            let svode_agents::activity::ItemKind::ToolCall{locations,..}=&item.kind else{return None};
+            locations.iter().find(|location|Path::new(&location.path).canonicalize().ok()==bo.join("Report.pdf").canonicalize().ok()).map(|location|(item,location.path.clone()))
+        }).unwrap_or_else(||panic!("actual tool location missing: {:?}",ib.items));
+        let located=call(&cb,bscope.clone(),"content_source_session_issue",json!({"session":key,"expectedParticipant":cb.hello().caller.participant_id,"reference":{"kind":"activity","item":{"itemId":tool.id,"selector":{"kind":"tool_location","path":location}}}})).await;
+        assert_eq!(read_content_bytes(&cb,bscope.clone(),located["capabilityToken"].as_str().unwrap()).await.unwrap(),b"%PDF decoy same prefix");
+        let (user, uri)=ib.items.iter().find_map(|item|{
+            let svode_agents::activity::ItemKind::UserMessage{segments}=&item.kind else{return None};
+            segments.iter().find_map(|segment|if let svode_agents::activity::MessageSegment::Link{uri,..}=segment{Some((item,uri))}else{None})
+        }).expect("structured user attachment");
+        let user_file=call(&cb,bscope.clone(),"content_source_session_issue",json!({"session":key,"expectedParticipant":cb.hello().caller.participant_id,"reference":{"kind":"activity","item":{"itemId":user.id,"selector":{"kind":"user_link","uri":uri}}}})).await;
+        assert_eq!(read_content_bytes(&cb,bscope.clone(),user_file["capabilityToken"].as_str().unwrap()).await.unwrap(),b"%PDF owned project");
+
+        let track=call(&cb,bscope.clone(),"content_source_session_issue",issue(&ib,&cb,"../outside/track.wav")).await;
+        let track_token=track["capabilityToken"].as_str().unwrap();
+        assert_eq!(track["family"],"audio");
+        assert_eq!(read_content_range(&cb,bscope.clone(),track_token,0,12).await.unwrap(),b"RIFF\x24\x00\x00\x00WAVE");
+        let mut stalled=cb.open_range_bytes(bscope.clone(),Capability::ContentSource,track_token.into(),0,4*1024*1024).await.unwrap();
+        let replacement=bo.join("new.wav");
+        fs::copy(bo.join("track.wav"),&replacement).unwrap();
+        fs::rename(replacement,bo.join("track.wav")).unwrap();
+        // No extra credit while the source changes; the host releases the
+        // transfer rather than waiting for a reader of the stale generation.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        timeout(Duration::from_secs(3),async {
+            loop { match stalled.read().await {
+                Err(ChannelError::StreamClosed(svode_runtime::channel::StreamEnd::SourceFailed))=>break,
+                Ok(Some(_))=>{}, other=>panic!("stale session stream completed: {other:?}")
+            }}
+        }).await.expect("zero-credit session replacement");
+        assert!(cb.open_range_bytes(bscope.clone(),Capability::ContentSource,track_token.into(),0,1).await.is_err());
+        drop(stalled);
+
+        for literal in ["../outside/ready.html","../outside/missing.pdf","../outside/lfs.pdf"] {
+            assert!(cb.call(bscope.clone(),"content_source_session_issue",object(issue(&ib,&cb,literal))).await.is_err(),"{literal}");
+        }
+        fs::write(bo.join("new.pdf"),b"%PDF changed").unwrap();fs::rename(bo.join("new.pdf"),bo.join("Report.pdf#final.pdf")).unwrap();
+        assert!(cb.call(bscope.clone(),"content_source_validate",object(json!({"capabilityToken":token}))).await.is_err());
+        assert!(read_content_bytes(&cb,bscope.clone(),token).await.is_err());
+        let fresh=call(&cb,bscope.clone(),"content_source_session_issue",issue(&ib,&cb,"../outside/track.wav")).await;
+        let fresh=fresh["capabilityToken"].as_str().unwrap();
+        call(&cb,bscope.clone(),"content_source_revoke",json!({"capabilityToken":fresh})).await;
+        assert!(cb.open_range_bytes(bscope.clone(),Capability::ContentSource,fresh.into(),0,1).await.is_err());
+        assert_eq!(fs::read(ao.join("Report.pdf#final.pdf")).unwrap(),b"%PDF machine A");
+        // A pre-origin historical session still needs its exact personal
+        // catalogue row and unambiguous registered cwd, not just a SessionKey.
+        // Simulate that legacy state using only this isolated installation.
+        let bound=one.config().join("session-origins")
+            .join(ca.hello().machine.id.to_string())
+            .join(ca.hello().caller.participant_id.to_string()).join("bound");
+        let records:Vec<_>=fs::read_dir(bound).unwrap().map(|entry|entry.unwrap().path()).collect();
+        assert_eq!(records.len(),1);
+        fs::rename(&records[0],fixture.path().join("fixture-origin-record")).unwrap();
+        let prior=da["capabilityToken"].as_str().unwrap();
+        assert!(ca.call(ascope.clone(),"content_source_validate",object(json!({"capabilityToken":prior}))).await.is_err());
+        let legacy=call(&ca,ascope.clone(),"content_source_session_issue",ra).await;
+        assert_eq!(read_content_bytes(&ca,ascope.clone(),legacy["capabilityToken"].as_str().unwrap()).await.unwrap(),b"%PDF machine A");
+        drop(streams);pa.kill().await.unwrap();pb.kill().await.unwrap();
+    }).await.expect("bounded personal session source fixture");
 }

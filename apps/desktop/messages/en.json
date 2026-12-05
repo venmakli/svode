@@ -3298,5 +3298,10 @@
   "sessions_execution_machine": "Execution machine",
   "sessions_source_unavailable": "Machine unavailable · last connection {time}",
   "sessions_source_name": "Machine: {machine}",
-  "sessions_source_retry": "Retry connection"
+  "sessions_source_retry": "Retry connection",
+  "sessions_chat_source_unavailable": "The file from this session is unavailable.",
+  "sessions_chat_source_html_unavailable": "HTML from a session’s machine is not supported yet.",
+  "sessions_chat_source_unsupported": "This file format cannot be viewed from a session’s machine.",
+  "sessions_chat_source_retry": "Retry",
+  "sessions_chat_source_loading": "Opening the session file…"
 }

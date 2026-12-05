@@ -312,6 +312,41 @@ impl MachineCatalog {
         }
     }
 
+    /// Final client-side publication may not cross an actual unlink or
+    /// relink. Hold the canonical association owner for this synchronous
+    /// action, without introducing a second membership map.
+    pub(crate) fn with_linked_member<T>(
+        &self,
+        host: &RuntimeHost,
+        group_id: Uuid,
+        origin: &ProjectAddress,
+        target: &ProjectAddress,
+        origin_admission: Uuid,
+        target_admission: Uuid,
+        action: impl FnOnce() -> Result<T, svode_runtime::RuntimeError>,
+    ) -> Result<T, svode_runtime::RuntimeError> {
+        let _guard = self.lock.lock().unwrap();
+        let catalog = self
+            .read()
+            .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
+        let known = catalog
+            .known_copies(host)
+            .map_err(|_| svode_runtime::RuntimeError::AddressDenied)?;
+        if !known.contains(origin)
+            || !known.contains(target)
+            || !catalog.copy_groups.iter().any(|group| {
+                group.id == group_id
+                    && group.members.contains(origin)
+                    && group.members.contains(target)
+                    && group.admission(origin) == origin_admission
+                    && group.admission(target) == target_admission
+            })
+        {
+            return Err(svode_runtime::RuntimeError::AddressDenied);
+        }
+        action()
+    }
+
     pub(crate) fn session_snapshot(
         &self,
         host: &RuntimeHost,

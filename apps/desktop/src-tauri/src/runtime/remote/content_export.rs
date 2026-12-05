@@ -10,13 +10,14 @@ use svode_runtime::{
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 impl RemoteProject {
-    fn export_binding(&self, token: &str) -> Result<ContentBinding, RuntimeError> {
+    fn export_binding(&self, token: &str, session: bool) -> Result<ContentBinding, RuntimeError> {
         self.content_sources
             .lock()
             .unwrap()
             .get(token)
             .filter(|binding| {
                 !binding.web
+                    && binding.session == session
                     && !*binding.retired.borrow()
                     && !binding.client.is_closed()
                     && (binding.playback
@@ -28,7 +29,20 @@ impl RemoteProject {
     }
 
     pub(crate) async fn export_extent(&self, token: &str) -> Result<ExportExtent, RuntimeError> {
-        let binding = self.export_binding(token)?;
+        self.bound_export_extent(token, false).await
+    }
+    pub(super) async fn session_export_extent(
+        &self,
+        token: &str,
+    ) -> Result<ExportExtent, RuntimeError> {
+        self.bound_export_extent(token, true).await
+    }
+    async fn bound_export_extent(
+        &self,
+        token: &str,
+        session: bool,
+    ) -> Result<ExportExtent, RuntimeError> {
+        let binding = self.export_binding(token, session)?;
         self.ensure_content_binding_current(token, &binding.client)
             .await?;
         binding
@@ -54,7 +68,24 @@ impl RemoteProject {
         extent: ExportExtent,
         writer: &mut W,
     ) -> Result<(), RuntimeError> {
-        let binding = self.export_binding(token)?;
+        self.write_bound_export(token, extent, writer, false).await
+    }
+    pub(super) async fn write_session_export<W: AsyncWrite + Unpin>(
+        &self,
+        token: &str,
+        extent: ExportExtent,
+        writer: &mut W,
+    ) -> Result<(), RuntimeError> {
+        self.write_bound_export(token, extent, writer, true).await
+    }
+    async fn write_bound_export<W: AsyncWrite + Unpin>(
+        &self,
+        token: &str,
+        extent: ExportExtent,
+        writer: &mut W,
+        session: bool,
+    ) -> Result<(), RuntimeError> {
+        let binding = self.export_binding(token, session)?;
         if extent
             != (ExportExtent {
                 length: binding.length,
@@ -141,7 +172,7 @@ impl RemoteProject {
             _ = retired.wait_for(|value| *value) => Err(RuntimeError::AddressDenied),
             result = write => result,
         }?;
-        if self.export_extent(token).await? != extent {
+        if self.bound_export_extent(token, session).await? != extent {
             return Err(source_changed());
         }
         Ok(())
@@ -154,10 +185,29 @@ impl RemoteProject {
         token: &str,
         action: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
+        self.publish_bound_export(token, false, action)
+    }
+    pub(super) fn publish_session_export<T>(
+        &self,
+        token: &str,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        self.publish_bound_export(token, true, action)
+    }
+    fn publish_bound_export<T>(
+        &self,
+        token: &str,
+        session: bool,
+        action: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
         let sources = self.content_sources.lock().unwrap();
         self.can_connect()?;
         let binding = sources.get(token).ok_or(RuntimeError::AddressDenied)?;
-        if binding.web || *binding.retired.borrow() || binding.client.is_closed() {
+        if binding.web
+            || binding.session != session
+            || *binding.retired.borrow()
+            || binding.client.is_closed()
+        {
             return Err(RuntimeError::AddressDenied);
         }
         action()

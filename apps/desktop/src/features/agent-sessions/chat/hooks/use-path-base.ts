@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { useSessionExecution } from "../../hooks/session-execution-context";
 import { homeFolder } from "../api/attachments";
 import type { PathBase } from "../model/text-paths";
 
@@ -9,7 +10,8 @@ export const SessionCwdContext = createContext<string | null>(null);
 /** What paths in the session's text resolve against: its cwd and `~`. */
 export function usePathBase(): PathBase {
   const cwd = useContext(SessionCwdContext);
-  const remote = isRemoteCopyKey(cwd);
+  const execution = useSessionExecution();
+  const remote = isRemoteCopyKey(cwd) || Boolean(execution);
   const [home, setHome] = useState<string | null>(null);
   useEffect(() => {
     if (remote) return;

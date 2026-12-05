@@ -1,6 +1,7 @@
 import { convertFileSrc, invokeCommand } from "@/platform/native/invoke";
 import {
   invokeRuntime,
+  invokeSessionContent,
   RuntimeCapabilityUnavailableError,
   RemoteRuntimeActionError,
 } from "@/platform/runtime/client";
@@ -16,7 +17,47 @@ export interface ContentSourceHandle {
   contentProjectPath: string;
   sourceSpacePath?: string;
   sourcePath?: string;
+  sessionSource?: boolean;
 }
+export type SessionFileSelector =
+  | { kind: "user_link"; uri: string }
+  | { kind: "tool_location"; path: string }
+  | { kind: "media"; path: string; segmentId: string }
+  | { kind: "text"; literal: string; syntax: "link" | "image" | "inline_code" };
+
+export type SessionSourceReference =
+  | { kind: "activity"; item: { itemId: string; selector: SessionFileSelector } }
+  | { kind: "custody"; reference: string };
+
+export interface SessionSourceIntent {
+  projectPath: string;
+  session: { agent: string; namespace: "native" | "acp"; sessionId: string };
+  reference: SessionSourceReference;
+  lease?: string;
+  expectedParticipant?: string;
+}
+
+export async function issueSessionContentSource<T>(
+  intent: SessionSourceIntent,
+): Promise<T & ContentSourceHandle & { displayName: string }> {
+  try {
+    const source = await invokeSessionContent<T & ContentSourceHandle & { displayName: string }>({
+      type: "session_content_issue",
+      ...intent,
+    });
+    return { ...source, contentProjectPath: intent.projectPath, sessionSource: true };
+  } catch (error) {
+    const cause = error instanceof RemoteRuntimeActionError ? error.cause : error;
+    const category = typeof cause === "object" && cause !== null && "class" in cause ? cause.class : undefined;
+    if (error instanceof RuntimeCapabilityUnavailableError || category === "invalid_parameters" ||
+      category === "capability_unavailable" || category === "remote_capability_unavailable" ||
+      category === "incompatible_runtime") {
+      throw { kind: "capability_unavailable", message: m.runtime_error_remote_surface_update_host() };
+    }
+    throw sourceError(error);
+  }
+}
+
 export type ContentSourceKind =
   | "document"
   | "image"
@@ -125,6 +166,10 @@ export async function validateContentSource(
   handle: ContentSourceHandle,
 ): Promise<void> {
   try {
+    if (handle.sessionSource) {
+      await invokeSessionContent({ type: "session_content_validate", capabilityToken: handle.capabilityToken });
+      return;
+    }
     await invokeRuntime("content_source_validate", {
       projectPath: handle.contentProjectPath,
       capabilityToken: handle.capabilityToken,
@@ -136,6 +181,7 @@ export async function validateContentSource(
 export function revokeContentSource(
   handle: ContentSourceHandle,
 ): Promise<void> {
+  if (handle.sessionSource) return invokeSessionContent({ type: "session_content_revoke", capabilityToken: handle.capabilityToken });
   return invokeRuntime("content_source_revoke", {
     projectPath: handle.contentProjectPath,
     capabilityToken: handle.capabilityToken,

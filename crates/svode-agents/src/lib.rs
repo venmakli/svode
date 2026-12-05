@@ -21,6 +21,7 @@ mod projection;
 pub mod prompt;
 pub mod registry;
 mod runtime;
+pub mod session_files;
 pub mod status;
 pub mod turns;
 pub mod writer;
@@ -29,5 +30,5 @@ pub use error::{AgentRuntimeError, SettingRefusal};
 pub use runtime::{
     AcpLaunch, AgentCapabilities, AgentCheck, AgentInfo, AgentRuntime, ConnectionId,
     ConnectionLease, ConnectionStatus, ExistingSessionDirectory, LaunchEnvironment, LaunchRefused,
-    LaunchValues, Retention, RuntimeConfig, SessionSubscription, SettingValue,
+    LaunchValues, Retention, RuntimeConfig, SessionFileProof, SessionSubscription, SettingValue,
 };

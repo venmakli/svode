@@ -1,3 +1,4 @@
+import { observedAttachment, requiresSessionSource, useSessionFileOrigin } from "../hooks/use-session-file";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { useState } from "react";
 import {
@@ -55,9 +56,10 @@ export function TurnChangedFiles({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const origin = useSessionFileOrigin(session);
   const states = useChangedFileStates(
-    changes.files.map((file) => file.path),
-    open,
+    changes.files.filter((file) => !requiresSessionSource(origin, file.path)).map((file) => file.path),
+    open && !origin?.remote,
   );
   return (
     <Collapsible open={open} onOpenChange={onOpenChange}>
@@ -99,8 +101,12 @@ function ChangedFileRow({
   const hasDiff = file.lines !== null && file.diffCalls.length > 0;
   // A deleted file without unsaved changes has nothing left to open.
   const removed = state?.exists === false && !state.dirty;
-  const hostFile = isRemoteCopyKey(file.path);
+  const origin = useSessionFileOrigin(session);
+  const observed = origin && requiresSessionSource(origin, file.path) && file.fileObservation ?
+    observedAttachment(origin, file.fileObservation.itemId, { kind: "tool_location", path: file.fileObservation.path }, file.path, file.name) : null;
+  const hostFile = !observed && (origin?.remote || isRemoteCopyKey(file.path));
   const open = () => {
+    if (observed) { openAttachment?.(observed); return; }
     if (!state || removed || hostFile) return;
     if (state.dirty && state.location && openChanges) {
       openChanges({

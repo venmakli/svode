@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act, useContext, useEffect, useState } from "react";
+import type { ChatAttachment } from "@/features/agent-sessions";
 import type { HeldMedia } from "@/features/media/app-shell";
 import type { SpaceInfo } from "@/features/space";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
@@ -38,10 +39,25 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     mp3: ["audio", "audio/mpeg"],
   };
   let token = 0;
+  let sessionMode: "ready" | "old" | "pending" = "ready";
+  let completeIssue: ((value: unknown) => void) | undefined;
+  const sessionDescriptor = () => ({
+    capabilityToken: `session-token-${++token}`, displayName: "Actual.png",
+    family: "image", mimeType: "image/png", format: "png", generation: "g1", sizeBytes: 2048,
+    height: 48, width: 64, inlinePreview: true, intrinsicOversized: false,
+    requiresRangeRequests: false, animated: false,
+  });
+
   mockNativeIpc(
     (command, raw) => {
       const args = (raw ?? {}) as Record<string, unknown>;
       calls.push({ command, args });
+      if (command === "session_content_issue") {
+        if (sessionMode === "old") throw {class:"capability_unavailable"};
+        if (sessionMode === "pending") return new Promise(resolve => {completeIssue=resolve;});
+        return sessionDescriptor();
+      }
+      if (command === "session_content_validate" || command === "session_content_revoke") return null;
       if (command === "media_create_local_source") {
         const format = String(args.path).split(".").at(-1)!;
         const [family, mimeType] = FAMILY[format]!;
@@ -94,7 +110,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     await import("@/components/ui/sheet");
   const { ChatAttachmentOpenerContext, ChatHeldMediaOpenerContext } =
     await import("@/features/agent-sessions");
-  const { registerRootSpace } = await import("@/features/space");
+  const { getRootOpeningEpoch, registerRootSpace } = await import("@/features/space");
   const { usePeekStackEntry } =
     await import("@/shared/hooks/use-peek-stack-entry");
   const { closeTopPeek } = await import("@/shared/lib/peek-stack");
@@ -137,7 +153,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
   const identity = () =>
     mediaPeek()?.querySelector("[data-peek-identity]")?.textContent;
 
-  let open: ((attachment: { path: string; name: string }) => void) | null =
+  let open: ((attachment: ChatAttachment) => void) | null =
     null;
   let openHeld: ((media: HeldMedia) => void) | null = null;
   function Opener() {
@@ -446,6 +462,45 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     expect(mediaPeek()).toBe(undefined);
     expect(Boolean(doc.querySelector("[data-session-peek]"))).toBe(true);
     expect(log).toEqual(["load", "release"]);
+    await dom.render(null);
+  });
+
+  test("qualified session media use the admitted viewer and revoke; old peers and late replies do not fall back", async () => {
+    await dom.render(<TooltipProvider><ChatAttachmentPeekProvider><SessionPeek/></ChatAttachmentPeekProvider></TooltipProvider>);
+    await settle();
+    const b='svode-remote:["machine-b","project-b"]';
+    const intent: ChatAttachment = {
+      path:"/collision/photo.png",name:"Label.png",source:"session",openingEpoch:getRootOpeningEpoch(),
+      sessionFile:{projectPath:b,session:{agent:"codex",namespace:"acp",sessionId:"session-b"},lease:"lease-b",expectedParticipant:"participant-b",
+        reference:{kind:"activity",item:{itemId:"message-b",selector:{kind:"text",syntax:"link",literal:"/collision/photo.png"}}}},
+    };
+    calls.length=0;
+    await act(async()=>open!(intent)); await settle();
+    expect(identity()).toBe("Actual.png");
+    expect(commands("session_content_issue")).toEqual([{ ...intent.sessionFile! }]);
+    expect(commands("media_create_local_source")).toEqual([]);
+    expect(commands("media_local_list_external_apps")).toEqual([]);
+    expect(commands("plugin:shell|open")).toEqual([]);
+    const image=mediaPeek()!.querySelector("img");
+    expect(image?.getAttribute("src")).toContain("svode-content://localhost/session-token-");
+    expect(mediaPeek()!.querySelector("[data-changes-trigger]")).toBeNull();
+    const issued=`session-token-${token}`;
+    await click(mediaPeek()!.querySelector<HTMLElement>(`[aria-label="${m.peek_close()}"]`)!);
+    expect(commands("session_content_revoke")).toEqual([{capabilityToken:issued}]);
+    sessionMode="old";
+    await act(async()=>open!(intent)); await settle();
+    expect(doc.body.textContent).toContain(m.runtime_error_remote_surface_update_host());
+    expect(commands("media_create_local_source")).toEqual([]);
+    await act(async()=>closeTopPeek()); await settle();
+    sessionMode="pending";
+    await act(async()=>open!(intent)); await settle();
+    expect(completeIssue).toBeDefined();
+    await act(async()=>closeTopPeek()); await settle();
+    const late=sessionDescriptor();
+    await act(async()=>completeIssue!(late)); await settle();
+    expect(commands("session_content_revoke").at(-1)).toEqual({capabilityToken:late.capabilityToken});
+    expect(mediaPeek()).toBeUndefined();
+    sessionMode="ready";
     await dom.render(null);
   });
 
