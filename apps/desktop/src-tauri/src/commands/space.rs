@@ -25,7 +25,7 @@ use svode_core::project::scaffold;
 use svode_core::system_path;
 use svode_runtime::project_provisioning::{
     self, ProjectProvisioningOperations, import_existing_submodules_if_possible,
-    listed_project_info, read_registered_config, root_project_info,
+    read_registered_config, root_project_info,
 };
 use svode_runtime::projects::{
     EnterProjectResult, LocalPath, ProjectOperations, ProjectWindowRequest, SpaceInfo,
@@ -374,19 +374,10 @@ impl ProjectOperations for LocalRuntime<'_> {
         let host = self.host.clone();
         let app = self.app.clone();
         blocking(move || {
-            let reg = host.projects()?;
-            let mut projects: Vec<_> = reg.spaces.iter().map(listed_project_info).collect();
-            match app
+            let projects = svode_runtime::project_catalogue::list(&host)?;
+            Ok(app
                 .state::<crate::ssh::catalog::MachineCatalog>()
-                .snapshots()
-            {
-                Ok(remote) => projects.extend(remote),
-                Err(error) => tracing::warn!(
-                    "failed to read the saved machine projects: {}",
-                    error.message
-                ),
-            }
-            Ok(projects)
+                .with_saved_projects(projects))
         })
         .await
     }
@@ -939,10 +930,12 @@ mod tests {
             ..RegistryEntry::new(id, &path.to_string_lossy())
         };
 
-        let ready = listed_project_info(&entry("ready", &ready));
-        let broken = listed_project_info(&entry("broken", &broken));
-        let missing = listed_project_info(&entry("missing", &temp.path().join("gone")));
-        let unreadable = listed_project_info(&entry("unreadable", &unreadable_path));
+        let ready = project_provisioning::listed_project_info(&entry("ready", &ready));
+        let broken = project_provisioning::listed_project_info(&entry("broken", &broken));
+        let missing =
+            project_provisioning::listed_project_info(&entry("missing", &temp.path().join("gone")));
+        let unreadable =
+            project_provisioning::listed_project_info(&entry("unreadable", &unreadable_path));
 
         assert_eq!(
             (ready.name.as_str(), ready.status),

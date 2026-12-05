@@ -384,10 +384,9 @@ impl Signal {
             Self::WebSource { .. } => Capability::ContentSource,
             Self::AppProcess { .. } => Capability::AppProcess,
             Self::Routine { .. } => Capability::RoutineDefinitions,
+            Self::Project(ProjectSignal::RegistryChanged(_)) => Capability::ProjectCatalogue,
             Self::Project(
-                ProjectSignal::RegistryChanged(_)
-                | ProjectSignal::SavedCopyRemoved { .. }
-                | ProjectSignal::MachineUnbound { .. },
+                ProjectSignal::SavedCopyRemoved { .. } | ProjectSignal::MachineUnbound { .. },
             ) => Capability::Projects,
             Self::Project(_) => Capability::ProjectDetails,
             Self::DeviceAgents(_) => Capability::DeviceAgents,

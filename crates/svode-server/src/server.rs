@@ -450,6 +450,26 @@ async fn serve(
         return service::refuse_disabled_handoff(restart.is_some());
     }
     placement.follow_agents();
+    // A single short observation of the installation catalogue, not a
+    // project watcher. External CLI writes and committed registry changes
+    // both invalidate the same Home snapshot.
+    let _registry_watcher = {
+        let signals = placement.signals().clone();
+        match svode_runtime::project_catalogue::follow_registry(
+            runtime.config_dir().to_owned(),
+            move || {
+                signals.publish(&svode_runtime::signals::Signal::Project(
+                    svode_runtime::signals::ProjectSignal::RegistryChanged(()),
+                ))
+            },
+        ) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                tracing::warn!(%error, "could not follow the host project catalogue");
+                None
+            }
+        }
+    };
     if let Some(handoff) = restart.as_ref() {
         handoff.finish()?;
         *restart = None;
@@ -533,7 +553,7 @@ async fn serve(
                                         let access = access.clone();
                                         async move { access.select(selection).await }
                                     }),
-                                None => registry,
+                                None => registry.with_project_catalogue(runtime.clone()),
                             }
                         },
                         BUILD,

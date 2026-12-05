@@ -544,6 +544,35 @@ pub(crate) async fn runtime_request(
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
+            // The prepared client-only Home reads the server catalogue. The
+            // production constructor is unchanged until the atomic cutover.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if operation == "list_projects" && app.state::<remote::RemoteRoutes>().is_client_only()
+            {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RuntimeError::InvalidParameters {
+                        message: "list_projects takes no parameters".into(),
+                    });
+                }
+                let projects = app
+                    .state::<remote::RemoteRoutes>()
+                    .refresh_local_catalogue()
+                    .await?;
+                let handle = app.clone();
+                let projects = crate::commands::blocking(move || {
+                    Ok(handle
+                        .state::<crate::ssh::catalog::MachineCatalog>()
+                        .with_saved_projects(projects))
+                })
+                .await?;
+                return Ok(Response::new(InvokeResponseBody::Json(
+                    serde_json::to_string(&projects).map_err(|error| {
+                        RuntimeError::ResponseEncoding {
+                            message: error.to_string(),
+                        }
+                    })?,
+                )));
+            }
             // Only the typed device request may stage native bytes and
             // admit a keyed import. The R2 prepare/publish/cancel vocabulary
             // is internal to that adapter, not a second renderer wire.

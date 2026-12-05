@@ -1,6 +1,8 @@
 //! Prepared Client Only composition. No local host, registry or project owner
 //! is created in the client; the production default changes only in 7.6.
 
+mod catalogue;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

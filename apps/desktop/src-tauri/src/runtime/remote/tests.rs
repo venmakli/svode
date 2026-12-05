@@ -1,4 +1,5 @@
 mod admission;
+mod catalogue;
 mod copies;
 mod recovery;
 use super::*;

@@ -15,6 +15,8 @@ use crate::{Capability, ChannelCapability, ChannelRegistry, Kind, RuntimeError, 
 
 pub const OPEN_OPERATION: &str = "local_project_open";
 pub const LIST_OPERATION: &str = "list_host_projects";
+/// Full Home projection from one registry snapshot.
+pub const LIST_LOCAL_PROJECTS_OPERATION: &str = "list_projects";
 /// Passive metadata for one registered copy. Unlike selection this never opens or repairs it.
 pub const SNAPSHOT_OPERATION: &str = "read_host_project_snapshot";
 pub const SELECT_OPERATION: &str = "select_host_project";
@@ -74,7 +76,32 @@ where
     }
 }
 
+/// The read-only local Interface intentionally has no ProjectSelection
+/// authority. Existing owner-device channels keep their original capability.
 impl ChannelRegistry {
+    pub fn with_project_catalogue(mut self, runtime: Arc<RuntimeHost>) -> Self {
+        self.push(ChannelCapability {
+            capability: Capability::ProjectCatalogue,
+            select: |name| match name {
+                LIST_LOCAL_PROJECTS_OPERATION | LIST_OPERATION | SNAPSHOT_OPERATION => {
+                    Some((Scope::Host, Kind::Read))
+                }
+                _ => None,
+            },
+            dispatch: Box::new(move |name, invocation| {
+                let runtime = runtime.clone();
+                let operation =
+                    CatalogueOperation::lookup(name).expect("selected catalogue operation");
+                Box::pin(async move {
+                    catalogue_reply(runtime, operation, host_parameters(invocation)?).await
+                })
+            }),
+            authorize_outcome: Box::new(|address| {
+                Box::pin(std::future::ready(admit_host(&address)))
+            }),
+        });
+        self
+    }
     /// Bind only after the channel has authenticated and registered the owner device.
     pub fn with_project_selection<F, T>(mut self, runtime: Arc<RuntimeHost>, open: F) -> Self
     where
@@ -90,44 +117,13 @@ impl ChannelRegistry {
                 _ => None,
             },
             dispatch: Box::new(move |name, invocation| {
-                let list = name == LIST_OPERATION;
-                let snapshot = name == SNAPSHOT_OPERATION;
+                let catalogue = CatalogueOperation::lookup(name);
                 let runtime = runtime.clone();
                 let open = open.clone();
                 Box::pin(async move {
                     let params = host_parameters(invocation)?;
-                    if list {
-                        let _: ListParameters = decode_parameters(params)?;
-                        let records = tokio::task::spawn_blocking(move || {
-                            Ok::<_, AppError>(
-                                runtime
-                                    .projects()?
-                                    .spaces
-                                    .into_iter()
-                                    .map(|record| KnownProject {
-                                        address: runtime.local_project_address(record.id),
-                                        path: record.path,
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                        .await
-                        .map_err(|_| RuntimeError::RuntimeUnavailable)??;
-                        return project_reply(records).await;
-                    }
-                    if snapshot {
-                        let SnapshotParameters { address } = decode_parameters(params)?;
-                        let info = tokio::task::spawn_blocking(move || {
-                            let entry = runtime
-                                .resolve_project(&address)
-                                .map_err(|_| RuntimeError::AddressDenied)?;
-                            Ok::<_, RuntimeError>(crate::project_provisioning::listed_project_info(
-                                &entry,
-                            ))
-                        })
-                        .await
-                        .map_err(|_| RuntimeError::RuntimeUnavailable)??;
-                        return project_reply(info).await;
+                    if let Some(operation) = catalogue {
+                        return catalogue_reply(runtime, operation, params).await;
                     }
                     let selection: ProjectSelection = decode_parameters(params)?;
                     if matches!(&selection, ProjectSelection::Path { path } if !path.is_absolute())
@@ -142,6 +138,72 @@ impl ChannelRegistry {
             }),
         });
         self
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CatalogueOperation {
+    LocalList,
+    Addresses,
+    Snapshot,
+}
+
+impl CatalogueOperation {
+    fn lookup(name: &str) -> Option<Self> {
+        match name {
+            LIST_LOCAL_PROJECTS_OPERATION => Some(Self::LocalList),
+            LIST_OPERATION => Some(Self::Addresses),
+            SNAPSHOT_OPERATION => Some(Self::Snapshot),
+            _ => None,
+        }
+    }
+}
+
+async fn catalogue_reply(
+    runtime: Arc<RuntimeHost>,
+    operation: CatalogueOperation,
+    params: Value,
+) -> Result<ChannelReply, RuntimeError> {
+    match operation {
+        CatalogueOperation::LocalList => {
+            let _: ListParameters = decode_parameters(params)?;
+            let list =
+                tokio::task::spawn_blocking(move || crate::project_catalogue::list(&runtime))
+                    .await
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+            project_reply(list).await
+        }
+        CatalogueOperation::Addresses => {
+            let _: ListParameters = decode_parameters(params)?;
+            let records = tokio::task::spawn_blocking(move || {
+                Ok::<_, AppError>(
+                    runtime
+                        .projects()?
+                        .spaces
+                        .into_iter()
+                        .map(|record| KnownProject {
+                            address: runtime.local_project_address(record.id),
+                            path: record.path,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+            project_reply(records).await
+        }
+        CatalogueOperation::Snapshot => {
+            let SnapshotParameters { address } = decode_parameters(params)?;
+            let info = tokio::task::spawn_blocking(move || {
+                let entry = runtime
+                    .resolve_project(&address)
+                    .map_err(|_| RuntimeError::AddressDenied)?;
+                Ok::<_, RuntimeError>(crate::project_provisioning::listed_project_info(&entry))
+            })
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+            project_reply(info).await
+        }
     }
 }
 

@@ -193,3 +193,27 @@ pub(crate) enum Reply {
     Stream { stream_id: u32, length: Option<u64> },
     Cancelled,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalogue_welcome_keeps_known_capabilities_and_skips_unknown_names() {
+        let id = Uuid::new_v4();
+        let hello: ServerHello = serde_json::from_value(serde_json::json!({
+            "generation": 1,
+            "machine": { "id": id, "name": "fixture" },
+            "instanceId": id,
+            "build": "test",
+            "capabilities": ["pages", "future_capability", "project_catalogue"],
+            "projection": "interface",
+            "caller": {"participantId": id, "deviceId": id}
+        }))
+        .unwrap();
+        assert_eq!(
+            hello.capabilities,
+            [Capability::Pages, Capability::ProjectCatalogue]
+        );
+    }
+}

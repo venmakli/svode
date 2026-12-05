@@ -555,6 +555,332 @@ async fn local_control_exact_project_open_refuses_missing_alias_conflict_and_unk
     }).await.expect("bounded local project admission failure/recovery fixture");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn local_catalogue_lists_and_peeks_registered_projects_without_opening_them() {
+    timeout(Duration::from_secs(35), async {
+        use svode_runtime::project_open::{
+            LIST_LOCAL_PROJECTS_OPERATION, LIST_OPERATION, SELECT_OPERATION, SNAPSHOT_OPERATION,
+        };
+
+        let fixture = tempfile::Builder::new()
+            .prefix("sv-cat-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let installation = Installation::isolated_in(fixture.path());
+        let root = fixture.path().join("projects");
+        let ready = root.join("first");
+        let distinct = root.join("second");
+        let alias = root.join("alias");
+        let missing = root.join("missing");
+        let broken = root.join("broken");
+        let unreadable = root.join("unreadable");
+        make_project(&ready, "Same name", None);
+        make_project(&distinct, "Same name", None);
+        std::os::unix::fs::symlink(&ready, &alias).unwrap();
+        fs::create_dir_all(&broken).unwrap();
+        fs::create_dir_all(unreadable.join(".svode")).unwrap();
+        fs::write(unreadable.join(".svode/config.json"), "{").unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let addresses = [
+            (&ready, "first"),
+            (&distinct, "second"),
+            (&alias, "alias"),
+            (&missing, "missing"),
+            (&broken, "broken"),
+            (&unreadable, "unreadable"),
+        ]
+        .map(|(path, id)| register(&installation, path, id, &host));
+        registry::touch_last_opened(installation.config(), "first").unwrap();
+        let registry_file = registry::file(installation.config());
+        let before = fs::read(&registry_file).unwrap();
+
+        let (mut server, first) = start_empty_demand(&installation).await;
+        let control = LocalControl::new(installation.config(), "catalogue-test");
+        let second = control.join_only().await.unwrap().unwrap();
+        assert_eq!(first.hello().instance_id, second.hello().instance_id);
+        for client in [&first, &second] {
+            assert!(
+                client
+                    .hello()
+                    .capabilities
+                    .contains(&Capability::ProjectCatalogue)
+            );
+            assert!(
+                !client
+                    .hello()
+                    .capabilities
+                    .contains(&Capability::ProjectSelection)
+            );
+            assert!(
+                !client
+                    .hello()
+                    .capabilities
+                    .contains(&Capability::ProjectProvisioning)
+            );
+            assert!(
+                !client
+                    .hello()
+                    .capabilities
+                    .contains(&Capability::ProjectRemoval)
+            );
+            client
+                .set_signal_interest(RequestAddress::Host, Capability::ProjectCatalogue, true)
+                .await
+                .unwrap();
+        }
+        let list = call(
+            &first,
+            RequestAddress::Host,
+            LIST_LOCAL_PROJECTS_OPERATION,
+            json!({}),
+        )
+        .await;
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 6);
+        for address in &addresses {
+            let row = list
+                .iter()
+                .find(|row| row["id"] == address.project_id)
+                .unwrap();
+            assert_eq!(
+                call(
+                    &second,
+                    RequestAddress::Host,
+                    SNAPSHOT_OPERATION,
+                    json!({"address":address})
+                )
+                .await,
+                *row,
+            );
+            assert!(row["machineName"].is_null());
+            assert!(row["machineAddress"].is_null());
+        }
+        let row = |id| list.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row("first")["name"], row("second")["name"]);
+        assert_ne!(row("first")["path"], row("second")["path"]);
+        assert_ne!(row("alias")["path"], row("first")["path"]);
+        assert!(row("first")["lastOpened"].is_string());
+        assert!(row("alias")["lastOpened"].is_null());
+        assert_eq!(row("missing")["status"], "missing");
+        assert_eq!(row("broken")["status"], "broken");
+        assert_eq!(row("unreadable")["status"], "ready");
+        assert_eq!(
+            row("unreadable")["configUnreadable"],
+            json!({"kind":"notJson"})
+        );
+        let records = call(&second, RequestAddress::Host, LIST_OPERATION, json!({})).await;
+        for (record, address) in records.as_array().unwrap().iter().zip(&addresses) {
+            assert_eq!(record["address"], json!(address));
+            assert_eq!(record["path"], row(address.project_id.as_str())["path"]);
+        }
+
+        let foreign = ProjectAddress {
+            machine_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+            project_id: "first".into(),
+        };
+        let unknown = host.local_project_address("not-registered".into());
+        for address in [foreign, unknown] {
+            assert!(matches!(
+                first
+                    .call(
+                        RequestAddress::Host,
+                        SNAPSHOT_OPERATION,
+                        object(json!({"address":address}))
+                    )
+                    .await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+        }
+        assert!(matches!(
+            first
+                .call(
+                    RequestAddress::Host,
+                    SNAPSHOT_OPERATION,
+                    object(json!({"address":addresses[0],"path":distinct}))
+                )
+                .await,
+            Err(ChannelError::Operation(
+                RuntimeError::InvalidParameters { .. }
+            ))
+        ));
+        assert!(matches!(
+            first
+                .call_keyed(
+                    RequestAddress::Host,
+                    SELECT_OPERATION,
+                    object(json!({"kind":"registered","address":addresses[0]})),
+                    first.operation_key()
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
+
+        // Paired SSH keeps its exact original capability and read semantics,
+        // not the new bare local catalogue or its Home projection.
+        let device = RuntimeHost::open(&fixture.path().join("client")).unwrap();
+        let (paired, _bridge) = open_owner_bridge(
+            &installation,
+            &DeviceIdentity {
+                id: device.identity().owner().device_id,
+                name: "SSH fixture".into(),
+            },
+            Some(&first.hello().machine),
+            SUPPORTED_GENERATIONS,
+        )
+        .await;
+        let paired = paired.unwrap();
+        assert!(
+            paired
+                .hello()
+                .capabilities
+                .contains(&Capability::ProjectSelection)
+        );
+        assert!(
+            !paired
+                .hello()
+                .capabilities
+                .contains(&Capability::ProjectCatalogue)
+        );
+        assert!(matches!(
+            paired
+                .set_signal_interest(RequestAddress::Host, Capability::ProjectCatalogue, true)
+                .await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
+        assert_eq!(
+            call(&paired, RequestAddress::Host, LIST_OPERATION, json!({})).await,
+            records
+        );
+        assert_eq!(
+            call(
+                &paired,
+                RequestAddress::Host,
+                SNAPSHOT_OPERATION,
+                json!({"address":addresses[0]})
+            )
+            .await,
+            *row("first")
+        );
+        assert!(matches!(
+            paired
+                .call(
+                    RequestAddress::Host,
+                    LIST_LOCAL_PROJECTS_OPERATION,
+                    Map::new()
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))
+        ));
+
+        // Registered metadata has no project service lease, watcher interest,
+        // store preparation, or side effect on existing registry/service data.
+        let observer = LocalOwner::embedded(&host).unwrap();
+        for (path, address) in [(&ready, &addresses[0]), (&distinct, &addresses[1])] {
+            assert!(!path.join(".svode/index.db").exists());
+            assert!(!path.join(".svode/routines.db").exists());
+            drop(observer.claim_project(path).unwrap());
+            assert!(matches!(
+                first
+                    .set_signal_interest(space_scope(address, None), Capability::Pages, true)
+                    .await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+        }
+        assert_eq!(fs::read(&registry_file).unwrap(), before);
+        assert!(!installation.config().join(".rt/service.json").exists());
+        assert!(!missing.exists());
+
+        // A write by another registry consumer is observed by both local
+        // channels once, with the existing Home invalidation event and no data.
+        registry::remove(installation.config(), "missing").unwrap();
+        for client in [&first, &second] {
+            assert!(matches!(
+                timeout(Duration::from_secs(5), client.next_signal()).await.unwrap().unwrap(),
+                SignalNotification::Changed {address: RequestAddress::Host, name, evidence}
+                    if name == "projects:changed" && evidence.is_null()
+            ));
+            assert!(matches!(
+                client
+                    .call(
+                        RequestAddress::Host,
+                        SNAPSHOT_OPERATION,
+                        object(json!({"address":addresses[3]}))
+                    )
+                    .await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+        }
+        assert_eq!(
+            call(
+                &first,
+                RequestAddress::Host,
+                LIST_LOCAL_PROJECTS_OPERATION,
+                json!({})
+            )
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+            5
+        );
+        assert!(
+            timeout(Duration::from_millis(700), second.next_signal())
+                .await
+                .is_err()
+        );
+        // An explicit owning operation, unlike a peek, also changes the
+        // registry. It publishes the same host invalidation to other clients.
+        let newly_opened = root.join("new");
+        make_project(&newly_opened, "New", None);
+        let address = open_local_project(&first, &newly_opened).await.unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(5), second.next_signal()).await.unwrap().unwrap(),
+            SignalNotification::Changed { address: RequestAddress::Host, name, evidence}
+                if name == "projects:changed" && evidence.is_null()
+        ));
+        assert_eq!(
+            call(
+                &second,
+                RequestAddress::Host,
+                SNAPSHOT_OPERATION,
+                json!({"address":address})
+            )
+            .await["name"],
+            "New"
+        );
+        assert!(!installation.config().join(".rt/service.json").exists());
+
+        // A duplicate ID is never a selection rule, and unreadable registry
+        // contents retain the existing typed error rather than become empty.
+        registry::mutate(installation.config(), |list| {
+            list.spaces.push(list.spaces[0].clone());
+        })
+        .unwrap();
+        assert!(matches!(
+            first
+                .call(
+                    RequestAddress::Host,
+                    SNAPSHOT_OPERATION,
+                    object(json!({"address":addresses[0]}))
+                )
+                .await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
+        fs::write(&registry_file, "broken catalogue").unwrap();
+        assert!(matches!(
+            first.call(RequestAddress::Host, LIST_LOCAL_PROJECTS_OPERATION, Map::new()).await,
+            Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "serde"
+        ));
+        assert_eq!(
+            fs::read_to_string(&registry_file).unwrap(),
+            "broken catalogue"
+        );
+        server.kill().await.unwrap();
+    })
+    .await
+    .expect("bounded native catalogue fixture");
+}
+
 async fn start_empty_demand(installation: &Installation) -> (Child, ChannelClient) {
     // Use Phase 2's supervised server entrypoint without installing an OS job in CI.
     let launch = local::lock_startup(installation.config()).await.unwrap();
@@ -656,6 +982,7 @@ async fn exercise_owner_devices() {
         Capability::AgentSessions,
         Capability::LocalProjectOpen,
         Capability::Lifecycle,
+        Capability::ProjectCatalogue,
     ];
     assert_eq!(direct.hello().capabilities, local_capabilities);
     assert_eq!(direct.owner_profile_at_handshake(), None);
@@ -880,7 +1207,8 @@ async fn exercise_process() {
             Capability::Terminals,
             Capability::AgentSessions,
             Capability::LocalProjectOpen,
-            Capability::Lifecycle
+            Capability::Lifecycle,
+            Capability::ProjectCatalogue
         ]
     );
 

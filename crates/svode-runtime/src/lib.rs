@@ -29,6 +29,7 @@ pub mod navigation_expansion;
 mod outcomes;
 pub mod pages;
 pub mod personal_view;
+pub mod project_catalogue;
 pub mod project_details;
 pub mod project_open;
 pub mod project_provisioning;
@@ -151,6 +152,7 @@ pub enum Capability {
     Spaces,
     ProjectDetails,
     LocalProjectOpen,
+    ProjectCatalogue,
     ProjectSelection,
     ProjectRemoval,
     ProjectProvisioning,

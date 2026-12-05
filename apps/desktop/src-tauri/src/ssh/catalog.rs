@@ -187,6 +187,19 @@ impl MachineCatalog {
         Ok(self.read()?.machines)
     }
 
+    /// Compose the device's saved remote copies with the supplied local
+    /// host snapshot, without connecting or selecting a remote project.
+    pub(crate) fn with_saved_projects(&self, mut local: Vec<SpaceInfo>) -> Vec<SpaceInfo> {
+        match self.snapshots() {
+            Ok(remote) => local.extend(remote),
+            Err(error) => tracing::warn!(
+                "failed to read the saved machine projects: {}",
+                error.message
+            ),
+        }
+        local
+    }
+
     pub(crate) fn snapshots(&self) -> Result<Vec<SpaceInfo>, SshError> {
         let _guard = self.lock.lock().unwrap();
         let catalog = self.read()?;
