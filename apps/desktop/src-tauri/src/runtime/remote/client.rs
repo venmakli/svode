@@ -287,7 +287,10 @@ impl RemoteProject {
                 .await
                 .map_err(channel_error)?;
         }
-        if !self.is_external() && hello.capabilities.contains(&Capability::Git) {
+        if !self.is_external()
+            && !self.is_prepared_local()
+            && hello.capabilities.contains(&Capability::Git)
+        {
             client
                 .set_signal_interest(RequestAddress::Host, Capability::Git, true)
                 .await

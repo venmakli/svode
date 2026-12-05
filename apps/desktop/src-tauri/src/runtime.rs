@@ -656,6 +656,20 @@ pub(crate) async fn runtime_request(
             {
                 return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(result) = app
+                .state::<remote::RemoteRoutes>()
+                .try_prepared_host_git(
+                    window_label,
+                    &operation,
+                    &params,
+                    copy_session,
+                    app.package_info(),
+                )
+                .await?
+            {
+                return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
+            }
             let navigation = if operation.starts_with("navigation_") {
                 remote::linked_sessions::validate_navigation(app, window_label, &operation, &params)
                     .await?

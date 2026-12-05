@@ -477,6 +477,7 @@ impl RemoteProject {
         if name == "git-identity:global-changed"
             && address == RequestAddress::Host
             && !self.is_external()
+            && !self.is_prepared_local()
         {
             return Some(json!({"name":name,"payload":null}));
         }

@@ -2,6 +2,7 @@ mod admission;
 mod catalogue;
 mod copies;
 mod data;
+mod git;
 mod recovery;
 mod storage;
 use super::*;

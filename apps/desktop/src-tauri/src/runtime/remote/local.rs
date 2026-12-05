@@ -2,6 +2,7 @@
 //! is created in the client; the production default changes only in 7.6.
 
 mod catalogue;
+mod git;
 pub(super) mod home;
 mod provisioning;
 mod variables;

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, json};
 use svode_runtime::channel::{RequestAddress, SignalNotification};
+use svode_runtime::git::GitSignal;
 use svode_runtime::lifecycle::local_automation::SET_LOCAL_AUTOMATION_HOLD;
 use svode_runtime::signals::{ProjectSignal, Signal, VariablesChange};
 use svode_runtime::{Capability, RuntimeError};
@@ -102,6 +103,15 @@ impl RemoteRoutes {
                 .map_err(channel_error)?;
         }
 
+        // The global Git config also belongs to the installation, even
+        // when Home is open instead of a project window.
+        if host.channel.hello().capabilities.contains(&Capability::Git) {
+            host.channel
+                .set_signal_interest(RequestAddress::Host, Capability::Git, true)
+                .await
+                .map_err(channel_error)?;
+        }
+
         let deliverable = Arc::new(Mutex::new(true));
         let relay = tokio::spawn({
             let host = host.clone();
@@ -115,9 +125,11 @@ impl RemoteRoutes {
                 };
                 let catalogue = || publish(Signal::Project(ProjectSignal::RegistryChanged(())));
                 let variables = || publish(Signal::variables(VariablesChange::Unspecified(())));
+                let git_identity = || publish(Signal::Git(GitSignal::GlobalIdentityChanged(())));
                 let invalidate = || {
                     catalogue();
                     variables();
+                    git_identity();
                 };
                 invalidate();
                 loop {
@@ -133,6 +145,13 @@ impl RemoteRoutes {
                             evidence,
                         }) if name == "app-settings:variables-changed" && evidence.is_null() => {
                             variables()
+                        }
+                        Ok(SignalNotification::Changed {
+                            address: RequestAddress::Host,
+                            name,
+                            evidence,
+                        }) if name == "git-identity:global-changed" && evidence.is_null() => {
+                            git_identity()
                         }
                         Ok(SignalNotification::Refresh) => invalidate(),
                         Ok(_) => {}
