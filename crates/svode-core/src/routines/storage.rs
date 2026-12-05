@@ -178,6 +178,29 @@ const RUN_ADMISSION_INDEXES: [&str; 2] = [
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE admission_json IS NOT NULL AND terminal_status IS NULL",
 ];
 
+// The automatic admission journal is local operational evidence, not a
+// new coordination ref or another definition/queue store. A remote intent
+// has a saved request before CAS; only a conclusive winner can turn it into
+// a run. Resolved keys are retained for at-most-one even after lease expiry.
+const AUTOMATIC_ADMISSION_DDL: [&str; 2] = [
+    r#"CREATE TABLE IF NOT EXISTS routine_automatic_admissions (
+        run_key TEXT PRIMARY KEY,
+        owner_path TEXT NOT NULL,
+        routine_id TEXT NOT NULL,
+        attempt_json TEXT,
+        intent_json TEXT,
+        routine_run_id TEXT UNIQUE,
+        event_queue_key TEXT,
+        phase TEXT NOT NULL CHECK(phase IN ('prepared', 'intent', 'admitted', 'action_permitted', 'lost')),
+        CHECK(
+            (phase IN ('prepared', 'intent') AND attempt_json IS NOT NULL AND intent_json IS NOT NULL AND routine_run_id IS NULL)
+            OR (phase IN ('admitted', 'action_permitted') AND intent_json IS NULL AND routine_run_id IS NOT NULL)
+            OR (phase = 'lost' AND attempt_json IS NOT NULL AND intent_json IS NULL AND routine_run_id IS NULL)
+        )
+    )"#,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_automatic_intent ON routine_automatic_admissions(owner_path, routine_id) WHERE phase IN ('prepared', 'intent')",
+];
+
 async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     // Serialise additive migration across independent processes.
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -194,7 +217,10 @@ async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
             .await?;
         }
     }
-    for statement in RUN_ADMISSION_INDEXES {
+    for statement in RUN_ADMISSION_INDEXES
+        .into_iter()
+        .chain(AUTOMATIC_ADMISSION_DDL)
+    {
         sqlx::query(statement).execute(&mut *transaction).await?;
     }
     transaction.commit().await?;
@@ -203,7 +229,7 @@ async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
 
 pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
     match schema_status(pool).await? {
-        SchemaStatus::Current => return Ok(()),
+        SchemaStatus::Current => return add_run_columns(pool).await,
         SchemaStatus::Uninitialized => {}
         SchemaStatus::Unsupported(found) => {
             return Err(RoutineStoreError::General(format!(
@@ -314,7 +340,10 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
     for statement in ddl {
         sqlx::query(statement).execute(pool).await?;
     }
-    for statement in RUN_ADMISSION_INDEXES {
+    for statement in RUN_ADMISSION_INDEXES
+        .into_iter()
+        .chain(AUTOMATIC_ADMISSION_DDL)
+    {
         sqlx::query(statement).execute(pool).await?;
     }
     sqlx::query("INSERT INTO schema_version (version) VALUES (?)")

@@ -96,7 +96,7 @@ pub async fn read_owner_rows_json(
     .await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct RoutineScheduleState {
     pub definition_fingerprint: String,
     pub checkpoint_at: String,
@@ -158,12 +158,20 @@ pub async fn activate_event(
     queue_key: &str,
     execution_run_id: &str,
 ) -> Result<bool, sqlx::Error> {
+    activate_event_on(&mut *pool.acquire().await?, queue_key, execution_run_id).await
+}
+
+pub(super) async fn activate_event_on(
+    connection: &mut SqliteConnection,
+    queue_key: &str,
+    execution_run_id: &str,
+) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE routine_event_queue SET state = 'active', payload_json = json_set(payload_json, '$.executionRunId', ?) WHERE queue_key = ? AND state = 'pending'",
     )
     .bind(execution_run_id)
     .bind(queue_key)
-    .execute(pool)
+    .execute(connection)
     .await?;
     Ok(result.rows_affected() == 1)
 }
@@ -173,11 +181,19 @@ pub async fn finish_event(
     queue_key: &str,
     state: &str,
 ) -> Result<(), sqlx::Error> {
+    finish_event_on(&mut *pool.acquire().await?, queue_key, state).await
+}
+
+pub(super) async fn finish_event_on(
+    connection: &mut SqliteConnection,
+    queue_key: &str,
+    state: &str,
+) -> Result<(), sqlx::Error> {
     debug_assert!(matches!(state, "completed" | "failed" | "pending"));
     sqlx::query("UPDATE routine_event_queue SET state = ? WHERE queue_key = ?")
         .bind(state)
         .bind(queue_key)
-        .execute(pool)
+        .execute(connection)
         .await?;
     Ok(())
 }
@@ -187,12 +203,20 @@ pub async fn schedule_state(
     owner_path: &str,
     routine_id: &str,
 ) -> Result<Option<RoutineScheduleState>, sqlx::Error> {
+    schedule_state_on(&mut *pool.acquire().await?, owner_path, routine_id).await
+}
+
+pub(super) async fn schedule_state_on(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<Option<RoutineScheduleState>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT definition_fingerprint, checkpoint_at, next_run_at FROM routine_schedule_state WHERE owner_path = ? AND routine_id = ?",
     )
     .bind(owner_path)
     .bind(routine_id)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?;
     row.map(|row| {
         Ok(RoutineScheduleState {
@@ -206,6 +230,25 @@ pub async fn schedule_state(
 
 pub async fn write_schedule_state(
     pool: &SqlitePool,
+    owner_path: &str,
+    routine_id: &str,
+    definition_fingerprint: &str,
+    checkpoint_at: &str,
+    next_run_at: &str,
+) -> Result<(), sqlx::Error> {
+    write_schedule_state_on(
+        &mut *pool.acquire().await?,
+        owner_path,
+        routine_id,
+        definition_fingerprint,
+        checkpoint_at,
+        next_run_at,
+    )
+    .await
+}
+
+pub(super) async fn write_schedule_state_on(
+    connection: &mut SqliteConnection,
     owner_path: &str,
     routine_id: &str,
     definition_fingerprint: &str,
@@ -228,13 +271,30 @@ pub async fn write_schedule_state(
     .bind(definition_fingerprint)
     .bind(checkpoint_at)
     .bind(next_run_at)
-    .execute(pool)
+    .execute(connection)
     .await?;
     Ok(())
 }
 
 pub async fn claim_local_run(
     pool: &SqlitePool,
+    run_key: &str,
+    routine_id: &str,
+    leased_at: &str,
+    expires_at: &str,
+) -> Result<bool, sqlx::Error> {
+    claim_local_run_on(
+        &mut *pool.acquire().await?,
+        run_key,
+        routine_id,
+        leased_at,
+        expires_at,
+    )
+    .await
+}
+
+pub(super) async fn claim_local_run_on(
+    connection: &mut SqliteConnection,
     run_key: &str,
     routine_id: &str,
     leased_at: &str,
@@ -247,13 +307,34 @@ pub async fn claim_local_run(
     .bind(routine_id)
     .bind(leased_at)
     .bind(expires_at)
-    .execute(pool)
+    .execute(connection)
     .await?;
     Ok(result.rows_affected() == 1)
 }
 
 pub async fn record_remote_claim(
     pool: &SqlitePool,
+    owner_path: &str,
+    routine_id: &str,
+    run_key: &str,
+    definition_fingerprint: &str,
+    claimed_by: &str,
+    claimed_at: &str,
+) -> Result<(), sqlx::Error> {
+    record_remote_claim_on(
+        &mut *pool.acquire().await?,
+        owner_path,
+        routine_id,
+        run_key,
+        definition_fingerprint,
+        claimed_by,
+        claimed_at,
+    )
+    .await
+}
+
+pub(super) async fn record_remote_claim_on(
+    connection: &mut SqliteConnection,
     owner_path: &str,
     routine_id: &str,
     run_key: &str,
@@ -274,7 +355,7 @@ pub async fn record_remote_claim(
     .bind(definition_fingerprint)
     .bind(claimed_by)
     .bind(claimed_at)
-    .execute(pool)
+    .execute(connection)
     .await?;
     Ok(())
 }
@@ -405,7 +486,7 @@ pub enum RoutineRunAdmitResult {
     KeyMismatch,
 }
 
-fn timestamp(time: DateTime<Utc>) -> String {
+pub(super) fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
@@ -413,7 +494,7 @@ fn encode_json(value: &impl serde::Serialize) -> Result<String, RoutineStoreErro
     serde_json::to_string(value).map_err(|error| RoutineStoreError::General(error.to_string()))
 }
 
-fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), RoutineStoreError> {
+pub(super) fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), RoutineStoreError> {
     let metadata = run.admission;
     let valid_owner = !metadata.owner.space_id.is_empty()
         && !metadata.owner.owner_path.is_empty()
@@ -526,15 +607,15 @@ pub async fn admit_run_in_transaction(
     }
     validate_admission(&run)?;
 
-    let previous = sqlx::query(&format!(
-        "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? AND admission_json IS NOT NULL AND terminal_status IS NULL"
-    ))
-    .bind(owner_path)
-    .bind(run.routine_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
+    if super::automatic_admission::has_pending_intent(transaction, owner_path, run.routine_id)
+        .await?
+    {
+        return Err(RoutineStoreError::General(
+            "Routine has an unresolved automatic claim intent".into(),
+        ));
+    }
+    let previous = unsettled_run(transaction, owner_path, run.routine_id).await?;
     if let Some(previous) = previous {
-        let previous = routine_run_from_row(previous)?;
         if previous.admission.as_ref().is_none_or(|metadata| {
             metadata.project_id != run.admission.project_id
                 || metadata.owner != run.admission.owner
@@ -590,6 +671,22 @@ pub async fn admit_run_in_transaction(
     Ok(Admitted(admitted))
 }
 
+pub(super) async fn unsettled_run(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<Option<RoutineRunRecord>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT {RUN_PROJECTION} FROM routine_runs WHERE owner_path = ? AND routine_id = ? AND admission_json IS NOT NULL AND terminal_status IS NULL"
+    ))
+    .bind(owner_path)
+    .bind(routine_id)
+    .fetch_optional(connection)
+    .await?
+    .map(routine_run_from_row)
+    .transpose()
+}
+
 /// History access and authority are checked by the host against the exact
 /// copy and owner. Keys deliberately do not include the runtime instance.
 pub async fn read_run_by_key(
@@ -638,7 +735,7 @@ pub async fn read_run_by_id(
     Ok(run_by_id(&mut *pool.acquire().await?, id).await?)
 }
 
-async fn run_by_id(
+pub(super) async fn run_by_id(
     connection: &mut SqliteConnection,
     id: &str,
 ) -> Result<Option<RoutineRunRecord>, sqlx::Error> {
@@ -731,11 +828,27 @@ pub async fn change_admitted_run(
     if metadata.runtime != writer {
         return Ok(WrongOwner);
     }
+    let result = apply_run_change(&mut transaction, &record, observed_at, change).await?;
+    transaction.commit().await?;
+    Ok(result)
+}
+
+pub(super) async fn apply_run_change(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+    observed_at: DateTime<Utc>,
+    change: RoutineRunChange<'_>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
+    let id = &record.routine_run_id;
     if record.terminal_status.is_some() && !matches!(change, RoutineRunChange::LinkSession { .. }) {
         return Ok(Settled);
     }
     let time = timestamp(observed_at);
     if time < record.updated_at && !matches!(change, RoutineRunChange::LinkSession { .. }) {
+        return Ok(InvalidTransition);
+    }
+    if !super::automatic_admission::allows_run_change(connection, record, &change).await? {
         return Ok(InvalidTransition);
     }
     match change {
@@ -746,14 +859,14 @@ pub async fn change_admitted_run(
                 return Ok(InvalidTransition);
             }
             sqlx::query("UPDATE routine_runs SET session_status = ?, updated_at = ? WHERE routine_run_id = ?")
-                .bind(state.as_str()).bind(&time).bind(id).execute(&mut *transaction).await?;
+                .bind(state.as_str()).bind(&time).bind(id).execute(&mut *connection).await?;
         }
         RoutineRunChange::FirstPrompt => {
             if record.launch != RoutineRunLaunch::Acp || record.first_prompt_at.is_some() {
                 return Ok(InvalidTransition);
             }
             sqlx::query("UPDATE routine_runs SET first_prompt_at = ?, updated_at = ? WHERE routine_run_id = ?")
-                .bind(&time).bind(&time).bind(id).execute(&mut *transaction).await?;
+                .bind(&time).bind(&time).bind(id).execute(&mut *connection).await?;
         }
         RoutineRunChange::LinkSession {
             source_session_id,
@@ -769,7 +882,7 @@ pub async fn change_admitted_run(
                 return Ok(InvalidTransition);
             }
             sqlx::query("UPDATE routine_runs SET source_session_id = ?, agent_session_id = ? WHERE routine_run_id = ?")
-                .bind(source_session_id).bind(agent_session_id).bind(id).execute(&mut *transaction).await?;
+                .bind(source_session_id).bind(agent_session_id).bind(id).execute(&mut *connection).await?;
         }
         RoutineRunChange::Settle {
             status,
@@ -810,10 +923,10 @@ pub async fn change_admitted_run(
             .bind(&time)
             .bind(&time)
             .bind(id)
-            .execute(&mut *transaction).await?;
+            .execute(&mut *connection).await?;
+            super::automatic_admission::finish_admitted_event(connection, id, status).await?;
         }
     }
-    transaction.commit().await?;
     Ok(Applied)
 }
 

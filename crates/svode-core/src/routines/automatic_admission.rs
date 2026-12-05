@@ -1,0 +1,913 @@
+//! Durable automatic trigger admission; no scheduler or action execution.
+//!
+//! The operational store, not a lease timeout or a network response, grants
+//! a one-time permission to start an action. A shared claim crosses SQLite
+//! and Git, so an intent is committed before the CAS can be attempted.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqliteConnection, SqlitePool};
+
+use crate::git::access::{RoutineClaimAttempt, RoutineClaimPermit, RoutineClaimProof};
+
+use super::RoutineStoreError;
+use super::dispatch::{event_run_key, scheduled_run_key};
+use super::model::{
+    RoutineDefinition, RoutineExecutionOwner, RoutineExecutionTrigger, RoutineRunAdmission,
+    RoutineRunInitiator, RoutineRunReasonCode, RoutineRunRecord, RoutineRunTerminalStatus,
+    RoutineTrigger,
+};
+use super::operational::{
+    self, NewAdmittedRoutineRun, RoutineRunAdmitResult, RoutineRunChange, RoutineRunChangeResult,
+    RoutineScheduleState,
+};
+
+/// The scheduler's already evaluated coordination transition. This is
+/// compared to the actual operational row under the same transaction as
+/// admission; evaluating cron, authorization and action readiness stays
+/// before this boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AutomaticCoordination {
+    Schedule {
+        expected: RoutineScheduleState,
+        next: RoutineScheduleState,
+    },
+    Event {
+        queue_key: String,
+        event_key: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutomaticAdmission {
+    repository_id: String,
+    run_key: String,
+    coordination: AutomaticCoordination,
+    routine_run_id: String,
+    routine_id: String,
+    definition_fingerprint: String,
+    definition: RoutineDefinition,
+    admission: RoutineRunAdmission,
+    launch_id: Option<String>,
+    accepted_at: String,
+}
+
+fn invalid(message: &str) -> RoutineStoreError {
+    RoutineStoreError::General(message.into())
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, RoutineStoreError> {
+    serde_json::from_str(value).map_err(|error| RoutineStoreError::General(error.to_string()))
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<String, RoutineStoreError> {
+    serde_json::to_string(value).map_err(|error| RoutineStoreError::General(error.to_string()))
+}
+
+fn date(value: &str) -> Result<DateTime<Utc>, RoutineStoreError> {
+    value
+        .parse()
+        .map_err(|_| invalid("invalid automatic admission timestamp"))
+}
+
+impl AutomaticAdmission {
+    pub fn new(
+        repository_id: &str,
+        coordination: AutomaticCoordination,
+        run: NewAdmittedRoutineRun<'_>,
+    ) -> Result<Self, RoutineStoreError> {
+        operational::validate_admission(&run)?;
+        if run.operation_key.is_some()
+            || run.definition.enabled != Some(true)
+            || repository_id.is_empty()
+        {
+            return Err(invalid("invalid automatic admission"));
+        }
+        let run_key = Self::coordination_key(repository_id, &coordination, &run)?;
+        Ok(Self {
+            repository_id: repository_id.into(),
+            run_key,
+            coordination,
+            routine_run_id: run.routine_run_id.into(),
+            routine_id: run.routine_id.into(),
+            definition_fingerprint: run.definition_fingerprint.into(),
+            definition: run.definition.clone(),
+            admission: run.admission.clone(),
+            launch_id: run.launch_id.map(str::to_owned),
+            accepted_at: operational::timestamp(run.accepted_at),
+        })
+    }
+
+    fn coordination_key(
+        repository_id: &str,
+        coordination: &AutomaticCoordination,
+        run: &NewAdmittedRoutineRun<'_>,
+    ) -> Result<String, RoutineStoreError> {
+        match (
+            coordination,
+            &run.admission.trigger,
+            &run.definition.trigger,
+        ) {
+            (
+                AutomaticCoordination::Schedule { expected, next },
+                RoutineExecutionTrigger::Schedule {
+                    nominal_civil_time,
+                    due_at,
+                },
+                RoutineTrigger::Schedule { time_basis, .. },
+            ) if expected.definition_fingerprint == run.definition_fingerprint
+                && next.definition_fingerprint == run.definition_fingerprint
+                && date(&expected.checkpoint_at)? < date(due_at)?
+                && date(due_at)? <= date(&next.checkpoint_at)?
+                && date(&next.checkpoint_at)? < date(&next.next_run_at)? =>
+            {
+                Ok(scheduled_run_key(
+                    repository_id,
+                    run.routine_id,
+                    &time_basis.identity(),
+                    nominal_civil_time,
+                ))
+            }
+            (
+                AutomaticCoordination::Event {
+                    queue_key,
+                    event_key,
+                },
+                RoutineExecutionTrigger::Event { .. },
+                RoutineTrigger::Event { .. },
+            ) if !queue_key.is_empty() && !event_key.is_empty() => {
+                Ok(event_run_key(repository_id, run.routine_id, event_key))
+            }
+            _ => Err(invalid("invalid automatic coordination transition")),
+        }
+    }
+
+    fn run(&self) -> Result<NewAdmittedRoutineRun<'_>, RoutineStoreError> {
+        Ok(NewAdmittedRoutineRun {
+            routine_run_id: &self.routine_run_id,
+            routine_id: &self.routine_id,
+            definition_fingerprint: &self.definition_fingerprint,
+            definition: &self.definition,
+            admission: &self.admission,
+            operation_key: None,
+            launch_id: self.launch_id.as_deref(),
+            accepted_at: date(&self.accepted_at)?,
+        })
+    }
+
+    fn validate(&self) -> Result<(), RoutineStoreError> {
+        if Self::new(&self.repository_id, self.coordination.clone(), self.run()?)? != *self {
+            return Err(invalid("inconsistent automatic claim intent"));
+        }
+        Ok(())
+    }
+
+    pub fn run_key(&self) -> &str {
+        &self.run_key
+    }
+
+    pub fn repository_id(&self) -> &str {
+        &self.repository_id
+    }
+
+    pub fn routine_id(&self) -> &str {
+        &self.routine_id
+    }
+
+    pub fn definition_fingerprint(&self) -> &str {
+        &self.definition_fingerprint
+    }
+
+    fn owner_path(&self) -> &str {
+        &self.admission.owner.owner_path
+    }
+
+    fn queue_key(&self) -> Option<&str> {
+        match &self.coordination {
+            AutomaticCoordination::Schedule { .. } => None,
+            AutomaticCoordination::Event { queue_key, .. } => Some(queue_key),
+        }
+    }
+
+    fn verify_attempt(&self, attempt: &RoutineClaimAttempt) -> Result<(), RoutineStoreError> {
+        if !attempt.valid()
+            || attempt.repository_id() != self.repository_id()
+            || attempt.routine_id() != self.routine_id()
+            || attempt.run_key() != self.run_key()
+            || attempt.definition_hash() != self.definition_fingerprint()
+            || attempt.claimed_at() != date(&self.accepted_at)?.timestamp()
+        {
+            return Err(invalid(
+                "remote claim candidate does not match the automatic admission",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct JournalRow {
+    run_key: String,
+    owner_path: String,
+    routine_id: String,
+    attempt: Option<RoutineClaimAttempt>,
+    intent: Option<AutomaticAdmission>,
+    run_id: Option<String>,
+    event_queue_key: Option<String>,
+    phase: String,
+}
+
+const JOURNAL_PROJECTION: &str = "run_key, owner_path, routine_id, attempt_json, intent_json, routine_run_id, event_queue_key, phase";
+
+fn journal_row(row: sqlx::sqlite::SqliteRow) -> Result<JournalRow, RoutineStoreError> {
+    let row = JournalRow {
+        run_key: row.try_get("run_key")?,
+        owner_path: row.try_get("owner_path")?,
+        routine_id: row.try_get("routine_id")?,
+        attempt: row
+            .try_get::<Option<String>, _>("attempt_json")?
+            .as_deref()
+            .map(decode)
+            .transpose()?,
+        intent: row
+            .try_get::<Option<String>, _>("intent_json")?
+            .as_deref()
+            .map(decode)
+            .transpose()?,
+        run_id: row.try_get("routine_run_id")?,
+        event_queue_key: row.try_get("event_queue_key")?,
+        phase: row.try_get("phase")?,
+    };
+    if let Some(attempt) = &row.attempt
+        && (!attempt.valid()
+            || attempt.run_key() != row.run_key
+            || attempt.routine_id() != row.routine_id)
+    {
+        return Err(invalid("inconsistent automatic claim candidate"));
+    }
+    if let Some(intent) = &row.intent {
+        intent.validate()?;
+        if row.run_key != intent.run_key
+            || row.owner_path != intent.owner_path()
+            || row.routine_id != intent.routine_id
+            || row.event_queue_key.as_deref() != intent.queue_key()
+        {
+            return Err(invalid("inconsistent automatic journal scope"));
+        }
+        intent.verify_attempt(
+            row.attempt
+                .as_ref()
+                .ok_or_else(|| invalid("missing claim candidate"))?,
+        )?;
+    }
+    Ok(row)
+}
+
+impl JournalRow {
+    fn verify_run(&self, record: &RoutineRunRecord) -> Result<(), RoutineStoreError> {
+        let Some(metadata) = &record.admission else {
+            return Err(invalid("automatic admission lacks its run metadata"));
+        };
+        let expected_event = match metadata.trigger {
+            RoutineExecutionTrigger::Schedule { .. } => false,
+            RoutineExecutionTrigger::Event { .. } => true,
+            RoutineExecutionTrigger::Manual => {
+                return Err(invalid("automatic admission has a manual run"));
+            }
+        };
+        if self.run_id.as_deref() != Some(record.routine_run_id.as_str())
+            || self.owner_path != record.owner_path
+            || self.owner_path != metadata.owner.owner_path
+            || self.routine_id != record.routine_id
+            || !matches!(metadata.initiator, RoutineRunInitiator::Automatic { .. })
+            || record.operation_key.is_some()
+            || self.event_queue_key.is_some() != expected_event
+            || !matches!(self.phase.as_str(), "admitted" | "action_permitted")
+            || self
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.definition_hash() != record.definition_fingerprint)
+        {
+            return Err(invalid("inconsistent automatic run scope"));
+        }
+        Ok(())
+    }
+}
+
+async fn journal_by_key(
+    connection: &mut SqliteConnection,
+    run_key: &str,
+) -> Result<Option<JournalRow>, RoutineStoreError> {
+    sqlx::query(&format!(
+        "SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE run_key = ?"
+    ))
+    .bind(run_key)
+    .fetch_optional(connection)
+    .await?
+    .map(journal_row)
+    .transpose()
+}
+
+async fn journal_by_run(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Option<JournalRow>, RoutineStoreError> {
+    sqlx::query(&format!(
+        "SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE routine_run_id = ?"
+    ))
+    .bind(run_id)
+    .fetch_optional(connection)
+    .await?
+    .map(journal_row)
+    .transpose()
+}
+
+pub(super) async fn has_pending_intent(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+) -> Result<bool, RoutineStoreError> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM routine_automatic_admissions WHERE owner_path = ? AND routine_id = ? AND phase IN ('prepared', 'intent'))",
+    ).bind(owner_path).bind(routine_id).fetch_one(connection).await?)
+}
+
+fn verify_scope(row: &JournalRow, request: &AutomaticAdmission) -> Result<(), RoutineStoreError> {
+    if row.owner_path != request.owner_path() || row.routine_id != request.routine_id {
+        return Err(invalid("automatic claim key belongs to a different scope"));
+    }
+    Ok(())
+}
+
+async fn coordination_is_current(
+    connection: &mut SqliteConnection,
+    request: &AutomaticAdmission,
+) -> Result<bool, RoutineStoreError> {
+    match &request.coordination {
+        AutomaticCoordination::Schedule { expected, .. } => Ok(operational::schedule_state_on(
+            connection,
+            request.owner_path(),
+            &request.routine_id,
+        )
+        .await?
+        .as_ref()
+            == Some(expected)),
+        AutomaticCoordination::Event {
+            queue_key,
+            event_key,
+        } => {
+            let RoutineExecutionTrigger::Event { event, entry_path } = &request.admission.trigger
+            else {
+                return Err(invalid("missing event trigger"));
+            };
+            let RoutineTrigger::Event { match_, .. } = &request.definition.trigger else {
+                return Err(invalid("missing event definition"));
+            };
+            let property_key = match_.as_ref().map(|m| m.field.as_str());
+            let payload = sqlx::query_scalar::<_, String>(
+                r#"SELECT payload_json FROM routine_event_queue
+                   WHERE queue_key = ? AND event_key = ? AND owner_path = ? AND routine_id = ?
+                     AND definition_fingerprint = ? AND event_type = ? AND entry_path = ?
+                     AND property_key IS ? AND state = 'pending'
+                     AND NOT EXISTS (
+                        SELECT 1 FROM routine_event_queue active
+                        WHERE active.owner_path = routine_event_queue.owner_path
+                          AND active.routine_id = routine_event_queue.routine_id AND active.state = 'active'
+                     )
+                     AND NOT EXISTS (
+                        SELECT 1 FROM routine_event_queue earlier
+                        WHERE earlier.owner_path = routine_event_queue.owner_path
+                          AND earlier.routine_id = routine_event_queue.routine_id AND earlier.state = 'pending'
+                          AND (earlier.observed_at, earlier.queue_key) < (routine_event_queue.observed_at, routine_event_queue.queue_key)
+                     )"#,
+            ).bind(queue_key).bind(event_key).bind(request.owner_path()).bind(&request.routine_id)
+                .bind(&request.definition_fingerprint).bind(event.as_str()).bind(entry_path).bind(property_key)
+                .fetch_optional(connection).await?;
+            match payload {
+                None => Ok(false),
+                Some(payload) => {
+                    let payload: super::observation::CollectionEventPayload = decode(&payload)?;
+                    Ok(payload.collection_path == request.owner_path()
+                        && payload.item_path == *entry_path
+                        && payload.event_type == event.as_str()
+                        && payload.property_key.as_deref() == property_key
+                        && payload.execution_run_id.is_none())
+                }
+            }
+        }
+    }
+}
+
+/// Only the known claim winner may activate a queue entry. A known consumed
+/// key on another machine (or a legacy local lease) advances coordination
+/// without inventing either a local run or a skip.
+async fn advance_coordination(
+    connection: &mut SqliteConnection,
+    request: &AutomaticAdmission,
+    won: bool,
+) -> Result<(), RoutineStoreError> {
+    match &request.coordination {
+        AutomaticCoordination::Schedule { next, .. } => {
+            operational::write_schedule_state_on(
+                connection,
+                request.owner_path(),
+                &request.routine_id,
+                &next.definition_fingerprint,
+                &next.checkpoint_at,
+                &next.next_run_at,
+            )
+            .await?;
+        }
+        AutomaticCoordination::Event { queue_key, .. } => {
+            if won {
+                if !operational::activate_event_on(connection, queue_key, &request.routine_run_id)
+                    .await?
+                {
+                    return Err(invalid("automatic event is no longer pending"));
+                }
+            } else {
+                operational::finish_event_on(connection, queue_key, "completed").await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn blocked(
+    connection: &mut SqliteConnection,
+    request: &AutomaticAdmission,
+) -> Result<bool, RoutineStoreError> {
+    Ok(
+        has_pending_intent(connection, request.owner_path(), &request.routine_id).await?
+            || operational::unsettled_run(connection, request.owner_path(), &request.routine_id)
+                .await?
+                .is_some(),
+    )
+}
+
+async fn admit(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    request: &AutomaticAdmission,
+) -> Result<RoutineRunRecord, RoutineStoreError> {
+    match operational::admit_run_in_transaction(transaction, request.run()?).await? {
+        RoutineRunAdmitResult::Admitted(record) => Ok(record),
+        _ => Err(invalid("automatic claim could not create its unique run")),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutomaticAdmitResult {
+    /// A record and coordination are durable; another committed transition
+    /// still has to permit the action.
+    Admitted(Box<RoutineRunRecord>),
+    Consumed,
+    Blocked,
+    Stale,
+}
+
+pub async fn admit_local_automatic(
+    pool: &SqlitePool,
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+) -> Result<AutomaticAdmitResult, RoutineStoreError> {
+    request.validate()?;
+    if expires_at < date(&request.accepted_at)? {
+        return Err(invalid("invalid automatic lease expiry"));
+    }
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(row) = journal_by_key(&mut transaction, request.run_key()).await? {
+        verify_scope(&row, request)?;
+        return Ok(if row.intent.is_some() {
+            AutomaticAdmitResult::Blocked
+        } else {
+            AutomaticAdmitResult::Consumed
+        });
+    }
+    if blocked(&mut transaction, request).await? {
+        return Ok(AutomaticAdmitResult::Blocked);
+    }
+    if !coordination_is_current(&mut transaction, request).await? {
+        return Ok(AutomaticAdmitResult::Stale);
+    }
+    let claimed = operational::claim_local_run_on(
+        &mut transaction,
+        request.run_key(),
+        &request.routine_id,
+        &request.accepted_at,
+        &operational::timestamp(expires_at),
+    )
+    .await?;
+    if !claimed {
+        advance_coordination(&mut transaction, request, false).await?;
+        transaction.commit().await?;
+        return Ok(AutomaticAdmitResult::Consumed);
+    }
+    let record = admit(&mut transaction, request).await?;
+    sqlx::query(
+        "INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, routine_run_id, event_queue_key, phase) VALUES (?, ?, ?, ?, ?, 'admitted')",
+    ).bind(request.run_key()).bind(request.owner_path()).bind(&request.routine_id)
+        .bind(&request.routine_run_id).bind(request.queue_key()).execute(&mut *transaction).await?;
+    advance_coordination(&mut transaction, request, true).await?;
+    transaction.commit().await?;
+    Ok(AutomaticAdmitResult::Admitted(Box::new(record)))
+}
+
+#[derive(Debug)]
+pub enum PrepareRemoteResult {
+    Prepared,
+    /// Already prepared/submitted; the caller must not replace its candidate.
+    Pending,
+    Consumed,
+    Blocked,
+    Stale,
+}
+
+pub async fn prepare_remote_automatic(
+    pool: &SqlitePool,
+    request: &AutomaticAdmission,
+    attempt: &RoutineClaimAttempt,
+) -> Result<PrepareRemoteResult, RoutineStoreError> {
+    request.validate()?;
+    request.verify_attempt(attempt)?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(row) = journal_by_key(&mut transaction, request.run_key()).await? {
+        verify_scope(&row, request)?;
+        return Ok(if row.intent.is_some() {
+            PrepareRemoteResult::Pending
+        } else {
+            PrepareRemoteResult::Consumed
+        });
+    }
+    if blocked(&mut transaction, request).await? {
+        return Ok(PrepareRemoteResult::Blocked);
+    }
+    if !coordination_is_current(&mut transaction, request).await? {
+        return Ok(PrepareRemoteResult::Stale);
+    }
+    sqlx::query(
+        "INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, attempt_json, intent_json, event_queue_key, phase) VALUES (?, ?, ?, ?, ?, ?, 'prepared')",
+    ).bind(request.run_key()).bind(request.owner_path()).bind(&request.routine_id)
+        .bind(encode(attempt)?).bind(encode(request)?).bind(request.queue_key()).execute(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(PrepareRemoteResult::Prepared)
+}
+
+#[derive(Debug)]
+pub struct PendingRemoteClaim {
+    pub candidate: RoutineClaimAttempt,
+    pub owner: RoutineExecutionOwner,
+    /// If false, no CAS permission was ever granted. If true, absence in
+    /// remote history cannot establish that the CAS will never arrive.
+    pub may_have_submitted: bool,
+}
+
+pub async fn pending_remote_claims(
+    pool: &SqlitePool,
+) -> Result<Vec<PendingRemoteClaim>, RoutineStoreError> {
+    let rows = sqlx::query(&format!("SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE phase IN ('prepared', 'intent') ORDER BY run_key"))
+        .fetch_all(pool).await?;
+    rows.into_iter()
+        .map(|row| {
+            let row = journal_row(row)?;
+            Ok(PendingRemoteClaim {
+                candidate: row
+                    .attempt
+                    .ok_or_else(|| invalid("missing claim candidate"))?,
+                owner: row
+                    .intent
+                    .ok_or_else(|| invalid("missing claim intent"))?
+                    .admission
+                    .runtime,
+                may_have_submitted: row.phase == "intent",
+            })
+        })
+        .collect()
+}
+
+/// Exactly one caller can receive permission to contact the remote. A
+/// crash after the commit but before the CAS stays ambiguous; the next
+/// owner may observe retained history, never replay the CAS.
+pub async fn permit_remote_cas(
+    pool: &SqlitePool,
+    candidate: &RoutineClaimAttempt,
+    owner: RoutineExecutionOwner,
+) -> Result<Option<RoutineClaimPermit>, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = journal_by_key(&mut transaction, candidate.run_key()).await? else {
+        return Ok(None);
+    };
+    if row.phase != "prepared"
+        || row.attempt.as_ref() != Some(candidate)
+        || row
+            .intent
+            .as_ref()
+            .is_none_or(|request| request.admission.runtime != owner)
+    {
+        return Ok(None);
+    }
+    let request = row.intent.as_ref().unwrap();
+    if !coordination_is_current(&mut transaction, request).await? {
+        return Ok(None);
+    }
+    sqlx::query("UPDATE routine_automatic_admissions SET phase = 'intent' WHERE run_key = ?")
+        .bind(candidate.run_key())
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(Some(RoutineClaimPermit::new(candidate.clone())))
+}
+
+/// Identity whose instance termination has been independently established
+/// by the physical owner. The caller supplies that evidence; this module
+/// cannot infer it from time, a lease, or an unavailable connection.
+#[derive(Debug, Clone, Copy)]
+pub struct EndedRoutineOwner {
+    pub owner: RoutineExecutionOwner,
+}
+
+/// Clear a prepared but never submitted intent only with exact ended-owner
+/// evidence. Neither checkpoint nor queue is advanced, so normal future
+/// eligibility evaluation may consider the still unclaimed trigger.
+pub async fn recover_unsubmitted_claim(
+    pool: &SqlitePool,
+    candidate: &RoutineClaimAttempt,
+    ended: EndedRoutineOwner,
+) -> Result<bool, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = journal_by_key(&mut transaction, candidate.run_key()).await? else {
+        return Ok(false);
+    };
+    if row.phase != "prepared"
+        || row.attempt.as_ref() != Some(candidate)
+        || row
+            .intent
+            .as_ref()
+            .is_none_or(|request| request.admission.runtime != ended.owner)
+    {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM routine_automatic_admissions WHERE run_key = ?")
+        .bind(candidate.run_key())
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RemoteClaimResolver {
+    AdmittingOwner(RoutineExecutionOwner),
+    Recovery(EndedRoutineOwner),
+}
+
+/// Only conclusive Git evidence can resolve a submitted intent. Unknown
+/// or unavailable observations have no transition, no record and no skip.
+/// The record and checkpoint/queue are made durable together once, even
+/// if the exact winning attempt has moved into retained parent history.
+pub async fn resolve_remote_automatic(
+    pool: &SqlitePool,
+    proof: &RoutineClaimProof,
+    resolver: RemoteClaimResolver,
+    observed_at: DateTime<Utc>,
+) -> Result<AutomaticAdmitResult, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let candidate = proof.candidate();
+    let Some(row) = journal_by_key(&mut transaction, candidate.run_key()).await? else {
+        return Err(invalid("claim evidence has no durable intent"));
+    };
+    if row.attempt.as_ref() != Some(candidate) {
+        return Err(invalid("claim evidence belongs to a different attempt"));
+    }
+    if row.phase == "prepared" {
+        return Err(invalid("claim evidence precedes CAS permission"));
+    }
+    if row.phase != "intent" {
+        return Ok(AutomaticAdmitResult::Consumed);
+    }
+    let request = row.intent.ok_or_else(|| invalid("missing claim intent"))?;
+    let owner = match resolver {
+        RemoteClaimResolver::AdmittingOwner(owner) => owner,
+        RemoteClaimResolver::Recovery(ended) => ended.owner,
+    };
+    if owner != request.admission.runtime {
+        return Err(invalid("claim resolution belongs to another owner"));
+    }
+    if !coordination_is_current(&mut transaction, &request).await? {
+        // No compatible writer may move this exact pending coordination.
+        // Retain evidence rather than silently overwriting another state.
+        return Err(invalid("pending claim coordination changed"));
+    }
+    let claimed_at = DateTime::from_timestamp(proof.claimed_at(), 0)
+        .ok_or_else(|| invalid("invalid remote claim timestamp"))?;
+    operational::record_remote_claim_on(
+        &mut transaction,
+        request.owner_path(),
+        &request.routine_id,
+        request.run_key(),
+        proof.definition_hash(),
+        proof.claimed_by(),
+        &operational::timestamp(claimed_at),
+    )
+    .await?;
+    let won = proof.won();
+    sqlx::query("UPDATE routine_automatic_admissions SET intent_json = NULL, routine_run_id = ?, phase = ? WHERE run_key = ?")
+        .bind(won.then_some(request.routine_run_id.as_str()))
+        .bind(if won { "admitted" } else { "lost" })
+        .bind(request.run_key()).execute(&mut *transaction).await?;
+    if !won {
+        advance_coordination(&mut transaction, &request, false).await?;
+        transaction.commit().await?;
+        return Ok(AutomaticAdmitResult::Consumed);
+    }
+    let mut record = admit(&mut transaction, &request).await?;
+    advance_coordination(&mut transaction, &request, true).await?;
+    if matches!(resolver, RemoteClaimResolver::Recovery(_)) {
+        settle_before_action(&mut transaction, &record, observed_at).await?;
+        record = operational::run_by_id(&mut transaction, &request.routine_run_id)
+            .await?
+            .ok_or_else(|| invalid("settled automatic run missing"))?;
+    }
+    transaction.commit().await?;
+    Ok(AutomaticAdmitResult::Admitted(Box::new(record)))
+}
+
+/// Mark the last safe boundary before starting either an ACP process/prompt
+/// or a property action. Only a successful committed true return is a fresh
+/// permission; a lost response gives no permission to try again.
+pub async fn permit_automatic_action(
+    pool: &SqlitePool,
+    run_id: &str,
+    owner: RoutineExecutionOwner,
+) -> Result<bool, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = journal_by_run(&mut transaction, run_id).await? else {
+        return Ok(false);
+    };
+    if row.phase != "admitted" {
+        return Ok(false);
+    }
+    let Some(record) = operational::run_by_id(&mut transaction, run_id).await? else {
+        return Err(invalid("automatic admission lacks its run"));
+    };
+    row.verify_run(&record)?;
+    if record.terminal_status.is_some()
+        || record.admission.as_ref().is_none_or(|a| a.runtime != owner)
+    {
+        return Ok(false);
+    }
+    if row.event_queue_key.is_some()
+        && admitted_event_state(&mut transaction, &row, &record.routine_run_id)
+            .await?
+            .as_deref()
+            != Some("active")
+    {
+        return Err(invalid("automatic run lost its admitted event"));
+    }
+    sqlx::query("UPDATE routine_automatic_admissions SET phase = 'action_permitted' WHERE routine_run_id = ?")
+        .bind(run_id).execute(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomaticRecoveryResult {
+    FailedBeforeAction,
+    AlreadySettled,
+    /// A permit was committed, so work might have started. A later recovery
+    /// path must prove its cessation before writing interrupted.
+    RequiresExecutionEvidence,
+    NotOwned,
+}
+
+pub async fn recover_automatic_before_action(
+    pool: &SqlitePool,
+    run_id: &str,
+    ended: EndedRoutineOwner,
+    observed_at: DateTime<Utc>,
+) -> Result<AutomaticRecoveryResult, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = journal_by_run(&mut transaction, run_id).await? else {
+        return Ok(AutomaticRecoveryResult::NotOwned);
+    };
+    let Some(record) = operational::run_by_id(&mut transaction, run_id).await? else {
+        return Err(invalid("automatic admission lacks its run"));
+    };
+    row.verify_run(&record)?;
+    if record
+        .admission
+        .as_ref()
+        .is_none_or(|metadata| metadata.runtime != ended.owner)
+    {
+        return Ok(AutomaticRecoveryResult::NotOwned);
+    }
+    if record.terminal_status.is_some() {
+        return Ok(AutomaticRecoveryResult::AlreadySettled);
+    }
+    if row.phase != "admitted" {
+        return Ok(AutomaticRecoveryResult::RequiresExecutionEvidence);
+    }
+    settle_before_action(&mut transaction, &record, observed_at).await?;
+    transaction.commit().await?;
+    Ok(AutomaticRecoveryResult::FailedBeforeAction)
+}
+
+async fn settle_before_action(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+    observed_at: DateTime<Utc>,
+) -> Result<(), RoutineStoreError> {
+    let result = operational::apply_run_change(
+        connection,
+        record,
+        observed_at,
+        RoutineRunChange::Settle {
+            status: RoutineRunTerminalStatus::Failed,
+            reason: Some(RoutineRunReasonCode::DispatchFailed),
+            detail: Some("execution owner ended before admitting the automatic action"),
+            refusal: None,
+        },
+    )
+    .await?;
+    if result != RoutineRunChangeResult::Applied {
+        return Err(invalid(
+            "automatic failure-before-action settlement refused",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn allows_run_change(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+    change: &RoutineRunChange<'_>,
+) -> Result<bool, RoutineStoreError> {
+    let Some(row) = journal_by_run(connection, &record.routine_run_id).await? else {
+        return Ok(true);
+    };
+    row.verify_run(record)?;
+    if row.phase == "action_permitted" || record.terminal_status.is_some() {
+        return Ok(true);
+    }
+    // No prompt/session/actual outcome can be recorded before action
+    // permission. An admitted refusal and explicit stop are still possible.
+    Ok(matches!(
+        change,
+        RoutineRunChange::Settle {
+            status: RoutineRunTerminalStatus::Failed,
+            reason: Some(
+                RoutineRunReasonCode::LaunchRefused { .. }
+                    | RoutineRunReasonCode::DispatchBlocked { .. }
+                    | RoutineRunReasonCode::DispatchFailed
+            ),
+            ..
+        } | RoutineRunChange::Settle {
+            status: RoutineRunTerminalStatus::Stopped,
+            ..
+        }
+    ))
+}
+
+async fn admitted_event_state(
+    connection: &mut SqliteConnection,
+    row: &JournalRow,
+    id: &str,
+) -> Result<Option<String>, RoutineStoreError> {
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT state FROM routine_event_queue WHERE queue_key = ? AND owner_path = ? AND routine_id = ? AND json_extract(payload_json, '$.executionRunId') = ?",
+    ).bind(row.event_queue_key.as_deref()).bind(&row.owner_path).bind(&row.routine_id).bind(id)
+        .fetch_optional(connection).await?)
+}
+
+pub(super) async fn finish_admitted_event(
+    connection: &mut SqliteConnection,
+    id: &str,
+    status: RoutineRunTerminalStatus,
+) -> Result<(), RoutineStoreError> {
+    let Some(row) = journal_by_run(connection, id).await? else {
+        return Ok(());
+    };
+    let Some(queue_key) = row.event_queue_key.as_ref() else {
+        return Ok(());
+    };
+    let existing = admitted_event_state(connection, &row, id).await?;
+    match existing.as_deref() {
+        Some("active") => {
+            operational::finish_event_on(
+                connection,
+                queue_key,
+                if status == RoutineRunTerminalStatus::Done {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            )
+            .await?
+        }
+        Some("completed" | "failed") => {}
+        _ => return Err(invalid("automatic run lost its admitted event")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "automatic_admission_tests.rs"]
+mod tests;

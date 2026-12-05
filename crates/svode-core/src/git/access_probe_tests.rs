@@ -347,6 +347,7 @@ async fn routine_service_ref_failure_and_uncertain_success_keep_claim_semantics(
                 definition_hash: "definition".into(),
                 claimed_by: "fixture".into(),
                 claimed_at: 1_700_000_000,
+                attempt_id: None,
             },
         )
         .await

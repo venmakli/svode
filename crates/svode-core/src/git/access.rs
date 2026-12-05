@@ -80,12 +80,136 @@ pub enum RoutineClaimResult {
     Unavailable { reason: RepositoryAccessReason },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct RoutineClaimPayload {
     run_key: String,
     definition_hash: String,
     claimed_by: String,
     claimed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<uuid::Uuid>,
+}
+
+/// A candidate for a shared Routine claim. Persist this exact candidate in the
+/// Routine operational store before any CAS. The opaque repository identity
+/// deliberately does not expose the remote URL, and the attempt id is not a
+/// caller credential or a change to the coordination key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutineClaimAttempt {
+    repository_id: String,
+    routine_id: String,
+    payload: RoutineClaimPayload,
+}
+
+impl RoutineClaimAttempt {
+    pub(crate) fn new(
+        repository_id: String,
+        routine_id: String,
+        run_key: String,
+        definition_hash: String,
+        claimed_by: String,
+        claimed_at: i64,
+    ) -> Self {
+        Self {
+            repository_id,
+            routine_id,
+            payload: RoutineClaimPayload {
+                run_key,
+                definition_hash,
+                claimed_by,
+                claimed_at,
+                attempt_id: Some(uuid::Uuid::new_v4()),
+            },
+        }
+    }
+
+    pub fn repository_id(&self) -> &str {
+        &self.repository_id
+    }
+
+    pub fn routine_id(&self) -> &str {
+        &self.routine_id
+    }
+
+    pub fn run_key(&self) -> &str {
+        &self.payload.run_key
+    }
+
+    pub fn definition_hash(&self) -> &str {
+        &self.payload.definition_hash
+    }
+
+    pub fn claimed_at(&self) -> i64 {
+        self.payload.claimed_at
+    }
+
+    pub fn attempt_id(&self) -> Option<uuid::Uuid> {
+        self.payload.attempt_id
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        let safe_value = |value: &str| !value.is_empty() && !value.contains(['\r', '\n', '\0']);
+        self.payload.attempt_id.is_some_and(|id| !id.is_nil())
+            && safe_value(&self.repository_id)
+            && safe_value(&self.routine_id)
+            && safe_value(&self.payload.run_key)
+            && safe_value(&self.payload.definition_hash)
+            && safe_value(&self.payload.claimed_by)
+    }
+}
+
+/// A one-use capability issued only after the local operational store has
+/// committed the transition from prepared to possibly submitted. Recovery
+/// never recreates it (it only observes the candidate's retained history).
+#[derive(Debug)]
+pub struct RoutineClaimPermit {
+    attempt: RoutineClaimAttempt,
+}
+
+impl RoutineClaimPermit {
+    pub(crate) fn new(attempt: RoutineClaimAttempt) -> Self {
+        Self { attempt }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutineClaimObservation {
+    /// A conclusive observation of this key in the exact remote's history.
+    Proven(Box<RoutineClaimProof>),
+    /// Absence at one point in time is not proof that an interrupted CAS
+    /// cannot still become visible. The durable intent must remain pending.
+    Unresolved(RepositoryAccessReason),
+}
+
+/// Constructed only by the CAS/readback owner. Bound to the entire candidate,
+/// so evidence for another attempt (even with the same installation/time)
+/// cannot settle this intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineClaimProof {
+    candidate: RoutineClaimAttempt,
+    winner: RoutineClaimPayload,
+}
+
+impl RoutineClaimProof {
+    pub fn candidate(&self) -> &RoutineClaimAttempt {
+        &self.candidate
+    }
+
+    pub fn won(&self) -> bool {
+        self.candidate.payload == self.winner
+    }
+
+    pub fn claimed_by(&self) -> &str {
+        &self.winner.claimed_by
+    }
+
+    pub fn claimed_at(&self) -> i64 {
+        self.winner.claimed_at
+    }
+
+    pub fn definition_hash(&self) -> &str {
+        &self.winner.definition_hash
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -653,8 +777,150 @@ impl RepositoryAccessState {
             definition_hash: definition_hash.to_string(),
             claimed_by: self.ensure_installation_id(store_path)?,
             claimed_at,
+            attempt_id: None,
         };
         claim_remote_routine(cli, &repository, &remote, routine_id, &payload).await
+    }
+
+    /// Prepare candidate identity without writing the remote. This uses the
+    /// same access and repository identity gate as the existing claim path.
+    pub async fn prepare_routine_claim(
+        &self,
+        cli: &GitCli,
+        repository: &Path,
+        store_path: &Path,
+        snapshot: &RepositoryAccessSnapshot,
+        routine_id: &str,
+        run_key: &str,
+        definition_hash: &str,
+        claimed_at: i64,
+    ) -> Result<Option<RoutineClaimAttempt>, GitError> {
+        if snapshot.status != RepositoryAccessStatus::Writable {
+            return Ok(None);
+        }
+        let Some(repository_id) = self
+            .routine_repository_id(cli, repository, snapshot)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let attempt = RoutineClaimAttempt::new(
+            repository_id,
+            routine_id.to_owned(),
+            run_key.to_owned(),
+            definition_hash.to_owned(),
+            self.ensure_installation_id(store_path)?,
+            claimed_at,
+        );
+        if !attempt.valid() {
+            return Err(GitError::GitCommandFailed(
+                "invalid Routine claim candidate".into(),
+            ));
+        }
+        Ok(Some(attempt))
+    }
+
+    /// Execute a CAS for the candidate already persisted in the local store.
+    /// Re-observing the same winner is not itself permission to dispatch.
+    pub async fn claim_routine_attempt(
+        &self,
+        cli: &GitCli,
+        repository: &Path,
+        store_path: &Path,
+        snapshot: &RepositoryAccessSnapshot,
+        permit: RoutineClaimPermit,
+    ) -> Result<RoutineClaimObservation, GitError> {
+        let attempt = &permit.attempt;
+        let repository = resolve_repository(cli, repository).await?;
+        if !attempt.valid()
+            || snapshot.status != RepositoryAccessStatus::Writable
+            || self
+                .routine_repository_id(cli, &repository, snapshot)
+                .await?
+                .as_deref()
+                != Some(attempt.repository_id())
+            || self.ensure_installation_id(store_path)? != attempt.payload.claimed_by
+        {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        }
+        let RemoteInspection::Remote(remote) = inspect_remote(cli, &repository).await? else {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        };
+        if opaque_id("routine-repo", &remote.fingerprint) != attempt.repository_id {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        }
+        match claim_remote_routine_inner(
+            cli,
+            &repository,
+            &remote,
+            &attempt.routine_id,
+            &attempt.payload,
+        )
+        .await?
+        {
+            RemoteClaimResult::Claimed(winner) | RemoteClaimResult::AlreadyClaimed(winner) => {
+                Ok(observe_claim(attempt, winner))
+            }
+            RemoteClaimResult::Unavailable(reason) => {
+                Ok(RoutineClaimObservation::Unresolved(reason))
+            }
+        }
+    }
+
+    /// Recovery is read-only: inspect retained service-ref history, never
+    /// re-submit a lost owner's CAS. No capability probe or changed remote.
+    pub async fn observe_routine_claim(
+        &self,
+        cli: &GitCli,
+        repository: &Path,
+        attempt: &RoutineClaimAttempt,
+    ) -> Result<RoutineClaimObservation, GitError> {
+        let repository = resolve_repository(cli, repository).await?;
+        let RemoteInspection::Remote(remote) = inspect_remote(cli, &repository).await? else {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        };
+        if !attempt.valid()
+            || opaque_id("routine-repo", &remote.fingerprint) != attempt.repository_id
+        {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        }
+        let reference = routine_claim_ref(&attempt.routine_id);
+        let observation = read_remote_ref(cli, &repository, &remote.push_url, &reference).await?;
+        match observation {
+            RemoteRead::Oid(oid) => match find_routine_claim(
+                cli,
+                &repository,
+                &remote.push_url,
+                &reference,
+                &oid,
+                attempt.run_key(),
+            )
+            .await?
+            {
+                ClaimHistory::Found(winner) => Ok(observe_claim(attempt, winner)),
+                ClaimHistory::Absent | ClaimHistory::Unknown => Ok(
+                    RoutineClaimObservation::Unresolved(RepositoryAccessReason::AmbiguousRejection),
+                ),
+            },
+            RemoteRead::Missing => Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::AmbiguousRejection,
+            )),
+            RemoteRead::Failure(result) => Ok(RoutineClaimObservation::Unresolved(
+                result
+                    .reason
+                    .unwrap_or(RepositoryAccessReason::AmbiguousRejection),
+            )),
+        }
     }
 
     pub async fn routine_repository_id(
@@ -1353,6 +1619,31 @@ async fn probe_remote(
     Ok(failure)
 }
 
+enum RemoteClaimResult {
+    Claimed(RoutineClaimPayload),
+    AlreadyClaimed(RoutineClaimPayload),
+    Unavailable(RepositoryAccessReason),
+}
+
+fn observe_claim(
+    attempt: &RoutineClaimAttempt,
+    winner: RoutineClaimPayload,
+) -> RoutineClaimObservation {
+    if winner.run_key != attempt.payload.run_key
+        || (winner.attempt_id == attempt.payload.attempt_id && winner != attempt.payload)
+    {
+        return RoutineClaimObservation::Unresolved(RepositoryAccessReason::AmbiguousRejection);
+    }
+    RoutineClaimObservation::Proven(Box::new(RoutineClaimProof {
+        candidate: attempt.clone(),
+        winner,
+    }))
+}
+
+fn routine_claim_ref(routine_id: &str) -> String {
+    format!("refs/svode/routines/{}", stable_hash(routine_id))
+}
+
 async fn claim_remote_routine(
     cli: &GitCli,
     repository: &Path,
@@ -1360,11 +1651,35 @@ async fn claim_remote_routine(
     routine_id: &str,
     payload: &RoutineClaimPayload,
 ) -> Result<RoutineClaimResult, GitError> {
-    let reference = format!("refs/svode/routines/{}", stable_hash(routine_id));
+    // The legacy caller does not yet have the durable admission contract.
+    // Keep its request/result shape and use the same CAS and history reader.
+    Ok(
+        match claim_remote_routine_inner(cli, repository, remote, routine_id, payload).await? {
+            RemoteClaimResult::Claimed(claim) => RoutineClaimResult::Claimed {
+                claimed_by: claim.claimed_by,
+                claimed_at: claim.claimed_at,
+            },
+            RemoteClaimResult::AlreadyClaimed(claim) => RoutineClaimResult::AlreadyClaimed {
+                claimed_by: claim.claimed_by,
+                claimed_at: claim.claimed_at,
+            },
+            RemoteClaimResult::Unavailable(reason) => RoutineClaimResult::Unavailable { reason },
+        },
+    )
+}
+
+async fn claim_remote_routine_inner(
+    cli: &GitCli,
+    repository: &Path,
+    remote: &RemoteConfig,
+    routine_id: &str,
+    payload: &RoutineClaimPayload,
+) -> Result<RemoteClaimResult, GitError> {
+    let reference = routine_claim_ref(routine_id);
     let current = read_remote_ref(cli, repository, &remote.push_url, &reference).await?;
     let expected = match current {
         RemoteRead::Oid(oid) => {
-            if let Some(existing) = find_routine_claim(
+            match find_routine_claim(
                 cli,
                 repository,
                 &remote.push_url,
@@ -1374,20 +1689,25 @@ async fn claim_remote_routine(
             )
             .await?
             {
-                return Ok(RoutineClaimResult::AlreadyClaimed {
-                    claimed_by: existing.claimed_by,
-                    claimed_at: existing.claimed_at,
-                });
+                ClaimHistory::Found(existing) => {
+                    return Ok(RemoteClaimResult::AlreadyClaimed(existing));
+                }
+                ClaimHistory::Unknown => {
+                    return Ok(RemoteClaimResult::Unavailable(
+                        RepositoryAccessReason::AmbiguousRejection,
+                    ));
+                }
+                ClaimHistory::Absent => {}
             }
             oid
         }
         RemoteRead::Missing => String::new(),
         RemoteRead::Failure(result) => {
-            return Ok(RoutineClaimResult::Unavailable {
-                reason: result
+            return Ok(RemoteClaimResult::Unavailable(
+                result
                     .reason
                     .unwrap_or(RepositoryAccessReason::AmbiguousRejection),
-            });
+            ));
         }
     };
     let new_oid = create_routine_claim_commit(cli, repository, &expected, payload).await?;
@@ -1410,22 +1730,18 @@ async fn claim_remote_routine(
         )
         .await?;
     if output.exit_code == 0 {
-        return Ok(RoutineClaimResult::Claimed {
-            claimed_by: payload.claimed_by.clone(),
-            claimed_at: payload.claimed_at,
-        });
+        return Ok(RemoteClaimResult::Claimed(payload.clone()));
     }
 
     let failure = classify_failure(&output, ServiceRefStage::Push);
     let readback = read_remote_ref(cli, repository, &remote.push_url, &reference).await?;
+    // Preserve exact OID readback for the legacy path. The new unique
+    // candidate cannot collide with another installation's identical seconds.
     if routine_claim_readback_confirms(&new_oid, &readback) {
-        return Ok(RoutineClaimResult::Claimed {
-            claimed_by: payload.claimed_by.clone(),
-            claimed_at: payload.claimed_at,
-        });
+        return Ok(RemoteClaimResult::Claimed(payload.clone()));
     }
     if let RemoteRead::Oid(oid) = readback
-        && let Some(existing) = find_routine_claim(
+        && let ClaimHistory::Found(existing) = find_routine_claim(
             cli,
             repository,
             &remote.push_url,
@@ -1435,20 +1751,23 @@ async fn claim_remote_routine(
         )
         .await?
     {
-        return Ok(RoutineClaimResult::AlreadyClaimed {
-            claimed_by: existing.claimed_by,
-            claimed_at: existing.claimed_at,
-        });
+        return Ok(RemoteClaimResult::AlreadyClaimed(existing));
     }
-    Ok(RoutineClaimResult::Unavailable {
-        reason: failure
+    Ok(RemoteClaimResult::Unavailable(
+        failure
             .reason
             .unwrap_or(RepositoryAccessReason::AmbiguousRejection),
-    })
+    ))
 }
 
 fn routine_claim_readback_confirms(new_oid: &str, readback: &RemoteRead) -> bool {
     matches!(readback, RemoteRead::Oid(oid) if oid == new_oid)
+}
+
+enum ClaimHistory {
+    Found(RoutineClaimPayload),
+    Absent,
+    Unknown,
 }
 
 async fn find_routine_claim(
@@ -1458,7 +1777,7 @@ async fn find_routine_claim(
     reference: &str,
     oid: &str,
     run_key: &str,
-) -> Result<Option<RoutineClaimPayload>, GitError> {
+) -> Result<ClaimHistory, GitError> {
     let fetch = cli
         .exec_sensitive_with_stdin(
             repository,
@@ -1477,26 +1796,87 @@ async fn find_routine_claim(
         )
         .await?;
     if fetch.exit_code != 0 {
-        return Ok(None);
+        return Ok(ClaimHistory::Unknown);
     }
     let log = cli
-        .exec(repository, &["log", "--format=%B%x00", oid])
+        .exec_sensitive_with_stdin(
+            repository,
+            &[
+                "--no-replace-objects",
+                "log",
+                "--format=%H%x00%P%x00%B",
+                "-z",
+                oid,
+            ],
+            &[],
+            None,
+            PROBE_TIMEOUT,
+        )
         .await?;
     if log.exit_code != 0 {
-        return Ok(None);
+        return Ok(ClaimHistory::Unknown);
     }
-    Ok(log
+    // A service ref is a single-parent chain. A partial or malformed chain
+    // must never be interpreted as absence and permit another CAS.
+    let mut expected = oid;
+    let mut root = None;
+    let mut winner = None;
+    let mut fields = log
         .stdout
-        .split('\0')
-        .filter_map(parse_routine_claim)
-        .find(|claim| claim.run_key == run_key))
+        .strip_suffix('\0')
+        .unwrap_or(&log.stdout)
+        .split('\0');
+    while let Some(commit) = fields.next() {
+        let (Some(parent), Some(message)) = (fields.next(), fields.next()) else {
+            return Ok(ClaimHistory::Unknown);
+        };
+        if expected != commit || parent.contains(' ') || commit.is_empty() {
+            return Ok(ClaimHistory::Unknown);
+        }
+        let Some(claim) = parse_routine_claim(message) else {
+            return Ok(ClaimHistory::Unknown);
+        };
+        if claim.run_key == run_key && winner.replace(claim).is_some() {
+            return Ok(ClaimHistory::Unknown);
+        }
+        expected = parent;
+        root = Some(commit);
+    }
+    if !expected.is_empty() {
+        return Ok(ClaimHistory::Unknown);
+    }
+    let Some(root) = root else {
+        return Ok(ClaimHistory::Unknown);
+    };
+    // A shallow boundary may appear parentless in git log; inspect the
+    // actual root header. Never issue a new claim on truncated evidence.
+    let raw = cli
+        .exec_sensitive_with_stdin(
+            repository,
+            &["--no-replace-objects", "cat-file", "-p", root],
+            &[],
+            None,
+            PROBE_TIMEOUT,
+        )
+        .await?;
+    if raw.exit_code != 0
+        || !raw
+            .stdout
+            .split_once("\n\n")
+            .is_some_and(|(header, _)| !header.lines().any(|line| line.starts_with("parent ")))
+    {
+        return Ok(ClaimHistory::Unknown);
+    }
+    Ok(winner.map_or(ClaimHistory::Absent, ClaimHistory::Found))
 }
 
 fn parse_routine_claim(message: &str) -> Option<RoutineClaimPayload> {
-    let values = message
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .collect::<HashMap<_, _>>();
+    let mut values = HashMap::new();
+    for (key, value) in message.lines().filter_map(|line| line.split_once('=')) {
+        if values.insert(key, value).is_some() {
+            return None;
+        }
+    }
     if values.get("version") != Some(&"1") {
         return None;
     }
@@ -1505,6 +1885,14 @@ fn parse_routine_claim(message: &str) -> Option<RoutineClaimPayload> {
         definition_hash: values.get("definition-hash")?.to_string(),
         claimed_by: values.get("claimed-by")?.to_string(),
         claimed_at: values.get("claimed-at")?.parse().ok()?,
+        attempt_id: match values.get("attempt-id") {
+            Some(value) => Some(
+                uuid::Uuid::parse_str(value)
+                    .ok()
+                    .filter(|id| !id.is_nil())?,
+            ),
+            None => None,
+        },
     })
 }
 
@@ -1529,10 +1917,13 @@ async fn create_routine_claim_commit(
             bounded_detail(&empty_tree.stderr)
         )));
     }
-    let message = format!(
+    let mut message = format!(
         "version=1\nrun-key={}\ndefinition-hash={}\nclaimed-by={}\nclaimed-at={}\n",
         payload.run_key, payload.definition_hash, payload.claimed_by, payload.claimed_at
     );
+    if let Some(attempt_id) = payload.attempt_id {
+        message.push_str(&format!("attempt-id={attempt_id}\n"));
+    }
     let git_date = format!("@{} +0000", payload.claimed_at);
     let env = [
         ("GIT_AUTHOR_NAME", ROUTINE_SERVICE_AUTHOR_NAME),
