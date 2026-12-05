@@ -862,7 +862,8 @@ fn remote_call_route(
     // This passive Home read explicitly addresses a local project, even
     // while another copy is active. A known separate owner still fences
     // the embedded owner.
-    if (operation == "agent_sessions_list_saved" || is_personal_navigation_operation(operation))
+    if !routes.is_client_only()
+        && (operation == "agent_sessions_list_saved" || is_personal_navigation_operation(operation))
         && let Some(path) = params
             .get("projectPath")
             .and_then(serde_json::Value::as_str)

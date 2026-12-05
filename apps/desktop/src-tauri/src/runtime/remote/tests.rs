@@ -515,3 +515,323 @@ async fn activity(
         .unwrap();
     (id, receive)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepared_client_only_host_and_windows_use_exact_local_process() {
+    let Some(binary) = binary() else { return };
+    // The native explicit-start path verifies this process's device
+    // installation. Run it in a child test process rather than changing
+    // the parallel test harness's HOME.
+    if let Some(root) = std::env::var_os("SVODE_TEST_DESKTOP_LOCAL_ROUTE_FIXTURE") {
+        let root = PathBuf::from(root);
+        exercise_prepared_client_route(&root, &binary).await;
+        fs::write(root.join("client-proof"), "completed").unwrap();
+        return;
+    }
+
+    use svode_runtime::lifecycle::{
+        BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
+    };
+
+    let fixture = tempfile::Builder::new()
+        .prefix("sv-route-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fixture.path();
+    let home = root.join("home");
+    #[cfg(target_os = "macos")]
+    let config = home.join("Library/Application Support/svode-test");
+    #[cfg(target_os = "linux")]
+    let config = home.join("config/svode-test");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        home.join(".gitconfig"),
+        "[user]\n  name = Local Route Fixture\n  email = route@example.invalid\n",
+    )
+    .unwrap();
+
+    for (folder, id, content) in [
+        ("first", "copy-1", "Local first\n"),
+        ("second", "copy-2", "Local second\n"),
+    ] {
+        let project = root.join(folder);
+        scaffold::scaffold(&project, "Same name", "", "", scaffold::Storage::Own).unwrap();
+        let notes = project.join("notes");
+        scaffold::scaffold(&notes, "Notes", "", "", scaffold::Storage::Inherited).unwrap();
+        scaffold::connect_child(&project, "notes", "Notes", "", None).unwrap();
+        fs::write(notes.join("note.md"), content).unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .args(["init", "-q"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        registry::add(&config, id, project.to_str().unwrap()).unwrap();
+    }
+    symlink(root.join("first"), root.join("alias")).unwrap();
+    let routes = RemoteRoutes::client_only(config.clone());
+    assert!(routes.is_client_only());
+    assert!(matches!(
+        routes.local_host(local::LocalHostIntent::JoinOnly).await,
+        Err(RuntimeError::RuntimeUnavailable)
+    ));
+    assert!(matches!(
+        routes.route_call(
+            "empty",
+            "read_page",
+            &json!({"space": root.join("first"), "path": "README.md"})
+        ),
+        Err(RuntimeError::AddressDenied)
+    ));
+
+    // Same isolated on-demand server composition used in 7.2a.2. In this
+    // test the child explicitly start-or-joins an already running instance;
+    // 7.2a.1 separately exercises cold native manager startup.
+    let launch = svode_runtime::local::lock_startup(&config).await.unwrap();
+    fs::write(
+        launch.directory().join("demand.json"),
+        serde_json::to_vec(&json!({
+            "paths": [],
+            "guarantees": Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(launch);
+    let mut server = Command::new(&binary)
+        .arg("--serve-on-demand")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("SVODE_PRODUCT_IDENTIFIER", "svode-test")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let hold = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(host) = routes.local_host(local::LocalHostIntent::JoinOnly).await {
+                break host;
+            }
+            assert!(server.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Retain the initial host admission until the explicit host action in
+    // the client process has had a chance to join it.
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::remote::tests::prepared_client_only_host_and_windows_use_exact_local_process",
+            "--nocapture",
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("SVODE_PRODUCT_IDENTIFIER", "svode-test")
+        .env("SVODE_TEST_SERVER", &binary)
+        .env("SVODE_TEST_DESKTOP_LOCAL_ROUTE_FIXTURE", root)
+        .kill_on_drop(true)
+        .status();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(40), child)
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("client-proof")).unwrap(),
+        "completed"
+    );
+    drop(hold);
+    server.kill().await.unwrap();
+}
+
+async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
+    use local::LocalHostIntent::{ExplicitStart, JoinOnly};
+
+    let config = svode_core::runtime::device::config_dir().unwrap();
+    let initial_registry = registry::read(&config).unwrap();
+    let routes = RemoteRoutes::client_only(config.clone());
+    let host = routes.local_host(ExplicitStart(binary)).await.unwrap();
+    let identity = host.call("get_git_identity", json!({})).await.unwrap();
+    assert_eq!(identity["global"]["name"], "Local Route Fixture");
+    assert_eq!(identity["global"]["email"], "route@example.invalid");
+    // No project is selected and the explicit host operation needs no
+    // project window. It cannot take a project operation by accident.
+    assert!(routes.window("first").is_none());
+    assert!(matches!(
+        host.call(
+            "read_page",
+            json!({"space":root.join("first"),"path":"README.md"})
+        )
+        .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(
+        routes.route_call("first", "get_git_identity", &json!({})),
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert_eq!(registry::read(&config).unwrap(), initial_registry);
+    for folder in ["first", "second"] {
+        assert!(!root.join(folder).join(".svode/index.db").exists());
+    }
+
+    let foreign_address = ProjectAddress {
+        machine_id: uuid::Uuid::new_v4(),
+        project_id: "copy-1".into(),
+    };
+    let foreign = routes.prepare_copy(
+        foreign_address,
+        Arc::new(|| panic!("an explicit local host action must not connect the remote window")),
+    );
+    let remote = routes.project_copy(&foreign).unwrap();
+    routes.bind("remote", remote.clone());
+    assert!(matches!(
+        routes
+            .open_local_project(
+                "foreign",
+                routes.local_host(JoinOnly).await.unwrap(),
+                PathBuf::from(&foreign)
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let missing = root.join("missing");
+    assert!(matches!(
+        routes.open_local_project("missing", routes.local_host(JoinOnly).await.unwrap(), missing.clone()).await,
+        Err(RuntimeError::Operation { code, .. }) if code == "io"
+    ));
+    assert!(!missing.exists());
+    assert!(routes.window("missing").is_none());
+    assert_eq!(registry::read(&config).unwrap(), initial_registry);
+    let other = RemoteRoutes::client_only(config);
+    assert!(matches!(
+        other
+            .open_local_project(
+                "wrong-control",
+                routes.local_host(JoinOnly).await.unwrap(),
+                root.join("first")
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+
+    let alias = root.join("alias");
+    let second_path = root.join("second");
+    let first = routes
+        .open_local_project("first", host, alias.clone())
+        .await
+        .unwrap();
+    let second = routes
+        .open_local_project(
+            "second",
+            routes.local_host(JoinOnly).await.unwrap(),
+            second_path.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_external() && !second.is_external());
+    assert_eq!(first.machine_id(), second.machine_id());
+    assert_eq!(first.address.project_id, "copy-1");
+    assert_eq!(second.address.project_id, "copy-2");
+    assert_eq!(
+        first.connect(None).await.unwrap().hello().instance_id,
+        second.connect(None).await.unwrap().hello().instance_id
+    );
+    assert!(matches!(
+        &first.placement,
+        ProjectPlacement::Local {
+            compatibility_owner: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &second.placement,
+        ProjectPlacement::Local {
+            compatibility_owner: None,
+            ..
+        }
+    ));
+
+    let first_read = json!({"space": alias.join("notes"), "path": "note.md"});
+    let second_read = json!({"space": second_path.join("notes"), "path": "note.md"});
+    let a = routes
+        .route_call("first", "read_page", &first_read)
+        .unwrap()
+        .unwrap();
+    let b = routes
+        .route_call("second", "read_page", &second_read)
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&a, &first));
+    assert!(Arc::ptr_eq(&b, &second));
+    assert_eq!(
+        call(&a, "read_page", first_read.clone()).await["body"],
+        "Local first\n"
+    );
+    assert_eq!(
+        call(&b, "read_page", second_read.clone()).await["body"],
+        "Local second\n"
+    );
+    assert_eq!(
+        call(&first, "get_repo_identity", json!({"repoPath": alias})).await["effective"]["email"],
+        "route@example.invalid"
+    );
+    for (window, params) in [
+        ("first", second_read.clone()),
+        ("second", first_read.clone()),
+        ("empty", first_read.clone()),
+        ("remote", first_read.clone()),
+        ("first", json!({"space":foreign,"path":"note.md"})),
+    ] {
+        assert!(matches!(
+            routes.route_call(window, "read_page", &params),
+            Err(RuntimeError::AddressDenied)
+        ));
+    }
+    // Explicit host identity still refers to our local installation, not
+    // whichever project route is selected.
+    assert!(matches!(
+        routes.route_call("remote", "get_git_identity", &json!({})),
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert_eq!(
+        routes
+            .local_host(JoinOnly)
+            .await
+            .unwrap()
+            .call("get_git_identity", json!({}))
+            .await
+            .unwrap()["global"]["name"],
+        "Local Route Fixture"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("first/notes/note.md")).unwrap(),
+        "Local first\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("second/notes/note.md")).unwrap(),
+        "Local second\n"
+    );
+    first.close();
+    second.close();
+    remote.close();
+}

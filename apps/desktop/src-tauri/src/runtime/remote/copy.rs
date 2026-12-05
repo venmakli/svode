@@ -54,7 +54,7 @@ impl CopyOpenResult {
 }
 
 impl RemoteRoutes {
-    fn begin_copy_opening(&self, label: &str) -> u64 {
+    pub(super) fn begin_copy_opening(&self, label: &str) -> u64 {
         let attempt = NEXT_COPY_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         self.copy_attempts
             .lock()
@@ -63,7 +63,7 @@ impl RemoteRoutes {
         attempt
     }
 
-    fn finish_copy_opening<T>(
+    pub(super) fn finish_copy_opening<T>(
         &self,
         label: &str,
         attempt: u64,

@@ -172,3 +172,70 @@ async fn exercise_admission() {
         )
     );
 }
+
+#[tokio::test]
+async fn prepared_local_open_denies_missing_base_capability_without_requesting_open() {
+    use Capability::{LocalProjectOpen, Pages, ProjectDetails};
+
+    let dir = tempfile::Builder::new()
+        .prefix("sv-route-cap-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let LocalStart::Serve(listener) = start_or_connect(server.clone()).await.unwrap() else {
+        panic!()
+    };
+    let routes = RemoteRoutes::client_only(dir.path().to_owned());
+    let path = dir.path().join("missing");
+
+    for caps in [
+        [LocalProjectOpen, ProjectDetails],
+        [Pages, ProjectDetails],
+        [LocalProjectOpen, Pages],
+    ] {
+        let opening = async {
+            let host = routes
+                .local_host(local::LocalHostIntent::JoinOnly)
+                .await
+                .unwrap();
+            routes
+                .open_local_project("window", host, path.clone())
+                .await
+        };
+        let (result, ()) = tokio::join!(opening, serve(&listener, &server, &caps, &[]));
+        assert!(matches!(result, Err(RuntimeError::CapabilityUnavailable)));
+        assert!(routes.window("window").is_none());
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test]
+async fn prepared_local_host_rejects_a_foreign_identity_before_any_action() {
+    let dir = tempfile::Builder::new()
+        .prefix("sv-route-owner-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let LocalStart::Serve(listener) = start_or_connect(server.clone()).await.unwrap() else {
+        panic!()
+    };
+    let routes = RemoteRoutes::client_only(dir.path().to_owned());
+    let serve = async {
+        let (mut channel, _) = listener.accept().await.unwrap();
+        let Some(Frame::Json(hello)) = read_frame(&mut channel).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(hello["type"], "hello");
+        let identity = server.identity();
+        let mut machine = identity.machine.clone();
+        machine.id = uuid::Uuid::new_v4();
+        send(&mut channel, json!({
+            "type": "welcome", "generation": 1, "build": "test",
+            "machine": machine, "instanceId": identity.instance_id,
+            "capabilities": [Capability::Git], "projection": "interface", "caller": identity.owner()
+        })).await;
+        assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+    };
+    let (result, ()) = tokio::join!(routes.local_host(local::LocalHostIntent::JoinOnly), serve);
+    assert!(matches!(result, Err(RuntimeError::AddressDenied)));
+}

@@ -13,8 +13,6 @@ use svode_runtime::channel::{
 use svode_runtime::local::{OwnerIdentity, Placement};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 type OwnerIdentity = ();
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use svode_runtime::channel::{ClientClass, ClientHello, SUPPORTED_GENERATIONS};
 use svode_runtime::stream::Stream;
 use svode_runtime::{Address, Capability, Kind, OperationRouting, Projection, RuntimeError, Scope};
 
@@ -26,8 +24,6 @@ use super::{
 };
 use crate::runtime::copy_address::{related_key, space_key, un_related_key};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -117,7 +113,9 @@ impl RemoteProject {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn owner(&self) -> Result<OwnerIdentity, RuntimeError> {
         let ProjectPlacement::Local {
-            canonical, owner, ..
+            canonical,
+            compatibility_owner: Some(owner),
+            ..
         } = &self.placement
         else {
             return Err(RuntimeError::AddressDenied);
@@ -237,7 +235,7 @@ impl RemoteProject {
         }
     }
 
-    async fn install_channel(
+    pub(super) async fn install_channel(
         &self,
         state: &mut Connected,
         client: ChannelClient,
@@ -363,38 +361,28 @@ impl RemoteProject {
         let (client, owner) = match &self.placement {
             ProjectPlacement::External { connector, .. } => ((connector)().await?, None),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            ProjectPlacement::Local { identity, .. } => {
-                let owner = self.owner().await?;
-                if expected.is_some_and(|expected| expected != owner) {
+            ProjectPlacement::Local {
+                control,
+                compatibility_owner,
+                ..
+            } => {
+                let owner = if compatibility_owner.is_some() {
+                    Some(self.owner().await?)
+                } else {
+                    None
+                };
+                if expected.is_some() && expected != owner {
                     return Err(RuntimeError::RuntimeRestarted.into());
                 }
-                let client = tokio::time::timeout(CONNECT_TIMEOUT, async {
-                    let socket = svode_runtime::local::connect(identity.config_dir())
-                        .await
-                        .map_err(|error| {
-                            tracing::debug!(%error, "separate runtime socket unavailable");
-                            RuntimeError::RuntimeUnavailable
-                        })?;
-                    ChannelClient::connect(
-                        socket,
-                        ClientHello {
-                            client_class: ClientClass::Desktop,
-                            build: env!("CARGO_PKG_VERSION").into(),
-                            generations: SUPPORTED_GENERATIONS,
-                        },
-                    )
+                let client = control
+                    .join_only()
                     .await
-                    .map_err(channel_error)
-                })
-                .await
-                .map_err(|_| RuntimeError::RuntimeUnavailable)??;
-                let hello = client.hello();
-                if hello.caller != identity.identity().owner()
-                    || hello.instance_id != owner.instance_id
-                {
+                    .map_err(super::local::control_error)?
+                    .ok_or(RuntimeError::RuntimeUnavailable)?;
+                if owner.is_some_and(|owner| client.hello().instance_id != owner.instance_id) {
                     return Err(RuntimeError::AddressDenied.into());
                 }
-                (client, Some(owner))
+                (client, owner)
             }
         };
         let hello = client.hello();
