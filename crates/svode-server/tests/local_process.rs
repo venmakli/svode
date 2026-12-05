@@ -71,6 +71,39 @@ impl Installation {
         }
     }
 
+    /// A fixture whose config parent is also private. Use when a test
+    /// observes files next to the installation, not only within it.
+    fn isolated_in(home: &Path) -> Self {
+        let config_base = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support")
+        } else {
+            home.join("config")
+        };
+        fs::create_dir_all(&config_base).unwrap();
+        let config = tempfile::Builder::new()
+            .prefix("qa-")
+            .tempdir_in(&config_base)
+            .unwrap();
+        let data = if cfg!(target_os = "macos") {
+            config.path().to_owned()
+        } else {
+            home.join("data").join(config.path().file_name().unwrap())
+        };
+        fs::create_dir_all(&data).unwrap();
+        Self {
+            config,
+            data,
+            environment: vec![
+                ("HOME".into(), home.as_os_str().into()),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    home.join("config").into_os_string(),
+                ),
+                ("XDG_DATA_HOME".into(), home.join("data").into_os_string()),
+            ],
+        }
+    }
+
     fn config(&self) -> &Path {
         self.config.path()
     }
@@ -6750,8 +6783,13 @@ exec '{}' "$@"
 async fn personal_session_file_sources_follow_exact_host_item_owner_and_generation() {
     timeout(Duration::from_secs(60), async {
         let fixture = tempfile::Builder::new().prefix("svode-session-html-").tempdir().unwrap();
-        let one = Installation::isolated();
-        let two = Installation::isolated();
+        // The broad HTML observation includes the installation's parent.
+        // Concurrent tests may write other installations there; keep that
+        // root isolated so only this scenario can revise its resources.
+        let home_a = tempfile::Builder::new().prefix("swh-a-").tempdir_in("/tmp").unwrap();
+        let home_b = tempfile::Builder::new().prefix("swh-b-").tempdir_in("/tmp").unwrap();
+        let one = Installation::isolated_in(home_a.path());
+        let two = Installation::isolated_in(home_b.path());
         let make = |name: &str, installation: &Installation, bytes: &[u8]| {
             let base = fixture.path().join(name);
             fs::create_dir_all(base.join("outside")).unwrap();
