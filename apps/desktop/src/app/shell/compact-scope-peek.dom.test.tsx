@@ -96,6 +96,8 @@ if (process.env.SVODE_COMPACT_SCOPE_TEST !== "1") {
     probeDocumentTarget: () => ({ status: "no_match" }),
     htmlDocumentApp: async () => htmlDocumentApp,
     isHtmlDocumentPath: (path: string) => /\.html?$/i.test(path),
+    documentFormatFromPath: () => null,
+    documentHasInlinePreview: () => false,
     localHtmlDocumentFile: () => null,
   }));
   mock.module("@/features/media", () => ({
