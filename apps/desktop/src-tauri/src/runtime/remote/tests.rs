@@ -4,6 +4,7 @@ mod copies;
 mod data;
 mod device_agents;
 mod git;
+mod process_apps;
 mod recovery;
 mod routines;
 mod storage;

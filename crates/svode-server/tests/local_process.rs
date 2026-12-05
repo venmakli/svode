@@ -5488,6 +5488,9 @@ async fn process_apps_keep_host_owner_work_and_control_across_client_disconnect(
         }
         assert!(matches!(first.call_keyed(a_scope.clone(),"app_manifest_inspect",object(json!({"spaceId":child_a,"ownerPath":"app"})),first.operation_key()).await,
             Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))));
+        assert!(matches!(first.call_keyed(a_scope.clone(),"app_process_open_host",object(json!({"spaceId":child_a,"ownerPath":"app"})),first.operation_key()).await,
+            Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable))));
+        assert!(!owner_a.join("starts.log").exists());
 
         assert!(matches!(first.call(a_scope.clone(),"app_process_control_host",object(json!({"spaceId":child_a,"ownerPath":"app","action":"start"}))).await,
             Err(ChannelError::Operation(RuntimeError::OperationKeyRequired))));

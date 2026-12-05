@@ -1689,6 +1689,12 @@ async fn app_process_control_and_signal_keep_their_issued_copy_without_enabling_
         Err(RuntimeError::AddressDenied)
     ));
     assert!(matches!(
+        route
+            .call("app_process_open_host", args.clone(), None)
+            .await,
+        Err(RuntimeError::CapabilityUnavailable)
+    ));
+    assert!(matches!(
         route.call("app_manifest_inspect", args, None).await,
         Err(RuntimeError::CapabilityUnavailable)
     ));

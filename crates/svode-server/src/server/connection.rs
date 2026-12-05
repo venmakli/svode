@@ -1257,6 +1257,10 @@ impl svode_runtime::app_process::ProcessControlHost for ClientPlacement {
         })
     }
 
+    fn allows_local_app_open(&self) -> bool {
+        self.authority.is_local()
+    }
+
     async fn admit_process_control(
         &self,
         target: &svode_runtime::app_process::AppProcessTarget,

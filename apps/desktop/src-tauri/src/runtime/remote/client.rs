@@ -1173,6 +1173,11 @@ impl RemoteProject {
         stream: Option<Stream>,
         navigation: Option<&super::linked_sessions::NavigationAdmission>,
     ) -> Result<Value, RuntimeError> {
+        // Paired copies keep the existing explicit process controls, not
+        // the same-device open-or-launch workflow or its viewport.
+        if operation == "app_process_open_host" && self.is_external() {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
         if operation == "git_close_version_groups" {
             let paths = params["spacePaths"]
                 .as_array()

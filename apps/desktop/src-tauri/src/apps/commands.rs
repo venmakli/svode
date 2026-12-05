@@ -3,7 +3,6 @@ use std::path::Path;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
-use super::launch::resolve_runtime_environment;
 use super::{AppSourceState, SourceOwner};
 use crate::AppError;
 use crate::project_runtime::ProjectRuntimeState;
@@ -11,18 +10,18 @@ use crate::runtime::LocalRuntime;
 use crate::space::app_variables::publish_variables_changed;
 use crate::space::settings::AppSettingsState;
 use svode_core::apps::manifest::{
-    AppManifestDiagnostic, AppProcessRuntime, AppRuntimeType, ValidatedRuntime,
-    read_and_validate_manifest, resolve_app_owner,
+    AppManifestDiagnostic, AppRuntimeType, ValidatedRuntime, read_and_validate_manifest,
+    resolve_app_owner,
 };
 use svode_core::system_path;
-use svode_runtime::app_process::{AppProcessTarget, ProcessControlHost, apply_host_control};
+use svode_runtime::app_process::{
+    AppProcessTarget, ProcessControlHost, apply_host_control, open_host_process,
+};
 use svode_runtime::apps::control::{
     ProcessControlAction, ProcessControlOutcome, resolve_process_target,
 };
-use svode_runtime::apps::launch::{
-    LaunchAuthority, LaunchOutcome, LaunchRequest, VariablesBlock, launch,
-};
-use svode_runtime::apps::process::{AppProcessAdmission, AppProcessSnapshot, AppProcessState};
+use svode_runtime::apps::launch::{LaunchOutcome, VariablesBlock};
+use svode_runtime::apps::process::{AppProcessAdmission, AppProcessSnapshot};
 use svode_runtime::apps::{
     AppManifestInspection, AppOperations, AppProcessDetails, AppProcessLogs,
 };
@@ -30,7 +29,7 @@ use svode_runtime::content_source::{
     ContentSourceOperations,
     web::{Theme, WebSourceKind},
 };
-use svode_runtime::variables::catalog::{AppEnvironment, clear_owner_usage};
+use svode_runtime::variables::catalog::clear_owner_usage;
 #[cfg(test)]
 use svode_runtime::{apps::MissingAppVariable, error::VariablesProblem};
 
@@ -41,6 +40,10 @@ impl ProcessControlHost for LocalRuntime<'_> {
 
     fn app_process_notifier(&self) -> svode_runtime::apps::process::AppProcessNotification {
         super::process_notifier(self.app)
+    }
+
+    fn allows_local_app_open(&self) -> bool {
+        true
     }
 
     async fn admit_process_control(
@@ -106,38 +109,22 @@ impl AppOperations for LocalRuntime<'_> {
                 })
             }
             ValidatedRuntime::Process(runtime) => {
-                let admission = projects
-                    .runtime()
-                    .admit_app_process(
-                        &owner.project_path,
-                        space_id.as_deref(),
-                        &owner.owner_path,
-                        || crate::app_windows::is_project_window_open(app, &owner.project_path),
-                        None,
-                        super::process_notifier(app),
-                    )
-                    .await?;
-                if let Some(snapshot) =
-                    process_state.inspect_existing(&owner.project_path, &owner.owner_path, &runtime)
-                {
-                    return Ok(process_inspection(owner_directory, runtime.url, snapshot));
-                }
-                let environment = resolve_runtime_environment(
-                    app,
-                    &owner.project_path,
-                    space_id.as_deref(),
-                    &owner.owner_path,
-                    &runtime,
-                )
-                .await?;
-                launch_inspection(
-                    process_state,
-                    admission,
-                    owner_directory,
+                let url = runtime.url.clone();
+                let has_setup = runtime.setup.is_some();
+                let target = AppProcessTarget {
+                    project_path: owner.project_path,
+                    space_id,
+                    owner_path: owner.owner_path,
                     runtime,
-                    environment,
-                    LaunchRequest::InspectOrLaunch,
-                )
+                };
+                Ok(match open_host_process(self, &target).await? {
+                    LaunchOutcome::Process(snapshot) => {
+                        process_inspection(owner_directory, url, snapshot)
+                    }
+                    LaunchOutcome::Blocked(blocked) => {
+                        blocked_inspection(owner_directory, url, has_setup, blocked)
+                    }
+                })
             }
             ValidatedRuntime::Static { .. } => {
                 process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
@@ -234,33 +221,6 @@ impl AppOperations for LocalRuntime<'_> {
             }
         })
     }
-}
-
-/// Surface inspection of a launch with the shared launch steps.
-fn launch_inspection(
-    process_state: &AppProcessState,
-    admission: AppProcessAdmission,
-    owner_directory: String,
-    runtime: AppProcessRuntime,
-    environment: AppEnvironment,
-    request: LaunchRequest,
-) -> Result<AppManifestInspection, AppError> {
-    let url = runtime.url.clone();
-    let has_setup = runtime.setup.is_some();
-    Ok(
-        match launch(
-            process_state,
-            LaunchAuthority::Admitted(admission),
-            runtime,
-            environment,
-            request,
-        )? {
-            LaunchOutcome::Process(snapshot) => process_inspection(owner_directory, url, snapshot),
-            LaunchOutcome::Blocked(blocked) => {
-                blocked_inspection(owner_directory, url, has_setup, blocked)
-            }
-        },
-    )
 }
 
 /// Inspection of a process App that Variables keep from launching.
@@ -418,9 +378,10 @@ pub(crate) fn app_open_browser(app: AppHandle, url: String) -> Result<(), AppErr
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use svode_core::apps::manifest::AppCommandRecipe;
+    use svode_core::apps::manifest::{AppCommandRecipe, AppProcessRuntime};
     use svode_core::variables::{Error, Failure, SourceOwner};
     use svode_runtime::apps::launch::apply_environment;
+    use svode_runtime::variables::catalog::AppEnvironment;
 
     fn runtime() -> AppProcessRuntime {
         AppProcessRuntime {

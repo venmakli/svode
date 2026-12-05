@@ -11,7 +11,10 @@ use crate::apps::control::{
     ProcessControlAction, ProcessControlOutcome, ProcessFacts, apply_control, process_facts,
     resolve_process_target,
 };
-use crate::apps::launch::{LaunchAuthority, VariablesBlock, resolve_runtime_environment};
+use crate::apps::launch::{
+    LaunchAuthority, LaunchOutcome, LaunchRequest, VariablesBlock, launch,
+    resolve_runtime_environment,
+};
 use crate::apps::process::{AppProcessAdmission, AppProcessNotification};
 use crate::error::{AppError, VariablesProblem};
 use crate::project_runtime::ProjectRuntime;
@@ -23,6 +26,12 @@ use crate::{Address, RuntimeError, registry::operations};
 operations! {
     capability AppProcess;
     trait AppProcessOperations {
+        // Actual same-device App opening, not a passive status/readback. The
+        // process-only response still cannot grant a viewport or endpoint.
+        Open => app_process_open_host(project_path: String, space_id: Option<String>, owner_path: String)
+            -> ProcessReadback, RuntimeError; Project, Create;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Status => app_process_status(project_path: String, space_id: Option<String>, owner_path: String)
             -> ProcessReadback, RuntimeError; Project, Read;
             |p| Address::Project(&p.project_path);
@@ -40,6 +49,9 @@ operations! {
 pub trait ProcessControlHost: VariableHost + Sync {
     fn app_project_runtime(&self) -> &ProjectRuntime;
     fn app_process_notifier(&self) -> AppProcessNotification;
+    /// An automatic launch when the user opens an App is a same-machine
+    /// workflow. Paired clients retain only the existing explicit controls.
+    fn allows_local_app_open(&self) -> bool;
     fn admit_process_control(
         &self,
         target: &AppProcessTarget,
@@ -88,6 +100,32 @@ pub async fn process_environment(
     Ok(resolved.environment)
 }
 
+/// Opening an unchanged App reuses *any* snapshot, including failed or
+/// stopped. Explicit Retry is deliberately different from opening again.
+/// Both the compatibility surface and the server use this single launch path.
+pub async fn open_host_process(
+    host: &impl ProcessControlHost,
+    target: &AppProcessTarget,
+) -> Result<LaunchOutcome, AppError> {
+    let state = host.app_project_runtime().apps();
+    let admission = host
+        .admit_process_control(target, Some(ProcessControlAction::Start))
+        .await?;
+    if let Some(snapshot) =
+        state.inspect_existing(&target.project_path, &target.owner_path, &target.runtime)
+    {
+        return Ok(LaunchOutcome::Process(snapshot));
+    }
+    let environment = process_environment(host, target).await?;
+    launch(
+        state,
+        LaunchAuthority::Admitted(admission),
+        target.runtime.clone(),
+        environment,
+        LaunchRequest::InspectOrLaunch,
+    )
+}
+
 pub async fn apply_host_control(
     host: &impl ProcessControlHost,
     target: &AppProcessTarget,
@@ -115,7 +153,56 @@ fn process_control_error(error: AppError) -> RuntimeError {
     RuntimeError::operation(error.kind(), ())
 }
 
+fn process_readback(outcome: ProcessControlOutcome, has_setup: bool) -> ProcessReadback {
+    match outcome {
+        ProcessControlOutcome::Process(snapshot) => ProcessReadback::Process {
+            facts: process_facts(snapshot, has_setup),
+        },
+        ProcessControlOutcome::Blocked(VariablesBlock::Missing(missing_variables)) => {
+            ProcessReadback::Blocked {
+                has_setup,
+                reason: "missing_app_variables",
+                missing_variables,
+                variables_problem: None,
+            }
+        }
+        ProcessControlOutcome::Blocked(VariablesBlock::Unreadable(mut problem)) => {
+            // The typed owner/code recovery survives; the file path is a
+            // host-local diagnostic and not a remotely usable source.
+            problem.file = None;
+            ProcessReadback::Blocked {
+                has_setup,
+                reason: "unreadable_app_variables",
+                missing_variables: Vec::new(),
+                variables_problem: Some(problem),
+            }
+        }
+    }
+}
+
 impl<T: ProcessControlHost> AppProcessOperations for T {
+    async fn app_process_open_host(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        owner_path: String,
+    ) -> Result<ProcessReadback, RuntimeError> {
+        if !self.allows_local_app_open() {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        let target =
+            resolve_process_target(Path::new(&project_path), space_id.as_deref(), &owner_path)
+                .map_err(process_control_error)?;
+        let outcome = match open_host_process(self, &target)
+            .await
+            .map_err(process_control_error)?
+        {
+            LaunchOutcome::Process(snapshot) => ProcessControlOutcome::Process(Some(snapshot)),
+            LaunchOutcome::Blocked(blocked) => ProcessControlOutcome::Blocked(blocked),
+        };
+        Ok(process_readback(outcome, target.runtime.setup.is_some()))
+    }
+
     async fn app_process_status(
         &self,
         project_path: String,
@@ -152,34 +239,9 @@ impl<T: ProcessControlHost> AppProcessOperations for T {
             resolve_process_target(Path::new(&project_path), space_id.as_deref(), &owner_path)
                 .map_err(process_control_error)?;
         let has_setup = target.runtime.setup.is_some();
-        Ok(
-            match apply_host_control(self, &target, action)
-                .await
-                .map_err(process_control_error)?
-            {
-                ProcessControlOutcome::Process(snapshot) => ProcessReadback::Process {
-                    facts: process_facts(snapshot, has_setup),
-                },
-                ProcessControlOutcome::Blocked(VariablesBlock::Missing(missing_variables)) => {
-                    ProcessReadback::Blocked {
-                        has_setup,
-                        reason: "missing_app_variables",
-                        missing_variables,
-                        variables_problem: None,
-                    }
-                }
-                ProcessControlOutcome::Blocked(VariablesBlock::Unreadable(mut problem)) => {
-                    // The typed owner/code recovery survives; the file path is a
-                    // host-local diagnostic and not a remotely usable source.
-                    problem.file = None;
-                    ProcessReadback::Blocked {
-                        has_setup,
-                        reason: "unreadable_app_variables",
-                        missing_variables: Vec::new(),
-                        variables_problem: Some(problem),
-                    }
-                }
-            },
-        )
+        let outcome = apply_host_control(self, &target, action)
+            .await
+            .map_err(process_control_error)?;
+        Ok(process_readback(outcome, has_setup))
     }
 }
