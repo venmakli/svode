@@ -7,6 +7,8 @@ pub use operations::{
 };
 mod process_tree;
 mod pty_ready;
+#[cfg(windows)]
+mod windows_exit;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -301,7 +303,10 @@ struct TerminalProcess {
     private_sign_in: bool,
     shell_kind: TerminalShellKind,
     child: Box<dyn PtyChild + Send>,
-    master: Box<dyn MasterPty + Send>,
+    // Windows closes the ConPTY master after the exact child exits, while
+    // the reader is still draining output. Keep the process and its work
+    // lease under the same owner until the reader settles it.
+    master: Option<Box<dyn MasterPty + Send>>,
     input: TerminalInput,
     _project_claim: Option<TurnHold>,
     _work: Option<WorkLease>,
@@ -858,7 +863,7 @@ impl TerminalManager {
                 .is_some_and(|owner| owner.kind == TerminalViewKind::SignIn),
             shell_kind: shell.kind,
             child,
-            master: pair.master,
+            master: Some(pair.master),
             input,
             _project_claim: project_claim.clone(),
             _work: work,
@@ -914,6 +919,15 @@ impl TerminalManager {
             self.panels.lock().unwrap().remove(&pty_id);
             release_writer(&self.writer_claims, &pty_id);
             return Err(e);
+        }
+
+        #[cfg(windows)]
+        if let Err(error) = windows_exit::follow(self.sessions.clone(), &pty_id) {
+            // The reader is already running and can drain the pseudoconsole
+            // on ordinary kill/retirement. Do not hand off an unobserved
+            // Windows child that could never settle its work on natural exit.
+            let _ = self.kill(&pty_id);
+            return Err(error);
         }
 
         drop(retiring);
@@ -1173,6 +1187,8 @@ impl TerminalManager {
 
         process
             .master
+            .as_mut()
+            .ok_or_else(|| session_not_found(pty_id))?
             .resize(size)
             .map_err(|e| AppError::General(format!("Failed to resize terminal: {e}")))?;
         process.session.cols = size.cols;
@@ -1657,7 +1673,7 @@ impl TerminalManager {
             private_sign_in: false,
             shell_kind: shell.kind,
             child,
-            master: pair.master,
+            master: Some(pair.master),
             input,
             _project_claim: None,
             _work: None,

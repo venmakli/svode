@@ -1079,6 +1079,15 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
         })
         .await
         .expect("actual shell exit settles work");
+        let ended = returned
+            .call(project_scope(&address), "terminal_list", Map::new())
+            .await
+            .unwrap();
+        assert_eq!(ended[0]["ptyId"], pty);
+        assert_eq!(
+            ended[0]["live"], false,
+            "reader publishes the ended PTY before idle"
+        );
         drop(view);
         drop(returned);
         server.exited(0).await;

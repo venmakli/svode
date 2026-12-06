@@ -536,6 +536,8 @@ impl TerminalManager {
         let size = pty_size(cols, rows);
         process
             .master
+            .as_mut()
+            .ok_or_else(|| session_not_found(pty_id))?
             .resize(size)
             .map_err(|e| AppError::General(format!("Failed to resize terminal: {e}")))?;
         process.session.cols = size.cols;
