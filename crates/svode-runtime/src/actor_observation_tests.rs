@@ -12,6 +12,14 @@ mod tests {
     use svode_core::git::actor_sources::ActorSources;
     use svode_core::git::cli::GitCli;
 
+    // Independent native watcher fixtures should not contend for their
+    // initial subscriptions and Git source resolution. Each test still
+    // exercises its own real concurrent observers/processes. In the full
+    // suite readiness can also wait for the common Git process semaphore;
+    // the initial handshake is not a user-facing latency assertion.
+    static OBSERVATION_FIXTURES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    const OBSERVER_READY: std::time::Duration = std::time::Duration::from_secs(20);
+
     fn git(path: &Path, args: &[&str]) {
         let output = Command::new("git")
             .args(args)
@@ -43,6 +51,7 @@ mod tests {
 
     #[tokio::test]
     async fn overlapping_observations_recover_and_release_without_duplicate_generation() {
+        let _fixture = OBSERVATION_FIXTURES.lock().await;
         use std::sync::mpsc;
         use std::time::Duration;
         let repo = init_repo("Root", "root@example.test");
@@ -71,8 +80,8 @@ mod tests {
         };
         let first = start(repo.path().to_path_buf());
         let second = start(inline.clone());
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(OBSERVER_READY).unwrap();
+        rx.recv_timeout(OBSERVER_READY).unwrap();
         git(
             repo.path(),
             &["config", "user.email", "overlap@example.test"],
@@ -97,7 +106,7 @@ mod tests {
         git(repo.path(), &["config", "user.email", "gap@example.test"]);
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
         let restored = start(repo.path().to_path_buf());
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(OBSERVER_READY).unwrap();
         assert_eq!(
             state.snapshot(&cli, &inline).await.unwrap().current_email(),
             Some("gap@example.test")
@@ -127,6 +136,7 @@ mod tests {
 
     #[tokio::test]
     async fn observed_submodule_sources_refresh_catalog_and_activity() {
+        let _fixture = OBSERVATION_FIXTURES.lock().await;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -178,7 +188,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), child);
+        assert_eq!(rx.recv_timeout(OBSERVER_READY).unwrap(), child);
         let sources = ActorSources::resolve(&cli, &child).await.unwrap();
         let parent_sources = ActorSources::resolve(&cli, parent.path()).await.unwrap();
         let child_config = sources
@@ -299,6 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_operations_outside_svode_signal_a_state_change() {
+        let _fixture = OBSERVATION_FIXTURES.lock().await;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -320,7 +331,7 @@ mod tests {
         )
         .unwrap();
         // The first resolution of the sources: the observation is ready.
-        ready.recv_timeout(Duration::from_secs(8)).unwrap();
+        ready.recv_timeout(OBSERVER_READY).unwrap();
         let drain = || while rx.recv_timeout(Duration::from_millis(500)).is_ok() {};
         let wait = |operation: &str| {
             assert_eq!(
@@ -349,6 +360,7 @@ mod tests {
     /// the state, which did not change, so no state change is signalled.
     #[tokio::test]
     async fn events_without_a_state_change_signal_nothing() {
+        let _fixture = OBSERVATION_FIXTURES.lock().await;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -371,7 +383,7 @@ mod tests {
         let drain =
             |rx: &mpsc::Receiver<_>| while rx.recv_timeout(Duration::from_millis(500)).is_ok() {};
         // The first resolution of the sources: the observation is ready.
-        seen.recv_timeout(Duration::from_secs(8)).unwrap();
+        seen.recv_timeout(OBSERVER_READY).unwrap();
         drain(&seen);
         drain(&changed);
         // The observation hears each event (it reaches the Human Actors
@@ -413,6 +425,7 @@ mod tests {
     /// reads the repository again and its merge stop clears.
     #[tokio::test]
     async fn a_merge_finished_outside_svode_signals_a_state_change() {
+        let _fixture = OBSERVATION_FIXTURES.lock().await;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -446,7 +459,7 @@ mod tests {
         )
         .unwrap();
         // The first resolution of the sources: the observation is ready.
-        ready.recv_timeout(Duration::from_secs(8)).unwrap();
+        ready.recv_timeout(OBSERVER_READY).unwrap();
         let drain = || while rx.recv_timeout(Duration::from_millis(500)).is_ok() {};
         let wait = |operation: &str| {
             assert_eq!(
@@ -475,6 +488,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stopping_during_a_resolution_neither_waits_nor_signals_afterwards() {
+        let _fixture = OBSERVATION_FIXTURES.lock().await;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -554,7 +568,7 @@ mod tests {
             },
         )
         .unwrap();
-        fresh.recv_timeout(Duration::from_secs(8)).unwrap();
+        fresh.recv_timeout(OBSERVER_READY).unwrap();
         assert!(!finished.exists(), "the old resolution must still wait");
 
         // The old resolution returns now; its observation stays silent.
