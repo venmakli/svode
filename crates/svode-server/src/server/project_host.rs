@@ -340,7 +340,10 @@ impl ProjectPlacement {
     fn invalidate_actors(&self, repository: &Path) {
         match self.actor_catalog().mark_repository_dirty(repository) {
             Ok(evidence) => {
-                for signal in self.projects().actor_invalidation_signals(evidence) {
+                for signal in self
+                    .projects()
+                    .actor_invalidation_signals(repository, evidence)
+                {
                     self.publish_signal(&signal);
                 }
             }

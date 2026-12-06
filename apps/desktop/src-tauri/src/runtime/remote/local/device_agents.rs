@@ -22,7 +22,11 @@ impl RemoteRoutes {
                 .any(|op| op.name() == operation)
                 || svode_runtime::mcp::Operation::ALL
                     .iter()
-                    .any(|op| op.name() == operation))
+                    .any(|op| op.name() == operation)
+                || matches!(
+                    operation,
+                    "agent_runtime_check" | "agent_runtime_last_declarations"
+                ))
         {
             return Ok(None);
         }

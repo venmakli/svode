@@ -175,6 +175,16 @@ impl RemoteProject {
         Ok(())
     }
 
+    /// Same-machine display and action paths must match the selected project
+    /// alias, while provider keys and out-of-project file evidence remain
+    /// unchanged. `relative_wire` uses the host-issued canonical root and
+    /// the selected root; it never reads the client file system.
+    pub(super) fn scope_local_agent_path(&self, path: &str) -> String {
+        self.relative_wire(path)
+            .and_then(|relative| self.artifact_key(&relative))
+            .unwrap_or_else(|_| path.to_owned())
+    }
+
     fn scope_session_path(&self, state: &Connected, path: &str) -> String {
         state
             .agent_project_root
@@ -226,6 +236,35 @@ impl RemoteProject {
         value: &mut Value,
     ) -> Result<(), RuntimeError> {
         if !self.is_external() {
+            if self.is_prepared_local() {
+                let scope_item = |item: &mut Value| {
+                    for field in ["locations", "media"] {
+                        if let Some(entries) = item.get_mut(field).and_then(Value::as_array_mut) {
+                            for entry in entries {
+                                if let Some(path) = entry["path"].as_str() {
+                                    let selected = self.scope_local_agent_path(path);
+                                    if selected != path {
+                                        // The displayed alias is not the host's recorded
+                                        // activity observation. Keep the exact observation
+                                        // for the existing session-source selector.
+                                        entry["sourceRef"] = json!(path);
+                                        entry["path"] = json!(selected);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                if snapshot {
+                    if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+                        for item in items {
+                            scope_item(item);
+                        }
+                    }
+                } else if value["change"] == "item" {
+                    scope_item(&mut value["value"]);
+                }
+            }
             return Ok(());
         }
         if snapshot {
@@ -273,6 +312,9 @@ impl RemoteProject {
                     .as_str()
                     .ok_or(RuntimeError::AddressDenied)?
                     .to_owned();
+                if self.is_prepared_local() && !self.is_root(std::path::Path::new(&root)) {
+                    return Err(RuntimeError::AddressDenied);
+                }
                 state.agent_project_root = Some(root);
                 let rows = value["sessions"]
                     .as_array_mut()
@@ -292,6 +334,18 @@ impl RemoteProject {
                     }
                     row["owner"] = json!(owner);
                     if !self.is_external() {
+                        if self.is_prepared_local() {
+                            for field in ["projectPath", "spacePath", "cwd"] {
+                                if let Some(path) = row[field].as_str() {
+                                    row[field] = json!(self.scope_local_agent_path(path));
+                                }
+                            }
+                            if let Some(command) = row.get_mut("resumeCommand")
+                                && let Some(path) = command["cwd"].as_str()
+                            {
+                                command["cwd"] = json!(self.scope_local_agent_path(path));
+                            }
+                        }
                         continue;
                     }
                     row["id"] = json!(self.scope_agent_id(owner, "catalog-session", &raw_id));
@@ -347,6 +401,9 @@ impl RemoteProject {
                             command["cwd"] = json!(self.scope_session_path(state, path));
                         }
                     }
+                }
+                if self.is_prepared_local() {
+                    value["projectPath"] = json!(self.root_key());
                 }
                 if self.is_external() {
                     value["projectPath"] = json!(self.root_key());
@@ -412,11 +469,15 @@ impl RemoteProject {
                     value["sessionId"] = json!(self.scope_agent_id(owner, "catalog-session", id));
                 }
             }
-            "agent_runtime_detail" if self.is_external() => {
+            "agent_runtime_detail" if self.is_external() || self.is_prepared_local() => {
                 if let Some(blocks) = value.get_mut("blocks").and_then(Value::as_array_mut) {
                     for block in blocks {
                         if let Some(path) = block["path"].as_str() {
-                            block["path"] = json!(self.scope_session_path(state, path));
+                            block["path"] = if self.is_external() {
+                                json!(self.scope_session_path(state, path))
+                            } else {
+                                json!(self.scope_local_agent_path(path))
+                            };
                         }
                     }
                 }

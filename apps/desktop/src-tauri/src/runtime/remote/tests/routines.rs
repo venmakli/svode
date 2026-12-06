@@ -445,14 +445,17 @@ async fn exercise(binary: PathBuf) {
     .await
     .unwrap();
     assert_eq!(references["actorId"], ACTOR_ID);
-    for directory in [&actual, &actual_child] {
+    // The local Actor surface uses the selected alias for owner labels,
+    // whereas the reference identity remains the host's actual owner key.
+    for (directory, canonical) in [(&alias, &actual), (&child, &actual_child)] {
         assert!(
             references["references"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|row| row["ownerPath"] == json!(directory)
-                    && row["path"] == json!(directory.join(".routines/existing.md"))),
+                    && row["path"] == json!(directory.join(".routines/existing.md"))
+                    && row["routineId"] == format!("{}:existing", canonical.display())),
             "{references:?}"
         );
     }

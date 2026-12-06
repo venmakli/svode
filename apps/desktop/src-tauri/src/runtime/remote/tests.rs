@@ -7,6 +7,7 @@ mod git;
 mod process_apps;
 mod recovery;
 mod routines;
+mod sessions;
 mod storage;
 use super::*;
 

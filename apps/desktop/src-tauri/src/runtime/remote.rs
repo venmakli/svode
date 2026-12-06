@@ -282,6 +282,31 @@ impl RemoteRoutes {
             return Ok(None);
         }
         svode_runtime::inspect_operation(operation, params, |address, routing| {
+            // These host-addressed wire calls are connection-owned window
+            // resources, not independent installation-level actions. Their
+            // exact route owns the catalogue/draft/stream or issued Skill
+            // handle; the server proves the object on that channel.
+            if self.is_client_only()
+                && matches!(address, Address::Host)
+                && matches!(
+                    operation,
+                    "agent_runtime_subscribe"
+                        | "agent_runtime_unsubscribe"
+                        | "agent_runtime_release_draft"
+                        | "agent_sessions_hold_catalog"
+                        | "agent_sessions_raise_catalog"
+                        | "agent_sessions_release_catalog"
+                        | "agent_context_list_skill_files"
+                        | "agent_context_read_skill_file"
+                        | "agent_actors_generate_id"
+                )
+            {
+                return self
+                    .window(window)
+                    .filter(|route| route.matches(&address, routing))
+                    .map(Some)
+                    .ok_or(RuntimeError::AddressDenied);
+            }
             // Only release the embedded signal subscriber when a previous
             // local view is retired during a remote opening. This cleanup
             // cannot dispatch any source operation or address a new copy.

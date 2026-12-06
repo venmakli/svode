@@ -491,6 +491,14 @@ impl RemoteProject {
             .as_str()
             .ok_or(RuntimeError::AddressDenied)?
             .to_owned();
+        if self.is_prepared_local()
+            && !standalone_space.map_or_else(
+                || self.is_root(Path::new(&host_project)),
+                |space| self.scope_local_agent_path(&host_project) == space,
+            )
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
         let scope = |path: &str| {
             if let Some(space) = standalone_space {
                 // The owner is read as an independent catalogue (not inherited).
@@ -510,11 +518,11 @@ impl RemoteProject {
                 for row in rows {
                     if let Some(path) = row["ownerPath"].as_str() {
                         row["ownerPath"] = if pointer.ends_with("diagnostics") {
-                            json!(scope(path).unwrap_or_else(|_| related_key(
-                                &self.address,
-                                "diagnostic-owner",
-                                path
-                            )))
+                            json!(scope(path).unwrap_or_else(|_| if self.is_external() {
+                                related_key(&self.address, "diagnostic-owner", path)
+                            } else {
+                                path.to_owned()
+                            }))
                         } else {
                             json!(scope(path)?)
                         };
@@ -526,11 +534,11 @@ impl RemoteProject {
                             row["path"] = if pointer.ends_with("diagnostics") {
                                 json!(
                                     self.scope_host_artifact(&host_project, path)
-                                        .unwrap_or_else(|_| related_key(
-                                            &self.address,
-                                            "diagnostic-path",
-                                            path
-                                        ))
+                                        .unwrap_or_else(|_| if self.is_external() {
+                                            related_key(&self.address, "diagnostic-path", path)
+                                        } else {
+                                            path.to_owned()
+                                        })
                                 )
                             } else {
                                 json!(self.scope_host_artifact(&host_project, path)?)
@@ -540,7 +548,10 @@ impl RemoteProject {
                 }
             }
         }
-        if let Some(fingerprints) = value["ownerFingerprints"].as_object_mut() {
+        if let Some(fingerprints) = value
+            .get_mut("ownerFingerprints")
+            .and_then(Value::as_object_mut)
+        {
             let raw = std::mem::take(fingerprints);
             for (path, version) in raw {
                 fingerprints.insert(scope(&path)?, version);
@@ -561,6 +572,29 @@ impl RemoteProject {
         standalone_space: Option<&str>,
     ) -> Result<(), RuntimeError> {
         if !self.is_external() {
+            if self.is_prepared_local() {
+                match operation {
+                    "agent_actors_get" | "agent_actors_preview_delete_references" => {
+                        self.scope_agent_actor_result(value, standalone_space)?;
+                    }
+                    "agent_context_get_items" | "agent_context_refresh_items" => {
+                        // Keep the raw Skill handle and its server evidence;
+                        // only the selected surface's root paths are projected.
+                        let root = value["projectRoot"]
+                            .as_str()
+                            .ok_or(RuntimeError::AddressDenied)?;
+                        if !self.is_root(Path::new(root)) {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                        value["projectRoot"] = json!(self.root_key());
+                        for field in ["targetRoot", "repositoryRoot"] {
+                            let path = value[field].as_str().ok_or(RuntimeError::AddressDenied)?;
+                            value[field] = json!(self.scope_local_agent_path(path));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return Ok(());
         }
         match operation {

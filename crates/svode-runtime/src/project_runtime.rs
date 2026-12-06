@@ -550,11 +550,16 @@ impl ProjectRuntime {
             .cloned()
     }
 
+    /// Resolve delivery by the physical repository, never by its opaque
+    /// catalogue identity (which remains in the published evidence).
     pub fn actor_invalidation_signals(
         &self,
+        repository: &Path,
         evidence: ActorInvalidationPayload,
     ) -> impl Iterator<Item = Signal> {
-        self.projects_sharing_repository(Path::new(&evidence.repository_id))
+        let repository =
+            std::fs::canonicalize(repository).unwrap_or_else(|_| repository.to_owned());
+        self.projects_sharing_repository(&repository)
             .into_iter()
             .map(move |project_path| {
                 Signal::Actors(ActorSignal::CatalogInvalidated {
@@ -907,6 +912,52 @@ mod tests {
             pending::<()>().await;
         });
         (task, receiver)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actor_catalogue_invalidation_uses_repository_source_not_opaque_id() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let child = first.join("notes");
+        let other = root.join("other");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let runtime = ProjectRuntime::default();
+        runtime
+            .served_roots
+            .lock()
+            .unwrap()
+            .extend([first.clone(), child.clone(), other]);
+        let evidence = svode_core::actors::resolver::ActorCatalogState::new()
+            .mark_repository_dirty(&first)
+            .unwrap();
+        assert!(evidence.repository_id.starts_with("actor-repo-"));
+        let targets = runtime
+            .actor_invalidation_signals(&alias, evidence.clone())
+            .map(|signal| {
+                let Signal::Actors(ActorSignal::CatalogInvalidated {
+                    project_path,
+                    evidence: actual,
+                }) = signal
+                else {
+                    panic!("wrong signal")
+                };
+                assert_eq!(actual.repository_id, evidence.repository_id);
+                assert_eq!(actual.generation, evidence.generation);
+                project_path
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            targets,
+            HashSet::from([
+                system_path::user_facing_path(&first),
+                system_path::user_facing_path(&child)
+            ])
+        );
     }
 
     #[tokio::test]

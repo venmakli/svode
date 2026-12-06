@@ -198,7 +198,7 @@ impl FileWatcher {
                 Ok(evidence) => {
                     for signal in actor_host
                         .project_runtime()
-                        .actor_invalidation_signals(evidence)
+                        .actor_invalidation_signals(repository, evidence)
                     {
                         actor_host.publish_signal(&signal);
                     }

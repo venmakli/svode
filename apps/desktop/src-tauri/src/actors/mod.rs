@@ -3,7 +3,11 @@ pub mod commands;
 pub use svode_core::actors::resolver::ActorCatalogState;
 pub(crate) use svode_core::actors::resolver::ActorInvalidationPayload;
 
-fn emit_invalidation(app: &tauri::AppHandle, payload: ActorInvalidationPayload) {
+fn emit_invalidation(
+    app: &tauri::AppHandle,
+    repository: &std::path::Path,
+    payload: ActorInvalidationPayload,
+) {
     use tauri::Manager;
 
     let (Some(signals), Some(projects)) = (
@@ -12,7 +16,10 @@ fn emit_invalidation(app: &tauri::AppHandle, payload: ActorInvalidationPayload) 
     ) else {
         return;
     };
-    for signal in projects.runtime().actor_invalidation_signals(payload) {
+    for signal in projects
+        .runtime()
+        .actor_invalidation_signals(repository, payload)
+    {
         signals.publish(&signal);
     }
 }
@@ -26,7 +33,7 @@ pub(crate) fn invalidate_repository(
     let payload = app
         .state::<ActorCatalogState>()
         .mark_repository_dirty(repository)?;
-    emit_invalidation(app, payload);
+    emit_invalidation(app, repository, payload);
     Ok(())
 }
 
@@ -62,5 +69,5 @@ pub(crate) fn emit_published(
             return;
         }
     };
-    emit_invalidation(app, payload);
+    emit_invalidation(app, repository, payload);
 }

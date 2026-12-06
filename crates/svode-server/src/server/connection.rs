@@ -536,7 +536,7 @@ impl svode_runtime::actors::host::ActorHost for ClientPlacement {
                 for signal in self
                     .placement
                     .projects()
-                    .actor_invalidation_signals(evidence)
+                    .actor_invalidation_signals(repository, evidence)
                 {
                     self.placement.signals().publish(&signal);
                 }
