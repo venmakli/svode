@@ -31,7 +31,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
 use windows_sys::Win32::{
-    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{ERROR_PIPE_BUSY, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         Pipes::GetNamedPipeServerProcessId,
         Threading::{
@@ -1236,6 +1236,12 @@ fn print_permanent_diagnostics(installation: &Installation) {
     }
 }
 
+fn fixture_pending_hello(error: &local::control::ControlError) -> bool {
+    matches!(error, local::control::ControlError::Timeout(_))
+        || matches!(error, local::control::ControlError::Transport(LocalError::Unavailable(cause))
+            if cause.raw_os_error() == Some(ERROR_PIPE_BUSY as i32))
+}
+
 async fn first_permanent(installation: &Installation, control: &LocalControl) -> ChannelClient {
     let result = timeout(Duration::from_secs(30), async {
         loop {
@@ -1243,10 +1249,11 @@ async fn first_permanent(installation: &Installation, control: &LocalControl) ->
                 Ok(Some(client)) => return Ok(client),
                 Ok(None) | Err(local::control::ControlError::OwnerUnavailable) => {}
                 // Pipe binding precedes enrollment and the actual accept
-                // loop. A timed out hello is transient *only* while the
-                // known installation election remains held. Never launch or
-                // trust an unverified peer, and keep the total deadline.
-                Err(error @ local::control::ControlError::Timeout(_)) => {
+                // loop. A timed out hello or a busy pipe is transient
+                // *only* while the known installation election remains
+                // held. Never launch or trust an unverified peer, and keep
+                // the total deadline.
+                Err(error) if fixture_pending_hello(&error) => {
                     if !local::server_lease_held(installation.config()).await? {
                         return Err(error);
                     }
@@ -1286,7 +1293,7 @@ async fn next_permanent(
                     return client;
                 }
                 Ok(_) | Err(local::control::ControlError::OwnerUnavailable) => {}
-                Err(error @ local::control::ControlError::Timeout(_)) => {
+                Err(error) if fixture_pending_hello(&error) => {
                     if !local::server_lease_held(installation.config())
                         .await
                         .unwrap()
