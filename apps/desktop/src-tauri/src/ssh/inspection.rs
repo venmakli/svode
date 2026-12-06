@@ -1111,7 +1111,11 @@ async fn run_attempt(
                 if !can_connect {
                     return Err(stale());
                 }
-                let device = super::machines::device(app).await?;
+                let device = if expected.is_none() {
+                    super::machines::device_for_connection(app).await?
+                } else {
+                    super::machines::device(app).await?
+                };
                 let before = report.clone();
                 match session
                     .connect_bridge(device.clone(), expected, false)

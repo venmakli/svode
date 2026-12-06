@@ -158,6 +158,27 @@ impl RuntimeIdentity {
         )
     }
 
+    /// An explicit device-side connection may create the durable identity
+    /// before a local runtime is installed or available. This does not start
+    /// or identify an operational instance, and never rebinds foreign data.
+    pub fn ensure_local_device(config_dir: &Path) -> Result<DeviceIdentity, IdentityError> {
+        Self::ensure_local_device_on(
+            config_dir,
+            platform::identity().map_err(IdentityError::Platform)?,
+        )
+    }
+
+    fn ensure_local_device_on(
+        config_dir: &Path,
+        platform: PlatformIdentity,
+    ) -> Result<DeviceIdentity, IdentityError> {
+        let stored = Self::load_stored(config_dir, &platform, false)?;
+        Ok(DeviceIdentity {
+            id: stored.device_id,
+            name: platform.hostname,
+        })
+    }
+
     fn read_local_on(
         config_dir: &Path,
         platform: PlatformIdentity,
@@ -305,8 +326,12 @@ impl RuntimeIdentity {
         Ok((file, stored))
     }
 
-    fn load_on(config_dir: &Path, platform: PlatformIdentity) -> Result<Self, IdentityError> {
-        let binding = binding(&platform);
+    fn load_stored(
+        config_dir: &Path,
+        platform: &PlatformIdentity,
+        allow_rebind: bool,
+    ) -> Result<StoredIdentity, IdentityError> {
+        let binding = binding(platform);
         let file = config_dir.join(IDENTITY_FILE);
 
         let _lock = lock(config_dir)?;
@@ -317,6 +342,7 @@ impl RuntimeIdentity {
         };
         let stored = match previous {
             Some(previous) if previous.binding == binding => previous,
+            Some(_) if !allow_rebind => return Err(IdentityError::Changed),
             _ => {
                 let stored = StoredIdentity {
                     binding,
@@ -332,6 +358,11 @@ impl RuntimeIdentity {
             }
         };
 
+        Ok(stored)
+    }
+
+    fn load_on(config_dir: &Path, platform: PlatformIdentity) -> Result<Self, IdentityError> {
+        let stored = Self::load_stored(config_dir, &platform, true)?;
         Ok(Self {
             machine: MachineIdentity {
                 id: stored.machine_id,
@@ -483,6 +514,27 @@ mod tests {
             RuntimeIdentity::read_local_on(path, platform(2, 1, "other")),
             Err(IdentityError::Changed)
         ));
+        assert_eq!(fs::read(path.join(IDENTITY_FILE)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn explicit_device_identity_precedes_runtime_without_rebinding() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path();
+        assert!(RuntimeIdentity::read_local_on(path, platform(1, 1, "host")).is_err());
+        let device = RuntimeIdentity::ensure_local_device_on(path, platform(1, 1, "host")).unwrap();
+        let bytes = fs::read(path.join(IDENTITY_FILE)).unwrap();
+        let repeated =
+            RuntimeIdentity::ensure_local_device_on(path, platform(1, 1, "renamed")).unwrap();
+        assert_eq!(repeated.id, device.id);
+        assert_eq!(repeated.name, "renamed");
+        assert!(matches!(
+            RuntimeIdentity::ensure_local_device_on(path, platform(2, 1, "other")),
+            Err(IdentityError::Changed)
+        ));
+        assert_eq!(fs::read(path.join(IDENTITY_FILE)).unwrap(), bytes);
+        let host = RuntimeIdentity::load_on(path, platform(1, 1, "host")).unwrap();
+        assert_eq!(host.owner().device_id, device.id);
         assert_eq!(fs::read(path.join(IDENTITY_FILE)).unwrap(), bytes);
     }
 

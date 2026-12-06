@@ -398,6 +398,22 @@ pub(crate) fn read_client_device(config: &Path) -> Result<DeviceIdentity, SshErr
     })
 }
 
+pub(crate) fn ensure_client_device(config: &Path) -> Result<DeviceIdentity, SshError> {
+    RuntimeIdentity::ensure_local_device(config).map_err(SshError::catalog)
+}
+
+/// Only an explicit new connection may initialize a cold device identity.
+/// Passive status and existing bindings continue to use `device` below.
+pub(super) async fn device_for_connection(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
+    if app.state::<RemoteRoutes>().is_client_only() {
+        let config = app.path().app_config_dir().map_err(SshError::catalog)?;
+        return tokio::task::spawn_blocking(move || ensure_client_device(&config))
+            .await
+            .map_err(SshError::catalog)?;
+    }
+    device(app).await
+}
+
 pub(super) async fn device(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
     if app.state::<RemoteRoutes>().is_client_only() {
         let config = app.path().app_config_dir().map_err(SshError::catalog)?;

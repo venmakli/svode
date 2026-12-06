@@ -346,7 +346,9 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_machine_status_profile_and_stop_target_the_same_installation_and_instance() {
     use crate::runtime::remote::status::ConnectionPhase;
-    use crate::ssh::machines::{prepared_local_status, prepared_local_stop, read_client_device};
+    use crate::ssh::machines::{
+        ensure_client_device, prepared_local_status, prepared_local_stop, read_client_device,
+    };
     use svode_runtime::lifecycle::StopOutcome;
     let Some(binary) = binary() else { return };
     tokio::time::timeout(Duration::from_secs(45), async {
@@ -369,6 +371,13 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         assert!(!config_file.exists(), "passive reads cannot initialize an owner");
         let error = prepared_local_stop(&routes, uuid::Uuid::new_v4(), "stale".into()).await.unwrap_err();
         assert_eq!(serde_json::to_value(error).unwrap()["code"], "SSH_RUNTIME_STOPPED");
+        // Adding a remote machine on the very first launch needs the same
+        // durable device identity, but cannot depend on a running local host.
+        let cold_device = ensure_client_device(&config).unwrap();
+        let cold_bytes = fs::read(&config_file).unwrap();
+        assert_eq!(read_client_device(&config).unwrap().id, cold_device.id);
+        assert_eq!(prepared_local_status(&routes).await.phase, ConnectionPhase::RuntimeStopped);
+        assert!(routes.join_local_channel().await.unwrap().is_none());
         let spawn = || async {
             let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
             fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({
@@ -404,6 +413,8 @@ async fn prepared_machine_status_profile_and_stop_target_the_same_installation_a
         let instance = observer.hello().instance_id;
         let device_file = fs::read(&config_file).unwrap();
         let device = read_client_device(&config).unwrap();
+        assert_eq!(device.id, cold_device.id);
+        assert_eq!(device_file, cold_bytes);
         assert_eq!(device.id, observer.hello().caller.device_id);
         assert_eq!(device.name, machine.name);
         assert_eq!(fs::read(&config_file).unwrap(), device_file);
