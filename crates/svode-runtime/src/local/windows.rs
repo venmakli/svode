@@ -39,7 +39,9 @@ use windows_sys::Win32::{
 
 use crate::{Connection, identity::RuntimeHost};
 
-use super::{CONNECT_TIMEOUT, LocalError, Placement, RETRY_INTERVAL, agent_endpoint};
+use super::{
+    CONNECT_TIMEOUT, LocalError, LocalOwner, Placement, RETRY_INTERVAL, agent_endpoint, owner,
+};
 
 #[path = "windows_owner.rs"]
 mod windows_owner;
@@ -307,6 +309,7 @@ impl PrivateListener {
             return Ok(LocalChannel {
                 pipe,
                 first: Some(first),
+                _owner: None,
             });
         }
     }
@@ -336,6 +339,9 @@ async fn connect_private(endpoint: Endpoint) -> Result<NamedPipeClient, LocalErr
 pub struct LocalChannel {
     pipe: NamedPipeServer,
     first: Option<u8>,
+    // The elected server remains alive until its accepted channels drain.
+    // Dormant transport-only Agent/Interface fixtures do not elect an owner.
+    _owner: Option<LocalOwner>,
 }
 
 impl AsyncRead for LocalChannel {
@@ -397,6 +403,61 @@ impl InterfaceListener {
 /// electing a runtime, or falling back to the Agent role.
 pub async fn connect(config: &Path) -> Result<NamedPipeClient, LocalError> {
     connect_private(Endpoint::for_interface(config).await?).await
+}
+
+/// One elected local server. The same private Interface transport is used
+/// whether a server is brought up in a foreground fixture or by a manager.
+pub struct LocalListener {
+    interface: InterfaceListener,
+    owner: LocalOwner,
+}
+
+impl LocalListener {
+    pub fn owner(&self) -> &LocalOwner {
+        &self.owner
+    }
+
+    pub async fn accept(&mut self) -> Result<(LocalChannel, Connection), LocalError> {
+        let (mut channel, caller) = self.interface.accept().await?;
+        channel._owner = Some(self.owner.clone());
+        Ok((channel, caller))
+    }
+}
+
+pub enum LocalStart {
+    Serve(Box<LocalListener>),
+    Connected(NamedPipeClient),
+}
+
+/// Elect under the same OS lease as Unix, or connect to a still-elected
+/// instance. A missing pipe is never by itself permission to take over.
+pub async fn start_or_connect(host: Arc<RuntimeHost>) -> Result<LocalStart, LocalError> {
+    let config = host.config_dir().to_owned();
+    let dir = tokio::task::spawn_blocking(move || StateDir::open(&config)).await??;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        let try_dir = dir.clone();
+        let server = host.clone();
+        if let Some(owner) =
+            tokio::task::spawn_blocking(move || owner::try_elect(&server, &try_dir)).await??
+        {
+            let interface = InterfaceListener::bind(host.clone()).await?;
+            return Ok(LocalStart::Serve(Box::new(LocalListener {
+                interface,
+                owner,
+            })));
+        }
+        match connect(host.config_dir()).await {
+            Ok(stream) => return Ok(LocalStart::Connected(stream)),
+            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                if Instant::now() >= deadline {
+                    return Err(LocalError::Unavailable(error));
+                }
+                sleep(RETRY_INTERVAL).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(super) struct AgentListener(PrivateListener);

@@ -1,34 +1,43 @@
-//! Client-only control of the Unix Interface endpoint. Explicit bootstrap
+//! Client-only control of the private Interface endpoint. Explicit bootstrap
 //! delegates to the server binary's existing startup/manager command; calls
 //! after admission use the direct private R2 socket, not a second transport.
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Map, json};
-use svode_core::runtime::{
-    device,
-    identity::{IdentityError, RuntimeIdentity},
-};
+#[cfg(unix)]
+use svode_core::runtime::device;
+use svode_core::runtime::identity::{IdentityError, RuntimeIdentity};
+#[cfg(unix)]
 use tokio::io::{BufReader, join};
-use tokio::net::UnixStream;
+#[cfg(unix)]
+use tokio::net::UnixStream as ClientStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeClient as ClientStream;
+#[cfg(unix)]
 use tokio::process::Command;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::timeout;
+#[cfg(unix)]
+use tokio::time::{Instant, sleep};
 
 use crate::Projection;
 use crate::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, RequestAddress, SUPPORTED_GENERATIONS,
 };
 use crate::lifecycle::{LifecycleStatus, STATUS_OPERATION, STOP_OPERATION, StopOutcome};
+#[cfg(unix)]
 use crate::ssh_bridge::wait_for_ready;
 
-use super::{LocalError, connect, server_lease_held, unix::verify_server_instance};
+use super::{LocalError, connect, owner::verify_server_instance, server_lease_held};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 // The existing server startup lock permits a concurrent launcher to wait
 // up to 20 seconds, then waits up to 12 seconds for the user manager.
+#[cfg(unix)]
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +68,7 @@ pub enum ControlError {
 
 /// The legacy server startup/bridge and direct clients use the same test for
 /// a missing socket. A missing endpoint alone is not proof of a free owner.
-pub async fn connect_existing(config: &Path) -> Result<Option<UnixStream>, LocalError> {
+pub async fn connect_existing(config: &Path) -> Result<Option<ClientStream>, LocalError> {
     match connect(config).await {
         Ok(io) => Ok(Some(io)),
         Err(LocalError::Io(error))
@@ -128,7 +137,7 @@ impl LocalControl {
         }
     }
 
-    async fn verify(&self, client: &ChannelClient) -> Result<(), ControlError> {
+    pub async fn verify(&self, client: &ChannelClient) -> Result<(), ControlError> {
         let config = self.config.clone();
         let (machine, caller) =
             tokio::task::spawn_blocking(move || RuntimeIdentity::read_local(&config))
@@ -189,6 +198,7 @@ impl LocalControl {
     /// Explicit, host-only startup using a known executable of the caller's
     /// isolated same-revision bundle. Installed bundle selection and legacy
     /// writer admission belong to the later migration gate.
+    #[cfg(unix)]
     pub async fn start_or_join(&self, executable: &Path) -> Result<ChannelClient, ControlError> {
         if !executable.is_absolute() || device::config_dir().as_ref() != Some(&self.config) {
             return Err(ControlError::InvalidBootstrap);
@@ -251,6 +261,7 @@ impl LocalControl {
     }
 }
 
+#[cfg(unix)]
 async fn running(client: ChannelClient) -> Result<ChannelClient, ControlError> {
     if status(&client).await?.stopping {
         return Err(ControlError::Stopping);

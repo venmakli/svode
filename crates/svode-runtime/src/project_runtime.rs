@@ -62,7 +62,6 @@ pub struct ProjectRuntime {
     watchers: FileWatcher,
     // A project stays served if its configuration or cache cannot be opened.
     served_roots: Mutex<HashSet<PathBuf>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     claims: Mutex<HashMap<PathBuf, crate::local::ProjectLease>>,
     lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
@@ -85,7 +84,6 @@ impl Default for ProjectRuntime {
             sessions: ProjectSessions::new(),
             watchers: FileWatcher::default(),
             served_roots: Mutex::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             claims: Mutex::default(),
             lifecycle: Mutex::default(),
             index_tasks: Mutex::default(),
@@ -96,13 +94,11 @@ impl Default for ProjectRuntime {
 /// A provisioning operation retains the same physical claim as project service
 /// without publishing operational stores. The ProjectAccess owner serializes
 /// preparation against explicit opening/retirement.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct PreparationClaim<'a> {
     runtime: &'a ProjectRuntime,
     inserted: Option<PathBuf>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for PreparationClaim<'_> {
     fn drop(&mut self) {
         if let Some(project) = self.inserted.take() {
@@ -173,6 +169,10 @@ impl ProjectRuntime {
                     .get(&project)
                     .cloned()
                     .ok_or_else(crate::apps::process::app_project_not_open)?,
+                // The legacy Windows embedded Desktop has no claim. The
+                // standalone server supplies one and open_owner verifies it.
+                #[cfg(windows)]
+                claim: self.claims.lock().unwrap().get(&project).cloned(),
                 _work: work,
             };
             Some(hold)
@@ -301,7 +301,6 @@ impl ProjectRuntime {
     /// Register an already acquired physical lease for the Git host's
     /// authorization checks during preparation. Do not open stores or replace
     /// a previously served project's claim.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn preparation_claim(
         &self,
         project: &Path,
@@ -324,7 +323,6 @@ impl ProjectRuntime {
     }
 
     /// Retain ownership over preparation, watchers, stores and their cleanup.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub async fn open_claimed_project(
         &self,
         host: &impl ProjectHost,
@@ -440,7 +438,6 @@ impl ProjectRuntime {
         if !keep_routine_stores {
             self.close_routine_stores(project).await;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.claims.lock().unwrap().remove(project);
     }
 
@@ -474,7 +471,6 @@ impl ProjectRuntime {
         self.apps.kill_all();
         self.watchers.clear();
         let mut projects = self.served_roots.lock().unwrap().clone();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         projects.extend(self.claims.lock().unwrap().keys().cloned());
         projects.extend(self.index.project_roots().await);
         for project in projects {
@@ -485,7 +481,6 @@ impl ProjectRuntime {
     }
 
     /// Retain precisely the project chosen for a terminal, not overlapping Projects.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn hold_project(&self, project: &Path) -> Option<svode_agents::turns::TurnHold> {
         let claims = self.claims.lock().unwrap();
         let claim = claims.get(project)?;
@@ -496,40 +491,31 @@ impl ProjectRuntime {
     /// Keep background work on a managed repository inside the lifetime of
     /// every served project that contains it or is contained by it.
     pub fn hold_repository(&self, repository: &Path) -> Option<svode_agents::turns::TurnHold> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            // Git's work owner canonicalizes the repository, while registry
-            // paths may use symlink aliases. Match the physical tree as well
-            // as the original lexical path, without resolving under the mutex.
-            let claims = self.claims.lock().unwrap().clone();
-            if claims.is_empty() {
-                return None;
-            }
-            let canonical_repository = repository.canonicalize().ok();
-            let overlaps =
-                |left: &Path, right: &Path| left.starts_with(right) || right.starts_with(left);
-            let holds: Vec<_> = claims
-                .into_iter()
-                .filter_map(|(root, claim)| {
-                    let matched = overlaps(&root, repository)
-                        || canonical_repository.as_ref().is_some_and(|repository| {
-                            root.canonicalize()
-                                .is_ok_and(|root| overlaps(&root, repository))
-                        });
-                    matched.then_some(claim)
-                })
-                .collect();
-            (!holds.is_empty()).then(|| Arc::new(holds) as svode_agents::turns::TurnHold)
+        // Git's work owner canonicalizes the repository, while registry
+        // paths may use symlink aliases. Match the physical tree as well
+        // as the original lexical path, without resolving under the mutex.
+        let claims = self.claims.lock().unwrap().clone();
+        if claims.is_empty() {
+            return None;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = repository;
-            None
-        }
+        let canonical_repository = repository.canonicalize().ok();
+        let overlaps =
+            |left: &Path, right: &Path| left.starts_with(right) || right.starts_with(left);
+        let holds: Vec<_> = claims
+            .into_iter()
+            .filter_map(|(root, claim)| {
+                let matched = overlaps(&root, repository)
+                    || canonical_repository.as_ref().is_some_and(|repository| {
+                        root.canonicalize()
+                            .is_ok_and(|root| overlaps(&root, repository))
+                    });
+                matched.then_some(claim)
+            })
+            .collect();
+        (!holds.is_empty()).then(|| Arc::new(holds) as svode_agents::turns::TurnHold)
     }
 
     /// Revalidate the owned folder before admitting work by its registry path.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn owns_project(&self, project: &Path) -> bool {
         self.claims
             .lock()
@@ -541,7 +527,6 @@ impl ProjectRuntime {
     /// Repository source permission follows the actual retained project
     /// claim, including preparation before the index is published. A nested
     /// independently claimed repository does not authorize its physical parent.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn claimed_project_for_path(&self, path: &Path) -> Option<PathBuf> {
         let path = path.canonicalize().ok()?;
         self.claims

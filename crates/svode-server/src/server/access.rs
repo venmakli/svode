@@ -12,7 +12,9 @@ use svode_runtime::local::{LocalOwner, ProjectLease, try_lock_startup};
 use svode_runtime::project_open::{LocalSelectionOutcome, ProjectSelection};
 use tokio::sync::Mutex;
 
-use super::{Result, project_host::ProjectPlacement, service};
+use super::project_host::ProjectPlacement;
+#[cfg(unix)]
+use super::{Result, service};
 
 /// The accepting server establishes this from authenticated connection
 /// identity, never from an operation's capability or request fields.
@@ -41,6 +43,7 @@ struct HostedProject {
     root: PathBuf,
     // Startup projects already have an explicit lifetime; a selected
     // project follows service approvals once its temporary access ends.
+    #[cfg(unix)]
     transient: bool,
 }
 
@@ -137,9 +140,13 @@ impl ProjectAccess {
         let host = self.placement.identity();
         // Local startup commands already hold this lock when calling the
         // legacy open operation. Owner selection takes it before project access.
-        let startup = try_lock_startup(host.config_dir())
+        let _startup = try_lock_startup(host.config_dir())
             .await
             .map_err(AppError::from)?;
+        #[cfg(windows)]
+        if !authority.is_local() {
+            return Err(RuntimeError::AddressDenied);
+        }
         let (path, expected) = match selection {
             ProjectSelection::Path { path } => (path, None),
             ProjectSelection::Registered { address } => {
@@ -211,8 +218,15 @@ impl ProjectAccess {
                     }
                     Ok(())
                 } else {
-                    service::record_selection(&startup, host, id)
-                        .map_err(|error| AppError::Storage(error.to_string()))
+                    #[cfg(unix)]
+                    {
+                        service::record_selection(&_startup, host, id)
+                            .map_err(|error| AppError::Storage(error.to_string()))
+                    }
+                    #[cfg(windows)]
+                    Err(AppError::General(
+                        "Non-local selection is not available on Windows".into(),
+                    ))
                 }
             })
             .await?;
@@ -535,6 +549,7 @@ impl ProjectAccess {
                         id.clone(),
                         HostedProject {
                             root: path,
+                            #[cfg(unix)]
                             transient: true,
                         },
                     );
@@ -560,7 +575,7 @@ impl ProjectAccess {
         delete_files: bool,
     ) -> std::result::Result<(), AppError> {
         let host = self.placement.identity();
-        let startup = try_lock_startup(host.config_dir())
+        let _startup = try_lock_startup(host.config_dir())
             .await
             .map_err(AppError::from)?;
         let mut hosted = self.hosted.lock().await;
@@ -610,7 +625,8 @@ impl ProjectAccess {
         if delete_files && project.exists() {
             self.placement.authorize_repository(&project).await?;
         }
-        let previous = service::remove_selection(&startup, host, &id)
+        #[cfg(unix)]
+        let previous = service::remove_selection(&_startup, host, &id)
             .map_err(|error| AppError::Storage(error.to_string()))?;
         if hosted.contains_key(&id)
             || self
@@ -652,8 +668,9 @@ impl ProjectAccess {
         .map_err(|error| AppError::General(format!("Project removal failed: {error}")))
         .and_then(|result| result);
         if let Err(error) = result {
+            #[cfg(unix)]
             if let Some(previous) = previous {
-                if let Err(restore) = service::restore_selection(&startup, previous) {
+                if let Err(restore) = service::restore_selection(&_startup, previous) {
                     tracing::warn!(%restore, "could not restore project approval after removal failure");
                 }
             }
@@ -686,6 +703,7 @@ impl ProjectAccess {
             id,
             HostedProject {
                 root: path.to_path_buf(),
+                #[cfg(unix)]
                 transient: false,
             },
         );
@@ -708,6 +726,7 @@ impl ProjectAccess {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(super) async fn reap(&self) -> Result<()> {
         let approved = service::Config::read(self.placement.identity().config_dir())?.projects;
         let mut hosted = self.hosted.lock().await;
@@ -767,7 +786,7 @@ fn registry_error(error: registry::RegistryError, id: &str) -> AppError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::admission_path;
 

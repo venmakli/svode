@@ -21,7 +21,8 @@ use svode_runtime::lifecycle::{
 use svode_runtime::local::{self, LocalError, LocalOwner, LocalStartup, Placement, lock_startup};
 use svode_runtime::project_open::OPEN_OPERATION;
 
-use super::launch::{LaunchSpec, Manager, launch_environment, replace_file};
+use super::LaunchSpec;
+use super::launch::{Manager, launch_environment, replace_file};
 use super::{CONNECT_TIMEOUT, Result, START_TIMEOUT, join, parse_projects};
 use super::{print_json, request_stop, status, verify_projects};
 

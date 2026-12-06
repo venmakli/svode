@@ -81,6 +81,8 @@ impl AppProcessKey {
 pub struct AppProjectHold {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) claim: crate::local::ProjectLease,
+    #[cfg(windows)]
+    pub(crate) claim: Option<crate::local::ProjectLease>,
     pub(crate) _work: Option<Arc<WorkLease>>,
 }
 
@@ -90,9 +92,11 @@ impl AppProjectHold {
         {
             self.claim.validate(_project).is_ok()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
         {
-            true
+            self.claim
+                .as_ref()
+                .is_none_or(|claim| claim.validate(_project).is_ok())
         }
     }
 }

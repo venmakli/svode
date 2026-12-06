@@ -769,7 +769,6 @@ pub enum AppError {
     #[error("{0}")]
     CustomAgent(svode_agents::custom::CustomAgentError),
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[error(transparent)]
     LocalOwnership(#[from] crate::local::LocalError),
 
@@ -834,11 +833,9 @@ impl AppError {
             AppError::AgentRuntime(_) => "agent_runtime",
             AppError::AgentAdapter(_) => "agent_adapter",
             AppError::CustomAgent(_) => "custom_agent",
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             AppError::LocalOwnership(crate::local::LocalError::ProjectOwned(_)) => {
                 "project_runtime_owned"
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             AppError::LocalOwnership(_) => "project_runtime_ownership_unavailable",
             AppError::RuntimeCapabilityUnavailable => "capability_unavailable",
             AppError::General(_) => "general",

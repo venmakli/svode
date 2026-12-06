@@ -1,9 +1,9 @@
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod server;
 
 use std::process::ExitCode;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let legacy_alias = args
@@ -27,8 +27,8 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn main() -> ExitCode {
-    eprintln!("svode-server requires macOS or Linux");
+    eprintln!("svode-server requires macOS, Linux or Windows");
     ExitCode::FAILURE
 }

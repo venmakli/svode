@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -267,6 +267,99 @@ fn instance_alive_locked(dir: &StateDir, instance: Uuid) -> Result<bool, LocalEr
 
 fn instance_file(instance: Uuid) -> String {
     format!("i-{}", instance.simple())
+}
+
+/// Read-only evidence of a live elected server and its announced instance.
+pub(super) async fn verify_server_instance(
+    config_dir: &Path,
+    instance: uuid::Uuid,
+) -> Result<bool, LocalError> {
+    let config = config_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dir = StateDir::existing(&config)?;
+        let election = dir.lock_file("d", false)?;
+        if try_exclusive(&election)? {
+            LockedFile::new(election).release()?;
+            return Ok(false);
+        }
+        instance_alive(&dir, instance)
+    })
+    .await?
+}
+
+/// Checks the server election lease, including startup and shutdown when a
+/// listener may be bound but cannot answer a handshake.
+pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
+    let config = config_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        match StateDir::existing(&config).and_then(|dir| dir.lock_file("d", false)) {
+            Ok(lease) => {
+                if try_exclusive(&lease)? {
+                    LockedFile::new(lease).release()?;
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+            Err(LocalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
+    .await?
+}
+
+/// Serializes explicit launch requests and their manager configuration.
+pub struct LocalStartup {
+    _lock: LockedFile,
+    dir: StateDir,
+}
+
+impl LocalStartup {
+    pub fn directory(&self) -> &Path {
+        self.dir.directory()
+    }
+}
+
+pub async fn lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
+    startup_lock(config_dir, Duration::from_secs(20)).await
+}
+
+/// A running operation must not wait for a startup command that may be
+/// waiting for this runtime to retire.
+pub async fn try_lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
+    startup_lock(config_dir, Duration::ZERO).await
+}
+
+async fn startup_lock(config_dir: &Path, timeout: Duration) -> Result<LocalStartup, LocalError> {
+    let config = config_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dir = StateDir::open(&config)?;
+        let lock = dir.lock_file("start", true)?;
+        let deadline = Instant::now() + timeout;
+        while !try_exclusive(&lock)? {
+            if Instant::now() >= deadline {
+                return Err(LocalError::OwnershipBusy);
+            }
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+        Ok(LocalStartup {
+            _lock: LockedFile::new(lock),
+            dir,
+        })
+    })
+    .await?
+}
+
+/// Acquire the installation election before the receiving transport binds.
+pub(super) fn try_elect(
+    host: &RuntimeHost,
+    dir: &StateDir,
+) -> Result<Option<LocalOwner>, LocalError> {
+    let election = dir.lock_file("d", true)?;
+    if !try_exclusive(&election)? {
+        return Ok(None);
+    }
+    LocalOwner::new(host, dir.clone(), Placement::Standalone, Some(election)).map(Some)
 }
 
 #[cfg(test)]

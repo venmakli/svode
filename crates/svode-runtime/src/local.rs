@@ -19,27 +19,27 @@ use crate::channel::{
 use crate::identity::RuntimeHost;
 use crate::{ChannelRegistry, Connection, Projection};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use unix as platform;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use unix::{
-    LocalChannel, LocalListener, LocalStart, LocalStartup, connect, lock_startup,
-    server_lease_held, start_or_connect, try_lock_startup,
-};
+pub use unix::{LocalChannel, LocalListener, LocalStart, connect, start_or_connect};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
-pub use windows::{InterfaceListener, LocalChannel, connect};
+pub use windows::{
+    InterfaceListener, LocalChannel, LocalListener, LocalStart, connect, start_or_connect,
+};
 
 mod owner;
-pub use owner::{LocalOwner, ProjectLease};
+pub use owner::{
+    LocalOwner, LocalStartup, ProjectLease, lock_startup, server_lease_held, try_lock_startup,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(10);

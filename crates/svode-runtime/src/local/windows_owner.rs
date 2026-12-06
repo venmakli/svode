@@ -155,6 +155,19 @@ impl StateDir {
         {
             return Err(error.into());
         }
+        Self::from_existing_path(path, owner)
+    }
+
+    pub(in crate::local) fn existing(config: &Path) -> Result<Self, LocalError> {
+        let path = config.canonicalize()?.join(".rt");
+        Self::from_existing_path(path, owner_sid()?)
+    }
+
+    pub(in crate::local) fn directory(&self) -> &Path {
+        &self.path
+    }
+
+    fn from_existing_path(path: PathBuf, owner: String) -> Result<Self, LocalError> {
         let directory = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)

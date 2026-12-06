@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
@@ -40,8 +40,12 @@ impl StateDir {
         directory.verify_directory()
     }
 
-    fn existing(config: &Path) -> Result<Self, LocalError> {
+    pub(super) fn existing(config: &Path) -> Result<Self, LocalError> {
         Self::inspect_config(config)?.verify_directory()
+    }
+
+    pub(super) fn directory(&self) -> &Path {
+        &self.path
     }
 
     fn inspect_config(config: &Path) -> Result<Self, LocalError> {
@@ -145,87 +149,6 @@ pub async fn connect(config_dir: &Path) -> Result<UnixStream, LocalError> {
     dir.connect("s").await
 }
 
-/// Read-only evidence of a live elected server and its announced instance.
-pub(super) async fn verify_server_instance(
-    config_dir: &Path,
-    instance: uuid::Uuid,
-) -> Result<bool, LocalError> {
-    let config = config_dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let dir = StateDir::existing(&config)?;
-        let election = dir.lock_file("d", false)?;
-        if try_exclusive(&election)? {
-            LockedFile::new(election).release()?;
-            return Ok(false);
-        }
-        owner::instance_alive(&dir, instance)
-    })
-    .await?
-}
-
-/// Checks the server election lease, including startup and shutdown when a
-/// listener may be bound but cannot answer a handshake.
-pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
-    let config = config_dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        match StateDir::existing(&config).and_then(|dir| dir.lock_file("d", false)) {
-            Ok(lease) => {
-                if try_exclusive(&lease)? {
-                    LockedFile::new(lease).release()?;
-                    Ok(false)
-                } else {
-                    Ok(true)
-                }
-            }
-            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    })
-    .await?
-}
-
-/// Serializes explicit launch requests and their manager configuration.
-pub struct LocalStartup {
-    _lock: LockedFile,
-    dir: PathBuf,
-}
-
-impl LocalStartup {
-    pub fn directory(&self) -> &Path {
-        &self.dir
-    }
-}
-
-pub async fn lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
-    startup_lock(config_dir, Duration::from_secs(20)).await
-}
-
-/// A running operation must not wait for a startup command that may be
-/// waiting for this runtime to retire.
-pub async fn try_lock_startup(config_dir: &Path) -> Result<LocalStartup, LocalError> {
-    startup_lock(config_dir, Duration::ZERO).await
-}
-
-async fn startup_lock(config_dir: &Path, timeout: Duration) -> Result<LocalStartup, LocalError> {
-    let config = config_dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let dir = StateDir::open(&config)?;
-        let lock = dir.lock_file("start", true)?;
-        let deadline = Instant::now() + timeout;
-        while !try_exclusive(&lock)? {
-            if Instant::now() >= deadline {
-                return Err(LocalError::OwnershipBusy);
-            }
-            std::thread::sleep(RETRY_INTERVAL);
-        }
-        Ok(LocalStartup {
-            _lock: LockedFile::new(lock),
-            dir: dir.path,
-        })
-    })
-    .await?
-}
-
 /// Elect a single listener or attach to the current owner. A contender may
 /// see the election lock before the winner has bound its socket.
 pub async fn start_or_connect(host: Arc<RuntimeHost>) -> Result<LocalStart, LocalError> {
@@ -269,12 +192,9 @@ struct BoundSocket {
 
 impl BoundSocket {
     fn try_bind(host: &RuntimeHost, dir: StateDir) -> Result<Option<Self>, LocalError> {
-        let election = dir.lock_file("d", true)?;
-        if !try_exclusive(&election)? {
+        let Some(owner) = owner::try_elect(host, &dir)? else {
             return Ok(None);
-        }
-
-        let owner = LocalOwner::new(host, dir.clone(), Placement::Standalone, Some(election))?;
+        };
         let (listener, socket) = bind_socket(&dir, "s")?;
         Ok(Some(Self {
             listener,

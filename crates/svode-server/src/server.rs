@@ -1,33 +1,48 @@
 mod access;
+#[cfg(unix)]
 mod bridge;
 mod connection;
+#[cfg(unix)]
 mod launch;
 mod project_host;
+#[cfg(unix)]
 mod service;
+#[cfg(unix)]
 mod update;
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
-use serde_json::{Map, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Map;
+#[cfg(unix)]
+use serde_json::json;
 use svode_core::project::registry;
 use svode_core::runtime::device;
+#[cfg(unix)]
 use svode_install::Layout;
 use svode_runtime::channel::{
-    ChannelClient, ChannelError, ChannelResources, ClientClass, ClientHello, RequestAddress,
+    ChannelClient, ChannelResources, ClientClass, ClientHello, RequestAddress,
     SUPPORTED_GENERATIONS, serve_channel_with_registry,
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
-use svode_runtime::lifecycle::{Lifecycle, RuntimeMode, StopOutcome};
-use svode_runtime::local::control::{connect_existing, request_stop, status};
-use svode_runtime::local::{
-    LocalError, LocalListener, LocalStart, ProjectLease, lock_startup, start_or_connect,
+use svode_runtime::lifecycle::{
+    BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
+    Supervisor,
 };
+#[cfg(unix)]
+use svode_runtime::local::control::{connect_existing, request_stop, status};
+#[cfg(unix)]
+use svode_runtime::local::lock_startup;
+use svode_runtime::local::{LocalError, LocalListener, LocalStart, ProjectLease, start_or_connect};
+#[cfg(unix)]
+use svode_runtime::{channel::ChannelError, lifecycle::StopOutcome};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -44,6 +59,28 @@ const START_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchSpec {
+    paths: Vec<PathBuf>,
+    guarantees: Guarantees,
+}
+
+fn foreground_spec(paths: Vec<PathBuf>) -> LaunchSpec {
+    LaunchSpec {
+        paths,
+        guarantees: Guarantees {
+            mode: RuntimeMode::OnDemand,
+            supervisor: Supervisor::Foreground,
+            last_logout: LoginSurvival::Unknown,
+            boot_start: BootStart::NotStarted,
+            condition: HostCondition::ForegroundProcess,
+            action: OwnerAction::ConnectExplicitly,
+        },
+    }
+}
+
+#[cfg(unix)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let mut restart = update::Restart::from_environment()?;
     let mut args = args.into_iter().peekable();
@@ -80,6 +117,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(unix)]
 async fn run_installation(
     mut args: std::iter::Peekable<impl Iterator<Item = OsString>>,
     restart: &mut Option<update::Restart>,
@@ -177,33 +215,90 @@ async fn run_installation(
                 if paths.is_empty() {
                     return Err("Specify one or more existing projects with --project".into());
                 }
-                launch::LaunchSpec {
-                    paths,
-                    guarantees: launch::foreground(),
-                }
+                foreground_spec(paths)
             };
-            let runtime = Arc::new(RuntimeHost::open(&config)?);
-            match local_start(runtime.clone(), restart.is_some()).await? {
-                LocalStart::Serve(listener) => {
-                    serve(listener, runtime, data, spec, managed, restart).await?
-                }
-                LocalStart::Connected(io) => {
-                    if restart.is_some() {
-                        return Err("Another Svode runtime claimed the replacement endpoint".into());
-                    }
-                    if permanent {
-                        return Err("A different runtime is already running".into());
-                    }
-                    let client =
-                        tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello()))
-                            .await??;
-                    verify_projects(&client, &runtime, &spec.paths).await?;
-                    println!("Connected to Svode runtime {}", client.hello().instance_id);
-                }
-            }
+            run_placement(&config, data, spec, managed, permanent, restart).await?;
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+// No production launch, service or install selection is enabled on Windows
+// until the manager/installation gates. This explicit isolated fixture runs
+// the actual standalone placement, not a second mock runtime.
+#[cfg(windows)]
+pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
+    let mut args = args.into_iter();
+    match args.next().as_deref().and_then(|command| command.to_str()) {
+        Some("--help" | "-h") => println!(
+            "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --version"
+        ),
+        Some("--version" | "-V") => println!("svode-server {BUILD}"),
+        Some("--fixture-foreground") => {
+            let identifier = std::env::var(device::PRODUCT_IDENTIFIER_ENV)?;
+            if !identifier.starts_with("svode-fixture-") {
+                return Err(
+                    "Windows foreground requires an isolated svode-fixture-* installation".into(),
+                );
+            }
+            let config =
+                device::config_dir().ok_or("No Svode configuration directory is available")?;
+            let data = device::data_dir().ok_or("No Svode data directory is available")?;
+            let spec = foreground_spec(parse_projects(args)?);
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run_placement(&config, data, spec, false, false))?;
+        }
+        _ => return Err("Windows local startup is not enabled outside an explicit fixture".into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run_placement(
+    config: &Path,
+    data: PathBuf,
+    spec: LaunchSpec,
+    managed: bool,
+    permanent: bool,
+    #[cfg(unix)] restart: &mut Option<update::Restart>,
+) -> Result<()> {
+    #[cfg(unix)]
+    let replacing = restart.is_some();
+    #[cfg(windows)]
+    let replacing = false;
+    let runtime = Arc::new(RuntimeHost::open(config)?);
+    match local_start(runtime.clone(), replacing).await? {
+        LocalStart::Serve(listener) => {
+            serve(
+                listener,
+                runtime,
+                data,
+                spec,
+                managed,
+                #[cfg(unix)]
+                restart,
+            )
+            .await?
+        }
+        LocalStart::Connected(io) => {
+            if replacing {
+                return Err("Another Svode runtime claimed the replacement endpoint".into());
+            }
+            if permanent {
+                return Err("A different runtime is already running".into());
+            }
+            let client = tokio::time::timeout(CONNECT_TIMEOUT, ChannelClient::connect(io, hello()))
+                .await??;
+            #[cfg(windows)]
+            svode_runtime::local::control::LocalControl::new(config, BUILD)
+                .verify(&client)
+                .await?;
+            verify_projects(&client, &runtime, &spec.paths).await?;
+            println!("Connected to Svode runtime {}", client.hello().instance_id);
+        }
+    }
+    Ok(())
 }
 
 async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<LocalStart> {
@@ -219,6 +314,7 @@ async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<Local
     .await??)
 }
 
+#[cfg(unix)]
 async fn join(config: &Path) -> Result<Option<ChannelClient>> {
     let Some(io) = connect_existing(config).await? else {
         return Ok(None);
@@ -239,6 +335,7 @@ async fn join(config: &Path) -> Result<Option<ChannelClient>> {
     }
 }
 
+#[cfg(unix)]
 async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, bool)> {
     let runtime = RuntimeHost::open(config)?;
     let launch_lock = lock_startup(config).await?;
@@ -298,6 +395,7 @@ async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, boo
     Ok((client, true))
 }
 
+#[cfg(unix)]
 async fn open_requested_projects(
     client: &ChannelClient,
     runtime: &RuntimeHost,
@@ -345,6 +443,7 @@ async fn verify_projects(
     Ok(())
 }
 
+#[cfg(unix)]
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
@@ -381,11 +480,13 @@ async fn serve(
     listener: Box<LocalListener>,
     runtime: Arc<RuntimeHost>,
     data: PathBuf,
-    spec: launch::LaunchSpec,
+    spec: LaunchSpec,
     managed: bool,
-    restart: &mut Option<update::Restart>,
+    #[cfg(unix)] restart: &mut Option<update::Restart>,
 ) -> Result<()> {
+    #[cfg(unix)]
     let mut installed = update::Installed::register(restart.as_ref())?;
+    #[cfg(unix)]
     if let Some(handoff) = restart.as_mut() {
         if installed.is_none() {
             return Err("The replacement is not the active Svode bundle".into());
@@ -393,35 +494,54 @@ async fn serve(
         handoff.enrolled();
     }
     let lifecycle = Lifecycle::new(runtime.identity().instance_id, spec.guarantees);
+    #[cfg(unix)]
     let mut terminated = signal(SignalKind::terminate())?;
+    #[cfg(unix)]
     let mut interrupted = signal(SignalKind::interrupt())?;
+    #[cfg(windows)]
+    let mut interrupted = tokio::signal::windows::ctrl_c()?;
+    let shutdown = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = terminated.recv() => {},
+            _ = interrupted.recv() => {},
+        }
+        #[cfg(windows)]
+        interrupted.recv().await;
+    };
+    tokio::pin!(shutdown);
     let permanent = spec.guarantees.mode == RuntimeMode::Permanent;
     let placement = ProjectPlacement::new(runtime.clone(), &data, lifecycle.clone());
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     if permanent {
-        let current = service::Config::read(runtime.config_dir())?;
-        if !current.enabled() {
-            return service::refuse_disabled_handoff(restart.is_some());
-        }
-        for path in spec.paths {
-            let opened = async {
-                let claim = listener.owner().claim_project(&path)?;
-                // Recheck the registry. Approval came from an existing
-                // entry and must never be used to recreate a missing one.
-                let entry = registry::find_by_path(runtime.config_dir(), &path)?;
-                if !current.projects.contains(&entry.id) {
-                    return Err("Project is not approved for service".into());
-                }
-                access.open_startup_project(&path, claim).await?;
-                Ok::<_, Box<dyn std::error::Error>>(())
+        #[cfg(windows)]
+        return Err("Windows permanent service is not enabled yet".into());
+        #[cfg(unix)]
+        {
+            let current = service::Config::read(runtime.config_dir())?;
+            if !current.enabled() {
+                return service::refuse_disabled_handoff(restart.is_some());
             }
-            .await;
-            if let Err(error) = opened {
-                if restart.is_some() {
-                    placement.shutdown().await;
-                    return Err(error);
+            for path in spec.paths {
+                let opened = async {
+                    let claim = listener.owner().claim_project(&path)?;
+                    // Recheck the registry. Approval came from an existing
+                    // entry and must never be used to recreate a missing one.
+                    let entry = registry::find_by_path(runtime.config_dir(), &path)?;
+                    if !current.projects.contains(&entry.id) {
+                        return Err("Project is not approved for service".into());
+                    }
+                    access.open_startup_project(&path, claim).await?;
+                    Ok::<_, Box<dyn std::error::Error>>(())
                 }
-                tracing::warn!(path = %path.display(), %error, "Service project could not be opened");
+                .await;
+                if let Err(error) = opened {
+                    if restart.is_some() {
+                        placement.shutdown().await;
+                        return Err(error);
+                    }
+                    tracing::warn!(path = %path.display(), %error, "Service project could not be opened");
+                }
             }
         }
     } else {
@@ -445,6 +565,7 @@ async fn serve(
             access.open_startup_project(&path, claim).await?;
         }
     }
+    #[cfg(unix)]
     if permanent && !service::Config::read(runtime.config_dir())?.enabled() {
         placement.shutdown().await;
         return service::refuse_disabled_handoff(restart.is_some());
@@ -470,6 +591,7 @@ async fn serve(
             }
         }
     };
+    #[cfg(unix)]
     if let Some(handoff) = restart.as_ref() {
         handoff.finish()?;
         *restart = None;
@@ -478,17 +600,25 @@ async fn serve(
     let mut clients = JoinSet::new();
     let mut update_check = tokio::time::interval(Duration::from_millis(250));
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    #[cfg(unix)]
     let mut replacement = None;
+    #[cfg(unix)]
+    let check_updates = installed.is_some();
+    #[cfg(windows)]
+    let check_updates = false;
+    #[cfg(windows)]
+    let mut listener = listener;
 
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
     let result = loop {
         tokio::select! {
             biased;
-            _ = terminated.recv() => break Ok(()),
-            _ = interrupted.recv() => break Ok(()),
+            _ = &mut shutdown => break Ok(()),
             _ = lifecycle.until_shutdown() => break Ok(()),
-            _ = update_check.tick(), if installed.is_some() => {
+            _ = update_check.tick(), if check_updates => {
+                #[cfg(unix)]
+                {
                 if permanent {
                     match service::Config::read(runtime.config_dir()) {
                         Ok(record) if !record.enabled() => {
@@ -512,6 +642,7 @@ async fn serve(
                         Ok(None) => {}
                         Err(error) => tracing::warn!(%error, "Could not prepare the installed update"),
                     }
+                }
                 }
             }
             _ = clients.join_next(), if !clients.is_empty() => {
@@ -569,7 +700,7 @@ async fn serve(
                         ChannelResources {
                             signals: Some(placement.signals()),
                             streams: Some(&placement),
-                            allow_owner_devices: true,
+                            allow_owner_devices: cfg!(unix),
                         },
                     )
                     .await;
@@ -580,15 +711,19 @@ async fn serve(
             }
             _ = &mut idle, if (managed || permanent) && clients.is_empty() => {
                 if permanent {
+                    #[cfg(unix)]
                     if !lifecycle.has_pending_work() && let Err(error) = access.reap().await {
                         tracing::warn!(%error, "Could not release idle local projects");
                     }
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
                 } else {
+                    #[cfg(unix)]
                     let retired = match &mut installed {
                         Some(installed) => installed.idle_exit(&lifecycle),
                         None => Ok(lifecycle.stop_if_idle()),
                     };
+                    #[cfg(windows)]
+                    let retired: Result<bool> = Ok(lifecycle.stop_if_idle());
                     match retired {
                         Ok(true) => break Ok(()),
                         Err(error) => break Err(error),
@@ -601,6 +736,7 @@ async fn serve(
     clients.shutdown().await;
     lifecycle.drain_observations().await;
     placement.shutdown().await;
+    #[cfg(unix)]
     if let (Some(installed), Some(id)) = (installed, replacement) {
         return installed.restart(&id);
     }

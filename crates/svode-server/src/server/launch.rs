@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use svode_core::runtime::device;
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
@@ -24,27 +23,11 @@ use svode_runtime::lifecycle::{
 use svode_runtime::local::LocalStartup;
 use tokio::process::Command;
 
-use super::Result;
+use super::{LaunchSpec, Result};
 
 pub(super) const MANAGED_ARGUMENT: &str = "--serve-on-demand";
 pub(super) const PERMANENT_ARGUMENT: &str = "--serve-permanent";
 pub(super) const SPEC_FILE: &str = "demand.json";
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct LaunchSpec {
-    pub paths: Vec<PathBuf>,
-    pub guarantees: Guarantees,
-}
-
-pub(super) fn foreground() -> Guarantees {
-    report(
-        Supervisor::Foreground,
-        LoginSurvival::Unknown,
-        HostCondition::ForegroundProcess,
-        OwnerAction::ConnectExplicitly,
-    )
-}
 
 fn report(
     supervisor: Supervisor,
