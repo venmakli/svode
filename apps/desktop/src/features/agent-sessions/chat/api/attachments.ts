@@ -1,5 +1,11 @@
 import { getSpaceSnapshot } from "@/features/space";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import {
+  issueContentSource,
+  readContentSource,
+  revokeContentSource,
+} from "@/platform/content-source/content-source-api";
+import type { MediaSourceSessionDto } from "@/platform/media/media-api";
 import { searchPagesByTitle } from "@/features/search";
 import type { SvodeDraggedResource } from "@/features/space/resource-drag";
 import {
@@ -24,6 +30,7 @@ import {
   attachmentOf,
   fileName,
   folderAttachment,
+  locateAttachment,
   type Attachment,
 } from "../model/attachments";
 import { isNetworkPath } from "@/shared/lib/local-paths";
@@ -40,14 +47,18 @@ export type { PathKindDto as LocalPathKind };
  */
 export async function localPathKind(path: string): Promise<PathKindDto | null> {
   if (isRemoteCopyKey(path)) return null;
+  const projectPath = getSpaceSnapshot().activeRootPath;
+  if (projectPath && isHostOwnedProject(projectPath))
+    return (await projectPathKind(projectPath, path))?.kind ?? null;
   return (await pathKind(path))?.kind ?? null;
 }
 
-export async function attachmentExists(path: string, device = false): Promise<boolean> {
+export async function attachmentExists(path: string, device = false, sourceProject?: string): Promise<boolean> {
   if (device) return !isRemoteCopyKey(path) && pathExists(path);
   const projectPath = getSpaceSnapshot().activeRootPath;
-  if (!isRemoteCopyKey(projectPath)) return isRemoteCopyKey(path) ? false : pathExists(path);
-  if (!isRemoteCopyKey(path) || !projectPath) return false;
+  if (sourceProject && sourceProject !== projectPath) return false;
+  if (!isHostOwnedProject(projectPath)) return isRemoteCopyKey(path) ? false : pathExists(path);
+  if (!projectPath || isRemoteCopyKey(projectPath) !== isRemoteCopyKey(path)) return false;
   return (await projectPathKind(projectPath, path)) !== null;
 }
 
@@ -227,8 +238,32 @@ export async function droppedResourceAttachment(
 const IMAGE_PREVIEW_LIMIT = 10 * 1024 * 1024;
 
 /** A thumbnail of a local image within a size bound; null beyond it. */
-export async function readImagePreview(path: string, device = false): Promise<Blob | null> {
-  if (isRemoteCopyKey(path) || (!device && isRemoteCopyKey(getSpaceSnapshot().activeRootPath))) return null;
+export async function readImagePreview(path: string, device = false, sourceProject?: string): Promise<Blob | null> {
+  const state = getSpaceSnapshot();
+  const projectPath = state.activeRootPath;
+  if (!device && sourceProject && sourceProject !== projectPath) return null;
+  // External-copy badges retain their existing no-hover-byte behaviour.
+  if (!device && isRemoteCopyKey(projectPath)) return null;
+  if (!device && projectPath && isHostOwnedProject(projectPath)) {
+    // An explicit device selection remains device-local. A project image,
+    // however, has only the addressed Host's source; not a path-based retry.
+    const root = state.rootSpaces.find((space) => space.path === projectPath);
+    const location = locateAttachment(path, [...(root ? [root] : []), ...state.spaces]);
+    if (!location) return null;
+    const handle = await issueContentSource<MediaSourceSessionDto>({
+      projectPath,
+      spaceId: location.spaceId === root?.id ? null : location.spaceId,
+      targetPath: location.path,
+    }, "image");
+    try {
+      if (handle.sizeBytes > IMAGE_PREVIEW_LIMIT) return null;
+      const bytes = await readContentSource(handle);
+      return new Blob([new Uint8Array(bytes)], { type: handle.mimeType });
+    } finally {
+      await revokeContentSource(handle).catch(() => undefined);
+    }
+  }
+  if (isRemoteCopyKey(path)) return null;
   const source = await inspectManagedImportSource(path);
   if (source.sizeBytes > IMAGE_PREVIEW_LIMIT) return null;
   return readLocalFile(path);

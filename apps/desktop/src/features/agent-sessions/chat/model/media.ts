@@ -5,7 +5,7 @@ import type {
 } from "@/platform/agent-runtime/agent-runtime-api";
 import { mediaFamilyFromFormat, mediaFormatFromPath } from "@/features/media";
 import { pathKey } from "@/shared/lib/local-paths";
-import { fileExtension, fileName } from "./attachments";
+import { fileExtension, fileName, type Attachment } from "./attachments";
 import type { TimelineTurn } from "./timeline";
 
 type ToolCallItem = Extract<AgentActivityItemDto, { kind: "tool_call" }>;
@@ -27,6 +27,10 @@ export interface ChatMedia {
   path: string | null;
   /** Exact path observation in the item; does not itself grant access. */
   fileObservation?: { itemId: string; segmentId: string; path: string };
+  /** Prepared same-machine tile reads by exact session observation. */
+  sessionAttachment?: Attachment;
+  /** An in-project tile still opens its existing artifact navigation. */
+  projectArtifact?: boolean;
   /** The data the runtime holds without a file, read by item and segment. */
   data: { itemId: string; segmentId: string } | null;
   /**

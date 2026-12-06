@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { getRootOpeningEpoch, getSpaceSnapshot } from "@/features/space";
+import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { toast } from "sonner";
 import type { HeldMedia } from "@/features/media/app-shell";
 import { openInSystem } from "../api/attachments";
@@ -40,7 +41,30 @@ export function useOpenMedia(
   const openAttachment = useOpenAttachment();
   const openHeld = useContext(HeldMediaOpenerContext);
   return (media) => {
-    if (media.path && !isRemoteCopyKey(media.path) && !isRemoteCopyKey(session?.sessionId)) {
+    if (media.sessionAttachment) {
+      if (media.sessionAttachment.openingEpoch !== getRootOpeningEpoch()) return;
+      const sourceProject = media.sessionAttachment.sessionFile?.projectPath;
+      if (media.projectArtifact && media.path && sourceProject &&
+          isHostOwnedProject(sourceProject)) {
+        // Same-machine project media retains its artifact Peek, including
+        // existing Git/owner actions. Its bytes are still issued by the Host.
+        openAttachment?.(attachmentOf(media.path, media.name ?? undefined, "host", sourceProject));
+      } else if (!media.projectArtifact) {
+        openAttachment?.(media.sessionAttachment);
+      }
+      return;
+    }
+    const project = session?.projectPath ?? getSpaceSnapshot().activeRootPath;
+    if (media.path && !media.data && isHostOwnedProject(project)) {
+      // Existing opaque/unsupported files are not media byte sources.
+      // Keep same-machine artifact navigation through its normal opener,
+      // not a raw local media retry.
+      if (media.kind === "file" && project && !isRemoteCopyKey(project))
+        openAttachment?.(attachmentOf(media.path, media.name ?? undefined, "host", project));
+      return;
+    }
+    if (media.path && !isRemoteCopyKey(media.path) && !isRemoteCopyKey(session?.sessionId) &&
+        !isHostOwnedProject(session?.projectPath ?? getSpaceSnapshot().activeRootPath)) {
       if (openAttachment) {
         openAttachment(attachmentOf(media.path, media.name ?? undefined));
       } else {
@@ -67,7 +91,13 @@ export function useOpenMediaInApp(
   session: AgentSessionKeyDto | null,
 ): (media: ChatMedia) => void {
   return (media) => {
-    if (media.path && !isRemoteCopyKey(media.path) && !isRemoteCopyKey(session?.sessionId)) {
+    if (media.sessionAttachment) {
+      // A file capability is not a verified native open intent (7.4c.3).
+      if (media.data && session) openMediaData(session, media).catch(mediaOpenFailed);
+      return;
+    }
+    if (media.path && !isRemoteCopyKey(media.path) && !isRemoteCopyKey(session?.sessionId) &&
+        !isHostOwnedProject(session?.projectPath ?? getSpaceSnapshot().activeRootPath)) {
       void openInSystem(media.path);
     } else if (media.data && session) {
       openMediaData(session, media).catch(mediaOpenFailed);

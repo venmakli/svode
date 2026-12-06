@@ -15,7 +15,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { AttachmentBadge } from "./attachment-badge";
-import { observedAttachment, observedPathLike, requiresSessionSource, useSessionFileObservation } from "../hooks/use-session-file";
+import { observedAttachment, observedPathLike, requiresSessionSource, showsHostMediaTile, useSessionFileObservation } from "../hooks/use-session-file";
 import { linkTarget } from "../model/text-paths";
 import { fileName } from "../model/attachments";
 import { usePathBase } from "../hooks/use-path-base";
@@ -37,6 +37,16 @@ export function TextImages({ images }: { images: TextImage[] }) {
     {images.map((image, index) => {
       const target = linkTarget(image.source, base);
       const guarded = observation.origin.remote ? observedPathLike(image.source) : target?.kind === "local" && requiresSessionSource(observation.origin, target.reference.path);
+      if (target?.kind === "local" && showsHostMediaTile(observation.origin, target.reference.path)) {
+        const attachment = observedAttachment(observation.origin, observation.itemId,
+          { kind: "text", literal: image.source, syntax: "image" },
+          target.reference.path, image.alt || fileName(target.reference.path));
+        const parts = textImageParts([image], base).map((part) =>
+          part.type === "media"
+            ? { ...part, media: part.media.map((entry) => ({ ...entry, sessionAttachment: attachment, projectArtifact: true })) }
+            : part);
+        return <OrdinaryTextImages key={index} parts={parts} />;
+      }
       return guarded ?
       <AttachmentBadge key={index} attachment={observedAttachment(observation.origin, observation.itemId, { kind: "text", literal: image.source, syntax: "image" }, image.source, image.alt || fileName(image.source))} variant="outline" />
       : <OrdinaryTextImages key={index} parts={textImageParts([image], { ...base, remote: observation.origin.remote })} />;

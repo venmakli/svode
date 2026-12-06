@@ -129,6 +129,9 @@ async fn read(
         }
         return result;
     }
+    if routes.is_client_only() {
+        return Err(RuntimeError::AddressDenied);
+    }
     let binding = app.state::<crate::app_windows::AppWindowState>();
     let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
     let host = embedded

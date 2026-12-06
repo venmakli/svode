@@ -1,4 +1,9 @@
 import {
+  issueSessionContentSource,
+  revokeContentSource,
+  type SessionSourceIntent,
+} from "@/platform/content-source/content-source-api";
+import {
   readAgentMedia,
   type AgentMediaOutcomeDto,
   type AgentSessionKeyDto,
@@ -11,6 +16,8 @@ import {
   openLocalMediaExternal,
   revealLocalMediaExternal,
   revokeMediaSource,
+  withMediaSourceUrl,
+  type MediaSourceSessionDto,
 } from "@/platform/media/media-api";
 import { savePastedImage } from "@/platform/native/clipboard";
 import { openPath } from "@/platform/native/shell";
@@ -57,6 +64,17 @@ export async function loadLocalMedia(path: string): Promise<LocalMediaOutcome> {
   }
 }
 
+/** Exact file observation from the session owner, not a device file. */
+export async function loadSessionMedia(intent: SessionSourceIntent) {
+  const handle = await issueSessionContentSource<MediaSourceSessionDto>(intent);
+  const release = () => { void revokeContentSource(handle).catch(() => undefined); };
+  if (handle.family !== "image" && handle.family !== "audio" && handle.family !== "video") {
+    release();
+    throw new Error("The session source is not media");
+  }
+  return { source: withMediaSourceUrl(handle), release };
+}
+
 export function releaseLocalMedia(token: string): void {
   void revokeMediaSource(token).catch(() => undefined);
 }
@@ -79,12 +97,12 @@ export function chatMediaFile(path: string): LocalMediaFile {
   };
 }
 
-function localMediaFailure(error: unknown): LocalMediaFailure {
+export function localMediaFailure(error: unknown): LocalMediaFailure {
   const kind =
     typeof error === "object" && error !== null && "kind" in error
       ? error.kind
       : null;
-  if (kind === "source_missing") return "missing";
+  if (kind === "source_missing" || kind === "source_changed" || kind === "source_inaccessible") return "missing";
   if (kind === "resource_limit") return "too_large";
   return "error";
 }

@@ -152,6 +152,10 @@ async fn exercise(binary: PathBuf) {
     symlink(&actual, &alias).unwrap();
     registry::add(&config, "first", alias.to_str().unwrap()).unwrap();
     registry::add(&config, "other", other.to_str().unwrap()).unwrap();
+    let personal = root.join("personal");
+    fs::create_dir_all(&personal).unwrap();
+    fs::write(personal.join("Report.pdf"), b"%PDF Personal session bytes").unwrap();
+    fs::write(personal.join("view.html"), "<p>Personal session HTML</p>").unwrap();
     let provider_store = root.join("agent-store");
     let fake = root.join("fixture-acp");
     svode_testkit::write_executable(&fake, include_str!("fixtures/session-agent.py")).unwrap();
@@ -426,9 +430,126 @@ async fn exercise(binary: PathBuf) {
     .unwrap();
     assert_eq!(listed["projectPath"], json!(actual));
     assert_eq!(listed["owner"], row["owner"]);
+    // Exact own-session source outside the project. The prepared alias route
+    // uses the original observation, not device path access or a copy search.
+    let participant = row["owner"]["participantId"].clone();
+    let session_source = |path: &Path, project: &Path| {
+        json!({
+            "projectPath":project, "session":session, "expectedParticipant":participant,
+            "reference":{"kind":"activity","item":{"itemId":tool["id"],
+                "selector":{"kind":"tool_location","path":path}}}
+        })
+    };
+    let request = session_source(&personal.join("Report.pdf"), &alias);
+    let source = first
+        .call("content_source_session_issue", request.clone(), None)
+        .await
+        .unwrap();
+    let token = source["capabilityToken"].as_str().unwrap();
+    assert_eq!(source["displayName"], "Report.pdf");
+    assert!(source["sourcePath"].is_null());
+    assert_eq!(
+        first
+            .read_session_content(token, false, None)
+            .await
+            .unwrap()
+            .2,
+        b"%PDF Personal session bytes"
+    );
+    assert!(first.read_content(token, false, None).await.is_err());
+    assert!(
+        reader
+            .read_session_content(token, false, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        remote_other
+            .call(
+                "content_source_session_issue",
+                session_source(&personal.join("Report.pdf"), &other),
+                None
+            )
+            .await
+            .is_err()
+    );
+    let mut wrong_item = request.clone();
+    wrong_item["reference"]["item"]["itemId"] = json!("nonexistent");
+    assert!(
+        first
+            .call("content_source_session_issue", wrong_item, None)
+            .await
+            .is_err()
+    );
+    let html_request = session_source(&personal.join("view.html"), &alias);
+    assert_eq!(
+        first
+            .call(
+                "content_source_session_html_preview",
+                html_request.clone(),
+                None
+            )
+            .await
+            .unwrap(),
+        true
+    );
+    let html = first
+        .call("content_source_session_web_issue", html_request, None)
+        .await
+        .unwrap();
+    let html_token = html["capabilityToken"].as_str().unwrap();
+    assert!(
+        first
+            .read_session_content(html_token, false, None)
+            .await
+            .is_err()
+    );
+    let (_, body) = first
+        .web_resource(
+            html_token,
+            "",
+            svode_runtime::content_source::web::Theme::Dark,
+            false,
+        )
+        .await
+        .unwrap();
+    let (mut stream, _permit, _cancel) = body.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(block) = stream.read().await.unwrap() {
+        bytes.extend(block);
+    }
+    assert!(String::from_utf8_lossy(&bytes).contains("Personal session HTML"));
+    drop(stream);
+    drop(_permit);
+    fs::write(personal.join("Report.pdf"), b"%PDF Personal updated bytes").unwrap();
+    assert!(
+        first
+            .read_session_content(token, false, None)
+            .await
+            .is_err()
+    );
+    let fresh = first
+        .call("content_source_session_issue", request, None)
+        .await
+        .unwrap();
+    let fresh_token = fresh["capabilityToken"].as_str().unwrap();
+    assert_eq!(
+        first
+            .read_session_content(fresh_token, false, None)
+            .await
+            .unwrap()
+            .2,
+        b"%PDF Personal updated bytes"
+    );
     // Close the initiating renderer; the live turn belongs to server and
     // the surviving exact route sees the same activity (no duplicate prompt).
     routes.detach_window("first");
+    assert!(
+        first
+            .read_session_content(fresh_token, false, None)
+            .await
+            .is_err()
+    );
     fs::write(provider_store.join("release"), []).unwrap();
     until(&mut right.1, |v| {
         v.to_string().contains("After disconnect.")

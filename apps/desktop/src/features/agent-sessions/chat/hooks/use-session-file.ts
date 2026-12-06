@@ -6,7 +6,7 @@ import {
 } from "@/features/document";
 import { mediaFormatFromPath } from "@/features/media";
 import { pathKey } from "@/shared/lib/local-paths";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type {
   SessionFileSelector,
   SessionSourceIntent,
@@ -22,6 +22,8 @@ export interface SessionFileOrigin {
   openingEpoch: number;
   /** The existing device-local chat carve-out never applies to a linked host. */
   remote: boolean;
+  /** Same-machine prepared owner; physical path does not imply device access. */
+  hostOwned?: boolean;
 }
 
 export const SessionFileProjectContext = createContext<string | null>(null);
@@ -49,6 +51,7 @@ export function useSessionFileOrigin(
       ...(lease ? { lease, expectedParticipant: linked?.participantId } : {}),
     },
     openingEpoch: getRootOpeningEpoch(),
+    hostOwned: isHostOwnedProject(projectPath),
     remote:
       Boolean(lease || linked) ||
       projectPath !== project ||
@@ -111,6 +114,15 @@ export function observedPathLike(literal: string): boolean {
 /** Keep current local project artifact navigation and unsupported local
  * formats/folders. Own session's ordinary files outside that project use
  * the exact shared source proof, never a fallback after a refusal. */
+/** Preserve the existing in-project media layout when the owner moves from
+ * embedded to the same-machine process. Outside files and external copies
+ * keep their existing explicit guarded badge. */
+export function showsHostMediaTile(origin: SessionFileOrigin | null, path: string): boolean {
+  if (!origin?.hostOwned || origin.remote || !mediaFormatFromPath(path)) return false;
+  const root = pathKey(origin.intent.projectPath).replace(/\/$/, "");
+  return pathKey(path).startsWith(root + "/");
+}
+
 export function requiresSessionSource(
   origin: SessionFileOrigin | null,
   path: string,

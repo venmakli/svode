@@ -130,7 +130,7 @@ impl SourceOwner {
                 .window(&self.window)
                 .is_some_and(|route| route.is_external());
         }
-        if routes.window(&self.window).is_some() {
+        if routes.is_client_only() || routes.window(&self.window).is_some() {
             return false;
         }
         if let Some(project) = &self.project {

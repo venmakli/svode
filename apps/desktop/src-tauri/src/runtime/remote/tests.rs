@@ -1,5 +1,6 @@
 mod admission;
 mod catalogue;
+mod content;
 mod copies;
 mod data;
 mod device_agents;

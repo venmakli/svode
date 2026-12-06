@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { useSpace } from "@/features/space";
+import { getRootOpeningEpoch, useSpace } from "@/features/space";
 import {
   attachmentExists,
   localPathKind,
@@ -41,29 +41,31 @@ function subscribeAvailabilityCheck(listener: () => void) {
 }
 
 /** Whether the file is still there; null until first checked. */
-export function useAttachmentAvailable(path: string, source?: Attachment["source"]): boolean | null {
+export function useAttachmentAvailable(path: string, source?: Attachment["source"], sourceProject?: string): boolean | null {
+  const projectPath = useSpace((state) => state.activeRootPath);
+  const key = JSON.stringify([path, source, sourceProject, projectPath, getRootOpeningEpoch()]);
   const check = useSyncExternalStore(
     subscribeAvailabilityCheck,
     () => availabilityCheck,
   );
-  const [state, setState] = useState<{ path: string; available: boolean } | null>(
+  const [state, setState] = useState<{ key: string; available: boolean } | null>(
     null,
   );
   useEffect(() => {
     let cancelled = false;
     if (source === "retained" || source === "session") return;
-    attachmentExists(path, source === "device")
+    attachmentExists(path, source === "device", sourceProject)
       .then((available) => {
-        if (!cancelled) setState({ path, available });
+        if (!cancelled) setState({ key, available });
       })
       .catch(() => {
-        if (!cancelled) setState({ path, available: false });
+        if (!cancelled) setState({ key, available: false });
       });
     return () => {
       cancelled = true;
     };
-  }, [path, check, source]);
-  return source === "retained" || source === "session" ? true : state?.path === path ? state.available : null;
+  }, [key, path, check, source, sourceProject]);
+  return source === "retained" || source === "session" ? true : state?.key === key ? state.available : null;
 }
 
 /**
@@ -113,6 +115,8 @@ export function useAttachmentPreview(
 ): AttachmentPreview {
   const rootSpaces = useSpace((state) => state.rootSpaces);
   const spaces = useSpace((state) => state.spaces);
+  const projectPath = useSpace((state) => state.activeRootPath);
+  const key = JSON.stringify([attachment.path, attachment.source, attachment.sourceProject, projectPath, getRootOpeningEpoch()]);
   const kind = attachmentKind(attachment.source === "retained" ? attachment.name : attachment.path);
   const location =
     kind === "page"
@@ -121,21 +125,23 @@ export function useAttachmentPreview(
   const spacePath = location?.spacePath ?? null;
   const pagePath = location?.path ?? null;
   const [preview, setPreview] = useState<{
-    path: string;
+    key: string;
     value: AttachmentPreview;
   } | null>(null);
 
   useEffect(() => {
     if (!open || attachment.source === "retained" || attachment.source === "session") return;
     const path = attachment.path;
+    if (attachment.sourceProject && attachment.sourceProject !== projectPath) return;
     let cancelled = false;
     let url: string | null = null;
     const settle = (value: AttachmentPreview) => {
-      if (!cancelled) setPreview({ path, value });
+      if (!cancelled) setPreview({ key, value });
     };
     if (kind === "image") {
-      readImagePreview(path, attachment.source === "device")
+      readImagePreview(path, attachment.source === "device", attachment.sourceProject)
         .then((blob) => {
+          if (cancelled) return;
           if (!blob) return settle({ state: "plain" });
           url = URL.createObjectURL(blob);
           settle({ state: "image", url });
@@ -152,8 +158,9 @@ export function useAttachmentPreview(
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [attachment.path, attachment.source, kind, open, pagePath, spacePath]);
+  }, [key, attachment.path, attachment.source, attachment.sourceProject, projectPath, kind, open, pagePath, spacePath]);
 
-  if (attachment.source === "retained" || attachment.source === "session") return { state: "plain" };
-  return preview?.path === attachment.path ? preview.value : { state: "loading" };
+  if (attachment.source === "retained" || attachment.source === "session" ||
+      (attachment.sourceProject && attachment.sourceProject !== projectPath)) return { state: "plain" };
+  return preview?.key === key ? preview.value : { state: "loading" };
 }

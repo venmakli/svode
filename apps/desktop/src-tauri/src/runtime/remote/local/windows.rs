@@ -38,6 +38,8 @@ pub(crate) struct LocalWindowOpening {
     result: EnterProjectResult,
     /// A valid window snapshot, but neither a project route nor a store.
     degraded_route: bool,
+    /// Ownership, not a claim that the route is operational.
+    host_owned: bool,
 }
 
 impl LocalWindowOpening {
@@ -45,6 +47,7 @@ impl LocalWindowOpening {
         Self {
             result: EnterProjectResult::OtherWindow,
             degraded_route: false,
+            host_owned: true,
         }
     }
 }
@@ -336,6 +339,7 @@ async fn enter(
                 project,
             },
             degraded_route,
+            host_owned: true,
         })
     })
 }

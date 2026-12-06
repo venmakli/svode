@@ -6,6 +6,8 @@ import {
 } from "@/features/artifact";
 import {
   getActiveCopySession,
+  isHostOwnedProject,
+  setActiveHostOwnedProject,
   isRemoteCopyKey,
   setActiveCopySession,
 } from "@/platform/runtime/copy-address";
@@ -350,6 +352,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
 
   forgetRoot: (id) => {
     const { activeRootId } = get();
+    if (activeRootId === id) setActiveHostOwnedProject(undefined);
     set((s) => ({
       rootSpaces: s.rootSpaces.filter((w) => w.id !== id),
       ...(activeRootId === id
@@ -673,13 +676,15 @@ async function enterRoot(
     const { config, project } = result;
     const degraded = result.degradedRoute === true;
     const remote = isRemoteCopyKey(project.path);
+    const hostOwned = remote || result.hostOwned === true;
     const previous = store.getState().activeRootPath;
     const projects =
       remote || store.getState().rootsLoaded
         ? store.getState().rootSpaces
         : await store.getState().loadRootSpaces();
     const snapshots = upsertSpaceSnapshot(projects, project);
-    const routeChanged = store.getState().activeRootDegradedRoute !== degraded;
+    const routeChanged = store.getState().activeRootDegradedRoute !== degraded ||
+      isHostOwnedProject(previous) !== hostOwned;
     const renewed = remote && getActiveCopySession() !== result.copySession;
     if (
       renewed ||
@@ -688,6 +693,7 @@ async function enterRoot(
       (records && store.getState().explicitHome)
     )
       rootOpeningEpoch += 1;
+    setActiveHostOwnedProject(result.hostOwned ? project.path : undefined);
     setActiveCopySession(result.copySession);
     const leaveHome = records ? { explicitHome: false } : {};
     if (store.getState().activeRootId === id) {

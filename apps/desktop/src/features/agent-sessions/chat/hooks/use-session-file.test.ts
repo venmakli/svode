@@ -5,6 +5,7 @@ import {
   observedAttachment,
   observedPathLike,
   requiresSessionSource,
+  showsHostMediaTile,
   type SessionFileOrigin,
 } from "./use-session-file";
 
@@ -64,4 +65,20 @@ test("an observed history reference is not a device or host composer input", () 
       "/project",
     ),
   ).toBeNull();
+});
+
+
+test("prepared local source keeps project media tiles but requires exact host proof", () => {
+  const prepared = { ...local, hostOwned: true };
+  // Preserve local artifact navigation and its HTML-to-App rule. The
+  // inline media tile itself has a distinct guarded stream.
+  expect(requiresSessionSource(prepared, "/project/Report.pdf")).toBe(false);
+  expect(requiresSessionSource(prepared, "/project/Clip.mp4")).toBe(false);
+  expect(requiresSessionSource(prepared, "/project/Preview.html")).toBe(false);
+  expect(requiresSessionSource(prepared, "/outside/Track.wav")).toBe(true);
+  expect(requiresSessionSource(prepared, "/project/Page.md")).toBe(false);
+  expect(showsHostMediaTile(prepared, "/project/Clip.mp4")).toBe(true);
+  expect(showsHostMediaTile(prepared, "/outside/Clip.mp4")).toBe(false);
+  expect(showsHostMediaTile({ ...prepared, remote: true }, "/project/Clip.mp4")).toBe(false);
+  expect(showsHostMediaTile(local, "/project/Clip.mp4")).toBe(false);
 });

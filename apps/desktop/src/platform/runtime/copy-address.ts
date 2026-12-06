@@ -3,6 +3,23 @@ export function isRemoteCopyKey(key: string | null | undefined): boolean {
   return key?.startsWith("svode-remote:") === true;
 }
 
+// A same-machine prepared opening retains the physical path used by device
+// intents. Only an explicit opening can classify that root's project reads
+// as host-owned; this is consumer evidence, NOT authority to issue a source.
+const activeHostOwnedProjects = new WeakMap<Window, string>();
+
+export function setActiveHostOwnedProject(project: string | undefined): void {
+  const window = globalThis.window;
+  if (!window) return;
+  if (project === undefined) activeHostOwnedProjects.delete(window);
+  else activeHostOwnedProjects.set(window, project);
+}
+
+export function isHostOwnedProject(project: string | null | undefined): boolean {
+  return isRemoteCopyKey(project) ||
+    (typeof project === "string" && activeHostOwnedProjects.get(globalThis.window) === project);
+}
+
 // An opening has a shorter lifetime than the copy key. A signal already
 // queued by the native side can arrive after switching away and back.
 const activeCopySessions = new WeakMap<Window, number>();

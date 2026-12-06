@@ -28,7 +28,7 @@ import { formatMediaBytes, formatMediaDuration } from "@/features/media";
 import { cn } from "@/shared/lib/utils";
 import type { AgentSessionKeyDto } from "../api/chat";
 import { AttachmentBadge } from "./attachment-badge";
-import { observedAttachment, requiresSessionSource, useSessionFileOrigin } from "../hooks/use-session-file";
+import { observedAttachment, requiresSessionSource, showsHostMediaTile, useSessionFileOrigin } from "../hooks/use-session-file";
 import { fileName } from "../model/attachments";
 import { useAttachmentAvailable } from "../hooks/use-attachment-preview";
 import { useOpenMedia, useOpenMediaInApp } from "../hooks/use-media-opener";
@@ -65,9 +65,18 @@ export function ChatMediaView({
   const origin = useSessionFileOrigin(session);
   // Host file media never enter the device's thumbnail/player path. Held
   // data remains in the existing session media stream.
-  const observed = media.filter((entry) => entry.path && entry.fileObservation && requiresSessionSource(origin, entry.path));
+  const sourceAttachment = (entry: ChatMedia) => origin && entry.path && entry.fileObservation
+    ? observedAttachment(origin, entry.fileObservation.itemId, {
+      kind: "media", segmentId: entry.fileObservation.segmentId, path: entry.fileObservation.path,
+    }, entry.path, entry.name ?? fileName(entry.path))
+    : undefined;
+  const observed = media.filter((entry) => entry.path && entry.fileObservation && requiresSessionSource(origin, entry.path) && !showsHostMediaTile(origin, entry.path));
   const { tiles, audio, files } = groupMedia(media.flatMap((entry) => {
-    if (!observed.includes(entry)) return [entry];
+    if (!observed.includes(entry)) return [
+      entry.path && showsHostMediaTile(origin, entry.path)
+        ? { ...entry, sessionAttachment: sourceAttachment(entry), projectArtifact: true }
+        : entry,
+    ];
     // A provider may also hold media data independently from the file.
     // Keep that existing projection, but remove its file fallback: the
     // explicit source badge above is the only route to the host file.
@@ -75,9 +84,7 @@ export function ChatMediaView({
   }));
   return (
     <div className="flex min-w-0 flex-col gap-2" data-chat-media>
-      {origin && observed.map((entry) => <AttachmentBadge key={entry.key} variant="outline" attachment={observedAttachment(origin, entry.fileObservation!.itemId, {
-        kind: "media", segmentId: entry.fileObservation!.segmentId, path: entry.fileObservation!.path,
-      }, entry.path!, entry.name ?? fileName(entry.path!))} />)}
+      {origin && observed.map((entry) => <AttachmentBadge key={entry.key} variant="outline" attachment={sourceAttachment(entry)!} />)}
       {tiles.length > 0 && (
         <MediaTiles session={session} tiles={tiles} onFail={onFail} />
       )}
@@ -458,8 +465,8 @@ function MediaStatus({
           : name;
   // A file too large to show opens in its app; an unreadable media too.
   const action =
-    (view.state === "too_large" && media.path && !isRemoteCopyKey(media.path)) ||
-    (view.state === "error" && ((media.path && !isRemoteCopyKey(media.path)) || media.data)) ? (
+    (view.state === "too_large" && media.path && !media.sessionAttachment && !isRemoteCopyKey(media.path)) ||
+    (view.state === "error" && ((media.path && !media.sessionAttachment && !isRemoteCopyKey(media.path)) || media.data)) ? (
       <Button
         type="button"
         variant="outline"

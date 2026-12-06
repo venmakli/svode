@@ -30,7 +30,7 @@ import { usePeekNavigation } from "@/features/scope-surfaces";
 import type { HeldMedia, LocalMediaFile } from "@/features/media/app-shell";
 import { useSpace } from "@/features/space";
 import { openPath } from "@/platform/native/shell";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { PeekSheet } from "@/shared/ui/peek-sheet";
 import { chatAttachmentRoute, htmlRoute } from "./chat-attachment-route";
 import { CompactScopePeek } from "./compact-scope-peek";
@@ -102,6 +102,7 @@ export function ChatAttachmentPeekProvider({
         return;
       }
       if (attachment.source === "retained" || attachment.source === "session" || isRemoteCopyKey(attachment.path)) return;
+      if (attachment.sourceProject && attachment.sourceProject !== projectPath) return;
       rememberSource();
       // A device draft file remains on this device even while the chosen
       // artifact copy is remote. It is not an issued remote project path.
@@ -123,6 +124,13 @@ export function ChatAttachmentPeekProvider({
               }).catch(() => null),
             )
           : found;
+      // The prepared Project owns source bytes. Only an explicitly picked
+      // device file may enter the unscoped local preview adapters; a session
+      // file must have used the guarded branch above.
+      if (
+        isHostOwnedProject(projectPath) && attachment.source !== "device" &&
+        (route.kind === "local-media" || route.kind === "local-document")
+      ) return;
       switch (route.kind) {
         case "system":
           void openPath(attachment.path);

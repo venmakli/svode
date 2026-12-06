@@ -217,6 +217,8 @@ export type EnterProjectResultDto =
       config: SpaceConfigDto;
       project: SpaceInfoDto;
       copySession?: number;
+      /** Prepared host owns all project source reads, even when degraded. */
+      hostOwned?: boolean;
       /** Server snapshot was admitted as a window, not an operational project route. */
       degradedRoute?: boolean;
     }

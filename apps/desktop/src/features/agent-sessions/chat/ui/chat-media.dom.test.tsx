@@ -40,6 +40,8 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
   };
   const sources: string[] = [];
   const revoked: string[] = [];
+  const hostRequests: Record<string, unknown>[] = [];
+  let refuseHost = false;
   const mediaReads: string[] = [];
   const systemOpened: string[] = [];
   const saved: string[] = [];
@@ -47,6 +49,19 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
   const { mockNativeIpc } = await import("@/platform/native/testing");
   mockNativeIpc((command, args) => {
     const payload = (args ?? {}) as Record<string, unknown>;
+    if (command === "session_content_revoke") {
+      hostRequests.push({ type: command, ...payload });
+      return null;
+    }
+    if (command === "session_content_issue") {
+      hostRequests.push({ type: command, ...payload });
+      if (refuseHost) throw { class: "address_denied" };
+      return {
+        format: "png", family: "image", mimeType: "image/png",
+        sizeBytes: 100, generation: "g", width: 400, height: 200,
+        inlinePreview: true, displayName: "alias.png", capabilityToken: "host-token",
+      };
+    }
     if (command === "media_create_local_source") {
       const path = payload.path as string;
       sources.push(path);
@@ -118,6 +133,10 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
   const { TooltipProvider } = await import("@/components/ui/tooltip");
   const { ThemeProvider } = await import("@/components/ui/theme-provider");
   const { ChatTimeline } = await import("./chat-timeline");
+  const { ChatMediaView } = await import("./chat-media");
+  const { getRootOpeningEpoch } = await import("@/features/space");
+  const { setActiveHostOwnedProject } = await import("@/platform/runtime/copy-address");
+  const { observedAttachment } = await import("../hooks/use-session-file");
   const { AttachmentOpenerContext } =
     await import("../hooks/use-attachment-opener");
   const { HeldMediaOpenerContext } = await import("../hooks/use-media-opener");
@@ -323,6 +342,58 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
     Boolean(
       first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
     );
+
+  test("prepared session tiles stream the exact source and never retry a refused source as device media", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    mounted.push(root);
+    const attachment = observedAttachment({
+      intent: { projectPath: "/selected-alias", session: key },
+      openingEpoch: getRootOpeningEpoch(), remote: false, hostOwned: true,
+    }, "message", { kind: "text", syntax: "image", literal: "alias.png" },
+    "/selected-alias/alias.png", "alias.png");
+    const media = {
+      key: "alias", kind: "image" as const, path: attachment.path,
+      name: "alias.png", mimeType: null, size: null, data: null, url: null,
+      sessionAttachment: attachment,
+    };
+    const openedSources: { sessionFile: unknown; source: unknown; path: string }[] = [];
+    const render = async (entry: typeof media & { projectArtifact?: boolean } = media) => {
+      await act(async () => root.render(
+        <TooltipProvider>
+          <AttachmentOpenerContext.Provider value={(file) => openedSources.push({ sessionFile: file.sessionFile, source: file.source, path: file.path })}>
+            <ChatMediaView session={null} media={[entry]} />
+          </AttachmentOpenerContext.Provider>
+        </TooltipProvider>
+      ));
+      await settle();
+    };
+    const before = sources.length;
+    try {
+      hostRequests.length = 0;
+      await render();
+      expect(container.querySelector("img")?.getAttribute("src")).toBe("svode-content://localhost/host-token");
+      expect(hostRequests[0]).toEqual({ type: "session_content_issue", ...attachment.sessionFile });
+      await click(container.querySelector("button[aria-label='alias.png']")!);
+      expect(openedSources).toEqual([{ sessionFile: attachment.sessionFile, source: "session", path: attachment.path }]);
+      // Same-machine in-project tile retains the original artifact click;
+      // a host capability for displaying bytes is not its navigation target.
+      setActiveHostOwnedProject("/selected-alias");
+      await render({ ...media, key: "artifact", projectArtifact: true });
+      await click(container.querySelector("button[aria-label='alias.png']")!);
+      expect(openedSources.at(-1)).toEqual({ sessionFile: undefined, source: "host", path: attachment.path });
+      refuseHost = true;
+      await render({ ...media, key: "refused" });
+      expect(container.querySelector("img")).toBeNull();
+      expect(hostRequests.some((request) => request.type === "session_content_revoke")).toBe(true);
+      expect(sources.length).toBe(before);
+    } finally {
+      setActiveHostOwnedProject(undefined);
+      refuseHost = false;
+      await unmountAll();
+    }
+  });
 
   test("a folded turn shows what it created in a gallery under the answer and folds the rows", async () => {
     try {

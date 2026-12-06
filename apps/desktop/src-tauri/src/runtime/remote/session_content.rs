@@ -70,13 +70,39 @@ enum Placement {
 /// the artifact window is bound to a different linked copy.
 #[derive(Clone)]
 pub(crate) struct SessionSourceRoute {
-    host: Arc<RuntimeHost>,
+    // Only compatibility embedded/linked placement needs the old host.
+    legacy_host: Option<Arc<RuntimeHost>>,
     label: String,
     window: String,
     epoch: u64,
     owner: CatalogOwner,
     lease: Option<Arc<Lease>>,
     placement: Placement,
+}
+
+/// Select the exact window route before consulting any compatibility owner.
+/// A host-only window has no embedded fallback, including a degraded or
+/// retired binding. A linked lease uses its separately admitted route.
+pub(super) fn bound_session_source_route(
+    routes: &RemoteRoutes,
+    window: &str,
+    copy_session: Option<u64>,
+    project_path: &str,
+) -> Result<Option<Arc<RemoteProject>>, RuntimeError> {
+    if let Some(route) = routes.window(window) {
+        if route.root_key() != project_path || route.copy_session() != copy_session {
+            return Err(RuntimeError::AddressDenied);
+        }
+        return Ok(Some(route));
+    }
+    if routes.is_client_only()
+        || copy_session.is_some()
+        || crate::runtime::copy_address::is_remote_key(project_path)
+        || routes.separate(Path::new(project_path))
+    {
+        return Err(RuntimeError::AddressDenied);
+    }
+    Ok(None)
 }
 
 impl SessionSourceRoute {
@@ -90,9 +116,14 @@ impl SessionSourceRoute {
         lease: Option<Uuid>,
         expected_participant: Option<Uuid>,
     ) -> Result<Self, RuntimeError> {
-        let host = app.state::<EmbeddedHost>().get().await?.clone();
         let routes = app.state::<RemoteRoutes>();
-        let (placement, owner, lease) = if let Some(id) = lease {
+        let (placement, owner, lease, legacy_host) = if let Some(id) = lease {
+            // Linked local/external lease admission moves as a whole in
+            // 7.4d.1, not by consulting the embedded registry in Client Only.
+            if routes.is_client_only() {
+                return Err(RuntimeError::CapabilityUnavailable);
+            }
+            let host = app.state::<EmbeddedHost>().get().await?.clone();
             let lease = routes
                 .linked
                 .admit_session_source(app, &host, window, id, project_path)
@@ -114,18 +145,15 @@ impl SessionSourceRoute {
                     private: false,
                 }
             };
-            (placement, owner, Some(lease))
-        } else if let Some(remote) = routes.window(window) {
-            if remote.root_key() != project_path || remote.copy_session() != copy_session {
-                return Err(RuntimeError::AddressDenied);
-            }
+            (placement, owner, Some(lease), Some(host))
+        } else if let Some(remote) =
+            bound_session_source_route(&routes, window, copy_session, project_path)?
+        {
             let client = remote.connect(None).await?;
             let owner = remote.agent_owner(&client);
-            (Placement::Remote(remote), owner, None)
+            (Placement::Remote(remote), owner, None, None)
         } else {
-            if copy_session.is_some() {
-                return Err(RuntimeError::AddressDenied);
-            }
+            let host = app.state::<EmbeddedHost>().get().await?.clone();
             let project = Path::new(project_path)
                 .canonicalize()
                 .map_err(|_| RuntimeError::AddressDenied)?;
@@ -146,6 +174,7 @@ impl SessionSourceRoute {
                 },
                 CatalogOwner::for_host(&host),
                 None,
+                Some(host),
             )
         };
         if (lease.is_some() && expected_participant.is_none())
@@ -154,7 +183,7 @@ impl SessionSourceRoute {
             return Err(RuntimeError::AddressDenied);
         }
         let route = Self {
-            host,
+            legacy_host,
             label: label.into(),
             window: window.into(),
             epoch,
@@ -164,6 +193,10 @@ impl SessionSourceRoute {
         };
         route.current(app)?;
         Ok(route)
+    }
+
+    fn legacy_host(&self) -> Result<&Arc<RuntimeHost>, RuntimeError> {
+        self.legacy_host.as_ref().ok_or(RuntimeError::AddressDenied)
     }
 
     pub(crate) fn current(&self, app: &AppHandle) -> Result<(), RuntimeError> {
@@ -176,7 +209,7 @@ impl SessionSourceRoute {
         if let Some(lease) = &self.lease {
             return if routes
                 .linked
-                .source_current(app, &self.host, lease, self.owner)
+                .source_current(app, self.legacy_host()?, lease, self.owner)
             {
                 Ok(())
             } else {
@@ -203,13 +236,14 @@ impl SessionSourceRoute {
                 }
             }
             Placement::Embedded { project, .. } => {
-                if routes.window(&self.window).is_none()
+                if !routes.is_client_only()
+                    && routes.window(&self.window).is_none()
                     && app.state::<AppWindowState>().admits_content_project(
-                        &self.host,
+                        self.legacy_host()?,
                         &self.window,
                         project,
                     )
-                    && self.owner == CatalogOwner::for_host(&self.host)
+                    && self.owner == CatalogOwner::for_host(self.legacy_host()?)
                 {
                     Ok(())
                 } else {
@@ -249,7 +283,8 @@ impl SessionSourceRoute {
                     .lease
                     .as_ref()
                     .map_or(self.window.as_str(), |lease| lease.consumer());
-                let host = LocalRuntime::for_import(app, &self.host, consumer, window, *epoch);
+                let host =
+                    LocalRuntime::for_import(app, self.legacy_host()?, consumer, window, *epoch);
                 let descriptor = host
                     .content_source_session_issue(
                         project.to_string_lossy().into_owned(),
@@ -275,7 +310,7 @@ impl SessionSourceRoute {
             Placement::Remote(route)=>route.call("content_source_session_html_preview",json!({"projectPath":route.root_key(),"session":session,"reference":reference,"expectedParticipant":self.owner.participant_id}),None).await?,
             Placement::Embedded{project,consumer,epoch,..}=>{
                 let window=self.lease.as_ref().map_or(self.window.as_str(),|lease|lease.consumer());
-                let host=LocalRuntime::for_import(app,&self.host,consumer,window,*epoch);
+                let host=LocalRuntime::for_import(app,self.legacy_host()?,consumer,window,*epoch);
                 json!(host.content_source_session_html_preview(project.to_string_lossy().into_owned(),session,reference,self.owner.participant_id).await?)
             }
         };
@@ -329,7 +364,7 @@ impl SessionSourceRoute {
                 if let Some(lease) = &self.lease {
                     lease.follow_web_signals(
                         app,
-                        &self.host,
+                        self.legacy_host()?,
                         &self.label,
                         route.session_web_client(&token)?,
                     );
@@ -346,7 +381,8 @@ impl SessionSourceRoute {
                     .lease
                     .as_ref()
                     .map_or(self.window.as_str(), |lease| lease.consumer());
-                let host = LocalRuntime::for_import(app, &self.host, consumer, window, *epoch);
+                let host =
+                    LocalRuntime::for_import(app, self.legacy_host()?, consumer, window, *epoch);
                 // Same exact owner/provenance as ordinary session files; only
                 // delivery selects the isolated HTML profile.
                 let proof = SessionSourceProof::admit(&host, project, session, reference).await?;
@@ -437,9 +473,13 @@ impl SessionSourceRoute {
         self.current(app)?;
         let routes = app.state::<RemoteRoutes>();
         if let Some(lease) = &self.lease {
-            return routes
-                .linked
-                .with_current_source(app, &self.host, lease, self.owner, action);
+            return routes.linked.with_current_source(
+                app,
+                self.legacy_host()?,
+                lease,
+                self.owner,
+                action,
+            );
         }
         match &self.placement {
             Placement::Remote(route) => {
@@ -456,7 +496,7 @@ impl SessionSourceRoute {
             Placement::Embedded { project, .. } => {
                 routes.publish_content_export(&self.window, None, || {
                     app.state::<AppWindowState>().with_content_project(
-                        &self.host,
+                        self.legacy_host()?,
                         &self.window,
                         project,
                         action,
@@ -543,7 +583,7 @@ impl SessionContentBinding {
                 .linked
                 .admit_session_source(
                     app,
-                    &self.route.host,
+                    self.route.legacy_host()?,
                     &self.route.window,
                     lease.id(),
                     &lease.root(),

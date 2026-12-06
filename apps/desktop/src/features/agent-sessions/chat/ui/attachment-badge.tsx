@@ -43,7 +43,7 @@ export function AttachmentBadge({
   onOpen?: () => void;
 }) {
   const hoverCard = useBadgeHoverCard();
-  const available = useAttachmentAvailable(attachment.path, attachment.source);
+  const available = useAttachmentAvailable(attachment.path, attachment.source, attachment.sourceProject);
   const openAttachment = useOpenAttachment();
   const kind = attachmentKind(attachment.sessionFile || attachment.source === "retained" ? attachment.name : attachment.path);
   const missing = available === false;

@@ -107,7 +107,9 @@ for line in sys.stdin:
         chunk(session, "Before disconnect.")
         send({"method": "session/update", "params": {"sessionId": session, "update": {
             "sessionUpdate": "tool_call", "toolCallId": "fixture-location", "title": "Read fixture",
-            "kind": "read", "status": "completed", "locations": [{"path": str(pathlib.Path(cwd) / "AGENTS.md")}],
+            "kind": "read", "status": "completed", "locations": [{"path": str(pathlib.Path(cwd) / "AGENTS.md")},
+                {"path": str(root.parent / "personal" / "Report.pdf")},
+                {"path": str(root.parent / "personal" / "view.html")}],
             "content": [{"type": "content", "content": {"type": "text", "text": "Synthetic detail"}},
                 {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "eA=="}}]}}})
         deadline = time.monotonic() + 20

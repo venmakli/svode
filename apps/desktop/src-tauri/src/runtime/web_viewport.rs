@@ -151,7 +151,8 @@ impl WebViewportRequest {
                                 SourceOwner::remote(app, window, label, epoch, route),
                             )
                         } else {
-                            if copy_session.is_some()
+                            if routes.is_client_only()
+                                || copy_session.is_some()
                                 || super::copy_address::is_remote_key(&project_path)
                                 || routes.separate(Path::new(&project_path))
                             {

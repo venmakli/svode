@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { getRootOpeningEpoch, getSpaceSnapshot } from "@/features/space";
+import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { AgentSessionKeyDto } from "../api/chat";
 import {
   loadImage,
   loadLocalMedia,
+  loadSessionMedia,
+  localMediaFailure,
   mediaBlob,
   readMediaData,
   releaseLocalMedia,
@@ -41,7 +44,9 @@ export function useMediaView(
   const [state, setState] = useState<{ key: string; view: MediaView } | null>(
     null,
   );
-  const key = JSON.stringify([session?.projectPath,session?.lease,session?.agent,session?.namespace,session?.sessionId,media.key]);
+  const openingEpoch = getRootOpeningEpoch();
+  const sessionAttachment = media.sessionAttachment;
+  const key = JSON.stringify([openingEpoch,session?.projectPath,session?.lease,session?.agent,session?.namespace,session?.sessionId,media.key,sessionAttachment?.sessionFile]);
   const path = media.path;
   const itemId = media.data?.itemId ?? null;
   const segmentId = media.data?.segmentId ?? null;
@@ -55,7 +60,28 @@ export function useMediaView(
     };
     const fromFile = async (): Promise<MediaView> => {
       if (!path) return { state: "error" };
-      if (isRemoteCopyKey(path) || isRemoteCopyKey(session?.sessionId)) return { state: "missing" };
+      if (sessionAttachment?.sessionFile) {
+        if (sessionAttachment.openingEpoch !== getRootOpeningEpoch()) return { state: "missing" };
+        try {
+          const outcome = await loadSessionMedia(sessionAttachment.sessionFile);
+          if (cancelled || openingEpoch !== getRootOpeningEpoch()) {
+            outcome.release();
+            return { state: "missing" };
+          }
+          release = outcome.release;
+          return {
+            state: "ready",
+            url: outcome.source.sourceUrl,
+            width: outcome.source.width,
+            height: outcome.source.height,
+          };
+        } catch (error) {
+          return { state: localMediaFailure(error) };
+        }
+      }
+      if (isRemoteCopyKey(path) || isRemoteCopyKey(session?.sessionId) ||
+          isHostOwnedProject(session?.projectPath ?? getSpaceSnapshot().activeRootPath))
+        return { state: "missing" };
       const outcome = await loadLocalMedia(path);
       if (!outcome.ok) {
         return outcome.failure === "missing"
