@@ -298,8 +298,19 @@ async fn run_placement(
     #[cfg(windows)]
     let replacing = false;
     let runtime = Arc::new(RuntimeHost::open(config)?);
+    #[cfg(windows)]
+    if permanent {
+        windows_service::receipt(
+            config,
+            "common runtime identity opened; begin owner election",
+        );
+    }
     match local_start(runtime.clone(), replacing).await? {
         LocalStart::Serve(listener) => {
+            #[cfg(windows)]
+            if permanent {
+                windows_service::receipt(config, "common owner elected and Interface bound");
+            }
             // A direct fixture contender may have read the policy before the
             // permanent manager was enabled. Recheck after election, before
             // admitting work. Registration also rechecks this same lease.
@@ -561,6 +572,10 @@ async fn serve(
     };
     tokio::pin!(shutdown);
     let permanent = spec.guarantees.mode == RuntimeMode::Permanent;
+    #[cfg(windows)]
+    if permanent {
+        windows_service::receipt(runtime.config_dir(), "construct common placement");
+    }
     let placement = ProjectPlacement::new(runtime.clone(), &data, lifecycle.clone());
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     if permanent {
@@ -649,6 +664,13 @@ async fn serve(
         *restart = None;
     }
 
+    #[cfg(windows)]
+    if permanent {
+        windows_service::receipt(
+            runtime.config_dir(),
+            "common placement enters Interface loop",
+        );
+    }
     let mut clients = JoinSet::new();
     let mut update_check = tokio::time::interval(Duration::from_millis(250));
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

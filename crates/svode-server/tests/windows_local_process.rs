@@ -1215,15 +1215,23 @@ fn package_image(installation: &Installation, slot: &str) -> PathBuf {
 
 fn print_permanent_diagnostics(installation: &Installation) {
     use std::io::Read;
-    for name in ["fixture-manager-errors.log", "fixture-server.log"] {
+    for name in [
+        "fixture-manager-errors.log",
+        "fixture-manager-trace.log",
+        "fixture-server.log",
+    ] {
         let path = installation.config().join(".rt").join(name);
         match fs::File::open(&path) {
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take(16 * 1024).read_to_end(&mut bytes).unwrap();
-                eprintln!("{name}: {}", String::from_utf8_lossy(&bytes));
+                eprintln!(
+                    "{name} contents ({} bytes): {}",
+                    bytes.len(),
+                    String::from_utf8_lossy(&bytes)
+                );
             }
-            Err(error) => eprintln!("{name}: {error}"),
+            Err(error) => eprintln!("{name} unavailable: {error}"),
         }
     }
 }
