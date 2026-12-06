@@ -20,6 +20,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bun run --cwd apps/desktop typecheck
+      - name: Desktop runtime bundle scripts
+        run: bun test scripts/desktop-runtime-bundle.test.mjs
 
   frontend-tests:
     # The frontend tests of apps/desktop in two processes, as

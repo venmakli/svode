@@ -5,6 +5,7 @@
       "binaries/svode-mcp",
       "binaries/svode",
       "binaries/svode-launcher",
+      "binaries/svode-server",
       "binaries/svode-speech"
     ],
     "resources": {

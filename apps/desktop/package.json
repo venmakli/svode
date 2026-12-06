@@ -11,6 +11,7 @@
     "build:svode-mcp": "node scripts/build-svode-mcp.mjs",
     "build:svode-cli": "node scripts/build-svode-cli.mjs",
     "build:svode-launcher": "node scripts/build-svode-launcher.mjs",
+    "build:svode-server": "node scripts/build-svode-server.mjs",
     "build:svode-speech": "node scripts/build-svode-speech.mjs",
     "build:plugin": "node ../../scripts/plugin-payload.mjs build src-tauri/payload/svode",
     "check:sidecars": "node scripts/prepare-sidecar-placeholders.mjs && bun run build:plugin",
