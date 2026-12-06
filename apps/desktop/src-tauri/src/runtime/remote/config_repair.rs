@@ -121,6 +121,7 @@ impl RemoteRoutes {
         window: &str,
         owner: &str,
         file: &str,
+        epoch: u64,
         effect: impl FnOnce(&Path) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
         let selection = self
@@ -138,6 +139,7 @@ impl RemoteRoutes {
         let repair = selection
             .repair
             .as_ref()
+            .filter(|opening| opening.epoch == epoch)
             .ok_or(RuntimeError::AddressDenied)?;
         let proof: svode_runtime::content_source::native::NativePathProof = decode(
             repair

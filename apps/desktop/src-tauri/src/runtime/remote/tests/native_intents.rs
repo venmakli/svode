@@ -3,7 +3,10 @@
 use super::*;
 use local::LocalHostIntent::JoinOnly;
 use svode_core::git::conflict_file::{FileResolution, PlaceChoice, Side};
-use svode_runtime::content_source::native::{NativePathProof, NativeSource};
+use svode_runtime::content_source::{
+    ContentSourceState,
+    native::{NativePathProof, NativeSource},
+};
 use svode_runtime::git::config_repair::{CONFIG_PATH, ConfigRepairAction};
 
 fn git(home: &Path, root: &Path, args: &[&str]) -> std::process::Output {
@@ -246,7 +249,7 @@ async fn exercise(binary: PathBuf) {
     };
     assert_eq!(
         routes
-            .native_source("first", Some(selected), native_cwd, |path| Ok(
+            .native_source("first", Some(selected), native_cwd, 0, |path| Ok(
                 path.to_path_buf()
             ))
             .await
@@ -263,6 +266,7 @@ async fn exercise(binary: PathBuf) {
                 "first",
                 Some(selected),
                 foreign_cwd,
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("wrong session cwd") }
             )
             .await
@@ -344,7 +348,7 @@ async fn exercise(binary: PathBuf) {
     let _ = bridge.kill().await;
 
     let (path, bytes) = routes
-        .native_source("first", Some(selected), doc.clone(), capture)
+        .native_source("first", Some(selected), doc.clone(), 0, capture)
         .await
         .unwrap();
     assert_eq!(path, actual_child.join("guide.pdf"));
@@ -355,6 +359,7 @@ async fn exercise(binary: PathBuf) {
                 "first",
                 Some(other.to_str().unwrap()),
                 doc.clone(),
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("foreign copy handoff") }
             )
             .await
@@ -368,6 +373,7 @@ async fn exercise(binary: PathBuf) {
                 space_id: Some(child_id.clone()),
                 target_path: "picture.png".into(),
             },
+            0,
             capture,
         )
         .await
@@ -382,6 +388,7 @@ async fn exercise(binary: PathBuf) {
                 document_path: "manual.md".into(),
                 asset_path: "picture.png".into(),
             },
+            0,
             capture,
         )
         .await
@@ -396,6 +403,7 @@ async fn exercise(binary: PathBuf) {
                     owner_root: selected.into(),
                     canonical_artifact_path: child.to_string_lossy().into_owned()
                 },
+                0,
                 |path| {
                     assert!(path.is_dir());
                     Ok(path.to_owned())
@@ -411,7 +419,7 @@ async fn exercise(binary: PathBuf) {
     };
     assert_eq!(
         routes
-            .native_source("first", Some(selected), artifact, capture)
+            .native_source("first", Some(selected), artifact, 0, capture)
             .await
             .unwrap()
             .1,
@@ -429,6 +437,7 @@ async fn exercise(binary: PathBuf) {
                         .to_string_lossy()
                         .into_owned()
                 },
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("outside owner handoff") }
             )
             .await
@@ -456,7 +465,7 @@ async fn exercise(binary: PathBuf) {
     };
     assert_eq!(
         routes
-            .native_source("first", Some(selected), native_skill, capture)
+            .native_source("first", Some(selected), native_skill, 0, capture)
             .await
             .unwrap()
             .1,
@@ -489,6 +498,7 @@ async fn exercise(binary: PathBuf) {
                 "first",
                 Some(selected),
                 doc,
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("retired source handoff") }
             )
             .await
@@ -523,8 +533,11 @@ async fn exercise(binary: PathBuf) {
         .unwrap()
         .unwrap()
         .last_opened;
+    let sources = ContentSourceState::default();
+    sources.revoke_consumer("repair");
+    let epoch = sources.epoch("repair");
     let lease = routes
-        .begin_config_repair("repair", "broken", path, 1)
+        .begin_config_repair("repair", "broken", path, epoch)
         .await
         .unwrap();
     let retained = _other.connect(None).await.unwrap();
@@ -553,24 +566,67 @@ async fn exercise(binary: PathBuf) {
     }
 
     let status = routes
-        .call_config_repair("repair", lease, 1, ConfigRepairAction::Status)
+        .call_config_repair("repair", lease, epoch, ConfigRepairAction::Status)
         .await
         .unwrap();
     assert_eq!(status["files"].as_array().unwrap().len(), 1);
     assert_eq!(status["files"][0]["path"], CONFIG_PATH);
+    // A real Changes status updates the renderer's Git store, which
+    // automatically rechecks unreadable config. The same publication path
+    // is used on window focus. Neither passive recheck replaces the exact
+    // selection nor revokes the content epoch while repair is in flight.
+    let before = routes.local_degraded.lock().unwrap()["repair"].clone();
+    let refresh = || async {
+        let recheck = routes.local_degraded.lock().unwrap()["repair"].recheck();
+        let attempt = routes.begin_copy_opening("repair");
+        let outcome = routes
+            .prepare_local_opening(
+                "repair",
+                routes.local_host(JoinOnly).await.unwrap(),
+                local::OpeningIntent::Registered {
+                    address: address.clone(),
+                    record_open: false,
+                    recheck: Some(recheck.clone()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        routes.finish_copy_opening("repair", attempt, || {
+            routes.publish_local_opening("repair", &outcome, Some(&recheck), || {
+                sources.revoke_consumer("repair");
+            })
+        })
+    };
+    let (rechecked, read) = tokio::join!(
+        refresh(),
+        routes.call_config_repair("repair", lease, epoch, ConfigRepairAction::ConflictFile)
+    );
+    assert!(rechecked.unwrap());
+    assert_eq!(read.unwrap()["path"], CONFIG_PATH);
+    assert!(refresh().await.unwrap());
+    let after = routes.local_degraded.lock().unwrap()["repair"].clone();
+    assert_eq!(before.generation, after.generation);
+    assert!(Arc::ptr_eq(
+        before.repair.as_ref().unwrap(),
+        after.repair.as_ref().unwrap()
+    ));
+    assert_eq!(sources.epoch("repair"), epoch);
+    assert!(routes.window("repair").is_none());
+
     let kinds = routes
-        .call_config_repair("repair", lease, 1, ConfigRepairAction::ConflictKinds)
+        .call_config_repair("repair", lease, epoch, ConfigRepairAction::ConflictKinds)
         .await
         .unwrap();
     assert_eq!(kinds.as_array().unwrap().len(), 1);
     let conflict = routes
-        .call_config_repair("repair", lease, 1, ConfigRepairAction::ConflictFile)
+        .call_config_repair("repair", lease, epoch, ConfigRepairAction::ConflictFile)
         .await
         .unwrap();
     assert_eq!(conflict["path"], CONFIG_PATH);
     assert!(
         routes
-            .call_config_repair("repair", lease, 2, ConfigRepairAction::ConflictFile)
+            .call_config_repair("repair", lease, epoch + 1, ConfigRepairAction::ConflictFile)
             .await
             .is_err()
     );
@@ -582,6 +638,7 @@ async fn exercise(binary: PathBuf) {
                 owner_root: path.into(),
                 canonical_artifact_path: broken.join(CONFIG_PATH).to_string_lossy().into_owned(),
             },
+            epoch,
             capture,
         )
         .await
@@ -599,17 +656,141 @@ async fn exercise(binary: PathBuf) {
                         .to_string_lossy()
                         .into_owned()
                 },
+                epoch,
                 |_| -> Result<(), RuntimeError> { panic!("unrelated repair reveal") }
             )
             .await
             .is_err()
     );
+    // A genuine renderer revocation is not a same-source passive recheck.
+    // The retained admission cannot authorize new renderer reads or reveals.
+    sources.revoke_consumer("repair");
+    let next_epoch = sources.epoch("repair");
+    assert!(refresh().await.unwrap());
+    assert!(matches!(
+        routes
+            .call_config_repair(
+                "repair",
+                lease,
+                next_epoch,
+                ConfigRepairAction::ConflictFile
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    assert!(matches!(
+        routes
+            .native_source(
+                "repair",
+                Some(path),
+                NativeSource::Artifact {
+                    owner_root: path.into(),
+                    canonical_artifact_path: broken
+                        .join(CONFIG_PATH)
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+                next_epoch,
+                |_| -> Result<(), RuntimeError> { panic!("stale renderer repair reveal") }
+            )
+            .await,
+        Err(RuntimeError::AddressDenied)
+    ));
+    let lease = routes
+        .begin_config_repair("repair", "broken", path, next_epoch)
+        .await
+        .unwrap();
+
+    // A changed unreadable reason is a new degraded admission, even for
+    // the same registered path. Repair remains exact and no stale token
+    // survives an external write or restoration to another conflict.
+    let config_path = broken.join(CONFIG_PATH);
+    let markers = fs::read(&config_path).unwrap();
+    let stages = ok(&home, &broken, &["ls-files", "-u"]);
+    fs::write(&config_path, b"{").unwrap();
+    assert!(!refresh().await.unwrap());
+    assert_ne!(
+        routes.local_degraded.lock().unwrap()["repair"].generation,
+        after.generation
+    );
+    assert!(
+        routes.local_degraded.lock().unwrap()["repair"]
+            .repair
+            .is_none()
+    );
+    assert!(
+        routes
+            .call_config_repair(
+                "repair",
+                lease,
+                sources.epoch("repair"),
+                ConfigRepairAction::ConflictFile
+            )
+            .await
+            .is_err()
+    );
+    fs::write(&config_path, &markers).unwrap();
+    assert!(!refresh().await.unwrap());
+    assert_eq!(ok(&home, &broken, &["ls-files", "-u"]), stages);
+
+    // A late recheck must not reuse a newer explicit same-path selection.
+    let superseded = routes.local_degraded.lock().unwrap()["repair"].recheck();
+    let stale_opening = routes
+        .prepare_local_opening(
+            "repair",
+            routes.local_host(JoinOnly).await.unwrap(),
+            local::OpeningIntent::Registered {
+                address: address.clone(),
+                record_open: false,
+                recheck: Some(superseded.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    routes
+        .open_local_registered_project(
+            "repair",
+            routes.local_host(JoinOnly).await.unwrap(),
+            address.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        routes.publish_local_opening("repair", &stale_opening, Some(&superseded), || panic!(
+            "retired recheck published"
+        )),
+        Err(RuntimeError::AddressDenied)
+    ));
+    sources.revoke_consumer("repair");
+    let epoch = sources.epoch("repair");
+    let lease = routes
+        .begin_config_repair("repair", "broken", path, epoch)
+        .await
+        .unwrap();
+    let reveal = routes
+        .native_source(
+            "repair",
+            Some(path),
+            NativeSource::Artifact {
+                owner_root: path.into(),
+                canonical_artifact_path: config_path.to_string_lossy().into_owned(),
+            },
+            epoch,
+            capture,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reveal.0, config_path);
+    // The conflict bytes haven't changed: original CAS version still applies.
+    assert_eq!(fs::read(&config_path).unwrap(), markers);
     let choices = vec![PlaceChoice::Ours; conflict["places"]["places"].as_array().unwrap().len()];
     let stale = routes
         .call_config_repair(
             "repair",
             lease,
-            1,
+            epoch,
             ConfigRepairAction::Resolve {
                 resolution: FileResolution::Places {
                     version: "changed".into(),
@@ -624,7 +805,7 @@ async fn exercise(binary: PathBuf) {
         .call_config_repair(
             "repair",
             lease,
-            1,
+            epoch,
             ConfigRepairAction::Resolve {
                 resolution: FileResolution::Places {
                     version: conflict["version"].as_str().unwrap().into(),
@@ -661,7 +842,7 @@ async fn exercise(binary: PathBuf) {
     );
     assert!(
         routes
-            .call_config_repair("repair", lease, 1, ConfigRepairAction::Status)
+            .call_config_repair("repair", lease, epoch, ConfigRepairAction::Status)
             .await
             .is_err()
     );

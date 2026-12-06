@@ -505,6 +505,7 @@ async fn exercise(binary: PathBuf) {
             "first",
             Some(alias.to_str().unwrap()),
             native_source(&native_request),
+            0,
             |path| {
                 assert_eq!(path, unsupported);
                 assert_eq!(fs::read(path).unwrap(), b"No renderer preview");
@@ -521,6 +522,7 @@ async fn exercise(binary: PathBuf) {
                 "first",
                 Some(alias.to_str().unwrap()),
                 native_source(&denied),
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("wrong item handed off") }
             )
             .await
@@ -534,6 +536,7 @@ async fn exercise(binary: PathBuf) {
                 "first",
                 Some(alias.to_str().unwrap()),
                 native_source(&wrong_participant),
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("wrong owner handed off") }
             )
             .await
@@ -547,6 +550,7 @@ async fn exercise(binary: PathBuf) {
                 "first",
                 Some(alias.to_str().unwrap()),
                 native_source(&unobserved),
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("unobserved path handed off") }
             )
             .await
@@ -558,6 +562,7 @@ async fn exercise(binary: PathBuf) {
                 "other",
                 Some(other.to_str().unwrap()),
                 native_source(&native_request),
+                0,
                 |_| -> Result<(), RuntimeError> { panic!("other copy handed off") }
             )
             .await
@@ -573,6 +578,7 @@ async fn exercise(binary: PathBuf) {
                 "first",
                 Some(alias.to_str().unwrap()),
                 native_source(&directory),
+                0,
                 |path| {
                     assert!(path.is_dir());
                     Ok(path.to_path_buf())

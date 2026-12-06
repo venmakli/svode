@@ -14,7 +14,7 @@ use svode_runtime::project_open::{
 use svode_runtime::projects::{EnterProjectResult, ProjectWindowRequest, SpaceInfo};
 use tauri::{AppHandle, Manager};
 
-use super::{LocalHostIntent, LocalHostRoute, LocalOpening, OpeningIntent};
+use super::{DegradedRecheck, LocalHostIntent, LocalHostRoute, LocalOpening, OpeningIntent};
 use crate::app_windows::{self, WindowBinding, WindowView};
 use crate::runtime::remote::{RemoteRoutes, channel_error, decode};
 
@@ -221,10 +221,7 @@ pub(in crate::runtime) async fn recheck(
             view,
             request: ProjectWindowRequest::Focus,
             record: false,
-            recheck: Some((
-                source.address,
-                std::path::PathBuf::from(source.project.path),
-            )),
+            recheck: Some(source.recheck()),
             explicit,
         },
     )
@@ -239,7 +236,7 @@ struct WindowEntry {
     view: WindowView,
     request: ProjectWindowRequest<NavigationItem>,
     record: bool,
-    recheck: Option<(ProjectAddress, std::path::PathBuf)>,
+    recheck: Option<DegradedRecheck>,
     explicit: bool,
 }
 
@@ -261,6 +258,9 @@ async fn enter(
     let attempt = routes.begin_copy_opening(label);
     if let WindowBinding::OtherWindow(owner) = app_windows::window_binding(app, label, &id) {
         return routes.finish_copy_opening(label, attempt, || {
+            if recheck.is_some() {
+                return Err(RuntimeError::AddressDenied);
+            }
             app_windows::hand_off_to_project_window(app, &owner, &request)?;
             Ok(LocalWindowOpening::other_window())
         });
@@ -277,11 +277,12 @@ async fn enter(
             .await
             .map_err(home_failure)?;
         let address = host.address(id.clone());
-        let expected_path = match recheck {
-            Some((expected, path)) if expected == address => Some(path),
-            Some(_) => return Err(RuntimeError::AddressDenied),
-            None => None,
-        };
+        if recheck
+            .as_ref()
+            .is_some_and(|expected| expected.address != address)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
         let outcome = routes
             .prepare_local_opening(
                 label,
@@ -289,7 +290,7 @@ async fn enter(
                 OpeningIntent::Registered {
                     address,
                     record_open: record,
-                    expected_path,
+                    recheck: recheck.clone(),
                 },
                 routes.window(label),
             )
@@ -306,21 +307,26 @@ async fn enter(
         if app.get_webview_window(label).is_none() {
             return Err(RuntimeError::RuntimeUnavailable);
         }
+        if recheck.is_some()
+            && app_windows::window_binding(app, label, &id) != WindowBinding::Unchanged
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
         let binding = app_windows::bind_window_project(app, label, &id, view);
         if let WindowBinding::OtherWindow(owner) = binding {
+            if recheck.is_some() {
+                return Err(RuntimeError::AddressDenied);
+            }
             app_windows::hand_off_to_project_window(app, &owner, &request)?;
             return Ok(LocalWindowOpening::other_window());
         }
-        let reused =
-            matches!(&outcome, LocalOpening::Opened { route, .. } if routes.current(label, route));
-        if !reused && binding == WindowBinding::Unchanged {
-            app_windows::release_window_content(app, label);
-        }
-        if !reused {
+        let reused = routes.publish_local_opening(label, &outcome, recheck.as_ref(), || {
+            if binding == WindowBinding::Unchanged {
+                app_windows::release_window_content(app, label);
+            }
             app.state::<crate::mcp::active::ActiveProjectState>()
                 .clear_window(label);
-        }
-        routes.publish_local_opening(label, &outcome);
+        })?;
         let (project, degraded_route) = match outcome {
             LocalOpening::Opened { route, snapshot } => {
                 if !reused {

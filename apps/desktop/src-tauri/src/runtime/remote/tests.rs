@@ -1103,10 +1103,19 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         .unwrap()
         .last_opened;
     fs::write(&config_file, good).unwrap();
+    let recheck = routes
+        .local_degraded
+        .lock()
+        .unwrap()
+        .get("repair")
+        .unwrap()
+        .recheck();
+    let mut wrong_recheck = recheck.clone();
+    wrong_recheck.path = root.join("second");
     let wrong = local::OpeningIntent::Registered {
         address: repair_address.clone(),
         record_open: false,
-        expected_path: Some(root.join("second")),
+        recheck: Some(wrong_recheck),
     };
     assert!(matches!(
         routes
@@ -1122,7 +1131,7 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
     let exact = local::OpeningIntent::Registered {
         address: repair_address.clone(),
         record_open: false,
-        expected_path: Some(repair_path.clone()),
+        recheck: Some(recheck.clone()),
     };
     let outcome = routes
         .prepare_local_opening(
@@ -1134,7 +1143,11 @@ async fn exercise_prepared_client_route(root: &Path, binary: &Path) {
         .await
         .unwrap();
     assert!(matches!(&outcome, local::LocalOpening::Opened { .. }));
-    routes.publish_local_opening("repair", &outcome);
+    assert!(
+        !routes
+            .publish_local_opening("repair", &outcome, Some(&recheck), || {})
+            .unwrap()
+    );
     assert!(routes.window("repair").is_some());
     assert!(!routes.local_degraded.lock().unwrap().contains_key("repair"));
     assert_eq!(

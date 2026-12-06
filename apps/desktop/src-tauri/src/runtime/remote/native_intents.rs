@@ -14,8 +14,11 @@ impl RemoteRoutes {
         label: &str,
         project: Option<&str>,
         source: NativeSource,
+        epoch: u64,
         effect: impl FnOnce(&Path) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = epoch;
         let route = self.window(label);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if route.is_none()
@@ -26,7 +29,7 @@ impl RemoteRoutes {
             } = &source
         {
             return self
-                .native_config_repair(label, owner_root, canonical_artifact_path, effect)
+                .native_config_repair(label, owner_root, canonical_artifact_path, epoch, effect)
                 .await;
         }
         let route = route.ok_or(RuntimeError::AddressDenied)?;
@@ -304,7 +307,7 @@ pub(crate) async fn source_effect<T>(
     let epoch = sources.epoch(window.label());
     window
         .state::<RemoteRoutes>()
-        .native_source(window.label(), project, source, |path| {
+        .native_source(window.label(), project, source, epoch, |path| {
             sources.with_current_epoch(window.label(), epoch, || effect(path))
         })
         .await

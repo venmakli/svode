@@ -46,7 +46,7 @@ pub(super) enum OpeningIntent {
     Registered {
         address: ProjectAddress,
         record_open: bool,
-        expected_path: Option<PathBuf>,
+        recheck: Option<DegradedRecheck>,
     },
 }
 
@@ -74,7 +74,32 @@ pub(super) struct DegradedSelection {
     pub(super) repair: Option<Arc<super::config_repair::RepairOpening>>,
 }
 
+/// The exact admission captured before a recheck. A late reply must not
+/// preserve or replace a newer selection of the same registration.
+#[derive(Clone)]
+pub(super) struct DegradedRecheck {
+    pub(super) address: ProjectAddress,
+    pub(super) path: PathBuf,
+    generation: uuid::Uuid,
+}
+
+impl DegradedRecheck {
+    fn matches(&self, selection: &DegradedSelection) -> bool {
+        self.address == selection.address
+            && self.path == Path::new(&selection.project.path)
+            && self.generation == selection.generation
+    }
+}
+
 impl DegradedSelection {
+    pub(super) fn recheck(&self) -> DegradedRecheck {
+        DegradedRecheck {
+            address: self.address.clone(),
+            path: PathBuf::from(&self.project.path),
+            generation: self.generation,
+        }
+    }
+
     pub(super) fn data_error(
         &self,
         target: &svode_runtime::Address<'_>,
@@ -272,7 +297,7 @@ impl RemoteRoutes {
                 OpeningIntent::Registered {
                     address,
                     record_open,
-                    expected_path: None,
+                    recheck: None,
                 },
             )
             .await?
@@ -306,9 +331,9 @@ impl RemoteRoutes {
                 window,
                 host,
                 OpeningIntent::Registered {
-                    address: selection.address,
+                    address: selection.address.clone(),
                     record_open: false,
-                    expected_path: Some(PathBuf::from(selection.project.path)),
+                    recheck: Some(selection.recheck()),
                 },
             )
             .await?
@@ -330,24 +355,63 @@ impl RemoteRoutes {
         intent: OpeningIntent,
     ) -> Result<LocalOpening, RuntimeError> {
         let attempt = self.begin_copy_opening(window);
+        let recheck = match &intent {
+            OpeningIntent::Registered { recheck, .. } => recheck.clone(),
+            OpeningIntent::Path(_) => None,
+        };
         let opened = self
             .prepare_local_opening(window, host, intent, self.window(window))
             .await;
         self.finish_copy_opening(window, attempt, || {
             let outcome = opened?;
-            self.publish_local_opening(window, &outcome);
+            self.publish_local_opening(window, &outcome, recheck.as_ref(), || {})?;
             Ok(outcome)
         })
     }
 
-    pub(super) fn publish_local_opening(&self, window: &str, outcome: &LocalOpening) {
+    /// Publish the local selection under the opening-attempt fence. Only
+    /// an exact unchanged degraded recheck is a passive refresh: its existing
+    /// one-file repair admission and the renderer's content sources remain
+    /// current. All genuine source changes retire the old consumers first.
+    pub(super) fn publish_local_opening(
+        &self,
+        window: &str,
+        outcome: &LocalOpening,
+        recheck: Option<&DegradedRecheck>,
+        before_replace: impl FnOnce(),
+    ) -> Result<bool, RuntimeError> {
+        if let Some(recheck) = recheck {
+            let windows = self.windows.lock().unwrap();
+            let mut degraded = self.local_degraded.lock().unwrap();
+            let current = degraded
+                .get_mut(window)
+                .filter(|source| !windows.contains_key(window) && recheck.matches(source))
+                .ok_or(RuntimeError::AddressDenied)?;
+            if let LocalOpening::ConfigUnreadable {
+                address,
+                project,
+                instance,
+                canonical,
+            } = outcome
+                && *address == current.address
+                && project.id == current.project.id
+                && project.path == current.project.path
+                && project.config_unreadable == current.project.config_unreadable
+                && *instance == current.instance
+                && *canonical == current.canonical
+            {
+                current.project = project.as_ref().clone();
+                return Ok(true);
+            }
+        }
         match outcome {
             LocalOpening::Opened { route, .. } => {
-                if !self.current(window, route) {
-                    self.bind(window, route.clone());
-                } else {
+                if self.current(window, route) {
                     self.local_degraded.lock().unwrap().remove(window);
+                    return Ok(true);
                 }
+                before_replace();
+                self.bind(window, route.clone());
             }
             LocalOpening::ConfigUnreadable {
                 address,
@@ -355,6 +419,7 @@ impl RemoteRoutes {
                 instance,
                 canonical,
             } => {
+                before_replace();
                 let mut windows = self.windows.lock().unwrap();
                 if let Some(previous) = windows.remove(window) {
                     previous.close();
@@ -372,6 +437,7 @@ impl RemoteRoutes {
                 );
             }
         }
+        Ok(false)
     }
 
     pub(super) async fn prepare_local_opening(
@@ -407,25 +473,22 @@ impl RemoteRoutes {
                     OpeningIntent::Registered {
                         address,
                         record_open,
-                        expected_path,
+                        recheck,
                     } => {
                         // The recheck may have been queued just as a window
                         // completed a different opening. Capture the same
                         // degraded selection under the new opening attempt,
                         // before the first host request.
-                        if let Some(expected) = &expected_path
-                            && !self.local_degraded.lock().unwrap().get(window).is_some_and(
-                                |source| {
-                                    source.address == address
-                                        && Path::new(&source.project.path) == expected
-                                },
-                            )
+                        if let Some(expected) = &recheck
+                            && (expected.address != address
+                                || !self.local_degraded.lock().unwrap().get(window)
+                                    .is_some_and(|source| expected.matches(source)))
                         {
                             return Err(RuntimeError::AddressDenied);
                         }
                         let snapshot = host.registered_snapshot(&address).await?;
                         let path = PathBuf::from(&snapshot.path);
-                        if expected_path.is_some_and(|expected| expected != path) {
+                        if recheck.is_some_and(|expected| expected.path != path) {
                             return Err(RuntimeError::AddressDenied);
                         }
                         (path, Some((address, record_open)))
