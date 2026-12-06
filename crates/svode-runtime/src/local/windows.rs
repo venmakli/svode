@@ -8,6 +8,7 @@ use std::{
     path::Path,
     pin::Pin,
     ptr::null_mut,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout_at},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -36,6 +37,8 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
     },
 };
+
+use crate::{Connection, identity::RuntimeHost};
 
 use super::{LocalError, Placement, agent_endpoint};
 
@@ -178,6 +181,14 @@ impl Endpoint {
                 io::Error::new(io::ErrorKind::Unsupported, "unsupported local placement").into(),
             );
         }
+        Self::new(config, agent_endpoint(placement)).await
+    }
+
+    async fn for_interface(config: &Path) -> Result<Self, LocalError> {
+        Self::new(config, "s").await
+    }
+
+    async fn new(config: &Path, role: &'static str) -> Result<Self, LocalError> {
         let config = config.to_owned();
         tokio::task::spawn_blocking(move || {
             let config = config.canonicalize()?;
@@ -188,11 +199,7 @@ impl Endpoint {
             for unit in config.as_os_str().encode_wide() {
                 digest.update(unit.to_le_bytes());
             }
-            let name = format!(
-                r"\\.\pipe\svode-r2-{}-{:x}",
-                agent_endpoint(placement),
-                digest.finalize(),
-            );
+            let name = format!(r"\\.\pipe\svode-r2-{role}-{:x}", digest.finalize());
             Ok(Self { name, owner })
         })
         .await?
@@ -235,14 +242,19 @@ impl Endpoint {
     }
 }
 
-pub(super) struct AgentListener {
+struct PrivateListener {
     endpoint: Endpoint,
     next: NamedPipeServer,
+    pending: Option<PendingPeer>,
 }
 
-impl AgentListener {
-    pub(super) async fn bind(config: &Path, placement: Placement) -> Result<Self, LocalError> {
-        let endpoint = Endpoint::for_agent(config, placement).await?;
+struct PendingPeer {
+    pipe: NamedPipeServer,
+    deadline: Instant,
+}
+
+impl PrivateListener {
+    fn bind(endpoint: Endpoint) -> Result<Self, LocalError> {
         let next = endpoint.server(true).map_err(|error| {
             if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
                 LocalError::OwnershipBusy
@@ -250,20 +262,32 @@ impl AgentListener {
                 error.into()
             }
         })?;
-        Ok(Self { endpoint, next })
+        Ok(Self {
+            endpoint,
+            next,
+            pending: None,
+        })
     }
 
-    pub(super) async fn accept(&mut self) -> Result<AgentStream, LocalError> {
+    async fn accept(&mut self) -> Result<LocalChannel, LocalError> {
         loop {
-            self.next.connect().await?;
-            // Keep an instance bound before transferring control to the accepted
-            // connection; first-instance still excludes a competing placement.
-            let new = self.endpoint.server(false)?;
-            let mut pipe = std::mem::replace(&mut self.next, new);
+            if self.pending.is_none() {
+                self.next.connect().await?;
+                // Keep an instance bound before transferring control to the accepted
+                // connection; first-instance still excludes a competing listener.
+                let new = self.endpoint.server(false)?;
+                self.pending = Some(PendingPeer {
+                    pipe: std::mem::replace(&mut self.next, new),
+                    deadline: Instant::now() + CONNECT_TIMEOUT,
+                });
+            }
+            let pending = self.pending.as_mut().expect("connected pipe");
             // Windows cannot authenticate the last sender until reading one byte.
-            // Bound that read and replay it unchanged into the existing R2 codec.
-            // No extra wire marker and no R2 authority before the SID check.
-            let first = match timeout(CONNECT_TIMEOUT, pipe.read_u8()).await {
+            // Retain the pending peer and its deadline across select! cancellation.
+            // Replay the byte unchanged, without a role marker or R2 authority.
+            let result = timeout_at(pending.deadline, pending.pipe.read_u8()).await;
+            let PendingPeer { pipe, .. } = self.pending.take().expect("connected pipe");
+            let first = match result {
                 Err(_) => continue, // The unauthenticated connection abandoned its hello.
                 Ok(Err(error))
                     if matches!(
@@ -280,7 +304,7 @@ impl AgentListener {
                 Ok(result) => result?,
             };
             require_sid(&peer_sid(&pipe)?, &self.endpoint.owner)?;
-            return Ok(AgentStream {
+            return Ok(LocalChannel {
                 pipe,
                 first: Some(first),
             });
@@ -288,11 +312,7 @@ impl AgentListener {
     }
 }
 
-pub(super) async fn connect_agent(
-    config: &Path,
-    placement: Placement,
-) -> Result<NamedPipeClient, LocalError> {
-    let endpoint = Endpoint::for_agent(config, placement).await?;
+async fn connect_private(endpoint: Endpoint) -> Result<NamedPipeClient, LocalError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
         // Tokio's default SECURITY_IDENTIFICATION allows inspecting identity,
@@ -313,12 +333,12 @@ pub(super) async fn connect_agent(
     }
 }
 
-pub(super) struct AgentStream {
+pub struct LocalChannel {
     pipe: NamedPipeServer,
     first: Option<u8>,
 }
 
-impl AsyncRead for AgentStream {
+impl AsyncRead for LocalChannel {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -334,7 +354,7 @@ impl AsyncRead for AgentStream {
     }
 }
 
-impl AsyncWrite for AgentStream {
+impl AsyncWrite for LocalChannel {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -352,9 +372,67 @@ impl AsyncWrite for AgentStream {
     }
 }
 
+/// The OS-authenticated, standalone Interface listener. Only the serving
+/// composition constructs it; this binds a transport, not a project owner.
+pub struct InterfaceListener {
+    listener: PrivateListener,
+    host: Arc<RuntimeHost>,
+}
+
+impl InterfaceListener {
+    pub async fn bind(host: Arc<RuntimeHost>) -> Result<Self, LocalError> {
+        let endpoint = Endpoint::for_interface(host.config_dir()).await?;
+        let listener = PrivateListener::bind(endpoint)?;
+        Ok(Self { listener, host })
+    }
+
+    /// The receiver establishes the local Interface role and caller identity.
+    pub async fn accept(&mut self) -> Result<(LocalChannel, Connection), LocalError> {
+        let channel = self.listener.accept().await?;
+        Ok((channel, self.host.embedded_connection()))
+    }
+}
+
+/// Join an existing private Interface channel without creating anything,
+/// electing a runtime, or falling back to the Agent role.
+pub async fn connect(config: &Path) -> Result<NamedPipeClient, LocalError> {
+    connect_private(Endpoint::for_interface(config).await?).await
+}
+
+pub(super) struct AgentListener(PrivateListener);
+pub(super) type AgentStream = LocalChannel;
+
+impl AgentListener {
+    pub(super) async fn bind(config: &Path, placement: Placement) -> Result<Self, LocalError> {
+        Ok(Self(PrivateListener::bind(
+            Endpoint::for_agent(config, placement).await?,
+        )?))
+    }
+
+    pub(super) async fn accept(&mut self) -> Result<AgentStream, LocalError> {
+        self.0.accept().await
+    }
+}
+
+pub(super) async fn connect_agent(
+    config: &Path,
+    placement: Placement,
+) -> Result<NamedPipeClient, LocalError> {
+    connect_private(Endpoint::for_agent(config, placement).await?).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        AuthorSource, ChannelRegistry, Projection,
+        channel::{
+            ChannelClient, ChannelError, ChannelResources, ClientClass, ClientHello,
+            SUPPORTED_GENERATIONS, serve_channel,
+        },
+        local::{AgentListener as DormantAgentListener, connect_agent as connect_dormant_agent},
+    };
+    use tokio::task::JoinHandle;
 
     #[tokio::test]
     async fn authenticate_kernel_peer_before_trusting_local_channel() {
@@ -402,6 +480,196 @@ mod tests {
         });
         let mut server = server.unwrap();
         assert_eq!(server.read_u8().await.unwrap(), 42);
+        drop(client);
+    }
+
+    async fn interface_client(config: &Path) -> ChannelClient {
+        ChannelClient::connect(
+            connect(config).await.unwrap(),
+            ClientHello {
+                generations: SUPPORTED_GENERATIONS,
+                client_class: ClientClass::Desktop,
+                build: "test".into(),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn serve_interface(
+        listener: &mut InterfaceListener,
+        host: Arc<RuntimeHost>,
+    ) -> JoinHandle<Result<(), ChannelError>> {
+        let (channel, connection) = listener.accept().await.unwrap();
+        assert_eq!(connection.projection(), Projection::Interface);
+        assert_eq!(connection.identity(), host.identity().owner());
+        assert_eq!(connection.author_source(), AuthorSource::GitConfig);
+        tokio::spawn(async move {
+            serve_channel(
+                channel,
+                &host,
+                &connection,
+                &ChannelRegistry::new([]),
+                "test",
+                |_, _, _| false,
+                ChannelResources::default(),
+            )
+            .await
+        })
+    }
+
+    #[tokio::test]
+    async fn interface_parallel_join_and_retirement_preserve_exact_instance_and_role() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        // Passive connect before any installation or owner exists is side-effect free.
+        assert!(connect(&config).await.is_err());
+        assert!(!config.exists());
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        assert!(connect(&config).await.is_err());
+        let mut listener = InterfaceListener::bind(host.clone()).await.unwrap();
+        assert!(matches!(
+            InterfaceListener::bind(host.clone()).await,
+            Err(LocalError::OwnershipBusy)
+        ));
+        // Binding the Interface endpoint alone never advertises or starts an Agent endpoint.
+        assert!(
+            connect_dormant_agent(&config, Placement::Desktop, "test")
+                .await
+                .is_err()
+        );
+
+        let alias = config.join(".");
+        let (first, second, (first_task, second_task)) =
+            tokio::join!(interface_client(&config), interface_client(&alias), async {
+                let first = serve_interface(&mut listener, host.clone()).await;
+                let second = serve_interface(&mut listener, host.clone()).await;
+                (first, second)
+            });
+        for client in [&first, &second] {
+            assert_eq!(client.hello().projection, Projection::Interface);
+            assert_eq!(client.hello().instance_id, host.identity().instance_id);
+            assert_eq!(client.hello().caller, host.identity().owner());
+            assert!(client.hello().capabilities.is_empty());
+        }
+
+        // The existing dormant Agent role, if bound by a fixture, is independently restricted.
+        let mut agent = DormantAgentListener::bind(host.clone(), Placement::Desktop)
+            .await
+            .unwrap();
+        let (agent_client, agent_task) = tokio::join!(
+            connect_dormant_agent(&config, Placement::Desktop, "test"),
+            async {
+                let accepted = agent.accept().await.unwrap();
+                tokio::spawn(async move { accepted.serve("test").await })
+            }
+        );
+        let agent_client = agent_client.unwrap();
+        assert_eq!(agent_client.hello().projection, Projection::Agent);
+        assert_eq!(
+            agent_client.hello().instance_id,
+            host.identity().instance_id
+        );
+        agent_client.close().await.unwrap();
+        agent_task.await.unwrap().unwrap();
+        drop(agent);
+
+        drop(first);
+        first_task.await.unwrap().unwrap();
+
+        // Dropping the pending listener cannot enable another winner while a
+        // connected client still owns an OS pipe instance.
+        drop(listener);
+        assert!(matches!(
+            InterfaceListener::bind(host.clone()).await,
+            Err(LocalError::OwnershipBusy)
+        ));
+        second.close().await.unwrap();
+        second_task.await.unwrap().unwrap();
+        assert!(connect(&config).await.is_err());
+
+        let next = Arc::new(RuntimeHost::open(&config).unwrap());
+        assert_ne!(next.identity().instance_id, host.identity().instance_id);
+        assert_eq!(next.identity().machine.id, host.identity().machine.id);
+        assert_eq!(next.identity().owner(), host.identity().owner());
+        let mut listener = InterfaceListener::bind(next.clone()).await.unwrap();
+        let (client, task) = tokio::join!(
+            interface_client(&config),
+            serve_interface(&mut listener, next.clone())
+        );
+        assert_eq!(client.hello().instance_id, next.identity().instance_id);
+        client.close().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn interface_peer_authentication_survives_accept_cancellation() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::timeout;
+
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::for_interface(root.path()).await.unwrap();
+        let mut listener = PrivateListener::bind(endpoint).unwrap();
+        let mut client = connect(root.path()).await.unwrap();
+        // The runtime select loop can wake for another client or host event
+        // before this peer sends its first byte.
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(listener.pending.is_some());
+        client.write_u8(17).await.unwrap();
+        let mut accepted = timeout(CONNECT_TIMEOUT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.read_u8().await.unwrap(), 17);
+    }
+
+    #[tokio::test]
+    async fn interface_endpoint_is_installation_qualified_and_separate_from_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let interface = Endpoint::for_interface(root.path()).await.unwrap();
+        let alias = Endpoint::for_interface(&root.path().join("."))
+            .await
+            .unwrap();
+        let agent = Endpoint::for_agent(root.path(), Placement::Desktop)
+            .await
+            .unwrap();
+        let second = Endpoint::for_interface(other.path()).await.unwrap();
+        assert!(interface.name.starts_with(r"\\.\pipe\svode-r2-s-"));
+        assert_eq!(interface.name, alias.name);
+        assert_eq!(interface.owner, second.owner);
+        assert_eq!(interface.owner, agent.owner);
+        assert_ne!(interface.name, second.name);
+        assert_ne!(interface.name, agent.name);
+        let mut listener = PrivateListener::bind(interface).unwrap();
+        assert!(connect(other.path()).await.is_err());
+        assert!(
+            connect_agent(root.path(), Placement::Desktop)
+                .await
+                .is_err()
+        );
+        // Actual interface pipe owner and kernel peer SID, before R2 handshake.
+        let (client, accepted) = tokio::join!(
+            async {
+                use tokio::io::AsyncWriteExt;
+                let mut client = connect(root.path()).await.unwrap();
+                assert_eq!(pipe_owner_sid(&client).unwrap(), owner_sid().unwrap());
+                client.write_u8(29).await.unwrap();
+                client
+            },
+            listener.accept()
+        );
+        let mut accepted = accepted.unwrap();
+        assert_eq!(accepted.read_u8().await.unwrap(), 29);
+        assert!(require_sid(&peer_sid(&accepted.pipe).unwrap(), &owner_sid().unwrap()).is_ok());
+        assert!(matches!(
+            require_sid(&peer_sid(&accepted.pipe).unwrap(), "not-the-owner"),
+            Err(LocalError::WrongPeer)
+        ));
         drop(client);
     }
 
