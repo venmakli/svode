@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
+import type { Attachment } from "../model/attachments";
+import type { SessionFileOrigin } from "../hooks/use-session-file";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act } from "react";
@@ -27,6 +29,19 @@ if (process.env.SVODE_AGENT_TEXT_DOM !== "1") {
   const { createRoot } = await import("react-dom/client");
   const { mockNativeIpc } = await import("@/platform/native/testing");
   const { TooltipProvider } = await import("@/components/ui/tooltip");
+  let activeProject: string | null = null;
+  let epoch = 0;
+  const realSpace = await import("@/features/space");
+  const originalSnapshot = realSpace.getSpaceSnapshot;
+  const snapshot = () => ({ ...originalSnapshot(), activeRootPath: activeProject });
+  mock.module("@/features/space", () => ({
+    ...realSpace,
+    getSpaceSnapshot: snapshot,
+    getRootOpeningEpoch: () => epoch,
+    useSpace: (selector: (state: ReturnType<typeof snapshot>) => unknown) => selector(snapshot()),
+  }));
+  const { setActiveHostOwnedProject, setActiveCopySession } = await import("@/platform/runtime/copy-address");
+  const { SessionFileObservationContext } = await import("../hooks/use-session-file");
   const { AttachmentOpenerContext } =
     await import("../hooks/use-attachment-opener");
   const { SessionCwdContext } = await import("../hooks/use-path-base");
@@ -53,13 +68,22 @@ if (process.env.SVODE_AGENT_TEXT_DOM !== "1") {
   const unreadable = new Set(["/Users/me/todo.txt"]);
   const checked: string[] = [];
   const shellOpened: string[] = [];
+  const hostChecked: {projectPath?: string; path?: string}[] = [];
   let fetches = 0;
   globalThis.fetch = testFetch(() => {
     fetches += 1;
     return Promise.reject(new Error("Agent text must not fetch"));
   });
   mockNativeIpc((command, args) => {
-    const payload = (args ?? {}) as { path?: string };
+    const payload = (args ?? {}) as { path?: string; projectPath?: string };
+    if (command === "project_path_kind") {
+      hostChecked.push(payload);
+      const p = payload.path!.replace(/(?<=.)[\\/]+$/, "");
+      if (payload.projectPath !== "/work/project") return null;
+      if (folders.has(p)) return { kind: "directory", readable: true };
+      if (files.has(p)) return { kind: "file", readable: true };
+      return null;
+    }
     if (command === "path_kind") {
       checked.push(payload.path!);
       const readable = !unreadable.has(payload.path!);
@@ -82,17 +106,20 @@ if (process.env.SVODE_AGENT_TEXT_DOM !== "1") {
 
   const doc = dom.window.document;
   const opened: string[] = [];
+  const openedAttachments: Attachment[] = [];
 
-  async function render(text: string, cwd = "/work/project") {
+  async function render(text: string, cwd = "/work/project", origin?: SessionFileOrigin) {
     const root = createRoot(doc.getElementById("app")!);
     await act(async () => {
       root.render(
         <TooltipProvider delayDuration={0}>
           <AttachmentOpenerContext.Provider
-            value={(attachment) => opened.push(attachment.path)}
+            value={(attachment) => { opened.push(attachment.path); openedAttachments.push(attachment); }}
           >
             <SessionCwdContext.Provider value={cwd}>
-              <AgentText text={text} />
+              <SessionFileObservationContext.Provider value={origin ? {origin, itemId: "message"} : null}>
+                <AgentText text={text} />
+              </SessionFileObservationContext.Provider>
             </SessionCwdContext.Provider>
           </AttachmentOpenerContext.Provider>
         </TooltipProvider>,
@@ -219,6 +246,83 @@ if (process.env.SVODE_AGENT_TEXT_DOM !== "1") {
       await act(async () => root.unmount());
       opened.length = 0;
       shellOpened.length = 0;
+    }
+  });
+
+  function preparedOrigin(projectPath = "/work/project"): SessionFileOrigin {
+    return {
+      intent: { projectPath, session: { agent: "codex", namespace: "acp", sessionId: "session" } },
+      openingEpoch: epoch,
+      remote: false,
+      hostOwned: true,
+    };
+  }
+
+  test("prepared folder links and inline code keep the exact host attachment route", async () => {
+    activeProject = "/work/project";
+    epoch = 42;
+    setActiveHostOwnedProject(activeProject);
+    setActiveCopySession(10);
+    openedAttachments.length = checked.length = hostChecked.length = 0;
+    const root = await render("[the docs](docs/) and `/work/project/docs` and [notes](notes.md)", activeProject, preparedOrigin());
+    try {
+      await click(linkTo("/work/project/docs")!);
+      await click(badge("docs"));
+      await click(linkTo("/work/project/notes.md")!);
+      expect(openedAttachments).toEqual([
+        {path: "/work/project/docs/", name: "docs", source: "host", sourceProject: activeProject, openingEpoch: 42},
+        {path: "/work/project/docs/", name: "docs", source: "host", sourceProject: activeProject, openingEpoch: 42},
+        {path: "/work/project/notes.md", name: "notes.md", source: "host", sourceProject: activeProject, openingEpoch: 42},
+      ]);
+      expect(hostChecked.length).toBeGreaterThan(0);
+      expect(hostChecked.every((entry) => entry.projectPath === activeProject)).toBe(true);
+      expect(checked).toEqual([]);
+      expect(shellOpened).toEqual([]);
+
+      // Old callback while the same copy has been rebound: no new opening,
+      // no retry or fallback to the device path (even after marker removal).
+      openedAttachments.length = 0;
+      setActiveCopySession(11);
+      await click(linkTo("/work/project/docs")!);
+      setActiveHostOwnedProject(undefined);
+      await click(badge("docs"));
+      expect(openedAttachments).toEqual([]);
+      expect(shellOpened).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      activeProject = null;
+      setActiveHostOwnedProject(undefined);
+      setActiveCopySession(undefined);
+      opened.length = openedAttachments.length = shellOpened.length = 0;
+    }
+  });
+
+  test("a stale/foreign observation cannot probe or open the active copy's matching folder", async () => {
+    activeProject = "/work/project";
+    setActiveHostOwnedProject(activeProject);
+    setActiveCopySession(20);
+    const staleOrigin = preparedOrigin();
+    epoch++;
+    checked.length = hostChecked.length = openedAttachments.length = 0;
+    try {
+      for (const origin of [staleOrigin, preparedOrigin("/other/project")]) {
+        const cwd = origin.intent.projectPath;
+        const root = await render(`[the docs](docs/) and \`${cwd}/docs\``, cwd, origin);
+        try {
+          expect(linkTo(`${cwd}/docs`)).toBeNull();
+          expect(badge("docs")).toBeNull();
+        } finally {
+          await act(async () => root.unmount());
+        }
+      }
+      expect(hostChecked).toEqual([]);
+      expect(checked).toEqual([]);
+      expect(shellOpened).toEqual([]);
+      expect(openedAttachments).toEqual([]);
+    } finally {
+      activeProject = null;
+      setActiveHostOwnedProject(undefined);
+      setActiveCopySession(undefined);
     }
   });
 

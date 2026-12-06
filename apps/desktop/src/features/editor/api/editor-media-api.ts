@@ -1,6 +1,19 @@
 import { openEmbeddedAssetExternal } from "@/platform/content-source/content-source-api";
+import { portableAssetPath, portableDocumentPath } from "@/features/media";
 import {
+  getRootOpeningEpoch,
+  getSpaceSnapshot,
+  hasPendingRootEntry,
+} from "@/features/space";
+import {
+  RuntimeCapabilityUnavailableError,
+  RuntimeCopySupersededError,
+} from "@/platform/runtime/client";
+import * as m from "@/paraglide/messages.js";
+import {
+  getActiveCopySession,
   isCurrentCopySession,
+  isHostOwnedProject,
   isRemoteCopyKey,
 } from "@/platform/runtime/copy-address";
 import {
@@ -28,7 +41,8 @@ import {
 } from "../lib/editor-import-intent";
 import { resolveEditorAssetContext } from "../lib/editor-asset-context";
 
-const EXTERNAL = /^(https?:|data:|blob:|asset:|file:)/i;
+const WEB_URL = /^(https?:|data:|blob:)/i;
+const UNPROVED_LOCAL_URL = /^(file:|asset:)/i;
 
 export { filesToFileList };
 export type { ManagedImportResultDto };
@@ -72,35 +86,76 @@ export function importEditorMediaAsset(
   return importManagedAttachment(input);
 }
 
-export async function openEditorMediaUrl(
+/** Capture the opening before an editor callback can outlive its Page or
+ * be invoked after the same physical project path is rebound. */
+export function createEditorMediaOpener(
+  context?: EditorAssetResolveContext | null,
+): (url: string, stillCurrent?: boolean) => Promise<void> {
+  const root = getSpaceSnapshot().activeRootPath;
+  const epoch = getRootOpeningEpoch();
+  const copySession = getActiveCopySession();
+  const project = context?.projectPath ?? root;
+  const hostOwned = isHostOwnedProject(project) || isHostOwnedProject(root);
+  const explicitContext = resolveEditorAssetContext(context);
+  const unavailable = () =>
+    new RuntimeCapabilityUnavailableError(
+      m.runtime_error_capability_unavailable(),
+    );
+
+  return async (url, stillCurrent = true) => {
+    if (WEB_URL.test(url)) {
+      await openPath(url);
+      return;
+    }
+    if (
+      !stillCurrent ||
+      hasPendingRootEntry() ||
+      getSpaceSnapshot().activeRootPath !== root ||
+      getRootOpeningEpoch() !== epoch ||
+      getActiveCopySession() !== copySession ||
+      (isHostOwnedProject(project) || isHostOwnedProject(root)) !== hostOwned ||
+      (context?.projectPath && context.projectPath !== root)
+    ) {
+      throw new RuntimeCopySupersededError(m.runtime_error_restarted());
+    }
+    // A file:/asset: string in a Page carries no device picker authority.
+    // Unlike a portable asset path, it is not a registered source address.
+    if (UNPROVED_LOCAL_URL.test(url)) {
+      if (hostOwned) throw unavailable();
+      await openPath(url);
+      return;
+    }
+    if (!explicitContext) {
+      if (hostOwned) throw unavailable();
+      return;
+    }
+    if (isRemoteCopyKey(explicitContext.projectPath)) throw unavailable();
+    const documentPath = portableDocumentPath(
+      explicitContext.documentPath,
+      explicitContext.spacePath,
+    );
+    const assetPath = portableAssetPath(
+      url,
+      explicitContext.projectPath,
+      explicitContext.spacePath,
+      documentPath,
+    );
+    if (!documentPath || !assetPath) throw unavailable();
+    await openEmbeddedAssetExternal({
+      projectPath: explicitContext.projectPath,
+      spaceId:
+        explicitContext.projectPath === explicitContext.spacePath
+          ? null
+          : explicitContext.sourceSpaceId,
+      documentPath,
+      assetPath,
+    });
+  };
+}
+
+export function openEditorMediaUrl(
   url: string,
   context?: EditorAssetResolveContext | null,
-) {
-  const explicitContext = resolveEditorAssetContext(context);
-  if (
-    isRemoteCopyKey(explicitContext?.projectPath) &&
-    /^(file:|asset:)/i.test(url)
-  )
-    return;
-  if (EXTERNAL.test(url)) {
-    await openPath(url);
-    return;
-  }
-
-  if (!explicitContext) return;
-
-  if (isRemoteCopyKey(explicitContext.projectPath)) return;
-  const root =
-    explicitContext.spacePath.replaceAll("\\", "/").replace(/\/$/, "") + "/";
-  const full = explicitContext.documentAbsPath.replaceAll("\\", "/");
-  if (!full.startsWith(root)) return;
-  await openEmbeddedAssetExternal({
-    projectPath: explicitContext.projectPath,
-    spaceId:
-      explicitContext.projectPath === explicitContext.spacePath
-        ? null
-        : explicitContext.sourceSpaceId,
-    documentPath: full.slice(root.length),
-    assetPath: url,
-  });
+): Promise<void> {
+  return createEditorMediaOpener(context)(url);
 }

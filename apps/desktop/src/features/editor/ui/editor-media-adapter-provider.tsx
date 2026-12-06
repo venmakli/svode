@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/media-adapter";
 
 import {
+  createEditorMediaOpener,
   filesToFileList,
   openEditorMediaUrl,
   pickEditorMediaFiles,
@@ -73,6 +74,7 @@ export function EditorMediaAdapterProvider({
   );
   const importContext = useResolvedEditorDocumentContext(context);
   const currentImportContext = React.useRef(importContext);
+  const currentOpenContext = React.useRef(context);
   const documentKey = JSON.stringify([
     importContext?.projectPath,
     importContext?.sourceSpaceId,
@@ -82,22 +84,25 @@ export function EditorMediaAdapterProvider({
   const mounted = React.useRef(true);
   React.useLayoutEffect(() => {
     currentImportContext.current = importContext;
+    currentOpenContext.current = context;
     if (generation.current.key !== documentKey)
       generation.current = {
         key: documentKey,
         value: generation.current.value + 1,
       };
-  }, [importContext, documentKey]);
+  }, [importContext, documentKey, context]);
   React.useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
   }, []);
-  const adapter = React.useMemo<MediaAdapter>(
-    () => ({
+  const adapter = React.useMemo<MediaAdapter>(() => {
+    const openUrl = createEditorMediaOpener(context);
+    return {
       ...editorMediaAdapter,
-      openUrl: (url) => openEditorMediaUrl(url, context),
+      openUrl: (url) =>
+        openUrl(url, mounted.current && currentOpenContext.current === context),
       pickFiles: (kind, stillCurrent) => {
         const admitted = generation.current.value;
         return pickEditorMediaFiles(
@@ -128,9 +133,8 @@ export function EditorMediaAdapterProvider({
           },
         );
       },
-    }),
-    [context, importContext],
-  );
+    };
+  }, [context, importContext]);
 
   return (
     <EditorAssetResolveProvider value={context}>

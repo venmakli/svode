@@ -28,7 +28,7 @@ import { htmlDocumentApp, localHtmlDocumentFile } from "@/features/document";
 import type { LocalDocumentFile } from "@/features/document/app-shell";
 import { usePeekNavigation } from "@/features/scope-surfaces";
 import type { HeldMedia, LocalMediaFile } from "@/features/media/app-shell";
-import { useSpace } from "@/features/space";
+import { getRootOpeningEpoch, useSpace } from "@/features/space";
 import { openPath } from "@/platform/native/shell";
 import { openArtifactInApp } from "@/platform/project-openers";
 import { toast } from "sonner";
@@ -105,6 +105,7 @@ export function ChatAttachmentPeekProvider({
       }
       if (attachment.source === "retained" || attachment.source === "session" || isRemoteCopyKey(attachment.path)) return;
       if (attachment.sourceProject && attachment.sourceProject !== projectPath) return;
+      if (attachment.openingEpoch !== undefined && attachment.openingEpoch !== getRootOpeningEpoch()) return;
       rememberSource();
       // A device draft file remains on this device even while the chosen
       // artifact copy is remote. It is not an issued remote project path.

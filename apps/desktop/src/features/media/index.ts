@@ -7,3 +7,4 @@ export {
   mediaFailureTitle,
   mediaFailureDescription,
 } from "./lib/failure-label";
+export { portableAssetPath, portableDocumentPath } from "./lib/asset-path";

@@ -12,14 +12,10 @@ import {
 import { openInSystem } from "../api/attachments";
 import type { AgentMediaSegmentDto, AgentSessionKeyDto } from "../api/chat";
 import { observedAttachment, observedPathLike, requiresSessionSource, SessionFileObservationContext, useSessionFileObservation, useSessionFileOrigin } from "../hooks/use-session-file";
-import { fileName } from "../model/attachments";
-import { useOpenAttachment } from "../hooks/use-attachment-opener";
-import {
-  recheckAttachments,
-  useLocalPathKind,
-} from "../hooks/use-attachment-preview";
+import { fileName, type Attachment } from "../model/attachments";
+import { recheckAttachments } from "../hooks/use-attachment-preview";
+import { useLocalReference } from "../hooks/use-local-reference";
 import { usePathBase } from "../hooks/use-path-base";
-import { attachmentOf, folderAttachment } from "../model/attachments";
 import { agentMessageParts } from "../model/media";
 import { withMediaImages } from "../model/text-media";
 import {
@@ -195,8 +191,7 @@ function LocalLink({
   named: LocalReference | null;
   children: ReactNode;
 }) {
-  const kind = useLocalPathKind(reference.path);
-  const open = useOpenLocal(reference.path, kind);
+  const { kind, attachment, open } = useLocalReference(reference.path);
   const shownPath = referenceText(reference);
   if (kind === undefined) return <span>{children}</span>;
   if (!open) {
@@ -210,7 +205,7 @@ function LocalLink({
       </Hint>
     );
   }
-  if (named) return <ObjectBadge reference={named} kind={kind} onOpen={open} />;
+  if (named) return <ObjectBadge reference={named} attachment={attachment} onOpen={open} />;
   return (
     <Hint hint={shownPath}>
       <MarkdownReaderLink target={reference.path} onOpen={open}>
@@ -228,10 +223,9 @@ function InlineCodePath({
   reference: LocalReference;
   children: ReactNode;
 }) {
-  const kind = useLocalPathKind(reference.path);
-  const open = useOpenLocal(reference.path, kind);
+  const { attachment, open } = useLocalReference(reference.path);
   if (!open) return children;
-  return <ObjectBadge reference={reference} kind={kind} onOpen={open} />;
+  return <ObjectBadge reference={reference} attachment={attachment} onOpen={open} />;
 }
 
 /**
@@ -241,32 +235,16 @@ function InlineCodePath({
  */
 function ObjectBadge({
   reference,
-  kind,
+  attachment,
   onOpen,
 }: {
   reference: LocalReference;
-  kind: ReturnType<typeof useLocalPathKind>;
+  attachment: Attachment;
   onOpen: () => void;
 }) {
-  const name = referenceName(reference);
-  const attachment =
-    kind === "directory"
-      ? folderAttachment(reference.path, name)
-      : attachmentOf(reference.path, name);
   return (
-    <AttachmentBadge attachment={attachment} variant="outline" onOpen={onOpen} />
+    <AttachmentBadge attachment={{ ...attachment, name: referenceName(reference) }} variant="outline" onOpen={onOpen} />
   );
-}
-
-/** A folder opens in the file manager, a file by the badge rule. */
-function useOpenLocal(
-  path: string,
-  kind: ReturnType<typeof useLocalPathKind>,
-): (() => void) | null {
-  const openAttachment = useOpenAttachment();
-  if (kind === "directory") return () => void openInSystem(path);
-  if (kind === "file") return () => openAttachment?.(attachmentOf(path));
-  return null;
 }
 
 function referenceText(reference: LocalReference): string {

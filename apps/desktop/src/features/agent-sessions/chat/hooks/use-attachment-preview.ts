@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { getRootOpeningEpoch, useSpace } from "@/features/space";
+import { getRootOpeningEpoch, getSpaceSnapshot, useSpace } from "@/features/space";
+import { getActiveCopySession, isHostOwnedProject } from "@/platform/runtime/copy-address";
 import {
   attachmentExists,
   localPathKind,
@@ -79,26 +80,37 @@ export function useLocalPathKind(
     subscribeAvailabilityCheck,
     () => availabilityCheck,
   );
+  const projectPath = useSpace((state) => state.activeRootPath);
+  const openingEpoch = getRootOpeningEpoch();
+  const copySession = getActiveCopySession();
+  const hostOwned = isHostOwnedProject(projectPath);
+  const key = JSON.stringify([path, projectPath, openingEpoch, copySession, hostOwned]);
   const [state, setState] = useState<{
-    path: string;
+    key: string;
     kind: LocalPathKind | null;
   } | null>(null);
   useEffect(() => {
-    if (!path) return;
+    if (
+      !path ||
+      getSpaceSnapshot().activeRootPath !== projectPath ||
+      getRootOpeningEpoch() !== openingEpoch ||
+      getActiveCopySession() !== copySession ||
+      isHostOwnedProject(projectPath) !== hostOwned
+    ) return;
     let cancelled = false;
     localPathKind(path)
       .then((kind) => {
-        if (!cancelled) setState({ path, kind });
+        if (!cancelled) setState({ key, kind });
       })
       .catch(() => {
-        if (!cancelled) setState({ path, kind: null });
+        if (!cancelled) setState({ key, kind: null });
       });
     return () => {
       cancelled = true;
     };
-  }, [path, check]);
+  }, [path, check, key, projectPath, openingEpoch, copySession, hostOwned]);
   if (!path) return null;
-  return state?.path === path ? state.kind : undefined;
+  return state?.key === key ? state.kind : undefined;
 }
 
 export type AttachmentPreview =
