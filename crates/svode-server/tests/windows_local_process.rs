@@ -593,6 +593,7 @@ async fn terminal_grant(
     address: &ProjectAddress,
     pty: &str,
     view: &mut PositionedStream<'_>,
+    screen: &mut FixtureScreen,
 ) -> Value {
     let snapshot = timeout(Duration::from_secs(12), view.next())
         .await
@@ -603,36 +604,49 @@ async fn terminal_grant(
         panic!("terminal attachment did not start with a snapshot");
     };
     assert_eq!(value["live"], true);
-    for chunk in value["chunks"].as_array().unwrap() {
-        print_terminal_output(chunk["data"].as_str().unwrap_or_default());
-    }
-    if !value["writer"]["grant"].is_null() {
-        return value["writer"]["grant"].clone();
-    }
-    client
-        .call(
-            project_scope(address),
-            "terminal_takeover",
-            object(json!({
-                "ptyId":pty,"attachment":value["attachmentId"]
-            })),
-        )
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(12), async {
-        loop {
-            match view.next().await.unwrap().unwrap() {
-                PositionedItem::Delta { value, .. } | PositionedItem::Snapshot { value, .. }
-                    if !value["writer"]["grant"].is_null() =>
-                {
-                    return value["writer"]["grant"].clone();
+    assert_eq!(value["gap"], false);
+    let mut buffered = value["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chunk| chunk["data"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let grant = if !value["writer"]["grant"].is_null() {
+        value["writer"]["grant"].clone()
+    } else {
+        client
+            .call(
+                project_scope(address),
+                "terminal_takeover",
+                object(json!({
+                    "ptyId":pty,"attachment":value["attachmentId"]
+                })),
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(12), async {
+            loop {
+                match view.next().await.unwrap().unwrap() {
+                    PositionedItem::Delta { value, .. }
+                    | PositionedItem::Snapshot { value, .. }
+                        if !value["writer"]["grant"].is_null() =>
+                    {
+                        return value["writer"]["grant"].clone();
+                    }
+                    PositionedItem::Delta { value, .. } if value["type"] == "output" => {
+                        buffered.push(value["data"].as_str().unwrap().to_owned());
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-    })
-    .await
-    .expect("returned terminal attachment owns a writer grant")
+        })
+        .await
+        .expect("returned terminal attachment owns a writer grant")
+    };
+    for data in buffered {
+        fixture_output(client, address, pty, &grant, screen, &data).await;
+    }
+    grant
 }
 
 async fn terminal_write(
@@ -654,13 +668,183 @@ async fn terminal_write(
         .unwrap();
 }
 
-fn print_terminal_output(data: &str) {
-    // Only this test's isolated shell transcript; bounded per record.
-    let excerpt: String = data.chars().take(2048).collect();
-    println!("fixture PTY output {excerpt:?}");
+/// The native fixture acts as a tiny terminal viewer for the real ConPTY.
+/// ConPTY emits a cursor-position request (CSI 6n) before presenting its
+/// first prompt, and waits for the terminal's response. Parsing only the
+/// relevant cursor controls also allows a later request across chunk splits.
+struct FixtureScreen {
+    row: u16,
+    col: u16,
+    escape: String,
+    prompt_seen: bool,
 }
 
-async fn shell_marker(view: &mut PositionedStream<'_>, path: &Path, expected: &str) {
+impl Default for FixtureScreen {
+    fn default() -> Self {
+        Self {
+            row: 1,
+            col: 1,
+            escape: String::new(),
+            prompt_seen: false,
+        }
+    }
+}
+
+impl FixtureScreen {
+    fn consume(&mut self, data: &str) -> Vec<String> {
+        let mut replies = Vec::new();
+        for ch in data.chars() {
+            if self.escape.is_empty() {
+                match ch {
+                    '\x1b' => self.escape.push(ch),
+                    '\r' => self.col = 1,
+                    '\n' => self.row = (self.row + 1).min(24),
+                    '\x08' => self.col = self.col.saturating_sub(1).max(1),
+                    ch if !ch.is_control() => {
+                        if ch == '>' {
+                            self.prompt_seen = true;
+                        }
+                        if self.col == 80 {
+                            self.col = 1;
+                            self.row = (self.row + 1).min(24);
+                        } else {
+                            self.col += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            self.escape.push(ch);
+            if self.escape.starts_with("\x1b[") {
+                if self.escape.len() > 2 && ('@'..='~').contains(&ch) {
+                    let params = &self.escape[2..self.escape.len() - 1];
+                    let mut numbers = params
+                        .split(';')
+                        .map(|p| p.parse::<u16>().unwrap_or(1).max(1));
+                    let first = numbers.next().unwrap_or(1);
+                    match ch {
+                        'n' if params == "6" => {
+                            replies.push(format!("\x1b[{};{}R", self.row, self.col));
+                        }
+                        'H' | 'f' => {
+                            self.row = first.min(24);
+                            self.col = numbers.next().unwrap_or(1).min(80);
+                        }
+                        'A' => self.row = self.row.saturating_sub(first).max(1),
+                        'B' => self.row = self.row.saturating_add(first).min(24),
+                        'C' => self.col = self.col.saturating_add(first).min(80),
+                        'D' => self.col = self.col.saturating_sub(first).max(1),
+                        'G' => self.col = first.min(80),
+                        'd' => self.row = first.min(24),
+                        _ => {}
+                    }
+                    self.escape.clear();
+                }
+            } else if self.escape.starts_with("\x1b]") {
+                if ch == '\x07' || self.escape.ends_with("\x1b\\") {
+                    self.escape.clear();
+                }
+            } else if self.escape.len() >= 2 {
+                self.escape.clear();
+            }
+            assert!(self.escape.len() <= 4096, "bounded fixture escape record");
+        }
+        replies
+    }
+}
+
+#[test]
+fn fixture_cursor_query_survives_chunk_splits() {
+    let mut screen = FixtureScreen::default();
+    assert!(screen.consume("\x1b[6").is_empty());
+    assert_eq!(screen.consume("n"), ["\x1b[1;1R"]);
+    assert_eq!(screen.consume("\x1b[4;8H>\x1b[6n"), ["\x1b[4;9R"]);
+    assert!(screen.prompt_seen);
+}
+
+async fn fixture_output(
+    client: &ChannelClient,
+    address: &ProjectAddress,
+    pty: &str,
+    grant: &Value,
+    screen: &mut FixtureScreen,
+    data: &str,
+) {
+    let excerpt: String = data.chars().take(2048).collect();
+    println!("fixture PTY output {excerpt:?}");
+    for reply in screen.consume(data) {
+        println!("fixture viewer replies to live ConPTY cursor request {reply:?}");
+        terminal_write(client, address, pty, grant, &reply).await;
+    }
+}
+
+async fn fixture_item(
+    client: &ChannelClient,
+    address: &ProjectAddress,
+    pty: &str,
+    grant: &Value,
+    screen: &mut FixtureScreen,
+    item: PositionedItem,
+) {
+    match item {
+        PositionedItem::Delta { value, .. } if value["type"] == "output" => {
+            fixture_output(
+                client,
+                address,
+                pty,
+                grant,
+                screen,
+                value["data"].as_str().unwrap(),
+            )
+            .await
+        }
+        PositionedItem::Snapshot { value, .. } => {
+            assert_eq!(value["gap"], false);
+            for chunk in value["chunks"].as_array().unwrap() {
+                fixture_output(
+                    client,
+                    address,
+                    pty,
+                    grant,
+                    screen,
+                    chunk["data"].as_str().unwrap(),
+                )
+                .await;
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn wait_shell_prompt(
+    client: &ChannelClient,
+    address: &ProjectAddress,
+    pty: &str,
+    grant: &Value,
+    view: &mut PositionedStream<'_>,
+    screen: &mut FixtureScreen,
+) {
+    timeout(Duration::from_secs(12), async {
+        while !screen.prompt_seen {
+            let item = view.next().await.unwrap().expect("native shell output");
+            fixture_item(client, address, pty, grant, screen, item).await;
+        }
+    })
+    .await
+    .expect("native shell produces its prompt after cursor negotiation");
+}
+
+async fn shell_marker(
+    client: &ChannelClient,
+    address: &ProjectAddress,
+    pty: &str,
+    grant: &Value,
+    view: &mut PositionedStream<'_>,
+    screen: &mut FixtureScreen,
+    path: &Path,
+    expected: &str,
+) {
     // cmd.exe and PowerShell use different default encodings. The actual
     // shell writes a disposable project file, not just a PTY echo. Continue
     // polling the byte-channel output as a real terminal client would.
@@ -683,21 +867,12 @@ async fn shell_marker(view: &mut PositionedStream<'_>, path: &Path, expected: &s
     };
     let output = async {
         loop {
-            match view.next().await {
-                Ok(Some(PositionedItem::Delta { value, .. })) => {
-                    if value["type"] == "output" {
-                        print_terminal_output(value["data"].as_str().unwrap_or_default());
-                    } else {
-                        println!("fixture PTY event type={:?}", value["type"]);
-                    }
-                }
-                Ok(Some(PositionedItem::Snapshot { value, .. })) => {
-                    for chunk in value["chunks"].as_array().unwrap() {
-                        print_terminal_output(chunk["data"].as_str().unwrap_or_default());
-                    }
-                }
-                other => panic!("fixture terminal output ended before marker: {other:?}"),
-            }
+            let item = view
+                .next()
+                .await
+                .unwrap()
+                .expect("fixture shell output while waiting for marker");
+            fixture_item(client, address, pty, grant, screen, item).await;
         }
     };
     tokio::select! {
@@ -790,7 +965,9 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
             )
             .await
             .unwrap();
-        let grant = terminal_grant(&channel, &address, &pty, &mut view).await;
+        let mut screen = FixtureScreen::default();
+        let grant = terminal_grant(&channel, &address, &pty, &mut view, &mut screen).await;
+        wait_shell_prompt(&channel, &address, &pty, &grant, &mut view, &mut screen).await;
         terminal_write(
             &channel,
             &address,
@@ -800,7 +977,12 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
         )
         .await;
         shell_marker(
+            &channel,
+            &address,
+            &pty,
+            &grant,
             &mut view,
+            &mut screen,
             &project.join("before-detach.txt"),
             "BEFORE_DETACH",
         )
@@ -813,6 +995,7 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
 
         // Every client connection and both independent launcher processes
         // go away; only the accepted PTY work survives the idle interval.
+        let resume = view.resume_position();
         drop(view);
         drop(channel);
         fs::write(&release, b"leave").unwrap();
@@ -842,11 +1025,11 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
                 project_scope(&address),
                 Capability::Terminals,
                 pty.clone(),
-                None,
+                resume,
             )
             .await
             .unwrap();
-        let grant = terminal_grant(&returned, &address, &pty, &mut view).await;
+        let grant = terminal_grant(&returned, &address, &pty, &mut view, &mut screen).await;
         terminal_write(
             &returned,
             &address,
@@ -855,7 +1038,17 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
             "echo AFTER_DETACH > after-detach.txt\r",
         )
         .await;
-        shell_marker(&mut view, &project.join("after-detach.txt"), "AFTER_DETACH").await;
+        shell_marker(
+            &returned,
+            &address,
+            &pty,
+            &grant,
+            &mut view,
+            &mut screen,
+            &project.join("after-detach.txt"),
+            "AFTER_DETACH",
+        )
+        .await;
         let refused = request_stop(&returned, Some(empty.confirmation))
             .await
             .unwrap();
@@ -865,11 +1058,23 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
         assert_eq!(still_live.work, work);
         terminal_write(&returned, &address, &pty, &grant, "exit\r").await;
         timeout(Duration::from_secs(12), async {
-            loop {
-                if status(&returned).await.unwrap().work.is_empty() {
-                    break;
+            let settled = async {
+                loop {
+                    if status(&returned).await.unwrap().work.is_empty() {
+                        return;
+                    }
+                    sleep(Duration::from_millis(30)).await;
                 }
-                sleep(Duration::from_millis(30)).await;
+            };
+            let pump = async {
+                while let Some(item) = view.next().await.unwrap() {
+                    fixture_item(&returned, &address, &pty, &grant, &mut screen, item).await;
+                }
+            };
+            tokio::pin!(settled);
+            tokio::select! {
+                _ = &mut settled => {},
+                _ = pump => settled.await,
             }
         })
         .await
