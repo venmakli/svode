@@ -109,6 +109,7 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
   mock.module("@/features/space", () => ({
     getRootOpeningEpoch: () => 0,
     getSpaceSnapshot: () => spaceState,
+    hasPendingRootEntry: () => false,
     useSpace: (selector?: (state: typeof spaceState) => unknown) =>
       selector ? selector(spaceState) : spaceState,
   }));

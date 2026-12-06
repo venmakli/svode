@@ -36,6 +36,7 @@ if (process.env.SVODE_COMPOSER_DROP_DOM !== "1") {
   mock.module("@/features/space", () => ({
     getRootOpeningEpoch: () => 0,
     getSpaceSnapshot: () => spaceState,
+    hasPendingRootEntry: () => false,
     useSpace: (selector?: (state: typeof spaceState) => unknown) =>
       selector ? selector(spaceState) : spaceState,
   }));
