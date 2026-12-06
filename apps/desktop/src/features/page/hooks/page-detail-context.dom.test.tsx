@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
@@ -2394,46 +2396,93 @@ test("native Quit seals the actual metadata owner without blocking a previously 
   }
 });
 
-test("native cancellation dismisses only the existing failed-save question while retaining its draft", async () => {
-  const { beginContentQuitHold, registerSupplementalContentDeactivation } =
-    await import("@/features/artifact");
-  const view = await readyHarness();
-  const removeGuard = registerSupplementalContentDeactivation(async () =>
-    (await view.session().prepareToLeave())
-      ? ("ready" as const)
-      : ("blocked" as const),
+// The dialog portal chooses its DOM-dependent implementation on first import.
+// As in the Page session DOM suite, run this portal assertion in a fresh Bun
+// process so unrelated earlier tests cannot cache the non-DOM implementation.
+const nativeCancellationTitle =
+  "native cancellation dismisses only the existing failed-save question while retaining its draft";
+if (process.env.SVODE_PAGE_DETAIL_QUIT_DOM !== "1") {
+  test(
+    nativeCancellationTitle,
+    () => {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "test",
+          "--test-name-pattern",
+          nativeCancellationTitle,
+          fileURLToPath(import.meta.url),
+        ],
+        {
+          env: { ...process.env, SVODE_PAGE_DETAIL_QUIT_DOM: "1" },
+          encoding: "utf8",
+        },
+      );
+      if (result.status !== 0) throw new Error(result.stdout + result.stderr);
+      expect(result.status).toBe(0);
+    },
+    15_000,
   );
-  let hold: ReturnType<typeof beginContentQuitHold> = null;
-  try {
-    view.failField(true);
-    await act(async () => {
-      await view
-        .context()
-        .updateField("description", "failed draft", { flush: true })
-        .catch(() => undefined);
-    });
-    hold = beginContentQuitHold(() => {});
-    let ready!: Promise<"ready" | "blocked">;
-    await act(async () => {
-      ready = hold!.prepare();
-      await turn();
-      await turn();
-    });
-    expect(
-      view.dom.window.document.querySelector(
-        "[data-page-discard-confirmation]",
-      ),
-    ).not.toBeNull();
-    await act(async () => {
-      hold!.release();
-      expect(await ready).toBe("blocked");
-    });
-    expect(view.context().metadataDrafts.get("description")?.value).toBe(
-      "failed draft",
+} else
+  test(nativeCancellationTitle, async () => {
+    const {
+      beginContentQuitHold,
+      registerSupplementalContentDeactivation,
+      isActiveContentAwaitingDecision,
+    } = await import("@/features/artifact");
+    const view = await readyHarness();
+    const removeGuard = registerSupplementalContentDeactivation(async () =>
+      (await view.session().prepareToLeave())
+        ? ("ready" as const)
+        : ("blocked" as const),
     );
-  } finally {
-    hold?.release();
-    removeGuard();
-    await view.cleanup();
-  }
-});
+    let hold: ReturnType<typeof beginContentQuitHold> = null;
+    try {
+      view.failField(true);
+      await act(async () => {
+        await view
+          .context()
+          .updateField("description", "failed draft", { flush: true })
+          .catch(() => undefined);
+      });
+      hold = beginContentQuitHold(() => {});
+      let ready!: Promise<"ready" | "blocked">;
+      await act(async () => {
+        ready = hold!.prepare();
+        // Flush the actual save/decision transition, not a fixed number of
+        // event-loop turns; persistence can take longer in the full suite.
+        const decision = async () => {
+          const deadline = Date.now() + 1000;
+          while (!isActiveContentAwaitingDecision()) {
+            if (Date.now() >= deadline)
+              throw new Error("Save question did not open");
+            await turn();
+          }
+        };
+        await Promise.race([
+          decision(),
+          ready.then((result) => {
+            throw new Error(
+              `Quit resolved before the save question: ${result}`,
+            );
+          }),
+        ]);
+      });
+      expect(
+        view.dom.window.document.querySelector(
+          "[data-page-discard-confirmation]",
+        ),
+      ).not.toBeNull();
+      await act(async () => {
+        hold!.release();
+        expect(await ready).toBe("blocked");
+      });
+      expect(view.context().metadataDrafts.get("description")?.value).toBe(
+        "failed draft",
+      );
+    } finally {
+      hold?.release();
+      removeGuard();
+      await view.cleanup();
+    }
+  });
