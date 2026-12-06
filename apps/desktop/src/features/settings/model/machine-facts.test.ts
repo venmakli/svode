@@ -8,6 +8,8 @@ import {
   bootStartLabel,
   desiredMode,
   effectiveMode,
+  guaranteeAction,
+  guaranteeCondition,
   lastLogoutLabel,
   machineModeSummary,
 } from "./machine-facts";
@@ -79,4 +81,26 @@ test("embedded and unverified installations cannot change machine mode", () => {
   ).toBeNull();
   expect(desiredMode({ ...empty, phase: "connected" })).toBeNull();
   expect(desiredMode({ ...empty, phase: "machineChanged" })).toBeNull();
+});
+
+test("Windows task guarantees refer to the OS interactive session, not launchd", () => {
+  setLocale("en", { reload: false });
+  const guarantees: RuntimeGuaranteesDto = {
+    mode: "permanent",
+    supervisor: "task_scheduler",
+    lastLogout: "no",
+    bootStart: "after_login",
+    condition: "interactive_session",
+    action: "keep_interactive_session",
+  };
+  expect(String(bootStartLabel({ ...empty, guarantees }))).toBe(
+    "After user login",
+  );
+  expect(String(lastLogoutLabel(guarantees))).toBe("No");
+  expect(String(guaranteeCondition(guarantees))).toBe(
+    "The Task Scheduler service depends on an interactive Windows user session.",
+  );
+  expect(String(guaranteeAction(guarantees))).toBe(
+    "Leave the Windows user signed in.",
+  );
 });

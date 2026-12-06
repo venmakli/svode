@@ -38,6 +38,8 @@ pub mod portable_inspection;
 pub mod shell_path;
 #[cfg(unix)]
 mod update;
+#[cfg(any(windows, test))]
+pub mod windows_fixture;
 
 pub use error::InstallError;
 pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};

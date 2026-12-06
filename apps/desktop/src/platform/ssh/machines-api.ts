@@ -16,6 +16,7 @@ export type RuntimeGuaranteesDto = {
     | "systemd"
     | "launchd_aqua"
     | "launchd_background"
+    | "task_scheduler"
     | "detached"
     | "foreground";
   lastLogout: "yes" | "no" | "unknown";
@@ -25,6 +26,7 @@ export type RuntimeGuaranteesDto = {
     | "linger_disabled"
     | "linger_unknown"
     | "graphical_session"
+    | "interactive_session"
     | "background_session"
     | "no_user_manager"
     | "user_manager_unavailable"
@@ -33,6 +35,7 @@ export type RuntimeGuaranteesDto = {
     | "enable_linger"
     | "check_linger"
     | "keep_graphical_session"
+    | "keep_interactive_session"
     | "configure_supervisor"
     | "connect_explicitly";
 };

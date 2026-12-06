@@ -207,7 +207,7 @@ pub(crate) enum Phase {
     Failed,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub candidate: String,
     pub previous: Option<String>,
@@ -220,6 +220,12 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    pub(crate) fn fail(&mut self, error: &InstallError) {
+        self.phase = Phase::Failed;
+        self.confirmation = None;
+        self.error = Some(error.to_string());
+    }
+
     pub(crate) fn report(self, candidate: RuntimeRecord) -> PendingUpdate {
         PendingUpdate {
             id: self.candidate,
@@ -228,6 +234,36 @@ impl Pending {
             confirmation_queued: self.confirmation.is_some(),
             error: self.error,
         }
+    }
+}
+
+/// The installing host supplies its package validation and durable write;
+/// the serving runtime supplies the existing admission fence. Neither a
+/// stale confirmation nor an incomplete staged package can retire the owner.
+pub(crate) fn reserve_update(
+    mut pending: Pending,
+    validate: impl FnOnce(&Pending) -> Result<(), InstallError>,
+    mut persist: impl FnMut(&Pending) -> Result<(), InstallError>,
+    decide: impl FnOnce(Option<&str>) -> bool,
+    has_work: impl FnOnce() -> bool,
+) -> Result<Option<String>, InstallError> {
+    if pending.phase != Phase::Waiting || (pending.confirmation.is_none() && has_work()) {
+        return Ok(None);
+    }
+    if let Err(error) = validate(&pending) {
+        pending.fail(&error);
+        persist(&pending)?;
+        return Err(error);
+    }
+    pending.phase = Phase::Retiring;
+    persist(&pending)?;
+    if decide(pending.confirmation.as_deref()) {
+        Ok(Some(pending.candidate))
+    } else {
+        pending.phase = Phase::Waiting;
+        pending.confirmation = None;
+        persist(&pending)?;
+        Ok(None)
     }
 }
 

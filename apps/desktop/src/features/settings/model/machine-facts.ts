@@ -65,6 +65,8 @@ export function guaranteeCondition(guarantees: RuntimeGuaranteesDto) {
       return m.settings_machines_condition_linger_unknown();
     case "graphical_session":
       return m.settings_machines_condition_graphical();
+    case "interactive_session":
+      return m.settings_machines_condition_interactive();
     case "background_session":
       return m.settings_machines_condition_background();
     case "no_user_manager":
@@ -84,6 +86,8 @@ export function guaranteeAction(guarantees: RuntimeGuaranteesDto) {
       return m.settings_machines_action_check_linger();
     case "keep_graphical_session":
       return m.settings_machines_action_keep_graphical();
+    case "keep_interactive_session":
+      return m.settings_machines_action_keep_interactive();
     case "configure_supervisor":
       return m.settings_machines_action_configure_supervisor();
     case "connect_explicitly":

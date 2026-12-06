@@ -480,6 +480,15 @@ impl FixtureProcess {
         control: &LocalControl,
         expected: &ChannelClient,
     ) -> Self {
+        Self::observe_binary(installation, control, expected, &server_binary()).await
+    }
+
+    async fn observe_binary(
+        installation: &Installation,
+        control: &LocalControl,
+        expected: &ChannelClient,
+        executable: &Path,
+    ) -> Self {
         let pid = verified_server_pid(installation, control, expected).await;
         // SAFETY: a process object opened by PID is an owned handle; the
         // following image check ensures that our test targets its own binary.
@@ -503,7 +512,10 @@ impl FixtureProcess {
             0
         );
         let path = PathBuf::from(OsString::from_wide(&image[..len as usize]));
-        assert_eq!(path.canonicalize().unwrap(), server_binary());
+        assert_eq!(
+            path.canonicalize().unwrap(),
+            executable.canonicalize().unwrap()
+        );
         println!(
             "fixture server PID={pid} INSTANCE={}",
             expected.hello().instance_id
@@ -1161,4 +1173,288 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
     })
     .await
     .expect("bounded real on-demand Windows fixture");
+}
+
+async fn service_command(installation: &Installation, args: &[&str]) -> std::process::Output {
+    timeout(
+        Duration::from_secs(45),
+        Command::new(server_binary())
+            .arg("--fixture-service")
+            .arg(installation.config().file_name().unwrap())
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("bounded fixture service control")
+    .unwrap()
+}
+
+async fn service_ok(installation: &Installation, args: &[&str]) -> String {
+    let output = service_command(installation, args).await;
+    assert!(
+        output.status.success(),
+        "fixture service {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+async fn service_report(installation: &Installation) -> Value {
+    serde_json::from_str(&service_ok(installation, &["status"]).await).unwrap()
+}
+
+fn package_image(installation: &Installation, slot: &str) -> PathBuf {
+    installation
+        .config()
+        .join(".rt/fixture-packages")
+        .join(slot)
+        .join("svode-server.exe")
+}
+
+async fn next_permanent(control: &LocalControl, old: &str) -> ChannelClient {
+    timeout(Duration::from_secs(40), async {
+        loop {
+            match control.join_only().await {
+                Ok(Some(client)) if client.hello().instance_id.to_string() != old => {
+                    assert_eq!(
+                        status(&client).await.unwrap().guarantees.mode,
+                        RuntimeMode::Permanent
+                    );
+                    return client;
+                }
+                Ok(_) | Err(local::control::ControlError::OwnerUnavailable) => {}
+                Err(error) => panic!("permanent handoff channel: {error:?}"),
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("verified next permanent instance")
+}
+
+async fn wait_service_ready(installation: &Installation) {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let report = service_report(installation).await;
+            if report["registration"] == "ready" && report["runtime"].is_null() {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("manager reports ready after normal Stop");
+}
+
+/// This test is deliberately not part of an ordinary cargo test. The host
+/// owner must explicitly authorize the isolated interactive Task Scheduler
+/// fixture; it expires even if the test runner is interrupted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires owner-authorized Windows interactive Limited fixture task registration"]
+async fn actual_windows_permanent_fixture_handoff_and_remove() {
+    timeout(Duration::from_secs(230), async {
+        let installation = Installation::isolated();
+        println!(
+            "Windows fixture identifier {}",
+            installation.config().file_name().unwrap().to_string_lossy()
+        );
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        make_project(&project, "Permanent package fixture");
+        registry::add(installation.config(), "active", project.to_str().unwrap()).unwrap();
+        let control = LocalControl::new(installation.config(), "windows-permanent-fixture");
+        assert!(control.join_only().await.unwrap().is_none());
+        service_ok(&installation, &["enable", "v1"]).await;
+        let first = ready(&control).await;
+        let first_instance = first.hello().instance_id;
+        let machine = first.hello().machine.id;
+        let first_process = FixtureProcess::observe_binary(
+            &installation,
+            &control,
+            &first,
+            &package_image(&installation, "v1"),
+        )
+        .await;
+        let facts = status(&first).await.unwrap().guarantees;
+        assert_eq!(facts.supervisor, Supervisor::TaskScheduler);
+        assert_eq!(facts.mode, RuntimeMode::Permanent);
+        assert_eq!(facts.last_logout, LoginSurvival::No);
+        assert_eq!(facts.boot_start, BootStart::AfterLogin);
+        assert_eq!(
+            service_report(&installation).await["registration"],
+            "running"
+        );
+        drop(first);
+        sleep(Duration::from_millis(4500)).await;
+        assert!(
+            first_process.alive(),
+            "registered permanent fixture stays alive beyond idle grace"
+        );
+        let first = control.join_only().await.unwrap().unwrap();
+        assert_eq!(first.hello().instance_id, first_instance);
+        let address = open(&first, &project).await.unwrap();
+        let pty = spawn_terminal(&first, &address).await;
+        assert_eq!(status(&first).await.unwrap().work.len(), 1);
+        let prior = status(&first).await.unwrap().confirmation;
+        service_ok(&installation, &["stage", "v2"]).await;
+        // No queued confirmation and actual native PTY keeps the old owner.
+        sleep(Duration::from_millis(1000)).await;
+        let report = service_report(&installation).await;
+        assert_eq!(report["installation"]["active"], "v1");
+        assert_eq!(report["installation"]["candidate"], "v2");
+        assert_eq!(report["installation"]["retiring"], false);
+        assert_eq!(
+            control
+                .join_only()
+                .await
+                .unwrap()
+                .unwrap()
+                .hello()
+                .instance_id,
+            first_instance
+        );
+        assert!(first_process.alive());
+        first
+            .call(
+                project_scope(&address),
+                "terminal_kill",
+                object(json!({"ptyId":pty})),
+            )
+            .await
+            .unwrap();
+        drop(first);
+        let second = next_permanent(&control, &first_instance.to_string()).await;
+        first_process.exited(0).await;
+        assert_eq!(second.hello().machine.id, machine);
+        let second_instance = second.hello().instance_id;
+        let second_process = FixtureProcess::observe_binary(
+            &installation,
+            &control,
+            &second,
+            &package_image(&installation, "v2"),
+        )
+        .await;
+        assert_eq!(
+            service_report(&installation).await["installation"]["active"],
+            "v2"
+        );
+        let second_address = open(&second, &project).await.unwrap();
+        assert_eq!(second_address, address);
+        assert_eq!(
+            page(&second, &address).await.unwrap()["body"],
+            "Permanent package fixture"
+        );
+        assert!(status(&second).await.unwrap().work.is_empty());
+        println!("fixture live-work staged handoff PASS");
+
+        let pty = spawn_terminal(&second, &address).await;
+        service_ok(&installation, &["stage", "bad-bytes"]).await;
+        // The private, staged fixture image is deliberately invalidated
+        // while work holds the former owner. It must not be executed.
+        fs::write(
+            package_image(&installation, "bad-bytes"),
+            b"invalid fixture package",
+        )
+        .unwrap();
+        service_ok(&installation, &["confirm", "bad-bytes", &prior]).await;
+        second
+            .call(
+                project_scope(&address),
+                "terminal_kill",
+                object(json!({"ptyId":pty})),
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let report = service_report(&installation).await;
+                assert_eq!(report["installation"]["active"], "v2");
+                if report["installation"]["error"].is_string() {
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(second_process.alive());
+        assert_eq!(second.hello().instance_id, second_instance);
+        println!("fixture invalid candidate refused before publication PASS");
+
+        // Interrupt an otherwise valid staged handoff at the durable Booting
+        // point with the old runtime already stopped; the next actual
+        // manager must restore the previous selection before admitting work.
+        let _pty = spawn_terminal(&second, &address).await;
+        service_ok(&installation, &["stage", "interrupted"]).await;
+        assert_eq!(
+            service_report(&installation).await["installation"]["active"],
+            "v2"
+        );
+        let current = status(&second).await.unwrap();
+        assert!(matches!(
+            request_stop(&second, Some(current.confirmation))
+                .await
+                .unwrap(),
+            StopOutcome::Stopping
+        ));
+        drop(second);
+        second_process.exited(0).await;
+        wait_service_ready(&installation).await;
+        let lock = local::lock_startup(installation.config()).await.unwrap();
+        assert!(
+            !local::server_lease_held(installation.config())
+                .await
+                .unwrap()
+        );
+        let installer =
+            svode_install::windows_fixture::FixtureInstall::at(lock.directory()).unwrap();
+        assert_eq!(
+            installer.reserve(|_| true, || false).unwrap().as_deref(),
+            Some("interrupted")
+        );
+        assert!(installer.begin_boot().unwrap());
+        assert_eq!(installer.status().unwrap().active, "interrupted");
+        drop(lock);
+        service_ok(&installation, &["start"]).await;
+        let restored = next_permanent(&control, &second_instance.to_string()).await;
+        let restored_process = FixtureProcess::observe_binary(
+            &installation,
+            &control,
+            &restored,
+            &package_image(&installation, "v2"),
+        )
+        .await;
+        let report = service_report(&installation).await;
+        assert_eq!(report["installation"]["active"], "v2");
+        assert!(report["installation"]["error"].is_string());
+        assert_eq!(restored.hello().machine.id, machine);
+        assert_eq!(open(&restored, &project).await.unwrap(), address);
+        println!("fixture interrupted candidate rollback and actual prior package recovery PASS");
+
+        let _pty = spawn_terminal(&restored, &address).await;
+        assert_eq!(
+            service_command(&installation, &["disable"])
+                .await
+                .status
+                .code(),
+            Some(2)
+        );
+        assert!(restored_process.alive());
+        let current = status(&restored).await.unwrap();
+        service_ok(
+            &installation,
+            &["disable", "--confirm", &current.confirmation],
+        )
+        .await;
+        restored_process.exited(0).await;
+        let report = service_report(&installation).await;
+        assert_eq!(report["registration"], "absent");
+        assert_eq!(report["installation"]["enabled"], false);
+        assert!(control.join_only().await.unwrap().is_none());
+        println!("fixture user-level exact removal PASS");
+    })
+    .await
+    .expect("bounded permanent Windows fixture");
 }

@@ -9,6 +9,8 @@ mod project_host;
 mod service;
 #[cfg(unix)]
 mod update;
+#[cfg(windows)]
+mod windows_service;
 
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -234,10 +236,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --version"
         ),
         Some("--version" | "-V") => println!("svode-server {BUILD}"),
+        Some(command) if windows_service::is_command(command) => {
+            return windows_service::run(command, args);
+        }
         Some(command @ ("--fixture-foreground" | "--fixture-on-demand")) => {
             let managed = command == "--fixture-on-demand";
             let identifier = std::env::var(device::PRODUCT_IDENTIFIER_ENV)?;
-            if !identifier.starts_with("svode-fixture-") {
+            if !windows_service::valid_identifier(&identifier) {
                 return Err(
                     "Windows startup requires an isolated svode-fixture-* installation".into(),
                 );
@@ -245,6 +250,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             let config =
                 device::config_dir().ok_or("No Svode configuration directory is available")?;
             let data = device::data_dir().ok_or("No Svode data directory is available")?;
+            if !windows_service::on_demand_allowed(&config)? {
+                return Err(
+                    "Use the registered fixture service; no second placement may start".into(),
+                );
+            }
             let spec = if managed {
                 if args.next().is_some() {
                     return Err("Windows on-demand bootstrap is host-only".into());
@@ -546,7 +556,9 @@ async fn serve(
     let access = ProjectAccess::new(placement.clone(), listener.owner().clone());
     if permanent {
         #[cfg(windows)]
-        return Err("Windows permanent service is not enabled yet".into());
+        {
+            windows_service::enroll(runtime.config_dir()).await?;
+        }
         #[cfg(unix)]
         {
             let current = service::Config::read(runtime.config_dir())?;
@@ -636,7 +648,7 @@ async fn serve(
     #[cfg(unix)]
     let check_updates = installed.is_some();
     #[cfg(windows)]
-    let check_updates = false;
+    let check_updates = permanent;
     #[cfg(windows)]
     let mut listener = listener;
 
@@ -648,6 +660,12 @@ async fn serve(
             _ = &mut shutdown => break Ok(()),
             _ = lifecycle.until_shutdown() => break Ok(()),
             _ = update_check.tick(), if check_updates => {
+                #[cfg(windows)]
+                match windows_service::reserve(runtime.config_dir(), &lifecycle).await {
+                    Ok(true) => break Ok(()),
+                    Ok(false) => {},
+                    Err(error) => tracing::warn!(%error, "Could not prepare the fixture update"),
+                }
                 #[cfg(unix)]
                 {
                 if permanent {

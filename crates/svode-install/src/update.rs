@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host_inspection::{
     HostInstallation, InspectionSource, Pending, Phase, RuntimeEvidence, inspect_installation,
-    update_in_progress,
+    reserve_update, update_in_progress,
 };
 use crate::layout::{self, Launchers, Layout, Runtime};
 use crate::{InstallError, LAUNCHER_BINARY, PendingUpdate, RuntimeKind, RuntimeRecord};
@@ -280,32 +280,20 @@ impl Layout {
         let Some(_transaction) = self.try_installation_lock()? else {
             return Ok(None);
         };
-        let Some(mut pending) = self
-            .read_pending()?
-            .filter(|pending| pending.phase == Phase::Waiting)
-        else {
+        let Some(pending) = self.read_pending()? else {
             return Ok(None);
         };
-        if pending.confirmation.is_none() && has_work() {
-            return Ok(None);
-        }
-        if let Err(error) = self.require_previous(&pending).and_then(|()| {
-            self.pending_runtime(&pending.candidate)
-                .and_then(|candidate| validate_runtime(&candidate))
-        }) {
-            self.record_failure(pending, &error)?;
-            return Err(error);
-        }
-        pending.phase = Phase::Retiring;
-        self.write_pending(&pending)?;
-        if decide(pending.confirmation.as_deref()) {
-            Ok(Some(pending.candidate))
-        } else {
-            pending.phase = Phase::Waiting;
-            pending.confirmation = None;
-            self.write_pending(&pending)?;
-            Ok(None)
-        }
+        reserve_update(
+            pending,
+            |pending| {
+                self.require_previous(pending)?;
+                self.pending_runtime(&pending.candidate)
+                    .and_then(|candidate| validate_runtime(&candidate))
+            },
+            |pending| self.write_pending(pending),
+            decide,
+            has_work,
+        )
     }
 
     /// Serializes ordinary idle exit with a writer staging the next bundle.
@@ -585,9 +573,7 @@ impl Layout {
         mut pending: Pending,
         error: &InstallError,
     ) -> Result<(), InstallError> {
-        pending.phase = Phase::Failed;
-        pending.confirmation = None;
-        pending.error = Some(error.to_string());
+        pending.fail(error);
         self.write_pending(&pending)
     }
 }

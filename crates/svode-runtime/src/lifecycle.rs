@@ -33,6 +33,7 @@ pub enum Supervisor {
     Systemd,
     LaunchdAqua,
     LaunchdBackground,
+    TaskScheduler,
     Detached,
     Foreground,
 }
@@ -61,6 +62,7 @@ pub enum HostCondition {
     LingerDisabled,
     LingerUnknown,
     GraphicalSession,
+    InteractiveSession,
     BackgroundSession,
     NoUserManager,
     UserManagerUnavailable,
@@ -73,6 +75,7 @@ pub enum OwnerAction {
     EnableLinger,
     CheckLinger,
     KeepGraphicalSession,
+    KeepInteractiveSession,
     ConfigureSupervisor,
     ConnectExplicitly,
 }
