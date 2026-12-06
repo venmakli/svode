@@ -1667,9 +1667,13 @@ async fn exercise_process() {
     let hold = draft["hold"]
         .as_u64()
         .expect("connection held by the draft");
+    // An OS-local caller can explicitly link to an existing absolute file
+    // on its own machine. A portable project address still cannot escape
+    // the selected source; the separate prepared import fixture checks the
+    // local link and paired denial paths.
     let bad_prompt = json!({
         "agent": agent, "settings": [], "hold": hold,
-        "prompt": [{"type": "file", "path": unserved.join("README.md"), "name": "Other"}]
+        "prompt": [{"type": "file", "path": "../unserved/README.md", "name": "Other"}]
     });
     assert!(matches!(
         first.call_keyed(space.clone(), "agent_runtime_start_session", object(bad_prompt), first.operation_key()).await,
