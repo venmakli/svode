@@ -505,6 +505,92 @@ async fn a_side_the_index_lacks_cannot_be_taken() {
 }
 
 #[tokio::test]
+async fn configuration_conflict_finishes_a_local_merge_without_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let path = ".svode/config.json";
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    git(&repo, &["config", "user.email", "fixture@example.test"]);
+    write(&repo, path, b"{\"name\":\"Base\"}\n");
+    git(&repo, &["add", "--", path]);
+    git(&repo, &["commit", "-qm", "base"]);
+    git(&repo, &["switch", "-qc", "incoming"]);
+    write(&repo, path, b"{\"name\":\"Incoming\"}\n");
+    git(&repo, &["commit", "-qam", "theirs"]);
+    let incoming = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["switch", "-q", "main"]);
+    let ours = b"{\"name\":\"Mine\"}\n";
+    write(&repo, path, ours);
+    git(&repo, &["commit", "-qam", "ours"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let cli = test_cli(temp.path());
+    let merge = cli.exec(&repo, &["merge", "incoming"]).await.unwrap();
+    assert_eq!(merge.exit_code, 1, "{merge:?}");
+    assert_eq!(git(&repo, &["rev-parse", "MERGE_HEAD"]), incoming);
+    assert!(git(&repo, &["remote"]).is_empty());
+    let before = std::fs::read(repo.join(path)).unwrap();
+    let stages = git(&repo, &["ls-files", "--stage"]);
+    assert!(!git(&repo, &["ls-files", "--unmerged"]).is_empty());
+
+    let file = read(&cli, &repo, path).await.unwrap();
+    let choice = |choice| FileResolution::ConfigRepair {
+        expected_version: file.version.clone(),
+        resolution: Box::new(FileResolution::Places {
+            version: file.version.clone(),
+            choices: vec![choice],
+        }),
+    };
+    let invalid = resolve(&cli, &repo, path, &choice(PlaceChoice::Both))
+        .await
+        .unwrap();
+    assert!(matches!(
+        invalid,
+        SyncResult::Unresolved {
+            finding: ResolutionFinding::Unreadable { .. },
+            ..
+        }
+    ));
+    assert_eq!(std::fs::read(repo.join(path)).unwrap(), before);
+    assert_eq!(git(&repo, &["ls-files", "--stage"]), stages);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repo, &["rev-parse", "MERGE_HEAD"]), incoming);
+
+    let result = resolve(&cli, &repo, path, &choice(PlaceChoice::Ours))
+        .await
+        .unwrap();
+    assert!(matches!(result, SyncResult::Resolved), "{result:?}");
+    assert_eq!(std::fs::read(repo.join(path)).unwrap(), ours);
+    assert!(!repo.join(".git/MERGE_HEAD").exists());
+    assert_eq!(
+        git(&repo, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{head} {incoming}")
+    );
+    assert!(git(&repo, &["ls-files", "--unmerged"]).is_empty());
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+    assert!(git(&repo, &["remote"]).is_empty());
+    assert_eq!(
+        git(&repo, &["rev-parse", "HEAD:.svode/config.json"]),
+        git(&repo, &["hash-object", path])
+    );
+}
+
+#[tokio::test]
+async fn resolving_a_merge_with_a_non_origin_remote_still_publishes() {
+    let merge = Merge::text("notes.txt", "base\n", "theirs\n", "ours\n").await;
+    git(&merge.local, &["remote", "rename", "origin", "upstream"]);
+    assert_eq!(git(&merge.local, &["remote"]), "upstream");
+    let result = merge.choose("notes.txt", &[PlaceChoice::Ours]).await;
+    assert!(matches!(result, SyncResult::Success { .. }), "{result:?}");
+    assert_eq!(
+        git(&merge.remote, &["rev-parse", "main"]),
+        git(&merge.local, &["rev-parse", "HEAD"])
+    );
+    assert!(!merge.merging());
+}
+
+#[tokio::test]
 async fn files_in_conflict_without_a_merge_are_not_committed() {
     let merge = Merge::text("notes.txt", "a\n", "theirs\n", "ours\n").await;
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] {

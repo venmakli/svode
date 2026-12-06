@@ -87,7 +87,8 @@ pub enum SyncResult {
     AuthRequired {
         challenge: GitAuthChallenge,
     },
-    /// The last conflicted file was resolved while no merge was in progress.
+    /// The last conflicted file was resolved locally: either no merge was in
+    /// progress or the merge completed in a repository with no remote.
     Resolved,
     /// Sync stopped before integration and push: the operation is finished
     /// or aborted in Git (1.F). `step` is where Git reports it stopped,
@@ -1246,8 +1247,25 @@ pub(crate) async fn continue_merge(
     }
 
     super::merge_work::capture_landed_head(cli, space_dir).await?;
-    // Push
+    // An ordinary local branch merge is finished once its commit lands.
+    // No remote is a normal local outcome, not a failed publication. A
+    // configured remote (including a non-origin one) still follows the
+    // existing push/refusal path; an unsuccessful listing proves nothing.
     validate_transport(cli, space_dir, target).await?;
+    let remotes = cli.exec(space_dir, &["remote"]).await?;
+    if remotes.exit_code != 0 {
+        return Err(super::ops::sync_failure(
+            space_dir,
+            GitStage::Push,
+            &remotes.stderr,
+            false,
+        ));
+    }
+    if remotes.stdout.trim().is_empty() {
+        validate_transport(cli, space_dir, target).await?;
+        return Ok(SyncResult::Resolved);
+    }
+    // Push
     let (push_out, published_head) =
         super::publication::push_snapshot(cli, space_dir, false).await?;
     if push_out.exit_code != 0 {
