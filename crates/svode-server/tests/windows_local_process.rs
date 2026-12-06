@@ -1213,6 +1213,41 @@ fn package_image(installation: &Installation, slot: &str) -> PathBuf {
         .join("svode-server.exe")
 }
 
+fn print_permanent_diagnostics(installation: &Installation) {
+    use std::io::Read;
+    for name in ["fixture-manager-errors.log", "fixture-server.log"] {
+        let path = installation.config().join(".rt").join(name);
+        match fs::File::open(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(16 * 1024).read_to_end(&mut bytes).unwrap();
+                eprintln!("{name}: {}", String::from_utf8_lossy(&bytes));
+            }
+            Err(error) => eprintln!("{name}: {error}"),
+        }
+    }
+}
+
+async fn first_permanent(installation: &Installation, control: &LocalControl) -> ChannelClient {
+    let result = timeout(Duration::from_secs(30), async {
+        loop {
+            match control.join_only().await {
+                Ok(Some(client)) => return Ok(client),
+                Ok(None) | Err(local::control::ControlError::OwnerUnavailable) => {}
+                Err(error) => return Err(error),
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    if !matches!(result, Ok(Ok(_))) {
+        print_permanent_diagnostics(installation);
+    }
+    result
+        .expect("isolated service reaches verified local Interface")
+        .expect("isolated service handshake")
+}
+
 async fn next_permanent(control: &LocalControl, old: &str) -> ChannelClient {
     timeout(Duration::from_secs(40), async {
         loop {
@@ -1366,7 +1401,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         let control = LocalControl::new(installation.config(), "windows-permanent-fixture");
         assert!(control.join_only().await.unwrap().is_none());
         service_ok(&installation, &["enable", "v1"]).await;
-        let first = ready(&control).await;
+        let first = first_permanent(&installation, &control).await;
         let first_instance = first.hello().instance_id;
         let machine = first.hello().machine.id;
         let first_process = FixtureProcess::observe_binary(

@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
@@ -74,7 +75,7 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Re
     let executor = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    executor.block_on(async {
+    let result = executor.block_on(async {
         match command {
             CONTROL => service_control(&config, &identifier, args).await,
             MANAGER if args.next().is_none() => launcher(&config, &identifier).await,
@@ -89,7 +90,24 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Re
             }
             _ => Err("Invalid isolated service command".into()),
         }
-    })
+    });
+    if matches!(command, MANAGER | SERVE) {
+        if let Err(error) = &result {
+            // Scheduler actions have no attached console. Keep only a
+            // bounded diagnostic in the existing isolated runtime root,
+            // never in the actual installation or a shared temp directory.
+            let _ = executor.block_on(async {
+                let lock = lock_startup(&config).await?;
+                let mut log = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(lock.directory().join("fixture-manager-errors.log"))?;
+                writeln!(log, "{command}: {error}")?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            });
+        }
+    }
+    result
 }
 
 // No task mutates real system service configuration. The exact app-specific
@@ -387,9 +405,16 @@ async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
         let binary = install.active_binary()?;
         let mut command = Command::new(binary);
         isolate_fixture_child(&mut command, lock.directory())?;
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(lock.directory().join("fixture-server.log"))?;
         let child = command
             .args([SERVE, identifier])
             .stdin(Stdio::null())
+            .stderr(Stdio::from(log.try_clone()?))
+            .stdout(Stdio::from(log))
             .kill_on_drop(true)
             .spawn();
         drop(lock);
