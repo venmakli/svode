@@ -1360,9 +1360,8 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         let project = fixture.path().join("project");
         make_project(&project, "Permanent package fixture");
         prepare_permanent_app(&project);
-        svode_core::variables::DeviceSecretStore::new(installation.config())
-            .use_file()
-            .unwrap();
+        // The manifest has only a literal environment value, no Variable
+        // or Secret references, so the runtime never consults the OS store.
         registry::add(installation.config(), "active", project.to_str().unwrap()).unwrap();
         let control = LocalControl::new(installation.config(), "windows-permanent-fixture");
         assert!(control.join_only().await.unwrap().is_none());

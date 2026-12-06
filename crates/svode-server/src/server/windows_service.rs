@@ -16,7 +16,7 @@ use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
     StopOutcome, Supervisor,
 };
-use svode_runtime::local::control::{LocalControl, request_stop, status};
+use svode_runtime::local::control::{LocalControl, request_stop};
 use svode_runtime::local::{LocalError, lock_startup, server_lease_held, try_lock_startup};
 use tokio::process::Command;
 
