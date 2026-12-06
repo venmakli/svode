@@ -1248,6 +1248,102 @@ async fn wait_service_ready(installation: &Installation) {
     .expect("manager reports ready after normal Stop");
 }
 
+/// An exact local test executable, not a user shell or profile. Its only
+/// listener is the private loopback readiness endpoint required by process
+/// Apps. The fixture removes itself on expiry or owner disappearance.
+#[test]
+fn fixture_permanent_app_child() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let Ok(port) = std::env::var("SVODE_PERMANENT_APP_PORT") else {
+        return;
+    };
+    let port: u16 = port.parse().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fs::write("app-ready", b"fixture child ready").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while std::time::Instant::now() < deadline && Path::new("app.yaml").is_file() {
+        match listener.accept() {
+            Ok((mut socket, _)) => {
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut request = [0_u8; 1024];
+                let _ = socket.read(&mut request);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("fixture readiness endpoint: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn prepare_permanent_app(project: &Path) {
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let owner = project.join("app");
+    fs::create_dir(&owner).unwrap();
+    let argv = json!([
+        std::env::current_exe().unwrap(),
+        "--exact",
+        "fixture_permanent_app_child",
+        "--nocapture"
+    ]);
+    fs::write(owner.join("app.yaml"), format!("runtime:\n  type: process\n  start:\n    argv: {argv}\n  url: http://127.0.0.1:{port}\nenvironment:\n  SVODE_PERMANENT_APP_PORT: \"{port}\"\n")).unwrap();
+}
+
+async fn permanent_app_control(
+    client: &ChannelClient,
+    address: &ProjectAddress,
+    action: &str,
+) -> Value {
+    client
+        .call_keyed(
+            project_scope(address),
+            "app_process_control_host",
+            object(json!({"spaceId":null,"ownerPath":"app","action":action})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn start_permanent_app(client: &ChannelClient, address: &ProjectAddress, project: &Path) {
+    let accepted = permanent_app_control(client, address, "start").await;
+    assert_eq!(
+        accepted["status"], "process",
+        "accepted fixture App: {accepted:?}"
+    );
+    timeout(Duration::from_secs(14), async {
+        loop {
+            let readback = client
+                .call(
+                    project_scope(address),
+                    "app_process_status",
+                    object(json!({"spaceId":null,"ownerPath":"app"})),
+                )
+                .await
+                .unwrap();
+            if readback["phase"] == "ready" && readback["managed"] == true {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("actual non-shell fixture App becomes ready");
+    assert_eq!(
+        fs::read(project.join("app/app-ready")).unwrap(),
+        b"fixture child ready"
+    );
+    assert!(!status(client).await.unwrap().work.is_empty());
+}
+
 /// This test is deliberately not part of an ordinary cargo test. The host
 /// owner must explicitly authorize the isolated interactive Task Scheduler
 /// fixture; it expires even if the test runner is interrupted.
@@ -1263,6 +1359,10 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         let fixture = tempfile::tempdir().unwrap();
         let project = fixture.path().join("project");
         make_project(&project, "Permanent package fixture");
+        prepare_permanent_app(&project);
+        svode_core::variables::DeviceSecretStore::new(installation.config())
+            .use_file()
+            .unwrap();
         registry::add(installation.config(), "active", project.to_str().unwrap()).unwrap();
         let control = LocalControl::new(installation.config(), "windows-permanent-fixture");
         assert!(control.join_only().await.unwrap().is_none());
@@ -1295,11 +1395,10 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         let first = control.join_only().await.unwrap().unwrap();
         assert_eq!(first.hello().instance_id, first_instance);
         let address = open(&first, &project).await.unwrap();
-        let pty = spawn_terminal(&first, &address).await;
-        assert_eq!(status(&first).await.unwrap().work.len(), 1);
+        start_permanent_app(&first, &address, &project).await;
         let prior = status(&first).await.unwrap().confirmation;
         service_ok(&installation, &["stage", "v2"]).await;
-        // No queued confirmation and actual native PTY keeps the old owner.
+        // No queued confirmation and actual native App keeps the old owner.
         sleep(Duration::from_millis(1000)).await;
         let report = service_report(&installation).await;
         assert_eq!(report["installation"]["active"], "v1");
@@ -1316,14 +1415,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
             first_instance
         );
         assert!(first_process.alive());
-        first
-            .call(
-                project_scope(&address),
-                "terminal_kill",
-                object(json!({"ptyId":pty})),
-            )
-            .await
-            .unwrap();
+        permanent_app_control(&first, &address, "stop").await;
         drop(first);
         let second = next_permanent(&control, &first_instance.to_string()).await;
         first_process.exited(0).await;
@@ -1349,7 +1441,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         assert!(status(&second).await.unwrap().work.is_empty());
         println!("fixture live-work staged handoff PASS");
 
-        let pty = spawn_terminal(&second, &address).await;
+        start_permanent_app(&second, &address, &project).await;
         service_ok(&installation, &["stage", "bad-bytes"]).await;
         // The private, staged fixture image is deliberately invalidated
         // while work holds the former owner. It must not be executed.
@@ -1359,14 +1451,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         )
         .unwrap();
         service_ok(&installation, &["confirm", "bad-bytes", &prior]).await;
-        second
-            .call(
-                project_scope(&address),
-                "terminal_kill",
-                object(json!({"ptyId":pty})),
-            )
-            .await
-            .unwrap();
+        permanent_app_control(&second, &address, "stop").await;
         timeout(Duration::from_secs(15), async {
             loop {
                 let report = service_report(&installation).await;
@@ -1386,7 +1471,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         // Interrupt an otherwise valid staged handoff at the durable Booting
         // point with the old runtime already stopped; the next actual
         // manager must restore the previous selection before admitting work.
-        let _pty = spawn_terminal(&second, &address).await;
+        start_permanent_app(&second, &address, &project).await;
         service_ok(&installation, &["stage", "interrupted"]).await;
         assert_eq!(
             service_report(&installation).await["installation"]["active"],
@@ -1433,7 +1518,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         assert_eq!(open(&restored, &project).await.unwrap(), address);
         println!("fixture interrupted candidate rollback and actual prior package recovery PASS");
 
-        let _pty = spawn_terminal(&restored, &address).await;
+        start_permanent_app(&restored, &address, &project).await;
         assert_eq!(
             service_command(&installation, &["disable"])
                 .await

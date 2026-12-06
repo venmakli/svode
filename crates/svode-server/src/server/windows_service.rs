@@ -4,6 +4,7 @@
 //! Production installed source selection and legacy transition are gated.
 
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
@@ -153,12 +154,13 @@ impl<'a> Manager<'a> {
     async fn invoke(&self, operation: &'static str) -> Result<String> {
         let system =
             std::env::var_os("SystemRoot").ok_or("Windows system directory unavailable")?;
-        let powershell =
-            PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let powershell_home = PathBuf::from(system).join("System32/WindowsPowerShell/v1.0");
+        let powershell = powershell_home.join("powershell.exe");
         let output = tokio::time::timeout(
             Duration::from_secs(15),
             Command::new(powershell)
                 .args(["-NoProfile", "-NonInteractive", "-Command", TASK_SCRIPT])
+                .env("PSModulePath", powershell_home.join("Modules"))
                 .env("SVODE_FIXTURE_TASK", format!("Svode-{}", self.identifier))
                 .env("SVODE_FIXTURE_ID", self.identifier)
                 .env(
@@ -311,6 +313,45 @@ async fn service_control(
     Ok(ExitCode::SUCCESS)
 }
 
+/// A Task Scheduler action does not inherit the QA caller's HOME or PATH.
+/// The fixture child must not discover the actual account's Git config,
+/// profile, application credentials or shell/user executable directories.
+fn isolate_fixture_child(command: &mut Command, private: &Path) -> Result<()> {
+    let system = PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or("Windows system directory unavailable")?,
+    );
+    let programs = PathBuf::from(
+        std::env::var_os("ProgramFiles").ok_or("Windows program directory unavailable")?,
+    );
+    let system32 = system.join("System32");
+    let git = programs.join("Git");
+    let path = std::env::join_paths([system32.clone(), git.join("cmd"), git.join("mingw64/bin")])?;
+    let home = private.join("fixture-home");
+    let temp = home.join("temp");
+    let roaming = home.join("AppData/Roaming");
+    let local = home.join("AppData/Local");
+    for directory in [&temp, &roaming, &local] {
+        fs::create_dir_all(directory)?;
+    }
+    command
+        .env_clear()
+        .env("SystemRoot", &system)
+        .env("WINDIR", &system)
+        .env("ProgramFiles", &programs)
+        .env("COMSPEC", system32.join("cmd.exe"))
+        .env("PATH", path)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", roaming)
+        .env("LOCALAPPDATA", local)
+        .env("TEMP", &temp)
+        .env("TMP", temp)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"));
+    Ok(())
+}
+
 async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
     let executable = std::env::current_exe()?.canonicalize()?;
     let lock = lock_startup(config).await?;
@@ -337,7 +378,9 @@ async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
         }
         ensure_no_owner(config).await?;
         let binary = install.active_binary()?;
-        let child = Command::new(binary)
+        let mut command = Command::new(binary);
+        isolate_fixture_child(&mut command, lock.directory())?;
+        let child = command
             .args([SERVE, identifier])
             .stdin(Stdio::null())
             .kill_on_drop(true)
