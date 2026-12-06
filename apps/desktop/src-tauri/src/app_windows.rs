@@ -1271,17 +1271,21 @@ pub fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
     // `get_window_open_intent` can be reached. This is the actual Desktop
     // launch, not a passive Git read or a reconnect from a renderer.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if app
+    if let Some(complete) = app
         .state::<crate::runtime::remote::RemoteRoutes>()
-        .is_client_only()
-        && let Err(error) =
-            tauri::async_runtime::block_on(crate::runtime::remote::local::windows::ensure_home(app))
+        .begin_local_home_startup()
     {
-        // Keep the window available for the explicit connection retry.
-        tracing::warn!(
-            ?error,
-            "local runtime startup failed before renderer bootstrap"
-        );
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = crate::runtime::remote::local::windows::ensure_home(&handle).await {
+                // Keep the window available for the explicit connection retry.
+                tracing::warn!(
+                    ?error,
+                    "local runtime startup failed before renderer bootstrap"
+                );
+            }
+            complete.send_replace(true);
+        });
     }
     if let Some(config) = app.config().app.windows.first() {
         WebviewWindowBuilder::from_config(app, config)?

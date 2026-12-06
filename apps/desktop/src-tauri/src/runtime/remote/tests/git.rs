@@ -89,6 +89,10 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         let second_head = host_git(&home,&second_path,&["rev-parse","HEAD"]);
 
         let routes = RemoteRoutes::client_only(config.clone());
+        let startup_complete = routes.begin_local_home_startup().unwrap();
+        assert!(routes.begin_local_home_startup().is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(30),routes.try_prepared_host_git("home","git_check_availability",&json!({}),None,&package())).await.is_err());
+        startup_complete.send_replace(true);
         assert!(matches!(routes.try_prepared_host_git("home","get_git_identity",&json!({}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
         assert!(matches!(routes.try_prepared_host_git("home","git_check_availability",&json!({}),None,&package()).await,Err(RuntimeError::Operation { code, .. }) if code == "LOCAL_HOME_CONNECTION_UNAVAILABLE"));
         assert!(matches!(routes.local_host(local::LocalHostIntent::JoinOnly).await, Err(RuntimeError::RuntimeUnavailable)));

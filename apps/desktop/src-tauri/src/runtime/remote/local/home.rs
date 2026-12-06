@@ -54,6 +54,29 @@ impl LocalHostRoute {
 }
 
 impl RemoteRoutes {
+    /// Register the one explicit native launch before creating the first
+    /// renderer. A reader can await completion without initiating a launch.
+    pub(crate) fn begin_local_home_startup(&self) -> Option<tokio::sync::watch::Sender<bool>> {
+        if !self.is_client_only() {
+            return None;
+        }
+        let mut startup = self.local_home_startup.lock().unwrap();
+        if startup.is_some() {
+            return None;
+        }
+        let (complete, wait) = tokio::sync::watch::channel(false);
+        *startup = Some(wait);
+        Some(complete)
+    }
+
+    pub(crate) async fn await_local_home_startup(&self) {
+        let startup = self.local_home_startup.lock().unwrap().clone();
+        if let Some(mut wait) = startup {
+            // Also release readers if the startup task is cancelled.
+            let _ = wait.wait_for(|complete| *complete).await;
+        }
+    }
+
     pub(crate) async fn retained_local_home(&self) -> Option<Arc<LocalHostRoute>> {
         self.local_home
             .lock()

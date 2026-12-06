@@ -90,6 +90,7 @@ impl RemoteRoutes {
         params: &Value,
         kind: Kind,
     ) -> Result<Value, RuntimeError> {
+        self.await_local_home_startup().await;
         if let Some(host) = self.retained_local_home().await {
             return host.call(operation, params.clone()).await;
         }
