@@ -4,12 +4,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Map, json};
-#[cfg(unix)]
 use svode_core::runtime::device;
 use svode_core::runtime::identity::{IdentityError, RuntimeIdentity};
 #[cfg(unix)]
@@ -18,10 +16,8 @@ use tokio::io::{BufReader, join};
 use tokio::net::UnixStream as ClientStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeClient as ClientStream;
-#[cfg(unix)]
 use tokio::process::Command;
 use tokio::time::timeout;
-#[cfg(unix)]
 use tokio::time::{Instant, sleep};
 
 use crate::Projection;
@@ -198,11 +194,22 @@ impl LocalControl {
     /// Explicit, host-only startup using a known executable of the caller's
     /// isolated same-revision bundle. Installed bundle selection and legacy
     /// writer admission belong to the later migration gate.
-    #[cfg(unix)]
     pub async fn start_or_join(&self, executable: &Path) -> Result<ChannelClient, ControlError> {
         if !executable.is_absolute() || device::config_dir().as_ref() != Some(&self.config) {
             return Err(ControlError::InvalidBootstrap);
         }
+        // The Windows launcher is still dormant for real installations until
+        // the installed-bundle and legacy-writer transition gates are proved.
+        #[cfg(windows)]
+        if !self
+            .config
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("svode-fixture-"))
+        {
+            return Err(ControlError::InvalidBootstrap);
+        }
+
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         loop {
             match self.join_only().await {
@@ -217,6 +224,11 @@ impl LocalControl {
             }
         }
 
+        self.bootstrap(executable).await
+    }
+
+    #[cfg(unix)]
+    async fn bootstrap(&self, executable: &Path) -> Result<ChannelClient, ControlError> {
         // The existing server bridge invokes the startup lock and supervisor
         // only when necessary, and retains the startup connection until it
         // obtains its own socket. Keep the authenticated bootstrap channel
@@ -259,9 +271,58 @@ impl LocalControl {
         }
         Ok(direct)
     }
+
+    #[cfg(windows)]
+    async fn bootstrap(&self, executable: &Path) -> Result<ChannelClient, ControlError> {
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+
+        // A competing explicit client may have launched the owner since the
+        // first probe. Serialize bootstraps and recheck under the same lock
+        // used by the server's startup and project admission.
+        let _startup = super::lock_startup(&self.config).await?;
+        let mut candidate = match self.join_only().await {
+            Ok(Some(client)) => return running(client).await,
+            Ok(None) => Some(
+                Command::new(executable)
+                    .arg("--fixture-on-demand")
+                    .creation_flags(DETACHED_PROCESS)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(false)
+                    .spawn()
+                    .map_err(ControlError::Bootstrap)?,
+            ),
+            // Ownership may already be held without a ready pipe. Do not start
+            // a contender based on a timeout or an absent endpoint.
+            Err(ControlError::OwnerUnavailable) => None,
+            Err(error) => return Err(error),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            match self.join_only().await {
+                Ok(Some(client)) => return running(client).await,
+                Ok(None) | Err(ControlError::OwnerUnavailable) => {}
+                Err(error) => return Err(error),
+            }
+            if let Some(child) = candidate.as_mut()
+                && let Some(exit) = child.try_wait().map_err(ControlError::Bootstrap)?
+            {
+                return Err(ControlError::Bootstrap(io::Error::other(format!(
+                    "The on-demand runtime exited without a verified channel: {exit}"
+                ))));
+            }
+            if Instant::now() >= deadline {
+                // The spawned process may have become live; neither timeout
+                // nor caller cancellation grants permission to terminate it.
+                return Err(ControlError::OwnerUnavailable);
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    }
 }
 
-#[cfg(unix)]
 async fn running(client: ChannelClient) -> Result<ChannelClient, ControlError> {
     if status(&client).await?.stopping {
         return Err(ControlError::Stopping);

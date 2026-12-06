@@ -231,24 +231,44 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let mut args = args.into_iter();
     match args.next().as_deref().and_then(|command| command.to_str()) {
         Some("--help" | "-h") => println!(
-            "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --version"
+            "Usage:\n  svode-server --fixture-foreground [--project <folder> ...]\n  svode-server --fixture-on-demand\n  svode-server --version"
         ),
         Some("--version" | "-V") => println!("svode-server {BUILD}"),
-        Some("--fixture-foreground") => {
+        Some(command @ ("--fixture-foreground" | "--fixture-on-demand")) => {
+            let managed = command == "--fixture-on-demand";
             let identifier = std::env::var(device::PRODUCT_IDENTIFIER_ENV)?;
             if !identifier.starts_with("svode-fixture-") {
                 return Err(
-                    "Windows foreground requires an isolated svode-fixture-* installation".into(),
+                    "Windows startup requires an isolated svode-fixture-* installation".into(),
                 );
             }
             let config =
                 device::config_dir().ok_or("No Svode configuration directory is available")?;
             let data = device::data_dir().ok_or("No Svode data directory is available")?;
-            let spec = foreground_spec(parse_projects(args)?);
+            let spec = if managed {
+                if args.next().is_some() {
+                    return Err("Windows on-demand bootstrap is host-only".into());
+                }
+                LaunchSpec {
+                    paths: Vec::new(),
+                    guarantees: Guarantees {
+                        mode: RuntimeMode::OnDemand,
+                        supervisor: Supervisor::Detached,
+                        last_logout: LoginSurvival::Unknown,
+                        boot_start: BootStart::NotStarted,
+                        // No persistent manager is configured by this isolated
+                        // startup; never imply a login/boot survival guarantee.
+                        condition: HostCondition::NoUserManager,
+                        action: OwnerAction::ConnectExplicitly,
+                    },
+                }
+            } else {
+                foreground_spec(parse_projects(args)?)
+            };
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(run_placement(&config, data, spec, false, false))?;
+                .block_on(run_placement(&config, data, spec, managed, false))?;
         }
         _ => return Err("Windows local startup is not enabled outside an explicit fixture".into()),
     }
@@ -499,7 +519,13 @@ async fn serve(
     #[cfg(unix)]
     let mut interrupted = signal(SignalKind::interrupt())?;
     #[cfg(windows)]
-    let mut interrupted = tokio::signal::windows::ctrl_c()?;
+    let mut interrupted = if managed {
+        // The detached on-demand process has no client console. The common
+        // lifecycle fence is its ordinary shutdown path.
+        None
+    } else {
+        Some(tokio::signal::windows::ctrl_c()?)
+    };
     let shutdown = async {
         #[cfg(unix)]
         tokio::select! {
@@ -507,7 +533,12 @@ async fn serve(
             _ = interrupted.recv() => {},
         }
         #[cfg(windows)]
-        interrupted.recv().await;
+        match interrupted.as_mut() {
+            Some(interrupted) => {
+                interrupted.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
     };
     tokio::pin!(shutdown);
     let permanent = spec.guarantees.mode == RuntimeMode::Permanent;

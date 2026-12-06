@@ -2,7 +2,12 @@
 #![cfg(windows)]
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
+use std::os::windows::{
+    ffi::OsStringExt,
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,18 +16,41 @@ use serde_json::{Map, Value, json};
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::{device, identity::DeviceIdentity};
 use svode_runtime::channel::{
-    ChannelClient, ChannelError, ClientClass, ClientHello, Rejection, RequestAddress,
-    SUPPORTED_GENERATIONS,
+    ChannelClient, ChannelError, ClientClass, ClientHello, PositionedItem, PositionedStream,
+    Rejection, RequestAddress, SUPPORTED_GENERATIONS,
 };
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
-use svode_runtime::lifecycle::{StopOutcome, Supervisor};
+use svode_runtime::lifecycle::{
+    BootStart, LoginSurvival, RuntimeMode, StopOutcome, Supervisor, Work,
+};
+use svode_runtime::local::control::{request_stop, status};
 use svode_runtime::local::{self, LocalError, LocalOwner, Placement, control::LocalControl};
 use svode_runtime::{Capability, Projection, RuntimeError};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
+use windows_sys::Win32::{
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{
+        Pipes::GetNamedPipeServerProcessId,
+        Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+            WaitForSingleObject,
+        },
+    },
+};
+
 const BINARY: &str = env!("CARGO_BIN_EXE_svode-server");
+
+fn server_binary() -> PathBuf {
+    std::env::var_os("SVODE_TEST_SERVER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(BINARY))
+        .canonicalize()
+        .unwrap()
+}
 
 struct Installation {
     config: tempfile::TempDir,
@@ -52,10 +80,7 @@ impl Installation {
     }
 
     fn command(&self) -> Command {
-        let binary = std::env::var_os("SVODE_TEST_SERVER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(BINARY));
-        let mut command = Command::new(binary);
+        let mut command = Command::new(server_binary());
         command
             .arg("--fixture-foreground")
             .env(
@@ -335,4 +360,544 @@ async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner
         assert!(control.join_only().await.unwrap().is_none());
         assert!(!installation.config().join(".rt/service.json").exists());
     }).await.expect("bounded real Windows server fixture");
+}
+
+/// An independent client process, not a task in the parent test's runtime.
+/// It uses the actual Desktop-equivalent control API and leaves only after
+/// the parent releases it, while an admitted server-owned PTY may be live.
+#[tokio::test(flavor = "multi_thread")]
+async fn fixture_on_demand_client() {
+    let Some(receipt) = std::env::var_os("SVODE_TEST_ON_DEMAND_RECEIPT") else {
+        return;
+    };
+    let release = PathBuf::from(std::env::var_os("SVODE_TEST_ON_DEMAND_RELEASE").unwrap());
+    let config = device::config_dir().unwrap();
+    assert!(
+        config
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("svode-fixture-")
+    );
+    let control = LocalControl::new(config, "windows-on-demand-fixture");
+    let binary = server_binary();
+    assert!(matches!(
+        control.start_or_join(Path::new("svode-server.exe")).await,
+        Err(local::control::ControlError::InvalidBootstrap)
+    ));
+    let channel = control.start_or_join(&binary).await.unwrap();
+    let report = status(&channel).await.unwrap();
+    assert_eq!(report.guarantees.mode, RuntimeMode::OnDemand);
+    assert_eq!(report.guarantees.supervisor, Supervisor::Detached);
+    assert_eq!(report.guarantees.last_logout, LoginSurvival::Unknown);
+    assert_eq!(report.guarantees.boot_start, BootStart::NotStarted);
+    fs::write(receipt, serde_json::to_vec(&report).unwrap()).unwrap();
+    timeout(Duration::from_secs(55), async {
+        while !release.is_file() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent releases independent client");
+    drop(channel);
+}
+
+fn spawn_on_demand_client(installation: &Installation, receipt: &Path, release: &Path) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "fixture_on_demand_client", "--nocapture"])
+        .env(
+            device::PRODUCT_IDENTIFIER_ENV,
+            installation.config().file_name().unwrap(),
+        )
+        .env("SVODE_TEST_SERVER", server_binary())
+        .env("SVODE_TEST_ON_DEMAND_RECEIPT", receipt)
+        .env("SVODE_TEST_ON_DEMAND_RELEASE", release)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+async fn client_receipt(child: &mut Child, path: &Path) -> Value {
+    timeout(Duration::from_secs(35), async {
+        loop {
+            if let Ok(bytes) = fs::read(path)
+                && let Ok(value) = serde_json::from_slice(&bytes)
+            {
+                return value;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "explicit client failed before receiving a verified server"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("independent explicit client becomes ready")
+}
+
+async fn verified_server_pid(
+    installation: &Installation,
+    control: &LocalControl,
+    expected: &ChannelClient,
+) -> u32 {
+    let pipe = local::connect(installation.config()).await.unwrap();
+    let mut pid = 0;
+    // SAFETY: the pipe handle and output pointer remain valid for the call.
+    assert_ne!(
+        unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) },
+        0
+    );
+    let peer = ChannelClient::connect(
+        pipe,
+        ClientHello {
+            generations: SUPPORTED_GENERATIONS,
+            client_class: ClientClass::Desktop,
+            build: "windows-on-demand-fixture".into(),
+        },
+    )
+    .await
+    .unwrap();
+    control.verify(&peer).await.unwrap();
+    assert_eq!(peer.hello().instance_id, expected.hello().instance_id);
+    drop(peer);
+    pid
+}
+
+/// Retain a native process handle for the exact private, authenticated test
+/// server. The scope/name alone never authorize termination: first verify R2
+/// identity and the actual pinned image, then retain the non-reused handle.
+/// On test failure only this disposable process is cleaned up.
+struct FixtureProcess {
+    pid: u32,
+    handle: OwnedHandle,
+}
+
+impl FixtureProcess {
+    async fn observe(
+        installation: &Installation,
+        control: &LocalControl,
+        expected: &ChannelClient,
+    ) -> Self {
+        let pid = verified_server_pid(installation, control, expected).await;
+        // SAFETY: a process object opened by PID is an owned handle; the
+        // following image check ensures that our test targets its own binary.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                0,
+                pid,
+            )
+        };
+        assert!(!raw.is_null(), "cannot observe fixture process {pid}");
+        // SAFETY: OpenProcess returned a valid owned handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut image = vec![0u16; 32768];
+        let mut len = image.len() as u32;
+        // SAFETY: image is a writable buffer of len UTF-16 code units.
+        assert_ne!(
+            unsafe {
+                QueryFullProcessImageNameW(handle.as_raw_handle(), 0, image.as_mut_ptr(), &mut len)
+            },
+            0
+        );
+        let path = PathBuf::from(OsString::from_wide(&image[..len as usize]));
+        assert_eq!(path.canonicalize().unwrap(), server_binary());
+        println!(
+            "fixture server PID={pid} INSTANCE={}",
+            expected.hello().instance_id
+        );
+        Self { pid, handle }
+    }
+
+    fn alive(&self) -> bool {
+        // SAFETY: wait on a live, owned process handle without blocking.
+        match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
+            WAIT_TIMEOUT => true,
+            WAIT_OBJECT_0 => false,
+            other => panic!("cannot inspect fixture process {}: {other}", self.pid),
+        }
+    }
+
+    fn crash(&self) {
+        assert!(self.alive());
+        // SAFETY: the retained handle identifies only the authenticated,
+        // exact image of the isolated test server; no PID lookup or reuse.
+        assert_ne!(
+            unsafe { TerminateProcess(self.handle.as_raw_handle(), 101) },
+            0
+        );
+    }
+
+    async fn exited(&self, expected: u32) {
+        timeout(Duration::from_secs(20), async {
+            while self.alive() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("fixture process actually exits");
+        let mut code = 0;
+        // SAFETY: the handle remains open after exit and the pointer valid.
+        assert_ne!(
+            unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) },
+            0
+        );
+        assert_eq!(code, expected);
+    }
+}
+
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        // Failure cleanup must not leave the detached fixture process. This
+        // is the verified handle above; ordinary teardown tests use R2 Stop.
+        // SAFETY: the handle is retained until the end of this destructor.
+        unsafe {
+            if WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_TIMEOUT {
+                TerminateProcess(self.handle.as_raw_handle(), 101);
+                WaitForSingleObject(self.handle.as_raw_handle(), 5000);
+            }
+        }
+    }
+}
+
+fn project_scope(project: &ProjectAddress) -> RequestAddress {
+    RequestAddress::Project {
+        project: project.clone(),
+    }
+}
+
+async fn spawn_terminal(client: &ChannelClient, address: &ProjectAddress) -> String {
+    let terminal = client
+        .call_keyed(
+            space(address),
+            "terminal_spawn",
+            object(json!({"cols":80,"rows":24})),
+            client.operation_key(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal["instanceId"], json!(client.hello().instance_id));
+    assert_eq!(terminal["projectAddress"], json!(address));
+    assert_eq!(terminal["live"], true);
+    terminal["ptyId"].as_str().unwrap().to_owned()
+}
+
+async fn terminal_grant(
+    client: &ChannelClient,
+    address: &ProjectAddress,
+    pty: &str,
+    view: &mut PositionedStream<'_>,
+) -> Value {
+    let snapshot = timeout(Duration::from_secs(12), view.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let PositionedItem::Snapshot { value, .. } = snapshot else {
+        panic!("terminal attachment did not start with a snapshot");
+    };
+    assert_eq!(value["live"], true);
+    if !value["writer"]["grant"].is_null() {
+        return value["writer"]["grant"].clone();
+    }
+    client
+        .call(
+            project_scope(address),
+            "terminal_takeover",
+            object(json!({
+                "ptyId":pty,"attachment":value["attachmentId"]
+            })),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(12), async {
+        loop {
+            match view.next().await.unwrap().unwrap() {
+                PositionedItem::Delta { value, .. } | PositionedItem::Snapshot { value, .. }
+                    if !value["writer"]["grant"].is_null() =>
+                {
+                    return value["writer"]["grant"].clone();
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("returned terminal attachment owns a writer grant")
+}
+
+async fn terminal_write(
+    client: &ChannelClient,
+    address: &ProjectAddress,
+    pty: &str,
+    grant: &Value,
+    command: &str,
+) {
+    client
+        .call(
+            project_scope(address),
+            "terminal_write",
+            object(json!({
+                "ptyId":pty,"grant":grant,"data":command
+            })),
+        )
+        .await
+        .unwrap();
+}
+
+async fn shell_marker(path: &Path, expected: &str) {
+    // cmd.exe and PowerShell use different default encodings. The actual
+    // shell writes a disposable project file, not just a PTY echo.
+    let wide = expected
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(bytes) = fs::read(path)
+                && (bytes
+                    .windows(expected.len())
+                    .any(|part| part == expected.as_bytes())
+                    || bytes.windows(wide.len()).any(|part| part == wide))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the server-owned native shell executed its fixture command");
+}
+
+async fn wait_client_exit(child: &mut Child) {
+    assert!(
+        timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+async fn start_fixture_client(
+    installation: &Installation,
+    control: &LocalControl,
+    dir: &Path,
+    tag: &str,
+) -> (FixtureProcess, ChannelClient) {
+    let receipt = dir.join(format!("{tag}-ready"));
+    let release = dir.join(format!("{tag}-release"));
+    let mut child = spawn_on_demand_client(installation, &receipt, &release);
+    let observed = client_receipt(&mut child, &receipt).await;
+    let channel = control.join_only().await.unwrap().unwrap();
+    assert_eq!(observed["instanceId"], json!(channel.hello().instance_id));
+    let process = FixtureProcess::observe(installation, control, &channel).await;
+    fs::write(release, b"leave").unwrap();
+    wait_client_exit(&mut child).await;
+    (process, channel)
+}
+
+/// Run in an ordinary interactive account for the actual Desktop-equivalent
+/// proof. Session 0 is a useful additional regression but not that proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
+    timeout(Duration::from_secs(150), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("active");
+        make_project(&project, "On-demand fixture");
+        registry::add(installation.config(), "active", project.to_str().unwrap()).unwrap();
+        let control = LocalControl::new(installation.config(), "windows-on-demand-fixture");
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(control.status().await.unwrap().is_none());
+        assert!(control.stop(None).await.unwrap().is_none());
+        assert!(!installation.config().join(".rt").exists());
+        assert!(!installation.config().join("runtime-identity.json").exists());
+        assert!(!project.join(".svode/index.db").exists());
+
+        let release = fixture.path().join("both-release");
+        let receipt_a = fixture.path().join("a-ready");
+        let receipt_b = fixture.path().join("b-ready");
+        let mut a = spawn_on_demand_client(&installation, &receipt_a, &release);
+        let mut b = spawn_on_demand_client(&installation, &receipt_b, &release);
+        let a_report = client_receipt(&mut a, &receipt_a).await;
+        let b_report = client_receipt(&mut b, &receipt_b).await;
+        assert_eq!(a_report["instanceId"], b_report["instanceId"]);
+        let channel = control.join_only().await.unwrap().unwrap();
+        assert_eq!(a_report["instanceId"], json!(channel.hello().instance_id));
+        let first_instance = channel.hello().instance_id;
+        let machine = channel.hello().machine.id;
+        let server = FixtureProcess::observe(&installation, &control, &channel).await;
+        assert!(!project.join(".svode/index.db").exists());
+        let address = open(&channel, &project).await.unwrap();
+        assert_eq!(
+            page(&channel, &address).await.unwrap()["body"],
+            "On-demand fixture"
+        );
+        let empty = status(&channel).await.unwrap();
+        assert!(empty.work.is_empty());
+        let pty = spawn_terminal(&channel, &address).await;
+        let mut view = channel
+            .follow(
+                project_scope(&address),
+                Capability::Terminals,
+                pty.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let grant = terminal_grant(&channel, &address, &pty, &mut view).await;
+        terminal_write(
+            &channel,
+            &address,
+            &pty,
+            &grant,
+            "echo BEFORE_DETACH > before-detach.txt\r",
+        )
+        .await;
+        shell_marker(&project.join("before-detach.txt"), "BEFORE_DETACH").await;
+        let work = status(&channel).await.unwrap().work;
+        assert_eq!(work.len(), 1);
+        assert!(
+            matches!(&work[0].work, Work::Operation { operation, .. } if operation == "terminal")
+        );
+
+        // Every client connection and both independent launcher processes
+        // go away; only the accepted PTY work survives the idle interval.
+        drop(view);
+        drop(channel);
+        fs::write(&release, b"leave").unwrap();
+        wait_client_exit(&mut a).await;
+        wait_client_exit(&mut b).await;
+        sleep(Duration::from_millis(4500)).await;
+        assert!(
+            server.alive(),
+            "on-demand process must outlive its launching clients"
+        );
+        let returned = control.join_only().await.unwrap().unwrap();
+        assert_eq!(returned.hello().instance_id, first_instance);
+        assert_eq!(status(&returned).await.unwrap().work, work);
+        assert_eq!(
+            verified_server_pid(&installation, &control, &returned).await,
+            server.pid
+        );
+
+        let listed = returned
+            .call(project_scope(&address), "terminal_list", Map::new())
+            .await
+            .unwrap();
+        assert_eq!(listed[0]["ptyId"], pty);
+        assert_eq!(listed[0]["live"], true);
+        let mut view = returned
+            .follow(
+                project_scope(&address),
+                Capability::Terminals,
+                pty.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let grant = terminal_grant(&returned, &address, &pty, &mut view).await;
+        terminal_write(
+            &returned,
+            &address,
+            &pty,
+            &grant,
+            "echo AFTER_DETACH > after-detach.txt\r",
+        )
+        .await;
+        shell_marker(&project.join("after-detach.txt"), "AFTER_DETACH").await;
+        let refused = request_stop(&returned, Some(empty.confirmation))
+            .await
+            .unwrap();
+        let StopOutcome::NeedsConfirmation { status: still_live } = refused else {
+            panic!("stale confirmation may not stop retained work");
+        };
+        assert_eq!(still_live.work, work);
+        terminal_write(&returned, &address, &pty, &grant, "exit\r").await;
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if status(&returned).await.unwrap().work.is_empty() {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("actual shell exit settles work");
+        drop(view);
+        drop(returned);
+        server.exited(0).await;
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(control.status().await.unwrap().is_none());
+        assert!(control.stop(None).await.unwrap().is_none());
+        println!("fixture idle exit PASS, no passive restart");
+
+        // Explicit retry creates a new instance, with the same installation
+        // identity and a new exact confirmation for accepted live work.
+        let (second_process, second) =
+            start_fixture_client(&installation, &control, fixture.path(), "second").await;
+        assert_ne!(second.hello().instance_id, first_instance);
+        assert_eq!(second.hello().machine.id, machine);
+        assert!(status(&second).await.unwrap().work.is_empty());
+        assert_eq!(open(&second, &project).await.unwrap(), address);
+        let _pty = spawn_terminal(&second, &address).await;
+        let StopOutcome::NeedsConfirmation {
+            status: stop_status,
+        } = request_stop(&second, None).await.unwrap()
+        else {
+            panic!("Stop must enumerate live work");
+        };
+        assert_eq!(stop_status.work.len(), 1);
+        assert!(matches!(
+            request_stop(&second, Some(still_live.confirmation))
+                .await
+                .unwrap(),
+            StopOutcome::NeedsConfirmation { .. }
+        ));
+        assert!(matches!(
+            request_stop(&second, Some(stop_status.confirmation))
+                .await
+                .unwrap(),
+            StopOutcome::Stopping
+        ));
+        drop(second);
+        second_process.exited(0).await;
+        assert!(control.join_only().await.unwrap().is_none());
+        println!("fixture exact Stop PASS");
+
+        let (crashed_process, crashed) =
+            start_fixture_client(&installation, &control, fixture.path(), "crash").await;
+        let crashed_instance = crashed.hello().instance_id;
+        crashed_process.crash();
+        crashed_process.exited(101).await;
+        assert!(status(&crashed).await.is_err());
+        drop(crashed);
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(control.status().await.unwrap().is_none());
+        assert!(control.stop(None).await.unwrap().is_none());
+        let (restarted_process, restarted) =
+            start_fixture_client(&installation, &control, fixture.path(), "restart").await;
+        assert_ne!(restarted.hello().instance_id, crashed_instance);
+        assert_eq!(restarted.hello().machine.id, machine);
+        assert!(status(&restarted).await.unwrap().work.is_empty());
+        assert_eq!(open(&restarted, &project).await.unwrap(), address);
+        assert_eq!(
+            page(&restarted, &address).await.unwrap()["body"],
+            "On-demand fixture"
+        );
+        assert!(matches!(
+            request_stop(&restarted, None).await.unwrap(),
+            StopOutcome::Stopping
+        ));
+        drop(restarted);
+        restarted_process.exited(0).await;
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(!installation.config().join(".rt/service.json").exists());
+        println!("fixture crash + explicit restart PASS; no service registration");
+    })
+    .await
+    .expect("bounded real on-demand Windows fixture");
 }
