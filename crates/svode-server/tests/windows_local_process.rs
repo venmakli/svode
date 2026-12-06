@@ -1487,6 +1487,12 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         drop(second);
         second_process.exited(0).await;
         wait_service_ready(&installation).await;
+        let contender = timeout(Duration::from_secs(5), installation.command().output())
+            .await
+            .expect("bounded direct fixture refusal")
+            .unwrap();
+        assert!(!contender.status.success());
+        assert!(control.join_only().await.unwrap().is_none());
         let lock = local::lock_startup(installation.config()).await.unwrap();
         assert!(
             !local::server_lease_held(installation.config())

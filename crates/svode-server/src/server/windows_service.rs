@@ -211,6 +211,13 @@ async fn service_control(
                 return Err("Use the existing isolated fixture selection".into());
             }
             install.initialize(slot)?;
+            // Initialization can take time copying the immutable image. A
+            // direct fixture contender may have elected itself in that
+            // interval; fail closed instead of claiming it is permanent.
+            if let Err(error) = ensure_no_owner(config).await {
+                install.set_enabled(false)?;
+                return Err(error);
+            }
             let manager = Manager::new(identifier, &install)?;
             if let Err(error) = manager.invoke("register").await {
                 install.set_enabled(false)?;

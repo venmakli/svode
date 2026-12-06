@@ -300,6 +300,15 @@ async fn run_placement(
     let runtime = Arc::new(RuntimeHost::open(config)?);
     match local_start(runtime.clone(), replacing).await? {
         LocalStart::Serve(listener) => {
+            // A direct fixture contender may have read the policy before the
+            // permanent manager was enabled. Recheck after election, before
+            // admitting work. Registration also rechecks this same lease.
+            #[cfg(windows)]
+            if !permanent && !windows_service::on_demand_allowed(config)? {
+                return Err(
+                    "Use the registered fixture service; no second placement may start".into(),
+                );
+            }
             serve(
                 listener,
                 runtime,
