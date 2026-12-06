@@ -25,7 +25,7 @@ use super::{
 use crate::runtime::copy_address::{related_key, space_key, un_related_key};
 
 pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
-const OUTCOME_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const OUTCOME_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl RemoteProject {
     /// Deletion is host registry management and must not open the project

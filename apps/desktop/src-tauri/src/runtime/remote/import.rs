@@ -214,6 +214,22 @@ impl RemoteRoutes {
         operation_id: Option<uuid::Uuid>,
     ) -> Result<Value, RuntimeError> {
         use tauri::Manager;
+        if !crate::runtime::copy_address::is_remote_key(project_path) && self.is_client_only() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                if let Some(route) = self
+                    .window(window)
+                    .filter(|route| route.is_prepared_local() && route.root_key() == project_path)
+                {
+                    return route.check_attachment_import(key, operation_id).await;
+                }
+                return self
+                    .check_detached_local_import(project_path, key, operation_id)
+                    .await;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            return Err(RuntimeError::OperationOutcomeUnknown);
+        }
         if !crate::runtime::copy_address::is_remote_key(project_path) {
             let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
             let host = embedded.get().await?;

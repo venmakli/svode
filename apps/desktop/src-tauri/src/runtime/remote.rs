@@ -1506,6 +1506,21 @@ impl RemoteProject {
     /// The wire carries the same exact copy/Space path without that marker;
     /// the host checks the actual directory before producing its file URI.
     fn relative_prompt_file(&self, path: &str) -> Result<String, RuntimeError> {
+        // A prepared local chat's existing device links refer to files or
+        // directories on the same OS machine, not uploaded project files.
+        // Preserve their exact path; only the accepting host may read it.
+        if self.is_prepared_local() {
+            let native = Path::new(path);
+            if !native.is_absolute()
+                || svode_core::system_path::is_network_path(path)
+                || native
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(RuntimeError::AddressDenied);
+            }
+            return Ok(path.to_owned());
+        }
         let folder = path.ends_with(['/', '\\']);
         let relative = self.relative_wire(path.trim_end_matches(['/', '\\']))?;
         Ok(if folder {

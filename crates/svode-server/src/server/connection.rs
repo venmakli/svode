@@ -798,6 +798,25 @@ impl AgentHost for ClientPlacement {
             .map(|part| match part {
                 PromptPart::File { path, name } => {
                     let value = path.to_str().ok_or_else(outside_project)?;
+                    // Existing local file/folder links are a same-machine
+                    // intent, not a managed import or device upload. The
+                    // accepting OS-local authority (never the client class)
+                    // permits these exact paths. Keep SSH owner-device links
+                    // confined to the selected project's portable paths.
+                    if self.authority.is_local() && path.is_absolute() {
+                        if svode_core::system_path::is_network_path(value)
+                            || path
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir)
+                        {
+                            return Err(
+                                AgentRuntimeError::FileUnavailable { path: value.into() }.into()
+                            );
+                        }
+                        let part = PromptPart::File { path, name };
+                        svode_agents::prompt::check(std::slice::from_ref(&part))?;
+                        return Ok(part);
+                    }
                     let folder = value.ends_with(['/', '\\']);
                     let relative = value.trim_end_matches(['/', '\\']);
                     let path = if relative == "." {

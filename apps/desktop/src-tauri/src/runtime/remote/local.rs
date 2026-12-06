@@ -5,6 +5,7 @@ mod catalogue;
 mod device_agents;
 mod git;
 pub(super) mod home;
+mod import;
 mod provisioning;
 pub(crate) mod sign_in;
 mod variables;

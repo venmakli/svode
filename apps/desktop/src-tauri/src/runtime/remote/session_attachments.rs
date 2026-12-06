@@ -179,6 +179,12 @@ impl DeviceChatRequest {
                 expected_participant,
             } => {
                 if let Some(id) = lease {
+                    // The linked-source lease currently belongs to the
+                    // compatibility association owner. Its Client Only
+                    // migration is 7.4d.1; never instantiate it as fallback.
+                    if routes.is_client_only() {
+                        return Err(RuntimeError::OperationOutcomeUnknown);
+                    }
                     let host = app
                         .state::<crate::runtime::identity::EmbeddedHost>()
                         .get()
@@ -201,16 +207,30 @@ impl DeviceChatRequest {
                 if let Some(route) = route.filter(|route| route.root_key() == project_path) {
                     return route.check_chat_send(attempt).await;
                 }
-                // The exact saved copy is read-only recovery, never a new send.
+                // A detached local path isn't stable original project
+                // evidence: Check may establish a negative attempt fence.
+                // Keep that outcome unknown instead of binding another copy.
+                if !crate::runtime::copy_address::is_remote_key(&project_path) {
+                    return Err(RuntimeError::OperationOutcomeUnknown);
+                }
+                // The exact saved remote copy is read-only recovery, never
+                // a new send or startup. No embedded host is needed for the
+                // prepared client's already-known passive copy connector.
                 app.state::<crate::ssh::catalog::MachineCatalog>()
                     .saved_project(&project_path)
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
-                let host = app
-                    .state::<crate::runtime::identity::EmbeddedHost>()
-                    .get()
-                    .await?
-                    .clone();
-                let route = super::linked_sessions::saved_remote_route(app, &host, &project_path)?;
+                let route = if routes.is_client_only() {
+                    routes
+                        .passive_project_copy(&project_path)
+                        .map_err(|_| RuntimeError::OperationOutcomeUnknown)?
+                } else {
+                    let host = app
+                        .state::<crate::runtime::identity::EmbeddedHost>()
+                        .get()
+                        .await?
+                        .clone();
+                    super::linked_sessions::saved_remote_route(app, &host, &project_path)?
+                };
                 let result = route.check_chat_send(attempt).await;
                 route.close();
                 result
@@ -227,34 +247,35 @@ impl DeviceChatRequest {
                         .epoch(label)
                         == epoch
                 };
-                let host = app
-                    .state::<crate::runtime::identity::EmbeddedHost>()
-                    .get()
-                    .await?
-                    .clone();
-                let route = if let Some(id) = lease {
+                let linked_host = if lease.is_some() {
+                    if routes.is_client_only() {
+                        return Err(RuntimeError::RuntimeUnavailable);
+                    }
+                    Some(
+                        app.state::<crate::runtime::identity::EmbeddedHost>()
+                            .get()
+                            .await?
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                let route = if let (Some(id), Some(host)) = (lease, linked_host.as_ref()) {
                     routes
                         .linked
-                        .admitted_remote(
-                            app,
-                            &host,
-                            window,
-                            id,
-                            &project_path,
-                            expected_participant,
-                        )
+                        .admitted_remote(app, host, window, id, &project_path, expected_participant)
                         .await?
                 } else {
                     route
                         .filter(|route| {
-                            route.is_external()
+                            route.uses_connection_recovery()
                                 && route.root_key() == project_path
                                 && route.copy_session() == copy_session
                                 && current()
                         })
                         .ok_or(RuntimeError::AddressDenied)?
                 };
-                if !route.is_external() || !current() {
+                if !route.uses_connection_recovery() || !current() {
                     return Err(RuntimeError::AddressDenied);
                 }
                 let guard = DeviceAttemptGuard::begin_chat(app, label, &project_path, attempt)?;
@@ -262,11 +283,12 @@ impl DeviceChatRequest {
                     .send_chat_attachments(attempt, intent, stream.as_ref(), &|| {
                         guard.cancelled()
                             || !current()
-                            || match lease {
-                                Some(id) => {
-                                    !routes.linked.remote_current(app, &host, window, id, &route)
+                            || match (lease, linked_host.as_ref()) {
+                                (Some(id), Some(host)) => {
+                                    !routes.linked.remote_current(app, host, window, id, &route)
                                 }
-                                None => !routes.current(window, &route),
+                                (None, None) => !routes.current(window, &route),
+                                _ => true,
                             }
                     })
                     .await
@@ -291,7 +313,11 @@ impl RemoteProject {
             .capabilities
             .contains(&Capability::SessionAttachments)
         {
-            return Err(RuntimeError::RemoteCapabilityUnavailable { update_host: true });
+            return Err(if self.is_external() {
+                RuntimeError::RemoteCapabilityUnavailable { update_host: true }
+            } else {
+                RuntimeError::CapabilityUnavailable
+            });
         }
         self.require_client(&*self.state.lock().await, &client)?;
         let target = match intent.target {

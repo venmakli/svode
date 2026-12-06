@@ -154,8 +154,13 @@ impl DeviceImportAttempts {
     }
 }
 pub(crate) fn release_consumer(app: &AppHandle, consumer: &str) {
-    app.state::<svode_runtime::attachment_import::AttachmentImports>()
-        .release_consumer(consumer);
+    if !app
+        .state::<crate::runtime::remote::RemoteRoutes>()
+        .is_client_only()
+    {
+        app.state::<svode_runtime::attachment_import::AttachmentImports>()
+            .release_consumer(consumer);
+    }
     app.state::<DeviceImportAttempts>()
         .release_consumer(consumer);
 }
@@ -219,6 +224,29 @@ impl Drop for NativeStageGuard {
     }
 }
 
+/// Resolve the captured copy before reading device bytes. None is only the
+/// existing compatibility writer, never a missing prepared client route.
+pub(crate) fn admit_import_route(
+    routes: &crate::runtime::remote::RemoteRoutes,
+    window: &str,
+    project: &str,
+    copy_session: Option<u64>,
+) -> Result<Option<std::sync::Arc<crate::runtime::remote::RemoteProject>>, RuntimeError> {
+    if let Some(route) = routes.window(window) {
+        if route.root_key() != project || route.copy_session() != copy_session {
+            return Err(RuntimeError::AddressDenied);
+        }
+        return Ok(Some(route));
+    }
+    if routes.is_client_only() {
+        return Err(RuntimeError::RuntimeUnavailable);
+    }
+    if copy_session.is_some() || crate::runtime::copy_address::is_remote_key(project) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    Ok(None)
+}
+
 impl ManagedImportRequest {
     pub(crate) async fn handle(
         self,
@@ -230,7 +258,6 @@ impl ManagedImportRequest {
     ) -> Result<Value, RuntimeError> {
         use crate::runtime::{LocalRuntime, identity::EmbeddedHost, remote::RemoteRoutes};
         let routes = app.state::<RemoteRoutes>();
-        let route = routes.window(window);
         let source_current = || {
             app.state::<svode_runtime::content_source::ContentSourceState>()
                 .epoch(label)
@@ -258,6 +285,8 @@ impl ManagedImportRequest {
                 if !source_current() {
                     return Err(RuntimeError::AddressDenied);
                 }
+                let route =
+                    admit_import_route(&routes, window, &params.project_path, copy_session)?;
                 let attempt = DeviceAttemptGuard {
                     app: app.clone(),
                     consumer: label.into(),
@@ -270,11 +299,6 @@ impl ManagedImportRequest {
                     )?,
                 };
                 if let Some(route) = route {
-                    if route.root_key() != params.project_path
-                        || route.copy_session() != copy_session
-                    {
-                        return Err(RuntimeError::AddressDenied);
-                    }
                     let source = DeviceImportSource::open(&params.source_path)?;
                     // Preserve the original accepted result/key even if the
                     // renderer retired this route during publication.
@@ -285,14 +309,13 @@ impl ManagedImportRequest {
                             params.file_name,
                             source,
                             params.operation_id,
-                            &|| !source_current() || attempt.cancelled(),
+                            &|| {
+                                !source_current()
+                                    || attempt.cancelled()
+                                    || !routes.current(window, &route)
+                            },
                         )
                         .await;
-                }
-                if copy_session.is_some()
-                    || crate::runtime::copy_address::is_remote_key(&params.project_path)
-                {
-                    return Err(RuntimeError::AddressDenied);
                 }
                 let host = app.state::<EmbeddedHost>().get().await?.clone();
                 let local = LocalRuntime::for_import(app, &host, label, window, epoch);
