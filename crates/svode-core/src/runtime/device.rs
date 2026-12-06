@@ -11,15 +11,53 @@ pub const PRODUCT_IDENTIFIER: &str = "app.svode.desktop";
 /// run under another identifier. It selects settings, never a target.
 pub const PRODUCT_IDENTIFIER_ENV: &str = "SVODE_PRODUCT_IDENTIFIER";
 
+/// Prepared Windows manager fixtures isolate roaming AppData as well as
+/// HOME, so the serving package must keep the directory of its own verified
+/// fixture installation. This is a process-local path binding, not an
+/// installed-source selector. Remove/replace it at the actual installed
+/// selection gate; ordinary Desktop and non-fixture launches never bind it.
+#[cfg(windows)]
+static WINDOWS_FIXTURE_DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Only the verified fixture server entry point calls this before starting
+/// the executor. There is no environment/path override for ordinary use.
+#[cfg(windows)]
+pub fn bind_windows_fixture_directory(directory: PathBuf) -> Result<(), &'static str> {
+    let identifier = std::env::var(PRODUCT_IDENTIFIER_ENV)
+        .map_err(|_| "The isolated fixture identifier is required")?;
+    if !identifier.starts_with("svode-fixture-")
+        || !valid_identifier(&identifier)
+        || !directory.is_absolute()
+        || directory.file_name().and_then(|name| name.to_str()) != Some(identifier.as_str())
+        || directory.canonicalize().ok().as_ref() != Some(&directory)
+    {
+        return Err("The verified Windows fixture directory is required");
+    }
+    WINDOWS_FIXTURE_DIRECTORY
+        .set(directory)
+        .map_err(|_| "The Windows fixture directory is already bound")
+}
+
 /// Device-local config directory of the install: the OS config directory
 /// joined with the product identifier, as the desktop app resolves it.
 /// `None` when the OS has no config directory for the user.
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(directory) = WINDOWS_FIXTURE_DIRECTORY.get() {
+        return Some(directory.clone());
+    }
     installation_dir(dirs::config_dir()?)
 }
 
 /// Device-local data for the agents of this installation.
 pub fn data_dir() -> Option<PathBuf> {
+    // Both Windows directories use the same Roaming AppData base. A bound
+    // fixture keeps that installation identity while its child environment
+    // uses a separate, empty AppData for external native agent discovery.
+    #[cfg(windows)]
+    if let Some(directory) = WINDOWS_FIXTURE_DIRECTORY.get() {
+        return Some(directory.clone());
+    }
     installation_dir(dirs::data_dir()?)
 }
 

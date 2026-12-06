@@ -353,6 +353,37 @@ impl FixtureInstall {
         Ok(true)
     }
 
+    /// A prepared fixture's isolated child cannot resolve the runner's
+    /// Roaming AppData from its deliberately private environment. Recover
+    /// the directory only from the exact selected package image, not a path
+    /// supplied by the caller. Enrollment rechecks it under the host lock.
+    pub fn configuration_for_active_binary(
+        executable: &Path,
+        identifier: &str,
+    ) -> Result<PathBuf, InstallError> {
+        let binary = executable
+            .canonicalize()
+            .map_err(|error| InstallError::io(executable, error))?;
+        let private = binary
+            .ancestors()
+            .nth(3)
+            .ok_or_else(|| invalid("Not a fixture package image"))?;
+        let config = private
+            .parent()
+            .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(identifier))
+            .ok_or_else(|| invalid("The fixture package belongs to another installation"))?;
+        let install = Self::at(private)?;
+        let active = install.active_binary()?;
+        if active
+            .canonicalize()
+            .map_err(|error| InstallError::io(&active, error))?
+            != binary
+        {
+            return Err(invalid("Not the selected fixture package image"));
+        }
+        Ok(config.to_owned())
+    }
+
     pub fn active_binary(&self) -> Result<PathBuf, InstallError> {
         self.binary(&self.read()?.active)
     }
@@ -468,6 +499,29 @@ mod tests {
                 pending: Some(pending.clone()),
             })
             .unwrap();
+        let identifier = parent.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            FixtureInstall::configuration_for_active_binary(
+                &install.active_binary().unwrap(),
+                identifier,
+            )
+            .unwrap(),
+            parent.path().canonicalize().unwrap()
+        );
+        assert!(
+            FixtureInstall::configuration_for_active_binary(
+                &install.active_binary().unwrap(),
+                "svode-fixture-another",
+            )
+            .is_err()
+        );
+        assert!(
+            FixtureInstall::configuration_for_active_binary(
+                &install.binary("v2").unwrap(),
+                identifier,
+            )
+            .is_err()
+        );
         assert_eq!(
             install
                 .reserve(|_| panic!("live work has no confirmation"), || true)

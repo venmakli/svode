@@ -71,6 +71,13 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Re
     // selected here, before any runtime or worker thread is created.
     // SAFETY: this is the single-threaded fixture entry point before creating the executor.
     unsafe { std::env::set_var(device::PRODUCT_IDENTIFIER_ENV, &identifier) };
+    if command == SERVE {
+        let config = FixtureInstall::configuration_for_active_binary(
+            &std::env::current_exe()?,
+            &identifier,
+        )?;
+        device::bind_windows_fixture_directory(config)?;
+    }
     let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
     let executor = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
