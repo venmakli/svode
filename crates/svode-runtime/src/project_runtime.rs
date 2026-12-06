@@ -498,11 +498,26 @@ impl ProjectRuntime {
     pub fn hold_repository(&self, repository: &Path) -> Option<svode_agents::turns::TurnHold> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let claims = self.claims.lock().unwrap();
+            // Git's work owner canonicalizes the repository, while registry
+            // paths may use symlink aliases. Match the physical tree as well
+            // as the original lexical path, without resolving under the mutex.
+            let claims = self.claims.lock().unwrap().clone();
+            if claims.is_empty() {
+                return None;
+            }
+            let canonical_repository = repository.canonicalize().ok();
+            let overlaps =
+                |left: &Path, right: &Path| left.starts_with(right) || right.starts_with(left);
             let holds: Vec<_> = claims
-                .iter()
-                .filter(|(root, _)| root.starts_with(repository) || repository.starts_with(root))
-                .map(|(_, claim)| claim.clone())
+                .into_iter()
+                .filter_map(|(root, claim)| {
+                    let matched = overlaps(&root, repository)
+                        || canonical_repository.as_ref().is_some_and(|repository| {
+                            root.canonicalize()
+                                .is_ok_and(|root| overlaps(&root, repository))
+                        });
+                    matched.then_some(claim)
+                })
                 .collect();
             (!holds.is_empty()).then(|| Arc::new(holds) as svode_agents::turns::TurnHold)
         }

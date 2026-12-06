@@ -10,7 +10,6 @@ use std::{
     ptr::null_mut,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
 };
 
 use sha2::{Digest, Sha256};
@@ -40,10 +39,11 @@ use windows_sys::Win32::{
 
 use crate::{Connection, identity::RuntimeHost};
 
-use super::{LocalError, Placement, agent_endpoint};
+use super::{CONNECT_TIMEOUT, LocalError, Placement, RETRY_INTERVAL, agent_endpoint};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+#[path = "windows_owner.rs"]
+mod windows_owner;
+pub(super) use windows_owner::{Folder, StateDir};
 
 struct Token(HANDLE);
 impl Drop for Token {
@@ -604,6 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn interface_peer_authentication_survives_accept_cancellation() {
+        use std::time::Duration;
         use tokio::io::AsyncWriteExt;
         use tokio::time::timeout;
 

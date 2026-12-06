@@ -328,6 +328,8 @@ fn unknown_owner_is_rejected_and_folder_aliases_share_one_claim() {
         observer.project_owner(&project),
         Err(LocalError::UnknownOwner(_))
     ));
+    // A concurrent fork can briefly inherit the description.
+    file.unlock().unwrap();
     drop(file);
 
     let alias = fixture.root.path().join("alias");
@@ -398,6 +400,11 @@ async fn project_service_checks_the_claim_and_holds_it_through_lifecycle() {
         .open_claimed_project(&effects, &project, lease)
         .await;
     assert_eq!(effects.repairs.load(Ordering::Relaxed), 1);
+    let canonical = project.canonicalize().unwrap();
+    let repository_hold = runtime.hold_repository(&canonical).unwrap();
+    let alias = fixture.root.path().join("repository-alias");
+    symlink(&project, &alias).unwrap();
+    let alias_hold = runtime.hold_repository(&alias).unwrap();
     let inspector_host = RuntimeHost::open(fixture.host.config_dir()).unwrap();
     let inspector = LocalOwner::embedded(&inspector_host).unwrap();
     assert!(matches!(
@@ -418,6 +425,12 @@ async fn project_service_checks_the_claim_and_holds_it_through_lifecycle() {
         Err(LocalError::ProjectOwned(_))
     ));
     drop(live_turn);
+    drop(repository_hold);
+    assert!(matches!(
+        inspector.claim_project(&project),
+        Err(LocalError::ProjectOwned(_))
+    ));
+    drop(alias_hold);
     assert!(inspector.claim_project(&project).is_ok());
 }
 

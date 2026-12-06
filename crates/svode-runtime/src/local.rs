@@ -3,9 +3,11 @@
 //! advertised by either placement until the bridge migration.
 
 use std::fmt;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -25,8 +27,8 @@ mod unix;
 use unix as platform;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix::{
-    LocalChannel, LocalListener, LocalOwner, LocalStart, LocalStartup, ProjectLease, connect,
-    lock_startup, server_lease_held, start_or_connect, try_lock_startup,
+    LocalChannel, LocalListener, LocalStart, LocalStartup, connect, lock_startup,
+    server_lease_held, start_or_connect, try_lock_startup,
 };
 
 #[cfg(windows)]
@@ -35,6 +37,20 @@ mod windows;
 use windows as platform;
 #[cfg(windows)]
 pub use windows::{InterfaceListener, LocalChannel, connect};
+
+mod owner;
+pub use owner::{LocalOwner, ProjectLease};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+fn try_exclusive(file: &File) -> Result<bool, LocalError> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

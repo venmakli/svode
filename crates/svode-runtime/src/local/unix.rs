@@ -1,9 +1,6 @@
 //! Unix byte channels and installation/project ownership leases.
 
-#[path = "owner.rs"]
-mod owner;
-
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
@@ -19,20 +16,20 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::Connection;
 use crate::identity::RuntimeHost;
 
-use super::{LocalError, OwnerIdentity, Placement, agent_endpoint};
-pub use owner::{LocalOwner, ProjectLease};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+use super::owner::{self, LockedFile};
+use super::{
+    CONNECT_TIMEOUT, LocalError, LocalOwner, Placement, RETRY_INTERVAL, agent_endpoint,
+    try_exclusive,
+};
 
 #[derive(Clone)]
-struct StateDir {
+pub(super) struct StateDir {
     path: PathBuf,
-    uid: u32,
+    pub(super) uid: u32,
 }
 
 impl StateDir {
-    fn open(config: &Path) -> Result<Self, LocalError> {
+    pub(super) fn open(config: &Path) -> Result<Self, LocalError> {
         fs::create_dir_all(config)?;
         let directory = Self::inspect_config(config)?;
         match DirBuilder::new().mode(0o700).create(&directory.path) {
@@ -84,7 +81,7 @@ impl StateDir {
         Ok(path)
     }
 
-    fn lock_file(&self, name: &str, create: bool) -> Result<File, LocalError> {
+    pub(super) fn lock_file(&self, name: &str, create: bool) -> Result<File, LocalError> {
         let path = self.path.join(name);
         // Refuse symlinks and don't block on an unexpected FIFO.
         let file = OpenOptions::new()
@@ -99,6 +96,15 @@ impl StateDir {
             info.is_file() && info.nlink() == 1
         })?;
         Ok(file)
+    }
+
+    pub(super) fn owner_record(
+        &self,
+        file: &File,
+        _name: &str,
+        _create: bool,
+    ) -> Result<File, LocalError> {
+        Ok(file.try_clone()?)
     }
 
     fn verify_socket(&self, path: &Path, info: &Metadata) -> Result<(), LocalError> {
@@ -126,14 +132,6 @@ fn require_peer(stream: &UnixStream, uid: u32) -> Result<(), LocalError> {
     Ok(())
 }
 
-fn try_exclusive(file: &File) -> Result<bool, LocalError> {
-    match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
 /// The result of an explicit attempt to start the installation's separate runtime.
 pub enum LocalStart {
     Serve(Box<LocalListener>),
@@ -157,6 +155,7 @@ pub(super) async fn verify_server_instance(
         let dir = StateDir::existing(&config)?;
         let election = dir.lock_file("d", false)?;
         if try_exclusive(&election)? {
+            LockedFile::new(election).release()?;
             return Ok(false);
         }
         owner::instance_alive(&dir, instance)
@@ -170,7 +169,14 @@ pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
     let config = config_dir.to_owned();
     tokio::task::spawn_blocking(move || {
         match StateDir::existing(&config).and_then(|dir| dir.lock_file("d", false)) {
-            Ok(lease) => Ok(!try_exclusive(&lease)?),
+            Ok(lease) => {
+                if try_exclusive(&lease)? {
+                    LockedFile::new(lease).release()?;
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
             Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
@@ -180,7 +186,7 @@ pub async fn server_lease_held(config_dir: &Path) -> Result<bool, LocalError> {
 
 /// Serializes explicit launch requests and their manager configuration.
 pub struct LocalStartup {
-    _lock: File,
+    _lock: LockedFile,
     dir: PathBuf,
 }
 
@@ -213,7 +219,7 @@ async fn startup_lock(config_dir: &Path, timeout: Duration) -> Result<LocalStart
             std::thread::sleep(RETRY_INTERVAL);
         }
         Ok(LocalStartup {
-            _lock: lock,
+            _lock: LockedFile::new(lock),
             dir: dir.path,
         })
     })
@@ -396,20 +402,12 @@ async fn accept_owner(listener: &UnixListener, uid: u32) -> Result<UnixStream, L
 /// Each dormant Agent endpoint has its own lease; an accepted stream retains
 /// it until its connection drains, exactly as the standalone interface owner
 /// does. The two placements may coexist while serving distinct projects.
-pub(super) struct AgentLease(File);
-
-impl Drop for AgentLease {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-pub(super) type AgentStream = LeasedStream<Arc<AgentLease>>;
+pub(super) type AgentStream = LeasedStream<Arc<LockedFile>>;
 
 pub(super) struct AgentListener {
     listener: UnixListener,
     _socket: SocketFile,
-    lease: Arc<AgentLease>,
+    lease: Arc<LockedFile>,
     uid: u32,
 }
 
@@ -423,7 +421,7 @@ impl AgentListener {
             if !try_exclusive(&lock)? {
                 return Err(LocalError::OwnershipBusy);
             }
-            let lease = Arc::new(AgentLease(lock));
+            let lease = Arc::new(LockedFile::new(lock));
             let (listener, socket) = bind_socket(&dir, name)?;
             Ok::<_, LocalError>((listener, socket, lease, dir.uid))
         })
@@ -468,5 +466,29 @@ mod tests {
             require_peer(&second, uid ^ 1),
             Err(LocalError::WrongPeer)
         ));
+    }
+}
+
+/// The directory identity, independent of its spellings, links and aliases.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Folder {
+    device: u64,
+    inode: u64,
+}
+
+impl Folder {
+    pub(super) fn read(project: &Path) -> Result<Self, LocalError> {
+        let info = fs::metadata(project)?;
+        if !info.is_dir() {
+            return Err(LocalError::UnknownOwner(project.to_path_buf()));
+        }
+        Ok(Self {
+            device: info.dev(),
+            inode: info.ino(),
+        })
+    }
+
+    pub(super) fn lock_name(self) -> String {
+        format!("p-{:x}-{:x}", self.device, self.inode)
     }
 }

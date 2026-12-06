@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -10,9 +10,44 @@ use uuid::Uuid;
 
 use crate::identity::RuntimeHost;
 
-use super::{
-    CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, StateDir, try_exclusive,
-};
+use super::platform::{Folder, StateDir};
+use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, try_exclusive};
+
+/// An acquired OS lock, including temporary inspection/transaction locks.
+/// On Unix a child between fork and exec can inherit the file description.
+/// Explicitly unlock instead of depending on closing the parent descriptor.
+pub(super) struct LockedFile {
+    file: File,
+    locked: bool,
+}
+
+impl LockedFile {
+    pub(super) fn new(file: File) -> Self {
+        Self { file, locked: true }
+    }
+
+    pub(super) fn release(mut self) -> Result<(), std::io::Error> {
+        self.file.unlock()?;
+        self.locked = false;
+        Ok(())
+    }
+}
+
+impl Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = self.file.unlock();
+        }
+    }
+}
 
 /// One instance's exclusive project claims. Multiple consumers in this
 /// instance hold the same lease until the last active consumer leaves.
@@ -20,22 +55,12 @@ use super::{
 pub struct LocalOwner(Arc<Instance>);
 
 struct Instance {
+    // Release ownership before the platform state directory handle.
+    _liveness: LockedFile,
+    _election: Option<LockedFile>,
     dir: StateDir,
     identity: OwnerIdentity,
     projects: Mutex<HashMap<Folder, Weak<Claim>>>,
-    liveness: File,
-    election: Option<File>,
-}
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // A child between fork and exec can still hold the same file
-        // description. Closing the parent descriptor alone would keep it locked.
-        let _ = self.liveness.unlock();
-        if let Some(election) = &self.election {
-            let _ = election.unlock();
-        }
-    }
 }
 
 /// A project remains owned throughout opening, service and live work.
@@ -56,40 +81,10 @@ impl ProjectLease {
 
 struct Claim {
     folder: Folder,
-    file: File,
+    // Fields drop in declaration order: release the project's lock before
+    // releasing its instance evidence.
+    _file: LockedFile,
     _instance: Arc<Instance>,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        // Release the project's lock before dropping its instance evidence.
-        let _ = self.file.unlock();
-    }
-}
-
-/// The physical directory is the project, regardless of registry aliases,
-/// symlink paths, spelling on a case-insensitive filesystem or renames.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct Folder {
-    device: u64,
-    inode: u64,
-}
-
-impl Folder {
-    fn read(project: &Path) -> Result<Self, LocalError> {
-        let info = fs::metadata(project)?;
-        if !info.is_dir() {
-            return Err(LocalError::UnknownOwner(project.to_path_buf()));
-        }
-        Ok(Self {
-            device: info.dev(),
-            inode: info.ino(),
-        })
-    }
-
-    fn lock_name(self) -> String {
-        format!("p-{:x}-{:x}", self.device, self.inode)
-    }
 }
 
 impl LocalOwner {
@@ -106,6 +101,10 @@ impl LocalOwner {
         placement: Placement,
         election: Option<File>,
     ) -> Result<Self, LocalError> {
+        let election = election.map(LockedFile::new);
+        // Publish and inspect instance evidence under the same transaction.
+        // A temporary lock acquired by an observer is not a live owner.
+        let _transaction = ownership_transaction(&dir)?;
         let instance_id = host.identity().instance_id;
         let liveness = dir.lock_file(&instance_file(instance_id), true)?;
         if !try_exclusive(&liveness)? {
@@ -118,8 +117,8 @@ impl LocalOwner {
                 instance_id,
             },
             projects: Mutex::default(),
-            liveness,
-            election,
+            _liveness: LockedFile::new(liveness),
+            _election: election,
         })))
     }
 
@@ -127,6 +126,7 @@ impl LocalOwner {
         self.0.identity
     }
 
+    #[cfg(unix)]
     pub(super) fn uid(&self) -> u32 {
         self.0.dir.uid
     }
@@ -147,23 +147,31 @@ impl LocalOwner {
         }
         projects.retain(|_, claim| claim.strong_count() > 0);
 
-        let _transaction = self.ownership_transaction()?;
-        let mut file = self.0.dir.lock_file(&key.lock_name(), true)?;
+        let _transaction = ownership_transaction(&self.0.dir)?;
+        let name = key.lock_name();
+        let file = self.0.dir.lock_file(&name, true)?;
         if !try_exclusive(&file)? {
-            return Err(LocalError::ProjectOwned(self.read_owner(&file, project)?));
+            let owner = self.read_owner(&file, &name, project)?;
+            if Folder::read(project)? != key {
+                return Err(LocalError::UnknownOwner(project.to_path_buf()));
+            }
+            return Err(LocalError::ProjectOwned(owner));
         }
+        let file = LockedFile::new(file);
         // Validate the folder again before publishing a claim reached by a
-        // mutable path. The lock belongs to the original directory inode.
+        // mutable path. The lock belongs to the original physical directory.
         if Folder::read(project)? != key {
             return Err(LocalError::UnknownOwner(project.to_path_buf()));
         }
-        file.seek(SeekFrom::Start(0))?;
-        file.set_len(0)?;
+        let mut record = self.0.dir.owner_record(&file, &name, true)?;
+        record.seek(SeekFrom::Start(0))?;
+        record.set_len(0)?;
         let evidence = serde_json::to_vec(&self.0.identity).map_err(std::io::Error::other)?;
-        file.write_all(&evidence)?;
+        record.write_all(&evidence)?;
+        drop(record);
         let claim = Arc::new(Claim {
             folder: key,
-            file,
+            _file: file,
             _instance: self.0.clone(),
         });
         projects.insert(key, Arc::downgrade(&claim));
@@ -174,52 +182,87 @@ impl LocalOwner {
     /// observation time. The caller still claims before starting work.
     pub fn project_owner(&self, project: &Path) -> Result<Option<OwnerIdentity>, LocalError> {
         let key = Folder::read(project)?;
-        let _transaction = self.ownership_transaction()?;
-        let file = self.0.dir.lock_file(&key.lock_name(), true)?;
-        if try_exclusive(&file)? {
-            return Ok(None);
+        let _transaction = ownership_transaction(&self.0.dir)?;
+        let name = key.lock_name();
+        let file = self.0.dir.lock_file(&name, true)?;
+        let (temporary, evidence) = if try_exclusive(&file)? {
+            (Some(LockedFile::new(file)), None)
+        } else {
+            (None, Some(self.read_owner(&file, &name, project)?))
+        };
+        if Folder::read(project)? != key {
+            return Err(LocalError::UnknownOwner(project.to_path_buf()));
         }
-        self.read_owner(&file, project).map(Some)
+        if let Some(temporary) = temporary {
+            temporary.release()?;
+        }
+        Ok(evidence)
     }
 
-    fn read_owner(&self, file: &File, project: &Path) -> Result<OwnerIdentity, LocalError> {
+    fn read_owner(
+        &self,
+        file: &File,
+        name: &str,
+        project: &Path,
+    ) -> Result<OwnerIdentity, LocalError> {
         let unknown = || LocalError::UnknownOwner(project.to_path_buf());
+        let mut record = self
+            .0
+            .dir
+            .owner_record(file, name, false)
+            .map_err(|_| unknown())?;
+        record.seek(SeekFrom::Start(0)).map_err(|_| unknown())?;
         let mut evidence = Vec::new();
         const EVIDENCE_LIMIT: usize = 1024;
-        file.take((EVIDENCE_LIMIT + 1) as u64)
+        record
+            .take((EVIDENCE_LIMIT + 1) as u64)
             .read_to_end(&mut evidence)
             .map_err(|_| unknown())?;
         if evidence.len() > EVIDENCE_LIMIT {
             return Err(unknown());
         }
         let owner: OwnerIdentity = serde_json::from_slice(&evidence).map_err(|_| unknown())?;
-        if !matches!(self.instance_alive(owner.instance_id), Ok(true)) {
+        if !matches!(
+            instance_alive_locked(&self.0.dir, owner.instance_id),
+            Ok(true)
+        ) {
             return Err(unknown());
         }
         Ok(owner)
     }
+}
 
-    /// Serialize acquiring a project lock and publishing its owner with
-    /// inspecting a busy lock. After a crash stale bytes are irrelevant if
-    /// the project lock is free.
-    fn ownership_transaction(&self) -> Result<File, LocalError> {
-        let file = self.0.dir.lock_file("p", true)?;
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        loop {
-            if try_exclusive(&file)? {
-                return Ok(file);
-            }
-            if Instant::now() >= deadline {
-                return Err(LocalError::OwnershipBusy);
-            }
-            std::thread::sleep(RETRY_INTERVAL);
+/// Serialize project publication and instance probes. Stale project record
+/// bytes are irrelevant if the project lock is free; an inspector's temporary
+/// instance lock is never reported as the owner being alive.
+fn ownership_transaction(dir: &StateDir) -> Result<LockedFile, LocalError> {
+    let file = dir.lock_file("p", true)?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        if try_exclusive(&file)? {
+            return Ok(LockedFile::new(file));
         }
+        if Instant::now() >= deadline {
+            return Err(LocalError::OwnershipBusy);
+        }
+        std::thread::sleep(RETRY_INTERVAL);
     }
 }
 
+/// A probe shares the publication transaction with owners. A temporary
+/// inspector lock never counts as liveness evidence.
 pub(super) fn instance_alive(dir: &StateDir, instance: Uuid) -> Result<bool, LocalError> {
+    let _transaction = ownership_transaction(dir)?;
+    instance_alive_locked(dir, instance)
+}
+
+fn instance_alive_locked(dir: &StateDir, instance: Uuid) -> Result<bool, LocalError> {
     let file = dir.lock_file(&instance_file(instance), false)?;
-    Ok(!try_exclusive(&file)?)
+    if !try_exclusive(&file)? {
+        return Ok(true);
+    }
+    LockedFile::new(file).release()?;
+    Ok(false)
 }
 
 fn instance_file(instance: Uuid) -> String {
@@ -229,7 +272,81 @@ fn instance_file(instance: Uuid) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
+    #[test]
+    fn duplicate_instance_cannot_publish_over_a_live_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let host = RuntimeHost::open(&config).unwrap();
+        let owner = LocalOwner::embedded(&host).unwrap();
+        let instance = owner.identity().instance_id;
+        assert!(matches!(
+            LocalOwner::embedded(&host),
+            Err(LocalError::DuplicateInstance(id)) if id == instance
+        ));
+        assert!(owner.instance_alive(instance).unwrap());
+    }
+
+    #[test]
+    fn unavailable_or_corrupt_project_owner_evidence_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::open(&root.path().join("config")).unwrap();
+        let owner = LocalOwner::embedded(&host).unwrap();
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let name = Folder::read(&project).unwrap().lock_name();
+        let file = owner.0.dir.lock_file(&name, true).unwrap();
+        assert!(try_exclusive(&file).unwrap());
+        assert!(matches!(
+            owner.project_owner(&project),
+            Err(LocalError::UnknownOwner(_))
+        ));
+        let mut record = owner.0.dir.owner_record(&file, &name, true).unwrap();
+        record.write_all(b"unreadable").unwrap();
+        drop(record);
+        assert!(matches!(
+            owner.claim_project(&project),
+            Err(LocalError::UnknownOwner(_))
+        ));
+        assert!(owner.instance_alive(Uuid::new_v4()).is_err());
+        file.unlock().unwrap();
+        drop(file);
+        assert!(owner.claim_project(&project).is_ok());
+    }
+
+    #[test]
+    fn inspector_temporary_lock_cannot_look_like_a_live_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let former = LocalOwner::embedded(&RuntimeHost::open(&config).unwrap()).unwrap();
+        let instance = former.identity().instance_id;
+        drop(former);
+        let observer = LocalOwner::embedded(&RuntimeHost::open(&config).unwrap()).unwrap();
+        let transaction = ownership_transaction(&observer.0.dir).unwrap();
+        let inspected = observer
+            .0
+            .dir
+            .lock_file(&instance_file(instance), false)
+            .unwrap();
+        assert!(try_exclusive(&inspected).unwrap());
+        let (send, receive) = std::sync::mpsc::channel();
+        let inspector = observer.clone();
+        let thread = std::thread::spawn(move || {
+            send.send(inspector.instance_alive(instance)).unwrap();
+        });
+        assert!(matches!(
+            receive.recv_timeout(std::time::Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        inspected.unlock().unwrap();
+        drop(inspected);
+        drop(transaction);
+        assert!(!receive.recv_timeout(CONNECT_TIMEOUT).unwrap().unwrap());
+        thread.join().unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn releasing_the_last_owner_unlocks_descriptors_still_inherited_by_a_child() {
         let root = tempfile::tempdir().unwrap();
@@ -248,10 +365,18 @@ mod tests {
         let observer = LocalOwner::embedded(&observer_host).unwrap();
 
         // A cloned descriptor shares the same file description, as on fork.
-        let _inherited_liveness = owner.0.liveness.try_clone().unwrap();
-        let _inherited_election = owner.0.election.as_ref().unwrap().try_clone().unwrap();
+        let transaction = ownership_transaction(&owner.0.dir).unwrap();
+        let _inherited_transaction = transaction.try_clone().unwrap();
+        let inspector = owner.0.dir.lock_file("p", false).unwrap();
+        assert!(!try_exclusive(&inspector).unwrap());
+        drop(transaction);
+        assert!(try_exclusive(&inspector).unwrap());
+        inspector.unlock().unwrap();
+
+        let _inherited_liveness = owner.0._liveness.try_clone().unwrap();
+        let _inherited_election = owner.0._election.as_ref().unwrap().try_clone().unwrap();
         let lease = owner.claim_project(&project).unwrap();
-        let _inherited_project = lease._claim.file.try_clone().unwrap();
+        let _inherited_project = lease._claim._file.try_clone().unwrap();
         assert!(matches!(
             observer.claim_project(&project),
             Err(LocalError::ProjectOwned(_))
