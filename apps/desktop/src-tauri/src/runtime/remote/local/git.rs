@@ -2,7 +2,8 @@
 //! qualified copy session, not the selected window, selects their owner.
 
 use serde_json::Value;
-use svode_runtime::{Address, Capability, Kind, RuntimeError};
+use svode_core::runtime::identity::ParticipantProfile;
+use svode_runtime::{Address, Capability, Kind, RuntimeError, git::GitIdentity};
 
 use super::LocalHostIntent;
 use crate::runtime::remote::RemoteRoutes;
@@ -49,8 +50,42 @@ impl RemoteRoutes {
             }
             return result.map(Some);
         }
+        self.call_local_git(operation, params, kind).await.map(Some)
+    }
+
+    /// The optional proposal for a remote participant is a read of our own
+    /// Git config; it neither writes a remote profile nor acquires a project.
+    pub(crate) async fn local_git_profile_proposal(
+        &self,
+    ) -> Result<Option<ParticipantProfile>, RuntimeError> {
+        let value = self
+            .call_local_git("get_git_identity", &serde_json::json!({}), Kind::Read)
+            .await?;
+        let global = value
+            .get("global")
+            .ok_or_else(|| RuntimeError::ResponseEncoding {
+                message: "Missing global Git identity".into(),
+            })?;
+        let identity: Option<GitIdentity> =
+            serde_json::from_value(global.clone()).map_err(|error| {
+                RuntimeError::ResponseEncoding {
+                    message: error.to_string(),
+                }
+            })?;
+        Ok(identity.map(|identity| ParticipantProfile {
+            name: identity.name,
+            email: identity.email,
+        }))
+    }
+
+    async fn call_local_git(
+        &self,
+        operation: &str,
+        params: &Value,
+        kind: Kind,
+    ) -> Result<Value, RuntimeError> {
         if let Some(host) = self.retained_local_home().await {
-            return host.call(operation, params.clone()).await.map(Some);
+            return host.call(operation, params.clone()).await;
         }
         // Reads may join an already verified owner. A global config write
         // needs the retained Home channel. No call starts a new installation.
@@ -61,6 +96,5 @@ impl RemoteRoutes {
             .await?
             .call(operation, params.clone())
             .await
-            .map(Some)
     }
 }

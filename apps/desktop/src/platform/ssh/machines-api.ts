@@ -83,8 +83,11 @@ export function connectLocalMachine(): Promise<void> {
   return retryLocalHomeRuntime();
 }
 
-export function stopLocalMachine(confirmation: string) {
-  return invokeCommand<StopOutcomeDto>("local_machine_stop", { confirmation });
+export function stopLocalMachine(instanceId: string, confirmation: string) {
+  return invokeCommand<StopOutcomeDto>("local_machine_stop", {
+    instanceId,
+    confirmation,
+  });
 }
 
 export type ProfileSnapshot = {

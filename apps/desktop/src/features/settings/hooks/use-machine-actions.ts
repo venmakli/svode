@@ -48,7 +48,10 @@ export function useLocalMachineStop(
     current.current = true;
     setPending(true);
     try {
-      const reply = await stopLocalMachine(status.confirmation);
+      const reply = await stopLocalMachine(
+        status.instanceId,
+        status.confirmation,
+      );
       if (reply.outcome === "needs_confirmation") {
         setStatus(reply.status);
         setChanged(true);

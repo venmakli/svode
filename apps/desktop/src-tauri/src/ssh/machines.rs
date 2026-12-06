@@ -1,6 +1,7 @@
 //! Machine management on the owner-client side. Lifecycle work/admission and
 //! service registration remain owned by the host's existing implementations.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use serde_json::{Map, Value, json};
 use svode_core::process::ProcessTree;
 use svode_core::runtime::identity::{
     DeviceIdentity, MachineIdentity, ParticipantProfile, ProfileMutation, ProfileSnapshot,
+    RuntimeIdentity,
 };
 use svode_install::host_inspection::HostInstallation;
 use svode_runtime::channel::{ChannelClient, ChannelError, RequestAddress};
@@ -170,8 +172,19 @@ pub(super) async fn read_lifecycle(channel: &ChannelClient) -> Result<LifecycleS
         )
     })?
     .map_err(SshError::channel)?;
-    serde_json::from_value(value)
-        .map_err(|error| SshError::new("SSH_STATUS_INVALID", error.to_string()))
+    let status: LifecycleStatus = serde_json::from_value(value)
+        .map_err(|error| SshError::new("SSH_STATUS_INVALID", error.to_string()))?;
+    if status.instance_id != channel.hello().instance_id {
+        return Err(changed_runtime());
+    }
+    Ok(status)
+}
+
+fn changed_runtime() -> SshError {
+    SshError::new(
+        "SSH_RUNTIME_CHANGED",
+        "The runtime instance has changed. Check machine status before trying again.",
+    )
 }
 
 pub(super) async fn stop_runtime(
@@ -208,12 +221,18 @@ pub(super) async fn stop_runtime(
             ));
         }
     };
-    serde_json::from_value(value).map_err(|_| {
+    let outcome: StopOutcome = serde_json::from_value(value).map_err(|_| {
         SshError::new(
             "SSH_OUTCOME_UNKNOWN",
             "The stop outcome is unknown. Check machine status before trying again.",
         )
-    })
+    })?;
+    if let StopOutcome::NeedsConfirmation { status } = &outcome
+        && status.instance_id != channel.hello().instance_id
+    {
+        return Err(changed_runtime());
+    }
+    Ok(outcome)
 }
 
 /// The only service control commands the client can construct. Machine and
@@ -369,7 +388,23 @@ async fn background_service_report(saved: &SavedMachine) -> Result<ServiceReport
     read_service_report(output, saved.machine.id)
 }
 
-async fn device(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
+/// The authenticated SSH client presents the existing durable device identity.
+/// Reading it does not initialize an embedded runtime or start the local host.
+pub(crate) fn read_client_device(config: &Path) -> Result<DeviceIdentity, SshError> {
+    let (machine, caller) = RuntimeIdentity::read_local(config).map_err(SshError::catalog)?;
+    Ok(DeviceIdentity {
+        id: caller.device_id,
+        name: machine.name,
+    })
+}
+
+pub(super) async fn device(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
+    if app.state::<RemoteRoutes>().is_client_only() {
+        let config = app.path().app_config_dir().map_err(SshError::catalog)?;
+        return tokio::task::spawn_blocking(move || read_client_device(&config))
+            .await
+            .map_err(SshError::catalog)?;
+    }
     let identity = app
         .state::<EmbeddedHost>()
         .get()
@@ -567,32 +602,7 @@ pub(crate) async fn ssh_machine_status(
 async fn local_status(app: &AppHandle) -> Result<MachineReport, SshError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if app.state::<RemoteRoutes>().is_client_only() {
-        let mut report = MachineReport::blank(ConnectionPhase::RuntimeStopped);
-        report.local_client = true;
-        match app.state::<RemoteRoutes>().join_local_channel().await {
-            Ok(Some(channel)) => {
-                if let Err(error) = report.observe(&channel).await {
-                    report.diagnostic = Some(error.message);
-                    report.lifecycle = None;
-                }
-                report.connected = app
-                    .state::<RemoteRoutes>()
-                    .retained_local_home()
-                    .await
-                    .is_some();
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if matches!(
-                    error,
-                    svode_runtime::RuntimeError::IncompatibleRuntime { .. }
-                ) {
-                    report.compatibility = Some(false);
-                }
-                report.phase = error.into();
-            }
-        }
-        return Ok(report);
+        return Ok(prepared_local_status(&app.state::<RemoteRoutes>()).await);
     }
     let mut report = MachineReport::blank(ConnectionPhase::Connected);
     report.embedded = true;
@@ -606,6 +616,66 @@ async fn local_status(app: &AppHandle) -> Result<MachineReport, SshError> {
         }
     }
     Ok(report)
+}
+
+/// Observations use the same authenticated local-control join-only path as
+/// the other prepared routes. They neither retain Home nor launch a server.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn prepared_local_status(routes: &RemoteRoutes) -> MachineReport {
+    let mut report = MachineReport::blank(ConnectionPhase::RuntimeStopped);
+    report.local_client = true;
+    match routes.join_local_channel().await {
+        Ok(Some(channel)) => {
+            if let Err(error) = report.observe(&channel).await {
+                report.phase = if error.code == "SSH_LIFECYCLE_UNAVAILABLE" {
+                    ConnectionPhase::MissingCapability
+                } else {
+                    ConnectionPhase::Reconnecting
+                };
+                report.diagnostic = Some(error.message);
+                report.lifecycle = None;
+                return report;
+            }
+            report.connected = routes
+                .has_local_connection(channel.hello().machine.id, channel.hello().instance_id)
+                .await;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            if matches!(
+                error,
+                svode_runtime::RuntimeError::IncompatibleRuntime { .. }
+            ) {
+                report.compatibility = Some(false);
+            }
+            report.phase = error.clone().into();
+            report.diagnostic = Some(local_join_failure(error).message);
+        }
+    }
+    report
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn local_join_failure(error: svode_runtime::RuntimeError) -> SshError {
+    use svode_runtime::RuntimeError;
+    match error {
+        RuntimeError::AddressDenied => SshError::new(
+            "SSH_MACHINE_CHANGED",
+            "The local runtime identity could not be verified.",
+        ),
+        RuntimeError::IncompatibleRuntime { update_host: true } => SshError::new(
+            "SSH_HOST_TOO_OLD",
+            "The local runtime version is incompatible. Update Svode on this computer.",
+        ),
+        RuntimeError::IncompatibleRuntime { update_host: false } => SshError::new(
+            "SSH_CLIENT_TOO_OLD",
+            "The local runtime version is incompatible. Update Svode Desktop.",
+        ),
+        _ => SshError::new(
+            "SSH_RUNTIME_UNAVAILABLE",
+            "The local runtime is unavailable.",
+        ),
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -655,37 +725,58 @@ async fn local_channel(app: &AppHandle) -> Result<Option<ChannelClient>, SshErro
     Ok(Some(channel))
 }
 
+fn runtime_stopped() -> SshError {
+    SshError::new(
+        "SSH_RUNTIME_STOPPED",
+        "No separately served runtime is running on this computer.",
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn stop_observed_instance(
+    channel: &ChannelClient,
+    instance_id: Uuid,
+    confirmation: String,
+) -> Result<StopOutcome, SshError> {
+    if channel.hello().instance_id != instance_id {
+        return Err(changed_runtime());
+    }
+    stop_runtime(channel, Some(confirmation)).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn prepared_local_stop(
+    routes: &RemoteRoutes,
+    instance_id: Uuid,
+    confirmation: String,
+) -> Result<StopOutcome, SshError> {
+    let channel = routes
+        .join_local_channel()
+        .await
+        .map_err(local_join_failure)?
+        .ok_or_else(runtime_stopped)?;
+    stop_observed_instance(&channel, instance_id, confirmation).await
+}
+
 // Stopping an embedded Desktop is not a separate runtime action. The local
-// service's project toggles and handoff belong to 5.4.
+// service's project toggles and handoff belong to 5.4. A confirmation belongs
+// to the exact observed instance, not any process that later owns the socket.
 #[tauri::command]
 pub(crate) async fn local_machine_stop(
     app: AppHandle,
-    confirmation: Option<String>,
+    instance_id: Uuid,
+    confirmation: String,
 ) -> Result<StopOutcome, SshError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if app.state::<RemoteRoutes>().is_client_only() {
-        let channel = app
-            .state::<RemoteRoutes>()
-            .join_local_channel()
-            .await
-            .map_err(|error| SshError::new("SSH_RUNTIME_UNAVAILABLE", format!("{error:?}")))?
-            .ok_or_else(|| {
-                SshError::new(
-                    "SSH_RUNTIME_STOPPED",
-                    "No separately served runtime is running on this computer.",
-                )
-            })?;
-        return stop_runtime(&channel, confirmation).await;
+        return prepared_local_stop(&app.state::<RemoteRoutes>(), instance_id, confirmation).await;
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(channel) = local_channel(&app).await? {
-        return stop_runtime(&channel, confirmation).await;
+        return stop_observed_instance(&channel, instance_id, confirmation).await;
     }
-    let _ = (app, confirmation);
-    Err(SshError::new(
-        "SSH_RUNTIME_STOPPED",
-        "No separately served runtime is running on this computer.",
-    ))
+    let _ = (app, instance_id, confirmation);
+    Err(runtime_stopped())
 }
 
 #[tauri::command]

@@ -307,8 +307,6 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert_eq!(host_git(&home,&first_path,&["log","-1","--format=%ae|%ce"]),"paired@example.invalid|runtime@svode.invalid");
         assert_eq!(fs::read(first_path.join(".git/config")).unwrap(),original_config);
         assert_eq!(call(&first,"get_repo_identity",json!({"repoPath":alias})).await["effective"]["email"],"repo@example.invalid");
-        paired_route.close();
-        let _=bridge.kill().await;
 
         // The ticket/receipt uses the selected host and original repository,
         // not credentials or Git config of the rendering process.
@@ -322,10 +320,152 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         call(&first,"git_credential_save_repository",save).await;
         assert_eq!(call(&first,"git_credential_check_repository",json!({"spacePath":alias,"remoteUrl":https,"planId":plan["planId"]})).await,"saved");
         assert!(home.join(".git-credentials").is_file());
+        // The same selected repository can authenticate on the paired
+        // execution owner, but its receipt belongs to that exact channel.
+        let paired_url="https://fixture.invalid/paired-parity.git";
+        host_git(&home,&first_path,&["remote","set-url","origin",paired_url]);
+        let before=fs::read(home.join(".git-credentials")).unwrap();
+        let paired_plan=call(&paired_route,"git_credential_plan_repository",json!({"spacePath":key,"remoteUrl":paired_url})).await;
+        assert_eq!(paired_plan["authMethod"],"https");
+        let paired_save=json!({"spacePath":key,"remoteUrl":paired_url,"planId":paired_plan["planId"],"username":"synthetic-paired","password":"synthetic-paired-token"});
+        assert!(first.call("git_credential_save_repository",json!({"spacePath":alias,"remoteUrl":paired_url,"planId":paired_plan["planId"],"username":"synthetic-paired","password":"synthetic-paired-token"}),None).await.is_err());
+        assert_eq!(fs::read(home.join(".git-credentials")).unwrap(),before);
+        call(&paired_route,"git_credential_save_repository",paired_save).await;
+        assert_eq!(call(&paired_route,"git_credential_check_repository",json!({"spacePath":key,"remoteUrl":paired_url,"planId":paired_plan["planId"]})).await,"saved");
+        assert_ne!(fs::read(home.join(".git-credentials")).unwrap(),before);
+        paired_route.close();
+        let _=bridge.kill().await;
         assert_eq!(host_git(&home,&second_path,&["rev-parse","HEAD"]),second_head);
         routes.detach_local_home().await;
         assert!(matches!(routes.try_prepared_host_git("home","set_git_identity",&change,None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
         drop(observer);
         server.kill().await.unwrap();
     }).await.expect("prepared Git owner process fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_machine_status_profile_and_stop_target_the_same_installation_and_instance() {
+    use crate::runtime::remote::status::ConnectionPhase;
+    use crate::ssh::machines::{prepared_local_status, prepared_local_stop, read_client_device};
+    use svode_runtime::lifecycle::StopOutcome;
+    let Some(binary) = binary() else { return };
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let fixture = tempfile::Builder::new().prefix("sv-machine-").tempdir_in("/tmp").unwrap();
+        let home = fixture.path().canonicalize().unwrap().join("home");
+        #[cfg(target_os = "macos")]
+        let config = home.join("Library/Application Support/svode-test");
+        #[cfg(target_os = "linux")]
+        let config = home.join("config/svode-test");
+        fs::create_dir_all(&config).unwrap();
+        let config_file = config.join("runtime-identity.json");
+        fs::write(home.join(".gitconfig"), "[user]\nname = Machine Fixture\nemail = machine@example.invalid\n").unwrap();
+        let routes = RemoteRoutes::client_only(config.clone());
+        let stopped = prepared_local_status(&routes).await;
+        assert_eq!(stopped.phase, ConnectionPhase::RuntimeStopped);
+        assert!(stopped.local_client && !stopped.embedded && !stopped.connected);
+        assert!(stopped.version.is_none() && stopped.lifecycle.is_none());
+        assert!(routes.local_git_profile_proposal().await.is_err());
+        assert!(read_client_device(&config).is_err());
+        assert!(!config_file.exists(), "passive reads cannot initialize an owner");
+        let error = prepared_local_stop(&routes, uuid::Uuid::new_v4(), "stale".into()).await.unwrap_err();
+        assert_eq!(serde_json::to_value(error).unwrap()["code"], "SSH_RUNTIME_STOPPED");
+        let spawn = || async {
+            let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
+            fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({
+                "paths": [],
+                "guarantees": Guarantees {
+                    mode: RuntimeMode::OnDemand, supervisor: Supervisor::Detached,
+                    last_logout: LoginSurvival::Unknown, boot_start: BootStart::NotStarted,
+                    condition: HostCondition::NoUserManager, action: OwnerAction::ConfigureSupervisor,
+                }
+            })).unwrap()).unwrap();
+            drop(startup);
+            Command::new(&binary)
+                .arg("--serve-on-demand")
+                .env("HOME",&home)
+                .env("XDG_CONFIG_HOME",home.join("config"))
+                .env("XDG_DATA_HOME",home.join("data"))
+                .env("SVODE_PRODUCT_IDENTIFIER","svode-test")
+                .env("GIT_CONFIG_GLOBAL",home.join(".gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM","1")
+                .stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap()
+        };
+        let wait_for_channel = || async {
+            tokio::time::timeout(Duration::from_secs(10),async {
+                loop {
+                    if let Ok(Some(channel)) = routes.join_local_channel().await { break channel; }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.unwrap()
+        };
+        let mut server = spawn().await;
+        let observer = wait_for_channel().await;
+        let machine = observer.hello().machine.clone();
+        let instance = observer.hello().instance_id;
+        let device_file = fs::read(&config_file).unwrap();
+        let device = read_client_device(&config).unwrap();
+        assert_eq!(device.id, observer.hello().caller.device_id);
+        assert_eq!(device.name, machine.name);
+        assert_eq!(fs::read(&config_file).unwrap(), device_file);
+        let available = prepared_local_status(&routes).await;
+        assert_eq!(available.phase, ConnectionPhase::Connected);
+        assert!(!available.connected, "an observation is not a retained client");
+        assert_eq!(available.version.as_deref(), Some(observer.hello().build.as_str()));
+        assert_eq!(available.compatibility, Some(true));
+        let status = available.lifecycle.unwrap();
+        assert_eq!(status.instance_id, instance);
+        assert_eq!(available.guarantees, Some(status.guarantees));
+        let proposal = routes.local_git_profile_proposal().await.unwrap().unwrap();
+        assert_eq!(proposal.email, "machine@example.invalid");
+        assert_eq!(proposal.name, "Machine Fixture");
+        assert!(routes.retained_local_home().await.is_none());
+        routes.retain_local_home(local::LocalHostIntent::JoinOnly, |_| {}).await.unwrap();
+        assert!(prepared_local_status(&routes).await.connected);
+        routes.detach_local_home().await;
+        let detached = prepared_local_status(&routes).await;
+        assert!(!detached.connected);
+        assert_eq!(detached.lifecycle.as_ref().unwrap().instance_id, instance);
+        assert!(server.try_wait().unwrap().is_none());
+        let confirmation = detached.lifecycle.unwrap().confirmation;
+        assert_eq!(prepared_local_stop(&routes, instance, confirmation.clone()).await.unwrap(), StopOutcome::Stopping);
+        assert!(tokio::time::timeout(Duration::from_secs(8),server.wait()).await.unwrap().unwrap().success());
+        drop(observer);
+        assert_eq!(prepared_local_status(&routes).await.phase, ConnectionPhase::RuntimeStopped);
+        assert!(routes.local_git_profile_proposal().await.is_err(), "offline proposal must not read renderer Git config");
+        assert_eq!(read_client_device(&config).unwrap().id, device.id);
+        assert_eq!(fs::read(&config_file).unwrap(), device_file);
+        assert!(routes.join_local_channel().await.unwrap().is_none());
+        // Explicitly launch a new host fixture, then attempt the stale UI
+        // confirmation. It cannot stop or present a new confirmation for B.
+        let mut next = spawn().await;
+        let next_observer = wait_for_channel().await;
+        let next_instance = next_observer.hello().instance_id;
+        assert_ne!(next_instance, instance);
+        assert_eq!(next_observer.hello().machine, machine);
+        let error = prepared_local_stop(&routes, instance, confirmation).await.unwrap_err();
+        assert_eq!(serde_json::to_value(error).unwrap()["code"], "SSH_RUNTIME_CHANGED");
+        let report = prepared_local_status(&routes).await;
+        assert_eq!(report.phase, ConnectionPhase::Connected);
+        let next_status = report.lifecycle.unwrap();
+        assert_eq!(next_status.instance_id, next_instance);
+        assert!(!next_status.stopping);
+        // A mismatched durable local identity cannot grant machine status
+        // or dispatch Stop to a peer with the same endpoint. Restore only
+        // this fixture's original bytes after the refusal.
+        let mut other: Value = serde_json::from_slice(&device_file).unwrap();
+        other["machineId"] = json!(uuid::Uuid::new_v4());
+        fs::write(&config_file, serde_json::to_vec(&other).unwrap()).unwrap();
+        let rejected = prepared_local_status(&routes).await;
+        assert_eq!(rejected.phase, ConnectionPhase::Rejected);
+        assert!(rejected.version.is_none() && rejected.lifecycle.is_none() && !rejected.connected);
+        let error = prepared_local_stop(&routes, next_instance, next_status.confirmation.clone()).await.unwrap_err();
+        assert_eq!(serde_json::to_value(error).unwrap()["code"], "SSH_MACHINE_CHANGED");
+        fs::write(&config_file, &device_file).unwrap();
+        assert!(!prepared_local_status(&routes).await.lifecycle.unwrap().stopping);
+        assert_eq!(prepared_local_stop(&routes, next_instance, next_status.confirmation).await.unwrap(), StopOutcome::Stopping);
+        assert!(tokio::time::timeout(Duration::from_secs(8),next.wait()).await.unwrap().unwrap().success());
+        drop(next_observer);
+        assert_eq!(prepared_local_status(&routes).await.phase, ConnectionPhase::RuntimeStopped);
+        assert!(routes.join_local_channel().await.unwrap().is_none());
+    }).await.expect("prepared local machine fixture");
 }

@@ -777,17 +777,7 @@ async fn machine_flow(
     use super::machines::{self, MachineControlResult, MachineIntent, MachineReport, ModeOutcome};
     use crate::runtime::remote::status::{ConnectionFailure, ConnectionPhase};
     use svode_runtime::lifecycle::{RuntimeMode, StopOutcome};
-    let identity = session
-        .app
-        .state::<crate::runtime::identity::EmbeddedHost>()
-        .get()
-        .await
-        .map_err(SshError::catalog)?
-        .clone();
-    let device = DeviceIdentity {
-        id: identity.identity().owner().device_id,
-        name: identity.identity().machine.name.clone(),
-    };
+    let device = machines::device(session.app).await?;
     loop {
         // No installation, startup, or repair in the management preflight.
         let status = session
@@ -1026,16 +1016,7 @@ async fn run_attempt(
             Err(_) => {
                 // Compatible legacy installations may not have the guarded
                 // status command. The join-only handshake still pins identity.
-                let identity = app
-                    .state::<crate::runtime::identity::EmbeddedHost>()
-                    .get()
-                    .await
-                    .map_err(SshError::catalog)?
-                    .clone();
-                let device = DeviceIdentity {
-                    id: identity.identity().owner().device_id,
-                    name: identity.identity().machine.name.clone(),
-                };
+                let device = super::machines::device(app).await?;
                 let channel = session
                     .connect_bridge(device, Some(expected), true)
                     .await
@@ -1130,12 +1111,7 @@ async fn run_attempt(
                 if !can_connect {
                     return Err(stale());
                 }
-                let host = app.state::<crate::runtime::identity::EmbeddedHost>();
-                let identity = host.get().await.map_err(SshError::catalog)?;
-                let device = DeviceIdentity {
-                    id: identity.identity().owner().device_id,
-                    name: identity.identity().machine.name.clone(),
-                };
+                let device = super::machines::device(app).await?;
                 let before = report.clone();
                 match session
                     .connect_bridge(device.clone(), expected, false)
@@ -1320,6 +1296,29 @@ async fn run_attempt(
     }
 }
 
+async fn owner_profile_proposal(app: &AppHandle) -> Option<ParticipantProfile> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if app.state::<RemoteRoutes>().is_client_only() {
+        // The proposal is optional. Offline/failed read remains a blank form,
+        // not a desktop GitState fallback or an implicit local server start.
+        return app
+            .state::<RemoteRoutes>()
+            .local_git_profile_proposal()
+            .await
+            .ok()
+            .flatten();
+    }
+    let cli = crate::git::require_cli(&app.state::<crate::git::GitState>()).ok()?;
+    svode_runtime::git::identity::get_global_identity_result(&cli)
+        .await
+        .ok()?
+        .global
+        .map(|identity| ParticipantProfile {
+            name: identity.name,
+            email: identity.email,
+        })
+}
+
 async fn project_flow(
     session: &mut Session<'_>,
     channel: ChannelClient,
@@ -1341,22 +1340,12 @@ async fn project_flow(
                 "Confirm the machine profile in Machines before linking a copy.",
             ));
         }
-        let git = crate::git::require_cli(&app.state::<crate::git::GitState>());
-        let mut proposed = match git {
-            Ok(cli) => svode_runtime::git::identity::get_global_identity_result(&cli)
-                .await
-                .ok()
-                .and_then(|identity| identity.global)
-                .map(|identity| ParticipantProfile {
-                    name: identity.name,
-                    email: identity.email,
-                }),
-            Err(_) => None,
-        }
-        .unwrap_or(ParticipantProfile {
-            name: String::new(),
-            email: String::new(),
-        });
+        let mut proposed = owner_profile_proposal(app)
+            .await
+            .unwrap_or(ParticipantProfile {
+                name: String::new(),
+                email: String::new(),
+            });
         loop {
             let view = Ulid::new().to_string();
             attempts.publish_view(session.owner, session.id, &view)?;

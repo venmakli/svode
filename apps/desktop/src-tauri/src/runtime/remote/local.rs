@@ -167,6 +167,41 @@ impl RemoteRoutes {
             .map_err(control_error)
     }
 
+    /// A short observation join is not a retained Desktop connection. Report
+    /// connected only for a live route to the exact observed instance.
+    pub(crate) async fn has_local_connection(
+        &self,
+        machine: uuid::Uuid,
+        instance: uuid::Uuid,
+    ) -> bool {
+        let matches = |channel: &ChannelClient| {
+            !channel.is_closed()
+                && channel.hello().machine.id == machine
+                && channel.hello().instance_id == instance
+        };
+        if self
+            .retained_local_home()
+            .await
+            .is_some_and(|host| matches(&host.channel))
+        {
+            return true;
+        }
+        for route in self.machine_routes() {
+            if route.is_prepared_local() && route.address.machine_id == machine {
+                let state = route.state.lock().await;
+                if route.live().is_ok()
+                    && state
+                        .client
+                        .as_ref()
+                        .is_some_and(|channel| matches(channel))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) async fn local_host(
         &self,
         intent: LocalHostIntent<'_>,

@@ -716,19 +716,31 @@ async fn exercise(binary: PathBuf) {
     returned.release_project("copy-a");
     returned.release_project("copy-b");
     drop((route, returned_b, returned));
-    let Some(StopOutcome::NeedsConfirmation { status }) = lifecycle.stop(None).await.unwrap()
-    else {
-        panic!("expected retained App in Stop inventory")
-    };
+    let machines = RemoteRoutes::client_only(config.clone());
+    let report = crate::ssh::machines::prepared_local_status(&machines).await;
+    assert!(!report.connected, "the observation did not retain a client");
+    let status = report
+        .lifecycle
+        .expect("the surviving App is reported by its host");
     assert_eq!(status.work.len(), 1);
     assert_eq!(status.instance_id, instance);
     assert!(
         matches!(&status.work[0].work,Work::Operation{operation,address:RequestAddress::Space{project,space_id}}
         if operation=="app_process: notes/app" && project.project_id=="copy-b" && space_id.as_deref()==Some(child_id.as_str()))
     );
+    let stale =
+        crate::ssh::machines::prepared_local_stop(&machines, instance, "stale-confirmation".into())
+            .await
+            .unwrap();
+    assert!(
+        matches!(stale, StopOutcome::NeedsConfirmation { status: current } if current == status)
+    );
+    continuing(&owner_b).await;
     assert_eq!(
-        lifecycle.stop(Some(status.confirmation)).await.unwrap(),
-        Some(StopOutcome::Stopping)
+        crate::ssh::machines::prepared_local_stop(&machines, instance, status.confirmation)
+            .await
+            .unwrap(),
+        StopOutcome::Stopping
     );
     assert!(
         tokio::time::timeout(Duration::from_secs(8), server.wait())
