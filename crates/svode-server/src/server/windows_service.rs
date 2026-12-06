@@ -328,6 +328,7 @@ async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
     // A prior interrupted launch must not silently accept an unproved active
     // candidate. The previous process is gone, so it is safe to restore it.
     install.rollback_boot("Interrupted fixture candidate initialization")?;
+    install.cancel_retirement("Former owner did not prove clean retirement")?;
     drop(lock);
     loop {
         let lock = lock_startup(config).await?;
@@ -351,19 +352,22 @@ async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
         if !install.enabled()? {
             return Ok(ExitCode::SUCCESS);
         }
-        if install.rollback_boot("Fixture candidate did not complete startup")?
-            || install.begin_boot()?
-        {
-            // Old process and project leases are gone. The single manager
-            // now selects the new immutable image, or the previous on error.
+        if install.rollback_boot("Fixture candidate did not complete startup")? {
             drop(lock);
             continue;
         }
-        return if result?.success() {
-            Ok(ExitCode::SUCCESS)
-        } else {
-            Err("The fixture runtime failed; the registered manager may restart it".into())
-        };
+        if result.as_ref().is_ok_and(|exit| exit.success()) {
+            if install.begin_boot()? {
+                // Only a clean exit after the common fence may publish the
+                // pending selection. A vanished lease alone is insufficient.
+                drop(lock);
+                continue;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        install.cancel_retirement("Former owner did not prove clean retirement")?;
+        result?;
+        return Err("The fixture runtime failed; the registered manager may restart it".into());
     }
 }
 

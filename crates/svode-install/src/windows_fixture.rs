@@ -332,6 +332,27 @@ impl FixtureInstall {
         Ok(true)
     }
 
+    /// A disappearing process alone does not prove the former runtime
+    /// acknowledged its admission fence and drained its work. Abandon that
+    /// retirement without changing the selected package.
+    pub fn cancel_retirement(&self, reason: &str) -> Result<bool, InstallError> {
+        let mut state = self.read()?;
+        let Some(mut pending) = state
+            .pending
+            .take()
+            .filter(|pending| pending.phase == Phase::Retiring)
+        else {
+            return Ok(false);
+        };
+        if pending.previous.as_deref() != Some(&state.active) {
+            return Err(invalid("The active selection changed"));
+        }
+        pending.fail(&invalid(reason));
+        state.pending = Some(pending);
+        self.write(&state)?;
+        Ok(true)
+    }
+
     pub fn active_binary(&self) -> Result<PathBuf, InstallError> {
         self.binary(&self.read()?.active)
     }
@@ -497,6 +518,25 @@ mod tests {
             fs::read(install.active_binary().unwrap()).unwrap(),
             b"original immutable server fixture"
         );
+        install
+            .write(&State {
+                enabled: true,
+                launcher: "v1".into(),
+                active: "v1".into(),
+                pending: Some(pending.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            install.reserve(|_| true, || false).unwrap().as_deref(),
+            Some("v2")
+        );
+        assert!(
+            install
+                .cancel_retirement("owner disappeared before clean retirement")
+                .unwrap()
+        );
+        assert_eq!(install.status().unwrap().active, "v1");
+        assert!(!install.begin_boot().unwrap());
         // Invalid bytes never pass the common retirement gate.
         fs::write(
             install.package_directory("v2").unwrap().join(BINARY),
