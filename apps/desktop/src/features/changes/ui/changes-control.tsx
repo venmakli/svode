@@ -60,9 +60,7 @@ function ScopeChangesControl({
     [kind, sourceShape, spacePath, path],
   );
   const area = useSessionArea(target);
-  const paths = area
-    ? sessionAreaPaths(area)
-    : inspectionPaths(scope, status);
+  const paths = area ? sessionAreaPaths(area) : inspectionPaths(scope, status);
   const dirty = paths.length > 0;
   const statusError = useGitStore((state) =>
     Boolean(state.statusErrors[target.spacePath]),
@@ -132,10 +130,12 @@ export function ChangesWindow({
   target,
   open,
   onOpenChange,
+  repairOnly = false,
 }: {
   target: ChangesTarget;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  repairOnly?: boolean;
 }) {
   useEffect(() => {
     if (open) void refreshGitStatus(target.spacePath);
@@ -146,6 +146,7 @@ export function ChangesWindow({
         target={target}
         origin="main"
         open={open}
+        repairOnly={repairOnly}
         onClose={() => onOpenChange(false)}
       />
     </Sheet>
@@ -157,11 +158,13 @@ function ChangesSheetContent({
   origin,
   open,
   onClose,
+  repairOnly = false,
 }: {
   target: ChangesTarget;
   origin: "main" | "peek";
   open: boolean;
   onClose: () => void;
+  repairOnly?: boolean;
 }) {
   // A session's "Changes" lead to its Space; closing returns to the session.
   const [spaceShown, setSpaceShown] = useState(false);
@@ -177,19 +180,17 @@ function ChangesSheetContent({
     [kind, sourceShape, spacePath, path],
   );
   const area = useSessionArea(target, false);
-  const paths = area
-    ? sessionAreaPaths(area)
-    : inspectionPaths(scope, status);
+  const paths = area ? sessionAreaPaths(area) : inspectionPaths(scope, status);
   const dirty = paths.length > 0;
   const statusError = useGitStore(
     (state) => state.statusErrors[target.spacePath],
   );
   const reader = useMemo(() => createItemReader(), []);
-  const save = useChangesSave(target, open);
+  const save = useChangesSave(target, open && !repairOnly);
   // The version choice opens once "Changes" has closed and let go of focus.
   const versionChoiceRef = useRef<GitCommitRefusal | null>(null);
   // So does the composer that takes «Зафиксировать с агентом» (1.10).
-  const agent = useCommitWithAgent(target, open);
+  const agent = useCommitWithAgent(target, open && !repairOnly);
   const agentRequestRef = useRef<AgentRequest | null>(null);
 
   return (
@@ -248,27 +249,29 @@ function ChangesSheetContent({
           name={target.name}
         />
       )}
-      <ChangesSaveFooter
-        save={save}
-        dirty={dirty}
-        statusError={Boolean(statusError)}
-        fileScope={scope.kind === "file"}
-        onChooseVersion={(refusal) => {
-          versionChoiceRef.current = refusal;
-          onClose();
-        }}
-        agent={{
-          available: agent.available,
-          preparing: agent.preparing,
-          onCommit: () => {
-            void agent.prepare().then((request) => {
-              if (!request) return;
-              agentRequestRef.current = request;
-              onClose();
-            });
-          },
-        }}
-      />
+      {!repairOnly && (
+        <ChangesSaveFooter
+          save={save}
+          dirty={dirty}
+          statusError={Boolean(statusError)}
+          fileScope={scope.kind === "file"}
+          onChooseVersion={(refusal) => {
+            versionChoiceRef.current = refusal;
+            onClose();
+          }}
+          agent={{
+            available: agent.available,
+            preparing: agent.preparing,
+            onCommit: () => {
+              void agent.prepare().then((request) => {
+                if (!request) return;
+                agentRequestRef.current = request;
+                onClose();
+              });
+            },
+          }}
+        />
+      )}
       <div className="absolute top-3 right-3">
         <PeekCloseButton onClick={onClose} />
       </div>

@@ -175,6 +175,7 @@ impl ProjectAccess {
                 return Ok(LocalSelectionOutcome::ConfigUnreadable {
                     address: host.local_project_address(id),
                     project: Box::new(project),
+                    canonical_path: canonical,
                 });
             }
             Some(claim)
@@ -195,6 +196,74 @@ impl ProjectAccess {
             })
             .await?;
         Ok(LocalSelectionOutcome::Opened { address })
+    }
+
+    pub(super) async fn repair_config(
+        &self,
+        address: ProjectAddress,
+        expected_path: PathBuf,
+        expected_canonical: PathBuf,
+        action: svode_runtime::git::config_repair::ConfigRepairAction,
+        host: &(
+             impl svode_runtime::git::GitOperations
+             + svode_runtime::git::GitWorkingTreeOperations
+             + svode_runtime::git::GitInspectionStatsOperations
+         ),
+    ) -> std::result::Result<serde_json::Value, RuntimeError> {
+        use svode_runtime::git::config_repair;
+        let _gate = self.provisioning.lock().await;
+        let runtime = self.placement.identity();
+        let _startup = try_lock_startup(runtime.config_dir())
+            .await
+            .map_err(AppError::from)?;
+        let entry = runtime
+            .resolve_project(&address)
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        if Path::new(&entry.path) != expected_path {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let root = expected_path.canonicalize().map_err(AppError::from)?;
+        if root != expected_canonical {
+            return Err(RuntimeError::AddressDenied);
+        }
+        // An operational route has its own normal Changes flow.
+        if self.placement.serves(&root) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let (_preparing, _lease) = self.prepare_path(&root)?;
+        let claim = self.owner.claim_project(&root).map_err(AppError::from)?;
+        claim.validate(&expected_path).map_err(AppError::from)?;
+        check_registration(runtime.config_dir(), &root, Some(&address.project_id))?;
+        let _claim = self.placement.projects().preparation_claim(&root, claim)?;
+        config_repair::exact_file(&root)?;
+        let (_, unreadable) = svode_runtime::project_provisioning::read_registered_config(&root)?;
+        if action.needs_conflict()
+            && !matches!(unreadable, Some(space_config::Unreadable::Conflict))
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let cli = self
+            .placement
+            .git_runtime()
+            .require_cli()
+            .map_err(AppError::from)?;
+        if svode_core::git::access::resolve_repository(&cli, &root)
+            .await
+            .map_err(AppError::from)?
+            != root
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        if action.needs_conflict()
+            && !host
+                .git_conflict_kinds(svode_core::system_path::user_facing_path(&root))
+                .await?
+                .iter()
+                .any(|kind| kind.path == config_repair::CONFIG_PATH && kind.also.is_empty())
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        config_repair::execute(host, &root, action).await
     }
 
     /// Preparation and retirement enter the same short path fence. Accept

@@ -48,6 +48,14 @@ pub(crate) enum SessionContentRequest {
         lease: Option<Uuid>,
         expected_participant: Option<Uuid>,
     },
+    #[serde(rename = "session_content_native_open")]
+    NativeOpen {
+        project_path: String,
+        session: SessionKey,
+        reference: SessionSourceReference,
+        lease: Option<Uuid>,
+        expected_participant: Option<Uuid>,
+    },
     #[serde(rename = "session_content_validate")]
     Validate { capability_token: String },
     #[serde(rename = "session_content_revoke")]
@@ -316,6 +324,47 @@ impl SessionSourceRoute {
         };
         self.current(app)?;
         Ok(value)
+    }
+
+    /// A deliberate native open may use an exact observation which cannot be
+    /// previewed. The same route and epoch remain fixed through the handoff,
+    /// and only the same-device authenticated host can issue its proof.
+    async fn native_open(
+        &self,
+        app: &AppHandle,
+        session: SessionKey,
+        reference: SessionSourceReference,
+    ) -> Result<Value, RuntimeError> {
+        self.current(app)?;
+        let Placement::Remote(route) = &self.placement else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        route
+            .native_observed_path(
+                svode_runtime::content_source::native::NativeSource::SessionFile {
+                    session,
+                    reference,
+                    expected_participant: self.owner.participant_id,
+                },
+                |proof| {
+                    self.with_current(app, || {
+                        app.state::<ContentSourceState>().with_current_epoch(
+                            &self.label,
+                            self.epoch,
+                            || {
+                                crate::external_apps::open_file(app, proof.require_current()?, None)
+                                    .map(|_| Value::Null)
+                                    .map_err(|_| {
+                                        RuntimeError::from(crate::AppError::General(
+                                            "Could not open source".into(),
+                                        ))
+                                    })
+                            },
+                        )
+                    })
+                },
+            )
+            .await
     }
 
     pub(crate) fn web_remote(&self) -> Option<Arc<RemoteProject>> {
@@ -669,6 +718,19 @@ impl SessionContentBinding {
         Ok(())
     }
 
+    pub(super) async fn native_effect<T>(
+        &self,
+        app: &AppHandle,
+        effect: impl FnOnce(&Path) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        self.current(app)?;
+        let Placement::Remote(route) = &self.route.placement else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        let proof = route.native_issued_path(&self.token, true).await?;
+        self.publish_export(app, || effect(proof.require_current()?))
+    }
+
     pub(crate) fn publish_export<T>(
         &self,
         app: &AppHandle,
@@ -765,7 +827,7 @@ impl SessionContentRoutes {
         &self,
         app: &AppHandle,
         route: SessionSourceRoute,
-        value: Value,
+        mut value: Value,
         web_parent: Option<String>,
     ) -> Result<Value, RuntimeError> {
         let token = value["capabilityToken"]
@@ -777,6 +839,9 @@ impl SessionContentRoutes {
             route.release(app, &token);
             return Err(error);
         }
+        value["nativeOpen"] = json!(
+            matches!(&route.placement, Placement::Remote(remote) if remote.is_prepared_local())
+        );
         let binding = Arc::new(SessionContentBinding {
             route,
             token: token.clone(),
@@ -862,6 +927,26 @@ impl SessionContentRequest {
                 )
                 .await?;
                 route.html_preview(app, session, reference).await
+            }
+            Self::NativeOpen {
+                project_path,
+                session,
+                reference,
+                lease,
+                expected_participant,
+            } => {
+                let route = SessionSourceRoute::admit(
+                    app,
+                    label,
+                    window,
+                    epoch,
+                    copy_session,
+                    &project_path,
+                    lease,
+                    expected_participant,
+                )
+                .await?;
+                route.native_open(app, session, reference).await
             }
             Self::Validate { capability_token } => {
                 routes

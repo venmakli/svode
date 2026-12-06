@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
 import { getRootOpeningEpoch } from "@/features/space";
+import {
+  isHostOwnedProject,
+  isRemoteCopyKey,
+} from "@/platform/runtime/copy-address";
+import { toast } from "sonner";
 import type {
   LocalDocumentFile,
   DocumentSourceDescriptor,
@@ -9,6 +14,8 @@ import { filePreferenceKey } from "@/features/external-open";
 import type { MediaSourceSessionDto } from "@/platform/media/media-api";
 import {
   issueSessionContentSource,
+  openObservedSessionFile,
+  sessionNativeExternal,
   revokeContentSource,
   type ContentSourceHandle,
 } from "@/platform/content-source/content-source-api";
@@ -22,7 +29,7 @@ type Viewer =
   | { kind: "media"; file: LocalMediaFile };
 type State =
   | { phase: "loading" }
-  | { phase: "failed"; reason: string }
+  | { phase: "failed"; reason: string; nativeOpen: boolean }
   | { phase: "ready"; viewer: Viewer };
 
 function failure(error: unknown): string {
@@ -39,6 +46,17 @@ function failure(error: unknown): string {
       return m.sessions_chat_media_too_large();
   }
   return m.sessions_chat_source_unavailable();
+}
+
+function nativeEligibleFailure(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === "object" &&
+    "kind" in error &&
+    ["unsupported_format", "external_only", "resource_limit"].includes(
+      String(error.kind),
+    ),
+  );
 }
 
 function release(source: Facts) {
@@ -82,6 +100,7 @@ export function useSessionFileViewer(attachment: Attachment) {
           return;
         }
         initial = source;
+        let externalSource = source;
         const take = async () => {
           const pending = initial;
           initial = undefined;
@@ -89,14 +108,37 @@ export function useSessionFileViewer(attachment: Attachment) {
             if (pending) release(pending);
             throw { kind: "source_changed" };
           }
-          return pending ?? admit();
+          externalSource = pending ?? (await admit());
+          return externalSource;
         };
         const externalOpen = {
           preferenceKey: filePreferenceKey(source.displayName),
-          listApps: async () => [],
-          open: async () => {
-            throw new Error(m.sessions_chat_source_unavailable());
-          },
+          listApps: () =>
+            source.nativeOpen && current()
+              ? sessionNativeExternal<
+                  import("@/platform/project-openers").ExternalAppDto[]
+                >(externalSource.capabilityToken, { kind: "list" })
+              : Promise.resolve([]),
+          open: (appId: string | null) =>
+            source.nativeOpen && current()
+              ? sessionNativeExternal<void>(externalSource.capabilityToken, {
+                  kind: "open",
+                  appId,
+                })
+              : Promise.reject(new Error(m.sessions_chat_source_unavailable())),
+          ...(source.nativeOpen
+            ? {
+                reveal: () =>
+                  current()
+                    ? sessionNativeExternal<void>(
+                        externalSource.capabilityToken,
+                        { kind: "reveal" },
+                      )
+                    : Promise.reject(
+                        new Error(m.sessions_chat_source_unavailable()),
+                      ),
+              }
+            : {}),
         };
         const viewer: Viewer =
           "family" in source
@@ -105,6 +147,7 @@ export function useSessionFileViewer(attachment: Attachment) {
                 file: {
                   path: source.displayName,
                   sessionSourceKey: source.capabilityToken,
+                  sessionNativeOpen: source.nativeOpen,
                   externalOpen,
                   createSource: async () => {
                     const next = await take();
@@ -121,6 +164,7 @@ export function useSessionFileViewer(attachment: Attachment) {
                 file: {
                   path: source.displayName,
                   sessionSourceKey: source.capabilityToken,
+                  sessionNativeOpen: source.nativeOpen,
                   externalOpen,
                   inspect: async () => {
                     const next = await take();
@@ -182,7 +226,11 @@ export function useSessionFileViewer(attachment: Attachment) {
           setResult({
             attachment,
             attempt,
-            state: { phase: "failed", reason: failure(error) },
+            state: {
+              phase: "failed",
+              reason: failure(error),
+              nativeOpen: nativeEligibleFailure(error),
+            },
           });
       });
     return () => {
@@ -190,5 +238,25 @@ export function useSessionFileViewer(attachment: Attachment) {
       if (initial) release(initial);
     };
   }, [attachment, attempt]);
-  return { state, retry: () => setAttempt((value) => value + 1) };
+  const nativeCurrent = () =>
+    Boolean(
+      attachment.sessionFile &&
+      attachment.openingEpoch === getRootOpeningEpoch() &&
+      !isRemoteCopyKey(attachment.sessionFile.projectPath) &&
+      (attachment.hostNativeOpen ||
+        isHostOwnedProject(attachment.sessionFile.projectPath)),
+    );
+  return {
+    state,
+    retry: () => setAttempt((value) => value + 1),
+    openNative:
+      state.phase === "failed" && state.nativeOpen && nativeCurrent()
+        ? () => {
+            if (nativeCurrent() && attachment.sessionFile)
+              void openObservedSessionFile(attachment.sessionFile).catch(() =>
+                toast.error(m.sessions_chat_source_unavailable()),
+              );
+          }
+        : undefined,
+  };
 }

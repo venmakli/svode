@@ -3,7 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import * as m from "@/paraglide/messages.js";
 import { listenScopedSignal } from "@/platform/runtime/signals";
-import type { ExternalOpenBinding } from "@/features/external-open";
+import {
+  filePreferenceKey,
+  type ExternalOpenBinding,
+} from "@/features/external-open";
+import { sessionNativeExternal } from "@/platform/content-source/content-source-api";
+import type { ExternalAppDto } from "@/platform/project-openers";
 
 import {
   documentExternalOpenTarget,
@@ -302,17 +307,38 @@ export function useHtmlDocument(stableTarget: DocumentTarget) {
     setRequestKey((key) => key + 1);
   }, [retire, sessionHtml]);
 
+  const nativeSessionToken =
+    sessionHtml && source?.nativeOpen ? source.capabilityToken : undefined;
   const externalOpen = useMemo<ExternalOpenBinding>(
     () => ({
-      target: documentExternalOpenTarget(stableTarget, () =>
-        setExternalOpenError(null),
-      ),
+      target: nativeSessionToken
+        ? {
+            preferenceKey: filePreferenceKey(stableTarget.path),
+            listApps: () =>
+              sessionNativeExternal<ExternalAppDto[]>(nativeSessionToken, {
+                kind: "list",
+              }),
+            open: (appId) => {
+              setExternalOpenError(null);
+              return sessionNativeExternal<void>(nativeSessionToken, {
+                kind: "open",
+                appId,
+              });
+            },
+            reveal: () =>
+              sessionNativeExternal<void>(nativeSessionToken, {
+                kind: "reveal",
+              }),
+          }
+        : documentExternalOpenTarget(stableTarget, () =>
+            setExternalOpenError(null),
+          ),
       onError: (error) => {
         console.error("Failed to open document externally:", error);
         setExternalOpenError("external_open_failed");
       },
     }),
-    [stableTarget],
+    [stableTarget, nativeSessionToken],
   );
 
   return {

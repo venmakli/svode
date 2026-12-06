@@ -5,6 +5,7 @@ pub mod identity;
 use std::collections::BTreeMap;
 
 pub mod channel_projection;
+pub mod config_repair;
 mod inspection;
 mod inspection_stats;
 #[cfg(test)]

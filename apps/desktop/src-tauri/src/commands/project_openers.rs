@@ -1,7 +1,9 @@
 use std::{path::Path, path::PathBuf, process::Command};
 
+use crate::runtime::remote::native_intents;
 use serde::Deserialize;
-use tauri::AppHandle;
+use svode_runtime::{RuntimeError, content_source::native::NativeSource};
+use tauri::{AppHandle, WebviewWindow};
 
 use crate::{
     AppError,
@@ -142,15 +144,56 @@ pub fn list_project_openers() -> Vec<ExternalAppDto> {
         .collect()
 }
 
-/// Opens the project directory in `app`, or in the OS default application when absent.
+/// Opens the selected directory in `app`, or in the OS default application.
 #[tauri::command]
-pub fn open_project_in_tool(project_path: String, app: Option<String>) -> Result<(), AppError> {
-    let project_dir = resolve_project_dir(&project_path)?;
+pub async fn open_project_in_tool(
+    window: WebviewWindow,
+    project_path: String,
+    app: Option<String>,
+    registered_id: Option<String>,
+    source_project_path: Option<String>,
+    session_id: Option<String>,
+) -> Result<(), AppError> {
+    if native_intents::prepared(&window) {
+        let effect =
+            |path: &Path| open_project_dir(path, app.as_deref()).map_err(RuntimeError::from);
+        return match (source_project_path.as_deref(), session_id) {
+            (Some(project), Some(session_id)) if registered_id.is_none() => {
+                native_intents::source_effect(
+                    &window,
+                    Some(project),
+                    NativeSource::SessionCwd {
+                        session_id,
+                        cwd: project_path,
+                    },
+                    effect,
+                )
+                .await
+            }
+            (None, None) => {
+                native_intents::project_effect(
+                    &window,
+                    &project_path,
+                    registered_id.as_deref(),
+                    effect,
+                )
+                .await
+            }
+            _ => Err(RuntimeError::AddressDenied),
+        }
+        .map_err(native_intents::native_app_error);
+    }
+    native_intents::require_legacy(&window, &[&project_path])
+        .map_err(native_intents::native_app_error)?;
+    open_project_dir(&resolve_project_dir(&project_path)?, app.as_deref())
+}
+
+fn open_project_dir(project_dir: &Path, app: Option<&str>) -> Result<(), AppError> {
     let tool = match app {
-        Some(app) => resolve_available_opener(&app, &available_openers())?,
+        Some(app) => resolve_available_opener(app, &available_openers())?,
         None => DEFAULT_DIRECTORY_OPENER,
     };
-
+    let project_dir = PathBuf::from(system_path::user_facing_path(project_dir));
     match tool {
         ProjectOpenerId::Vscode => open_vscode(&project_dir),
         ProjectOpenerId::Cursor => open_cursor(&project_dir),
@@ -160,43 +203,101 @@ pub fn open_project_in_tool(project_path: String, app: Option<String>) -> Result
     }
 }
 
+async fn with_artifact_path<T>(
+    window: &WebviewWindow,
+    target: &ArtifactOpenerTarget,
+    project_path: Option<String>,
+    source: Option<NativeSource>,
+    effect: impl FnOnce(&Path) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    if native_intents::prepared(window) {
+        // A Context item supplies its catalogue identity instead of trusting
+        // its rendered owner path; Changes supplies a registered Space file.
+        let source = source.unwrap_or_else(|| NativeSource::Artifact {
+            owner_root: target.owner_root.clone(),
+            canonical_artifact_path: target.canonical_artifact_path.clone(),
+        });
+        if !matches!(
+            &source,
+            NativeSource::Artifact { .. } | NativeSource::Context { .. }
+        ) {
+            return Err(AppError::RuntimeCapabilityUnavailable);
+        }
+        return native_intents::source_effect(window, project_path.as_deref(), source, |path| {
+            effect(path).map_err(RuntimeError::from)
+        })
+        .await
+        .map_err(native_intents::native_app_error);
+    }
+    native_intents::require_legacy(
+        window,
+        &[&target.owner_root, &target.canonical_artifact_path],
+    )
+    .map_err(native_intents::native_app_error)?;
+    let (_, path) = resolve_artifact_target(target)?;
+    effect(&path)
+}
+
 /// Applications the OS offers for an artifact file, its default first.
 #[tauri::command]
-pub fn list_artifact_apps(target: ArtifactOpenerTarget) -> Result<Vec<ExternalAppDto>, AppError> {
-    let (_, artifact_path) = resolve_artifact_target(&target)?;
-    Ok(external_apps::file_apps(&artifact_path))
+pub async fn list_artifact_apps(
+    window: WebviewWindow,
+    target: ArtifactOpenerTarget,
+    project_path: Option<String>,
+    source: Option<NativeSource>,
+) -> Result<Vec<ExternalAppDto>, AppError> {
+    with_artifact_path(&window, &target, project_path, source, |path| {
+        Ok(external_apps::file_apps(path))
+    })
+    .await
 }
 
 /// Opens an artifact file in `app_id`, or in the OS default application when absent.
 #[tauri::command]
-pub fn open_artifact_in_app(
+pub async fn open_artifact_in_app(
     app: AppHandle,
+    window: WebviewWindow,
     target: ArtifactOpenerTarget,
+    project_path: Option<String>,
+    source: Option<NativeSource>,
     app_id: Option<String>,
 ) -> Result<(), AppError> {
-    let (_, artifact_path) = resolve_artifact_target(&target)?;
-    external_apps::open_file(&app, &artifact_path, app_id.as_deref()).map_err(|err| {
-        AppError::General(format!(
-            "Failed to open {}: {err:?}",
-            target.canonical_artifact_path
-        ))
+    with_artifact_path(&window, &target, project_path, source, |path| {
+        external_apps::open_file(&app, path, app_id.as_deref()).map_err(|err| {
+            AppError::General(format!(
+                "Failed to open {}: {err:?}",
+                target.canonical_artifact_path
+            ))
+        })
     })
+    .await
 }
 
-/// Shows an artifact file selected in the file manager, the only tool an
-/// artifact is opened in.
+/// Shows the exact artifact selected in the file manager.
 #[tauri::command]
-pub fn open_artifact_in_tool(target: ArtifactOpenerTarget, tool: String) -> Result<(), AppError> {
+pub async fn open_artifact_in_tool(
+    window: WebviewWindow,
+    target: ArtifactOpenerTarget,
+    project_path: Option<String>,
+    source: Option<NativeSource>,
+    tool: String,
+) -> Result<(), AppError> {
+    require_artifact_tool(&tool)?;
+    with_artifact_path(&window, &target, project_path, source, |path| {
+        external_apps::reveal_file(path).map_err(|err| {
+            AppError::General(format!("Failed to open {}: {err}", file_manager_label()))
+        })
+    })
+    .await
+}
+
+fn require_artifact_tool(tool: &str) -> Result<(), AppError> {
     if tool != ProjectOpenerId::FileManager.as_str() {
         return Err(AppError::General(format!(
             "External app is not available for an artifact: {tool}"
         )));
     }
-    // Re-resolve immediately before spawning: a discovered alias may have gone stale
-    // or changed its canonical target since the Agent Context snapshot was produced.
-    let (_, artifact_path) = resolve_artifact_target(&target)?;
-    external_apps::reveal_file(&artifact_path)
-        .map_err(|err| AppError::General(format!("Failed to open {}: {err}", file_manager_label())))
+    Ok(())
 }
 
 fn available_openers() -> Vec<ProjectOpenerId> {
@@ -838,20 +939,8 @@ mod tests {
 
     #[test]
     fn artifact_opens_only_in_the_file_manager() {
-        let temp = tempdir().expect("tempdir");
-        let artifact = temp.path().join("AGENTS.md");
-        std::fs::write(&artifact, "instructions").expect("artifact");
-
-        let error = open_artifact_in_tool(
-            ArtifactOpenerTarget {
-                owner_root: temp.path().to_string_lossy().into_owned(),
-                canonical_artifact_path: artifact.to_string_lossy().into_owned(),
-            },
-            ProjectOpenerId::Vscode.as_str().to_string(),
-        )
-        .expect_err("an editor must be rejected for an artifact");
-
-        assert!(matches!(error, AppError::General(_)));
+        assert!(require_artifact_tool(ProjectOpenerId::Vscode.as_str()).is_err());
+        assert!(require_artifact_tool(ProjectOpenerId::FileManager.as_str()).is_ok());
     }
 
     #[test]

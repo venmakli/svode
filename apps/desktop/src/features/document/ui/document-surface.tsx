@@ -99,7 +99,8 @@ export function DocumentSurface({
   );
   const chrome = { changes, onClose, onOpenFullPage, renderMainHeader };
   const title = documentDisplayName(target.path);
-  return (target.kind === "local" && target.sessionHtmlSource) || documentFormatFromPath(target.path) === "html" ? (
+  return (target.kind === "local" && target.sessionHtmlSource) ||
+    documentFormatFromPath(target.path) === "html" ? (
     <HtmlDocumentSurface
       key={documentTargetKey(target)}
       target={target}
@@ -128,11 +129,15 @@ function PreviewDocumentSurface({
       }
     : undefined;
   const openWith = useExternalOpenGroup(session.externalOpen);
-  const remote = (target.kind === "local" && Boolean(target.sessionSourceKey)) || isRemoteCopyKey(
-    target.kind === "local"
-      ? target.sourceScope?.projectPath
-      : target.projectPath,
-  );
+  const remote =
+    (target.kind === "local" &&
+      Boolean(target.sessionSourceKey) &&
+      !target.sessionNativeOpen) ||
+    isRemoteCopyKey(
+      target.kind === "local"
+        ? target.sourceScope?.projectPath
+        : target.projectPath,
+    );
   const info = session.source ? (
     <DocumentDetailsPopover
       source={session.source}

@@ -22,6 +22,8 @@ export interface Attachment {
   /** Explicit origin of a draft file. Retained references are history-only. */
   source?: "device" | "host" | "retained" | "session";
   sessionFile?: SessionSourceIntent;
+  /** Explicit same-device source presentation; native still proves the observation. */
+  hostNativeOpen?: boolean;
   openingEpoch?: number;
   sourceProject?:string;
 }

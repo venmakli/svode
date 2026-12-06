@@ -26,6 +26,10 @@ test("personal local session ordinary outside files require a proof; existing pr
   expect(requiresSessionSource(local, "/outside/folder/")).toBe(false);
   expect(requiresSessionSource(local, "/outside/notes.txt")).toBe(false);
   expect(requiresSessionSource(local, "/outside/legacy.doc")).toBe(false);
+  const prepared = { ...local, hostOwned: true };
+  expect(requiresSessionSource(prepared, "/outside/legacy.doc")).toBe(true);
+  expect(requiresSessionSource(prepared, "/outside/folder/")).toBe(true);
+  expect(requiresSessionSource(prepared, "/project/Report.pdf")).toBe(false);
   expect(
     requiresSessionSource({ ...local, remote: true }, "/project/Report.pdf"),
   ).toBe(true);
@@ -67,7 +71,6 @@ test("an observed history reference is not a device or host composer input", () 
   ).toBeNull();
 });
 
-
 test("prepared local source keeps project media tiles but requires exact host proof", () => {
   const prepared = { ...local, hostOwned: true };
   // Preserve local artifact navigation and its HTML-to-App rule. The
@@ -79,6 +82,8 @@ test("prepared local source keeps project media tiles but requires exact host pr
   expect(requiresSessionSource(prepared, "/project/Page.md")).toBe(false);
   expect(showsHostMediaTile(prepared, "/project/Clip.mp4")).toBe(true);
   expect(showsHostMediaTile(prepared, "/outside/Clip.mp4")).toBe(false);
-  expect(showsHostMediaTile({ ...prepared, remote: true }, "/project/Clip.mp4")).toBe(false);
+  expect(
+    showsHostMediaTile({ ...prepared, remote: true }, "/project/Clip.mp4"),
+  ).toBe(false);
   expect(showsHostMediaTile(local, "/project/Clip.mp4")).toBe(false);
 });

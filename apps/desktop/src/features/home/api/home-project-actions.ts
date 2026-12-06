@@ -15,8 +15,11 @@ export function listenHomeProjectWindowsChanged(
 }
 
 /** Shows the project folder in the file manager of the OS. */
-export function revealHomeProjectFolder(projectPath: string): Promise<void> {
-  return openProjectInApp(projectPath, "file_manager");
+export function revealHomeProjectFolder(
+  projectPath: string,
+  registeredId: string,
+): Promise<void> {
+  return openProjectInApp(projectPath, "file_manager", registeredId);
 }
 
 export function copyHomeProjectPath(projectPath: string): Promise<void> {

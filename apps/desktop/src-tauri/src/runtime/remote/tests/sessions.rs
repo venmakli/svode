@@ -156,6 +156,8 @@ async fn exercise(binary: PathBuf) {
     fs::create_dir_all(&personal).unwrap();
     fs::write(personal.join("Report.pdf"), b"%PDF Personal session bytes").unwrap();
     fs::write(personal.join("view.html"), "<p>Personal session HTML</p>").unwrap();
+    fs::write(personal.join("unsupported.dat"), b"No renderer preview").unwrap();
+    fs::create_dir(personal.join("folder")).unwrap();
     let provider_store = root.join("agent-store");
     let fake = root.join("fixture-acp");
     svode_testkit::write_executable(&fake, include_str!("fixtures/session-agent.py")).unwrap();
@@ -480,6 +482,105 @@ async fn exercise(binary: PathBuf) {
             .call("content_source_session_issue", wrong_item, None)
             .await
             .is_err()
+    );
+    // A deliberate native open can use the same exact item proof even
+    // when the media format cannot acquire a renderer preview descriptor.
+    use svode_runtime::content_source::native::{NativePathProof, NativeSource};
+    let unsupported = personal.join("unsupported.dat");
+    let native_request = session_source(&unsupported, &alias);
+    assert!(
+        first
+            .call("content_source_session_issue", native_request.clone(), None)
+            .await
+            .is_err()
+    );
+    let native_source = |request: &Value| NativeSource::SessionFile {
+        session: serde_json::from_value(request["session"].clone()).unwrap(),
+        reference: serde_json::from_value(request["reference"].clone()).unwrap(),
+        expected_participant: serde_json::from_value(request["expectedParticipant"].clone())
+            .unwrap(),
+    };
+    let proof = routes
+        .native_source(
+            "first",
+            Some(alias.to_str().unwrap()),
+            native_source(&native_request),
+            |path| {
+                assert_eq!(path, unsupported);
+                assert_eq!(fs::read(path).unwrap(), b"No renderer preview");
+                NativePathProof::inspect(path, false)
+            },
+        )
+        .await
+        .unwrap();
+    let mut denied = native_request.clone();
+    denied["reference"]["item"]["itemId"] = json!("other-item");
+    assert!(
+        routes
+            .native_source(
+                "first",
+                Some(alias.to_str().unwrap()),
+                native_source(&denied),
+                |_| -> Result<(), RuntimeError> { panic!("wrong item handed off") }
+            )
+            .await
+            .is_err()
+    );
+    let mut wrong_participant = native_request.clone();
+    wrong_participant["expectedParticipant"] = json!(uuid::Uuid::new_v4());
+    assert!(
+        routes
+            .native_source(
+                "first",
+                Some(alias.to_str().unwrap()),
+                native_source(&wrong_participant),
+                |_| -> Result<(), RuntimeError> { panic!("wrong owner handed off") }
+            )
+            .await
+            .is_err()
+    );
+    let unobserved = session_source(&personal.join("unobserved.dat"), &alias);
+    fs::write(personal.join("unobserved.dat"), b"other file").unwrap();
+    assert!(
+        routes
+            .native_source(
+                "first",
+                Some(alias.to_str().unwrap()),
+                native_source(&unobserved),
+                |_| -> Result<(), RuntimeError> { panic!("unobserved path handed off") }
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        routes
+            .native_source(
+                "other",
+                Some(other.to_str().unwrap()),
+                native_source(&native_request),
+                |_| -> Result<(), RuntimeError> { panic!("other copy handed off") }
+            )
+            .await
+            .is_err()
+    );
+    fs::write(&unsupported, b"Changed after proof").unwrap();
+    assert!(proof.require_current().is_err());
+    let folder = personal.join("folder");
+    let directory = session_source(&folder, &alias);
+    assert_eq!(
+        routes
+            .native_source(
+                "first",
+                Some(alias.to_str().unwrap()),
+                native_source(&directory),
+                |path| {
+                    assert!(path.is_dir());
+                    Ok(path.to_path_buf())
+                }
+            )
+            .await
+            .unwrap(),
+        folder
     );
     let html_request = session_source(&personal.join("view.html"), &alias);
     assert_eq!(

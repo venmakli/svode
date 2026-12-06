@@ -2004,7 +2004,12 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
           )!,
         );
         expect(openedApps).toEqual([
-          { projectPath: "/project", app: "iterm2" },
+          {
+            projectPath: "/project",
+            app: "iterm2",
+            sourceProjectPath: "/project",
+            sessionId: "codex:choice",
+          },
         ]);
         expect(primaryButton().getAttribute("aria-label")).toBe(
           m.external_open_in({ name: "iTerm2" }),
@@ -2021,8 +2026,18 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
         );
         await click(primaryButton());
         expect(openedApps).toEqual([
-          { projectPath: "/project", app: "iterm2" },
-          { projectPath: "/project", app: "iterm2" },
+          {
+            projectPath: "/project",
+            app: "iterm2",
+            sourceProjectPath: "/project",
+            sessionId: "codex:choice",
+          },
+          {
+            projectPath: "/project",
+            app: "iterm2",
+            sourceProjectPath: "/project",
+            sessionId: "codex:choice",
+          },
         ]);
 
         // Choosing the Svode terminal forgets it: the chat of the pair is primary.

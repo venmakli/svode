@@ -181,6 +181,13 @@ pub enum FileResolution {
         #[serde(skip)]
         language: MessageLanguage,
     },
+    /// A host-admitted degraded root repair. Never a wire choice. Keep
+    /// the exact config-only fence inside the repository operation lock.
+    #[serde(skip)]
+    ConfigRepair {
+        expected_version: String,
+        resolution: Box<FileResolution>,
+    },
 }
 
 impl FileResolution {
@@ -861,6 +868,59 @@ pub async fn resolve(
             finding,
         })
     };
+    let resolution = if let FileResolution::ConfigRepair {
+        expected_version,
+        resolution,
+    } = resolution
+    {
+        if path != ".svode/config.json"
+            || !matches!(
+                resolution.as_ref(),
+                FileResolution::Places { .. } | FileResolution::Side { .. }
+            )
+            || !conflict
+                .ours
+                .as_ref()
+                .is_some_and(|stage| stage.is_regular_file())
+            || !conflict
+                .theirs
+                .as_ref()
+                .is_some_and(|stage| stage.is_regular_file())
+        {
+            return Err(GitError::Conflict(
+                "Configuration repair requires both versions of the same file".into(),
+            ));
+        }
+        let exact = conflict_kind::unresolved(cli, repo)
+            .await?
+            .into_iter()
+            .any(|kind| {
+                kind.path == path
+                    && kind.also.is_empty()
+                    && matches!(kind.kind, ConflictKind::Text | ConflictKind::AddAdd)
+            });
+        let file = repo.join(&path);
+        if !exact
+            || conflict_kind::is_binary(cli, repo, &conflict).await?
+            || !file
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+            || file.canonicalize().ok().as_ref() != Some(&file)
+        {
+            return Err(GitError::Conflict(
+                "Configuration repair cannot rename, replace or remove another file".into(),
+            ));
+        }
+        let Some(content) = read_working(&file)? else {
+            return unresolved(ResolutionFinding::Changed);
+        };
+        if version_of(&content) != *expected_version {
+            return unresolved(ResolutionFinding::Changed);
+        }
+        resolution.as_ref()
+    } else {
+        resolution
+    };
     if !matches!(resolution, FileResolution::Places { .. }) {
         let kind = conflict_kind::unresolved(cli, repo)
             .await?
@@ -940,7 +1000,9 @@ pub async fn resolve(
             }
             bytes
         }
-        FileResolution::Delete | FileResolution::KeepBoth { .. } => {
+        FileResolution::Delete
+        | FileResolution::KeepBoth { .. }
+        | FileResolution::ConfigRepair { .. } => {
             return Err(GitError::Conflict(format!(
                 "{path} is resolved as a whole file"
             )));

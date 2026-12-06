@@ -6,6 +6,7 @@ mod data;
 mod device_agents;
 mod git;
 mod imports;
+mod native_intents;
 mod process_apps;
 mod recovery;
 mod routines;

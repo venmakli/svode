@@ -1,11 +1,14 @@
 use std::path::Path;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use super::MediaSourceState;
 use crate::external_apps::{self, ExternalAppDto};
+use crate::runtime::remote::native_intents;
 use svode_core::system_path;
+use svode_runtime::{RuntimeError, content_source::native::NativeSource};
+
 use svode_runtime::content_source::media::{
     MediaSourceDescriptor, MediaSourceError, inspect_local_media_source,
     resolve_local_media_for_external, resolve_media_source_for_external,
@@ -48,55 +51,104 @@ pub(crate) fn media_revoke_source(state: State<'_, MediaSourceState>, capability
     state.revoke(&capability_token);
 }
 
+fn media_native_error(error: RuntimeError) -> MediaSourceError {
+    if let RuntimeError::Operation { evidence, .. } = &error {
+        match evidence["kind"].as_str() {
+            Some("source_missing") => return MediaSourceError::SourceMissing,
+            Some("source_changed") => return MediaSourceError::SourceChanged,
+            Some("unsupported_format") => return MediaSourceError::UnsupportedFormat,
+            Some("external_open_failed") => return MediaSourceError::ExternalOpenFailed,
+            _ => {}
+        }
+    }
+    MediaSourceError::SourceUnavailable
+}
+
+fn resolve_external_path(
+    project_path: &str,
+    space_id: Option<&str>,
+    target_path: &str,
+) -> Result<std::path::PathBuf, MediaSourceError> {
+    resolve_media_source_for_external(Path::new(project_path), space_id, target_path)
+}
+
+async fn with_external_path<T>(
+    window: &WebviewWindow,
+    project_path: String,
+    space_id: Option<String>,
+    target_path: String,
+    effect: impl FnOnce(&Path) -> Result<T, MediaSourceError>,
+) -> Result<T, MediaSourceError> {
+    if native_intents::prepared(window) {
+        return native_intents::source_effect(
+            window,
+            Some(&project_path),
+            NativeSource::Media {
+                space_id,
+                target_path,
+            },
+            |path| {
+                effect(path).map_err(|error| RuntimeError::Operation {
+                    code: "content_source".into(),
+                    evidence: serde_json::to_value(error).unwrap_or_default(),
+                })
+            },
+        )
+        .await
+        .map_err(media_native_error);
+    }
+    native_intents::require_legacy(window, &[&project_path, &target_path])
+        .map_err(media_native_error)?;
+    effect(&resolve_external_path(
+        &project_path,
+        space_id.as_deref(),
+        &target_path,
+    )?)
+}
+
 #[tauri::command]
-pub(crate) fn media_list_external_apps(
+pub(crate) async fn media_list_external_apps(
+    window: WebviewWindow,
     project_path: String,
     space_id: Option<String>,
     target_path: String,
 ) -> Result<Vec<ExternalAppDto>, MediaSourceError> {
-    let path = resolve_media_source_for_external(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-    )?;
-    Ok(external_apps::file_apps(&path))
+    with_external_path(&window, project_path, space_id, target_path, |path| {
+        Ok(external_apps::file_apps(path))
+    })
+    .await
 }
 
-/// Opens the Media in `app_id`, or in the OS default application when absent.
 #[tauri::command]
-pub(crate) fn media_open_external(
+pub(crate) async fn media_open_external(
     app: AppHandle,
+    window: WebviewWindow,
     project_path: String,
     space_id: Option<String>,
     target_path: String,
     app_id: Option<String>,
 ) -> Result<(), MediaSourceError> {
-    let path = resolve_media_source_for_external(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-    )?;
-    external_apps::open_file(&app, &path, app_id.as_deref())
-        .map_err(|_| MediaSourceError::ExternalOpenFailed)
+    with_external_path(&window, project_path, space_id, target_path, |path| {
+        external_apps::open_file(&app, path, app_id.as_deref())
+            .map_err(|_| MediaSourceError::ExternalOpenFailed)
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn media_reveal_external(
+pub(crate) async fn media_reveal_external(
+    window: WebviewWindow,
     project_path: String,
     space_id: Option<String>,
     target_path: String,
 ) -> Result<(), MediaSourceError> {
-    let path = resolve_media_source_for_external(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-    )?;
-    external_apps::reveal_file(Path::new(&system_path::user_facing_path(&path)))
-        .map_err(|_| MediaSourceError::ExternalOpenFailed)
+    with_external_path(&window, project_path, space_id, target_path, |path| {
+        external_apps::reveal_file(Path::new(&system_path::user_facing_path(path)))
+            .map_err(|_| MediaSourceError::ExternalOpenFailed)
+    })
+    .await
 }
 
-/// Applications the OS offers for a local media file by its absolute path:
-/// media of an agent session outside the project (DF-233 R3).
 #[tauri::command]
 pub(crate) fn media_local_list_external_apps(
     path: String,
@@ -174,7 +226,6 @@ mod external_app_tests {
 
     #[test]
     fn external_apps_are_listed_only_for_resolved_local_media() {
-        use super::media_list_external_apps;
         let temp = tempfile::tempdir().unwrap();
         svode_core::space_config::write(
             temp.path(),
@@ -201,14 +252,15 @@ mod external_app_tests {
         let project = temp.path().to_string_lossy().into_owned();
 
         assert!(matches!(
-            media_list_external_apps(project.clone(), None, "../outside.png".into()),
+            resolve_external_path(&project, None, "../outside.png"),
             Err(MediaSourceError::SourceUnavailable)
         ));
         assert!(matches!(
-            media_list_external_apps(project.clone(), None, "pointer.png".into()),
+            resolve_external_path(&project, None, "pointer.png"),
             Err(MediaSourceError::SourceUnavailable)
         ));
-        let apps = media_list_external_apps(project, None, "photo.png".into()).unwrap();
+        let apps =
+            external_apps::file_apps(&resolve_external_path(&project, None, "photo.png").unwrap());
         assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
         #[cfg(target_os = "macos")]
         assert!(apps.first().is_some_and(|app| app.is_default));

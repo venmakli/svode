@@ -39,7 +39,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     mp3: ["audio", "audio/mpeg"],
   };
   let token = 0;
-  let sessionMode: "ready" | "old" | "pending" | "html" = "ready";
+  let sessionMode: "ready" | "old" | "pending" | "html" | "unsupported" = "ready";
   let completeIssue: ((value: unknown) => void) | undefined;
   const sessionDescriptor = () => ({
     capabilityToken: `session-token-${++token}`, displayName: "Actual.png",
@@ -64,6 +64,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
             },
           };
         if (sessionMode === "old") throw {class:"capability_unavailable"};
+        if (sessionMode === "unsupported") throw {kind:"unsupported_format"};
         if (sessionMode === "pending") return new Promise(resolve => {completeIssue=resolve;});
         return sessionDescriptor();
       }
@@ -91,7 +92,7 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
         ].includes(command)
       )
         return null;
-      if (command === "session_content_validate" || command === "session_content_revoke") return null;
+      if (command === "session_content_validate" || command === "session_content_revoke" || command === "session_content_native_open") return null;
       if (command === "media_create_local_source") {
         const format = String(args.path).split(".").at(-1)!;
         const [family, mimeType] = FAMILY[format]!;
@@ -536,6 +537,33 @@ if (process.env.SVODE_CHAT_MEDIA_PEEK_DOM !== "1") {
     expect(mediaPeek()).toBeUndefined();
     sessionMode="ready";
     await dom.render(null);
+  });
+
+  test("unsupported same-machine observed source offers the native action without a preview or raw path", async () => {
+    await dom.render(<TooltipProvider><ChatAttachmentPeekProvider><Opener/></ChatAttachmentPeekProvider></TooltipProvider>);
+    await settle();
+    sessionMode = "unsupported";
+    const capture: ChatAttachment = {
+      path: "/outside/unknown.dat", name: "Document.dat", source: "session", openingEpoch: getRootOpeningEpoch(), hostNativeOpen: true,
+      sessionFile: { projectPath: "/project", session: { agent: "codex", namespace: "acp", sessionId: "native-local" }, reference: { kind: "activity", item: { itemId: "tool", selector: { kind: "tool_location", path: "/outside/unknown.dat" } } } },
+    };
+    const action = () => Array.from(doc.querySelectorAll("button")).find((button) => button.textContent === m.sessions_chat_media_open_in_app());
+    try {
+      calls.length = 0;
+      await act(async()=>open!(capture)); await settle();
+      expect(doc.body.textContent).toContain(m.sessions_chat_source_unsupported());
+      expect(action()).toBeDefined();
+      await click(action()!);
+      expect(commands("session_content_native_open")).toEqual([{ ...capture.sessionFile! }]);
+      expect(commands("plugin:shell|open")).toEqual([]);
+      expect(commands("media_create_local_source")).toEqual([]);
+      await act(async()=>closeTopPeek()); await settle();
+      await act(async()=>open!({ ...capture, hostNativeOpen: false, sessionFile: { ...capture.sessionFile!, projectPath: "svode-remote:foreign" }})); await settle();
+      expect(action()).toBeUndefined();
+    } finally {
+      sessionMode = "ready";
+      await dom.render(null);
+    }
   });
 
   test("observed and retained HTML open only the exact personal source in a document Peek", async () => {

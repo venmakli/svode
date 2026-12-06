@@ -1,5 +1,6 @@
 import * as m from "@/paraglide/messages.js";
 import { invokeCommand, NativeChannel } from "@/platform/native/invoke";
+import { configRepairRequest } from "./config-repair";
 
 import {
   getActiveCopySession,
@@ -107,6 +108,9 @@ async function invokeRuntimeCall<T>(
   params: Record<string, unknown>,
   transport: Record<string, unknown>,
 ): Promise<T> {
+  const repair = configRepairRequest(operation, params);
+  if (repair)
+    return invokeRuntimeDeviceCommand<T>("degraded_config_repair_call", repair);
   const copySession = addressesActiveCopy(operation, params)
     ? getActiveCopySession()
     : undefined;
@@ -317,9 +321,11 @@ export function invokeSessionContent<T>(
   return invokeRuntimeRequest<T>(
     request,
     {},
-    ["session_content_issue", "session_content_html_preview"].includes(
-      String(request.type),
-    )
+    [
+      "session_content_issue",
+      "session_content_html_preview",
+      "session_content_native_open",
+    ].includes(String(request.type))
       ? getActiveCopySession()
       : undefined,
   );

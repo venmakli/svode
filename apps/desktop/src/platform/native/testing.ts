@@ -51,6 +51,7 @@ export function mockNativeIpc(
             attempt: string;
           }
         | { type: "session_content_issue"; projectPath: string; session: unknown; reference: unknown; lease?: string; expectedParticipant?: string }
+        | { type: "session_content_native_open"; projectPath: string; session: unknown; reference: unknown; lease?: string; expectedParticipant?: string }
         | { type: "session_content_html_preview"; projectPath: string; session: unknown; reference: unknown; lease?: string; expectedParticipant?: string }
         | { type: "session_content_validate"; capabilityToken: string }
         | { type: "session_content_revoke"; capabilityToken: string }
@@ -93,6 +94,7 @@ export function mockNativeIpc(
     if (
       input.request.type === "session_content_issue" ||
       input.request.type === "session_content_html_preview" ||
+      input.request.type === "session_content_native_open" ||
       input.request.type === "session_content_validate" ||
       input.request.type === "session_content_revoke" ||
       input.request.type === "open_web_viewport" ||

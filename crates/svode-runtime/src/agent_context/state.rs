@@ -114,6 +114,67 @@ impl AgentContextState {
         })
     }
 
+    /// Revalidate the exact published Context item or supported file of its
+    /// skill, never a caller-provided owner root or arbitrary OS path.
+    pub fn native_item_path(
+        &self,
+        project: &Path,
+        target: &Path,
+        item_id: &str,
+        generation: u64,
+        relative: Option<&str>,
+    ) -> Result<PathBuf, crate::RuntimeError> {
+        use crate::RuntimeError;
+        use svode_core::agent_context::scanner::skill_files::{self, SkillFileKind};
+        let snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let snapshot = snapshots
+            .values()
+            .find(|snapshot| {
+                snapshot.generation == generation
+                    && Path::new(&snapshot.content.project_root)
+                        .canonicalize()
+                        .is_ok_and(|path| path == project)
+                    && Path::new(&snapshot.content.target_root)
+                        .canonicalize()
+                        .is_ok_and(|path| path == target)
+            })
+            .ok_or(RuntimeError::AddressDenied)?;
+        let item = snapshot
+            .content
+            .items
+            .iter()
+            .flat_map(|item| std::iter::once(item).chain(&item.components))
+            .find(|item| item.id == item_id)
+            .ok_or(RuntimeError::AddressDenied)?;
+        let path = match relative {
+            None => PathBuf::from(&item.path),
+            Some(relative) => {
+                let skill = item.skill.as_ref().ok_or(RuntimeError::AddressDenied)?;
+                let parent = relative.rsplit_once('/').map_or("", |(parent, _)| parent);
+                let branch = skill_files::list_skill_files(Path::new(&skill.directory), parent)
+                    .map_err(|_| RuntimeError::AddressDenied)?;
+                let file = branch
+                    .files
+                    .iter()
+                    .find(|file| file.path == relative && file.kind != SkillFileKind::Directory)
+                    .ok_or(RuntimeError::AddressDenied)?;
+                PathBuf::from(&file.canonical_path)
+            }
+        };
+        let root = Path::new(&item.owner_root)
+            .canonicalize()
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        if !canonical.starts_with(root) || !canonical.is_file() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(canonical)
+    }
     /// The folder of a skill some published snapshot holds, a plugin's
     /// skill too: the only folders whose files the Context reads.
     pub fn skill_directory(&self, item_id: &str) -> Option<PathBuf> {

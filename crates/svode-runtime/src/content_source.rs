@@ -3,6 +3,7 @@
 pub mod document;
 pub mod html_encoding;
 pub mod media;
+pub mod native;
 pub mod range;
 pub mod session;
 pub mod web;
@@ -41,6 +42,10 @@ use tokio::sync::watch;
 operations! {
     capability ContentSource;
     trait ContentSourceOperations {
+        NativePath => content_source_native_path(project_path: String, source: native::NativeSource)
+            -> native::NativePathProof, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Issue => content_source_issue(project_path: String, space_id: Option<String>, target_path: String, kind: SourceKind, item_id: Option<String>, document_path: Option<String>)
             -> SourceDescriptor, RuntimeError; Project, Read;
             |p| Address::Project(&p.project_path);
@@ -810,6 +815,9 @@ pub trait ContentSourceHost: ContextHost + IndexHost {
         self.sources().epoch(self.source_consumer())
     }
     fn admits_source_project(&self, project: &Path) -> bool;
+    fn allows_native_paths(&self) -> bool {
+        false
+    }
     /// Default denial: only an explicitly authenticated personal placement
     /// may grant session references outside its artifact tree.
     fn session_source_owner(&self) -> Option<crate::agent_sessions::CatalogOwner> {
@@ -836,6 +844,14 @@ pub trait ContentSourceHost: ContextHost + IndexHost {
 }
 
 impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
+    async fn content_source_native_path(
+        &self,
+        project_path: String,
+        source: native::NativeSource,
+    ) -> Result<native::NativePathProof, RuntimeError> {
+        native::resolve(self, Path::new(&project_path), source).await
+    }
+
     async fn content_source_session_issue(
         &self,
         project_path: String,
@@ -855,6 +871,9 @@ impl<T: ContentSourceHost + Sync> ContentSourceOperations for T {
             session::SessionSourceProof::admit(self, Path::new(&project_path), session, reference)
                 .await?;
         let path = proof.resolve()?;
+        if path.is_dir() {
+            return Err(document_error(DocumentSourceError::UnsupportedFormat));
+        }
         // HTML has a separate isolated-origin source profile; ordinary
         // bytes cannot bypass it. Legacy external-only documents stay
         // unsupported on a session file viewer.

@@ -30,6 +30,8 @@ import { usePeekNavigation } from "@/features/scope-surfaces";
 import type { HeldMedia, LocalMediaFile } from "@/features/media/app-shell";
 import { useSpace } from "@/features/space";
 import { openPath } from "@/platform/native/shell";
+import { openArtifactInApp } from "@/platform/project-openers";
+import { toast } from "sonner";
 import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { PeekSheet } from "@/shared/ui/peek-sheet";
 import { chatAttachmentRoute, htmlRoute } from "./chat-attachment-route";
@@ -133,6 +135,17 @@ export function ChatAttachmentPeekProvider({
       ) return;
       switch (route.kind) {
         case "system":
+          if (attachment.source !== "device" && (attachment.source === "host" || isHostOwnedProject(projectPath) || (location && projectPath))) {
+            // The same registered artifact may still open in its system app.
+            // Neither an outside history path nor an external copy key can
+            // bypass exact native proof by entering the device shell.
+            if (!location || !projectPath || isRemoteCopyKey(projectPath)) {
+              toast.error(m.sessions_chat_source_unavailable());
+              return;
+            }
+            void openArtifactInApp({ ownerRoot: location.spacePath, canonicalArtifactPath: attachment.path, projectPath }, null).catch(() => toast.error(m.sessions_chat_source_unavailable()));
+            return;
+          }
           void openPath(attachment.path);
           return;
         case "local-media":
@@ -306,10 +319,11 @@ function ChatAttachmentPeek({
 
 
 function SessionFilePeek({ attachment, onClose }: { attachment: ChatAttachment; onClose: () => void }) {
-  const { state, retry } = useSessionFileViewer(attachment);
+  const { state, retry, openNative } = useSessionFileViewer(attachment);
   if (state.phase !== "ready") return <div className="flex flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground">
     <p role="status">{state.phase === "loading" ? m.sessions_chat_source_loading() : state.reason}</p>
     {state.phase === "failed" && <Button variant="outline" size="sm" onClick={retry}>{m.sessions_chat_source_retry()}</Button>}
+    {openNative && <Button variant="outline" size="sm" onClick={openNative}>{m.sessions_chat_media_open_in_app()}</Button>}
     <Button variant="ghost" size="sm" onClick={onClose}>{m.peek_close()}</Button>
   </div>;
   return <Suspense fallback={<Skeleton className="m-6 h-48" />}>

@@ -13,9 +13,7 @@ import {
 import { navigationKeyId, useNavigationState } from "@/features/navigation";
 import type { ScopeOwnerRef } from "@/features/scope-surfaces";
 import { getNativeErrorMessage } from "@/platform/native/errors";
-import {
-  openSessionCwdInExternalTerminal,
-} from "../api";
+import { openSessionCwdInExternalTerminal } from "../api";
 import {
   agentSessionNavigationIndex,
   isAgentTurnActive,
@@ -33,7 +31,10 @@ import {
   toAgentSessionsPresentationState,
   type AgentSessionsPresentationActions,
 } from "../ui/sessions-presentation";
-import { useAgentSessionCatalog,useAgentSessionCatalogHold } from "./use-agent-session-catalog";
+import {
+  useAgentSessionCatalog,
+  useAgentSessionCatalogHold,
+} from "./use-agent-session-catalog";
 import { useAgentSessionScopes } from "./use-agent-session-scopes";
 import { useOpenNewSession } from "./use-open-new-session";
 import * as m from "@/paraglide/messages.js";
@@ -118,20 +119,25 @@ export function useAgentSessionsCollection({
     result?.generatedAt,
   );
 
-  const routineOf=(session:AgentSession)=>session.linked?null:localRoutineOf(session);
+  const routineOf = (session: AgentSession) =>
+    session.linked ? null : localRoutineOf(session);
   const terminalOf = useCallback(
     (session: AgentSession) =>
-      session.sourceUnavailable?null:session.runtime?.ptyId ?? reentryResults[session.id]?.ptyId ?? null,
+      session.sourceUnavailable
+        ? null
+        : (session.runtime?.ptyId ?? reentryResults[session.id]?.ptyId ?? null),
     [reentryResults],
   );
 
   const closeTerminal = useCallback(
     ({ session, ptyId }: AgentSessionTerminalClose) => {
-      void closeCatalogTerminal(session.id, ptyId, session).catch((closeError) => {
-        toast.error(m.sessions_toast_close_terminal_failed(), {
-          description: getNativeErrorMessage(closeError),
-        });
-      });
+      void closeCatalogTerminal(session.id, ptyId, session).catch(
+        (closeError) => {
+          toast.error(m.sessions_toast_close_terminal_failed(), {
+            description: getNativeErrorMessage(closeError),
+          });
+        },
+      );
     },
     [closeCatalogTerminal],
   );
@@ -148,7 +154,8 @@ export function useAgentSessionsCollection({
         if (opening?.kind === "draft") onOpenNewSessionDraft(opening.draft);
         // Without a chat agent it starts in a terminal, an explicit move
         // into it.
-        else if (opening) onOpenSession(opening.target, { focusTerminal: true });
+        else if (opening)
+          onOpenSession(opening.target, { focusTerminal: true });
       } finally {
         setCreating(false);
       }
@@ -212,8 +219,8 @@ export function useAgentSessionsCollection({
     onOpenRoutine,
     onOpenExternalTerminal: (session) => {
       const cwd = session.resumeCommand?.cwd ?? session.cwd;
-      if (!cwd||session.linked||session.sourceUnavailable) return;
-      void openSessionCwdInExternalTerminal(cwd).catch((openError) => {
+      if (!cwd || session.linked || session.sourceUnavailable) return;
+      void openSessionCwdInExternalTerminal(cwd, session).catch((openError) => {
         toast.error(m.sessions_toast_external_terminal_failed(), {
           description: getNativeErrorMessage(openError),
         });

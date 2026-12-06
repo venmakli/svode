@@ -89,9 +89,11 @@ export function useAgentSessionView(
 
   const sessionId = resolveAgentSessionId(target, sessions, pendingHandoffs);
   const session = sessions.find((item) => item.id === sessionId) ?? null;
-  const runtime=useSessionRuntime(session?.linked);
+  const runtime = useSessionRuntime(session?.linked);
   const reentryResult = reentryResults[sessionId] ?? null;
-  const ptyId = runtime.available ? session?.runtime?.ptyId ?? reentryResult?.ptyId ?? null : null;
+  const ptyId = runtime.available
+    ? (session?.runtime?.ptyId ?? reentryResult?.ptyId ?? null)
+    : null;
   const reentering = reenteringSessionIds.has(sessionId);
 
   const { sessionId: targetSessionId, launchId: targetLaunchId } = target;
@@ -116,8 +118,17 @@ export function useAgentSessionView(
     (!runtime.available ||
       catalogError !== null ||
       !catalog ||
-      !(catalog.sourceLists??[catalog]).some(result=>confirmedMissingAgentSessionKeys(result,[{kind:"session",sessionId:target.sessionId}]).length>0));
-  const unavailable = Boolean(session?.sourceUnavailable || (session?.linked&&!runtime.available)) || unresolved && !checking && remoteAbsenceUnconfirmed;
+      !(catalog.sourceLists ?? [catalog]).some(
+        (result) =>
+          confirmedMissingAgentSessionKeys(result, [
+            { kind: "session", sessionId: target.sessionId },
+          ]).length > 0,
+      ));
+  const unavailable =
+    Boolean(
+      session?.sourceUnavailable || (session?.linked && !runtime.available),
+    ) ||
+    (unresolved && !checking && remoteAbsenceUnconfirmed);
 
   const listed = session !== null;
   useEffect(() => {
@@ -156,9 +167,9 @@ export function useAgentSessionView(
       session?.cwd ??
       null);
   const openExternalTerminal = useCallback(async () => {
-    if (!externalTerminalCwd) return;
-    await openSessionCwdInExternalTerminal(externalTerminalCwd);
-  }, [externalTerminalCwd]);
+    if (!externalTerminalCwd || !session) return;
+    await openSessionCwdInExternalTerminal(externalTerminalCwd, session);
+  }, [externalTerminalCwd, session]);
 
   return {
     sessionId,

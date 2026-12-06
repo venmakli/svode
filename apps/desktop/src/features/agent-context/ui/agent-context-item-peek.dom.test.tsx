@@ -401,6 +401,13 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
             canonicalArtifactPath: "/workspace/AGENTS.md",
             ownerRoot: "/workspace",
           },
+          projectPath: "/project",
+          source: {
+            kind: "context",
+            spacePath: "/project",
+            itemId: instruction.id,
+            generation: 1,
+          },
         },
       });
 
@@ -418,6 +425,13 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
           target: {
             canonicalArtifactPath: "/workspace/AGENTS.md",
             ownerRoot: "/workspace",
+          },
+          projectPath: "/project",
+          source: {
+            kind: "context",
+            spacePath: "/project",
+            itemId: instruction.id,
+            generation: 1,
           },
           appId: "textedit",
         },
@@ -445,6 +459,13 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
           target: {
             canonicalArtifactPath: "/workspace/AGENTS.md",
             ownerRoot: "/workspace",
+          },
+          projectPath: "/project",
+          source: {
+            kind: "context",
+            spacePath: "/project",
+            itemId: instruction.id,
+            generation: 1,
           },
           tool: "file_manager",
         },
@@ -492,6 +513,13 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
           target: {
             canonicalArtifactPath: "/workspace/.agents/skills/review/SKILL.md",
             ownerRoot: "/workspace",
+          },
+          projectPath: "/project",
+          source: {
+            kind: "context",
+            spacePath: "/project",
+            itemId: skill.id,
+            generation: 1,
           },
           appId: "textedit",
         },
@@ -777,6 +805,14 @@ if (process.env.SVODE_AGENT_CONTEXT_PEEK_DOM !== "1") {
           target: {
             canonicalArtifactPath: "/workspace/.agents/skills/review/guide.md",
             ownerRoot: "/workspace",
+          },
+          projectPath: "/project",
+          source: {
+            kind: "context",
+            spacePath: "/project",
+            itemId: skill.id,
+            generation: 1,
+            relative: "guide.md",
           },
           appId: "textedit",
         },

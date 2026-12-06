@@ -11,7 +11,7 @@ import {
 } from "@/platform/agent-sessions/agent-sessions-api";
 import {
   listProjectOpeners,
-  openProjectInApp,
+  openSessionDirectoryInApp,
   type ExternalAppDto,
 } from "@/platform/project-openers";
 
@@ -32,7 +32,7 @@ export type {
   AgentSessionStatus,
 } from "@/platform/agent-sessions/agent-sessions-api";
 
-export {getLinkedSessionSource};
+export { getLinkedSessionSource };
 
 export function listAgentSessions(projectPath: string) {
   return listAgentSessionsCommand(projectPath);
@@ -60,19 +60,26 @@ export function holdAgentSessionCatalog(lease?: string): () => void {
     console.error("Failed to hold the session catalogue:", error);
   });
   return () => {
-    void hold.then((id) => releaseAgentSessionCatalog(id,lease)).catch(() => {});
+    void hold
+      .then((id) => releaseAgentSessionCatalog(id, lease))
+      .catch(() => {});
   };
 }
 
 export function hotStatusAgentSessions(
   projectPath: string,
-  sessionIds: string[],lease?:string,
+  sessionIds: string[],
+  lease?: string,
 ) {
-  return hotStatusAgentSessionsCommand(projectPath, sessionIds,lease);
+  return hotStatusAgentSessionsCommand(projectPath, sessionIds, lease);
 }
 
-export function reenterAgentSession(projectPath: string, sessionId: string,lease?:string) {
-  return reenterAgentSessionCommand(projectPath, sessionId,lease);
+export function reenterAgentSession(
+  projectPath: string,
+  sessionId: string,
+  lease?: string,
+) {
+  return reenterAgentSessionCommand(projectPath, sessionId, lease);
 }
 
 const EXTERNAL_TERMINAL_APP_ID = "terminal";
@@ -80,9 +87,10 @@ const EXTERNAL_TERMINAL_APP_ID = "terminal";
 /** Opens a session cwd in an installed terminal, the system one by default. */
 export function openSessionCwdInExternalTerminal(
   cwd: string,
+  session: { id: string; projectPath?: string },
   appId: string = EXTERNAL_TERMINAL_APP_ID,
 ) {
-  return openProjectInApp(cwd, appId);
+  return openSessionDirectoryInApp(cwd, appId, session.projectPath, session.id);
 }
 
 /** The installed terminals of the external application catalog. */

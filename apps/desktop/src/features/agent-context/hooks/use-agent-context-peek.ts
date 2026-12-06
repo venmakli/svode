@@ -63,14 +63,26 @@ export function useAgentContextPeek({
             spacePath,
             spaceId,
             item,
+            generation: snapshot?.generation ?? -1,
             onClose: () => void peek.close(),
           })
         : createAgentContextItemScreen(item, properties, {
             onOpenProviders,
             peek,
             selection: target,
+            projectPath,
+            spacePath,
+            generation: snapshot?.generation ?? -1,
           }),
-    [onOpenProviders, peek, properties, projectPath, spacePath, spaceId],
+    [
+      onOpenProviders,
+      peek,
+      properties,
+      projectPath,
+      spacePath,
+      spaceId,
+      snapshot?.generation,
+    ],
   );
   return { find, peek, render };
 }

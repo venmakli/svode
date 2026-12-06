@@ -25,6 +25,7 @@ export interface LocalMediaFile {
   /** The file's path, for its name and format. */
   sourceScope?: { projectPath: string; spacePath: string };
   sessionSourceKey?: string;
+  sessionNativeOpen?: boolean;
   path: string;
   createSource(): Promise<MediaSourceSessionDto>;
   externalOpen: ExternalOpenTarget;
@@ -159,7 +160,8 @@ export type MediaSessionState =
   | { phase: "failed"; failure: MediaFailure };
 
 export function mediaTargetKey(target: MediaTarget) {
-  if (target.kind === "local" && target.sessionSourceKey) return `session\0${target.sessionSourceKey}`;
+  if (target.kind === "local" && target.sessionSourceKey)
+    return `session\0${target.sessionSourceKey}`;
   if (target.kind === "held") return `held\0${target.key}`;
   return target.kind === "local"
     ? `local\0${target.sourceScope?.projectPath ?? ""}\0${target.sourceScope?.spacePath ?? ""}\0${normalizeRuntimePath(target.path)}`

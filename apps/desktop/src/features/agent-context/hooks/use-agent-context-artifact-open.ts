@@ -14,14 +14,18 @@ import {
 export function useAgentContextArtifactOpen({
   ownerRoot,
   canonicalArtifactPath,
+  projectPath,
+  source,
 }: ArtifactOpenTarget): ExternalOpenBinding {
   const target = useMemo(
     () =>
       agentContextArtifactExternalOpenTarget({
         canonicalArtifactPath,
         ownerRoot,
+        projectPath,
+        source,
       }),
-    [canonicalArtifactPath, ownerRoot],
+    [canonicalArtifactPath, ownerRoot, projectPath, source],
   );
   const onError = useCallback(
     (error: unknown) => {

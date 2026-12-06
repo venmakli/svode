@@ -287,13 +287,19 @@ pub(crate) async fn space_created(
 
 #[tauri::command]
 pub fn path_exists(path: String) -> Result<bool, AppError> {
-    Ok(Path::new(&path).exists())
+    // Device intent only; project existence is the host registry operation.
+    Ok(Path::new(&path).is_absolute()
+        && !svode_core::system_path::is_network_path(&path)
+        && Path::new(&path).exists())
 }
 
 /// Whether `path` names a file or a folder and can be read; none when
 /// nothing is there.
 #[tauri::command]
 pub fn path_kind(path: String) -> Result<Option<LocalPath>, AppError> {
+    if !Path::new(&path).is_absolute() {
+        return Ok(None);
+    }
     Ok(local_path_kind(Path::new(&path)))
 }
 

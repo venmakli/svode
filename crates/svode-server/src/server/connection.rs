@@ -149,6 +149,8 @@ impl ClientPlacement {
         if let Some(access) = local_access {
             let folder = access.clone();
             let registered = access.clone();
+            let repair = access.clone();
+            let repair_host = host.clone();
             capabilities.push(svode_runtime::project_open::bind(
                 host.placement.runtime_handle(),
                 move |path| {
@@ -171,6 +173,15 @@ impl ClientPlacement {
                                 record_open,
                                 Some(expected_path),
                             )
+                            .await
+                    }
+                },
+                move |address, path, canonical, action| {
+                    let access = repair.clone();
+                    let host = repair_host.clone();
+                    async move {
+                        access
+                            .repair_config(address, path, canonical, action, host.as_ref())
                             .await
                     }
                 },
@@ -455,7 +466,6 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
         snapshot: &svode_core::agent_context::model::AgentContextSnapshot,
         epoch: u64,
     ) {
-        use svode_core::agent_context::model::ContextItemKind;
         self.placement.sources().publish_skill_handles(
             &self.terminal_connection,
             self.context(),
@@ -468,7 +478,6 @@ impl svode_runtime::agent_context::host::ContextHost for ClientPlacement {
             .items
             .iter()
             .flat_map(|item| std::iter::once(item).chain(&item.components))
-            .filter(|item| item.kind == ContextItemKind::Skill)
             .map(|item| item.id.clone())
             .collect::<std::collections::HashSet<_>>();
         self.context_handles
@@ -1073,6 +1082,9 @@ impl svode_runtime::channel::ChannelUploadProvider for ClientPlacement {
 }
 
 impl svode_runtime::content_source::ContentSourceHost for ClientPlacement {
+    fn allows_native_paths(&self) -> bool {
+        self.authority.is_local()
+    }
     fn sources(&self) -> &svode_runtime::content_source::ContentSourceState {
         self.placement.sources()
     }

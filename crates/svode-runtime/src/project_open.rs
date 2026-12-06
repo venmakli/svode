@@ -1,7 +1,7 @@
 //! Host-scoped selection and opening of existing projects by the installation owner.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,9 @@ pub const OPEN_FOLDER_OPERATION: &str = "open_project_folder";
 pub const LOCAL_LAST_VIEW_OPERATION: &str = "local_last_view";
 pub const LOCAL_SET_LAST_VIEW_OPERATION: &str = "local_set_last_view";
 pub const LOCAL_SELECT_OPERATION: &str = "local_project_select";
+pub const LOCAL_CONFIG_REPAIR_READ: &str = "local_config_repair_read";
+pub const LOCAL_CONFIG_REPAIR_RESOLVE: &str = "local_config_repair_resolve";
+pub const LOCAL_NATIVE_PROJECT_PATH: &str = "local_native_project_path";
 pub const LIST_OPERATION: &str = "list_host_projects";
 /// Full Home projection from one registry snapshot.
 pub const LIST_LOCAL_PROJECTS_OPERATION: &str = "list_projects";
@@ -51,6 +54,22 @@ struct SnapshotParameters {
     address: ProjectAddress,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeProjectParameters {
+    address: ProjectAddress,
+    expected_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfigRepairParameters {
+    address: ProjectAddress,
+    expected_path: PathBuf,
+    expected_canonical: PathBuf,
+    action: crate::git::config_repair::ConfigRepairAction,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProjectSelection {
@@ -69,6 +88,7 @@ pub enum LocalSelectionOutcome {
     ConfigUnreadable {
         address: ProjectAddress,
         project: Box<crate::projects::SpaceInfo>,
+        canonical_path: PathBuf,
     },
 }
 
@@ -81,11 +101,12 @@ pub struct KnownProject {
 
 /// Only the standalone local placement binds this operation. Its socket
 /// authenticates the operating-system account before requesting a registry.
-pub fn bind<F, T, G, U, H, V>(
+pub fn bind<F, T, G, U, H, V, R, W>(
     runtime: Arc<RuntimeHost>,
     owner: F,
     folder: G,
     registered: H,
+    repair: R,
 ) -> ChannelCapability
 where
     F: Fn(PathBuf) -> T + Send + Sync + 'static,
@@ -94,15 +115,25 @@ where
     U: Future<Output = Result<crate::projects::SpaceInfo, RuntimeError>> + Send + 'static,
     H: Fn(ProjectAddress, PathBuf, bool) -> V + Send + Sync + 'static,
     V: Future<Output = Result<LocalSelectionOutcome, RuntimeError>> + Send + 'static,
+    R: Fn(ProjectAddress, PathBuf, PathBuf, crate::git::config_repair::ConfigRepairAction) -> W
+        + Send
+        + Sync
+        + 'static,
+    W: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
 {
     let owner = Arc::new(owner);
     let folder = Arc::new(folder);
     let registered = Arc::new(registered);
+    let repair = Arc::new(repair);
     ChannelCapability {
         capability: Capability::LocalProjectOpen,
         select: |name| match name {
-            LOCAL_LAST_VIEW_OPERATION => Some((Scope::Host, Kind::Read)),
-            LOCAL_SET_LAST_VIEW_OPERATION => Some((Scope::Host, Kind::Change)),
+            LOCAL_LAST_VIEW_OPERATION | LOCAL_NATIVE_PROJECT_PATH | LOCAL_CONFIG_REPAIR_READ => {
+                Some((Scope::Host, Kind::Read))
+            }
+            LOCAL_SET_LAST_VIEW_OPERATION | LOCAL_CONFIG_REPAIR_RESOLVE => {
+                Some((Scope::Host, Kind::Change))
+            }
             OPEN_OPERATION | OPEN_FOLDER_OPERATION | LOCAL_SELECT_OPERATION => {
                 Some((Scope::Host, Kind::Create))
             }
@@ -118,12 +149,59 @@ where
             let owner = owner.clone();
             let folder = folder.clone();
             let registered = registered.clone();
+            let native_path = name == LOCAL_NATIVE_PROJECT_PATH;
+            let repair_write = match name {
+                LOCAL_CONFIG_REPAIR_READ => Some(false),
+                LOCAL_CONFIG_REPAIR_RESOLVE => Some(true),
+                _ => None,
+            };
+            let repair = repair.clone();
             let is_folder = name == OPEN_FOLDER_OPERATION;
             let is_registered = name == LOCAL_SELECT_OPERATION;
             Box::pin(async move {
                 let params = host_parameters(invocation)?;
                 if let Some(write) = view_operation {
                     return local_view_reply(runtime, write, params).await;
+                }
+                if let Some(write) = repair_write {
+                    let params: ConfigRepairParameters = decode_parameters(params)?;
+                    if params.action.writes() != write {
+                        return Err(RuntimeError::AddressDenied);
+                    }
+                    return project_reply(
+                        repair(
+                            params.address,
+                            params.expected_path,
+                            params.expected_canonical,
+                            params.action,
+                        )
+                        .await?,
+                    )
+                    .await;
+                }
+                if native_path {
+                    let params: NativeProjectParameters = decode_parameters(params)?;
+                    let proof = tokio::task::spawn_blocking(move || {
+                        let entry = runtime
+                            .resolve_project(&params.address)
+                            .map_err(|_| RuntimeError::AddressDenied)?;
+                        if Path::new(&entry.path) != params.expected_path
+                            || !svode_core::project::registry::find_by_path(
+                                runtime.config_dir(),
+                                &params.expected_path,
+                            )
+                            .is_ok_and(|entry| entry.id == params.address.project_id)
+                        {
+                            return Err(RuntimeError::AddressDenied);
+                        }
+                        crate::content_source::native::NativePathProof::inspect(
+                            &params.expected_path,
+                            true,
+                        )
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+                    return project_reply(proof).await;
                 }
                 if is_registered {
                     let LocalSelectParameters {

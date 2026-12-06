@@ -72,11 +72,16 @@ export function HtmlDocumentSurface({
   const [view, setView] = useState<HtmlView>("preview");
   const openWith = useExternalOpenGroup(page.externalOpen);
   const { state } = page;
-  const remote = (target.kind === "local" && Boolean(target.sessionSourceKey)) || isRemoteCopyKey(
-    target.kind === "local"
-      ? target.sourceScope?.projectPath
-      : target.projectPath,
-  );
+  const remote =
+    (target.kind === "local" &&
+      Boolean(target.sessionSourceKey) &&
+      !target.sessionNativeOpen &&
+      !page.source?.nativeOpen) ||
+    isRemoteCopyKey(
+      target.kind === "local"
+        ? target.sourceScope?.projectPath
+        : target.projectPath,
+    );
   const refusedBySize =
     state.phase === "failed" &&
     state.failure.kind === "refused" &&

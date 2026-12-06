@@ -445,7 +445,7 @@ function MediaStatus({
   className?: string;
   inline?: boolean;
 }) {
-  const openInApp = useOpenMediaInApp(session);
+  const { canOpenFile, openInApp } = useOpenMediaInApp(session);
   const name = mediaName(media);
   const Icon =
     view.state === "missing"
@@ -465,8 +465,8 @@ function MediaStatus({
           : name;
   // A file too large to show opens in its app; an unreadable media too.
   const action =
-    (view.state === "too_large" && media.path && !media.sessionAttachment && !isRemoteCopyKey(media.path)) ||
-    (view.state === "error" && ((media.path && !media.sessionAttachment && !isRemoteCopyKey(media.path)) || media.data)) ? (
+    (view.state === "too_large" && canOpenFile(media)) ||
+    (view.state === "error" && (canOpenFile(media) || media.data)) ? (
       <Button
         type="button"
         variant="outline"

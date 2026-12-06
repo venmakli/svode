@@ -42,6 +42,8 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
   const revoked: string[] = [];
   const hostRequests: Record<string, unknown>[] = [];
   let refuseHost = false;
+  let unsupportedHost = false;
+  let nativeOpenDenied = false;
   const mediaReads: string[] = [];
   const systemOpened: string[] = [];
   const saved: string[] = [];
@@ -53,9 +55,15 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
       hostRequests.push({ type: command, ...payload });
       return null;
     }
+    if (command === "session_content_native_open") {
+      hostRequests.push({ type: command, ...payload });
+      if (nativeOpenDenied) throw { class: "address_denied" };
+      return null;
+    }
     if (command === "session_content_issue") {
       hostRequests.push({ type: command, ...payload });
       if (refuseHost) throw { class: "address_denied" };
+      if (unsupportedHost) throw { kind: "unsupported_format" };
       return {
         format: "png", family: "image", mimeType: "image/png",
         sizeBytes: 100, generation: "g", width: 400, height: 200,
@@ -137,6 +145,7 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
   const { getRootOpeningEpoch } = await import("@/features/space");
   const { setActiveHostOwnedProject } = await import("@/platform/runtime/copy-address");
   const { observedAttachment } = await import("../hooks/use-session-file");
+  const { SessionExecutionContext } = await import("../../hooks/session-execution-context");
   const { AttachmentOpenerContext } =
     await import("../hooks/use-attachment-opener");
   const { HeldMediaOpenerContext } = await import("../hooks/use-media-opener");
@@ -359,11 +368,13 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
       sessionAttachment: attachment,
     };
     const openedSources: { sessionFile: unknown; source: unknown; path: string }[] = [];
-    const render = async (entry: typeof media & { projectArtifact?: boolean } = media) => {
+    const render = async (entry: typeof media & { projectArtifact?: boolean } = media, linked?: import("@/platform/agent-sessions/agent-sessions-api").LinkedSessionSourceView) => {
       await act(async () => root.render(
         <TooltipProvider>
           <AttachmentOpenerContext.Provider value={(file) => openedSources.push({ sessionFile: file.sessionFile, source: file.source, path: file.path })}>
-            <ChatMediaView session={null} media={[entry]} />
+            <SessionExecutionContext.Provider value={linked}>
+              <ChatMediaView session={linked ? { ...key, lease: linked.lease, projectPath: linked.projectPath } : null} media={[entry]} />
+            </SessionExecutionContext.Provider>
           </AttachmentOpenerContext.Provider>
         </TooltipProvider>
       ));
@@ -383,6 +394,33 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
       await render({ ...media, key: "artifact", projectArtifact: true });
       await click(container.querySelector("button[aria-label='alias.png']")!);
       expect(openedSources.at(-1)).toEqual({ sessionFile: undefined, source: "host", path: attachment.path });
+      // Unsupported preview keeps the explicit same-device native action.
+      // It sends the observation (never the displayed path or a preview token).
+      unsupportedHost = true;
+      const beforeNative = systemOpened.length;
+      await render({ ...media, key: "unsupported" });
+      const nativeButton = () => Array.from(container.querySelectorAll("button")).find((button) => button.textContent === m.sessions_chat_media_open_in_app());
+      expect(nativeButton()).toBeDefined();
+      await click(nativeButton()!);
+      expect(hostRequests.at(-1)).toEqual({ type: "session_content_native_open", ...attachment.sessionFile });
+      nativeOpenDenied = true;
+      await click(nativeButton()!);
+      expect(systemOpened.length).toBe(beforeNative);
+      setActiveHostOwnedProject(undefined);
+      const linkedAttachment = { ...attachment, hostNativeOpen: true, sessionFile: { ...attachment.sessionFile!, lease: "linked", expectedParticipant: "participant" } };
+      const linked = { address: { machineId: "local-machine", projectId: "linked-project" }, machineName: "Local", available: true, projectPath: linkedAttachment.sessionFile.projectPath, lease: "linked", participantId: "participant" };
+      await render({ ...media, key: "linked-native", sessionAttachment: linkedAttachment }, linked);
+      expect(nativeButton()).toBeDefined();
+      await click(nativeButton()!);
+      expect(hostRequests.at(-1)).toEqual({ type: "session_content_native_open", ...linkedAttachment.sessionFile });
+      await render({ ...media, key: "linked-stale", sessionAttachment: linkedAttachment }, { ...linked, available: false });
+      expect(nativeButton()).toBeUndefined();
+      await render({ ...media, key: "external", sessionAttachment: { ...linkedAttachment, hostNativeOpen: false, sessionFile: { ...linkedAttachment.sessionFile!, projectPath: "svode-remote:foreign" } } });
+      expect(nativeButton()).toBeUndefined();
+      expect(systemOpened.length).toBe(beforeNative);
+      unsupportedHost = false;
+      nativeOpenDenied = false;
+      setActiveHostOwnedProject("/selected-alias");
       refuseHost = true;
       await render({ ...media, key: "refused" });
       expect(container.querySelector("img")).toBeNull();
@@ -391,6 +429,8 @@ if (process.env.SVODE_CHAT_MEDIA_DOM !== "1") {
     } finally {
       setActiveHostOwnedProject(undefined);
       refuseHost = false;
+      unsupportedHost = false;
+      nativeOpenDenied = false;
       await unmountAll();
     }
   });

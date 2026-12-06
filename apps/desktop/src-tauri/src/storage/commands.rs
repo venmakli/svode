@@ -1,7 +1,9 @@
 use std::path::Path;
 
+use crate::runtime::remote::native_intents;
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use svode_runtime::{RuntimeError, content_source::native::NativeSource};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::error::AppError;
 use crate::index::IndexState;
@@ -22,7 +24,9 @@ pub struct LocalFileData {
 #[tauri::command]
 pub async fn read_file_for_upload(path: String) -> Result<LocalFileData, AppError> {
     let p = Path::new(&path);
-
+    if !p.is_absolute() || svode_core::system_path::is_network_path(&path) {
+        return Err(AppError::PathNotAccessible(path));
+    }
     let name = p
         .file_name()
         .and_then(|n| n.to_str())
@@ -50,12 +54,33 @@ pub async fn read_file_for_upload(path: String) -> Result<LocalFileData, AppErro
 #[tauri::command]
 pub async fn open_asset_external(
     app: AppHandle,
+    window: WebviewWindow,
     project_path: String,
     space_id: Option<String>,
     document_path: String,
     asset_path: String,
     index_state: State<'_, IndexState>,
 ) -> Result<(), AppError> {
+    if native_intents::prepared(&window) {
+        return native_intents::source_effect(
+            &window,
+            Some(&project_path),
+            NativeSource::Asset {
+                space_id,
+                document_path,
+                asset_path,
+            },
+            |path| {
+                crate::external_apps::open_file(&app, path, None).map_err(|_| {
+                    RuntimeError::from(AppError::General("Could not open asset".into()))
+                })
+            },
+        )
+        .await
+        .map_err(native_intents::native_app_error);
+    }
+    native_intents::require_legacy(&window, &[&project_path])
+        .map_err(native_intents::native_app_error)?;
     let (target_space, path) = svode_runtime::content_source::resolve_asset(
         &index_state.core,
         &project_path,

@@ -63,11 +63,15 @@ export function useSessionContinuationGroup({
       preferenceKey: SESSION_CONTINUATION_PREFERENCE_KEY,
       listApps: listExternalTerminalApps,
       open: async (appId) => {
-        if (cwd)
-          await openSessionCwdInExternalTerminal(cwd, appId ?? undefined);
+        if (cwd && session)
+          await openSessionCwdInExternalTerminal(
+            cwd,
+            session,
+            appId ?? undefined,
+          );
       },
     }),
-    [cwd],
+    [cwd, session],
   );
   const handleError = useCallback((error: unknown) => {
     toast.error(m.sessions_toast_external_terminal_failed(), {

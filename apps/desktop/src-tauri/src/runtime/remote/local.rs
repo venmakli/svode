@@ -68,6 +68,10 @@ pub(crate) enum RegisteredLocalOpening {
 pub(super) struct DegradedSelection {
     pub(super) address: ProjectAddress,
     pub(super) project: SpaceInfo,
+    pub(super) generation: uuid::Uuid,
+    pub(super) instance: uuid::Uuid,
+    pub(super) canonical: PathBuf,
+    pub(super) repair: Option<Arc<super::config_repair::RepairOpening>>,
 }
 
 impl DegradedSelection {
@@ -116,6 +120,8 @@ pub(super) enum LocalOpening {
     ConfigUnreadable {
         address: ProjectAddress,
         project: Box<SpaceInfo>,
+        instance: uuid::Uuid,
+        canonical: PathBuf,
     },
 }
 
@@ -343,7 +349,12 @@ impl RemoteRoutes {
                     self.local_degraded.lock().unwrap().remove(window);
                 }
             }
-            LocalOpening::ConfigUnreadable { address, project } => {
+            LocalOpening::ConfigUnreadable {
+                address,
+                project,
+                instance,
+                canonical,
+            } => {
                 let mut windows = self.windows.lock().unwrap();
                 if let Some(previous) = windows.remove(window) {
                     previous.close();
@@ -353,6 +364,10 @@ impl RemoteRoutes {
                     DegradedSelection {
                         address: address.clone(),
                         project: project.as_ref().clone(),
+                        generation: uuid::Uuid::new_v4(),
+                        instance: *instance,
+                        canonical: canonical.clone(),
+                        repair: None,
                     },
                 );
             }
@@ -446,12 +461,14 @@ impl RemoteRoutes {
                     LocalSelectionOutcome::ConfigUnreadable {
                         address: opened,
                         project,
+                        canonical_path,
                     } if opened == address
                         && project.id == address.project_id
                         && Path::new(&project.path) == path
-                        && project.config_unreadable.is_some() =>
+                        && project.config_unreadable.is_some()
+                        && canonical.as_ref().is_some_and(|path| path == &canonical_path) =>
                     {
-                        return Ok(LocalOpening::ConfigUnreadable { address, project });
+                        return Ok(LocalOpening::ConfigUnreadable { address, project, instance: host.channel.hello().instance_id, canonical: canonical_path });
                     }
                     _ => return Err(RuntimeError::AddressDenied),
                 }
@@ -496,6 +513,71 @@ impl RemoteRoutes {
 
 #[allow(dead_code)]
 impl LocalHostRoute {
+    pub(super) async fn config_repair(
+        &self,
+        address: &ProjectAddress,
+        path: &str,
+        canonical: &Path,
+        action: svode_runtime::git::config_repair::ConfigRepairAction,
+    ) -> Result<Value, RuntimeError> {
+        let writes = action.writes();
+        let operation = if writes {
+            svode_runtime::project_open::LOCAL_CONFIG_REPAIR_RESOLVE
+        } else {
+            svode_runtime::project_open::LOCAL_CONFIG_REPAIR_READ
+        };
+        self.channel
+            .call(
+                RequestAddress::Host,
+                operation,
+                serde_json::Map::from_iter([
+                    ("address".into(), serde_json::json!(address)),
+                    ("expectedPath".into(), serde_json::json!(path)),
+                    ("expectedCanonical".into(), serde_json::json!(canonical)),
+                    ("action".into(), serde_json::json!(action)),
+                ]),
+            )
+            .await
+            .map_err(|error| match error {
+                ChannelError::Closed | ChannelError::UnexpectedReply if writes => {
+                    RuntimeError::OperationOutcomeUnknown
+                }
+                error => channel_error(error),
+            })
+    }
+
+    pub(super) async fn native_project_path(
+        &self,
+        id: &str,
+        expected_path: &str,
+    ) -> Result<svode_runtime::content_source::native::NativePathProof, RuntimeError> {
+        let address = ProjectAddress {
+            machine_id: self.channel.hello().machine.id,
+            project_id: id.into(),
+        };
+        let value = self
+            .channel
+            .call(
+                RequestAddress::Host,
+                svode_runtime::project_open::LOCAL_NATIVE_PROJECT_PATH,
+                serde_json::Map::from_iter([
+                    ("address".into(), serde_json::json!(address)),
+                    ("expectedPath".into(), serde_json::json!(expected_path)),
+                ]),
+            )
+            .await
+            .map_err(channel_error)?;
+        super::decode(value)
+    }
+
+    pub(super) fn native_instance(&self) -> uuid::Uuid {
+        self.channel.hello().instance_id
+    }
+
+    pub(super) fn native_source_current(&self) -> bool {
+        !self.channel.is_closed()
+    }
+
     /// Explicit own-installation host actions are independent of the active
     /// project window. Accept only direct host-scoped registry declarations;
     /// projection-specific streams/holds and other consumers migrate in their

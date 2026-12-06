@@ -131,6 +131,9 @@ export function requiresSessionSource(
   if (origin.remote) return true;
   const root = pathKey(origin.intent.projectPath).replace(/\/$/, "");
   if (pathKey(path).startsWith(root + "/")) return false;
+  // Prepared same-machine native open also needs the actual observation for
+  // a non-previewable file or directory outside its registered project.
+  if (origin.hostOwned) return true;
   const document = documentFormatFromPath(path);
   return !!(
     mediaFormatFromPath(path) ||

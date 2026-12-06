@@ -301,7 +301,10 @@ export function HomeProjectRow({
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onSelect={() =>
-                    void revealHomeProjectFolder(project.path).catch((err) =>
+                    void revealHomeProjectFolder(
+                      project.path,
+                      project.id,
+                    ).catch((err) =>
                       toast.error(m.external_open_project_error_default(), {
                         description: String(err),
                       }),

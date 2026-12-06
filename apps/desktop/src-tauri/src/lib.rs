@@ -246,6 +246,10 @@ pub fn run() {
         .invoke_handler(commands::ordered::ordered_handler![
             runtime::runtime_request,
             content_export::save_content_copy,
+            runtime::remote::native_intents::session_native_external,
+            runtime::remote::config_repair::begin_degraded_config_repair,
+            runtime::remote::config_repair::degraded_config_repair_call,
+            runtime::remote::config_repair::end_degraded_config_repair,
             content_export::cancel_content_copy,
             ssh::inspection::ssh_inspect_start,
             ssh::catalog::ssh_saved_machines,

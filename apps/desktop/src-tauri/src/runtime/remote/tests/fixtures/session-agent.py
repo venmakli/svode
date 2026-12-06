@@ -109,7 +109,9 @@ for line in sys.stdin:
             "sessionUpdate": "tool_call", "toolCallId": "fixture-location", "title": "Read fixture",
             "kind": "read", "status": "completed", "locations": [{"path": str(pathlib.Path(cwd) / "AGENTS.md")},
                 {"path": str(root.parent / "personal" / "Report.pdf")},
-                {"path": str(root.parent / "personal" / "view.html")}],
+                {"path": str(root.parent / "personal" / "view.html")},
+                {"path": str(root.parent / "personal" / "unsupported.dat")},
+                {"path": str(root.parent / "personal" / "folder")}],
             "content": [{"type": "content", "content": {"type": "text", "text": "Synthetic detail"}},
                 {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "eA=="}}]}}})
         deadline = time.monotonic() + 20

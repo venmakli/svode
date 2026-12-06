@@ -117,11 +117,14 @@ export function MediaSurface({
   const openWith = useExternalOpenGroup(session.externalOpen);
   const remote =
     target.kind !== "held" &&
-    ((target.kind === "local" && Boolean(target.sessionSourceKey)) || isRemoteCopyKey(
-      target.kind === "local"
-        ? target.sourceScope?.projectPath
-        : target.projectPath,
-    ));
+    ((target.kind === "local" &&
+      Boolean(target.sessionSourceKey) &&
+      !target.sessionNativeOpen) ||
+      isRemoteCopyKey(
+        target.kind === "local"
+          ? target.sourceScope?.projectPath
+          : target.projectPath,
+      ));
   // Held media whose data is gone has no way out either.
   const unavailable =
     session.state.phase === "failed" &&

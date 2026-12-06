@@ -63,6 +63,9 @@ export interface AgentContextItemScreenOptions {
   peek: CollectionItemPeekController<AgentContextPeekTarget>;
   /** The item as the peek shows it, under the instance it was opened in. */
   selection: AgentContextItemSelection;
+  projectPath: string;
+  spacePath: string;
+  generation: number;
   /** Opens App Settings "Providers", which manages the Svode integration. */
   onOpenProviders?: () => void;
 }
@@ -103,6 +106,13 @@ export function createAgentContextItemScreen(
       <AgentContextArtifactOpenWith
         canonicalArtifactPath={item.path}
         ownerRoot={item.ownerPath}
+        projectPath={options.projectPath}
+        source={{
+          kind: "context",
+          spacePath: options.spacePath,
+          itemId: item.id,
+          generation: options.generation,
+        }}
       />
     ),
   };

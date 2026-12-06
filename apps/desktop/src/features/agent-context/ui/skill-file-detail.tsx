@@ -47,6 +47,7 @@ export function createSkillFileScreen({
   spacePath,
   spaceId,
   onClose,
+  generation,
 }: {
   file: AgentContextSkillFile;
   projectPath: string;
@@ -54,10 +55,19 @@ export function createSkillFileScreen({
   spaceId: string | null;
   item: AgentContextItem;
   onClose(): void;
+  generation: number;
 }): CollectionItemPeekScreen {
   const openTarget = {
     canonicalArtifactPath: file.canonicalPath,
     ownerRoot: item.ownerPath,
+    projectPath,
+    source: {
+      kind: "context" as const,
+      spacePath,
+      itemId: item.id,
+      generation,
+      relative: file.path,
+    },
   };
   const remote = isRemoteCopyKey(item.id);
   if (file.kind === "markdown") {

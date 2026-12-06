@@ -18,6 +18,7 @@ export interface ContentSourceHandle {
   sourceSpacePath?: string;
   sourcePath?: string;
   sessionSource?: boolean;
+  nativeOpen?: boolean;
 }
 export type SessionFileSelector =
   | { kind: "user_link"; uri: string }
@@ -26,7 +27,10 @@ export type SessionFileSelector =
   | { kind: "text"; literal: string; syntax: "link" | "image" | "inline_code" };
 
 export type SessionSourceReference =
-  | { kind: "activity"; item: { itemId: string; selector: SessionFileSelector } }
+  | {
+      kind: "activity";
+      item: { itemId: string; selector: SessionFileSelector };
+    }
   | { kind: "custody"; reference: string };
 
 export interface SessionSourceIntent {
@@ -38,26 +42,58 @@ export interface SessionSourceIntent {
 }
 
 /** A turn row's exact source metadata, without issuing any byte capability. */
-export function sessionHtmlPreview(intent: SessionSourceIntent): Promise<boolean> {
-  return invokeSessionContent<boolean>({type:"session_content_html_preview", ...intent});
+export function sessionHtmlPreview(
+  intent: SessionSourceIntent,
+): Promise<boolean> {
+  return invokeSessionContent<boolean>({
+    type: "session_content_html_preview",
+    ...intent,
+  });
+}
+
+/** Native open of the observed item does not require a previewable format. */
+export function openObservedSessionFile(
+  intent: SessionSourceIntent,
+): Promise<void> {
+  return invokeSessionContent({
+    type: "session_content_native_open",
+    ...intent,
+  });
 }
 
 export async function issueSessionContentSource<T>(
   intent: SessionSourceIntent,
 ): Promise<T & ContentSourceHandle & { displayName: string }> {
   try {
-    const source = await invokeSessionContent<T & ContentSourceHandle & { displayName: string }>({
+    const source = await invokeSessionContent<
+      T & ContentSourceHandle & { displayName: string }
+    >({
       type: "session_content_issue",
       ...intent,
     });
-    return { ...source, contentProjectPath: intent.projectPath, sessionSource: true };
+    return {
+      ...source,
+      contentProjectPath: intent.projectPath,
+      sessionSource: true,
+    };
   } catch (error) {
-    const cause = error instanceof RemoteRuntimeActionError ? error.cause : error;
-    const category = typeof cause === "object" && cause !== null && "class" in cause ? cause.class : undefined;
-    if (error instanceof RuntimeCapabilityUnavailableError || category === "invalid_parameters" ||
-      category === "capability_unavailable" || category === "remote_capability_unavailable" ||
-      category === "incompatible_runtime") {
-      throw { kind: "capability_unavailable", message: m.runtime_error_remote_surface_update_host() };
+    const cause =
+      error instanceof RemoteRuntimeActionError ? error.cause : error;
+    const category =
+      typeof cause === "object" && cause !== null && "class" in cause
+        ? cause.class
+        : undefined;
+    if (
+      error instanceof RuntimeCapabilityUnavailableError ||
+      category === "invalid_parameters" ||
+      category === "capability_unavailable" ||
+      category === "remote_capability_unavailable" ||
+      category === "incompatible_runtime"
+    ) {
+      throw {
+        kind: "capability_unavailable",
+        message: m.runtime_error_remote_surface_update_host(),
+      };
     }
     throw sourceError(error);
   }
@@ -172,7 +208,10 @@ export async function validateContentSource(
 ): Promise<void> {
   try {
     if (handle.sessionSource) {
-      await invokeSessionContent({ type: "session_content_validate", capabilityToken: handle.capabilityToken });
+      await invokeSessionContent({
+        type: "session_content_validate",
+        capabilityToken: handle.capabilityToken,
+      });
       return;
     }
     await invokeRuntime("content_source_validate", {
@@ -186,7 +225,11 @@ export async function validateContentSource(
 export function revokeContentSource(
   handle: ContentSourceHandle,
 ): Promise<void> {
-  if (handle.sessionSource) return invokeSessionContent({ type: "session_content_revoke", capabilityToken: handle.capabilityToken });
+  if (handle.sessionSource)
+    return invokeSessionContent({
+      type: "session_content_revoke",
+      capabilityToken: handle.capabilityToken,
+    });
   return invokeRuntime("content_source_revoke", {
     projectPath: handle.contentProjectPath,
     capabilityToken: handle.capabilityToken,
@@ -200,4 +243,18 @@ export function openEmbeddedAssetExternal(input: {
   assetPath: string;
 }): Promise<void> {
   return invokeCommand("open_asset_external", input);
+}
+
+/** The device OS effect uses an exact already-issued same-machine session source. */
+export function sessionNativeExternal<T>(
+  capabilityToken: string,
+  action:
+    | { kind: "list" }
+    | { kind: "open"; appId: string | null }
+    | { kind: "reveal" },
+): Promise<T> {
+  return invokeCommand<T>("session_native_external", {
+    capabilityToken,
+    action,
+  });
 }

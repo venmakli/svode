@@ -1,63 +1,117 @@
 use std::path::Path;
 
-use tauri::{AppHandle, ipc::Response};
+use tauri::{AppHandle, WebviewWindow, ipc::Response};
 
 use crate::external_apps::{self, ExternalAppDto};
+use crate::runtime::remote::native_intents;
 use svode_core::system_path;
+use svode_runtime::{RuntimeError, content_source::native::NativeSource};
+
 use svode_runtime::content_source::document::{
     DocumentSourceDescriptor, DocumentSourceError, inspect_local_document_source,
     read_local_document_source, resolve_document_source_for_external,
 };
 use svode_runtime::content_source::web_html::resolve_local_html;
 
+fn document_native_error(error: RuntimeError) -> DocumentSourceError {
+    if let RuntimeError::Operation { evidence, .. } = &error {
+        match evidence["kind"].as_str() {
+            Some("source_missing") => return DocumentSourceError::SourceMissing,
+            Some("source_changed") => return DocumentSourceError::SourceChanged,
+            Some("unsupported_format") => return DocumentSourceError::UnsupportedFormat,
+            Some("external_open_failed") => return DocumentSourceError::ExternalOpenFailed,
+            _ => {}
+        }
+    }
+    DocumentSourceError::SourceInaccessible
+}
+
+fn resolve_external_path(
+    project_path: &str,
+    space_id: Option<&str>,
+    target_path: &str,
+) -> Result<std::path::PathBuf, DocumentSourceError> {
+    resolve_document_source_for_external(Path::new(project_path), space_id, target_path)
+        .map(|source| source.path)
+}
+
+async fn with_external_path<T>(
+    window: &WebviewWindow,
+    project_path: String,
+    space_id: Option<String>,
+    target_path: String,
+    effect: impl FnOnce(&Path) -> Result<T, DocumentSourceError>,
+) -> Result<T, DocumentSourceError> {
+    if native_intents::prepared(window) {
+        return native_intents::source_effect(
+            window,
+            Some(&project_path),
+            NativeSource::Document {
+                space_id,
+                target_path,
+            },
+            |path| {
+                effect(path).map_err(|error| RuntimeError::Operation {
+                    code: "content_source".into(),
+                    evidence: serde_json::to_value(error).unwrap_or_default(),
+                })
+            },
+        )
+        .await
+        .map_err(document_native_error);
+    }
+    native_intents::require_legacy(window, &[&project_path, &target_path])
+        .map_err(document_native_error)?;
+    effect(&resolve_external_path(
+        &project_path,
+        space_id.as_deref(),
+        &target_path,
+    )?)
+}
+
 #[tauri::command]
-pub(crate) fn document_list_external_apps(
+pub(crate) async fn document_list_external_apps(
+    window: WebviewWindow,
     project_path: String,
     space_id: Option<String>,
     target_path: String,
 ) -> Result<Vec<ExternalAppDto>, DocumentSourceError> {
-    let resolved = resolve_document_source_for_external(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-    )?;
-    Ok(external_apps::file_apps(&resolved.path))
+    with_external_path(&window, project_path, space_id, target_path, |path| {
+        Ok(external_apps::file_apps(path))
+    })
+    .await
 }
 
-/// Opens the Document in `app_id`, or in the OS default application when absent.
 #[tauri::command]
-pub(crate) fn document_open_external(
+pub(crate) async fn document_open_external(
     app: AppHandle,
+    window: WebviewWindow,
     project_path: String,
     space_id: Option<String>,
     target_path: String,
     app_id: Option<String>,
 ) -> Result<(), DocumentSourceError> {
-    let resolved = resolve_document_source_for_external(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-    )?;
-    external_apps::open_file(&app, &resolved.path, app_id.as_deref())
-        .map_err(|_| DocumentSourceError::ExternalOpenFailed)
+    with_external_path(&window, project_path, space_id, target_path, |path| {
+        external_apps::open_file(&app, path, app_id.as_deref())
+            .map_err(|_| DocumentSourceError::ExternalOpenFailed)
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn document_reveal_external(
+pub(crate) async fn document_reveal_external(
+    window: WebviewWindow,
     project_path: String,
     space_id: Option<String>,
     target_path: String,
 ) -> Result<(), DocumentSourceError> {
-    let resolved = resolve_document_source_for_external(
-        Path::new(&project_path),
-        space_id.as_deref(),
-        &target_path,
-    )?;
-    external_apps::reveal_file(Path::new(&system_path::user_facing_path(&resolved.path)))
-        .map_err(|_| DocumentSourceError::ExternalOpenFailed)
+    with_external_path(&window, project_path, space_id, target_path, |path| {
+        external_apps::reveal_file(Path::new(&system_path::user_facing_path(path)))
+            .map_err(|_| DocumentSourceError::ExternalOpenFailed)
+    })
+    .await
 }
 
-/// The facts of a local HTML file outside the project.
 #[tauri::command]
 pub(crate) fn html_document_local_inspect(
     path: String,
@@ -110,7 +164,6 @@ mod external_app_tests {
     use std::fs;
     #[test]
     fn external_apps_are_listed_only_for_a_resolved_document() {
-        use super::document_list_external_apps;
         let temp = tempfile::tempdir().unwrap();
         svode_core::space_config::write(
             temp.path(),
@@ -132,14 +185,15 @@ mod external_app_tests {
         let project = temp.path().to_string_lossy().into_owned();
 
         assert!(matches!(
-            document_list_external_apps(project.clone(), None, "../outside.pdf".into()),
+            resolve_external_path(&project, None, "../outside.pdf"),
             Err(DocumentSourceError::SourceInaccessible)
         ));
         assert!(matches!(
-            document_list_external_apps(project.clone(), None, "missing.pdf".into()),
+            resolve_external_path(&project, None, "missing.pdf"),
             Err(DocumentSourceError::SourceMissing)
         ));
-        let apps = document_list_external_apps(project, None, "guide.pdf".into()).unwrap();
+        let apps =
+            external_apps::file_apps(&resolve_external_path(&project, None, "guide.pdf").unwrap());
         assert!(apps.iter().filter(|app| app.is_default).count() <= 1);
         #[cfg(target_os = "macos")]
         assert!(apps.first().is_some_and(|app| app.is_default));

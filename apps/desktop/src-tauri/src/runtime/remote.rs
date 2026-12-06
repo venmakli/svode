@@ -39,6 +39,7 @@ use copy::CopySource;
 mod activity;
 mod agent_projection;
 mod client;
+pub(crate) mod config_repair;
 mod content_export;
 pub(crate) mod copy;
 mod git_projection;
@@ -47,6 +48,7 @@ mod import;
 pub(crate) mod linked_sessions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod local;
+pub(crate) mod native_intents;
 mod navigation_projection;
 pub(super) mod session_attachments;
 pub(crate) mod session_content;

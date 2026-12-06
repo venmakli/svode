@@ -544,6 +544,17 @@ pub(crate) async fn runtime_request(
     let signals = app.state::<RuntimeSignals>();
     let body = match request {
         Request::Call { operation, params } => {
+            // Native OS handoff consumes the proof inside Desktop. It is
+            // not a generic renderer path lookup operation.
+            if matches!(
+                operation.as_str(),
+                "content_source_native_path"
+                    | svode_runtime::project_open::LOCAL_NATIVE_PROJECT_PATH
+                    | svode_runtime::project_open::LOCAL_CONFIG_REPAIR_READ
+                    | svode_runtime::project_open::LOCAL_CONFIG_REPAIR_RESOLVE
+            ) {
+                return Err(RuntimeError::AddressDenied);
+            }
             let _topology = if operation == "delete_project" {
                 crate::native_quit::topology_change(app)?
             } else {
