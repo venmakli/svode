@@ -19,6 +19,7 @@ export function mockNativeIpc(
     const input = args as {
       request:
         | { type: "call"; operation: string; params: Record<string, unknown> }
+        | { type: "retry_local_home" }
         | {
             type: "linked_session_source";
             association: unknown;
@@ -78,6 +79,8 @@ export function mockNativeIpc(
         | { type: "set_signal_interest" };
       channel?: { onmessage: (signal: RuntimeSignal) => void };
     };
+    if (input.request.type === "retry_local_home")
+      return handler(input.request.type, input.request);
     if (input.request.type === "connect_signals") {
       if (!input.channel) throw new Error("Missing runtime signal channel");
       runtimeSignals.set(window, input.channel.onmessage);

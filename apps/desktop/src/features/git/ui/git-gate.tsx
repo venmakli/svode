@@ -17,7 +17,8 @@ interface GitGateProps {
  * blocks the window with its dialog until "Check again" finds a supported one.
  */
 export function GitGate({ fallback, children }: GitGateProps) {
-  const { available, availability, recheck } = useGitAvailability();
+  const { available, availability, connectionError, recheck, retryConnection } =
+    useGitAvailability();
 
   if (available === true) return children(recheck);
 
@@ -27,7 +28,8 @@ export function GitGate({ fallback, children }: GitGateProps) {
       <GitMissingDialog
         open={available === false}
         availability={availability}
-        onRecheck={recheck}
+        connectionError={connectionError}
+        onRecheck={connectionError ? retryConnection : recheck}
       />
     </>
   );

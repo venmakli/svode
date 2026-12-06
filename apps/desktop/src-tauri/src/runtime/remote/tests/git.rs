@@ -90,6 +90,8 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
 
         let routes = RemoteRoutes::client_only(config.clone());
         assert!(matches!(routes.try_prepared_host_git("home","get_git_identity",&json!({}),None,&package()).await,Err(RuntimeError::RuntimeUnavailable)));
+        assert!(matches!(routes.try_prepared_host_git("home","git_check_availability",&json!({}),None,&package()).await,Err(RuntimeError::Operation { code, .. }) if code == "LOCAL_HOME_CONNECTION_UNAVAILABLE"));
+        assert!(matches!(routes.local_host(local::LocalHostIntent::JoinOnly).await, Err(RuntimeError::RuntimeUnavailable)));
         let startup = svode_runtime::local::lock_startup(&config).await.unwrap();
         fs::write(startup.directory().join("demand.json"),serde_json::to_vec(&json!({
             "paths": [],

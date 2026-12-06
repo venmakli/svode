@@ -11,6 +11,7 @@ const scenario = process.env.SVODE_APP_PROVIDERS_GIT_DOM;
 if (!scenario) {
   for (const name of [
     "startup",
+    "runtime-unavailable",
     "identity-refusal",
     "version-mismatch",
     "unreadable-config",
@@ -100,6 +101,13 @@ if (!scenario) {
   let identityAnswer: () => unknown = () => identity;
   let identityReads = 0;
   let gitChecks = 0;
+  let runtimeReady = scenario !== "runtime-unavailable";
+  let localRetries = 0;
+  const unavailable = {
+    class: "operation",
+    code: "LOCAL_HOME_CONNECTION_UNAVAILABLE",
+    evidence: { failure: { class: "runtime_unavailable" } },
+  };
 
   const settle = () =>
     act(async () => {
@@ -115,7 +123,14 @@ if (!scenario) {
           // A real IPC answer arrives in a later task, so state set before
           // the check renders on its own instead of batching with the answer.
           await new Promise((resolve) => setTimeout(resolve, 5));
+          if (!runtimeReady) throw unavailable;
           return gitAvailability;
+        }
+        if (command === "retry_local_home") {
+          localRetries += 1;
+          if (localRetries === 1) throw unavailable;
+          runtimeReady = true;
+          return null;
         }
         if (command === "get_git_identity") {
           identityReads += 1;
@@ -176,6 +191,31 @@ if (!scenario) {
         expect(dialog()).toBeNull();
         expect(identityReads > 0).toBe(true);
         expect(home() !== null).toBe(true);
+      }
+
+      if (scenario === "runtime-unavailable") {
+        await dom.render(<AppProviders />);
+        await settle();
+        expect(shows(m.settings_providers_runtime_unavailable_title())).toBe(
+          true,
+        );
+        expect(shows(m.git_missing_title())).toBe(false);
+        expect(dialog()?.querySelector("pre")).toBeNull();
+        expect(identityReads).toBe(0);
+        expect(localRetries).toBe(0);
+        expect(gitChecks).toBe(1);
+        await recheck();
+        expect(localRetries).toBe(1);
+        expect(gitChecks).toBe(1);
+        expect(shows(m.settings_providers_runtime_unavailable_title())).toBe(
+          true,
+        );
+        await recheck();
+        expect(localRetries).toBe(2);
+        expect(gitChecks).toBe(2);
+        expect(dialog()).toBeNull();
+        expect(identityReads).toBe(1);
+        expect(home()).not.toBeNull();
       }
 
       if (scenario === "identity-refusal") {

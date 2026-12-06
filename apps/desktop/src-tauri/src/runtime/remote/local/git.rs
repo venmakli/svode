@@ -50,7 +50,13 @@ impl RemoteRoutes {
             }
             return result.map(Some);
         }
-        self.call_local_git(operation, params, kind).await.map(Some)
+        let result = self.call_local_git(operation, params, kind).await;
+        if operation == "git_check_availability" {
+            // A failed host join is not a GitAvailability report. Preserve
+            // the same typed connection failure as the existing Home Retry.
+            return result.map(Some).map_err(super::windows::home_failure);
+        }
+        result.map(Some)
     }
 
     /// The optional proposal for a remote participant is a read of our own
