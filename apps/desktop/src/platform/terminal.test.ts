@@ -19,6 +19,13 @@ if (process.env.SVODE_PRIVATE_TERMINAL_PLATFORM_TEST !== "1") {
   type Message = import("./terminal").TerminalAttachmentMessage;
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
   let send: (message: Message) => void = () => {};
+  const projectCalls: typeof calls = [];
+  let sendPanel: (message: Message) => void = () => {};
+  let completePreparation: ((value: string) => void) | undefined;
+  let resolvePreparing: (() => void) | undefined;
+  const preparing = new Promise<void>((resolve) => {
+    resolvePreparing = resolve;
+  });
   let resolveFirst: (() => void) | undefined;
   let markFirstEntered: (() => void) | undefined;
   const firstEntered = new Promise<void>((resolve) => {
@@ -77,14 +84,49 @@ if (process.env.SVODE_PRIVATE_TERMINAL_PLATFORM_TEST !== "1") {
     invokeLinkedSession: () => {
       throw new Error("wrong source");
     },
-    invokeRuntime: () => {
-      throw new Error("wrong source");
+    invokeRuntime: async (command: string, args: Record<string, unknown>) => {
+      projectCalls.push({ command, args });
+      if (command === "terminal_prepare_paths") {
+        return new Promise<string>((resolve) => {
+          completePreparation = resolve;
+          resolvePreparing?.();
+        });
+      }
+      if (command === "terminal_prepare_resource_paths") return "'resource'";
+      if (
+        [
+          "terminal_write",
+          "terminal_resize",
+          "terminal_kill",
+          "terminal_unsubscribe",
+        ].includes(command)
+      )
+        return null;
+      throw new Error(`Unexpected project operation: ${command}`);
     },
     openLinkedSessionStream: () => {
       throw new Error("wrong source");
     },
-    openRuntimeStream: () => {
-      throw new Error("wrong source");
+    openRuntimeStream: async (
+      command: string,
+      args: Record<string, unknown>,
+      callback: (message: Message) => void,
+    ) => {
+      projectCalls.push({ command, args });
+      expect(command).toBe("terminal_subscribe");
+      sendPanel = callback;
+      callback({
+        kind: "snapshot",
+        position: 3,
+        value: {
+          attachmentId: "panel-attachment",
+          writer: { name: "local", grant: "panel-grant-a" },
+          chunks: [],
+          live: true,
+          gap: false,
+        },
+      });
+      return "panel-subscription";
     },
     RuntimeCapabilityUnavailableError: Error,
   }));
@@ -142,5 +184,111 @@ if (process.env.SVODE_PRIVATE_TERMINAL_PLATFORM_TEST !== "1") {
       "agent_setup_sign_in_detach",
     ]);
     expect(terminal.isHostedPrivateSignInTerminal(id)).toBe(false);
+  });
+
+  test("addressed panels use only the current project stream and input grant for drops and controls", async () => {
+    const id = "issued-project-pty";
+    const projectPath = "/local/project";
+    const nativeBefore = calls.length;
+    terminal.bindTerminalProject(id, projectPath, "old-linked-lease");
+    terminal.bindTerminalProject(id, projectPath);
+    await expect(
+      terminal.prepareTerminalPaths(id, ["/tmp/device"]),
+    ).rejects.toThrow();
+    expect(projectCalls).toHaveLength(0);
+    await terminal.openTerminalAttachment(id, 0, () => {});
+    const first = terminal.captureTerminalInput(id);
+    expect(first()).toBe(true);
+    const quote = terminal.prepareTerminalPaths(id, ["/tmp/device"]);
+    const rejection = quote.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await preparing;
+    expect(projectCalls.at(-1)).toEqual({
+      command: "terminal_prepare_paths",
+      args: { projectPath, ptyId: id, paths: ["/tmp/device"] },
+    });
+    sendPanel({
+      kind: "delta",
+      position: 4,
+      value: { type: "writer", writer: { name: "other", grant: null } },
+    });
+    sendPanel({
+      kind: "delta",
+      position: 5,
+      value: {
+        type: "writer",
+        writer: { name: "local", grant: "panel-grant-b" },
+      },
+    });
+    expect(first()).toBe(false);
+    completePreparation?.("'/tmp/device'");
+    expect(await rejection).toBeInstanceOf(Error);
+    const current = terminal.captureTerminalInput(id);
+    expect(current()).toBe(true);
+    const resource = {
+      version: 1 as const,
+      kind: "file" as const,
+      projectPath,
+      spacePath: projectPath,
+      relativePath: "resource",
+    };
+    await expect(
+      terminal.prepareTerminalResourcePaths(id, [
+        { ...resource, projectPath: "/foreign/project" },
+      ]),
+    ).rejects.toThrow();
+    expect(await terminal.prepareTerminalResourcePaths(id, [resource])).toBe(
+      "'resource'",
+    );
+    await terminal.writeTerminal(id, "owned input");
+    await terminal.resizeTerminal(id, 96, 32);
+    expect(projectCalls.slice(-2)).toEqual([
+      {
+        command: "terminal_write",
+        args: {
+          projectPath,
+          ptyId: id,
+          grant: "panel-grant-b",
+          data: "owned input",
+        },
+      },
+      {
+        command: "terminal_resize",
+        args: {
+          projectPath,
+          ptyId: id,
+          grant: "panel-grant-b",
+          cols: 96,
+          rows: 32,
+        },
+      },
+    ]);
+    // A catalogue rebind to another display alias must not retarget an
+    // existing attachment or its pending grant.
+    terminal.bindTerminalProject(id, "/local/alias");
+    expect(current()).toBe(false);
+    await terminal.writeTerminal(id, "stale-alias");
+    expect(projectCalls.at(-1)?.command).toBe("terminal_resize");
+    await terminal.detachPanelRoute(id);
+    expect(projectCalls.at(-1)).toEqual({
+      command: "terminal_unsubscribe",
+      args: { projectPath, subscription: "panel-subscription" },
+    });
+    terminal.bindTerminalProject(id, projectPath);
+    await terminal.writeTerminal(id, "detached");
+    await terminal.resizeTerminal(id, 64, 24);
+    expect(projectCalls.at(-1)?.command).toBe("terminal_unsubscribe");
+    await terminal.killTerminal(id);
+    expect(projectCalls.at(-1)).toEqual({
+      command: "terminal_kill",
+      args: { projectPath, ptyId: id },
+    });
+    await expect(
+      terminal.prepareTerminalPaths("unknown", ["/tmp/file"]),
+    ).rejects.toThrow();
+    await expect(terminal.killTerminal("unknown")).rejects.toThrow();
+    expect(calls).toHaveLength(nativeBefore);
   });
 }

@@ -7,6 +7,7 @@ import {
   type ResourceDropOverlayState,
 } from "@/features/space/resource-drag";
 import {
+  captureTerminalInput,
   prepareTerminalPaths,
   prepareTerminalResourcePaths,
 } from "@/features/terminal/api/terminal";
@@ -59,6 +60,8 @@ export function useTerminalDrop({
     async (dropped: DroppedResources) => {
       if (!ptyId) return;
       const requestedPtyId = ptyId;
+      const inputIsCurrent = captureTerminalInput(requestedPtyId);
+      if (!inputIsCurrent()) return;
       try {
         const prepared =
           dropped.kind === "paths"
@@ -66,11 +69,11 @@ export function useTerminalDrop({
             : await prepareTerminalResourcePaths(requestedPtyId, [
                 dropped.resource,
               ]);
-        if (!requestIsCurrent(requestedPtyId)) return;
+        if (!requestIsCurrent(requestedPtyId) || !inputIsCurrent()) return;
         pastePreparedText(prepared);
       } catch (error) {
         // A drop meant for a session that is gone shows nothing.
-        if (requestIsCurrent(requestedPtyId)) throw error;
+        if (requestIsCurrent(requestedPtyId) && inputIsCurrent()) throw error;
       }
     },
     [pastePreparedText, ptyId, requestIsCurrent],

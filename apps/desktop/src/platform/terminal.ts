@@ -114,6 +114,8 @@ function requirePrivateSignIn(ptyId: string): void {
 }
 
 interface PanelRoute {
+  projectPath?: string;
+  hostInstanceId?: string;
   lease?: string;
   attachmentId: string | null;
   grant: string | null;
@@ -147,6 +149,8 @@ export async function openTerminalAttachment(
     throw new Error("Terminal has no source address");
   void detachPanelRoute(ptyId);
   const route: PanelRoute = {
+    projectPath,
+    hostInstanceId,
     lease: panelLeases.get(ptyId),
     attachmentId: null,
     grant: null,
@@ -255,16 +259,14 @@ function hostedGrant(ptyId: string): string {
 export function detachPanelRoute(ptyId: string): Promise<unknown> {
   const route = activePanels.get(ptyId);
   activePanels.delete(ptyId);
-  const projectPath = panelProjects.get(ptyId);
-  if (route?.subscription && hostedSignIn.has(ptyId))
+  if (route?.subscription && route.hostInstanceId)
     return releaseHostedSignIn(route.subscription);
-  if (route?.subscription && projectPath) {
+  if (route?.subscription && route.projectPath)
     return releasePanelSubscription(
-      projectPath,
+      route.projectPath,
       route.subscription,
       route.lease,
     );
-  }
   return Promise.resolve();
 }
 
@@ -280,15 +282,16 @@ function terminalCall<T>(
 }
 
 export async function takeoverTerminal(ptyId: string): Promise<void> {
-  const projectPath = panelProjects.get(ptyId);
-  const attachment = activePanels.get(ptyId)?.attachmentId;
-  if (!projectPath || !attachment)
+  const route = activePanels.get(ptyId);
+  const projectPath = route?.projectPath;
+  const attachment = route?.attachmentId;
+  if (!projectPath || !attachment || panelProjects.get(ptyId) !== projectPath)
     throw new Error(m.runtime_error_connection_unavailable());
   await terminalCall(
     ptyId,
     "terminal_takeover",
     { projectPath, ptyId, attachment },
-    activePanels.get(ptyId)?.lease ?? null,
+    route?.lease ?? null,
   );
 }
 
@@ -318,7 +321,7 @@ export async function spawnTerminal(
     cols,
     rows,
   });
-  panelProjects.set(session.ptyId, projectPath);
+  bindTerminalProject(session.ptyId, projectPath);
   return session;
 }
 
@@ -348,7 +351,8 @@ export async function listTerminals(
   const sessions = await invokeRuntime<PanelTerminal[]>("terminal_list", {
     projectPath,
   });
-  for (const session of sessions) panelProjects.set(session.ptyId, projectPath);
+  for (const session of sessions)
+    bindTerminalProject(session.ptyId, projectPath);
   return sessions;
 }
 
@@ -372,7 +376,9 @@ function queuePanelMutation(
       if (
         !grant ||
         activePanels.get(ptyId) !== attachment ||
-        attachment.grant !== grant
+        attachment.grant !== grant ||
+        attachment.projectPath !== panelProjects.get(ptyId) ||
+        attachment.hostInstanceId !== hostedSignIn.get(ptyId)
       )
         return;
       return send(grant);
@@ -463,6 +469,36 @@ export async function killTerminal(ptyId: string): Promise<void> {
   });
 }
 
+/** A prepared drop belongs to the input grant that admitted it, not merely
+ * to a still-visible PTY. Recheck immediately before the renderer pastes. */
+export function captureTerminalInput(ptyId: string): () => boolean {
+  const projectPath = panelProjects.get(ptyId);
+  const hostInstance = hostedSignIn.get(ptyId);
+  if (!projectPath && !hostInstance) {
+    // Only the legacy private sign-in compatibility view is unaddressed.
+    return () =>
+      privateSignIn.has(ptyId) &&
+      !panelProjects.has(ptyId) &&
+      !hostedSignIn.has(ptyId);
+  }
+  const route = activePanels.get(ptyId);
+  const grant = route?.grant;
+  return () =>
+    Boolean(
+      grant &&
+      activePanels.get(ptyId) === route &&
+      route?.grant === grant &&
+      route.projectPath === projectPath &&
+      route.hostInstanceId === hostInstance,
+    ) &&
+    panelProjects.get(ptyId) === projectPath &&
+    hostedSignIn.get(ptyId) === hostInstance;
+}
+
+function requireCurrentInput(current: () => boolean): void {
+  if (!current()) throw new Error(m.runtime_error_connection_unavailable());
+}
+
 export async function prepareTerminalPaths(
   ptyId: string,
   paths: string[],
@@ -480,12 +516,18 @@ export async function prepareTerminalPaths(
         m.runtime_error_remote_surface_unavailable(),
       ),
     );
-  if (projectPath)
-    return terminalCall(ptyId, "terminal_prepare_paths", {
-      projectPath,
+  if (projectPath) {
+    const current = captureTerminalInput(ptyId);
+    requireCurrentInput(current);
+    const prepared = await terminalCall<string>(
       ptyId,
-      paths,
-    });
+      "terminal_prepare_paths",
+      { projectPath, ptyId, paths },
+      activePanels.get(ptyId)?.lease ?? null,
+    );
+    requireCurrentInput(current);
+    return prepared;
+  }
   requirePrivateSignIn(ptyId);
   return invoke<string>("managed_terminal_prepare_paths", { ptyId, paths });
 }
@@ -525,19 +567,28 @@ export async function prepareTerminalResourcePaths(
   ) {
     throw new Error("Resource belongs to another project");
   }
+  const current = captureTerminalInput(ptyId);
+  const lease = activePanels.get(ptyId)?.lease ?? null;
   const prepared: string[] = [];
   for (const resource of resources) {
+    requireCurrentInput(current);
     prepared.push(
-      await terminalCall<string>(ptyId, "terminal_prepare_resource_paths", {
-        projectPath,
-        spacePath: resource.spacePath,
+      await terminalCall<string>(
         ptyId,
-        version: resource.version,
-        resourceKind: resource.kind,
-        relativePath: resource.relativePath,
-      }),
+        "terminal_prepare_resource_paths",
+        {
+          projectPath,
+          spacePath: resource.spacePath,
+          ptyId,
+          version: resource.version,
+          resourceKind: resource.kind,
+          relativePath: resource.relativePath,
+        },
+        lease,
+      ),
     );
   }
+  requireCurrentInput(current);
   return prepared.join(" ");
 }
 

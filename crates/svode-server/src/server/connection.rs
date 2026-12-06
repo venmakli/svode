@@ -1215,7 +1215,9 @@ impl ChannelStreamProvider for ClientPlacement {
                     object,
                     client,
                     after.unwrap_or(0),
-                    false,
+                    // Same-machine active viewers retain the existing local
+                    // presentation queue; only their detached tail is bounded.
+                    self.authority.is_local(),
                 )
                 .await?;
                 return Ok(subscription.into_source());

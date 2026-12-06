@@ -71,6 +71,7 @@ if (process.env.SVODE_MANAGED_TERMINAL_DOM !== "1") {
   const killed: string[] = [];
 
   mock.module("@/features/terminal/api/terminal", () => ({
+    captureTerminalInput: () => () => true,
     openTerminalAttachment: async (
       ptyId: string,
       _after: number,

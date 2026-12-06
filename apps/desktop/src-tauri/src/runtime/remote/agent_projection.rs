@@ -76,6 +76,13 @@ impl RemoteProject {
         params: &mut Map<String, Value>,
     ) -> Result<(), RuntimeError> {
         if !self.is_external() {
+            if self.is_prepared_local() && operation == "terminal_register_agent_session" {
+                let pty = params.get_mut("ptyId").ok_or(RuntimeError::AddressDenied)?;
+                *pty = json!(self.un_scope_terminal_id(
+                    client,
+                    pty.as_str().ok_or(RuntimeError::AddressDenied)?
+                )?);
+            }
             return Ok(());
         }
         let owner = self.agent_owner(client);
@@ -280,6 +287,27 @@ impl RemoteProject {
         Ok(())
     }
 
+    fn scope_catalog_terminal(&self, client: &ChannelClient, row: &mut Value) {
+        let supported = client
+            .hello()
+            .capabilities
+            .contains(&svode_runtime::Capability::Terminals);
+        if let Some(runtime) = row.get_mut("runtime").and_then(Value::as_object_mut) {
+            if supported {
+                if let Some(id) = runtime.get("ptyId").and_then(Value::as_str) {
+                    let scoped = self.scope_terminal_id(client, id);
+                    runtime.insert("ptyId".into(), json!(scoped));
+                }
+            } else {
+                runtime.remove("ptyId");
+            }
+        }
+        if !supported {
+            row["capabilities"]["canResume"] = json!(false);
+            row.as_object_mut().unwrap().remove("resumeCommand");
+        }
+    }
+
     pub(super) fn scope_agent_result(
         &self,
         client: &ChannelClient,
@@ -345,6 +373,7 @@ impl RemoteProject {
                             {
                                 command["cwd"] = json!(self.scope_local_agent_path(path));
                             }
+                            self.scope_catalog_terminal(client, row);
                         }
                         continue;
                     }
@@ -376,36 +405,16 @@ impl RemoteProject {
                         if let Some(session) = runtime.get_mut("acpSession") {
                             self.scope_session_key(owner, session)?;
                         }
-                        if client
-                            .hello()
-                            .capabilities
-                            .contains(&svode_runtime::Capability::Terminals)
-                        {
-                            if let Some(id) = runtime["ptyId"].as_str() {
-                                runtime["ptyId"] = json!(self.scope_terminal_id(client, id));
-                            }
-                        } else {
-                            runtime.as_object_mut().unwrap().remove("ptyId");
-                        }
                         runtime.as_object_mut().unwrap().remove("pid");
                     }
-                    if !client
-                        .hello()
-                        .capabilities
-                        .contains(&svode_runtime::Capability::Terminals)
-                    {
-                        row["capabilities"]["canResume"] = json!(false);
-                        row.as_object_mut().unwrap().remove("resumeCommand");
-                    } else if let Some(command) = row.get_mut("resumeCommand") {
+                    self.scope_catalog_terminal(client, row);
+                    if let Some(command) = row.get_mut("resumeCommand") {
                         if let Some(path) = command["cwd"].as_str() {
                             command["cwd"] = json!(self.scope_session_path(state, path));
                         }
                     }
                 }
-                if self.is_prepared_local() {
-                    value["projectPath"] = json!(self.root_key());
-                }
-                if self.is_external() {
+                if self.uses_connection_recovery() {
                     value["projectPath"] = json!(self.root_key());
                     if client
                         .hello()
@@ -439,6 +448,19 @@ impl RemoteProject {
                             .unwrap()
                             .remove("agentTerminalsWithoutSession");
                     }
+                }
+            }
+            "agent_sessions_reenter" if self.is_prepared_local() => {
+                if let Some(id) = value["ptyId"].as_str() {
+                    value["ptyId"] = json!(self.scope_terminal_id(client, id));
+                }
+                if let Some(cwd) = value["cwd"].as_str() {
+                    value["cwd"] = json!(self.scope_local_agent_path(cwd));
+                }
+                if let Some(command) = value.get_mut("command")
+                    && let Some(cwd) = command["cwd"].as_str()
+                {
+                    command["cwd"] = json!(self.scope_local_agent_path(cwd));
                 }
             }
             "agent_sessions_reenter" if self.is_external() => {

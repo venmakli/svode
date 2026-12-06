@@ -4,6 +4,7 @@ import {
   isHostedPrivateSignInTerminal,
   takeoverTerminal,
   detachPanelRoute,
+  captureTerminalInput,
   listTerminals as listTerminalSessions,
   onTerminalError as listenTerminalErrors,
   onTerminalExit as listenTerminalExits,
@@ -31,6 +32,7 @@ export {
   openTerminalAttachment,
   takeoverTerminal,
   detachPanelRoute,
+  captureTerminalInput,
   isHostedPrivateSignInTerminal,
 };
 

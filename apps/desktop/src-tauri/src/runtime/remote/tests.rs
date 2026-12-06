@@ -9,6 +9,7 @@ mod recovery;
 mod routines;
 mod sessions;
 mod storage;
+mod terminals;
 use super::*;
 
 use std::fs;

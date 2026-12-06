@@ -19,7 +19,7 @@ impl RemoteProject {
     }
 
     pub(super) fn scope_terminal_id(&self, client: &ChannelClient, id: &str) -> String {
-        if !self.is_external() {
+        if !self.uses_connection_recovery() {
             return id.into();
         }
         crate::runtime::copy_address::related_key(
@@ -34,7 +34,7 @@ impl RemoteProject {
         client: &ChannelClient,
         id: &str,
     ) -> Result<String, RuntimeError> {
-        if !self.is_external() {
+        if !self.uses_connection_recovery() {
             return Ok(id.into());
         }
         crate::runtime::copy_address::un_related_key(
@@ -50,7 +50,7 @@ impl RemoteProject {
         operation: &str,
         value: &mut Value,
     ) -> Result<(), RuntimeError> {
-        if !self.is_external() {
+        if !self.uses_connection_recovery() {
             return Ok(());
         }
         let scope = |row: &mut Value| -> Result<(), RuntimeError> {
@@ -61,13 +61,22 @@ impl RemoteProject {
             }
             let raw = row["ptyId"].as_str().ok_or(RuntimeError::AddressDenied)?;
             row["ptyId"] = json!(self.scope_terminal_id(client, raw));
-            // The shell's cwd is display evidence, never a client filesystem target.
-            row["cwdLabel"] = row["cwd"].clone();
-            let scope = row["spaceId"]
-                .as_str()
-                .map(|id| crate::runtime::copy_address::space_key(&self.address, id));
-            row["spaceId"] = json!(scope);
-            row["cwd"] = json!(scope.unwrap_or_else(|| self.root_key()));
+            // A PTY id is an opaque handle even on this computer: its
+            // project and runtime instance are part of its identity. Device
+            // paths remain ordinary local paths, unlike external project keys.
+            if self.is_prepared_local() {
+                let cwd = row["cwd"].as_str().ok_or(RuntimeError::AddressDenied)?;
+                let relative = self.relative_wire(cwd)?;
+                row["cwd"] = json!(self.artifact_key(&relative)?);
+            } else {
+                // The shell's cwd is display evidence, never a client filesystem target.
+                row["cwdLabel"] = row["cwd"].clone();
+                let scope = row["spaceId"]
+                    .as_str()
+                    .map(|id| crate::runtime::copy_address::space_key(&self.address, id));
+                row["spaceId"] = json!(scope);
+                row["cwd"] = json!(scope.unwrap_or_else(|| self.root_key()));
+            }
             Ok(())
         };
         match operation {
