@@ -1,4 +1,5 @@
 //! Native same-installation process owner, without a WebView or live user data.
+use super::super::app_view::{LocalAppConnection, LocalAppTarget, Opening, browser_url};
 use super::*;
 use local::LocalHostIntent::JoinOnly;
 use std::io::{Read, Write};
@@ -252,6 +253,17 @@ async fn exercise(binary: PathBuf) {
             "runtime:\n  type: url\n  url: https://example.invalid\n",
         )
         .unwrap();
+        fs::create_dir_all(child.join("site/public")).unwrap();
+        fs::write(
+            child.join("site/app.yaml"),
+            "runtime:\n  type: static\n  publicRoot: public\n  entry: index.html\n",
+        )
+        .unwrap();
+        fs::write(
+            child.join("site/public/index.html"),
+            format!("<p>Static {port}</p>"),
+        )
+        .unwrap();
         id
     };
     let child_id = make(&a, port_a);
@@ -391,6 +403,128 @@ async fn exercise(binary: PathBuf) {
         );
     }
     assert_eq!(lines(&owner_a, "starts.log"), 0);
+    // Same-device presentation admits only the selected channel/owner.
+    // Passive readback of a process has no launch or usage side effect.
+    let view_target = |path: &Path, owner: &str| LocalAppTarget {
+        project_path: path.to_string_lossy().into_owned(),
+        space_id: Some(child_id.clone()),
+        owner_path: owner.into(),
+    };
+    let connection = LocalAppConnection::admit(first.clone(), view_target(&alias, "app"))
+        .await
+        .unwrap();
+    let not_running = connection.status().await.unwrap();
+    assert_eq!(not_running["reason"], "process_not_running");
+    assert_eq!(lines(&owner_a, "starts.log"), 0);
+    assert!(
+        LocalAppConnection::admit(second.clone(), view_target(&alias, "app"))
+            .await
+            .is_err()
+    );
+    assert!(
+        first
+            .call("app_local_view_status", a_args.clone(), None)
+            .await
+            .is_err()
+    );
+    let wrong = LocalAppConnection::admit(first.clone(), view_target(&alias, "../app"))
+        .await
+        .unwrap();
+    assert!(wrong.status().await.is_err());
+    let blocked_view = connection.open().await.unwrap();
+    assert_eq!(blocked_view["reason"], "missing_app_variables");
+    assert_eq!(
+        blocked_view["browserUrl"],
+        format!("http://127.0.0.1:{port_a}")
+    );
+    assert_eq!(
+        connection.directory(&blocked_view).unwrap().1,
+        alias.join("notes/app").to_string_lossy()
+    );
+    let url_connection = LocalAppConnection::admit(first.clone(), view_target(&alias, "url"))
+        .await
+        .unwrap();
+    let url = url_connection.open().await.unwrap();
+    assert_eq!(url["runtimeType"], "url");
+    assert_eq!(url["viewportUrl"], "https://example.invalid");
+    assert!(url.get("process").is_none());
+    assert_eq!(
+        browser_url(&url, "https://example.invalid").unwrap(),
+        "https://example.invalid"
+    );
+    assert!(browser_url(&url, "https://other.invalid").is_err());
+    let directory = url_connection.owner_directory_proof(&url).await.unwrap();
+    assert_eq!(directory.require_current().unwrap(), a.join("notes/url"));
+    // A fresh local path at the same name is not the object proved by the host.
+    fs::rename(a.join("notes/url"), a.join("notes/url-original")).unwrap();
+    fs::create_dir_all(a.join("notes/url")).unwrap();
+    fs::write(
+        a.join("notes/url/app.yaml"),
+        "runtime:\n  type: url\n  url: https://example.invalid\n",
+    )
+    .unwrap();
+    assert!(directory.require_current().is_err());
+    let current_url = url_connection.status().await.unwrap();
+    assert_eq!(
+        url_connection
+            .owner_directory_proof(&current_url)
+            .await
+            .unwrap()
+            .require_current()
+            .unwrap(),
+        a.join("notes/url")
+    );
+    drop(url_connection);
+
+    let site_connection = LocalAppConnection::admit(first.clone(), view_target(&alias, "site"))
+        .await
+        .unwrap();
+    let site = site_connection.open().await.unwrap();
+    assert_eq!(site["status"], "metadata");
+    assert_eq!(site["runtimeType"], "static");
+    assert!(site.get("viewportUrl").is_none());
+    let source = site_connection.static_source().await.unwrap();
+    let source_token = source["capabilityToken"].as_str().unwrap();
+    let (_, body) = first
+        .web_resource(
+            source_token,
+            "",
+            svode_runtime::content_source::web::Theme::Light,
+            false,
+        )
+        .await
+        .unwrap();
+    let (mut stream, permit, _cancel) = body.unwrap();
+    let mut static_bytes = Vec::new();
+    while let Some(chunk) = stream.read().await.unwrap() {
+        static_bytes.extend(chunk);
+    }
+    drop(stream);
+    drop(permit);
+    assert_eq!(static_bytes, format!("<p>Static {port_a}</p>").as_bytes());
+    assert!(
+        second
+            .web_resource(
+                source_token,
+                "",
+                svode_runtime::content_source::web::Theme::Light,
+                true
+            )
+            .await
+            .is_err()
+    );
+    first.release_content_token(source_token);
+    assert!(
+        first
+            .web_resource(
+                source_token,
+                "",
+                svode_runtime::content_source::web::Theme::Light,
+                true
+            )
+            .await
+            .is_err()
+    );
     let blocked = routed(&routes, "first", "app_process_open_host", a_args.clone())
         .await
         .unwrap();
@@ -485,6 +619,75 @@ async fn exercise(binary: PathBuf) {
     assert_eq!(lines(&owner_a, "setups.log"), 1);
     assert_eq!(lines(&owner_b, "starts.log"), 0);
     let pid_a = pid(&owner_a);
+    // One presentation lease per opening; close/renderer epoch changes
+    // revoke precisely that lease, while the actual process/PID/logs live.
+    let views = crate::apps::AppSourceState::new();
+    let opening = Arc::new(Opening::new(connection, "first", "viewer", 7));
+    let view_reply = opening.connection.open().await.unwrap();
+    let view_token = views.local_views.insert(opening.clone());
+    assert_eq!(view_reply["status"], "ready");
+    assert_eq!(view_reply["runtimeType"], "process");
+    let url_a = format!("http://127.0.0.1:{port_a}");
+    assert_eq!(view_reply["viewportUrl"], url_a);
+    assert_eq!(browser_url(&view_reply, &url_a).unwrap(), url_a);
+    assert!(browser_url(&view_reply, &format!("http://127.0.0.1:{port_b}")).is_err());
+    let mut decoy = view_reply.clone();
+    decoy["ownerDirectory"] = json!(owner_b);
+    assert!(opening.connection.directory(&decoy).is_err());
+    assert!(
+        opening
+            .connection
+            .owner_directory_proof(&decoy)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        opening
+            .connection
+            .owner_directory_proof(&view_reply)
+            .await
+            .unwrap()
+            .require_current()
+            .unwrap(),
+        owner_a
+    );
+
+    assert!(
+        views
+            .local_views
+            .get("another-viewer", &view_token)
+            .is_err()
+    );
+    assert!(opening.current_on(&routes, 8).await.is_err());
+    opening.current_on(&routes, 7).await.unwrap();
+    let mut http = std::net::TcpStream::connect(("127.0.0.1", port_a)).unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    http.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("OK"));
+    views.local_views.revoke(&views, "viewer", &view_token);
+    assert!(views.local_views.get("viewer", &view_token).is_err());
+    assert!(opening.current_on(&routes, 7).await.is_err());
+    continuing(&owner_a).await;
+    let reopened = Arc::new(Opening::new(
+        LocalAppConnection::admit(first.clone(), view_target(&alias, "app"))
+            .await
+            .unwrap(),
+        "first",
+        "viewer",
+        7,
+    ));
+    let new_token = views.local_views.insert(reopened.clone());
+    assert_ne!(new_token, view_token);
+    assert_eq!(
+        reopened.connection.open().await.unwrap()["viewportUrl"],
+        url_a
+    );
+    assert_eq!(pid(&owner_a), pid_a);
+    assert_eq!(lines(&owner_a, "starts.log"), 1);
+
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let notice = notices.recv().await.unwrap();
@@ -541,6 +744,11 @@ async fn exercise(binary: PathBuf) {
         )
         .await
         .unwrap();
+    assert!(reopened.current_on(&routes, 7).await.is_err());
+    assert!(site_connection.static_source().await.is_err());
+    views.local_views.release(&views, "viewer");
+    assert!(views.local_views.get("viewer", &new_token).is_err());
+    drop((views, opening, reopened, wrong, site_connection));
     assert!(
         first
             .call("app_process_open_host", a_args.clone(), None)
@@ -582,6 +790,14 @@ async fn exercise(binary: PathBuf) {
     assert_eq!(pid(&owner_b), pid_b);
     assert_eq!(lines(&owner_a, "starts.log"), 1);
     assert_eq!(lines(&owner_a, "setups.log"), 1);
+    let returned_view = LocalAppConnection::admit(route.clone(), view_target(&alias, "app"))
+        .await
+        .unwrap();
+    assert_eq!(
+        returned_view.open().await.unwrap()["viewportUrl"],
+        format!("http://127.0.0.1:{port_a}")
+    );
+    assert_eq!(pid(&owner_a), pid_a);
 
     // The accepted open operation survives a lost reply on the same host
     // instance. The recovered result is from its keyed journal, not a replay.
@@ -590,6 +806,18 @@ async fn exercise(binary: PathBuf) {
         svode_runtime::channel::OperationOutcome::Completed { value } if value == accepted)
     );
 
+    // Same exact local view control wire also reaches that owner and
+    // returns presentation facts; Retry on a ready child never restarts.
+    let local_retry = returned_view
+        .control(svode_runtime::apps::control::ProcessControlAction::Start)
+        .await
+        .unwrap();
+    assert_eq!(local_retry["status"], "ready");
+    assert_eq!(
+        local_retry["viewportUrl"],
+        format!("http://127.0.0.1:{port_a}")
+    );
+    assert_eq!(pid(&owner_a), pid_a);
     // Restart/rerun remain explicit; Retry on a live App reuses its process.
     assert_eq!(
         control(&returned, "main", &a_args, "retry").await["phase"],
@@ -659,6 +887,17 @@ async fn exercise(binary: PathBuf) {
     control(&returned, "main", &a_args, "retry").await;
     phase(&returned, "main", &a_args, "ready").await;
     assert_eq!(lines(&owner_a, "starts.log"), 5);
+    let local_stop = returned_view
+        .control(svode_runtime::apps::control::ProcessControlAction::Stop)
+        .await
+        .unwrap();
+    assert_eq!(local_stop["status"], "unavailable");
+    assert_eq!(local_stop["reason"], "process_stopped");
+    assert_eq!(local_stop["process"]["managed"], false);
+    assert_eq!(
+        local_stop["browserUrl"],
+        format!("http://127.0.0.1:{port_a}")
+    );
     assert_eq!(
         control(&returned, "main", &a_args, "stop").await["phase"],
         "stopped"
@@ -673,6 +912,49 @@ async fn exercise(binary: PathBuf) {
     assert_eq!(lines(&owner_a, "starts.log"), 5);
     continuing(&owner_b).await;
     assert_eq!(pid(&owner_b), pid_b);
+    // The local view reconciles missing/invalid/nonprocess declarations
+    // on the host and removes only that owner's Variables usage.
+    let vars = |project: &Path| json!({"scope":{"projectPath":project,"spaceId":child_id}});
+    let usage = |catalog: &Value| {
+        catalog["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "TOKEN")
+            .unwrap()["usedIn"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = routed(&returned, "main", "get_app_variables", vars(&alias))
+        .await
+        .unwrap();
+    assert!(usage(&before) > 0);
+    fs::remove_file(owner_a.join("app.yaml")).unwrap();
+    assert_eq!(
+        returned_view.reconcile().await.unwrap()["status"],
+        "missing"
+    );
+    let after = routed(&returned, "main", "get_app_variables", vars(&alias))
+        .await
+        .unwrap();
+    assert_eq!(usage(&after), 0);
+    fs::write(owner_a.join("app.yaml"), "runtime: { type: invalid }").unwrap();
+    assert_eq!(
+        returned_view.reconcile().await.unwrap()["status"],
+        "invalid"
+    );
+    fs::write(
+        owner_a.join("app.yaml"),
+        "runtime:\n  type: url\n  url: https://example.invalid/view\n",
+    )
+    .unwrap();
+    let now_url = returned_view.reconcile().await.unwrap();
+    assert_eq!(now_url["runtimeType"], "url");
+    assert_eq!(now_url["viewportUrl"], "https://example.invalid/view");
+    assert!(browser_url(&now_url, &format!("http://127.0.0.1:{port_a}")).is_err());
+    assert_eq!(lines(&owner_a, "starts.log"), 5);
+    drop(returned_view);
     // Declaration invalidation still retires a hidden managed child. Its
     // old process cannot outlive an invalid owner or silently launch again.
     let manifest = owner_b.join("app.yaml");

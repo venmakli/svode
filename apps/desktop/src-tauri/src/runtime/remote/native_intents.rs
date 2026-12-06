@@ -146,6 +146,29 @@ impl RemoteProject {
             return Err(RuntimeError::AddressDenied);
         }
         let client = self.connect(None).await?;
+        let proof = self.native_observed_proof_on(&client, source).await?;
+        let state = self.state.lock().await;
+        self.require_client(&state, &client)?;
+        if client.is_closed() {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        effect(proof)
+    }
+
+    /// An existing viewer lease may request a path proof only on its own
+    /// authenticated channel. No reconnect or alternate source selection.
+    pub(super) async fn native_observed_proof_on(
+        &self,
+        client: &Arc<ChannelClient>,
+        source: NativeSource,
+    ) -> Result<NativePathProof, RuntimeError> {
+        if !self.is_prepared_local() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        self.require_client(&*self.state.lock().await, client)?;
+        if client.is_closed() {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
         let proof = decode(
             client
                 .call(
@@ -156,12 +179,11 @@ impl RemoteProject {
                 .await
                 .map_err(channel_error)?,
         )?;
-        let state = self.state.lock().await;
-        self.require_client(&state, &client)?;
+        self.require_client(&*self.state.lock().await, client)?;
         if client.is_closed() {
             return Err(RuntimeError::RuntimeUnavailable);
         }
-        effect(proof)
+        Ok(proof)
     }
 
     pub(super) async fn native_issued_path(

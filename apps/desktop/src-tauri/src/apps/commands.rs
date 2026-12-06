@@ -7,29 +7,21 @@ use super::{AppSourceState, SourceOwner};
 use crate::AppError;
 use crate::project_runtime::ProjectRuntimeState;
 use crate::runtime::LocalRuntime;
-use crate::space::app_variables::publish_variables_changed;
-use crate::space::settings::AppSettingsState;
-use svode_core::apps::manifest::{
-    AppManifestDiagnostic, AppRuntimeType, ValidatedRuntime, read_and_validate_manifest,
-    resolve_app_owner,
-};
+use svode_core::apps::manifest::{AppManifestDiagnostic, AppRuntimeType, resolve_app_owner};
 use svode_core::system_path;
-use svode_runtime::app_process::{
-    AppProcessTarget, ProcessControlHost, apply_host_control, open_host_process,
-};
+use svode_runtime::app_process::{AppProcessTarget, ProcessControlHost, apply_host_control};
 use svode_runtime::apps::control::{
     ProcessControlAction, ProcessControlOutcome, resolve_process_target,
 };
-use svode_runtime::apps::launch::{LaunchOutcome, VariablesBlock};
-use svode_runtime::apps::process::{AppProcessAdmission, AppProcessSnapshot};
-use svode_runtime::apps::{
-    AppManifestInspection, AppOperations, AppProcessDetails, AppProcessLogs,
+use svode_runtime::apps::presentation::{
+    LocalViewIntent, blocked_inspection, inspect_local_view, process_inspection,
 };
+use svode_runtime::apps::process::AppProcessAdmission;
+use svode_runtime::apps::{AppManifestInspection, AppOperations};
 use svode_runtime::content_source::{
     ContentSourceOperations,
     web::{Theme, WebSourceKind},
 };
-use svode_runtime::variables::catalog::clear_owner_usage;
 #[cfg(test)]
 use svode_runtime::{apps::MissingAppVariable, error::VariablesProblem};
 
@@ -73,127 +65,87 @@ impl AppOperations for LocalRuntime<'_> {
         owner_path: String,
     ) -> Result<AppManifestInspection, AppError> {
         let app = self.app;
-        let settings_state = app.state::<AppSettingsState>();
         let source_state = app.state::<AppSourceState>();
-        let projects = app.state::<ProjectRuntimeState>();
-        let process_state = projects.runtime().apps();
+        // Compatibility delivery uses the exact same declaration,
+        // process and Variables presentation as the host-only adapter.
+        let inspection = inspect_local_view(
+            self,
+            Path::new(&project_path),
+            space_id.as_deref(),
+            &owner_path,
+            LocalViewIntent::Open,
+        )
+        .await?;
+        let AppManifestInspection::Metadata {
+            owner_directory,
+            runtime_type: AppRuntimeType::Static,
+        } = inspection
+        else {
+            return Ok(inspection);
+        };
+        // Only the compatibility static byte bridge lives here until cutover.
         let owner = resolve_app_owner(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
-        let owner_directory = system_path::user_facing_path(&owner.owner_path);
-        let Some(manifest) = read_and_validate_manifest(&owner.owner_path)? else {
-            process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
-            clear_variable_usage(app, &settings_state, &owner.owner_path).await;
-            return Ok(AppManifestInspection::Missing { owner_directory });
-        };
-        let runtime = match manifest {
-            Ok(runtime) => runtime,
-            Err(diagnostics) => {
-                process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
-                clear_variable_usage(app, &settings_state, &owner.owner_path).await;
-                return Ok(AppManifestInspection::Invalid {
-                    owner_directory,
-                    diagnostics,
-                });
-            }
-        };
-
-        match runtime {
-            ValidatedRuntime::Url { url } => {
-                process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
-                clear_variable_usage(app, &settings_state, &owner.owner_path).await;
-                Ok(AppManifestInspection::Ready {
-                    owner_directory,
-                    runtime_type: AppRuntimeType::Url,
-                    viewport_url: url,
-                    capability_token: None,
-                    process: None,
-                })
-            }
-            ValidatedRuntime::Process(runtime) => {
-                let url = runtime.url.clone();
-                let has_setup = runtime.setup.is_some();
-                let target = AppProcessTarget {
-                    project_path: owner.project_path,
-                    space_id,
-                    owner_path: owner.owner_path,
-                    runtime,
-                };
-                Ok(match open_host_process(self, &target).await? {
-                    LaunchOutcome::Process(snapshot) => {
-                        process_inspection(owner_directory, url, snapshot)
-                    }
-                    LaunchOutcome::Blocked(blocked) => {
-                        blocked_inspection(owner_directory, url, has_setup, blocked)
-                    }
-                })
-            }
-            ValidatedRuntime::Static { .. } => {
-                process_state.invalidate_owner(&owner.project_path, &owner.owner_path);
-                clear_variable_usage(app, &settings_state, &owner.owner_path).await;
-                let source = match self
-                    .content_source_web_issue(
-                        project_path,
-                        space_id,
-                        owner_path,
-                        WebSourceKind::StaticApp,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(source) => source,
-                    Err(svode_runtime::RuntimeError::Operation { evidence, .. }) => {
-                        let reason = match evidence["kind"].as_str() {
-                            Some("static_public_root_unavailable") => {
-                                "static_public_root_unavailable"
-                            }
-                            Some("static_entry_unavailable") => "static_entry_unavailable",
-                            Some("path_unresolved") => {
-                                return Ok(AppManifestInspection::Invalid {
-                                    owner_directory,
-                                    diagnostics: vec![AppManifestDiagnostic {
-                                        code: "path_escape",
-                                        path: "runtime.publicRoot".into(),
-                                        message: "static source escapes its owner".into(),
-                                    }],
-                                });
-                            }
-                            _ => "static_entry_unavailable",
-                        };
-                        return Ok(AppManifestInspection::Unavailable {
+        let source = match self
+            .content_source_web_issue(
+                project_path,
+                space_id,
+                owner_path,
+                WebSourceKind::StaticApp,
+                None,
+            )
+            .await
+        {
+            Ok(source) => source,
+            Err(svode_runtime::RuntimeError::Operation { evidence, .. }) => {
+                let reason = match evidence["kind"].as_str() {
+                    Some("static_public_root_unavailable") => "static_public_root_unavailable",
+                    Some("static_entry_unavailable") => "static_entry_unavailable",
+                    Some("path_unresolved") => {
+                        return Ok(AppManifestInspection::Invalid {
                             owner_directory,
-                            runtime_type: AppRuntimeType::Static,
-                            reason,
-                            browser_url: None,
-                            process: None,
-                            missing_variables: Vec::new(),
-                            variables_problem: None,
+                            diagnostics: vec![AppManifestDiagnostic {
+                                code: "path_escape",
+                                path: "runtime.publicRoot".into(),
+                                message: "static source escapes its owner".into(),
+                            }],
                         });
                     }
-                    Err(error) => return Err(AppError::General(format!("{error:?}"))),
+                    _ => "static_entry_unavailable",
                 };
-                let bridge = source_state
-                    .issue(
-                        source,
-                        SourceOwner::embedded(
-                            app,
-                            self.window_label,
-                            self.webview_label,
-                            self.source_epoch,
-                            Some(owner.project_path),
-                            Some(self.host.clone()),
-                        ),
-                        Theme::Light,
-                    )
-                    .await
-                    .map_err(|e| AppError::General(format!("{e:?}")))?;
-                Ok(AppManifestInspection::Ready {
+                return Ok(AppManifestInspection::Unavailable {
                     owner_directory,
                     runtime_type: AppRuntimeType::Static,
-                    viewport_url: bridge.viewport_url,
-                    capability_token: Some(bridge.capability_token),
+                    reason,
+                    browser_url: None,
                     process: None,
-                })
+                    missing_variables: Vec::new(),
+                    variables_problem: None,
+                });
             }
-        }
+            Err(error) => return Err(AppError::General(format!("{error:?}"))),
+        };
+        let bridge = source_state
+            .issue(
+                source,
+                SourceOwner::embedded(
+                    app,
+                    self.window_label,
+                    self.webview_label,
+                    self.source_epoch,
+                    Some(owner.project_path),
+                    Some(self.host.clone()),
+                ),
+                Theme::Light,
+            )
+            .await
+            .map_err(|e| AppError::General(format!("{e:?}")))?;
+        Ok(AppManifestInspection::Ready {
+            owner_directory,
+            runtime_type: AppRuntimeType::Static,
+            viewport_url: bridge.viewport_url,
+            capability_token: Some(bridge.capability_token),
+            process: None,
+        })
     }
 
     async fn app_process_control(
@@ -223,129 +175,6 @@ impl AppOperations for LocalRuntime<'_> {
     }
 }
 
-/// Inspection of a process App that Variables keep from launching.
-fn blocked_inspection(
-    owner_directory: String,
-    declared_url: String,
-    has_setup: bool,
-    blocked: VariablesBlock,
-) -> AppManifestInspection {
-    let (reason, missing_variables, variables_problem) = match blocked {
-        VariablesBlock::Missing(missing) => ("missing_app_variables", missing, None),
-        VariablesBlock::Unreadable(problem) => {
-            ("unreadable_app_variables", Vec::new(), Some(problem))
-        }
-    };
-    AppManifestInspection::Unavailable {
-        owner_directory,
-        runtime_type: AppRuntimeType::Process,
-        reason,
-        browser_url: Some(declared_url),
-        process: Some(AppProcessDetails {
-            managed: false,
-            has_setup,
-            logs: AppProcessLogs::default(),
-        }),
-        missing_variables,
-        variables_problem,
-    }
-}
-
-fn process_inspection(
-    owner_directory: String,
-    declared_url: String,
-    snapshot: AppProcessSnapshot,
-) -> AppManifestInspection {
-    match snapshot {
-        AppProcessSnapshot::Launching {
-            phase,
-            has_setup,
-            logs,
-        } => AppManifestInspection::Launching {
-            owner_directory,
-            runtime_type: AppRuntimeType::Process,
-            phase,
-            browser_url: declared_url,
-            process: AppProcessDetails {
-                managed: true,
-                has_setup,
-                logs,
-            },
-        },
-        AppProcessSnapshot::Ready {
-            url,
-            managed,
-            has_setup,
-            logs,
-        } => AppManifestInspection::Ready {
-            owner_directory,
-            runtime_type: AppRuntimeType::Process,
-            viewport_url: url,
-            capability_token: None,
-            process: Some(AppProcessDetails {
-                managed,
-                has_setup,
-                logs,
-            }),
-        },
-        AppProcessSnapshot::Failed {
-            reason,
-            url,
-            has_setup,
-            logs,
-        } => AppManifestInspection::Unavailable {
-            owner_directory,
-            runtime_type: AppRuntimeType::Process,
-            reason,
-            browser_url: Some(url),
-            process: Some(AppProcessDetails {
-                managed: false,
-                has_setup,
-                logs,
-            }),
-            missing_variables: Vec::new(),
-            variables_problem: None,
-        },
-        AppProcessSnapshot::Stopped {
-            url,
-            has_setup,
-            logs,
-        } => AppManifestInspection::Unavailable {
-            owner_directory,
-            runtime_type: AppRuntimeType::Process,
-            reason: "process_stopped",
-            browser_url: Some(url),
-            process: Some(AppProcessDetails {
-                managed: false,
-                has_setup,
-                logs,
-            }),
-            missing_variables: Vec::new(),
-            variables_problem: None,
-        },
-    }
-}
-
-/// Usage of an App without Variables never decides its inspection; a usage
-/// left unsaved is recorded by the next successful check.
-async fn clear_variable_usage(
-    app: &AppHandle,
-    settings_state: &AppSettingsState,
-    owner_path: &Path,
-) {
-    let owner_key = system_path::user_facing_path(owner_path);
-    let Ok(config_dir) = app.path().app_config_dir() else {
-        return;
-    };
-    let changed = settings_state
-        .variables()
-        .run_locked(move || clear_owner_usage(&config_dir, &owner_key))
-        .await;
-    if matches!(changed, Ok(true)) {
-        publish_variables_changed(app);
-    }
-}
-
 #[tauri::command]
 pub(crate) fn app_open_owner_directory(
     app: AppHandle,
@@ -353,6 +182,12 @@ pub(crate) fn app_open_owner_directory(
     space_id: Option<String>,
     owner_path: String,
 ) -> Result<(), AppError> {
+    if app
+        .state::<crate::runtime::remote::RemoteRoutes>()
+        .is_client_only()
+    {
+        return Err(AppError::RuntimeCapabilityUnavailable);
+    }
     let owner = resolve_app_owner(Path::new(&project_path), space_id.as_deref(), &owner_path)?;
     app.opener()
         .open_path(
@@ -364,7 +199,17 @@ pub(crate) fn app_open_owner_directory(
 
 #[tauri::command]
 pub(crate) fn app_open_browser(app: AppHandle, url: String) -> Result<(), AppError> {
-    let parsed = tauri::Url::parse(&url)
+    if app
+        .state::<crate::runtime::remote::RemoteRoutes>()
+        .is_client_only()
+    {
+        return Err(AppError::RuntimeCapabilityUnavailable);
+    }
+    open_browser_url(&app, &url)
+}
+
+pub(crate) fn open_browser_url(app: &AppHandle, url: &str) -> Result<(), AppError> {
+    let parsed = tauri::Url::parse(url)
         .map_err(|_| AppError::PathNotAccessible("invalid App URL".to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(AppError::PathNotAccessible("invalid App URL".to_string()));

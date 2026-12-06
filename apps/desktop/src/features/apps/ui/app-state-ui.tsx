@@ -281,7 +281,7 @@ export function processPhaseCopy(phase: AppProcessPhase) {
 }
 
 export function processFailureCopy(reason: string) {
-  if (reason === "process_stopped") {
+  if (reason === "process_stopped" || reason === "process_not_running") {
     return {
       title: m.app_process_stopped_title(),
       description: m.app_process_stopped_description(),

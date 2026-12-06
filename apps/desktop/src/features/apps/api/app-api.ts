@@ -64,3 +64,16 @@ export function openAppUrlInBrowser(url: string): Promise<void> {
 export function revokeAppSource(capabilityToken: string): Promise<void> {
   return revokeAppSourceDto(capabilityToken);
 }
+
+
+// Prepared App presentation uses one viewer binding independent of process life.
+export {
+  openLocalAppView,
+  refreshLocalAppView,
+  controlLocalAppView,
+  revokeLocalAppView,
+  openLocalAppDirectory,
+  openLocalAppBrowser,
+  type AppViewRefreshDto as AppViewRefresh,
+  type LocalAppViewDto as LocalAppView,
+} from "@/platform/apps/apps-api";

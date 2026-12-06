@@ -21,6 +21,7 @@ export function ReadyAppViewport({
   session,
   sourceRevision = 0,
   onReloadStatic,
+  onReloadNonStatic,
   onRestart,
   onStop,
   onRerunSetup,
@@ -33,6 +34,8 @@ export function ReadyAppViewport({
   // covering it with the loading state.
   sourceRevision?: number;
   onReloadStatic?: () => void;
+  /** Prepared URL/process views re-prove the same owner before reloading. */
+  onReloadNonStatic?: () => void;
   onRestart(): void;
   onStop(): void;
   onRerunSetup(): void;
@@ -47,14 +50,15 @@ export function ReadyAppViewport({
   const process =
     session.runtimeType === "process" ? session.process : undefined;
 
+  const reloadSource = session.runtimeType === "static" ? onReloadStatic : onReloadNonStatic;
   if (frameState === "error") {
     return (
       <AppRecovery
         title={m.app_viewport_error_title()}
         description={m.app_viewport_error_description()}
         onRetry={() => {
-          if (session.runtimeType === "static" && onReloadStatic) {
-            onReloadStatic();
+          if (reloadSource) {
+            reloadSource();
             return;
           }
           setFrameState("loading");
@@ -153,8 +157,8 @@ export function ReadyAppViewport({
                 variant="secondary"
                 aria-label={m.app_reload()}
                 onClick={() => {
-                  if (session.runtimeType === "static" && onReloadStatic) {
-                    onReloadStatic();
+                  if (reloadSource) {
+                    reloadSource();
                     return;
                   }
                   setFrameState("loading");

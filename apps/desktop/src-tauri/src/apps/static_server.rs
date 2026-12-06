@@ -405,6 +405,7 @@ struct ServedSource {
 }
 #[derive(Default)]
 pub(crate) struct AppSourceState {
+    pub(crate) local_views: crate::runtime::remote::app_view::LocalAppViews,
     servers: Arc<Mutex<HashMap<String, ServedSource>>>,
     reads: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
@@ -628,6 +629,7 @@ impl AppSourceState {
         }
     }
     pub(crate) fn release_webview(&self, consumer: &str) {
+        self.local_views.release(self, consumer);
         let tokens: Vec<_> = self
             .servers
             .lock()

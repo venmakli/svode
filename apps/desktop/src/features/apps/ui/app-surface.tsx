@@ -1,5 +1,4 @@
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
-import { openAppOwnerDirectory, openAppUrlInBrowser } from "../api/app-api";
 import { useAppSession } from "../hooks/use-app-session";
 import { useAppSourceReload } from "../hooks/use-app-source-reload";
 import type { AppOwner, AppSession } from "../model/types";
@@ -23,7 +22,7 @@ export function AppSurface({
   variablesOpen?: boolean;
   onOpenVariables(): void;
 }) {
-  const { rerunSetup, restart, retry, session, stop } = useAppSession(
+  const { rerunSetup, restart, retry, session, stop, showFiles, openBrowser, prepared } = useAppSession(
     owner,
     variablesOpen,
   );
@@ -33,6 +32,7 @@ export function AppSurface({
     <AppViewport
       session={session}
       sourceRevision={sourceRevision}
+      revalidateOnReload={prepared}
       onRetry={retry}
       onRestart={restart}
       onStop={stop}
@@ -40,9 +40,9 @@ export function AppSurface({
       onShowFiles={
         isRemoteCopyKey(owner.projectPath)
           ? undefined
-          : () => void openAppOwnerDirectory(owner)
+          : showFiles
       }
-      onOpenBrowser={(url) => void openAppUrlInBrowser(url)}
+      onOpenBrowser={openBrowser}
       onVariables={onOpenVariables}
     />
   );
@@ -51,6 +51,7 @@ export function AppSurface({
 export function AppViewport({
   session,
   sourceRevision = 0,
+  revalidateOnReload = false,
   onRetry,
   onRestart,
   onStop,
@@ -61,6 +62,7 @@ export function AppViewport({
 }: {
   session: AppSession;
   sourceRevision?: number;
+  revalidateOnReload?: boolean;
   onRetry(): void;
   onRestart(): void;
   onStop(): void;
@@ -185,6 +187,7 @@ export function AppViewport({
       session={session}
       sourceRevision={sourceRevision}
       onReloadStatic={onRetry}
+      onReloadNonStatic={revalidateOnReload ? onRetry : undefined}
       onRestart={onRestart}
       onStop={onStop}
       onRerunSetup={onRerunSetup}

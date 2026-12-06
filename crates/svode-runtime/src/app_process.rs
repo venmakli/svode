@@ -36,6 +36,20 @@ operations! {
             -> ProcessReadback, RuntimeError; Project, Read;
             |p| Address::Project(&p.project_path);
             @channel ["projectPath" => project_path];
+        // Same-machine presentation only. A paired client never receives
+        // a local declaration URL or native directory through these calls.
+        LocalPrepare => app_local_view_prepare(project_path: String, space_id: Option<String>, owner_path: String, opening: bool)
+            -> crate::apps::AppManifestInspection, RuntimeError; Project, Create;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        LocalStatus => app_local_view_status(project_path: String, space_id: Option<String>, owner_path: String)
+            -> crate::apps::AppManifestInspection, RuntimeError; Project, Read;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
+        LocalControl => app_local_view_control(project_path: String, space_id: Option<String>, owner_path: String, action: ProcessControlAction)
+            -> crate::apps::AppManifestInspection, RuntimeError; Project, Create;
+            |p| Address::Project(&p.project_path);
+            @channel ["projectPath" => project_path];
         Control => app_process_control_host(project_path: String, space_id: Option<String>,
             owner_path: String, action: ProcessControlAction)
             -> ProcessReadback, RuntimeError; Project, Create;
@@ -226,6 +240,75 @@ impl<T: ProcessControlHost> AppProcessOperations for T {
         Ok(ProcessReadback::Process {
             facts: process_facts(snapshot, target.runtime.setup.is_some()),
         })
+    }
+
+    async fn app_local_view_prepare(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        owner_path: String,
+        opening: bool,
+    ) -> Result<crate::apps::AppManifestInspection, RuntimeError> {
+        use crate::apps::presentation::{LocalViewIntent, inspect_local_view};
+        if !self.allows_local_app_open() {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        inspect_local_view(
+            self,
+            Path::new(&project_path),
+            space_id.as_deref(),
+            &owner_path,
+            if opening {
+                LocalViewIntent::Open
+            } else {
+                LocalViewIntent::Reconcile
+            },
+        )
+        .await
+        .map_err(process_control_error)
+    }
+
+    async fn app_local_view_status(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        owner_path: String,
+    ) -> Result<crate::apps::AppManifestInspection, RuntimeError> {
+        use crate::apps::presentation::{LocalViewIntent, inspect_local_view};
+        if !self.allows_local_app_open() {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        inspect_local_view(
+            self,
+            Path::new(&project_path),
+            space_id.as_deref(),
+            &owner_path,
+            LocalViewIntent::Status,
+        )
+        .await
+        .map_err(process_control_error)
+    }
+
+    async fn app_local_view_control(
+        &self,
+        project_path: String,
+        space_id: Option<String>,
+        owner_path: String,
+        action: ProcessControlAction,
+    ) -> Result<crate::apps::AppManifestInspection, RuntimeError> {
+        use crate::apps::presentation::{LocalViewIntent, inspect_local_view};
+        if !self.allows_local_app_open() {
+            return Err(RuntimeError::CapabilityUnavailable);
+        }
+        inspect_local_view(
+            self,
+            Path::new(&project_path),
+            space_id.as_deref(),
+            &owner_path,
+            LocalViewIntent::Control(action),
+        )
+        .await
+        .map_err(process_control_error)
     }
 
     async fn app_process_control_host(

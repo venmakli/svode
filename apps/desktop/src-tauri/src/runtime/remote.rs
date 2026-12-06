@@ -38,6 +38,7 @@ use copy::CopySource;
 
 mod activity;
 mod agent_projection;
+pub(crate) mod app_view;
 mod client;
 pub(crate) mod config_repair;
 mod content_export;

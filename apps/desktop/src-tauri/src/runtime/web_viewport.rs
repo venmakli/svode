@@ -21,6 +21,28 @@ use tauri::{AppHandle, Emitter, Manager};
     deny_unknown_fields
 )]
 pub(crate) enum WebViewportRequest {
+    OpenLocalAppView {
+        target: super::remote::app_view::LocalAppTarget,
+        opening: bool,
+    },
+    RefreshLocalAppView {
+        viewer_token: String,
+        mode: super::remote::app_view::AppViewRefresh,
+    },
+    ControlLocalAppView {
+        viewer_token: String,
+        action: svode_runtime::apps::control::ProcessControlAction,
+    },
+    RevokeLocalAppView {
+        viewer_token: String,
+    },
+    OpenLocalAppDirectory {
+        viewer_token: String,
+    },
+    OpenLocalAppBrowser {
+        viewer_token: String,
+        expected_url: String,
+    },
     OpenWebViewport {
         source: WebViewportSource,
         theme: Theme,
@@ -80,6 +102,51 @@ impl WebViewportRequest {
         let sources = app.state::<ContentSourceState>();
         let routes = app.state::<super::remote::RemoteRoutes>();
         match self {
+            Self::OpenLocalAppView { target, opening } => {
+                if copy_session.is_some() || !routes.is_client_only() {
+                    return Err(RuntimeError::AddressDenied);
+                }
+                state
+                    .local_views
+                    .open(app, &state, window, label, epoch, target, opening)
+                    .await
+            }
+            Self::RefreshLocalAppView { viewer_token, mode } => {
+                state
+                    .local_views
+                    .refresh(app, &state, label, &viewer_token, mode)
+                    .await
+            }
+            Self::ControlLocalAppView {
+                viewer_token,
+                action,
+            } => {
+                state
+                    .local_views
+                    .control(app, &state, label, &viewer_token, action)
+                    .await
+            }
+            Self::RevokeLocalAppView { viewer_token } => {
+                state.local_views.revoke(&state, label, &viewer_token);
+                Ok(Value::Null)
+            }
+            Self::OpenLocalAppDirectory { viewer_token } => {
+                state
+                    .local_views
+                    .open_native(app, label, &viewer_token, None)
+                    .await?;
+                Ok(Value::Null)
+            }
+            Self::OpenLocalAppBrowser {
+                viewer_token,
+                expected_url,
+            } => {
+                state
+                    .local_views
+                    .open_native(app, label, &viewer_token, Some(&expected_url))
+                    .await?;
+                Ok(Value::Null)
+            }
             Self::InspectSessionWebViewport { capability_token } => {
                 state.inspect_session_raw(label, &capability_token).await
             }

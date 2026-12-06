@@ -1209,7 +1209,9 @@ impl RemoteProject {
     ) -> Result<Value, RuntimeError> {
         // Paired copies keep the existing explicit process controls, not
         // the same-device open-or-launch workflow or its viewport.
-        if operation == "app_process_open_host" && self.is_external() {
+        if operation.starts_with("app_local_view_")
+            || (operation == "app_process_open_host" && self.is_external())
+        {
             return Err(RuntimeError::CapabilityUnavailable);
         }
         if operation == "git_close_version_groups" {
@@ -1233,7 +1235,7 @@ impl RemoteProject {
                 _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
                 result = async {
                     for target in targets {
-                        self.dispatch(operation, declaration, target, &mut original.clone(), None, None).await?;
+                        self.dispatch(operation, declaration, target, &mut original.clone(), None, None, None).await?;
                     }
                     Ok(Value::Null)
                 } => result,
@@ -1270,7 +1272,7 @@ impl RemoteProject {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
-            result = self.dispatch(operation, declaration, target, &mut params, stream, navigation) => result.map_err(|mut error| {
+            result = self.dispatch(operation, declaration, target, &mut params, stream, navigation, None) => result.map_err(|mut error| {
                 if self.is_external() && let RuntimeError::Operation { code, evidence } = &mut error
                     && code == "variables_problem"
                 {
@@ -1285,6 +1287,33 @@ impl RemoteProject {
         }
     }
 
+    /// A previously admitted same-device App opening may issue a static
+    /// WebSource only on its captured channel. Keep the normal R2 source
+    /// binding/revalidation path, but never obtain another channel for it.
+    pub(super) async fn issue_local_app_static_on(
+        self: &Arc<Self>,
+        client: &Arc<ChannelClient>,
+        params: Value,
+    ) -> Result<Value, RuntimeError> {
+        if !self.is_prepared_local() || params["kind"] != "static_app" {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let operation = "content_source_web_issue";
+        let (declaration, target) =
+            svode_runtime::inspect_operation(operation, &params, |address, declaration| {
+                (declaration, self.target(address, declaration.scope))
+            })?;
+        let Value::Object(mut params) = params else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        let mut stopped = self.stopped.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => Err(RuntimeError::RuntimeUnavailable),
+            result = self.dispatch(operation,declaration,target?,&mut params,None,None,Some(client)) => result,
+        }
+    }
+
     async fn dispatch(
         self: &Arc<Self>,
         operation: &str,
@@ -1293,6 +1322,7 @@ impl RemoteProject {
         params: &mut Map<String, Value>,
         stream: Option<Stream>,
         navigation: Option<&super::linked_sessions::NavigationAdmission>,
+        admitted_client: Option<&Arc<ChannelClient>>,
     ) -> Result<Value, RuntimeError> {
         if declaration.channel_stream {
             if declaration.capability == Capability::Git {
@@ -1369,7 +1399,15 @@ impl RemoteProject {
             }
             return Ok(reply);
         }
-        let client = self.connect(None).await?;
+        let client = if let Some(client) = admitted_client {
+            self.require_client(&*self.state.lock().await, client)?;
+            if client.is_closed() {
+                return Err(RuntimeError::RuntimeUnavailable);
+            }
+            client.clone()
+        } else {
+            self.connect(None).await?
+        };
         if !client
             .hello()
             .capabilities

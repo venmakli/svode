@@ -18,6 +18,14 @@ const processListeners = new Set<(ownerDirectory: string) => void>();
 const mock = bunTest.mock;
 
 mock.module("../api/app-api", () => ({
+  openLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
+  refreshLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
+  controlLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
+  revokeLocalAppView: () => Promise.reject(new Error("unexpected prepared call")),
+  openLocalAppDirectory: () => Promise.reject(new Error("unexpected prepared call")),
+  openLocalAppBrowser: () => Promise.reject(new Error("unexpected prepared call")),
+  openAppOwnerDirectory: () => Promise.resolve(),
+  openAppUrlInBrowser: () => Promise.resolve(),
   controlAppProcess: (_owner: AppOwner, action: string) => {
     controls.push(action);
     return Promise.resolve({

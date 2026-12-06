@@ -10,13 +10,14 @@ import {
   revokeWebViewport,
   listenWebSourceChanged,
 } from "@/platform/content-source/web-source-api";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {
   listenRuntimeSpaceRefresh,
   listenScopedSignal,
 } from "@/platform/runtime/signals";
 import {
   invokeRuntime,
+  invokeWebViewport,
   RemoteRuntimeActionError,
   RuntimeCapabilityUnavailableError,
 } from "@/platform/runtime/client";
@@ -142,6 +143,8 @@ function backendOwner(owner: AppOwnerDto) {
 export async function inspectAppManifest(
   owner: AppOwnerDto,
 ): Promise<AppManifestInspectionDto> {
+  if (isHostOwnedProject(owner.projectPath) && !isRemoteCopyKey(owner.projectPath))
+    throw new RuntimeCapabilityUnavailableError("Prepared App view requires an admitted viewer");
   if (!isRemoteCopyKey(owner.projectPath))
     return invokeRuntime<AppManifestInspectionDto>(
       "app_manifest_inspect",
@@ -203,10 +206,39 @@ export function controlAppProcess(
   owner: AppOwnerDto,
   action: AppProcessControlActionDto,
 ): Promise<AppManifestInspectionDto> {
+  if (isHostOwnedProject(owner.projectPath) && !isRemoteCopyKey(owner.projectPath))
+    return Promise.reject(new RuntimeCapabilityUnavailableError("Prepared App view requires an admitted viewer"));
   return invokeRuntime("app_process_control", {
     ...backendOwner(owner),
     action,
   });
+}
+
+/** The local App opening fixes its Host/channel/owner. All subsequent
+ * readback, controls and explicit native actions address that lease only. */
+export type AppViewRefreshDto = "status" | "reconcile" | "retry_opening";
+export interface LocalAppViewDto {
+  viewerToken: string;
+  inspection: AppManifestInspectionDto;
+}
+
+export function openLocalAppView(owner: AppOwnerDto, opening: boolean): Promise<LocalAppViewDto> {
+  return invokeWebViewport({ type: "open_local_app_view", target: backendOwner(owner), opening }, owner.projectPath);
+}
+export function refreshLocalAppView(viewerToken: string, mode: AppViewRefreshDto): Promise<AppManifestInspectionDto> {
+  return invokeWebViewport({ type: "refresh_local_app_view", viewerToken, mode });
+}
+export function controlLocalAppView(viewerToken: string, action: AppProcessControlActionDto): Promise<AppManifestInspectionDto> {
+  return invokeWebViewport({ type: "control_local_app_view", viewerToken, action });
+}
+export function revokeLocalAppView(viewerToken: string): Promise<void> {
+  return invokeWebViewport({ type: "revoke_local_app_view", viewerToken });
+}
+export function openLocalAppDirectory(viewerToken: string): Promise<void> {
+  return invokeWebViewport({ type: "open_local_app_directory", viewerToken });
+}
+export function openLocalAppBrowser(viewerToken: string, expectedUrl: string): Promise<void> {
+  return invokeWebViewport({ type: "open_local_app_browser", viewerToken, expectedUrl });
 }
 
 export function revokeAppSource(capabilityToken: string): Promise<void> {
