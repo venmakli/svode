@@ -282,11 +282,21 @@ async fn local_view_reply(
     project_reply(view).await
 }
 
-/// These existing Project-address operations do not need an operational
-/// store. Navigation reads can update metadata and use the host's claim.
+/// Existing Home Search operations on a registered project. The index reads
+/// and explicit repair use a short RequestSession when the project is unserved.
+pub fn registered_search_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "get_knowledge_documents" | "list_spaces" | "project_path_exists" | "reindex_project"
+    )
+}
+
+/// These existing Project-address operations do not need operational project
+/// stores. Navigation and Search can update derived metadata under a claim.
 pub fn registered_metadata_operation(operation: &str) -> bool {
     operation == "agent_sessions_list_saved"
         || crate::navigation::Operation::lookup(operation).is_some()
+        || registered_search_operation(operation)
 }
 
 /// The read-only local Interface intentionally has no ProjectSelection

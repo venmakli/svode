@@ -768,20 +768,46 @@ pub(crate) async fn runtime_request(
                 return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if app.state::<remote::RemoteRoutes>().is_client_only()
-                && (operation == "agent_sessions_list_saved"
-                    || (is_personal_navigation_operation(&operation) && copy_session.is_none()))
-                && let Some(path) = params
-                    .get("projectPath")
-                    .and_then(serde_json::Value::as_str)
-                && !copy_address::is_remote_key(path)
-                && (operation == "agent_sessions_list_saved"
-                    || !app
-                        .state::<remote::RemoteRoutes>()
-                        .window(window_label)
-                        .is_some_and(|route| route.root_key() == path))
-            {
-                let route = remote::linked_sessions::saved_local_route(app, path).await?;
+            let saved_search = app
+                .state::<remote::RemoteRoutes>()
+                .saved_local_search_path(window_label, &operation, &params, copy_session)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(path) = saved_search.as_deref().or_else(|| {
+                if app.state::<remote::RemoteRoutes>().is_client_only()
+                    && (operation == "agent_sessions_list_saved"
+                        || (is_personal_navigation_operation(&operation) && copy_session.is_none()))
+                {
+                    params
+                        .get("projectPath")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|path| !copy_address::is_remote_key(path))
+                        .filter(|path| {
+                            operation == "agent_sessions_list_saved"
+                                || !app
+                                    .state::<remote::RemoteRoutes>()
+                                    .window(window_label)
+                                    .is_some_and(|route| route.root_key() == *path)
+                        })
+                } else {
+                    None
+                }
+            }) {
+                let route = if saved_search.is_some() {
+                    app.state::<remote::RemoteRoutes>()
+                        .saved_local_search_route(path)
+                        .await?
+                } else {
+                    remote::linked_sessions::saved_local_route(app, path).await?
+                };
+                if saved_search.is_some()
+                    && app
+                        .state::<svode_runtime::content_source::ContentSourceState>()
+                        .epoch(window_label)
+                        != source_epoch
+                {
+                    route.close();
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
                 let result = match &navigation {
                     Some(admission) => route.call_navigation(&operation, params, admission).await,
                     None => route.call(&operation, params, None).await,

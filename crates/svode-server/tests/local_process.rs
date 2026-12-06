@@ -1069,12 +1069,35 @@ async fn local_home_automation_holds_follow_admitted_connections_and_not_work() 
         for (path, address) in [(&ready, &first_address), (&distinct, &second_address)] {
             assert!(!path.join(".svode/index.db").exists());
             assert!(!path.join(".svode/routines.db").exists());
-            assert!(matches!(
+            // Explicit Home Search can read saved Space metadata without
+            // admitting an operational route. Interest still requires one;
+            // paired callers cannot use the local registered-source exception.
+            assert_eq!(
                 observer
                     .call(project_scope(address), "list_spaces", Map::new())
+                    .await
+                    .unwrap(),
+                json!([])
+            );
+            assert!(matches!(
+                observer
+                    .set_signal_interest(project_scope(address), Capability::ProjectDetails, true)
                     .await,
                 Err(ChannelError::Operation(RuntimeError::AddressDenied))
             ));
+            for (operation, params) in [
+                ("list_spaces", Map::new()),
+                ("get_knowledge_documents", Map::new()),
+                ("reindex_project", Map::new()),
+                ("project_path_exists", object(json!({"path":"."}))),
+            ] {
+                assert!(matches!(
+                    paired.call(project_scope(address), operation, params).await,
+                    Err(ChannelError::Operation(RuntimeError::AddressDenied))
+                ));
+            }
+            assert!(!path.join(".svode/index.db").exists());
+            assert!(!path.join(".svode/routines.db").exists());
             let probe = LocalOwner::embedded(&host).unwrap();
             drop(probe.claim_project(path).unwrap());
         }

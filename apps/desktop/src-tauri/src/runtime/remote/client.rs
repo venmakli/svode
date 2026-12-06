@@ -255,7 +255,7 @@ impl RemoteProject {
         }
     }
 
-    /// A short-lived local metadata route must not call list_spaces or set
+    /// A short-lived local metadata route skips operational hydration and
     /// project interests: its registered source may have no operational store.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn install_metadata_channel(

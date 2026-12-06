@@ -14,6 +14,7 @@ use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
 use crate::runtime::remote::{RemoteProject, RemoteRoutes, channel_error, decode};
+use crate::ssh::catalog::copies::CopyContext;
 
 #[allow(
     dead_code,
@@ -56,6 +57,19 @@ impl LocalHostRoute {
             .iter()
             .any(|record| record.address.machine_id != self.channel.hello().machine.id)
         {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(records)
+    }
+
+    async fn validated_registered_projects(&self) -> Result<Vec<KnownProject>, RuntimeError> {
+        let records = self.registered_projects().await?;
+        let mut seen = std::collections::HashSet::new();
+        if records.iter().any(|record| {
+            record.address.project_id.is_empty()
+                || !Path::new(&record.path).is_absolute()
+                || !seen.insert(&record.address)
+        }) {
             return Err(RuntimeError::AddressDenied);
         }
         Ok(records)
@@ -120,16 +134,25 @@ impl RemoteRoutes {
         if host.channel.hello().machine.id != machine || host.channel.hello().caller != caller {
             return Err(RuntimeError::AddressDenied);
         }
-        let records = host.registered_projects().await?;
-        let mut seen = std::collections::HashSet::new();
-        if records.iter().any(|record| {
-            record.address.project_id.is_empty()
-                || !Path::new(&record.path).is_absolute()
-                || !seen.insert(&record.address)
-        }) {
-            return Err(RuntimeError::AddressDenied);
-        }
-        Ok(records)
+        host.validated_registered_projects().await
+    }
+
+    /// Search is an exact registered local read, not a reconciliation of the
+    /// device's linked-copy catalogue. Join only and reuse the same saved
+    /// path proof and metadata route without touching any association.
+    pub(in crate::runtime) async fn saved_local_search_route(
+        &self,
+        path: &str,
+    ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        let host = self.local_host(LocalHostIntent::JoinOnly).await?;
+        let context = CopyContext::Client {
+            machine: host.channel.hello().machine.clone(),
+            caller: host.channel.hello().caller,
+            registered: Some(host.validated_registered_projects().await?),
+        };
+        let record = context.local_path(path)?;
+        drop(host);
+        self.linked_local_route(&record, true, false).await
     }
 
     /// Linked metadata uses a detached exact registered address and an

@@ -109,8 +109,9 @@ function HomeProjectSearch({
         project.path,
         `${root}/${target.path}`,
       ).catch((error) => {
-        if (!isRemoteCopyKey(project.path)) return true;
-        toast.error(error instanceof Error ? error.message : m.toast_error());
+        if (isRemoteCopyKey(project.path)) {
+          toast.error(error instanceof Error ? error.message : m.toast_error());
+        }
         return false;
       });
       if (!exists) {

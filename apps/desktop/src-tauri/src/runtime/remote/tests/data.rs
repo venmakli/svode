@@ -564,8 +564,27 @@ async fn exercise(binary: PathBuf) {
                 .unwrap()
         )
         .unwrap(),
-        serde_json::to_value(exact_error).unwrap()
+        serde_json::to_value(&exact_error).unwrap()
     );
+    for (operation, params) in [
+        ("list_spaces", bad_params.clone()),
+        ("get_knowledge_documents", json!({"projectPath":malformed})),
+        ("reindex_project", json!({"projectPath":malformed})),
+        (
+            "project_path_exists",
+            json!({"projectPath":malformed,"path":malformed.join("notes/note.md")}),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::to_value(
+                routes
+                    .saved_local_search_path("main", operation, &params, None)
+                    .unwrap_err()
+            )
+            .unwrap(),
+            serde_json::to_value(&exact_error).unwrap()
+        );
+    }
     assert!(matches!(
         routes.route_call("main", "read_page", &read),
         Err(RuntimeError::AddressDenied)

@@ -11,6 +11,7 @@ mod native_intents;
 mod process_apps;
 mod recovery;
 mod routines;
+mod search;
 mod sessions;
 mod storage;
 mod terminals;

@@ -236,9 +236,18 @@ async fn exercise(binary: PathBuf) {
     )
     .await;
     assert_eq!(saved["owner"]["machineId"], json!(machine.id));
+    // Home Search may list children without hydrating operational stores.
+    assert_eq!(
+        call(&metadata, "list_spaces", json!({"spacePath":a})).await[0]["id"],
+        child
+    );
     assert!(
         metadata
-            .call("list_spaces", json!({"spacePath":a}), None)
+            .call(
+                "read_page",
+                json!({"space":a.join("notes"),"path":"Plan.md"}),
+                None
+            )
             .await
             .is_err()
     );

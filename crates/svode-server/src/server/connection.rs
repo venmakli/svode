@@ -247,9 +247,18 @@ impl AddressResolver for ClientPlacement {
             && let Address::Project(path) = address
         {
             let path = PathBuf::from(path);
+            let search = svode_runtime::project_open::registered_search_operation(operation);
+            if search && self.placement.serves(&path) {
+                return self.admit(address).await;
+            }
             let config = self.placement.identity().config_dir().to_owned();
             return tokio::task::spawn_blocking(move || {
                 svode_core::project::registry::find_by_path(&config, &path)?;
+                // Search's result preflight must not admit a stale result
+                // just because its file survived an unreadable root config.
+                if search {
+                    svode_core::space_config::read(&path)?;
+                }
                 Ok(())
             })
             .await
@@ -1003,6 +1012,24 @@ impl ChannelStreamProvider for ProjectPlacement {
 }
 
 impl svode_runtime::index::IndexHost for ClientPlacement {
+    type Claim = Option<svode_runtime::local::ProjectLease>;
+
+    async fn index_claim(&self, project: &Path) -> Result<Self::Claim, AppError> {
+        if !self.authority.is_local() {
+            return Ok(None);
+        }
+        // Hold even an already-served local owner across selection of the
+        // index runtime: its window may close while the request is in flight.
+        let access = self
+            .provisioning_access
+            .clone()
+            .ok_or(AppError::RuntimeCapabilityUnavailable)?;
+        let project = project.to_owned();
+        tokio::task::spawn_blocking(move || access.claim_metadata(&project).map(Some))
+            .await
+            .map_err(|e| AppError::General(e.to_string()))?
+    }
+
     fn index_project_runtime(&self) -> &svode_runtime::project_runtime::ProjectRuntime {
         self.placement.projects()
     }

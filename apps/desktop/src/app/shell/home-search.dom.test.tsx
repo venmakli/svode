@@ -128,6 +128,7 @@ if (process.env.SVODE_HOME_SEARCH_DOM !== "1") {
   };
   let allow = true;
   let handOff = true;
+  let probeUnavailable = false;
   let elsewhereNow = new Set<string>();
 
   mock.module("sonner", () => ({
@@ -177,8 +178,10 @@ if (process.env.SVODE_HOME_SEARCH_DOM !== "1") {
   const pathApi = { ...(await import("@/platform/filesystem/path-api")) };
   mock.module("@/platform/filesystem/path-api", () => ({
     ...pathApi,
-    projectPathExists: async (_projectPath: string, path: string) =>
-      !path.endsWith("/gone.md"),
+    projectPathExists: async (_projectPath: string, path: string) => {
+      if (probeUnavailable) throw new Error("Runtime unavailable");
+      return !path.endsWith("/gone.md");
+    },
   }));
   mock.module("./navigation-guards", () => ({
     passNavigationGuards: async () => {
@@ -318,6 +321,7 @@ if (process.env.SVODE_HOME_SEARCH_DOM !== "1") {
     state.spaces = projectSpaces["/projects/a"];
     allow = true;
     handOff = true;
+    probeUnavailable = false;
     elsewhereNow = new Set();
     calls.guard = 0;
     calls.activate = [];
@@ -485,6 +489,22 @@ if (process.env.SVODE_HOME_SEARCH_DOM !== "1") {
     expect(calls.activate).toEqual([]);
     expect(calls.opened).toEqual([]);
     expect(dialog() === null).toBe(false);
+  });
+
+  test("an unverified local result never activates a project", async () => {
+    reset();
+    await renderHome();
+    await openFromTrigger(1);
+    probeUnavailable = true;
+    await choose("Guide");
+    expect(calls.toasts).toEqual([
+      m.search_result_unavailable({ title: "Guide" }),
+    ]);
+    expect(calls.guard).toBe(0);
+    expect(calls.activate).toEqual([]);
+    expect(calls.opened).toEqual([]);
+    expect(state.activeRootId).toBe("a");
+    expect(dialog()).not.toBeNull();
   });
 
   test("a project that went to another window opens the result there", async () => {

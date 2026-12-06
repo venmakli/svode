@@ -37,6 +37,15 @@ operations! {
 
 /// Both placements use the ProjectRuntime's existing cache, lifecycle and update owner.
 pub trait IndexHost: Sync {
+    type Claim: Send;
+
+    /// Hold the physical owner while Search reconciles a potentially unserved
+    /// project's derived cache. This must not open its operational stores.
+    fn index_claim(
+        &self,
+        project: &Path,
+    ) -> impl std::future::Future<Output = Result<Self::Claim, AppError>> + Send;
+
     fn index_project_runtime(&self) -> &ProjectRuntime;
     fn index_files_project_relative(&self) -> bool {
         false
@@ -57,6 +66,7 @@ impl<T: IndexHost> IndexOperations for T {
         Ok(self.index_project_runtime().repair_space(&key).await?)
     }
     async fn reindex_project(&self, project_path: String) -> Result<(), AppError> {
+        let _claim = self.index_claim(Path::new(&project_path)).await?;
         self.index_project_runtime()
             .repair_project(Path::new(&project_path))
             .await;
@@ -96,6 +106,7 @@ impl<T: IndexHost> IndexOperations for T {
         search_limit: Option<usize>,
         filters: Option<KnowledgeFilters>,
     ) -> Result<KnowledgeResponse, AppError> {
+        let _claim = self.index_claim(Path::new(&project_path)).await?;
         Ok(self
             .index_project_runtime()
             .read_project_knowledge(

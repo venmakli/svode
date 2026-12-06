@@ -335,6 +335,48 @@ impl RemoteRoutes {
         })?
     }
 
+    /// Home Search may read a different registered local project without
+    /// changing the window's selected source. Only these existing operations
+    /// can request a detached route; keep normal and degraded selections on
+    /// their exact existing admission paths.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn saved_local_search_path(
+        &self,
+        window: &str,
+        operation: &str,
+        params: &Value,
+        copy_session: Option<u64>,
+    ) -> Result<Option<String>, RuntimeError> {
+        if !self.is_client_only()
+            || copy_session.is_some()
+            || !svode_runtime::project_open::registered_search_operation(operation)
+        {
+            return Ok(None);
+        }
+        svode_runtime::inspect_operation(operation, params, |address, routing| {
+            let Address::Project(path) = address else {
+                return Err(RuntimeError::AddressDenied);
+            };
+            if is_remote_key(path)
+                || self
+                    .window(window)
+                    .is_some_and(|route| route.matches(&address, routing))
+            {
+                return Ok(None);
+            }
+            if let Some(error) = self
+                .local_degraded
+                .lock()
+                .unwrap()
+                .get(window)
+                .and_then(|source| source.data_error(&address, routing.capability))
+            {
+                return Err(error);
+            }
+            Ok(Some(path.to_owned()))
+        })?
+    }
+
     pub(super) fn for_call(
         &self,
         window: &str,
