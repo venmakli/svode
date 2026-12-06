@@ -157,7 +157,9 @@ async fn exercise(binary: PathBuf) {
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     svode_testkit::write_executable(&bin.join("hermes"), "#!/bin/sh\ncase \"$*\" in *--version*) printf 'Hermes Agent (2026.9.24)\\n';; *) exit 1;; esac\n").unwrap();
-    svode_testkit::write_executable(&shell, format!("#!/bin/sh\nexport HOME='{}'\nexport HERMES_HOME='{}'\nexport PATH='{}':\"$PATH\"\ncase \"$*\" in *SVODE_ENV*) printf '\\0SVODE_ENV\\0'; /usr/bin/env -0; exit ;; esac\nexec /bin/sh \"$@\"\n",home.display(),hermes_home.display(),bin.display())).unwrap();
+    // Both login probes must see the synthetic environment; the system
+    // login profile may replace PATH before the fake Hermes is resolved.
+    svode_testkit::write_executable(&shell, format!("#!/bin/sh\nexport HOME='{}'\nexport HERMES_HOME='{}'\nexport PATH='{}':\"$PATH\"\ncase \"$*\" in *SVODE_ENV*) printf '\\0SVODE_ENV\\0'; /usr/bin/env -0; exit ;; *SVODE_PATH*) printf '\\0SVODE_PATH\\0%s\\0' \"$PATH\"; exit ;; esac\nexec /bin/sh \"$@\"\n",home.display(),hermes_home.display(),bin.display())).unwrap();
     let setup = svode_agents::host::AgentSetupHost::new(&data, config.clone());
     for adapter in svode_core::agent_adapters::AgentAdapterKind::ALL {
         setup

@@ -6487,7 +6487,9 @@ printf 'MANAGED_DONE\n'
 "#, launches.display());
         svode_testkit::write_executable(&fake, &script).unwrap();
         let shell = fixture.path().join("shell");
-        svode_testkit::write_executable(&shell, &format!("#!/bin/sh\nexport HOME='{}'\nexport HERMES_HOME='{}'\nexport PATH='{}':\"$PATH\"\ncase \"$*\" in *SVODE_ENV*) printf '\\0SVODE_ENV\\0'; /usr/bin/env -0; exit ;; esac\nexec /bin/sh \"$@\"\n", home.display(), hermes_home.display(), bin.display())).unwrap();
+        // Both login probes must see the synthetic environment; the system
+        // login profile may replace PATH before the fake Hermes is resolved.
+        svode_testkit::write_executable(&shell, &format!("#!/bin/sh\nexport HOME='{}'\nexport HERMES_HOME='{}'\nexport PATH='{}':\"$PATH\"\ncase \"$*\" in *SVODE_ENV*) printf '\\0SVODE_ENV\\0'; /usr/bin/env -0; exit ;; *SVODE_PATH*) printf '\\0SVODE_PATH\\0%s\\0' \"$PATH\"; exit ;; esac\nexec /bin/sh \"$@\"\n", home.display(), hermes_home.display(), bin.display())).unwrap();
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let old = now() - 600;
         let a_cwd = a.canonicalize().unwrap().to_string_lossy().into_owned();
