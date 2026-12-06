@@ -1242,6 +1242,16 @@ async fn first_permanent(installation: &Installation, control: &LocalControl) ->
             match control.join_only().await {
                 Ok(Some(client)) => return Ok(client),
                 Ok(None) | Err(local::control::ControlError::OwnerUnavailable) => {}
+                // Pipe binding precedes enrollment and the actual accept
+                // loop. A timed out hello is transient *only* while the
+                // known installation election remains held. Never launch or
+                // trust an unverified peer, and keep the total deadline.
+                Err(error @ local::control::ControlError::Timeout(_)) => {
+                    if !local::server_lease_held(installation.config()).await? {
+                        return Err(error);
+                    }
+                    println!("fixture handshake pending with held owner lease");
+                }
                 Err(error) => return Err(error),
             }
             sleep(Duration::from_millis(50)).await;
@@ -1249,6 +1259,10 @@ async fn first_permanent(installation: &Installation, control: &LocalControl) ->
     })
     .await;
     if !matches!(result, Ok(Ok(_))) {
+        eprintln!(
+            "fixture server lease held: {:?}",
+            local::server_lease_held(installation.config()).await
+        );
         print_permanent_diagnostics(installation);
     }
     result
@@ -1256,8 +1270,12 @@ async fn first_permanent(installation: &Installation, control: &LocalControl) ->
         .expect("isolated service handshake")
 }
 
-async fn next_permanent(control: &LocalControl, old: &str) -> ChannelClient {
-    timeout(Duration::from_secs(40), async {
+async fn next_permanent(
+    installation: &Installation,
+    control: &LocalControl,
+    old: &str,
+) -> ChannelClient {
+    let result = timeout(Duration::from_secs(40), async {
         loop {
             match control.join_only().await {
                 Ok(Some(client)) if client.hello().instance_id.to_string() != old => {
@@ -1268,13 +1286,29 @@ async fn next_permanent(control: &LocalControl, old: &str) -> ChannelClient {
                     return client;
                 }
                 Ok(_) | Err(local::control::ControlError::OwnerUnavailable) => {}
+                Err(error @ local::control::ControlError::Timeout(_)) => {
+                    if !local::server_lease_held(installation.config())
+                        .await
+                        .unwrap()
+                    {
+                        panic!("permanent handoff channel without owner lease: {error:?}");
+                    }
+                    println!("fixture handoff hello pending with held owner lease");
+                }
                 Err(error) => panic!("permanent handoff channel: {error:?}"),
             }
             sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .expect("verified next permanent instance")
+    .await;
+    if result.is_err() {
+        eprintln!(
+            "fixture server lease held: {:?}",
+            local::server_lease_held(installation.config()).await
+        );
+        print_permanent_diagnostics(installation);
+    }
+    result.expect("verified next permanent instance")
 }
 
 async fn wait_service_ready(installation: &Installation) {
@@ -1459,7 +1493,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         assert!(first_process.alive());
         permanent_app_control(&first, &address, "stop").await;
         drop(first);
-        let second = next_permanent(&control, &first_instance.to_string()).await;
+        let second = next_permanent(&installation, &control, &first_instance.to_string()).await;
         first_process.exited(0).await;
         assert_eq!(second.hello().machine.id, machine);
         let second_instance = second.hello().instance_id;
@@ -1551,7 +1585,7 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
         assert_eq!(installer.status().unwrap().active, "interrupted");
         drop(lock);
         service_ok(&installation, &["start"]).await;
-        let restored = next_permanent(&control, &second_instance.to_string()).await;
+        let restored = next_permanent(&installation, &control, &second_instance.to_string()).await;
         let restored_process = FixtureProcess::observe_binary(
             &installation,
             &control,
