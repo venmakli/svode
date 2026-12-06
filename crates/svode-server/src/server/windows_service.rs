@@ -27,6 +27,13 @@ const MANAGER: &str = "--fixture-permanent-launcher";
 const SERVE: &str = "--fixture-permanent-instance";
 const CONTROL: &str = "--fixture-service";
 
+fn stage<T, E: std::fmt::Display>(
+    result: std::result::Result<T, E>,
+    operation: impl std::fmt::Display,
+) -> Result<T> {
+    result.map_err(|error| format!("{operation}: {error}").into())
+}
+
 pub(super) fn valid_identifier(id: &str) -> bool {
     id.starts_with("svode-fixture-")
         && id.len() <= 64
@@ -72,11 +79,15 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Re
     // SAFETY: this is the single-threaded fixture entry point before creating the executor.
     unsafe { std::env::set_var(device::PRODUCT_IDENTIFIER_ENV, &identifier) };
     if command == SERVE {
-        let config = FixtureInstall::configuration_for_active_binary(
-            &std::env::current_exe()?,
-            &identifier,
+        let executable = stage(std::env::current_exe(), "read serving package image")?;
+        let config = stage(
+            FixtureInstall::configuration_for_active_binary(&executable, &identifier),
+            format_args!("validate selected image {}", executable.display()),
         )?;
-        device::bind_windows_fixture_directory(config)?;
+        stage(
+            device::bind_windows_fixture_directory(config),
+            "bind serving fixture directory",
+        )?;
     }
     let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
     let executor = tokio::runtime::Builder::new_multi_thread()
@@ -385,15 +396,28 @@ fn isolate_fixture_child(command: &mut Command, private: &Path) -> Result<()> {
 }
 
 async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
-    let executable = std::env::current_exe()?.canonicalize()?;
-    let lock = lock_startup(config).await?;
+    let executable = stage(
+        std::env::current_exe().and_then(|path| path.canonicalize()),
+        "resolve running manager image",
+    )?;
+    let lock = stage(lock_startup(config).await, "acquire fixture startup lock")?;
     let install = FixtureInstall::at(&lock.directory())?;
-    if !install.enabled()? {
+    if !stage(install.enabled(), "read fixture enablement")? {
         return Ok(ExitCode::SUCCESS);
     }
-    let manager = Manager::new(identifier, &install)?;
-    if executable != manager.launcher.canonicalize()?
-        || manager.invoke("status").await? != "running"
+    let manager = stage(
+        Manager::new(identifier, &install),
+        "validate registered manager image",
+    )?;
+    if executable
+        != stage(
+            manager.launcher.canonicalize(),
+            "resolve registered manager image",
+        )?
+        || stage(
+            manager.invoke("status").await,
+            "inspect registered manager task",
+        )? != "running"
     {
         return Err("The registered, verified interactive launcher is required".into());
     }
@@ -409,24 +433,37 @@ async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         ensure_no_owner(config).await?;
-        let binary = install.active_binary()?;
-        let mut command = Command::new(binary);
-        isolate_fixture_child(&mut command, lock.directory())?;
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(lock.directory().join("fixture-server.log"))?;
-        let child = command
-            .args([SERVE, identifier])
-            .stdin(Stdio::null())
-            .stderr(Stdio::from(log.try_clone()?))
-            .stdout(Stdio::from(log))
-            .kill_on_drop(true)
-            .spawn();
+        let binary = stage(install.active_binary(), "validate selected fixture server")?;
+        let mut command = Command::new(&binary);
+        stage(
+            isolate_fixture_child(&mut command, lock.directory()),
+            "prepare isolated server environment",
+        )?;
+        let log_path = lock.directory().join("fixture-server.log");
+        let log = stage(
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path),
+            format_args!("open fixture server log {}", log_path.display()),
+        )?;
+        let child = stage(
+            command
+                .args([SERVE, identifier])
+                .stdin(Stdio::null())
+                .stderr(Stdio::from(stage(
+                    log.try_clone(),
+                    "duplicate fixture server log handle",
+                )?))
+                .stdout(Stdio::from(log))
+                .kill_on_drop(true)
+                .spawn(),
+            format_args!("start selected fixture server {}", binary.display()),
+        );
         drop(lock);
         let result = match child {
-            Ok(mut child) => child.wait().await,
+            Ok(mut child) => stage(child.wait().await, "wait for selected fixture server"),
             Err(error) => Err(error),
         };
         let lock = lock_startup(config).await?;
@@ -448,21 +485,41 @@ async fn launcher(config: &Path, identifier: &str) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         install.cancel_retirement("Former owner did not prove clean retirement")?;
-        result?;
-        return Err("The fixture runtime failed; the registered manager may restart it".into());
+        let exit = result?;
+        return Err(format!(
+            "The fixture runtime failed ({exit}); the registered manager may restart it"
+        )
+        .into());
     }
 }
 
 /// Called only by the elected common server before accepting any client.
 pub(super) async fn enroll(config: &Path) -> Result<()> {
-    let lock = lock_startup(config).await?;
+    let lock = stage(
+        lock_startup(config).await,
+        "acquire fixture enrollment lock",
+    )?;
     let install = FixtureInstall::at(&lock.directory())?;
     let identifier = std::env::var(device::PRODUCT_IDENTIFIER_ENV)?;
-    let manager = Manager::new(&identifier, &install)?;
-    if manager.invoke("status").await? != "running" {
+    let manager = stage(
+        Manager::new(&identifier, &install),
+        "validate fixture manager on enrollment",
+    )?;
+    if stage(
+        manager.invoke("status").await,
+        "inspect fixture task on enrollment",
+    )? != "running"
+    {
         return Err("Interactive fixture manager is not running".into());
     }
-    install.finish_boot(&std::env::current_exe()?.canonicalize()?)?;
+    let binary = stage(
+        std::env::current_exe().and_then(|path| path.canonicalize()),
+        "resolve enrolled package image",
+    )?;
+    stage(
+        install.finish_boot(&binary),
+        "complete fixture package startup",
+    )?;
     Ok(())
 }
 
