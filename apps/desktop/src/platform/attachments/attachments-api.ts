@@ -9,8 +9,14 @@ import {
   invokeManagedAttachment,
   invokeRuntime,
 } from "@/platform/runtime/client";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
-import { readProjectConnection } from "@/platform/runtime/connection";
+import {
+  isHostOwnedProject,
+  isRemoteCopyKey,
+} from "@/platform/runtime/copy-address";
+import {
+  readProjectConnection,
+  type ProjectConnectionStatus,
+} from "@/platform/runtime/connection";
 import * as m from "@/paraglide/messages.js";
 import { MAX_MATERIALIZED_DROP_BYTES } from "@/platform/native/file-drop";
 import {
@@ -131,18 +137,30 @@ export type ManagedImportInput = ManagedImportDestination &
     | { file: File; sourcePath?: never; fileName?: never }
   );
 
+/** Capability and connection refusal for a project classified as host-owned. */
+export function managedImportUnavailableReason(
+  projectPath: string,
+  status: ProjectConnectionStatus | null,
+): string | undefined {
+  const online = status && ["connected", "restarted"].includes(status.phase);
+  if (online && status?.capabilities?.includes("attachment_import"))
+    return undefined;
+  if (isRemoteCopyKey(projectPath))
+    return m.runtime_error_remote_surface_unavailable();
+  return online
+    ? m.runtime_error_capability_unavailable()
+    : m.runtime_error_connection_unavailable();
+}
+
 export async function requireManagedImportCapability(
   projectPath: string,
 ): Promise<void> {
-  if (!isRemoteCopyKey(projectPath)) return;
-  const status = await readProjectConnection(projectPath);
-  if (
-    !status ||
-    !["connected", "restarted"].includes(status.phase) ||
-    !status.capabilities?.includes("attachment_import")
-  ) {
-    throw new Error(m.runtime_error_remote_surface_unavailable());
-  }
+  if (!isHostOwnedProject(projectPath)) return;
+  const reason = managedImportUnavailableReason(
+    projectPath,
+    await readProjectConnection(projectPath),
+  );
+  if (reason) throw new Error(reason);
 }
 
 export async function importManagedAttachment(

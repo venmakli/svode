@@ -1,11 +1,16 @@
 import { expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
-import { setActiveCopySession } from "@/platform/runtime/copy-address";
+import {
+  setActiveCopySession,
+  setActiveHostOwnedProject,
+} from "@/platform/runtime/copy-address";
 import { RuntimeCreationNeedsCheck } from "@/platform/runtime/client";
+import * as m from "@/paraglide/messages.js";
 import {
   captureManagedImportCopy,
   importManagedAttachment,
+  requireManagedImportCapability,
 } from "./attachments-api";
 
 function installWindow() {
@@ -239,6 +244,88 @@ test("cancellation addresses only the original admitted import UUID and awaits i
       "cancel_attachment_import",
     ]);
   } finally {
+    restore();
+  }
+});
+
+test("a prepared native project uses the real host capability gate without becoming a remote copy", async () => {
+  const restore = installWindow();
+  const projectPath = "/native/project";
+  const input = {
+    projectPath,
+    spaceId: null,
+    contentPath: "Plan.md",
+    sourcePath: "/device/guide.pdf",
+  };
+  const completed = {
+    contentPath: "Plan/README.md",
+    attachmentPath: "Plan/guide.pdf",
+    markdownUrl: "guide.pdf",
+    coverPath: "Plan/guide.pdf",
+    fileName: "guide.pdf",
+    mime: "application/pdf",
+    sizeBytes: 16,
+    changedPaths: ["Plan/guide.pdf"],
+  };
+  let status: { phase: string; capabilities?: string[] } | null = null;
+  let preflights = 0;
+  const mutations: unknown[] = [];
+  setActiveHostOwnedProject(projectPath);
+  mockNativeIpc(
+    (command, args) => {
+      expect(command).toBe("runtime_request");
+      const request = (
+        args as { request: { type: string; projectPath?: string } }
+      ).request;
+      if (request.type === "project_connection_status") {
+        expect(request.projectPath).toBe(projectPath);
+        preflights += 1;
+        return status;
+      }
+      expect(request.type).toBe("managed_attachment_import");
+      mutations.push(args);
+      return completed;
+    },
+    { rawRuntimeRequests: true },
+  );
+  try {
+    // Both the initial preparatory check (before a picker opens) and the
+    // actual byte import reject a missing/stopped/missing-capability host.
+    for (const unavailable of [
+      null,
+      { phase: "runtimeStopped", capabilities: ["attachment_import"] },
+      { phase: "connected", capabilities: [] },
+    ]) {
+      status = unavailable;
+      const reason =
+        unavailable?.phase === "connected"
+          ? m.runtime_error_capability_unavailable()
+          : m.runtime_error_connection_unavailable();
+      await expect(requireManagedImportCapability(projectPath)).rejects.toThrow(
+        reason,
+      );
+      await expect(importManagedAttachment(input)).rejects.toThrow(reason);
+    }
+    expect(mutations).toEqual([]);
+    expect(preflights).toBe(6);
+
+    status = { phase: "connected", capabilities: ["attachment_import"] };
+    expect(captureManagedImportCopy(projectPath)).toBeUndefined();
+    expect(await importManagedAttachment(input)).toEqual(completed);
+    expect(mutations).toHaveLength(1);
+    expect(mutations[0]).toMatchObject({
+      request: { type: "managed_attachment_import", params: input },
+    });
+    expect(mutations[0]).not.toHaveProperty("copySession");
+
+    // Compatibility embedded placement remains unchanged until the cutover.
+    setActiveHostOwnedProject(undefined);
+    status = null;
+    expect(await importManagedAttachment(input)).toEqual(completed);
+    expect(preflights).toBe(7);
+    expect(mutations).toHaveLength(2);
+  } finally {
+    setActiveHostOwnedProject(undefined);
     restore();
   }
 });

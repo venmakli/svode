@@ -2,7 +2,8 @@ import {
   projectRuntimeAvailable,
   useProjectConnection,
 } from "@/features/runtime-connection/connection";
-import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
+import { isHostOwnedProject } from "@/platform/runtime/copy-address";
+import { managedImportUnavailableReason } from "@/platform/attachments/attachments-api";
 import { DirectoryPeekTable } from "./directory-peek-table";
 import { attachmentHierarchy } from "./attachment-hierarchy";
 import { useMemo } from "react";
@@ -58,17 +59,16 @@ function AttachmentsOwnerSurface({
 }: AttachmentsSurfaceProps) {
   const { source, onActivate, peekTarget, closePeek, retargetPeek } =
     useAttachmentsActivation(owner, openItem);
-  const remote = isRemoteCopyKey(owner.projectPath);
-  const { status } = useProjectConnection(remote ? owner.projectPath : null);
+  const hostOwned = isHostOwnedProject(owner.projectPath);
+  const { status } = useProjectConnection(hostOwned ? owner.projectPath : null);
   const readOnly =
-    repositoryReadOnly || (remote && !projectRuntimeAvailable(status));
+    repositoryReadOnly || (hostOwned && !projectRuntimeAvailable(status));
   const create = useAttachmentsCreate({
     owner,
     readOnly,
-    importUnavailableReason:
-      remote && !status?.capabilities?.includes("attachment_import")
-        ? m.runtime_error_remote_surface_unavailable()
-        : undefined,
+    importUnavailableReason: hostOwned
+      ? managedImportUnavailableReason(owner.projectPath, status)
+      : undefined,
     refresh: source.refresh,
   });
   const presentation = defineCollectionPresentation({
