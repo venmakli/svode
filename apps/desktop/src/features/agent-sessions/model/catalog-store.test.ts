@@ -705,3 +705,30 @@ test("stale linked session callbacks cannot reenter or close through a newer adm
   await store.getState().closeTerminal(row.id, "pty-b", row);
   expect(api.calls.some(call => call.startsWith("reenter:") || call.startsWith("close:"))).toBe(false);
 });
+
+
+test("explicit linked admission queues behind a passive poll, but never retargets", async () => {
+  const api = fakeCatalogApi();
+  let gate = Promise.withResolvers<void>();
+  const admitted: Array<[string, boolean | undefined]> = [];
+  api.list = async () => { await gate.promise; return listResult([]); };
+  api.refresh = async (project, activate) => { admitted.push([project, activate]); return listResult([]); };
+  const store = createAgentSessionCatalogStore(api);
+  store.getState().setProject("/a");
+  const poll = store.getState().load();
+  const retry = store.getState().load({ force: true, activateLinked: true });
+  gate.resolve();
+  await Promise.all([poll, retry]);
+  expect(admitted).toEqual([["/a", true]]);
+  await store.getState().load({ force: true });
+  expect(admitted).toEqual([["/a", true], ["/a", false]]);
+
+  gate = Promise.withResolvers<void>();
+  const late = store.getState().load();
+  const stale = store.getState().load({ force: true, activateLinked: true });
+  store.getState().setProject("/b");
+  store.getState().setProject("/a");
+  gate.resolve();
+  await Promise.all([late, stale]);
+  expect(admitted).toEqual([["/a", true], ["/a", false]]);
+});

@@ -150,6 +150,9 @@ impl RemoteProject {
         if let Some(client) = state.client.as_ref().filter(|client| !client.is_closed()) {
             return Ok(client.clone());
         }
+        if state.metadata_only {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
         if self.uses_connection_recovery()
             && let Some(error) = state.reconnect.denied()
         {
@@ -250,6 +253,32 @@ impl RemoteProject {
                 Err(error)
             }
         }
+    }
+
+    /// A short-lived local metadata route must not call list_spaces or set
+    /// project interests: its registered source may have no operational store.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) async fn install_metadata_channel(
+        &self,
+        client: ChannelClient,
+    ) -> Result<(), RuntimeError> {
+        self.can_connect()?;
+        if !self.is_prepared_local()
+            || client.hello().machine.id != self.address.machine_id
+            || client.hello().projection != Projection::Interface
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let mut state = self.state.lock().await;
+        if state.client.is_some() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        state.metadata_only = true;
+        state.participant = Some(client.hello().caller.participant_id);
+        self.connection_state.lock().unwrap().capabilities = client.hello().capabilities.clone();
+        state.generation = state.generation.wrapping_add(1);
+        state.client = Some(Arc::new(client));
+        Ok(())
     }
 
     pub(super) async fn install_channel(
@@ -1207,6 +1236,11 @@ impl RemoteProject {
         stream: Option<Stream>,
         navigation: Option<&super::linked_sessions::NavigationAdmission>,
     ) -> Result<Value, RuntimeError> {
+        if self.state.lock().await.metadata_only
+            && !svode_runtime::project_open::registered_metadata_operation(operation)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
         // Paired copies keep the existing explicit process controls, not
         // the same-device open-or-launch workflow or its viewport.
         if operation.starts_with("app_local_view_")
@@ -1414,6 +1448,18 @@ impl RemoteProject {
             .contains(&declaration.capability)
         {
             return Err(RuntimeError::CapabilityUnavailable);
+        }
+
+        // The local same-device query overlay stays in the renderer's
+        // existing preference store. This explicit owner response follows
+        // exact Space admission and a live authenticated server channel,
+        // never a fallback after an unavailable participant query.
+        if self.is_prepared_local() && declaration.capability == Capability::PersonalViewQuery {
+            return if operation == "personal_view_read" {
+                Ok(json!({"owner":"client"}))
+            } else {
+                Err(RuntimeError::CapabilityUnavailable)
+            };
         }
 
         if declaration.capability == Capability::Terminals

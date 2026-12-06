@@ -6,6 +6,7 @@ import {
   observedPathLike,
   requiresSessionSource,
   showsHostMediaTile,
+  sessionExecutionCurrent,
   type SessionFileOrigin,
 } from "./use-session-file";
 
@@ -86,4 +87,33 @@ test("prepared local source keeps project media tiles but requires exact host pr
     showsHostMediaTile({ ...prepared, remote: true }, "/project/Clip.mp4"),
   ).toBe(false);
   expect(showsHostMediaTile(local, "/project/Clip.mp4")).toBe(false);
+});
+
+
+test("linked local native-open presentation evidence never becomes wire authority", () => {
+  const origin: SessionFileOrigin = {
+    ...local,
+    remote: true,
+    hostOwned: true,
+    hostNativeOpen: true,
+    intent: {...local.intent, lease:"exact-lease",expectedParticipant:"same-device-owner"},
+  };
+  const badge=observedAttachment(origin,"m",{kind:"text",syntax:"link",literal:"/project/Report.pdf"},"/project/Report.pdf","Report.pdf");
+  expect(badge.hostNativeOpen).toBe(true);
+  expect(badge.sessionFile).toMatchObject({lease:"exact-lease",expectedParticipant:"same-device-owner",projectPath:"/project"});
+  expect(badge.sessionFile).not.toHaveProperty("hostNativeOpen");
+  expect(requiresSessionSource(origin,badge.path)).toBe(true);
+  expect(showsHostMediaTile(origin,badge.path)).toBe(false);
+});
+
+test("linked media display and native actions share the same captured source guard", () => {
+  const linked={address:{machineId:"local",projectId:"project"},machineName:"Local",available:true,projectPath:"/linked",lease:"lease-a",participantId:"owner-a"};
+  const session={...local.intent.session,lease:"lease-a",projectPath:"/linked"};
+  const intent={...local.intent,projectPath:"/linked",lease:"lease-a",expectedParticipant:"owner-a",reference:{kind:"custody" as const,reference:"key"}};
+  expect(sessionExecutionCurrent(linked,session)).toBe(true);
+  expect(sessionExecutionCurrent(linked,null,intent)).toBe(true);
+  expect(sessionExecutionCurrent(linked,{...session,lease:"stale"})).toBe(false);
+  expect(sessionExecutionCurrent(linked,session,{...intent,expectedParticipant:"old-owner"})).toBe(false);
+  expect(sessionExecutionCurrent({...linked,available:false},session,intent)).toBe(false);
+  expect(sessionExecutionCurrent({...linked,lease:"lease-b"},session,intent)).toBe(false);
 });

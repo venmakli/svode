@@ -164,7 +164,7 @@ export function OpenedSessionChat({
   const startSignIn =
     !runtime.remote && !agent.startsWith(CUSTOM_PREFIX)
       ? () => {
-          void signInAgent(agent)
+          void signInAgent(agent, linked)
             .then((terminal) => setSignIn(terminal.ptyId))
             .catch((error: unknown) => {
               toast.error(m.sessions_chat_sign_in_failed(), {

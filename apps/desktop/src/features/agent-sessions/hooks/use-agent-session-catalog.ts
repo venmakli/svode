@@ -64,6 +64,7 @@ let linkedGroup:
 async function readCatalog(
   projectPath: string,
   force = false,
+  activateLinked = false,
 ): Promise<AgentSessionsListResult> {
   const owner = linkedGroup;
   const base = force
@@ -82,6 +83,7 @@ async function readCatalog(
     },
     undefined,
     agentSessionCatalog.getState().result,
+    activateLinked,
   );
 }
 
@@ -143,7 +145,7 @@ function reenterSource(projectPath: string, id: string, row: AgentSession) {
 
 const agentSessionCatalog = createAgentSessionCatalogStore({
   list: readCatalog,
-  refresh: (projectPath) => readCatalog(projectPath, true),
+  refresh: (projectPath, activateLinked) => readCatalog(projectPath, true, activateLinked),
   raiseCatalog: async () => {
     await Promise.allSettled([
       raiseAgentSessionCatalog(),

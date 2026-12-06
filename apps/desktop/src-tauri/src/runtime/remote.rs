@@ -597,6 +597,7 @@ pub(crate) fn remote_open_error(error: RuntimeError) -> AppError {
 
 #[derive(Default)]
 struct Connected {
+    metadata_only: bool,
     generation: u64,
     client: Option<Arc<ChannelClient>>,
     reconnect: ReconnectGate,

@@ -43,6 +43,7 @@ pub struct ChannelCapability {
 /// The placement binds owners for the capabilities it can actually serve.
 pub struct ChannelRegistry {
     groups: Vec<ChannelCapability>,
+    pub(crate) local_registered_metadata: bool,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
     pub(crate) git_runtime: Option<std::sync::Arc<svode_core::git::state::GitRuntime>>,
     pub(crate) streams:
@@ -55,6 +56,7 @@ impl ChannelRegistry {
     pub fn new(groups: impl IntoIterator<Item = ChannelCapability>) -> Self {
         let mut registry = Self {
             groups: Vec::new(),
+            local_registered_metadata: false,
             lifecycle: None,
             git_runtime: None,
             streams: None,
@@ -64,6 +66,14 @@ impl ChannelRegistry {
             registry.push(group);
         }
         registry
+    }
+
+    /// Only the authenticated local Interface may read saved session lists
+    /// and maintain navigation for registered, unopened projects. This does
+    /// not admit stores, watchers, arbitrary operations or another owner.
+    pub fn with_local_registered_metadata(mut self) -> Self {
+        self.local_registered_metadata = true;
+        self
     }
 
     pub(crate) fn push(&mut self, group: ChannelCapability) {
@@ -379,7 +389,7 @@ macro_rules! operations {
                                     if let Some(bound) = bound {
                                         bound.check(&actual_address)?;
                                     }
-                                    host.admit(actual_address).await?;
+                                    host.admit_operation(stringify!($method), actual_address).await?;
                                     let Parameters { $($param),* } = $args;
                                     let result = host.$method($($param),*).await?;
                                     $crate::registry::encode_result(result, on_channel).await

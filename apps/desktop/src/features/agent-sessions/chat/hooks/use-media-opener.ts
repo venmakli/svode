@@ -15,6 +15,7 @@ import { mediaFileName, type ChatMedia } from "../model/media";
 import { dataImage } from "../model/text-media";
 import { useOpenAttachment } from "./use-attachment-opener";
 import { useSessionExecution } from "../../hooks/session-execution-context";
+import { sessionExecutionCurrent } from "./use-session-file";
 import * as m from "@/paraglide/messages.js";
 
 /**
@@ -47,7 +48,10 @@ export function useOpenMedia(
   const openHeld = useContext(HeldMediaOpenerContext);
   const linked = useSessionExecution();
   return (media) => {
-    if (!media.url && !linkedMediaCurrent(linked, session, media)) return;
+    if (
+      !media.url &&
+      !sessionExecutionCurrent(linked, session, media.sessionAttachment?.sessionFile)
+    ) return;
     if (media.sessionAttachment) {
       if (media.sessionAttachment.openingEpoch !== getRootOpeningEpoch())
         return;
@@ -55,6 +59,7 @@ export function useOpenMedia(
       if (
         media.projectArtifact &&
         !linked &&
+        !session?.lease &&
         !media.sessionAttachment.sessionFile?.lease &&
         media.path &&
         sourceProject &&
@@ -72,6 +77,8 @@ export function useOpenMedia(
         );
       } else if (
         !media.projectArtifact ||
+        linked ||
+        session?.lease ||
         media.sessionAttachment.sessionFile?.lease
       ) {
         openAttachment?.(media.sessionAttachment);
@@ -129,22 +136,6 @@ export function useOpenMedia(
 
 type LinkedMediaSource = ReturnType<typeof useSessionExecution>;
 
-function linkedMediaCurrent(
-  linked: LinkedMediaSource,
-  session: AgentSessionKeyDto | null,
-  media: ChatMedia,
-): boolean {
-  if (!linked) return true;
-  if (!linked.available || !linked.lease) return false;
-  const intent = media.sessionAttachment?.sessionFile;
-  return intent
-    ? intent.lease === linked.lease &&
-        intent.projectPath === linked.projectPath &&
-        intent.expectedParticipant === linked.participantId
-    : session?.lease === linked.lease &&
-        (!session.projectPath || session.projectPath === linked.projectPath);
-}
-
 function canOpenObservedMedia(media: ChatMedia): boolean {
   const attachment = media.sessionAttachment;
   const intent = attachment?.sessionFile;
@@ -162,7 +153,8 @@ function canOpenMediaFileInApp(
   session: AgentSessionKeyDto | null,
   media: ChatMedia,
 ): boolean {
-  if (!linkedMediaCurrent(linked, session, media)) return false;
+  if (!sessionExecutionCurrent(linked, session, media.sessionAttachment?.sessionFile))
+    return false;
   if (media.sessionAttachment) return canOpenObservedMedia(media);
   return Boolean(
     media.path &&
@@ -182,13 +174,14 @@ export function useOpenMediaInApp(session: AgentSessionKeyDto | null) {
   const canOpenFile = (media: ChatMedia) =>
     canOpenMediaFileInApp(linked, session, media);
   const openInApp = (media: ChatMedia) => {
-    if (!linkedMediaCurrent(linked, session, media)) return;
+    if (!sessionExecutionCurrent(linked, session, media.sessionAttachment?.sessionFile))
+      return;
     if (media.sessionAttachment) {
       if (canOpenFile(media) && media.sessionAttachment.sessionFile) {
         void openObservedSessionFile(media.sessionAttachment.sessionFile).catch(
           mediaOpenFailed,
         );
-      } else if (media.data && session)
+      } else if (media.data && session && sessionExecutionCurrent(linked, session))
         openMediaData(session, media).catch(mediaOpenFailed);
       return;
     }

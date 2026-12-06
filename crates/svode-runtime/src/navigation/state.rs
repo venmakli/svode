@@ -925,10 +925,6 @@ pub fn refresh_in_project(
 
 /// Project and registered Space id (`None` for the Project root) of a Space
 /// directory.
-fn space_target(space: &Path) -> Result<(PathBuf, Option<String>), AppError> {
-    space_target_in_project(None, space)
-}
-
 fn space_target_in_project(
     project: Option<&Path>,
     space: &Path,
@@ -956,7 +952,14 @@ fn space_target_in_project(
 }
 
 pub fn expanded_paths(space: &Path) -> Result<Vec<String>, AppError> {
-    let (project, space_id) = space_target(space)?;
+    expanded_paths_in_project(None, space)
+}
+
+pub fn expanded_paths_in_project(
+    project: Option<&Path>,
+    space: &Path,
+) -> Result<Vec<String>, AppError> {
+    let (project, space_id) = space_target_in_project(project, space)?;
     Ok(read_file(&project)
         .expanded
         .into_iter()
@@ -966,7 +969,15 @@ pub fn expanded_paths(space: &Path) -> Result<Vec<String>, AppError> {
 }
 
 pub fn save_expanded_paths(space: &Path, paths: Vec<String>) -> Result<(), AppError> {
-    let (project, space_id) = space_target(space)?;
+    save_expanded_paths_in_project(None, space, paths)
+}
+
+pub fn save_expanded_paths_in_project(
+    project: Option<&Path>,
+    space: &Path,
+    paths: Vec<String>,
+) -> Result<(), AppError> {
+    let (project, space_id) = space_target_in_project(project, space)?;
     mutate(&project, |file| {
         file.expanded
             .retain(|expansion| expansion.space_id != space_id);

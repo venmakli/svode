@@ -84,12 +84,14 @@ test("linked merge retains same-native identity, source lease and per-source abs
         projectPath: "/b",
         list: other,
         capabilities: ["agent_sessions"],
+        hostNativeOpen: true,
       };
     },
   );
   const foreign = merged.sessions[1]!;
   expect(merged.sessions.map((row) => row.id)).toEqual([aRow.id, bRow.id]);
   expect(foreign.runtime?.acpSession?.lease).toBe("b-lease");
+  expect(foreign.linked?.hostNativeOpen).toBe(true);
   const key = agentSessionNavigationKey(foreign);
   expect(key).toMatchObject({
     kind: "session",
@@ -150,6 +152,7 @@ test("offline B restores metadata without leases or false removal, incomplete em
     const foreign = merged.sessions[1]!;
     expect(foreign.sourceUnavailable).toBe(true);
     expect(foreign.linked?.lease).toBeUndefined();
+    expect(foreign.linked?.hostNativeOpen).toBe(false);
     expect(isActiveAgentSession(foreign)).toBe(true);
     const key = agentSessionNavigationKey(foreign);
     expect(
@@ -210,4 +213,19 @@ test("device attachments can choose another source but host references cannot re
       aKey,
     ),
   ).toThrow();
+});
+
+
+test("passive and automatic force reads never activate an unopened linked local copy", async () => {
+  const requests: Array<[boolean, boolean, boolean | undefined]> = [];
+  const read = async (_: unknown, passive: boolean, force: boolean, activate?: boolean) => {
+    requests.push([passive,force,activate]);
+    return { available:false, snapshot:other };
+  };
+  const polled = await mergeLinkedCatalog(own,group,false,true,()=>true,read);
+  expect(polled.sessions[1]?.sourceUnavailable).toBe(true);
+  expect(polled.linkedSources?.[0]?.lease).toBeUndefined();
+  await mergeLinkedCatalog(own,group,true,true,()=>true,read,undefined,true);
+  await mergeLinkedCatalog(own,group,false,true,()=>true,read,undefined,true);
+  expect(requests).toEqual([[false,true,false],[true,true,false],[false,true,true]]);
 });

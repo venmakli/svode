@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { getRootOpeningEpoch, getSpaceSnapshot } from "@/features/space";
 import { isHostOwnedProject, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import type { AgentSessionKeyDto } from "../api/chat";
+import { useSessionExecution } from "../../hooks/session-execution-context";
+import { sessionExecutionCurrent } from "./use-session-file";
 import {
   loadImage,
   loadLocalMedia,
@@ -45,8 +47,30 @@ export function useMediaView(
     null,
   );
   const openingEpoch = getRootOpeningEpoch();
+  const linked = useSessionExecution();
   const sessionAttachment = media.sessionAttachment;
-  const key = JSON.stringify([openingEpoch,session?.projectPath,session?.lease,session?.agent,session?.namespace,session?.sessionId,media.key,sessionAttachment?.sessionFile]);
+  const linkedCurrent = sessionExecutionCurrent(
+    linked,
+    session,
+    sessionAttachment?.sessionFile,
+  );
+  const runtimeCurrent = sessionExecutionCurrent(linked, session);
+  const key = JSON.stringify([
+    openingEpoch,
+    session?.projectPath,
+    session?.lease,
+    session?.agent,
+    session?.namespace,
+    session?.sessionId,
+    media.key,
+    sessionAttachment?.sessionFile,
+    linked?.lease,
+    linked?.participantId,
+    linked?.instanceId,
+    linked?.generation,
+    linkedCurrent,
+    runtimeCurrent,
+  ]);
   const path = media.path;
   const itemId = media.data?.itemId ?? null;
   const segmentId = media.data?.segmentId ?? null;
@@ -79,7 +103,7 @@ export function useMediaView(
           return { state: localMediaFailure(error) };
         }
       }
-      if (isRemoteCopyKey(path) || isRemoteCopyKey(session?.sessionId) ||
+      if (linked || session?.lease || isRemoteCopyKey(path) || isRemoteCopyKey(session?.sessionId) ||
           isHostOwnedProject(session?.projectPath ?? getSpaceSnapshot().activeRootPath))
         return { state: "missing" };
       const outcome = await loadLocalMedia(path);
@@ -103,8 +127,10 @@ export function useMediaView(
         const { width, height } = await loadImage(url);
         return { state: "ready", url, width, height };
       }
+      if (!linkedCurrent) return { state: "missing" };
       if (!itemId || !segmentId) return fromFile();
-      if (!session) return { state: "error" };
+      if (!session || !runtimeCurrent)
+        return path && sessionAttachment?.sessionFile ? fromFile() : { state: "missing" };
       const outcome = await readMediaData(session, itemId, segmentId);
       if (outcome.outcome === "available") {
         const url = URL.createObjectURL(

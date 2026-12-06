@@ -24,6 +24,7 @@ export function mockNativeIpc(
             association: unknown;
             passive: boolean;
             force: boolean;
+            activate?: boolean;
           }
         | { type: "linked_session_release"; lease: string }
         | {

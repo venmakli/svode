@@ -216,6 +216,16 @@ pub trait AddressResolver {
         &self,
         address: Address<'_>,
     ) -> impl Future<Output = Result<(), error::AppError>> + Send;
+
+    /// Most operations require the ordinary served address. A placement may
+    /// explicitly admit registered metadata without opening project stores.
+    fn admit_operation(
+        &self,
+        _operation: &str,
+        address: Address<'_>,
+    ) -> impl Future<Output = Result<(), error::AppError>> + Send {
+        self.admit(address)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

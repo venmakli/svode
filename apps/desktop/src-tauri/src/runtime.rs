@@ -136,7 +136,7 @@ impl svode_runtime::content_source::ContentSourceHost for LocalRuntime<'_> {
                 self.app
                     .state::<remote::RemoteRoutes>()
                     .linked
-                    .local_consumer_current(self.app, self.host, self.window_label, &id)
+                    .local_consumer_current(self.app, self.window_label, &id)
             });
         }
         self.admits_source_project(project)
@@ -741,8 +741,7 @@ pub(crate) async fn runtime_request(
                         .window(window_label)
                         .is_some_and(|route| route.root_key() == key))
             {
-                let host = app.state::<identity::EmbeddedHost>().get().await?.clone();
-                let route = remote::linked_sessions::saved_remote_route(app, &host, key)?;
+                let route = remote::linked_sessions::saved_remote_route(app, key).await?;
                 let result = match &navigation {
                     Some(admission) => route.call_navigation(&operation, params, admission).await,
                     None => route.call(&operation, params, None).await,
@@ -751,15 +750,67 @@ pub(crate) async fn runtime_request(
                     .describe_action_error(result, app.package_info())
                     .await;
                 route.close();
+                if app.state::<remote::RemoteRoutes>().is_client_only() {
+                    if app
+                        .state::<svode_runtime::content_source::ContentSourceState>()
+                        .epoch(window_label)
+                        != source_epoch
+                    {
+                        return Err(RuntimeError::RuntimeRestarted);
+                    }
+                    if operation == "agent_sessions_list_saved" {
+                        return Ok(Response::new(InvokeResponseBody::Json(
+                            remote::linked_sessions::read_only_session_snapshot(result?)
+                                .to_string(),
+                        )));
+                    }
+                }
                 return Ok(Response::new(InvokeResponseBody::Json(result?.to_string())));
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if app.state::<remote::RemoteRoutes>().is_client_only()
+                && (operation == "agent_sessions_list_saved"
+                    || (is_personal_navigation_operation(&operation) && copy_session.is_none()))
+                && let Some(path) = params
+                    .get("projectPath")
+                    .and_then(serde_json::Value::as_str)
+                && !copy_address::is_remote_key(path)
+                && (operation == "agent_sessions_list_saved"
+                    || !app
+                        .state::<remote::RemoteRoutes>()
+                        .window(window_label)
+                        .is_some_and(|route| route.root_key() == path))
+            {
+                let route = remote::linked_sessions::saved_local_route(app, path).await?;
+                let result = match &navigation {
+                    Some(admission) => route.call_navigation(&operation, params, admission).await,
+                    None => route.call(&operation, params, None).await,
+                };
+                route.close();
+                if app
+                    .state::<svode_runtime::content_source::ContentSourceState>()
+                    .epoch(window_label)
+                    != source_epoch
+                {
+                    return Err(RuntimeError::RuntimeRestarted);
+                }
+                let result = result?;
+                let result = if operation == "agent_sessions_list_saved" {
+                    remote::linked_sessions::read_only_session_snapshot(result)
+                } else {
+                    result
+                };
+                return Ok(Response::new(InvokeResponseBody::Json(result.to_string())));
             }
             // These legacy expansion operations are device-private. When a
             // separate owner serves this local project, use the client's
             // own presentation store, not the host navigation state file.
-            if matches!(
-                operation.as_str(),
-                "navigation_expanded_paths" | "navigation_save_expanded_paths"
-            ) && let Some(space) = params.get("space").and_then(serde_json::Value::as_str)
+            if !app.state::<remote::RemoteRoutes>().is_client_only()
+                && matches!(
+                    operation.as_str(),
+                    "navigation_expanded_paths" | "navigation_save_expanded_paths"
+                )
+                && let Some(space) = params.get("space").and_then(serde_json::Value::as_str)
                 && app
                     .state::<remote::RemoteRoutes>()
                     .separate(Path::new(space))

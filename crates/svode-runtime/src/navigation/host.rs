@@ -10,7 +10,15 @@ use crate::navigation::{
 };
 
 pub trait NavigationHost: Sync {
+    type Claim: Send + 'static;
     fn navigation_changed(&self, project: &Path);
+
+    /// Hold the physical source for a metadata read/write, even if the
+    /// server has not opened its operational project stores.
+    fn navigation_claim(
+        &self,
+        project: &Path,
+    ) -> impl std::future::Future<Output = Result<Self::Claim, AppError>> + Send;
 }
 
 async fn blocking<T: Send + 'static>(
@@ -27,8 +35,13 @@ async fn mutate(
     work: impl FnOnce(&Path) -> Result<(NavigationState, bool), AppError> + Send + 'static,
 ) -> Result<NavigationState, AppError> {
     let project = PathBuf::from(project_path);
+    let claim = host.navigation_claim(&project).await?;
     let target = project.clone();
-    let (state, changed) = blocking(move || work(&target)).await?;
+    let (state, changed) = blocking(move || {
+        let _claim = claim;
+        work(&target)
+    })
+    .await?;
     if changed {
         host.navigation_changed(&project);
     }
@@ -37,7 +50,12 @@ async fn mutate(
 
 impl<H: NavigationHost + Sync> NavigationOperations for H {
     async fn navigation_read(&self, project_path: String) -> Result<NavigationState, AppError> {
-        blocking(move || Ok(state::read_state(Path::new(&project_path)))).await
+        let claim = self.navigation_claim(Path::new(&project_path)).await?;
+        blocking(move || {
+            let _claim = claim;
+            Ok(state::read_state(Path::new(&project_path)))
+        })
+        .await
     }
     async fn navigation_pin(
         &self,
@@ -105,6 +123,11 @@ impl<H: NavigationHost + Sync> NavigationOperations for H {
         project_path: String,
         item: NavigationItem,
     ) -> Result<Option<ResolvedItem>, AppError> {
-        blocking(move || state::describe(Path::new(&project_path), item)).await
+        let claim = self.navigation_claim(Path::new(&project_path)).await?;
+        blocking(move || {
+            let _claim = claim;
+            state::describe(Path::new(&project_path), item)
+        })
+        .await
     }
 }

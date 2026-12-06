@@ -291,4 +291,13 @@ if (process.env.SVODE_PRIVATE_TERMINAL_PLATFORM_TEST !== "1") {
     await expect(terminal.killTerminal("unknown")).rejects.toThrow();
     expect(calls).toHaveLength(nativeBefore);
   });
+  test("linked private sign-in carries only the exact captured source", async () => {
+    const before = calls.length;
+    await expect(signInAgent("codex", {lease:"stale"})).rejects.toBeDefined();
+    expect(calls.length).toBe(before);
+    const source={lease:"linked",projectPath:"/local-copy",participantId:"owner-a",instanceId:"instance-a"};
+    await signInAgent("codex", source);
+    expect(calls.at(-1)).toEqual({command:"agent_setup_sign_in",args:{agent:"codex",source}});
+  });
+
 }

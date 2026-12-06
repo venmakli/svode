@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { act, useEffect } from "react";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
-import { setActiveCopySession } from "@/platform/runtime/copy-address";
+import { setActiveCopySession, setActiveHostOwnedProject } from "@/platform/runtime/copy-address";
 import type { ProjectConnectionStatus } from "@/platform/runtime/connection";
 import { createTestDom } from "@/shared/testing/dom";
 
@@ -50,23 +50,24 @@ if (process.env.SVODE_SESSION_RUNTIME_DOM !== "1") {
     let publish: ((signal: unknown) => void) | undefined;
     const first = Promise.withResolvers<ProjectConnectionStatus | null>();
     const second = Promise.withResolvers<ProjectConnectionStatus | null>();
-    const reads: number[] = [];
+    const localPending = Promise.withResolvers<ProjectConnectionStatus | null>();
+    const reads: Array<number | undefined> = [];
     mockNativeIpc(
       (command, args) => {
         expect(command).toBe("runtime_request");
         const { request, channel, copySession } = args as {
           request: { type: string; projectPath?: string };
           channel?: { onmessage(message: unknown): void };
-          copySession: number;
+          copySession?: number;
         };
         if (request.type === "connect_signals") {
           publish = channel?.onmessage;
           return 1;
         }
         expect(request.type).toBe("project_connection_status");
-        expect(request.projectPath).toBe(projectPath);
+        expect(request.projectPath).toBe(state.activeRootPath);
         reads.push(copySession);
-        return copySession === 11 ? first.promise : second.promise;
+        return copySession === 11 ? first.promise : copySession === 12 ? second.promise : localPending.promise;
       },
       { rawRuntimeRequests: true },
     );
@@ -76,7 +77,7 @@ if (process.env.SVODE_SESSION_RUNTIME_DOM !== "1") {
       capabilities: ["agent_sessions", "device_agents"],
     };
     const signal = (
-      copySession: number,
+      copySession: number | undefined,
       path: string,
       next: ProjectConnectionStatus,
     ) =>
@@ -176,7 +177,24 @@ if (process.env.SVODE_SESSION_RUNTIME_DOM !== "1") {
       });
       expect(result.epoch).toBe(epoch + 1);
       expect(result.available).toBe(true);
+
+      // A prepared native path is also host-owned, even though it keeps
+      // same-device attachment/sign-in presentation (remote=false).
+      const local = "/prepared-copy";
+      await act(async () => {
+        state.activeRootPath = local;
+        setActiveHostOwnedProject(local);
+        setActiveCopySession(undefined);
+      });
+      await dom.render(<Probe />);
+      expect(result).toMatchObject({ remote: false, connected: false, available: false });
+      expect(reads.at(-1)).toBeUndefined();
+      await signal(undefined, local, status);
+      expect(result).toMatchObject({ remote: false, connected: true, available: true });
+      await signal(undefined, local, {...status, phase:"disconnected"});
+      expect(result).toMatchObject({ connected: false, available: false });
     } finally {
+      setActiveHostOwnedProject(undefined);
       clearNativeMocks();
       await dom.dispose();
     }

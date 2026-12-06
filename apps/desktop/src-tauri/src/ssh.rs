@@ -12,17 +12,10 @@ pub(crate) mod machines;
 /// never consumes a prepared artifact-opening channel or starts a service.
 pub(crate) fn linked_session_connector(
     app: tauri::AppHandle,
-    host: &svode_runtime::identity::RuntimeHost,
+    device: svode_core::runtime::identity::DeviceIdentity,
     machine: uuid::Uuid,
 ) -> crate::runtime::remote::copy::CopyConnector {
-    bridge::reconnect_connector(
-        app,
-        svode_core::runtime::identity::DeviceIdentity {
-            id: host.identity().owner().device_id,
-            name: host.identity().machine.name.clone(),
-        },
-        machine,
-    )
+    bridge::reconnect_connector(app, device, machine)
 }
 
 /// Quote the build-owned POSIX script as a single remote shell argument.

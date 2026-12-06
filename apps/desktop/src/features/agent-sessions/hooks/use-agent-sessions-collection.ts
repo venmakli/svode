@@ -110,7 +110,7 @@ export function useAgentSessionsCollection({
   );
   const refresh = useCallback(() => {
     raiseCatalog();
-    return load({ force: true });
+    return load({ force: true, activateLinked: true });
   }, [load, raiseCatalog]);
   // Each list read also re-reads the Routines of its launches.
   const localRoutineOf = useRoutineLaunchLinks(

@@ -126,15 +126,9 @@ impl SessionSourceRoute {
     ) -> Result<Self, RuntimeError> {
         let routes = app.state::<RemoteRoutes>();
         let (placement, owner, lease, legacy_host) = if let Some(id) = lease {
-            // Linked local/external lease admission moves as a whole in
-            // 7.4d.1, not by consulting the embedded registry in Client Only.
-            if routes.is_client_only() {
-                return Err(RuntimeError::CapabilityUnavailable);
-            }
-            let host = app.state::<EmbeddedHost>().get().await?.clone();
             let lease = routes
                 .linked
-                .admit_session_source(app, &host, window, id, project_path)
+                .admit_session_source(app, window, id, project_path)
                 .await?;
             let owner = lease.owner().ok_or(RuntimeError::AddressDenied)?;
             let placement = if let Some(remote) = lease.remote() {
@@ -153,7 +147,11 @@ impl SessionSourceRoute {
                     private: false,
                 }
             };
-            (placement, owner, Some(lease), Some(host))
+            let legacy_host = lease
+                .embedded_root()
+                .and_then(|_| lease.legacy_host())
+                .cloned();
+            (placement, owner, Some(lease), legacy_host)
         } else if let Some(remote) =
             bound_session_source_route(&routes, window, copy_session, project_path)?
         {
@@ -215,10 +213,7 @@ impl SessionSourceRoute {
         }
         let routes = app.state::<RemoteRoutes>();
         if let Some(lease) = &self.lease {
-            return if routes
-                .linked
-                .source_current(app, self.legacy_host()?, lease, self.owner)
-            {
+            return if routes.linked.source_current(app, lease, self.owner) {
                 Ok(())
             } else {
                 Err(RuntimeError::AddressDenied)
@@ -411,12 +406,7 @@ impl SessionSourceRoute {
                     RuntimeError::AddressDenied
                 })?;
                 if let Some(lease) = &self.lease {
-                    lease.follow_web_signals(
-                        app,
-                        self.legacy_host()?,
-                        &self.label,
-                        route.session_web_client(&token)?,
-                    );
+                    lease.follow_web_signals(app, &self.label, route.session_web_client(&token)?);
                 }
                 descriptor
             }
@@ -522,13 +512,9 @@ impl SessionSourceRoute {
         self.current(app)?;
         let routes = app.state::<RemoteRoutes>();
         if let Some(lease) = &self.lease {
-            return routes.linked.with_current_source(
-                app,
-                self.legacy_host()?,
-                lease,
-                self.owner,
-                action,
-            );
+            return routes
+                .linked
+                .with_current_source(app, lease, self.owner, action);
         }
         match &self.placement {
             Placement::Remote(route) => {
@@ -630,13 +616,7 @@ impl SessionContentBinding {
         if let Some(lease) = &self.route.lease {
             app.state::<RemoteRoutes>()
                 .linked
-                .admit_session_source(
-                    app,
-                    self.route.legacy_host()?,
-                    &self.route.window,
-                    lease.id(),
-                    &lease.root(),
-                )
+                .admit_session_source(app, &self.route.window, lease.id(), &lease.root())
                 .await?;
             self.current(app)?;
         }

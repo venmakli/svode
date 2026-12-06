@@ -100,6 +100,87 @@ impl RemoteRoutes {
         })
     }
 
+    pub(crate) async fn start_linked_local_sign_in(
+        &self,
+        app: &tauri::AppHandle,
+        window: &str,
+        agent: AgentAdapterKind,
+        source: crate::agent_setup::commands::LinkedSignInSource,
+    ) -> Result<HostedSignIn, RuntimeError> {
+        let route = self
+            .linked
+            .admitted_remote(
+                app,
+                window,
+                source.lease,
+                &source.project_path,
+                Some(source.participant_id),
+            )
+            .await?;
+        self.start_sign_in_for_linked_route(
+            &route,
+            source.participant_id,
+            source.instance_id,
+            agent,
+            || {
+                self.linked
+                    .remote_current(app, window, source.lease, &route)
+            },
+        )
+        .await
+    }
+
+    /// Bind private login to the already authenticated source generation, then
+    /// use the retained local host's existing sign-in owner. No connect/start
+    /// or replay is implied by either a stale lease or a foreign route.
+    pub(in crate::runtime::remote) async fn start_sign_in_for_linked_route(
+        &self,
+        route: &Arc<super::super::RemoteProject>,
+        participant: Uuid,
+        instance: Uuid,
+        agent: AgentAdapterKind,
+        current: impl Fn() -> bool,
+    ) -> Result<HostedSignIn, RuntimeError> {
+        if !route.is_prepared_local() || !current() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let client = {
+            let state = route.state.lock().await;
+            state
+                .client
+                .as_ref()
+                .filter(|client| !client.is_closed())
+                .cloned()
+                .ok_or(RuntimeError::RuntimeUnavailable)?
+        };
+        let hello = client.hello();
+        if hello.instance_id != instance
+            || hello.caller.participant_id != participant
+            || hello.machine.id != route.address.machine_id
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let host = self.sign_in_host(Some(instance)).await?;
+        if host.channel.hello().machine.id != route.address.machine_id
+            || host.channel.hello().caller.participant_id != participant
+            || !current()
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        route.require_client(&*route.state.lock().await, &client)?;
+        let session = decode(
+            host.sign_in_call(local_sign_in::START, json!({"agent":agent}))
+                .await?,
+        )?;
+        if !current() {
+            return Err(RuntimeError::RuntimeRestarted);
+        }
+        Ok(HostedSignIn {
+            session,
+            host_instance_id: instance,
+        })
+    }
+
     pub(crate) async fn call_local_sign_in(
         &self,
         instance: Uuid,

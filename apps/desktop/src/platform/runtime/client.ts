@@ -174,12 +174,14 @@ export function readLinkedSessionSource<T>(
   association: Record<string, unknown>,
   passive: boolean,
   force: boolean,
+  activate = false,
 ): Promise<T> {
   return invokeRuntimeRequest({
     type: "linked_session_source",
     association,
     passive,
     force,
+    ...(activate && !passive ? { activate: true } : {}),
   });
 }
 

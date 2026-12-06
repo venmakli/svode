@@ -2,8 +2,8 @@
 use std::path::{Path, PathBuf};
 use svode_runtime::navigation::host::NavigationHost;
 use svode_runtime::navigation::state::{
-    expanded_paths, keep_launched, refresh_in_project, rekey_person_in_project, retarget,
-    retarget_in_project, save_expanded_paths,
+    expanded_paths_in_project, keep_launched, refresh_in_project, rekey_person_in_project,
+    retarget, retarget_in_project, save_expanded_paths_in_project,
 };
 use svode_runtime::navigation::{NavigationItem, NavigationKey, NavigationRoutine};
 use svode_runtime::navigation_expansion::NavigationExpansionOperations;
@@ -80,22 +80,43 @@ pub fn routine_launched(
 }
 
 impl NavigationHost for LocalRuntime<'_> {
+    type Claim = ();
+
+    async fn navigation_claim(&self, _: &Path) -> Result<(), AppError> {
+        Ok(())
+    }
+
     fn navigation_changed(&self, project: &Path) {
         notify(self.app, Ok(Some(project.to_path_buf())));
     }
 }
 
 impl NavigationExpansionOperations for LocalRuntime<'_> {
-    async fn navigation_expanded_paths(&self, space: String) -> Result<Vec<String>, AppError> {
-        blocking(move || expanded_paths(Path::new(&space))).await
+    async fn navigation_expanded_paths(
+        &self,
+        space: String,
+        project_path: Option<String>,
+    ) -> Result<Vec<String>, AppError> {
+        blocking(move || {
+            expanded_paths_in_project(project_path.as_deref().map(Path::new), Path::new(&space))
+        })
+        .await
     }
 
     async fn navigation_save_expanded_paths(
         &self,
         space: String,
         paths: Vec<String>,
+        project_path: Option<String>,
     ) -> Result<(), AppError> {
-        blocking(move || save_expanded_paths(Path::new(&space), paths)).await
+        blocking(move || {
+            save_expanded_paths_in_project(
+                project_path.as_deref().map(Path::new),
+                Path::new(&space),
+                paths,
+            )
+        })
+        .await
     }
 }
 

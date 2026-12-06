@@ -461,7 +461,7 @@ function SessionBody({
           <EmptyDescription>
             {session?.linked?m.sessions_source_unavailable({time:session.linked.confirmedAt?new Date(session.linked.confirmedAt).toLocaleString():"—"}):m.runtime_error_connection_unavailable()}
           </EmptyDescription>
-          <Button variant="outline" size="sm" onClick={()=>void refresh({force:true})}>{m.sessions_source_retry()}</Button>
+          <Button variant="outline" size="sm" onClick={()=>void refresh({force:true,activateLinked:true})}>{m.sessions_source_retry()}</Button>
         </EmptyHeader>
       </Empty>
     );

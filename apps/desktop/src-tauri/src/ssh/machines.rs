@@ -414,7 +414,7 @@ pub(super) async fn device_for_connection(app: &AppHandle) -> Result<DeviceIdent
     device(app).await
 }
 
-pub(super) async fn device(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
+pub(crate) async fn device(app: &AppHandle) -> Result<DeviceIdentity, SshError> {
     if app.state::<RemoteRoutes>().is_client_only() {
         let config = app.path().app_config_dir().map_err(SshError::catalog)?;
         return tokio::task::spawn_blocking(move || read_client_device(&config))

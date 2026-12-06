@@ -150,7 +150,7 @@ export function AgentSessionNavigationItem({
       unavailable={!session || unavailable}
       onRetry={
         unavailable
-          ? (project?.retry ?? (() => void refresh({ force: true })))
+          ? (project?.retry ?? (() => void refresh({ force: true, activateLinked: true })))
           : undefined
       }
       onOpen={() => {

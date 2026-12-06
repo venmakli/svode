@@ -381,8 +381,18 @@ impl Server<'_> {
                 key,
             } => {
                 let (scope, kind, group) = self.registry.admit(self.caller, &operation)?;
+                let registered_metadata = self.registry.local_registered_metadata
+                    && scope == crate::Scope::Project
+                    && crate::project_open::registered_metadata_operation(&operation);
                 let resolved = address
-                    .resolve(scope, self.runtime, self.caller, self.may_serve)
+                    .resolve(
+                        scope,
+                        self.runtime,
+                        self.caller,
+                        |caller, address, entry| {
+                            registered_metadata || (self.may_serve)(caller, address, entry)
+                        },
+                    )
                     .await?;
                 let project = match &resolved {
                     ResolvedAddress::Host => None,

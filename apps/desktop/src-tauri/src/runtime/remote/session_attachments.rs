@@ -179,27 +179,9 @@ impl DeviceChatRequest {
                 expected_participant,
             } => {
                 if let Some(id) = lease {
-                    // The linked-source lease currently belongs to the
-                    // compatibility association owner. Its Client Only
-                    // migration is 7.4d.1; never instantiate it as fallback.
-                    if routes.is_client_only() {
-                        return Err(RuntimeError::OperationOutcomeUnknown);
-                    }
-                    let host = app
-                        .state::<crate::runtime::identity::EmbeddedHost>()
-                        .get()
-                        .await?
-                        .clone();
                     let route = routes
                         .linked
-                        .admitted_remote(
-                            app,
-                            &host,
-                            window,
-                            id,
-                            &project_path,
-                            expected_participant,
-                        )
+                        .admitted_remote(app, window, id, &project_path, expected_participant)
                         .await
                         .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                     return route.check_chat_send(attempt).await;
@@ -219,18 +201,9 @@ impl DeviceChatRequest {
                 app.state::<crate::ssh::catalog::MachineCatalog>()
                     .saved_project(&project_path)
                     .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
-                let route = if routes.is_client_only() {
-                    routes
-                        .passive_project_copy(&project_path)
-                        .map_err(|_| RuntimeError::OperationOutcomeUnknown)?
-                } else {
-                    let host = app
-                        .state::<crate::runtime::identity::EmbeddedHost>()
-                        .get()
-                        .await?
-                        .clone();
-                    super::linked_sessions::saved_remote_route(app, &host, &project_path)?
-                };
+                let route = super::linked_sessions::saved_remote_route(app, &project_path)
+                    .await
+                    .map_err(|_| RuntimeError::OperationOutcomeUnknown)?;
                 let result = route.check_chat_send(attempt).await;
                 route.close();
                 result
@@ -247,23 +220,10 @@ impl DeviceChatRequest {
                         .epoch(label)
                         == epoch
                 };
-                let linked_host = if lease.is_some() {
-                    if routes.is_client_only() {
-                        return Err(RuntimeError::RuntimeUnavailable);
-                    }
-                    Some(
-                        app.state::<crate::runtime::identity::EmbeddedHost>()
-                            .get()
-                            .await?
-                            .clone(),
-                    )
-                } else {
-                    None
-                };
-                let route = if let (Some(id), Some(host)) = (lease, linked_host.as_ref()) {
+                let route = if let Some(id) = lease {
                     routes
                         .linked
-                        .admitted_remote(app, host, window, id, &project_path, expected_participant)
+                        .admitted_remote(app, window, id, &project_path, expected_participant)
                         .await?
                 } else {
                     route
@@ -283,12 +243,9 @@ impl DeviceChatRequest {
                     .send_chat_attachments(attempt, intent, stream.as_ref(), &|| {
                         guard.cancelled()
                             || !current()
-                            || match (lease, linked_host.as_ref()) {
-                                (Some(id), Some(host)) => {
-                                    !routes.linked.remote_current(app, host, window, id, &route)
-                                }
-                                (None, None) => !routes.current(window, &route),
-                                _ => true,
+                            || match lease {
+                                Some(id) => !routes.linked.remote_current(app, window, id, &route),
+                                None => !routes.current(window, &route),
                             }
                     })
                     .await

@@ -193,6 +193,7 @@ function rows(
             ...source,
             available: false,
             lease: undefined,
+            hostNativeOpen: false,
             confirmedAt: read.snapshot?.generatedAt ?? row.linked?.confirmedAt,
           },
           false,
@@ -211,6 +212,7 @@ export async function mergeLinkedCatalog(
   admit: (source: LinkedSessionSourceView) => boolean,
   readSource = getLinkedSessionSource,
   prior?: AgentSessionsListResult | null,
+  activate = false,
 ): Promise<AgentSessionsListResult> {
   const targets = group.choices.filter(
     (choice) =>
@@ -237,6 +239,7 @@ export async function mergeLinkedCatalog(
           },
           passive,
           force,
+          activate && !passive,
         );
       } catch {
         read = { available: false };
@@ -266,6 +269,7 @@ export async function mergeLinkedCatalog(
           : read.snapshot?.generatedAt,
         spaces: read.spaces ?? undefined,
         capabilities: read.capabilities,
+        hostNativeOpen: read.available && Boolean(read.lease) && read.hostNativeOpen === true,
         instanceId: read.instanceId ?? read.list?.terminalInstanceId,
         generation: read.generation,
       };

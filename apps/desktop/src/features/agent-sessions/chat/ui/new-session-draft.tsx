@@ -171,7 +171,7 @@ function NewSessionDraftBody({
   const startSignIn =
     !runtime.remote && agent && !agent.startsWith(CUSTOM_PREFIX)
       ? () => {
-          void signInAgent(agent)
+          void signInAgent(agent, execution)
             .then((terminal) => setSignIn({ agent, ptyId: terminal.ptyId }))
             .catch((error: unknown) => {
               toast.error(m.sessions_chat_sign_in_failed(), {

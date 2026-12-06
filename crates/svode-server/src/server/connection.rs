@@ -136,6 +136,12 @@ impl ClientPlacement {
             agent_sessions::Operation::bind_channel(host.clone())
                 .expect("AgentSessions has a complete channel binding"),
         ];
+        if authority.is_local() {
+            capabilities.push(
+                svode_runtime::navigation_expansion::Operation::bind_channel(host.clone())
+                    .expect("Navigation expansion has a complete channel binding"),
+            );
+        }
         if provisioning_access.is_some() {
             capabilities.push(
                 svode_runtime::project_provisioning::Operation::bind_channel(host.clone())
@@ -193,20 +199,22 @@ impl ClientPlacement {
             .with_streams(host.clone())
             .with_uploads(host.clone());
         if authority.is_local() {
-            registry.with_local_sign_in(
-                host.placement.setup().clone(),
-                host.placement.terminals().clone(),
-                host.placement.runtime_handle(),
-                host.terminal_connection.clone(),
-                {
-                    let signals = host.placement.signals().clone();
-                    Arc::new(move || {
-                        signals.publish(&Signal::DeviceAgents(
-                            svode_runtime::signals::DeviceAgentSignal::EnabledChanged(()),
-                        ))
-                    })
-                },
-            )
+            registry
+                .with_local_registered_metadata()
+                .with_local_sign_in(
+                    host.placement.setup().clone(),
+                    host.placement.terminals().clone(),
+                    host.placement.runtime_handle(),
+                    host.terminal_connection.clone(),
+                    {
+                        let signals = host.placement.signals().clone();
+                        Arc::new(move || {
+                            signals.publish(&Signal::DeviceAgents(
+                                svode_runtime::signals::DeviceAgentSignal::EnabledChanged(()),
+                            ))
+                        })
+                    },
+                )
         } else {
             registry
         }
@@ -233,6 +241,23 @@ impl Drop for ClientPlacement {
 }
 
 impl AddressResolver for ClientPlacement {
+    async fn admit_operation(&self, operation: &str, address: Address<'_>) -> Result<(), AppError> {
+        if self.authority.is_local()
+            && svode_runtime::project_open::registered_metadata_operation(operation)
+            && let Address::Project(path) = address
+        {
+            let path = PathBuf::from(path);
+            let config = self.placement.identity().config_dir().to_owned();
+            return tokio::task::spawn_blocking(move || {
+                svode_core::project::registry::find_by_path(&config, &path)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| AppError::General(e.to_string()))?;
+        }
+        self.admit(address).await
+    }
+
     async fn admit(&self, address: Address<'_>) -> Result<(), AppError> {
         let served = match address {
             Address::Host | Address::ReleaseSpace(_) => true,
@@ -1408,8 +1433,61 @@ fn notify_navigation(signals: &SignalSubscriptions, result: Result<Option<PathBu
 }
 
 impl svode_runtime::navigation::host::NavigationHost for ClientPlacement {
+    type Claim = Option<svode_runtime::local::ProjectLease>;
+
+    async fn navigation_claim(&self, project: &Path) -> Result<Self::Claim, AppError> {
+        if !self.authority.is_local() {
+            // The paired channel already requires a served project.
+            return Ok(None);
+        }
+        let access = self
+            .provisioning_access
+            .clone()
+            .ok_or(AppError::RuntimeCapabilityUnavailable)?;
+        let project = project.to_owned();
+        tokio::task::spawn_blocking(move || access.claim_metadata(&project).map(Some))
+            .await
+            .map_err(|e| AppError::General(e.to_string()))?
+    }
+
     fn navigation_changed(&self, project: &Path) {
         notify_navigation(self.placement.signals(), Ok(Some(project.to_path_buf())));
+    }
+}
+
+impl svode_runtime::navigation_expansion::NavigationExpansionOperations for ClientPlacement {
+    async fn navigation_expanded_paths(
+        &self,
+        space: String,
+        project_path: Option<String>,
+    ) -> Result<Vec<String>, AppError> {
+        let project = project_path.ok_or(AppError::RuntimeCapabilityUnavailable)?;
+        tokio::task::spawn_blocking(move || {
+            svode_runtime::navigation::state::expanded_paths_in_project(
+                Some(Path::new(&project)),
+                Path::new(&space),
+            )
+        })
+        .await
+        .map_err(|e| AppError::General(e.to_string()))?
+    }
+
+    async fn navigation_save_expanded_paths(
+        &self,
+        space: String,
+        paths: Vec<String>,
+        project_path: Option<String>,
+    ) -> Result<(), AppError> {
+        let project = project_path.ok_or(AppError::RuntimeCapabilityUnavailable)?;
+        tokio::task::spawn_blocking(move || {
+            svode_runtime::navigation::state::save_expanded_paths_in_project(
+                Some(Path::new(&project)),
+                Path::new(&space),
+                paths,
+            )
+        })
+        .await
+        .map_err(|e| AppError::General(e.to_string()))?
     }
 }
 

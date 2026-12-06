@@ -1462,12 +1462,7 @@ async fn project_flow(
                         "The selected project is not available on this machine.",
                     ));
                 }
-                let host = app
-                    .state::<crate::runtime::identity::EmbeddedHost>()
-                    .get()
-                    .await
-                    .map_err(SshError::catalog)?
-                    .clone();
+                let host = super::catalog::copies::CopyContext::read(app).await?;
                 let key = crate::runtime::copy_address::project_key(&address);
                 let handle = app.clone();
                 let cancel = session.cancel.clone();

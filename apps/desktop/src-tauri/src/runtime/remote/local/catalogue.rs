@@ -2,6 +2,8 @@
 //! assign the selected copy to a window or discover a new project.
 
 use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use svode_runtime::channel::{ChannelClient, RequestAddress, SignalNotification};
 use svode_runtime::identity::ProjectAddress;
 use svode_runtime::project_open::{
@@ -11,7 +13,7 @@ use svode_runtime::projects::SpaceInfo;
 use svode_runtime::{Capability, RuntimeError};
 
 use super::{LocalHostIntent, LocalHostRoute};
-use crate::runtime::remote::{RemoteRoutes, channel_error, decode};
+use crate::runtime::remote::{RemoteProject, RemoteRoutes, channel_error, decode};
 
 #[allow(
     dead_code,
@@ -102,5 +104,92 @@ impl RemoteRoutes {
             .await?
             .list_registered_projects()
             .await
+    }
+}
+
+impl RemoteRoutes {
+    pub(crate) async fn registered_copy_records(
+        &self,
+        machine: uuid::Uuid,
+        caller: svode_core::runtime::identity::CallerIdentity,
+    ) -> Result<Vec<KnownProject>, RuntimeError> {
+        let host = match self.retained_local_home().await {
+            Some(host) => host,
+            None => Arc::new(self.local_host(LocalHostIntent::JoinOnly).await?),
+        };
+        if host.channel.hello().machine.id != machine || host.channel.hello().caller != caller {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let records = host.registered_projects().await?;
+        let mut seen = std::collections::HashSet::new();
+        if records.iter().any(|record| {
+            record.address.project_id.is_empty()
+                || !Path::new(&record.path).is_absolute()
+                || !seen.insert(&record.address)
+        }) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(records)
+    }
+
+    /// Linked metadata uses a detached exact registered address and an
+    /// already-serving installation. Only a session source action admits
+    /// the operational stores, never a passive catalogue/peek.
+    pub(in crate::runtime::remote) async fn linked_local_route(
+        &self,
+        record: &KnownProject,
+        passive: bool,
+        activate: bool,
+    ) -> Result<Arc<RemoteProject>, RuntimeError> {
+        let host = self.local_host(LocalHostIntent::JoinOnly).await?;
+        let path = PathBuf::from(&record.path);
+        if host.channel.hello().machine.id != record.address.machine_id || !path.is_absolute() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let snapshot = host.registered_snapshot(&record.address).await?;
+        if Path::new(&snapshot.path) != path {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let canonical = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || path.canonicalize()
+        })
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?
+        .map_err(|_| RuntimeError::RemoteConnectionUnavailable)?;
+        if !passive && activate {
+            match host
+                .select_registered(&record.address, &path, false)
+                .await?
+            {
+                svode_runtime::project_open::LocalSelectionOutcome::Opened { address }
+                    if address == record.address => {}
+                _ => return Err(RuntimeError::AddressDenied),
+            }
+        }
+        let route = Arc::new(RemoteProject::local(
+            path,
+            canonical,
+            record.address.clone(),
+            host.control,
+            None,
+        ));
+        if passive {
+            route.install_metadata_channel(host.channel).await?;
+        } else {
+            let mut state = route.state.lock().await;
+            if let Err(error) = route.install_channel(&mut state, host.channel, None).await {
+                // A registered but unserved source remains a read-only
+                // snapshot until the user asks to activate it.
+                return Err(
+                    if !activate && matches!(error, RuntimeError::AddressDenied) {
+                        RuntimeError::RemoteConnectionUnavailable
+                    } else {
+                        error
+                    },
+                );
+            }
+        }
+        Ok(route)
     }
 }

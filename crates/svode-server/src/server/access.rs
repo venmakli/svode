@@ -97,6 +97,27 @@ impl ProjectAccess {
         }
     }
 
+    /// Registered metadata and exact degraded repair retain one physical
+    /// owner without registering or opening operational project stores.
+    fn claim_registered_project(
+        &self,
+        root: &Path,
+        selected_path: &Path,
+        expected_id: Option<&str>,
+    ) -> std::result::Result<ProjectLease, AppError> {
+        let claim = self.owner.claim_project(root)?;
+        claim.validate(selected_path)?;
+        check_registration(self.placement.identity().config_dir(), root, expected_id)?;
+        Ok(claim)
+    }
+
+    pub(super) fn claim_metadata(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<ProjectLease, AppError> {
+        self.claim_registered_project(path, path, None)
+    }
+
     pub(super) async fn open(
         &self,
         path: PathBuf,
@@ -231,9 +252,8 @@ impl ProjectAccess {
             return Err(RuntimeError::AddressDenied);
         }
         let (_preparing, _lease) = self.prepare_path(&root)?;
-        let claim = self.owner.claim_project(&root).map_err(AppError::from)?;
-        claim.validate(&expected_path).map_err(AppError::from)?;
-        check_registration(runtime.config_dir(), &root, Some(&address.project_id))?;
+        let claim =
+            self.claim_registered_project(&root, &expected_path, Some(&address.project_id))?;
         let _claim = self.placement.projects().preparation_claim(&root, claim)?;
         config_repair::exact_file(&root)?;
         let (_, unreadable) = svode_runtime::project_provisioning::read_registered_config(&root)?;

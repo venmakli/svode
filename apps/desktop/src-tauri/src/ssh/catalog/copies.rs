@@ -1,10 +1,14 @@
 //! Explicit associations of the Desktop's registered project copies. These
 //! records are navigation preferences, never runtime addressing authority.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use svode_core::runtime::identity::RuntimeIdentity;
+use svode_core::runtime::identity::{CallerIdentity, MachineIdentity};
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
+use svode_runtime::project_open::KnownProject;
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
@@ -63,6 +67,213 @@ pub(crate) struct SessionSnapshot {
     pub(crate) address: ProjectAddress,
     pub(crate) owner: svode_runtime::agent_sessions::CatalogOwner,
     pub(crate) result: serde_json::Value,
+}
+
+/// Facts about this installation for the device-owned associations. A
+/// failed local host read is not proof that a saved local copy was removed.
+pub(crate) trait CopyFacts {
+    fn machine_id(&self) -> Uuid;
+    fn participant(&self) -> Uuid;
+    fn known_local(&self) -> Result<Option<HashSet<ProjectAddress>>, SshError>;
+}
+
+impl CopyFacts for RuntimeHost {
+    fn participant(&self) -> Uuid {
+        self.identity().owner().participant_id
+    }
+    fn machine_id(&self) -> Uuid {
+        self.identity().machine.id
+    }
+    fn known_local(&self) -> Result<Option<HashSet<ProjectAddress>>, SshError> {
+        Ok(Some(
+            self.projects()
+                .map_err(SshError::catalog)?
+                .spaces
+                .into_iter()
+                .map(|entry| self.local_project_address(entry.id))
+                .collect(),
+        ))
+    }
+}
+impl<T: CopyFacts> CopyFacts for Arc<T> {
+    fn participant(&self) -> Uuid {
+        self.as_ref().participant()
+    }
+    fn machine_id(&self) -> Uuid {
+        self.as_ref().machine_id()
+    }
+    fn known_local(&self) -> Result<Option<HashSet<ProjectAddress>>, SshError> {
+        self.as_ref().known_local()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum CopyContext {
+    Legacy(Arc<RuntimeHost>),
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    Client {
+        machine: MachineIdentity,
+        caller: CallerIdentity,
+        registered: Option<Vec<KnownProject>>,
+    },
+}
+
+impl CopyFacts for CopyContext {
+    fn participant(&self) -> Uuid {
+        match self {
+            Self::Legacy(host) => host.participant(),
+            Self::Client { caller, .. } => caller.participant_id,
+        }
+    }
+    fn machine_id(&self) -> Uuid {
+        match self {
+            Self::Legacy(host) => host.machine_id(),
+            Self::Client { machine, .. } => machine.id,
+        }
+    }
+    fn known_local(&self) -> Result<Option<HashSet<ProjectAddress>>, SshError> {
+        match self {
+            Self::Legacy(host) => host.known_local(),
+            Self::Client { registered, .. } => Ok(registered.as_ref().map(|records| {
+                records
+                    .iter()
+                    .map(|record| record.address.clone())
+                    .collect()
+            })),
+        }
+    }
+}
+
+impl CopyContext {
+    /// A lease needs only the durable device identity and its exact saved
+    /// admission tokens. Do not retain a second catalogue snapshot for its
+    /// lifetime; confirmed host removals reconcile those tokens in place.
+    pub(crate) fn membership_identity(&self) -> Self {
+        match self {
+            Self::Legacy(host) => Self::Legacy(host.clone()),
+            Self::Client {
+                machine, caller, ..
+            } => Self::Client {
+                machine: machine.clone(),
+                caller: *caller,
+                registered: None,
+            },
+        }
+    }
+
+    pub(crate) fn legacy(&self) -> Option<&Arc<RuntimeHost>> {
+        if let Self::Legacy(host) = self {
+            Some(host)
+        } else {
+            None
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn local_record(
+        &self,
+        address: &ProjectAddress,
+    ) -> Result<KnownProject, svode_runtime::RuntimeError> {
+        use svode_runtime::RuntimeError;
+        if address.machine_id != self.machine_id() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        match self {
+            Self::Legacy(host) => {
+                let entry = host
+                    .resolve_project(address)
+                    .map_err(|_| RuntimeError::AddressDenied)?;
+                Ok(KnownProject {
+                    address: address.clone(),
+                    path: entry.path,
+                })
+            }
+            Self::Client {
+                registered: Some(records),
+                ..
+            } => records
+                .iter()
+                .find(|record| &record.address == address)
+                .cloned()
+                .ok_or(RuntimeError::AddressDenied),
+            Self::Client { .. } => Err(RuntimeError::RemoteConnectionUnavailable),
+        }
+    }
+    pub(crate) fn local_path(
+        &self,
+        path: &str,
+    ) -> Result<KnownProject, svode_runtime::RuntimeError> {
+        use svode_runtime::RuntimeError;
+        let canonical = std::path::Path::new(path)
+            .canonicalize()
+            .map_err(|_| RuntimeError::AddressDenied)?;
+        let records: Vec<KnownProject> = match self {
+            Self::Legacy(host) => host
+                .projects()
+                .map_err(crate::AppError::from)?
+                .spaces
+                .into_iter()
+                .map(|entry| KnownProject {
+                    address: host.local_project_address(entry.id),
+                    path: entry.path,
+                })
+                .collect(),
+            Self::Client {
+                registered: Some(records),
+                ..
+            } => records.clone(),
+            Self::Client { .. } => return Err(RuntimeError::RemoteConnectionUnavailable),
+        };
+        let mut matching = records.into_iter().filter(|record| {
+            std::path::Path::new(&record.path)
+                .canonicalize()
+                .ok()
+                .as_ref()
+                == Some(&canonical)
+        });
+        let record = matching.next().ok_or(RuntimeError::AddressDenied)?;
+        if matching.next().is_some() {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(record)
+    }
+
+    /// Passive copy operations can join the already admitted installation;
+    /// the device identity is read-only even if the host is stopped.
+    pub(crate) async fn read(app: &AppHandle) -> Result<Self, SshError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let routes = app.state::<crate::runtime::remote::RemoteRoutes>();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if routes.is_client_only() {
+            let config = app.path().app_config_dir().map_err(SshError::catalog)?;
+            let (machine, caller) =
+                tokio::task::spawn_blocking(move || RuntimeIdentity::read_local(&config))
+                    .await
+                    .map_err(SshError::catalog)?
+                    .map_err(SshError::catalog)?;
+            let catalog = app.state::<MachineCatalog>();
+            let before = catalog.local_memberships(machine.id)?;
+            let registered = routes
+                .registered_copy_records(machine.id, caller)
+                .await
+                .ok();
+            if let Some(records) = &registered {
+                catalog.reconcile_local_memberships(&before, records)?;
+                routes.linked.retire_unlinked(app);
+            }
+            return Ok(Self::Client {
+                machine,
+                caller,
+                registered,
+            });
+        }
+        let host = app
+            .state::<crate::runtime::identity::EmbeddedHost>()
+            .get()
+            .await
+            .map_err(SshError::catalog)?
+            .clone();
+        Ok(Self::Legacy(host))
+    }
 }
 
 fn refusal(message: &str) -> SshError {
@@ -152,18 +363,20 @@ impl Catalog {
         Ok(())
     }
 
-    fn known_copies(&self, host: &RuntimeHost) -> Result<HashSet<ProjectAddress>, SshError> {
-        let local = host.projects().map_err(SshError::catalog)?;
-        let mut copies = local
-            .spaces
-            .into_iter()
-            .map(|entry| host.local_project_address(entry.id))
-            .collect::<HashSet<_>>();
+    fn known_copies(&self, host: &impl CopyFacts) -> Result<HashSet<ProjectAddress>, SshError> {
+        let mut copies = host.known_local()?.unwrap_or_else(|| {
+            self.copy_groups
+                .iter()
+                .flat_map(|group| group.members.iter())
+                .filter(|address| address.machine_id == host.machine_id())
+                .cloned()
+                .collect()
+        });
         copies.extend(
             self.projects
                 .iter()
                 .filter(|project| {
-                    project.address.machine_id != host.identity().machine.id
+                    project.address.machine_id != host.machine_id()
                         && self
                             .machines
                             .iter()
@@ -174,8 +387,8 @@ impl Catalog {
         Ok(copies)
     }
 
-    fn copy_view(&self, host: &RuntimeHost) -> Result<ProjectCopiesView, SshError> {
-        let local_machine_id = host.identity().machine.id;
+    fn copy_view(&self, host: &impl CopyFacts) -> Result<ProjectCopiesView, SshError> {
+        let local_machine_id = host.machine_id();
         let known = self.known_copies(host)?;
         let mut groups = self.copy_groups.clone();
         remove_copies(&mut groups, |copy| !known.contains(copy));
@@ -195,7 +408,7 @@ impl Catalog {
 
     fn update_copies(
         &mut self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         origin: ProjectAddress,
         mutation: CopyMutation,
     ) -> Result<ProjectCopiesView, SshError> {
@@ -214,6 +427,11 @@ impl Catalog {
             .position(|group| group.members.contains(&origin));
         match mutation {
             CopyMutation::Link { copy } => {
+                if (origin.machine_id == host.machine_id() || copy.machine_id == host.machine_id())
+                    && host.known_local()?.is_none()
+                {
+                    return Err(refusal("The local project catalogue is unavailable."));
+                }
                 if !known.contains(&copy) || origin.machine_id == copy.machine_id {
                     return Err(refusal("Choose a registered project on another machine."));
                 }
@@ -284,14 +502,75 @@ impl Catalog {
 }
 
 impl MachineCatalog {
-    pub(crate) fn project_copies(&self, host: &RuntimeHost) -> Result<ProjectCopiesView, SshError> {
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    fn local_memberships(
+        &self,
+        machine: Uuid,
+    ) -> Result<Vec<(Uuid, ProjectAddress, Uuid)>, SshError> {
+        let _guard = self.lock.lock().unwrap();
+        let catalog = self.read()?;
+        Ok(catalog
+            .copy_groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .members
+                    .iter()
+                    .filter(move |member| member.machine_id == machine)
+                    .map(move |member| (group.id, member.clone(), group.admission(member)))
+            })
+            .collect())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    fn reconcile_local_memberships(
+        &self,
+        before: &[(Uuid, ProjectAddress, Uuid)],
+        records: &[KnownProject],
+    ) -> Result<(), SshError> {
+        let missing: Vec<_> = before
+            .iter()
+            .filter(|(_, address, _)| !records.iter().any(|record| &record.address == address))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.lock.lock().unwrap();
+        let mut catalog = self.read()?;
+        let remove: HashSet<_> = missing
+            .into_iter()
+            .filter(|(group_id, address, admission)| {
+                catalog.copy_groups.iter().any(|group| {
+                    group.id == *group_id
+                        && group.members.contains(address)
+                        && group.admission(address) == *admission
+                })
+            })
+            .map(|(_, address, _)| address.clone())
+            .collect();
+        if remove.is_empty() {
+            return Ok(());
+        }
+        remove_copies(&mut catalog.copy_groups, |address| remove.contains(address));
+        catalog.validate_copy_groups()?;
+        svode_core::variables::files::atomic_write(
+            &self.file,
+            &serde_json::to_value(catalog).map_err(SshError::catalog)?,
+        )
+        .map_err(SshError::catalog)
+    }
+
+    pub(crate) fn project_copies(
+        &self,
+        host: &impl CopyFacts,
+    ) -> Result<ProjectCopiesView, SshError> {
         let _guard = self.lock.lock().unwrap();
         self.read()?.copy_view(host)
     }
 
     pub(crate) fn linked_member(
         &self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         group_id: Uuid,
         origin: &ProjectAddress,
         target: &ProjectAddress,
@@ -317,7 +596,7 @@ impl MachineCatalog {
     /// action, without introducing a second membership map.
     pub(crate) fn with_linked_member<T>(
         &self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         group_id: Uuid,
         origin: &ProjectAddress,
         target: &ProjectAddress,
@@ -349,7 +628,7 @@ impl MachineCatalog {
 
     pub(crate) fn session_snapshot(
         &self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         group_id: Uuid,
         origin: &ProjectAddress,
         target: &ProjectAddress,
@@ -381,7 +660,7 @@ impl MachineCatalog {
 
     pub(crate) fn retire_session_snapshot(
         &self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         group_id: Uuid,
         origin: &ProjectAddress,
         target: &ProjectAddress,
@@ -416,7 +695,7 @@ impl MachineCatalog {
 
     pub(crate) fn save_session_snapshot(
         &self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         group_id: Uuid,
         origin: &ProjectAddress,
         mut snapshot: SessionSnapshot,
@@ -494,13 +773,13 @@ impl MachineCatalog {
     /// together. A failed link leaves the saved catalog unchanged.
     pub(crate) fn save_linked_project(
         &self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         origin: ProjectAddress,
         address: ProjectAddress,
         mut snapshot: svode_runtime::projects::SpaceInfo,
         admit: impl FnOnce() -> Result<(), SshError>,
     ) -> Result<ProjectCopiesView, SshError> {
-        if address.machine_id == host.identity().machine.id || snapshot.id != address.project_id {
+        if address.machine_id == host.machine_id() || snapshot.id != address.project_id {
             return Err(refusal("The host returned a different project copy."));
         }
         let key = crate::runtime::copy_address::project_key(&address);
@@ -526,9 +805,9 @@ impl MachineCatalog {
         })
     }
 
-    fn mutate_copies(
+    pub(crate) fn mutate_copies(
         &self,
-        host: &RuntimeHost,
+        host: &impl CopyFacts,
         origin: ProjectAddress,
         mutation: CopyMutation,
     ) -> Result<ProjectCopiesView, SshError> {
@@ -538,12 +817,7 @@ impl MachineCatalog {
 
 #[tauri::command]
 pub(crate) async fn linked_project_copies(app: AppHandle) -> Result<ProjectCopiesView, SshError> {
-    let host = app
-        .state::<crate::runtime::identity::EmbeddedHost>()
-        .get()
-        .await
-        .map_err(SshError::catalog)?
-        .clone();
+    let host = CopyContext::read(&app).await?;
     tokio::task::spawn_blocking(move || app.state::<MachineCatalog>().project_copies(&host))
         .await
         .map_err(SshError::catalog)?
@@ -555,12 +829,7 @@ pub(crate) async fn update_linked_project_copies(
     origin: ProjectAddress,
     mutation: CopyMutation,
 ) -> Result<ProjectCopiesView, SshError> {
-    let host = app
-        .state::<crate::runtime::identity::EmbeddedHost>()
-        .get()
-        .await
-        .map_err(SshError::catalog)?
-        .clone();
+    let host = CopyContext::read(&app).await?;
     let handle = app.clone();
     let owner = host.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -572,7 +841,7 @@ pub(crate) async fn update_linked_project_copies(
     .map_err(SshError::catalog)??;
     app.state::<crate::runtime::remote::RemoteRoutes>()
         .linked
-        .retire_unlinked(&app, &host);
+        .retire_unlinked(&app);
     app.state::<crate::runtime::RuntimeSignals>().publish(
         &svode_runtime::signals::Signal::Project(
             svode_runtime::signals::ProjectSignal::RegistryChanged(()),
@@ -585,6 +854,104 @@ pub(crate) async fn update_linked_project_copies(
 mod tests {
     use super::*;
     use svode_core::project::{registry, scaffold};
+
+    #[test]
+    fn confirmed_local_absence_retires_only_the_membership_that_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = MachineCatalog::new(dir.path());
+        let machine = MachineIdentity {
+            id: Uuid::new_v4(),
+            name: "Local".into(),
+        };
+        let caller = CallerIdentity {
+            participant_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+        };
+        let local = ProjectAddress {
+            machine_id: machine.id,
+            project_id: "same".into(),
+        };
+        let other = MachineIdentity {
+            id: Uuid::new_v4(),
+            name: "Remote".into(),
+        };
+        let remote = ProjectAddress {
+            machine_id: other.id,
+            project_id: "same".into(),
+        };
+        let offline = CopyContext::Client {
+            machine: machine.clone(),
+            caller,
+            registered: None,
+        };
+        let context = CopyContext::Client {
+            machine,
+            caller,
+            registered: Some(vec![KnownProject {
+                address: local.clone(),
+                path: "/fixture".into(),
+            }]),
+        };
+        catalog.save_machine(other, "fixture".into()).unwrap();
+        let snapshot:svode_runtime::projects::SpaceInfo=serde_json::from_value(serde_json::json!({"id":"same","name":"Fixture","icon":"","description":"","path":"/remote","hasSpaces":false,"lastOpened":null,"status":"ready"})).unwrap();
+        catalog
+            .save_project(remote.clone(), snapshot.clone())
+            .unwrap();
+        assert!(
+            catalog
+                .mutate_copies(
+                    &offline,
+                    local.clone(),
+                    CopyMutation::Link {
+                        copy: remote.clone()
+                    }
+                )
+                .is_err()
+        );
+        let group = catalog
+            .save_linked_project(
+                &context,
+                local.clone(),
+                remote.clone(),
+                snapshot.clone(),
+                || Ok(()),
+            )
+            .unwrap()
+            .groups
+            .remove(0);
+        assert_eq!(
+            catalog.project_copies(&offline).unwrap().groups[0].id,
+            group.id
+        );
+        let prior = catalog.local_memberships(local.machine_id).unwrap();
+        catalog
+            .mutate_copies(
+                &offline,
+                local.clone(),
+                CopyMutation::Unlink {
+                    copy: remote.clone(),
+                },
+            )
+            .unwrap();
+        let renewed = catalog
+            .save_linked_project(&context, local.clone(), remote.clone(), snapshot, || Ok(()))
+            .unwrap()
+            .groups
+            .remove(0);
+        catalog.reconcile_local_memberships(&prior, &[]).unwrap();
+        assert_eq!(
+            catalog.project_copies(&offline).unwrap().groups[0].id,
+            renewed.id
+        );
+        let current = catalog.local_memberships(local.machine_id).unwrap();
+        catalog.reconcile_local_memberships(&current, &[]).unwrap();
+        assert!(catalog.project_copies(&offline).unwrap().groups.is_empty());
+        assert!(
+            catalog
+                .saved_project(&crate::runtime::copy_address::project_key(&remote))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn persisted_groups_reject_overlapping_addresses_or_duplicates() {

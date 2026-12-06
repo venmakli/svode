@@ -344,6 +344,20 @@ async fn prepared_local_device_agents_integrations_and_private_sign_in_use_host(
         assert!(matches!(routes.start_local_sign_in("external",AgentAdapterKind::Codex).await,Err(RuntimeError::CapabilityUnavailable)));
         assert!(matches!(routes.try_prepared_host_device_agents("external","agent_default_get",&json!({}),Some(external.copy_session().unwrap()+1),&package()).await,Err(RuntimeError::RuntimeRestarted)));
         assert!(routes.try_prepared_host_device_agents("external","agent_default_get",&json!({}),external.copy_session(),&package()).await.is_ok());
+        // The exact admitted linked local route, unlike an unqualified
+        // external-window request, may present this installation's private
+        // sign-in owner. A paired route, old instance/owner/lease is denied.
+        let participant=channel.hello().caller.participant_id;
+        let instance=channel.hello().instance_id;
+        assert!(routes.start_sign_in_for_linked_route(&external,participant,instance,AgentAdapterKind::Codex,||true).await.is_err());
+        assert!(routes.start_sign_in_for_linked_route(&first,uuid::Uuid::new_v4(),instance,AgentAdapterKind::Codex,||true).await.is_err());
+        assert!(routes.start_sign_in_for_linked_route(&first,participant,uuid::Uuid::new_v4(),AgentAdapterKind::Codex,||true).await.is_err());
+        assert!(routes.start_sign_in_for_linked_route(&first,participant,instance,AgentAdapterKind::Codex,||false).await.is_err());
+        let linked=routes.start_sign_in_for_linked_route(&first,participant,instance,AgentAdapterKind::Codex,||routes.current("external",&external)).await.unwrap();
+        assert_eq!(linked.host_instance_id,instance);
+        let login=routes.start_local_sign_in("home",AgentAdapterKind::Codex).await.unwrap();
+        assert_eq!(linked.session.pty_id,login.session.pty_id,"same existing private owner");
+        routes.call_local_sign_in(instance,local_sign_in::CLOSE,json!({"ptyId":linked.session.pty_id})).await.unwrap();
         routes.detach_local_home().await;
         assert!(matches!(routes.start_local_sign_in("home",AgentAdapterKind::Codex).await,Err(RuntimeError::RuntimeUnavailable)));
         server.kill().await.unwrap();

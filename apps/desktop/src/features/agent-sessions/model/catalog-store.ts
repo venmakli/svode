@@ -45,7 +45,7 @@ export interface AgentSessionTerminalRegistration {
 /** Backend and terminal effects the project session catalog depends on. */
 export interface AgentSessionCatalogApi {
   list: (projectPath: string) => Promise<AgentSessionsListResult>;
-  refresh: (projectPath: string) => Promise<AgentSessionsListResult>;
+  refresh: (projectPath: string, activateLinked?: boolean) => Promise<AgentSessionsListResult>;
   /** Starts the catalogue connections an open collection needs. */
   raiseCatalog: () => Promise<void>;
   hotStatus: (
@@ -99,6 +99,10 @@ function unresolvedSpawn(error: unknown) {
 
 export interface AgentSessionCatalogLoadOptions {
   force?: boolean;
+  /** Only an explicit Collection Refresh or unavailable-source Retry may
+   * admit an unopened linked local project. Poll and automatic force reads
+   * are not user admission. */
+  activateLinked?: boolean;
 }
 
 export interface AgentSessionCatalogState {
@@ -393,6 +397,7 @@ export function createAgentSessionCatalogStore(
   let listInFlight: {
     generation: number;
     requestId: number;
+    activateLinked: boolean;
     promise: Promise<void>;
   } | null = null;
   let hotRequestId = 0;
@@ -489,10 +494,19 @@ export function createAgentSessionCatalogStore(
 
     const load = async ({
       force = false,
+      activateLinked = false,
     }: AgentSessionCatalogLoadOptions = {}) => {
       const projectPath = get().projectPath;
       if (!projectPath) return;
-      if (listInFlight?.generation === generation) return listInFlight.promise;
+      if (listInFlight?.generation === generation) {
+        if (!activateLinked || listInFlight.activateLinked) return listInFlight.promise;
+        // A pending poll must not swallow an explicit retry, and the queued
+        // request may not activate a different copy after retargeting.
+        const token = generation;
+        await listInFlight.promise;
+        if (!isCurrentProject(token, projectPath)) return;
+        return load({ force: true, activateLinked: true });
+      }
 
       const token = generation;
       const currentRequestId = ++requestId;
@@ -507,7 +521,7 @@ export function createAgentSessionCatalogStore(
       const promise = (async () => {
         try {
           let next = force
-            ? await api.refresh(projectPath)
+            ? await api.refresh(projectPath, activateLinked)
             : await api.list(projectPath);
           if (!isCurrentProject(token, projectPath)) return;
           let pending = pendingFromList(
@@ -564,6 +578,7 @@ export function createAgentSessionCatalogStore(
       listInFlight = {
         generation: token,
         requestId: currentRequestId,
+        activateLinked,
         promise,
       };
       return promise;

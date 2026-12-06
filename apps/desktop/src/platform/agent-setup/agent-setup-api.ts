@@ -12,6 +12,7 @@ import {
 } from "@/platform/runtime/client";
 import { listenScopedSignal } from "@/platform/runtime/signals";
 import type { TerminalSession } from "@/platform/terminal";
+import * as m from "@/paraglide/messages.js";
 
 /** Executable, CLI version and sign-in from the bounded diagnostic commands. */
 export interface AgentCliDiagnosticDto {
@@ -121,9 +122,12 @@ export function removeAgentAdapter(agent: string): Promise<AgentSetupDto> {
 }
 
 /** Opens a terminal that runs the agent's own sign-in command. */
-export function signInAgent(agent: string): Promise<TerminalSession> {
+export function signInAgent(agent: string, linked?: { lease?: string; projectPath?: string; participantId?: string; instanceId?: string }): Promise<TerminalSession> {
+  if (linked && (!linked.lease || !linked.projectPath || !linked.participantId || !linked.instanceId))
+    return Promise.reject(new Error(m.runtime_error_connection_unavailable()));
   return invokeRuntimeDeviceCommand<TerminalSession>("agent_setup_sign_in", {
     agent,
+    ...(linked ? {source:{lease:linked.lease,projectPath:linked.projectPath,participantId:linked.participantId,instanceId:linked.instanceId}} : {}),
   }).then((session) => {
     bindPrivateSignInTerminal(session.ptyId, session.hostInstanceId);
     return session;

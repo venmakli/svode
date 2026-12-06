@@ -282,6 +282,13 @@ async fn local_view_reply(
     project_reply(view).await
 }
 
+/// These existing Project-address operations do not need an operational
+/// store. Navigation reads can update metadata and use the host's claim.
+pub fn registered_metadata_operation(operation: &str) -> bool {
+    operation == "agent_sessions_list_saved"
+        || crate::navigation::Operation::lookup(operation).is_some()
+}
+
 /// The read-only local Interface intentionally has no ProjectSelection
 /// authority. Existing owner-device channels keep their original capability.
 impl ChannelRegistry {

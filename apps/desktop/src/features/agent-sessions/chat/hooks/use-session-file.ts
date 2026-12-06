@@ -24,6 +24,8 @@ export interface SessionFileOrigin {
   remote: boolean;
   /** Same-machine prepared owner; physical path does not imply device access. */
   hostOwned?: boolean;
+  /** Exact linked local source can offer the same native intent as active local. */
+  hostNativeOpen?: boolean;
 }
 
 export const SessionFileProjectContext = createContext<string | null>(null);
@@ -51,13 +53,31 @@ export function useSessionFileOrigin(
       ...(lease ? { lease, expectedParticipant: linked?.participantId } : {}),
     },
     openingEpoch: getRootOpeningEpoch(),
-    hostOwned: isHostOwnedProject(projectPath),
+    hostOwned: isHostOwnedProject(projectPath) || linked?.hostNativeOpen === true,
+    hostNativeOpen: linked?.hostNativeOpen === true && Boolean(lease) && linked.lease === lease && linked.projectPath === projectPath,
     remote:
       Boolean(lease || linked) ||
       projectPath !== project ||
       isRemoteCopyKey(projectPath) ||
       isRemoteCopyKey(sessionId),
   };
+}
+
+/** Presentation reads and native actions use the same captured linked
+ * admission. A displayed attachment cannot renew a stale execution source. */
+export function sessionExecutionCurrent(
+  linked: ReturnType<typeof useSessionExecution>,
+  session: AgentSessionKeyDto | null,
+  intent?: SessionSourceIntent,
+): boolean {
+  if (!linked) return true;
+  if (!linked.available || !linked.lease) return false;
+  return intent
+    ? intent.lease === linked.lease &&
+        intent.projectPath === linked.projectPath &&
+        intent.expectedParticipant === linked.participantId
+    : session?.lease === linked.lease &&
+        (!session.projectPath || session.projectPath === linked.projectPath);
 }
 
 export function sessionFileAttachment(
@@ -70,6 +90,7 @@ export function sessionFileAttachment(
     source: attachment.source === "retained" ? "retained" : "session",
     sessionFile: { ...origin.intent, reference },
     openingEpoch: origin.openingEpoch,
+    ...(origin.hostNativeOpen ? { hostNativeOpen: true } : {}),
   };
 }
 

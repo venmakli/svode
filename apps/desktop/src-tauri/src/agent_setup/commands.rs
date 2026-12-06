@@ -24,14 +24,39 @@ fn renderer_error(error: RuntimeError) -> Value {
     }
 }
 
+/// Captured session source, distinct from the artifact window. The raw
+/// native sign-in command may use this only on an admitted own-installation
+/// linked local source, never on a paired/foreign route.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkedSignInSource {
+    pub(crate) lease: Uuid,
+    pub(crate) project_path: String,
+    pub(crate) participant_id: Uuid,
+    pub(crate) instance_id: Uuid,
+}
+
 /// Opens the agent's own sign-in terminal. No credentials are Svode data.
 #[tauri::command]
 pub async fn agent_setup_sign_in(
     app: AppHandle,
     window: Window,
     agent: AgentAdapterKind,
+    source: Option<LinkedSignInSource>,
 ) -> Result<Value, Value> {
     let routes = app.state::<RemoteRoutes>();
+    if let Some(source) = source {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if routes.is_client_only() {
+            return routes
+                .start_linked_local_sign_in(&app, window.label(), agent, source)
+                .await
+                .map(|session| json!(session))
+                .map_err(renderer_error);
+        }
+        let _ = source;
+        return Err(json!(AppError::RuntimeCapabilityUnavailable));
+    }
     if routes
         .window(window.label())
         .is_some_and(|route| route.is_external())

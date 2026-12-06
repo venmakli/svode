@@ -65,6 +65,8 @@ export interface LinkedSessionSourceView {
   confirmedAt?: string;
   spaces?: SpaceInfoDto[];
   capabilities?: string[];
+  /** Presentation evidence only: exact linked local server source. */
+  hostNativeOpen?: boolean;
   instanceId?: string;
   generation?: number;
 }
@@ -78,6 +80,7 @@ export interface LinkedSessionSourceRead {
   snapshot?: AgentSessionsListResult;
   spaces?: SpaceInfoDto[] | null;
   capabilities?: string[];
+  hostNativeOpen?: boolean;
   generation?: number;
   instanceId?: string;
 }
@@ -92,11 +95,13 @@ export async function getLinkedSessionSource(
   },
   passive: boolean,
   force: boolean,
+  activate = false,
 ): Promise<LinkedSessionSourceRead> {
   const result = await readLinkedSessionSource<LinkedSessionSourceRead>(
     association,
     passive,
     force,
+    activate,
   );
   if (!passive && result.list && result.projectPath && result.lease)
     bindSessionTerminals(result.list, result.projectPath, result.lease);

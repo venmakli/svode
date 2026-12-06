@@ -1251,6 +1251,7 @@ async fn exercise_owner_devices() {
         Capability::PersonalViewQuery,
         Capability::Terminals,
         Capability::AgentSessions,
+        Capability::NavigationExpansion,
         Capability::ProjectProvisioning,
         Capability::ProjectRemoval,
         Capability::LocalProjectOpen,
@@ -1293,6 +1294,12 @@ async fn exercise_owner_devices() {
                 .hello()
                 .capabilities
                 .contains(&Capability::LocalAgentSignIn)
+        );
+        assert!(
+            !client
+                .hello()
+                .capabilities
+                .contains(&Capability::NavigationExpansion)
         );
     }
 
@@ -1488,6 +1495,7 @@ async fn exercise_process() {
             Capability::PersonalViewQuery,
             Capability::Terminals,
             Capability::AgentSessions,
+            Capability::NavigationExpansion,
             Capability::ProjectProvisioning,
             Capability::ProjectRemoval,
             Capability::LocalProjectOpen,
@@ -4562,8 +4570,12 @@ async fn participant_navigation_and_view_query_are_shared_without_git_or_private
             assert!(first.hello().capabilities.contains(&capability));
             second.set_signal_interest(target.clone(), capability, true).await.unwrap();
         }
-        assert!(!first.hello().capabilities.contains(&Capability::NavigationExpansion));
-        assert!(first.call(root.clone(), "navigation_save_expanded_paths", object(json!({"paths":["Folder"]}))).await.is_err());
+        assert!(first.hello().capabilities.contains(&Capability::NavigationExpansion));
+        assert!(!second.hello().capabilities.contains(&Capability::NavigationExpansion));
+        assert!(second.call(root.clone(), "navigation_save_expanded_paths", object(json!({"paths":["Folder"]}))).await.is_err());
+        call(&first,root.clone(),"navigation_save_expanded_paths",json!({"paths":["Folder"]})).await;
+        assert_eq!(call(&first,root.clone(),"navigation_expanded_paths",json!({})).await,json!(["Folder"]));
+        assert_eq!(call(&first,child_space.clone(),"navigation_expanded_paths",json!({})).await,json!([]));
 
         let plan = json!({"key":{"kind":"page","path":"Plan.md"},"title":"Snapshot"});
         let child_plan = json!({"key":{"kind":"page","spaceId":child,"path":"Plan.md"},"title":"Child"});
