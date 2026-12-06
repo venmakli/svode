@@ -129,7 +129,7 @@ async fn read(
         }
         return result;
     }
-    if routes.is_client_only() {
+    if !routes.allows_embedded_content(label) {
         return Err(RuntimeError::AddressDenied);
     }
     let binding = app.state::<crate::app_windows::AppWindowState>();

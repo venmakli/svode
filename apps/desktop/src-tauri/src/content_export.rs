@@ -207,7 +207,7 @@ impl Source {
             Placement::Session(binding)
         } else if let Some(route) = routes.window(label) {
             Placement::Remote(route)
-        } else {
+        } else if routes.allows_embedded_content(label) {
             let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
             let host = embedded
                 .get()
@@ -218,6 +218,8 @@ impl Source {
                 .bound_content_project(host, label)
                 .ok_or(RuntimeError::AddressDenied)?;
             Placement::Embedded(project)
+        } else {
+            return Err(RuntimeError::AddressDenied);
         };
         let mut source = Self {
             placement,
@@ -241,7 +243,7 @@ impl Source {
         match &self.placement {
             Placement::Session(binding) => binding.current(app),
             Placement::Remote(route) if routes.current(label, route) => Ok(()),
-            Placement::Embedded(_) if routes.window(label).is_none() => Ok(()),
+            Placement::Embedded(_) if routes.allows_embedded_content(label) => Ok(()),
             _ => Err(RuntimeError::AddressDenied),
         }
     }
@@ -336,8 +338,9 @@ impl Source {
             return binding.publish_export(app, || attempt.publish(|| stage.publish()));
         }
         let routes = app.state::<RemoteRoutes>();
-        let embedded = app.state::<crate::runtime::identity::EmbeddedHost>();
-        let host = if matches!(&self.placement, Placement::Embedded(_)) {
+        let embedded = matches!(&self.placement, Placement::Embedded(_))
+            .then(|| app.state::<crate::runtime::identity::EmbeddedHost>());
+        let host = if let Some(embedded) = &embedded {
             Some(
                 embedded
                     .get()
@@ -791,6 +794,17 @@ pub(crate) fn cancel_content_copy(window: WebviewWindow, attempt_id: Uuid) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unbound_client_only_content_never_admits_embedded_capture_or_revalidation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let routes = RemoteRoutes::client_only(fixture.path().into());
+        assert!(routes.window("unbound").is_none());
+        assert!(!routes.allows_embedded_content("unbound"));
+        assert!(!routes.allows_embedded_content("retired"));
+        assert!(RemoteRoutes::default().allows_embedded_content("legacy"));
+    }
 
     fn stage(path: &Path, bytes: &[u8]) -> Stage {
         let mut stage = Destination::capture(path.into()).unwrap().stage().unwrap();

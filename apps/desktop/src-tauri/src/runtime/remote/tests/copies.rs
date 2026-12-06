@@ -3289,6 +3289,8 @@ async fn file_export_streams_whole_original_and_retires_while_waiting() {
     let key = routes.prepare_copy(a.address.clone(), a.connector());
     let other_key = routes.prepare_copy(b.address.clone(), b.connector());
     let route = choose(&routes, &key).await;
+    assert!(!routes.allows_embedded_content("window"));
+    assert!(routes.allows_embedded_content("unbound-legacy-window"));
     let space = child_key(&routes, &key).await;
     let other = routes.project_copy(&other_key).unwrap();
     other.config().await.unwrap();

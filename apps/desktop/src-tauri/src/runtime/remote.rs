@@ -100,6 +100,12 @@ impl RemoteRoutes {
         false
     }
 
+    // Only the transitional placement may read an embedded viewer source.
+    // An unbound/degraded Client Only window is not an embedded project.
+    pub(crate) fn allows_embedded_content(&self, label: &str) -> bool {
+        !self.is_client_only() && self.window(label).is_none()
+    }
+
     fn machine_routes(&self) -> Vec<Arc<RemoteProject>> {
         let mut routes: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
         routes.extend(self.linked.remotes());
