@@ -581,6 +581,10 @@ async fn spawn_terminal(client: &ChannelClient, address: &ProjectAddress) -> Str
     assert_eq!(terminal["instanceId"], json!(client.hello().instance_id));
     assert_eq!(terminal["projectAddress"], json!(address));
     assert_eq!(terminal["live"], true);
+    println!(
+        "fixture terminal shell={:?} cwd={:?}",
+        terminal["shell"], terminal["cwd"]
+    );
     terminal["ptyId"].as_str().unwrap().to_owned()
 }
 
@@ -599,6 +603,9 @@ async fn terminal_grant(
         panic!("terminal attachment did not start with a snapshot");
     };
     assert_eq!(value["live"], true);
+    for chunk in value["chunks"].as_array().unwrap() {
+        print_terminal_output(chunk["data"].as_str().unwrap_or_default());
+    }
     if !value["writer"]["grant"].is_null() {
         return value["writer"]["grant"].clone();
     }
@@ -647,14 +654,21 @@ async fn terminal_write(
         .unwrap();
 }
 
-async fn shell_marker(path: &Path, expected: &str) {
+fn print_terminal_output(data: &str) {
+    // Only this test's isolated shell transcript; bounded per record.
+    let excerpt: String = data.chars().take(2048).collect();
+    println!("fixture PTY output {excerpt:?}");
+}
+
+async fn shell_marker(view: &mut PositionedStream<'_>, path: &Path, expected: &str) {
     // cmd.exe and PowerShell use different default encodings. The actual
-    // shell writes a disposable project file, not just a PTY echo.
+    // shell writes a disposable project file, not just a PTY echo. Continue
+    // polling the byte-channel output as a real terminal client would.
     let wide = expected
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>();
-    timeout(Duration::from_secs(12), async {
+    let written = async {
         loop {
             if let Ok(bytes) = fs::read(path)
                 && (bytes
@@ -666,9 +680,37 @@ async fn shell_marker(path: &Path, expected: &str) {
             }
             sleep(Duration::from_millis(25)).await;
         }
-    })
-    .await
-    .expect("the server-owned native shell executed its fixture command");
+    };
+    let output = async {
+        loop {
+            match view.next().await {
+                Ok(Some(PositionedItem::Delta { value, .. })) => {
+                    if value["type"] == "output" {
+                        print_terminal_output(value["data"].as_str().unwrap_or_default());
+                    } else {
+                        println!("fixture PTY event type={:?}", value["type"]);
+                    }
+                }
+                Ok(Some(PositionedItem::Snapshot { value, .. })) => {
+                    for chunk in value["chunks"].as_array().unwrap() {
+                        print_terminal_output(chunk["data"].as_str().unwrap_or_default());
+                    }
+                }
+                other => panic!("fixture terminal output ended before marker: {other:?}"),
+            }
+        }
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(12), written) => {
+            assert!(
+                result.is_ok(),
+                "server-owned shell marker {expected} missing, exists={}, length={:?}",
+                path.exists(),
+                fs::metadata(path).ok().map(|meta| meta.len())
+            );
+        }
+        _ = output => unreachable!("fixture transcript ends only with an error"),
+    }
 }
 
 async fn wait_client_exit(child: &mut Child) {
@@ -757,7 +799,12 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
             "echo BEFORE_DETACH > before-detach.txt\r",
         )
         .await;
-        shell_marker(&project.join("before-detach.txt"), "BEFORE_DETACH").await;
+        shell_marker(
+            &mut view,
+            &project.join("before-detach.txt"),
+            "BEFORE_DETACH",
+        )
+        .await;
         let work = status(&channel).await.unwrap().work;
         assert_eq!(work.len(), 1);
         assert!(
@@ -808,7 +855,7 @@ async fn actual_windows_on_demand_clients_detach_keep_pty_and_stop_or_retire() {
             "echo AFTER_DETACH > after-detach.txt\r",
         )
         .await;
-        shell_marker(&project.join("after-detach.txt"), "AFTER_DETACH").await;
+        shell_marker(&mut view, &project.join("after-detach.txt"), "AFTER_DETACH").await;
         let refused = request_stop(&returned, Some(empty.confirmation))
             .await
             .unwrap();
