@@ -7,6 +7,8 @@ pub use operations::{
 };
 mod managed_command;
 use managed_command::GeneratedResume;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use managed_command::PreparedTerminalHost;
 pub use managed_command::{ManagedTerminalCommandFacts, ManagedTerminalCommandWitness};
 mod process_tree;
 mod pty_ready;
@@ -86,6 +88,24 @@ pub struct TerminalExitEvent {
 pub struct TerminalErrorEvent {
     pub pty_id: String,
     pub message: String,
+}
+
+/// The terminal owner's existing single project hold. The embedded host
+/// keeps its prior erased hold; only the standalone ProjectRuntime's typed
+/// hold can support a prepared physical-source observation.
+#[derive(Clone)]
+pub enum TerminalProjectHold {
+    Standalone(crate::project_runtime::RetainedTerminalProject),
+    Embedded(TurnHold),
+}
+
+impl TerminalProjectHold {
+    fn into_turn_hold(self) -> TurnHold {
+        match self {
+            Self::Standalone(hold) => hold.into_turn_hold(),
+            Self::Embedded(hold) => hold,
+        }
+    }
 }
 
 /// Native presentation and optional MCP discovery belong to the placement.
@@ -311,7 +331,7 @@ struct TerminalProcess {
     // lease under the same owner until the reader settles it.
     master: Option<Box<dyn MasterPty + Send>>,
     input: TerminalInput,
-    _project_claim: Option<TurnHold>,
+    _project_claim: Option<TerminalProjectHold>,
     _work: Option<WorkLease>,
     generated_resume: Option<GeneratedResume>,
 }
@@ -539,7 +559,7 @@ impl TerminalManager {
         space_path: String,
         cols: u16,
         rows: u16,
-        project_claim: Option<TurnHold>,
+        project_claim: Option<TerminalProjectHold>,
         work: Option<WorkLease>,
     ) -> Result<PanelTerminal, AppError> {
         let (space, space_id) = resolve_terminal_space(&project.root, &space_path)?;
@@ -686,7 +706,7 @@ impl TerminalManager {
         attempt_id: Uuid,
         cols: u16,
         rows: u16,
-        claim: Option<TurnHold>,
+        claim: Option<TerminalProjectHold>,
         work: Option<WorkLease>,
     ) -> Result<PanelTerminal, AppError> {
         let (space, space_id) = resolve_terminal_space(&project.root, &space_path)?;
@@ -745,7 +765,7 @@ impl TerminalManager {
             None,
             cols,
             rows,
-            project_claim,
+            project_claim.map(TerminalProjectHold::Embedded),
             None,
             None,
             None,
@@ -784,7 +804,7 @@ impl TerminalManager {
         writer_claim: Option<WriterClaim>,
         cols: u16,
         rows: u16,
-        project_claim: Option<TurnHold>,
+        project_claim: Option<TerminalProjectHold>,
         panel: Option<PanelOwner>,
         work: Option<WorkLease>,
         generated_resume: Option<GeneratedResume>,
@@ -958,7 +978,7 @@ impl TerminalManager {
         project: TerminalProject,
         spawn: &AgentTerminalSpawn,
         writer_claim: WriterClaim,
-        project_claim: Option<TurnHold>,
+        project_claim: Option<TerminalProjectHold>,
         work: Option<WorkLease>,
     ) -> Result<TerminalSession, AppError> {
         let cwd = Path::new(&spawn.cwd).canonicalize()?;
@@ -1747,7 +1767,7 @@ fn spawn_reader_loop(
     pty_id: String,
     mut reader: Box<dyn Read + Send>,
     ready: Option<PtyReady>,
-    project_claim: Option<TurnHold>,
+    project_claim: Option<TerminalProjectHold>,
     panels: PanelRegistry,
     generic: bool,
 ) -> Result<(), AppError> {
@@ -1832,7 +1852,10 @@ fn spawn_reader_loop(
 
             finish_reader_surface(&agent_surfaces, &pty_id);
             release_writer(&writer_claims, &pty_id);
-            (host.finished)(&pty_id, project_claim);
+            (host.finished)(
+                &pty_id,
+                project_claim.map(TerminalProjectHold::into_turn_hold),
+            );
             // Only the private sign-in compatibility consumer uses native events.
             if !generic {
                 (host.deliver)(TerminalEvent::Exit(TerminalExitEvent {
@@ -3960,7 +3983,9 @@ mod panel_tests {
                 a.root.to_str().unwrap().into(),
                 80,
                 24,
-                Some(Arc::new(owner.claim_project(&a.root).unwrap())),
+                Some(TerminalProjectHold::Embedded(Arc::new(
+                    owner.claim_project(&a.root).unwrap(),
+                ))),
                 None,
             )
             .unwrap();
@@ -3984,7 +4009,9 @@ mod panel_tests {
                 b.root.to_str().unwrap().into(),
                 80,
                 24,
-                Some(Arc::new(owner.claim_project(&b.root).unwrap())),
+                Some(TerminalProjectHold::Embedded(Arc::new(
+                    owner.claim_project(&b.root).unwrap(),
+                ))),
                 None,
             )
             .unwrap();

@@ -9,6 +9,8 @@ use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 
 use super::{ProjectAddress, RuntimeHost};
 use crate::RuntimeError;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::lifecycle::TerminalWorkWitness;
 use crate::lifecycle::{
     AgentWorkWitness, Lifecycle, RoutineProducerGeneration, RoutineWorkProtection, Work, WorkLease,
 };
@@ -97,6 +99,26 @@ impl AcceptedHostWorkWitness {
     }
 }
 
+/// Same physical-source observation for the original terminal Operation
+/// Work, never promoted to agent Work or a managed caller credential.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) struct AcceptedTerminalHostWorkWitness {
+    work: TerminalWorkWitness,
+    claim: ProjectLeaseWitness,
+    source: WorkSource,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl AcceptedTerminalHostWorkWitness {
+    pub(crate) fn project(&self) -> &ProjectAddress {
+        &self.work.project
+    }
+
+    pub(crate) fn space_id(&self) -> Option<&str> {
+        self.source.space_id.as_deref()
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct WorkSource {
     account: CallerIdentity,
@@ -168,15 +190,89 @@ impl RuntimeHost {
         Ok(())
     }
 
+    /// Derive only from the actual terminal-owner lease and already retained
+    /// standalone claim. The terminal's own prepared command supplies cwd;
+    /// it is not a request argument or a recovered session catalogue row.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn observe_accepted_terminal_work(
+        &self,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        work: &WorkLease,
+        claim: &ProjectLease,
+        cwd: &Path,
+    ) -> Result<AcceptedTerminalHostWorkWitness, RuntimeError> {
+        let observed = lifecycle
+            .observe_terminal_work(work)
+            .ok_or(RuntimeError::AddressDenied)?;
+        let source = self.observe_registered_work_source(
+            owner,
+            claim,
+            observed.instance_id,
+            &observed.project,
+            cwd,
+        )?;
+        if !lifecycle.matches_terminal_work(work, &observed) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(AcceptedTerminalHostWorkWitness {
+            work: observed,
+            claim: claim.observe_generation(),
+            source,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn validate_accepted_terminal_work(
+        &self,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        work: &WorkLease,
+        claim: &ProjectLease,
+        cwd: &Path,
+        witness: &AcceptedTerminalHostWorkWitness,
+    ) -> Result<(), RuntimeError> {
+        if !lifecycle.matches_terminal_work(work, &witness.work)
+            || !claim.matches_generation(&witness.claim)
+            || self.observe_registered_work_source(
+                owner,
+                claim,
+                witness.work.instance_id,
+                &witness.work.project,
+                cwd,
+            )? != witness.source
+            || !lifecycle.matches_terminal_work(work, &witness.work)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(())
+    }
+
     fn observe_work_source(
         &self,
         owner: &LocalOwner,
         claim: &ProjectLease,
         work: &AgentWorkWitness,
     ) -> Result<WorkSource, RuntimeError> {
+        let Work::AgentTurn { cwd, .. } = &work.work else {
+            return Err(RuntimeError::AddressDenied);
+        };
+        self.observe_registered_work_source(owner, claim, work.instance_id, &work.project, cwd)
+    }
+
+    /// One registered physical-source/installation/account observer shared
+    /// by the already accepted agent and terminal Work producers.
+    fn observe_registered_work_source(
+        &self,
+        owner: &LocalOwner,
+        claim: &ProjectLease,
+        instance_id: uuid::Uuid,
+        project: &ProjectAddress,
+        cwd: &Path,
+    ) -> Result<WorkSource, RuntimeError> {
         let denied = |_| RuntimeError::AddressDenied;
-        if work.instance_id != self.identity().instance_id
-            || work.project.machine_id != self.identity().machine.id
+        if instance_id != self.identity().instance_id
+            || project.machine_id != self.identity().machine.id
         {
             return Err(RuntimeError::AddressDenied);
         }
@@ -191,17 +287,14 @@ impl RuntimeHost {
             Ok(account)
         };
         let account = read_account()?;
-        let Work::AgentTurn { cwd, .. } = &work.work else {
-            return Err(RuntimeError::AddressDenied);
-        };
         let root = self
-            .resolve_space(&work.project, None)
+            .resolve_space(project, None)
             .map_err(|_| RuntimeError::AddressDenied)?;
         let directory = cwd.canonicalize().map_err(denied)?;
         if !directory.is_dir() || !directory.starts_with(&root.project_path) {
             return Err(RuntimeError::AddressDenied);
         }
-        let source = self.resolve_work_space(&work.project, root, &directory)?;
+        let source = self.resolve_work_space(project, root, &directory)?;
         let physical = owner
             .physical_project_keys(self, claim, &source.project_path, &source.space_path)
             .map_err(|_| RuntimeError::AddressDenied)?;

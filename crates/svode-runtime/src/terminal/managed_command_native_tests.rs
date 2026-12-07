@@ -57,10 +57,15 @@ struct NativeFixture {
     fixture: Fixture,
     executable: PathBuf,
     endpoint: PathBuf,
+    placement: Placement,
 }
 
 impl NativeFixture {
     fn new() -> Self {
+        Self::new_for(Placement::Desktop)
+    }
+
+    fn new_for(placement: Placement) -> Self {
         // Keep the actual dormant Agent endpoint short enough on macOS.
         let temp = tempfile::Builder::new()
             .prefix("svode-pty-peer-")
@@ -139,16 +144,20 @@ int main(int argc, char **argv) {
                 .unwrap()
                 .success()
         );
-        let endpoint = fixture.host.config_dir().join(".rt/ad");
+        let endpoint = fixture.host.config_dir().join(match placement {
+            Placement::Desktop => ".rt/ad",
+            Placement::Standalone => ".rt/as",
+        });
         Self {
             fixture,
             executable: program,
             endpoint,
+            placement,
         }
     }
 
     async fn listen(&self) -> AgentListener {
-        AgentListener::bind(self.fixture.host.clone(), Placement::Desktop)
+        AgentListener::bind(self.fixture.host.clone(), self.placement)
             .await
             .unwrap()
     }
@@ -169,6 +178,26 @@ int main(int argc, char **argv) {
     }
 
     fn pty(&self, spawn: &AgentTerminalSpawn) -> TerminalSession {
+        self.pty_with_hold(
+            spawn,
+            TerminalHost::default(),
+            Some(TerminalProjectHold::Embedded(Arc::new(
+                self.fixture
+                    .owner
+                    .claim_project(&self.fixture.project.root)
+                    .unwrap(),
+            ))),
+            Some(self.fixture.work()),
+        )
+    }
+
+    fn pty_with_hold(
+        &self,
+        spawn: &AgentTerminalSpawn,
+        host: TerminalHost,
+        hold: Option<TerminalProjectHold>,
+        work: Option<WorkLease>,
+    ) -> TerminalSession {
         // Using the actual generated resume admission, not a shell stand-in.
         let ready = PathBuf::from(std::env::var_os(SHELL_READY).unwrap());
         let _ = fs::remove_file(&ready);
@@ -177,7 +206,16 @@ int main(int argc, char **argv) {
         }
         let session = self
             .fixture
-            .spawn(spawn, self.fixture.claim(spawn, Writer::Pty));
+            .manager
+            .spawn_agent_shell_session(
+                host,
+                self.fixture.project.clone(),
+                spawn,
+                self.fixture.claim(spawn, Writer::Pty),
+                hold,
+                work,
+            )
+            .unwrap();
         wait_for(&ready, "ready");
         session
     }
@@ -410,3 +448,6 @@ async fn native_direct_peer_competing_input_and_attach_cancel_pending_capture() 
         native.fixture.manager.kill(&session.pty_id).unwrap();
     }
 }
+
+#[path = "managed_command_host_tests.rs"]
+mod host_binding;

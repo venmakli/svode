@@ -199,19 +199,27 @@ impl TerminalManager {
         accepted: &crate::local::AcceptedAgent,
     ) -> bool {
         self.with_current_managed_command(witness, |process, _| {
-            let Some(prepared) = process.generated_resume.as_ref() else {
-                return false;
-            };
-            let Some(peer) = accepted.native_peer(prepared.generation.facts.runtime_instance)
-            else {
-                return false;
-            };
-            prepared.native_capture.as_ref().is_some_and(|native| {
-                native.matches_peer(process, peer)
-                    && accepted.native_peer(prepared.generation.facts.runtime_instance)
-                        == Some(peer)
-            })
+            current_native_peer_matches(process, accepted)
         })
         .unwrap_or(false)
     }
+}
+
+/// Reuse the same exact captured native command and actual peer check for
+/// the prepared physical host path; caller holds the existing terminal
+/// generation/owner validation boundary.
+pub(super) fn current_native_peer_matches(
+    process: &TerminalProcess,
+    accepted: &crate::local::AcceptedAgent,
+) -> bool {
+    let Some(prepared) = process.generated_resume.as_ref() else {
+        return false;
+    };
+    let Some(peer) = accepted.native_peer(prepared.generation.facts.runtime_instance) else {
+        return false;
+    };
+    prepared.native_capture.as_ref().is_some_and(|native| {
+        native.matches_peer(process, peer)
+            && accepted.native_peer(prepared.generation.facts.runtime_instance) == Some(peer)
+    })
 }

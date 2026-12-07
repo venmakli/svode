@@ -69,6 +69,37 @@ pub struct ProjectRuntime {
     index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
 }
 
+/// The existing terminal hold, retaining the same physical ProjectLease.
+/// The runtime's claim map is observed weakly; a terminal cannot keep a
+/// replaced ProjectRuntime authoritative just by retaining its old lock.
+#[derive(Clone)]
+pub struct RetainedTerminalProject {
+    lease: Arc<crate::local::ProjectLease>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    root: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    runtime_claims: Weak<Mutex<HashMap<PathBuf, crate::local::ProjectLease>>>,
+}
+
+impl RetainedTerminalProject {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn lease(&self) -> &crate::local::ProjectLease {
+        &self.lease
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn belongs_to(&self, runtime: &ProjectRuntime, project: &Path) -> bool {
+        self.root == project
+            && self.runtime_claims.ptr_eq(&Arc::downgrade(&runtime.claims))
+            && runtime.owns_project_lease(project, &self.lease)
+    }
+
+    /// Pass the very same hold into the existing finished/Git seam.
+    pub(crate) fn into_turn_hold(self) -> svode_agents::turns::TurnHold {
+        self.lease
+    }
+}
+
 enum IndexJob {
     Reconcile(Arc<Semaphore>),
     Rebuild,
@@ -595,11 +626,17 @@ impl ProjectRuntime {
     }
 
     /// Retain precisely the project chosen for a terminal, not overlapping Projects.
-    pub fn hold_project(&self, project: &Path) -> Option<svode_agents::turns::TurnHold> {
+    pub fn hold_project(&self, project: &Path) -> Option<RetainedTerminalProject> {
         let claims = self.claims.lock().unwrap();
         let claim = claims.get(project)?;
         claim.validate(project).ok()?;
-        Some(Arc::new(claim.clone()))
+        Some(RetainedTerminalProject {
+            lease: Arc::new(claim.clone()),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            root: project.to_path_buf(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            runtime_claims: Arc::downgrade(&self.claims),
+        })
     }
 
     /// Keep background work on a managed repository inside the lifetime of

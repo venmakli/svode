@@ -130,9 +130,9 @@ impl Fixture {
                 self.project.clone(),
                 spawn,
                 writer,
-                Some(Arc::new(
+                Some(TerminalProjectHold::Embedded(Arc::new(
                     self.owner.claim_project(&self.project.root).unwrap(),
-                )),
+                ))),
                 Some(self.work()),
             )
             .unwrap()

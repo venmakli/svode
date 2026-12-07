@@ -3,10 +3,10 @@ pub mod commands;
 use std::path::Path;
 use std::sync::Arc;
 
-use svode_agents::turns::TurnHold;
 use svode_runtime::lifecycle::WorkLease;
 use svode_runtime::terminal::{
     TerminalClient, TerminalEvent, TerminalHost, TerminalManager, TerminalPlacement,
+    TerminalProjectHold,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -81,9 +81,12 @@ impl TerminalPlacement for LocalRuntime<'_> {
     async fn terminal_hold(
         &self,
         project: &str,
-    ) -> Result<(Option<TurnHold>, Option<WorkLease>), AppError> {
+    ) -> Result<(Option<TerminalProjectHold>, Option<WorkLease>), AppError> {
         let claim = crate::project_runtime::claim_project(self.app, Path::new(project)).await?;
-        Ok((crate::project_runtime::turn_hold(Some(claim)), None))
+        Ok((
+            crate::project_runtime::turn_hold(Some(claim)).map(TerminalProjectHold::Embedded),
+            None,
+        ))
     }
 
     fn allows_device_paths(&self) -> bool {

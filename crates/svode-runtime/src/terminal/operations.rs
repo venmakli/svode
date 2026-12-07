@@ -55,9 +55,8 @@ operations! {
     }
 }
 
-use super::{TerminalHost, TerminalManager, TerminalResourcePath};
+use super::{TerminalHost, TerminalManager, TerminalProjectHold, TerminalResourcePath};
 use crate::lifecycle::WorkLease;
-use svode_agents::turns::TurnHold;
 
 /// Placement supplies only admission/retention and delivery of local events.
 /// Commands, path checks, process ownership and output live in the runtime.
@@ -82,7 +81,9 @@ pub trait TerminalPlacement: Sync {
     fn terminal_hold(
         &self,
         project: &str,
-    ) -> impl std::future::Future<Output = Result<(Option<TurnHold>, Option<WorkLease>), AppError>> + Send;
+    ) -> impl std::future::Future<
+        Output = Result<(Option<TerminalProjectHold>, Option<WorkLease>), AppError>,
+    > + Send;
     fn allows_device_paths(&self) -> bool;
 }
 

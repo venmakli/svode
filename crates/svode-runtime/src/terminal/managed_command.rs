@@ -9,6 +9,12 @@ use svode_agents::writer::WriterClaimWitness;
 #[path = "managed_command_native.rs"]
 mod native;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "managed_command_host.rs"]
+mod host_work;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use host_work::PreparedTerminalHost;
+
 /// Facts of the generated command and the terminal that admitted it. The
 /// physical project/Work and active command child must be proved separately.
 #[derive(Clone, PartialEq, Eq)]
@@ -63,6 +69,8 @@ pub(super) struct GeneratedResume {
     native_shell_program: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     native_capture: Option<native::NativeInitialCommand>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    accepted_host_work: Option<crate::identity::AcceptedTerminalHostWorkWitness>,
 }
 
 impl GeneratedResume {
@@ -112,6 +120,8 @@ impl GeneratedResume {
             native_shell_program: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             native_capture: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            accepted_host_work: None,
         })
     }
 
@@ -211,6 +221,8 @@ impl TerminalManager {
             session,
             spawn,
             None::<fn(ManagedTerminalCommandWitness) -> Result<(), AppError>>,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
         )
     }
 
@@ -225,7 +237,13 @@ impl TerminalManager {
         spawn: AgentTerminalSpawn,
         observe: impl FnOnce(ManagedTerminalCommandWitness) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        self.start_agent_command_inner(session, spawn, Some(observe))
+        self.start_agent_command_inner(
+            session,
+            spawn,
+            Some(observe),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
+        )
     }
 
     fn start_agent_command_inner(
@@ -233,6 +251,9 @@ impl TerminalManager {
         session: TerminalSession,
         spawn: AgentTerminalSpawn,
         observe: Option<impl FnOnce(ManagedTerminalCommandWitness) -> Result<(), AppError>>,
+        #[cfg(any(target_os = "macos", target_os = "linux"))] accepted_host: Option<
+            PreparedTerminalHost<'_>,
+        >,
     ) -> Result<(), AppError> {
         let id = session.pty_id.clone();
         let data = agent_initial_shell_input(&spawn.command.program, &spawn.command.args);
@@ -290,6 +311,12 @@ impl TerminalManager {
                 {
                     return Err(refused());
                 }
+                // Only the opt-in actual physical host path can bind
+                // the original terminal's own retained Work and claim.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(host) = accepted_host {
+                    prepared.accepted_host_work = Some(host.observe(process, &prepared)?);
+                }
                 // The original PTY has never admitted other input or a view.
                 // Snapshot the native shell and exact selected image before
                 // the single generated queue write. Missing evidence leaves
@@ -308,6 +335,12 @@ impl TerminalManager {
                     pty_id: id.clone(),
                     generation: generation.clone(),
                 })?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(host) = accepted_host
+                    && !host.is_current(process, &prepared)
+                {
+                    return Err(refused());
+                }
                 process.generated_resume = Some(prepared);
                 Some(generation)
             } else {

@@ -17,6 +17,8 @@ use crate::{Connection, Kind, Projection, RuntimeError};
 
 mod host_work;
 pub use host_work::AcceptedHostWorkWitness;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use host_work::AcceptedTerminalHostWorkWitness;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

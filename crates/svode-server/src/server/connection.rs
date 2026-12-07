@@ -1745,7 +1745,7 @@ impl svode_runtime::terminal::TerminalPlacement for ClientPlacement {
         project: &str,
     ) -> Result<
         (
-            Option<TurnHold>,
+            Option<svode_runtime::terminal::TerminalProjectHold>,
             Option<svode_runtime::lifecycle::WorkLease>,
         ),
         AppError,
@@ -1772,7 +1772,12 @@ impl svode_runtime::terminal::TerminalPlacement for ClientPlacement {
                 .map_err(|_| {
                     AppError::General("The runtime is stopping or the project is retiring".into())
                 })?;
-            Ok((Some(claim), Some(work)))
+            Ok((
+                Some(svode_runtime::terminal::TerminalProjectHold::Standalone(
+                    claim,
+                )),
+                Some(work),
+            ))
         })
         .await
         .map_err(|error| AppError::General(error.to_string()))?

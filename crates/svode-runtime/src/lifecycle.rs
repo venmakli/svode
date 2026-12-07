@@ -232,6 +232,29 @@ impl State {
         !self.work.is_empty() || !self.observations.is_empty()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn terminal_work(&self, id: u64) -> Option<&ProjectAddress> {
+        let project = self.work_projects.get(&id)?;
+        let entry = self.work.get(&id)?;
+        let Work::Operation {
+            operation,
+            address: RequestAddress::Project { project: addressed },
+        } = &entry.work
+        else {
+            return None;
+        };
+        if self.stopping
+            || self.retiring.contains_key(project)
+            || self.retired.contains(project)
+            || entry.protection.is_some()
+            || operation != "terminal"
+            || addressed != project
+        {
+            return None;
+        }
+        Some(project)
+    }
+
     // Only a current accepted agent-turn record is a candidate: readback,
     // maintenance, operations and terminal-only protection are not.
     fn agent_work(&self, id: u64) -> Option<(&ProjectAddress, &Work)> {
@@ -340,6 +363,41 @@ impl Lifecycle {
         self.0.state.lock().ok().is_some_and(|state| {
             state.agent_work(witness.id) == Some((&witness.project, &witness.work))
         })
+    }
+
+    /// Exact original terminal Operation Work from its retained lease.
+    /// Readback, maintenance, agent and other operations cannot stand in.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn observe_terminal_work(&self, lease: &WorkLease) -> Option<TerminalWorkWitness> {
+        if !Arc::ptr_eq(&self.0, &lease.owner.0) {
+            return None;
+        }
+        let state = self.0.state.lock().ok()?;
+        let project = state.terminal_work(lease.id)?;
+        Some(TerminalWorkWitness {
+            lifecycle: Arc::downgrade(&self.0),
+            instance_id: self.0.instance_id,
+            id: lease.id,
+            project: project.clone(),
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_terminal_work(
+        &self,
+        lease: &WorkLease,
+        witness: &TerminalWorkWitness,
+    ) -> bool {
+        Arc::ptr_eq(&self.0, &lease.owner.0)
+            && witness.lifecycle.ptr_eq(&Arc::downgrade(&self.0))
+            && witness.instance_id == self.0.instance_id
+            && witness.id == lease.id
+            && self
+                .0
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|state| state.terminal_work(lease.id) == Some(&witness.project))
     }
 
     /// Regular selected chat starts cannot become the producer of a
@@ -857,6 +915,15 @@ pub(crate) struct AgentWorkWitness {
     pub(crate) id: u64,
     pub(crate) project: ProjectAddress,
     pub(crate) work: Work,
+}
+
+/// Weak generation of a real terminal Operation Work, not an agent turn.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) struct TerminalWorkWitness {
+    lifecycle: Weak<Inner>,
+    pub(crate) instance_id: Uuid,
+    id: u64,
+    pub(crate) project: ProjectAddress,
 }
 
 /// Non-owning handle to one retained Work generation. Neither dropping the
