@@ -3,7 +3,7 @@ use crate::git::access::{
     RepositoryAccessSnapshot, RepositoryAccessState, RoutineClaimObservation, RoutineClaimResult,
 };
 use crate::git::cli::GitCli;
-use crate::routines::boot_witness::{MacOsBootObservation, RoutineBootScope, RoutineBootWitness};
+use crate::routines::boot_witness::{LocalBootObservation, RoutineBootScope, RoutineBootWitness};
 use crate::routines::model::{
     CollectionEvent, MissedRuns, RoutineAction, RoutineActionTarget, RoutineExecutionAgent,
     RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunInitiator, RoutineRunLaunch,
@@ -615,7 +615,7 @@ async fn shared_claim_competes_exactly_even_for_two_clones_of_one_installation_a
         let mut two = schedule_request(&repo, "second-run", runtime());
         // Synthetic native evidence stays in each local automatic intent and
         // durable run; it is not part of the shared Git claim.
-        for request in [&mut one, &mut two] {
+        for (index, request) in [&mut one, &mut two].into_iter().enumerate() {
             let scope = RoutineBootScope {
                 project_id: request.admission.project_id.clone(),
                 owner: request.admission.owner.clone(),
@@ -624,9 +624,12 @@ async fn shared_claim_competes_exactly_even_for_two_clones_of_one_installation_a
                 routine_run_id: request.routine_run_id.clone(),
                 launch_id: request.launch_id.clone().unwrap(),
             };
-            let observation =
-                MacOsBootObservation::from_local_read(scope.runtime.machine_id, Uuid::new_v4())
-                    .unwrap();
+            let observe = if index == 0 {
+                LocalBootObservation::from_macos_read
+            } else {
+                LocalBootObservation::from_linux_read
+            };
+            let observation = observe(scope.runtime.machine_id, Uuid::new_v4()).unwrap();
             request.admission.boot_witness = RoutineBootWitness::new(scope, observation);
             assert!(request.admission.boot_witness.is_some());
         }

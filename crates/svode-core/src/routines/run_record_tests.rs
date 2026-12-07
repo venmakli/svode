@@ -1,5 +1,5 @@
 use super::*;
-use crate::routines::boot_witness::{MacOsBootObservation, RoutineBootScope, RoutineBootWitness};
+use crate::routines::boot_witness::{LocalBootObservation, RoutineBootScope, RoutineBootWitness};
 use crate::routines::model::{
     CollectionEvent, RoutineActionTarget, RoutineLiveEvidence, RoutinePendingInputKind,
 };
@@ -799,12 +799,87 @@ fn boot_scope(admission: &RoutineRunAdmission, run_id: &str) -> RoutineBootScope
     }
 }
 
-fn observe(machine: Uuid, boot: Uuid) -> MacOsBootObservation {
-    MacOsBootObservation::from_local_read(machine, boot).unwrap()
+#[derive(Clone, Copy)]
+enum BootPlatform {
+    MacOs,
+    Linux,
+}
+
+impl BootPlatform {
+    const ALL: [Self; 2] = [Self::MacOs, Self::Linux];
+
+    fn observe(self, machine: Uuid, boot: Uuid) -> Option<LocalBootObservation> {
+        match self {
+            Self::MacOs => LocalBootObservation::from_macos_read(machine, boot),
+            Self::Linux => LocalBootObservation::from_linux_read(machine, boot),
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::MacOs => Self::Linux,
+            Self::Linux => Self::MacOs,
+        }
+    }
+
+    fn json_field(self) -> &'static str {
+        match self {
+            Self::MacOs => "macosBootSessionId",
+            Self::Linux => "linuxBootId",
+        }
+    }
+}
+
+#[test]
+fn boot_witness_preserves_exact_macos_json_and_distinguishes_linux() {
+    let admission = metadata();
+    let scope = boot_scope(&admission, "accepted");
+    let boot = Uuid::new_v4();
+    let other_boot = Uuid::new_v4();
+    for platform in BootPlatform::ALL {
+        let current = platform.observe(scope.runtime.machine_id, boot).unwrap();
+        let witness = RoutineBootWitness::new(scope.clone(), current).unwrap();
+        let field = platform.json_field();
+        // Existing macOS serialized order/field spelling is unchanged.
+        let expected = format!(
+            "{{\"scope\":{},\"{field}\":\"{boot}\"}}",
+            serde_json::to_string(&scope).unwrap()
+        );
+        assert_eq!(serde_json::to_string(&witness).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_str::<RoutineBootWitness>(&expected).unwrap(),
+            witness
+        );
+        let mut mixed = serde_json::to_value(&witness).unwrap();
+        let other_field = platform.other().json_field();
+        for value in [serde_json::json!(other_boot), serde_json::Value::Null] {
+            mixed[other_field] = value;
+            assert!(serde_json::from_value::<RoutineBootWitness>(mixed.clone()).is_err());
+        }
+        let missing = serde_json::json!({ "scope": scope });
+        assert!(serde_json::from_value::<RoutineBootWitness>(missing).is_err());
+        let extra = serde_json::json!({ "scope": scope, field: boot, "unknown": true });
+        assert!(serde_json::from_value::<RoutineBootWitness>(extra).is_err());
+        let duplicate =
+            expected.trim_end_matches('}').to_owned() + &format!(",\"{field}\":\"{other_boot}\"}}");
+        assert!(serde_json::from_str::<RoutineBootWitness>(&duplicate).is_err());
+        let positional = serde_json::json!([scope, boot]);
+        assert!(serde_json::from_value::<RoutineBootWitness>(positional).is_err());
+        assert!(!format!("{witness:?}").contains(&boot.to_string()));
+    }
 }
 
 #[tokio::test]
 async fn boot_witness_survives_reopen_and_key_replay_without_changing_admission() {
+    for platform in BootPlatform::ALL {
+        boot_witness_survives_reopen_and_key_replay_without_changing_admission_case(platform).await;
+    }
+}
+
+async fn boot_witness_survives_reopen_and_key_replay_without_changing_admission_case(
+    platform: BootPlatform,
+) {
+    let observe = |machine, boot| platform.observe(machine, boot).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("routines.db");
     let a = pool(&path).await;
@@ -848,6 +923,16 @@ async fn boot_witness_survives_reopen_and_key_replay_without_changing_admission(
             .prior_boot_cessation(&scope, Some(observe(Uuid::new_v4(), next_boot)))
             .is_none()
     );
+    // Neither a same nor changed UUID from another kernel is evidence of
+    // cessation for this platform's persisted witness.
+    for other_boot in [boot, next_boot] {
+        let foreign = platform.other().observe(machine, other_boot).unwrap();
+        assert!(
+            accepted
+                .prior_boot_cessation(&scope, Some(foreign))
+                .is_none()
+        );
+    }
     let changed = observe(machine, next_boot);
     assert!(!format!("{changed:?}").contains(&next_boot.to_string()));
     let mut wrong_scope = scope.clone();
@@ -912,6 +997,15 @@ async fn boot_witness_survives_reopen_and_key_replay_without_changing_admission(
 
 #[tokio::test]
 async fn old_admission_without_boot_metadata_cannot_gain_witness_on_replay() {
+    for platform in BootPlatform::ALL {
+        old_admission_without_boot_metadata_cannot_gain_witness_on_replay_case(platform).await;
+    }
+}
+
+async fn old_admission_without_boot_metadata_cannot_gain_witness_on_replay_case(
+    platform: BootPlatform,
+) {
+    let observe = |machine, boot| platform.observe(machine, boot).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let a = pool(&temp.path().join("routines.db")).await;
     let mut admission = metadata();
@@ -952,14 +1046,23 @@ async fn old_admission_without_boot_metadata_cannot_gain_witness_on_replay() {
 
 #[tokio::test]
 async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback() {
+    for platform in BootPlatform::ALL {
+        invalid_boot_witness_is_rejected_at_admission_and_durable_readback_case(platform).await;
+    }
+}
+
+async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback_case(
+    platform: BootPlatform,
+) {
+    let observe = |machine, boot| platform.observe(machine, boot).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let a = pool(&temp.path().join("routines.db")).await;
     let mut admission = metadata();
     let scope = boot_scope(&admission, "accepted");
     let machine = admission.runtime.machine_id;
     let boot = Uuid::new_v4();
-    assert!(MacOsBootObservation::from_local_read(machine, Uuid::nil()).is_none());
-    assert!(MacOsBootObservation::from_local_read(Uuid::nil(), boot).is_none());
+    assert!(platform.observe(machine, Uuid::nil()).is_none());
+    assert!(platform.observe(Uuid::nil(), boot).is_none());
     assert!(RoutineBootWitness::new(scope.clone(), observe(Uuid::new_v4(), boot)).is_none());
 
     let observation = observe(machine, boot);
@@ -1004,10 +1107,10 @@ async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback() {
     admission.boot_witness = RoutineBootWitness::new(scope, observation);
     let valid = serde_json::to_value(&admission).unwrap();
     let mut malformed = valid.clone();
-    malformed["bootWitness"]["macosBootSessionId"] = serde_json::json!("not-a-uuid");
+    malformed["bootWitness"][platform.json_field()] = serde_json::json!("not-a-uuid");
     assert!(serde_json::from_value::<RoutineRunAdmission>(malformed.clone()).is_err());
     let mut nil = valid.clone();
-    nil["bootWitness"]["macosBootSessionId"] = serde_json::json!(Uuid::nil());
+    nil["bootWitness"][platform.json_field()] = serde_json::json!(Uuid::nil());
     let invalid = serde_json::from_value(nil.clone()).unwrap();
     assert!(
         admit_run(&a, run("accepted", &definition(), &invalid, None))
@@ -1018,9 +1121,18 @@ async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback() {
         .await
         .unwrap();
 
+    let mut mixed = valid.clone();
+    mixed["bootWitness"][platform.other().json_field()] = serde_json::json!(Uuid::new_v4());
+    assert!(serde_json::from_value::<RoutineRunAdmission>(mixed.clone()).is_err());
+    let mut missing = valid.clone();
+    missing["bootWitness"]
+        .as_object_mut()
+        .unwrap()
+        .remove(platform.json_field());
+    assert!(serde_json::from_value::<RoutineRunAdmission>(missing.clone()).is_err());
     let mut transplanted = valid;
     transplanted["bootWitness"]["scope"]["launchId"] = serde_json::json!("other");
-    for damaged in [nil, malformed, transplanted] {
+    for damaged in [nil, malformed, mixed, missing, transplanted] {
         sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
             .bind(damaged.to_string())
             .execute(&a)
@@ -1039,6 +1151,13 @@ async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback() {
 
 #[tokio::test]
 async fn boot_witness_never_attaches_to_runtime_only_action() {
+    for platform in BootPlatform::ALL {
+        boot_witness_never_attaches_to_runtime_only_action_case(platform).await;
+    }
+}
+
+async fn boot_witness_never_attaches_to_runtime_only_action_case(platform: BootPlatform) {
+    let observe = |machine, boot| platform.observe(machine, boot).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let a = pool(&temp.path().join("routines.db")).await;
     let mut admission = metadata();

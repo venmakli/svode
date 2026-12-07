@@ -1,4 +1,4 @@
-//! Prepared local evidence for macOS Routine recovery. This is a proof of
+//! Prepared local evidence for macOS and Linux Routine recovery. This is a proof of
 //! cessation across a boot boundary, not authority to settle or admit work.
 
 use std::fmt;
@@ -55,37 +55,122 @@ impl RoutineBootScope {
     }
 }
 
-/// A current observation, not deserializable or part of a request. Only the
-/// accepting local host supplies this from the read-only macOS kernel UUID.
+// Keep the platform in the identity, not just in the reader. A different
+// UUID from another kernel implementation is not a reboot observation.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct MacOsBootObservation {
-    machine_id: Uuid,
-    boot_session_id: Uuid,
+enum BootSession {
+    MacOs(Uuid),
+    Linux(Uuid),
 }
 
-impl fmt::Debug for MacOsBootObservation {
+impl BootSession {
+    fn valid(self) -> bool {
+        match self {
+            Self::MacOs(id) | Self::Linux(id) => !id.is_nil(),
+        }
+    }
+
+    fn ended_by(self, current: Self) -> bool {
+        if !self.valid() || !current.valid() {
+            return false;
+        }
+        match (self, current) {
+            (Self::MacOs(previous), Self::MacOs(now))
+            | (Self::Linux(previous), Self::Linux(now)) => previous != now,
+            _ => false,
+        }
+    }
+}
+
+/// A current observation, not deserializable or part of a request. Only the
+/// accepting local host supplies this from its read-only kernel UUID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LocalBootObservation {
+    machine_id: Uuid,
+    boot: BootSession,
+}
+
+impl fmt::Debug for LocalBootObservation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MacOsBootObservation")
+        f.debug_struct("LocalBootObservation")
             .field("machine_id", &self.machine_id)
             .finish_non_exhaustive()
     }
 }
 
-impl MacOsBootObservation {
-    pub fn from_local_read(machine_id: Uuid, boot_session_id: Uuid) -> Option<Self> {
-        (!machine_id.is_nil() && !boot_session_id.is_nil()).then_some(Self {
-            machine_id,
-            boot_session_id,
-        })
+impl LocalBootObservation {
+    pub fn from_macos_read(machine_id: Uuid, boot_session_id: Uuid) -> Option<Self> {
+        Self::from_local_read(machine_id, BootSession::MacOs(boot_session_id))
+    }
+
+    pub fn from_linux_read(machine_id: Uuid, boot_id: Uuid) -> Option<Self> {
+        Self::from_local_read(machine_id, BootSession::Linux(boot_id))
+    }
+
+    fn from_local_read(machine_id: Uuid, boot: BootSession) -> Option<Self> {
+        (!machine_id.is_nil() && boot.valid()).then_some(Self { machine_id, boot })
     }
 }
 
 /// Immutable operational admission metadata, prepared before spawn/prompt.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(from = "StoredBootWitness", into = "StoredBootWitness")]
 pub struct RoutineBootWitness {
     scope: RoutineBootScope,
-    macos_boot_session_id: Uuid,
+    boot: BootSession,
+}
+
+// Preserve the existing macOS object byte shape. Exactly one platform field
+// must be present. Untagged strict variants reject mixed/unknown/missing
+// fields rather than silently treating them as a legacy absent observation.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+enum StoredBootWitness {
+    MacOs {
+        scope: RoutineBootScope,
+        macos_boot_session_id: Uuid,
+    },
+    Linux {
+        scope: RoutineBootScope,
+        linux_boot_id: Uuid,
+    },
+}
+
+impl From<StoredBootWitness> for RoutineBootWitness {
+    fn from(stored: StoredBootWitness) -> Self {
+        match stored {
+            StoredBootWitness::MacOs {
+                scope,
+                macos_boot_session_id,
+            } => Self {
+                scope,
+                boot: BootSession::MacOs(macos_boot_session_id),
+            },
+            StoredBootWitness::Linux {
+                scope,
+                linux_boot_id,
+            } => Self {
+                scope,
+                boot: BootSession::Linux(linux_boot_id),
+            },
+        }
+    }
+}
+
+impl From<RoutineBootWitness> for StoredBootWitness {
+    fn from(witness: RoutineBootWitness) -> Self {
+        let RoutineBootWitness { scope, boot } = witness;
+        match boot {
+            BootSession::MacOs(macos_boot_session_id) => Self::MacOs {
+                scope,
+                macos_boot_session_id,
+            },
+            BootSession::Linux(linux_boot_id) => Self::Linux {
+                scope,
+                linux_boot_id,
+            },
+        }
+    }
 }
 
 impl fmt::Debug for RoutineBootWitness {
@@ -97,10 +182,10 @@ impl fmt::Debug for RoutineBootWitness {
 }
 
 impl RoutineBootWitness {
-    pub fn new(scope: RoutineBootScope, boot: MacOsBootObservation) -> Option<Self> {
+    pub fn new(scope: RoutineBootScope, boot: LocalBootObservation) -> Option<Self> {
         (scope.valid() && scope.runtime.machine_id == boot.machine_id).then_some(Self {
             scope,
-            macos_boot_session_id: boot.boot_session_id,
+            boot: boot.boot,
         })
     }
 
@@ -111,7 +196,7 @@ impl RoutineBootWitness {
         routine_run_id: &str,
         launch_id: Option<&str>,
     ) -> bool {
-        !self.macos_boot_session_id.is_nil()
+        self.boot.valid()
             && self
                 .scope
                 .matches(admission, routine_id, routine_run_id, launch_id)
@@ -137,7 +222,7 @@ impl RoutineRunRecord {
     pub fn prior_boot_cessation(
         &self,
         verified_scope: &RoutineBootScope,
-        observation: Option<MacOsBootObservation>,
+        observation: Option<LocalBootObservation>,
     ) -> Option<RoutineBootCessation> {
         let admission = self.admission.as_ref()?;
         let witness = admission.boot_witness.as_ref()?;
@@ -153,7 +238,7 @@ impl RoutineRunRecord {
             )
             || &witness.scope != verified_scope
             || observation.machine_id != witness.scope.runtime.machine_id
-            || observation.boot_session_id == witness.macos_boot_session_id
+            || !witness.boot.ended_by(observation.boot)
         {
             return None;
         }
