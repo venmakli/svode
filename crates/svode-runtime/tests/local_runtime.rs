@@ -50,15 +50,12 @@ impl Fixture {
     }
 
     fn process(&self, name: &'static str, role: &str) -> TestProcess {
-        let result = self.root.path().join(name);
-        let process = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "local_runtime_process"])
-            .env(PROCESS_ENV, role)
-            .env(ROOT_ENV, self.root.path())
-            .env(RESULT_ENV, &result)
-            .spawn()
-            .unwrap();
-        TestProcess { process, result }
+        TestProcess::spawn(
+            Command::new(std::env::current_exe().unwrap()),
+            self.root.path(),
+            name,
+            role,
+        )
     }
 
     fn state_path(&self) -> PathBuf {
@@ -72,6 +69,18 @@ struct TestProcess {
 }
 
 impl TestProcess {
+    fn spawn(mut command: Command, root: &Path, name: &str, role: &str) -> Self {
+        let result = root.join(name);
+        let process = command
+            .args(["--exact", "local_runtime_process"])
+            .env(PROCESS_ENV, role)
+            .env(ROOT_ENV, root)
+            .env(RESULT_ENV, &result)
+            .spawn()
+            .unwrap();
+        Self { process, result }
+    }
+
     fn evidence(&mut self) -> Evidence {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -189,6 +198,47 @@ async fn local_runtime_process() {
 fn project_file(state: &Path, project: &Path) -> PathBuf {
     let metadata = fs::metadata(project).unwrap();
     state.join(format!("p-{:x}-{:x}", metadata.dev(), metadata.ino()))
+}
+
+#[tokio::test]
+async fn fresh_installation_starts_and_reconnects_under_group_writable_umask() {
+    let fixture = tempfile::Builder::new()
+        .prefix("svr-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fixture.path();
+    fs::create_dir(root.join("project")).unwrap();
+    let config = root.join("config");
+    assert!(!config.exists());
+
+    // Both independent hosts start with a normal group-writable umask, with
+    // no pre-created private config directory or process-wide umask change.
+    let start = |name| {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "umask 0002; exec \"$@\"", "local-runtime-umask"])
+            .arg(std::env::current_exe().unwrap());
+        TestProcess::spawn(command, root, name, "start")
+    };
+    let mut first = start("first");
+    let Evidence::Listener(owner) = first.evidence() else {
+        panic!("the first process must own the fresh installation");
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&config), 0o700);
+    assert_eq!(mode(&config.join(".rt")), 0o700);
+
+    let mut second = start("second");
+    let Evidence::Attached(joined) = second.evidence() else {
+        panic!("the second process must reconnect to the same installation");
+    };
+    assert_eq!(joined, owner.instance_id);
+    assert!(second.process.wait().unwrap().success());
+    assert_eq!(
+        handshake(local::connect(&config).await.unwrap()).await,
+        owner.instance_id
+    );
+    assert_eq!(mode(&config), 0o700);
 }
 
 #[tokio::test]

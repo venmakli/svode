@@ -409,7 +409,7 @@ fn valid_label(value: &str) -> bool {
 }
 
 fn lock(config_dir: &Path) -> Result<File, IdentityError> {
-    fs::create_dir_all(config_dir)?;
+    super::device::create_config_dir(config_dir)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

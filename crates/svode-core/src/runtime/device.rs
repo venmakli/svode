@@ -49,6 +49,25 @@ pub fn config_dir() -> Option<PathBuf> {
     installation_dir(dirs::config_dir()?)
 }
 
+/// Create missing installation config directories privately on Unix, regardless
+/// of a permissive umask. Existing directories are never changed; the local
+/// runtime still checks their ownership and permissions before admission.
+pub fn create_config_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
 /// Device-local data for the agents of this installation.
 pub fn data_dir() -> Option<PathBuf> {
     // Both Windows directories use the same Roaming AppData base. A bound
@@ -118,6 +137,28 @@ mod tests {
         for escaping in ["..", ".", "../other", "a/b", "/abs"] {
             assert_eq!(config_dir_in(base, Some(escaping)), None, "{escaping}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_creation_preserves_existing_directories() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let existing = fixture.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, Permissions::from_mode(0o775)).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        create_config_dir(&existing).unwrap();
+        let parent = existing.join("new");
+        let config = parent.join("config");
+        create_config_dir(&config).unwrap();
+
+        assert_eq!(mode(&existing), 0o775);
+        assert_eq!(mode(&parent) & 0o077, 0);
+        assert_eq!(mode(&config) & 0o077, 0);
     }
 
     #[cfg(target_os = "macos")]

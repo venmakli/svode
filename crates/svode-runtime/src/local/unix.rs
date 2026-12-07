@@ -30,7 +30,7 @@ pub(super) struct StateDir {
 
 impl StateDir {
     pub(super) fn open(config: &Path) -> Result<Self, LocalError> {
-        fs::create_dir_all(config)?;
+        svode_core::runtime::device::create_config_dir(config)?;
         let directory = Self::inspect_config(config)?;
         match DirBuilder::new().mode(0o700).create(&directory.path) {
             Ok(()) => {}
@@ -375,6 +375,65 @@ pub(super) async fn connect_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_state_dir_under_group_writable_umask() {
+        const ROOT: &str = "SVODE_STATE_DIR_UMASK_TEST_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let config = PathBuf::from(root).join("nested").join("config");
+            StateDir::open(&config).unwrap();
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        // Only this independent process changes its umask.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 0002; exec \"$@\"", "state-dir-umask"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local::unix::tests::fresh_state_dir_under_group_writable_umask",
+            ])
+            .env(ROOT, fixture.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let parent = fixture.path().join("nested");
+        let config = parent.join("config");
+        for directory in [parent, config.clone(), config.join(".rt")] {
+            assert_eq!(
+                fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn existing_config_permissions_are_never_repaired_by_admission() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let mode = || fs::metadata(&config).unwrap().permissions().mode() & 0o777;
+
+        fs::set_permissions(&config, Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            StateDir::open(&config),
+            Err(LocalError::UnsafePath(path)) if path == config
+        ));
+        assert_eq!(mode(), 0o775);
+        assert!(!config.join(".rt").exists());
+
+        fs::set_permissions(&config, Permissions::from_mode(0o750)).unwrap();
+        StateDir::open(&config).unwrap();
+        assert_eq!(mode(), 0o750);
+        assert_eq!(
+            fs::metadata(config.join(".rt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
 
     #[tokio::test]
     async fn authenticate_kernel_peer_before_trusting_local_channel() {
