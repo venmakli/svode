@@ -1585,11 +1585,20 @@ impl RemoteAdmissionFixture {
         let first = AdmissionFixture::new_with_event_collection(event).await;
         let second = AdmissionFixture::new_with_event_collection(event).await;
         for (index, fixture) in [&first, &second].into_iter().enumerate() {
-            let clone = root.path().join(format!("clone-{index}"));
+            // The accepted fixture uses a short native socket path under
+            // /tmp, which may be on a different filesystem from TMPDIR.
+            // Keep the clone whose .git directory is moved on that same
+            // physical fixture filesystem; the bare remote stays isolated.
+            let clone = fixture.f._root.path().join(format!("clone-{index}"));
             fixture_git(
                 &cli,
                 root.path(),
-                &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+                &[
+                    "clone",
+                    "--no-hardlinks",
+                    bare.to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ],
             )
             .await;
             // Use the actual clone's Git directory in the already accepted
