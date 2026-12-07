@@ -15,7 +15,7 @@ use crate::{LAUNCHERS, LEGACY_SERVER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord
 pub(crate) const CURRENT: &str = "current";
 pub(crate) const STANDALONE: &str = "standalone";
 pub(crate) const RUNTIMES: &str = "runtimes";
-const RECORD: &str = "runtime.json";
+pub(crate) const RECORD: &str = "runtime.json";
 const STAGING: &str = ".staging-";
 
 /// One runtime directory under `runtimes/`.
@@ -204,14 +204,7 @@ impl Layout {
     pub(crate) fn read_runtime_record(&self, dir: PathBuf) -> Result<Runtime, InstallError> {
         let path = dir.join(RECORD);
         let bytes = fs::read(&path).map_err(|error| InstallError::io(&path, error))?;
-        let stored: StoredRuntime = serde_json::from_slice(&bytes).map_err(|error| {
-            InstallError::new("INVALID_RUNTIME", format!("{}: {error}", path.display()))
-        })?;
-        Ok(Runtime {
-            dir,
-            record: stored.record,
-            image_sha256: stored.image_sha256,
-        })
+        decode_runtime_record(dir, &bytes)
     }
 
     pub(crate) fn runtime_dir(&self, id: &str) -> PathBuf {
@@ -543,7 +536,19 @@ fn copy_tree(
     Ok(())
 }
 
-fn runtime_record_bytes(
+pub(crate) fn decode_runtime_record(dir: PathBuf, bytes: &[u8]) -> Result<Runtime, InstallError> {
+    let path = dir.join(RECORD);
+    let stored: StoredRuntime = serde_json::from_slice(bytes).map_err(|error| {
+        InstallError::new("INVALID_RUNTIME", format!("{}: {error}", path.display()))
+    })?;
+    Ok(Runtime {
+        dir,
+        record: stored.record,
+        image_sha256: stored.image_sha256,
+    })
+}
+
+pub(crate) fn runtime_record_bytes(
     record: &RuntimeRecord,
     image_sha256: Option<&str>,
 ) -> Result<Vec<u8>, InstallError> {

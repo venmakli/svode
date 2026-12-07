@@ -155,6 +155,12 @@ impl ReservedRecord {
                 ReservedField::SelectionSeal => {}
             }
         }
+        // Every earlier proof binds the presence and exact width of
+        // completion/history reservations, not their future proof values.
+        // No writer for those fields exists in this preparation.
+        if probe.completion.is_some() {
+            probe.completion = Some(crate::legacy_transition::LegacyCompletion::reserved());
+        }
         let digest_record = canonical_record(&probe)?;
         let marker = "f".repeat(placeholder.len());
         let mut marked_probe = transition.clone();

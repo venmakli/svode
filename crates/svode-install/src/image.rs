@@ -286,6 +286,7 @@ mod tests {
             version: "1.0.0".to_owned(),
             binaries: Some(bin.clone()),
             ssh_bridge: true,
+            legacy_lineage_sha256: None,
         };
         let result = layout.create_runtime(
             &record,

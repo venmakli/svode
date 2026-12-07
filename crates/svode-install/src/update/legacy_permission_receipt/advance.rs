@@ -121,7 +121,17 @@ impl Layout {
         // the exact target/ancestor descriptor through B0 and the seal.
         let config = BoundConfigTarget::open(&locked, &transition, provider)?;
         if advancement.includes_selection() {
-            if transition.boot_baseline.is_some() && transition.selection.is_none() {
+            // The new actual candidate is immutable from its first
+            // staging write. Never retrofit lineage or completion fields
+            // into an earlier prepared candidate/B0.
+            if transition.migration_lineage_sha256.is_none()
+                || transition.boot_baseline.is_some() && transition.selection.is_none()
+                || transition.selection.is_some()
+                    && transition
+                        .completion
+                        .as_ref()
+                        .is_none_or(|completion| !completion.is_reserved())
+            {
                 return Err(selection_unverified());
             }
             if let Some(selection) = &transition.selection {
@@ -147,7 +157,7 @@ impl Layout {
                     return Ok(LegacyBootBoundary::ChangedGeneration);
                 }
             }
-        } else if transition.selection.is_some() {
+        } else if transition.selection.is_some() || transition.completion.is_some() {
             return Err(selection_unverified());
         }
         let mut verify = |journal: &LegacyTransition, topology: &LegacyTransition| {
@@ -404,13 +414,20 @@ impl Layout {
             || topology.binding != journal.binding
             || topology.expected_retired != journal.expected_retired
             || topology.catalog_receipt != journal.catalog_receipt
+            || topology.migration_lineage_sha256 != journal.migration_lineage_sha256
             || topology.progress != journal.progress
             || topology.boot_baseline != journal.boot_baseline
             || topology.continuity_seal != journal.continuity_seal
             || topology.config_target != journal.config_target
-            || topology.selection != journal.selection
+            || (topology.selection != journal.selection
+                || topology.completion != journal.completion)
                 && !(journal.selection.is_none()
+                    && journal.completion.is_none()
                     && journal.boot_baseline.is_none()
+                    && topology
+                        .completion
+                        .as_ref()
+                        .is_some_and(|completion| completion.is_reserved())
                     && topology.selection.as_ref().is_some_and(|selection| {
                         selection.activation_intent == crate::legacy_transition::UNSEALED_INTENT
                             && selection.selection_seal

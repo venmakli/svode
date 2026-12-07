@@ -79,7 +79,6 @@ fn assert_denied(fixture: &Bootstrap) {
     );
     assert!(take_desktop_ownership(&fixture.layout, &fixture.desktop()).is_err());
     assert!(fixture.layout.guard_ordinary_pending().is_err());
-    assert!(fixture.layout.guard_stable_retirement().is_err());
 }
 
 #[test]

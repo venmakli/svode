@@ -196,6 +196,16 @@ impl Layout {
         verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
     ) -> Result<LegacyReceiptPreparation, InstallError> {
         let locked = self.lock_receipt(desktop)?;
+        if locked.existing.as_ref().is_some_and(|transition| {
+            transition.migration_lineage_sha256.is_none()
+                || transition.selection.is_some()
+                    && transition
+                        .completion
+                        .as_ref()
+                        .is_none_or(|completion| !completion.is_reserved())
+        }) {
+            return Err(receipt_changed());
+        }
         if let Some(transition) = &locked.existing
             && !normalizable(transition)
         {
@@ -483,7 +493,7 @@ impl Layout {
             None => {
                 let mut transition =
                     LegacyTransition::new(binding.clone(), identity.clone(), inventory.clone());
-                transition.catalog_receipt = Some(receipt.clone());
+                transition.bind_catalog_receipt(Some(receipt.clone()))?;
                 transition
             }
         };
@@ -606,6 +616,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod completion;
     mod config_binding;
     mod continuity;
     mod selection;
@@ -674,6 +685,7 @@ mod tests {
                 version: "0.0.11".into(),
                 binaries: Some(bin.clone()),
                 ssh_bridge: false,
+                legacy_lineage_sha256: None,
             };
             fs::write(
                 active.join("runtime.json"),
@@ -1550,7 +1562,6 @@ mod tests {
             );
         }
         assert!(fixture.layout.guard_ordinary_pending().is_err());
-        assert!(fixture.layout.guard_stable_retirement().is_err());
         assert!(fixture.journal().is_file());
     }
 
@@ -2101,7 +2112,6 @@ mod tests {
         assert_ne!(stage.selection_seal, UNSEALED_CONTINUITY);
         assert_eq!(selected.catalog_receipt, original.catalog_receipt);
         assert!(fixture.layout.guard_ordinary_pending().is_err());
-        assert!(fixture.layout.guard_stable_retirement().is_err());
         assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
     }
 

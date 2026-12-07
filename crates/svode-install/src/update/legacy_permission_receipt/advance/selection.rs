@@ -5,8 +5,8 @@
 use super::*;
 use crate::legacy_permissions::LegacyAppConfigTargetObservation;
 use crate::legacy_transition::{
-    LegacyBootGeneration, LegacyConfigPresence, LegacySelection, UNSEALED_CONTINUITY,
-    UNSEALED_INTENT,
+    LegacyBootGeneration, LegacyCompletion, LegacyConfigPresence, LegacySelection,
+    UNSEALED_CONTINUITY, UNSEALED_INTENT,
 };
 use seal::{
     ReservedField, ReservedRecord, SealFile, SealFileIdentity, canonical_record, seal_digest,
@@ -90,6 +90,7 @@ impl Layout {
             activation_intent: UNSEALED_INTENT.to_owned(),
             selection_seal: UNSEALED_CONTINUITY.to_owned(),
         });
+        proposed.completion = Some(LegacyCompletion::reserved());
         let after = self.require_stored_source(
             locked,
             desktop,

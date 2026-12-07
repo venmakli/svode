@@ -23,6 +23,25 @@ pub struct RuntimeRecord {
     /// Older installations predate the stdio bridge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ssh_bridge: bool,
+    /// Immutable migration identity present only on receipt-bound
+    /// generations. Absence retains the ordinary historical record shape.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_lineage"
+    )]
+    pub legacy_lineage_sha256: Option<String>,
+}
+
+fn deserialize_present_lineage<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let lineage = String::deserialize(deserializer)?;
+    crate::legacy_transition::validate_digest(&lineage).map_err(serde::de::Error::custom)?;
+    if lineage == crate::legacy_transition::UNSEALED_CONTINUITY {
+        return Err(serde::de::Error::custom("Invalid legacy migration lineage"));
+    }
+    Ok(Some(lineage))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,10 +135,12 @@ pub fn can_deliver(report: &HostInspection) -> bool {
     match &report.installation {
         HostInstallation::Absent => true,
         HostInstallation::Installed { active, pending } => {
-            active.kind == RuntimeKind::Standalone
-                && !pending
-                    .as_ref()
-                    .is_some_and(|p| p.candidate.kind == RuntimeKind::Desktop)
+            active.legacy_lineage_sha256.is_none()
+                && active.kind == RuntimeKind::Standalone
+                && !pending.as_ref().is_some_and(|p| {
+                    p.candidate.kind == RuntimeKind::Desktop
+                        || p.candidate.legacy_lineage_sha256.is_some()
+                })
         }
         HostInstallation::Unknown { .. } => false,
     }
@@ -341,6 +362,9 @@ pub(crate) struct RuntimeEvidence {
 
 impl RuntimeEvidence {
     fn validate(self) -> Result<RuntimeRecord, InstallError> {
+        if self.record.legacy_lineage_sha256.is_some() {
+            return Err(legacy_transition_pending());
+        }
         semver::Version::parse(&self.record.version).map_err(|error| {
             InstallError::new(
                 "INVALID_RUNTIME",
@@ -380,6 +404,13 @@ pub(crate) fn update_in_progress() -> InstallError {
     )
 }
 
+pub(crate) fn is_runtime_id(id: &str) -> bool {
+    (id.starts_with("standalone-") || id.starts_with("desktop-"))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
 pub(crate) fn inspect_installation(
     source: &impl InspectionSource,
 ) -> Result<HostInstallation, InstallError> {
@@ -395,11 +426,7 @@ pub(crate) fn inspect_installation(
         return Err(update_in_progress());
     }
     fn runtime(source: &impl InspectionSource, id: &str) -> Result<RuntimeRecord, InstallError> {
-        if !(id.starts_with("standalone-") || id.starts_with("desktop-"))
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-        {
+        if !is_runtime_id(id) {
             return Err(InstallError::new(
                 "INVALID_RUNTIME",
                 "Unrecognized installation link",
@@ -446,6 +473,7 @@ mod consent_tests {
             version: "2.0.0".into(),
             binaries: None,
             ssh_bridge: bridge,
+            legacy_lineage_sha256: None,
         };
         report.installation = HostInstallation::Installed {
             active: record(RuntimeKind::Standalone, false),

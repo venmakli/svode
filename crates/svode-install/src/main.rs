@@ -241,6 +241,9 @@ mod unix {
     fn integration(layout: &Layout, verb: &str, changed: &str) -> String {
         let failed =
             |reason: String| format!("\nThe agent client connections were not updated: {reason}");
+        if let Err(error) = layout.guard_ordinary_pending() {
+            return failed(error.to_string());
+        }
         let runtime = layout
             .active()
             .filter(|runtime| runtime.runs("svode"))

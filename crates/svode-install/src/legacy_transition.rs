@@ -430,6 +430,33 @@ pub(crate) struct LegacySelection {
     pub selection_seal: String,
 }
 
+/// Future completion proof fields, reserved before the actual sealed B0.
+/// Their presence or a well-formed digest is never admission authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacyCompletion {
+    pub decision: String,
+    pub final_seal: String,
+    pub historical_authorization: String,
+}
+
+impl LegacyCompletion {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn reserved() -> Self {
+        Self {
+            decision: UNSEALED_CONTINUITY.to_owned(),
+            final_seal: UNSEALED_CONTINUITY.to_owned(),
+            historical_authorization: UNSEALED_CONTINUITY.to_owned(),
+        }
+    }
+
+    pub(crate) fn is_reserved(&self) -> bool {
+        self.decision == UNSEALED_CONTINUITY
+            && self.final_seal == UNSEALED_CONTINUITY
+            && self.historical_authorization == UNSEALED_CONTINUITY
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyTransition {
@@ -452,6 +479,12 @@ pub(crate) struct LegacyTransition {
         deserialize_with = "catalog_receipt::deserialize_present_receipt"
     )]
     pub catalog_receipt: Option<LegacyCatalogReceipt>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_seal"
+    )]
+    pub migration_lineage_sha256: Option<String>,
     // Missing preserves the older explicit prepared fixture format. Only
     // the actual stored receipt owner reserves this field in the B0 write.
     #[serde(
@@ -472,6 +505,12 @@ pub(crate) struct LegacyTransition {
         deserialize_with = "deserialize_present_selection"
     )]
     pub selection: Option<LegacySelection>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_completion"
+    )]
+    pub completion: Option<LegacyCompletion>,
 }
 
 impl LegacyTransition {
@@ -492,10 +531,33 @@ impl LegacyTransition {
             launcher_replacement: None,
             boot_baseline: None,
             catalog_receipt: None,
+            migration_lineage_sha256: None,
             continuity_seal: None,
             config_target: None,
             selection: None,
+            completion: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn bind_catalog_receipt(
+        &mut self,
+        receipt: Option<LegacyCatalogReceipt>,
+    ) -> Result<(), InstallError> {
+        if self.catalog_receipt.is_some()
+            || self.migration_lineage_sha256.is_some()
+            || self.candidate.is_some()
+        {
+            return Err(invalid());
+        }
+        self.migration_lineage_sha256 = receipt
+            .as_ref()
+            .map(|receipt| {
+                receipt.lineage_sha256(&self.binding, &self.layout, &self.expected_retired)
+            })
+            .transpose()?;
+        self.catalog_receipt = receipt;
+        self.validate()
     }
 
     pub(crate) fn validate(&self) -> Result<(), InstallError> {
@@ -506,6 +568,16 @@ impl LegacyTransition {
         self.expected_retired.validate()?;
         if let Some(receipt) = &self.catalog_receipt {
             receipt.validate(&self.binding, &self.layout, &self.expected_retired)?;
+        }
+        if let Some(lineage) = &self.migration_lineage_sha256 {
+            validate_digest(lineage)?;
+            let receipt = self.catalog_receipt.as_ref().ok_or_else(invalid)?;
+            if *lineage
+                != receipt.lineage_sha256(&self.binding, &self.layout, &self.expected_retired)?
+                || lineage == UNSEALED_CONTINUITY
+            {
+                return Err(invalid());
+            }
         }
         if let Some(candidate) = &self.candidate {
             candidate.validate()?;
@@ -584,6 +656,24 @@ impl LegacyTransition {
                 return Err(invalid());
             }
         }
+        if let Some(completion) = &self.completion {
+            validate_digest(&completion.decision)?;
+            validate_digest(&completion.final_seal)?;
+            validate_digest(&completion.historical_authorization)?;
+            let selection = self.selection.as_ref().ok_or_else(invalid)?;
+            if self.migration_lineage_sha256.is_none()
+                || !completion.is_reserved()
+                    && (self.boot_baseline.is_none()
+                        || selection.selection_seal == UNSEALED_CONTINUITY
+                        || selection.activation_intent == UNSEALED_INTENT)
+                || completion.final_seal != UNSEALED_CONTINUITY
+                    && completion.decision == UNSEALED_CONTINUITY
+                || completion.historical_authorization != UNSEALED_CONTINUITY
+                    && completion.final_seal == UNSEALED_CONTINUITY
+            {
+                return Err(invalid());
+            }
+        }
         Ok(())
     }
 
@@ -622,6 +712,12 @@ fn deserialize_present_seal<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_present_completion<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LegacyCompletion>, D::Error> {
+    LegacyCompletion::deserialize(deserializer).map(Some)
+}
+
 fn deserialize_present_selection<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<LegacySelection>, D::Error> {
@@ -650,7 +746,7 @@ pub(crate) fn continuity_seal_changed() -> InstallError {
     )
 }
 
-fn validate_digest(value: &str) -> Result<(), InstallError> {
+pub(crate) fn validate_digest(value: &str) -> Result<(), InstallError> {
     if value.len() != 64
         || !value
             .bytes()

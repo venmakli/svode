@@ -1,0 +1,349 @@
+//! Refusal-only classification of the one legacy installation journal.
+//! Completion/ordinary lineage evolution has no authority or writer here.
+
+use super::*;
+use crate::ObservedIdentity;
+use crate::candidate_tree::visit_directory_names;
+use crate::legacy_permissions::{observable_mode, require_same_open};
+use crate::legacy_transition::LegacyTransition;
+use std::os::unix::ffi::OsStrExt;
+
+pub(crate) const COMPLETED_RECEIPT: &str = ".legacy-completed.json";
+
+// The installation owns a small namespace and small runtime manifests,
+// never a recursive scan of the user's home or the installed package.
+const MAX_ROOT_ENTRIES: usize = 256;
+const MAX_RUNTIME_ENTRIES: usize = 128;
+const MAX_RUNTIME_RECORD_BYTES: usize = 64 * 1024;
+
+fn unverified() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
+        "Legacy installation completion or migration lineage is unavailable or unverified",
+    )
+}
+
+pub(super) enum JournalClassification {
+    PendingOrOrdinary(Option<PendingJournal>),
+    PreparedCompleted,
+}
+
+impl JournalClassification {
+    pub(super) fn pending(self) -> Result<Option<PendingJournal>, InstallError> {
+        match self {
+            Self::PendingOrOrdinary(pending) => Ok(pending),
+            // Even exact matching local metadata in the completed slot
+            // is not an initial final proof or historical authorization.
+            Self::PreparedCompleted => Err(unverified()),
+        }
+    }
+}
+
+impl Layout {
+    /// Classify only within the existing root descriptor. Ordinary callers
+    /// use this under the existing lock or as a bounded read-only launcher
+    /// guard; no new lock, cache, sync, repair or acquisition is involved.
+    pub(super) fn classify_installation_journal(
+        &self,
+        directory: &File,
+    ) -> Result<JournalClassification, InstallError> {
+        let root = self.root();
+        let before = owned_directory(root, directory)?;
+        let pending = self.read_journal_at(directory, JournalSlot::Pending)?;
+        let completed = self.read_journal_at(directory, JournalSlot::Completed)?;
+        let result = match (pending, completed) {
+            (Some(_), Some(_)) => return Err(unverified()),
+            (None, Some(PendingJournal::Legacy(record))) => {
+                self.require_prepared_completed_local(directory, &record.legacy_transition)?;
+                JournalClassification::PreparedCompleted
+            }
+            (None, Some(PendingJournal::Ordinary(_))) => return Err(unverified()),
+            (pending @ Some(PendingJournal::Legacy(_)), None) => {
+                // The exact pending owner must continue to re-observe its
+                // native source and topology before progressing. Ordinary
+                // readers always refuse this legacy envelope.
+                JournalClassification::PendingOrOrdinary(pending)
+            }
+            (ordinary, None) => {
+                // A lost journal must not open a fresh/ordinary path when
+                // any legacy artifact or lineaged generation still exists.
+                // Include unselected/orphan staged runtime records, not
+                // merely the currently selected pointer.
+                self.require_no_legacy_evidence(directory)?;
+                JournalClassification::PendingOrOrdinary(ordinary)
+            }
+        };
+        if owned_directory(root, directory)? != before {
+            return Err(unverified());
+        }
+        Ok(result)
+    }
+
+    fn require_no_legacy_evidence(&self, directory: &File) -> Result<(), InstallError> {
+        visit_directory_names(directory, MAX_ROOT_ENTRIES, |name| {
+            if name.to_bytes().starts_with(b".legacy-") {
+                return Err(unverified());
+            }
+            Ok(())
+        })
+        .map_err(|_| unverified())?;
+        for name in [c"current", c"standalone"] {
+            require_local_runtime_link(directory, name)?;
+        }
+        let Some(runtimes) = open_optional_directory(directory, c"runtimes")? else {
+            return Ok(());
+        };
+        let path = self.root().join(layout::RUNTIMES);
+        let before = owned_directory(&path, &runtimes)?;
+        visit_directory_names(&runtimes, MAX_RUNTIME_ENTRIES, |name| {
+            let observed = read_runtime_metadata_at(&path, &runtimes, name)?;
+            if observed.is_some_and(|runtime| runtime.record.legacy_lineage_sha256.is_some()) {
+                return Err(unverified());
+            }
+            Ok(())
+        })
+        .map_err(|error| {
+            if error.code == "INVALID_RUNTIME" {
+                error
+            } else {
+                unverified()
+            }
+        })?;
+        if owned_directory(&path, &runtimes)? != before {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+
+    fn require_prepared_completed_local(
+        &self,
+        directory: &File,
+        transition: &LegacyTransition,
+    ) -> Result<(), InstallError> {
+        // Structural validity is validated by the journal reader. Even
+        // a fully filled shape cannot establish the future final proof.
+        let lineage = transition
+            .migration_lineage_sha256
+            .as_ref()
+            .ok_or_else(unverified)?;
+        let candidate = transition.candidate.as_ref().ok_or_else(unverified)?;
+        if transition.completion.is_none()
+            || transition.boot_baseline.is_none()
+            || transition.selection.as_ref().is_none_or(|selection| {
+                selection.activation_intent == crate::legacy_transition::UNSEALED_INTENT
+                    || selection.selection_seal == UNSEALED_CONTINUITY
+            })
+            || transition.progress != LegacyTransitionProgress::RetiredTopology
+        {
+            return Err(unverified());
+        }
+        let root = self.root();
+        let parent_path = root.parent().ok_or_else(unverified)?;
+        // A read-only physical parent descriptor; never acquire a second
+        // installation lock, including on the launcher's fast path.
+        let parent = open(parent_path)?;
+        if self.legacy_layout_identity(&parent, directory)? != transition.layout {
+            return Err(unverified());
+        }
+        crate::require_plain_unix_descriptor_permissions(parent_path, &parent)?;
+        crate::require_plain_unix_descriptor_permissions(root, directory)?;
+        let mut expected = std::collections::HashSet::from([
+            b"bin".as_slice(),
+            layout::RUNTIMES.as_bytes(),
+            layout::CURRENT.as_bytes(),
+            COMPLETED_RECEIPT.as_bytes(),
+            b".legacy-retired".as_slice(),
+        ]);
+        visit_directory_names(directory, expected.len(), |name| {
+            if !expected.remove(name.to_bytes()) {
+                return Err(unverified());
+            }
+            Ok(())
+        })
+        .map_err(|_| unverified())?;
+        if !expected.is_empty() {
+            return Err(unverified());
+        }
+        for leaf in [c"bin", c".legacy-retired"] {
+            let opened = open_optional_directory(directory, leaf)?.ok_or_else(unverified)?;
+            let path = root.join(std::ffi::OsStr::from_bytes(leaf.to_bytes()));
+            owned_directory(&path, &opened)?;
+            crate::require_plain_unix_descriptor_permissions(&path, &opened)?;
+        }
+        let expected_target = Path::new(layout::RUNTIMES).join(&candidate.id);
+        require_exact_link(directory, c"current", &expected_target)?;
+        let runtimes = open_optional_directory(directory, c"runtimes")?.ok_or_else(unverified)?;
+        let path = root.join(layout::RUNTIMES);
+        let before = owned_directory(&path, &runtimes)?;
+        crate::require_plain_unix_descriptor_permissions(&path, &runtimes)?;
+        let name = CString::new(candidate.id.as_str()).map_err(|_| unverified())?;
+        let mut seen = false;
+        visit_directory_names(&runtimes, 1, |observed| {
+            if observed != name.as_c_str() {
+                return Err(unverified());
+            }
+            seen = true;
+            Ok(())
+        })
+        .map_err(|_| unverified())?;
+        if !seen {
+            return Err(unverified());
+        }
+        let actual = read_runtime_metadata_at(&path, &runtimes, &name)?.ok_or_else(unverified)?;
+        let record = RuntimeRecord {
+            kind: RuntimeKind::Desktop,
+            version: candidate.version.clone(),
+            binaries: Some(candidate.binaries.clone()),
+            ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+            legacy_lineage_sha256: Some(lineage.clone()),
+        };
+        if actual.record != record
+            || actual.image_sha256.as_deref()
+                != Some(transition.binding.candidate_content_sha256.as_str())
+            || owned_directory(&path, &runtimes)? != before
+        {
+            return Err(unverified());
+        }
+        require_exact_link(directory, c"current", &expected_target)?;
+        Ok(())
+    }
+}
+
+fn owned_directory(path: &Path, directory: &File) -> Result<ObservedIdentity, InstallError> {
+    let metadata = require_same_open(path, directory)?;
+    // SAFETY: geteuid takes no arguments.
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(unverified());
+    }
+    // Ordinary existing installations may have the supported historical
+    // group-write mode. This refusal classifier never repairs permissions.
+    Ok(ObservedIdentity::from(&metadata))
+}
+
+fn open_optional_directory(parent: &File, name: &CStr) -> Result<Option<File>, InstallError> {
+    match open_at(
+        parent,
+        name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(unverified()),
+    }
+}
+
+fn read_runtime_metadata_at(
+    runtimes_path: &Path,
+    runtimes: &File,
+    name: &CStr,
+) -> Result<Option<Runtime>, InstallError> {
+    let path = runtimes_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    let directory = open_optional_directory(runtimes, name)?.ok_or_else(unverified)?;
+    let before_directory = owned_directory(&path, &directory)?;
+    let record_path = path.join(layout::RECORD);
+    let mut file = match open_at(
+        &directory,
+        c"runtime.json",
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(file) => file,
+        // An incomplete ordinary staging directory need not contain a
+        // record yet. Existing ordinary recovery/cleanup remains valid.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if owned_directory(&path, &directory)? != before_directory {
+                return Err(unverified());
+            }
+            return Ok(None);
+        }
+        Err(_) => return Err(unverified()),
+    };
+    let before = require_same_open(&record_path, &file)?;
+    if !before.is_file() || before.nlink() != 1 || before.len() > MAX_RUNTIME_RECORD_BYTES as u64 {
+        return Err(unverified());
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_RUNTIME_RECORD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unverified())?;
+    if bytes.len() > MAX_RUNTIME_RECORD_BYTES {
+        return Err(unverified());
+    }
+    let runtime = layout::decode_runtime_record(path.clone(), &bytes)?;
+    if runtime.record.legacy_lineage_sha256.is_some() {
+        // The actual lineaged immutable record was created privately and
+        // canonically. A substituted/rewritten record cannot carry proof.
+        let image = runtime.image_sha256.as_deref().ok_or_else(unverified)?;
+        if !observable_mode(&before)
+            || before.mode() & 0o7777 != 0o600
+            || before.dev() != before_directory.device
+            || layout::runtime_record_bytes(&runtime.record, Some(image))? != bytes
+        {
+            return Err(unverified());
+        }
+        crate::legacy_transition::validate_digest(image)?;
+        crate::require_plain_unix_descriptor_permissions(&record_path, &file)?;
+        crate::require_plain_unix_descriptor_permissions(&path, &directory)?;
+    }
+    if ObservedIdentity::from(&require_same_open(&record_path, &file)?)
+        != ObservedIdentity::from(&before)
+        || owned_directory(&path, &directory)? != before_directory
+    {
+        return Err(unverified());
+    }
+    Ok(Some(runtime))
+}
+
+/// The ordinary selectors written by Layout are a single relative runtime
+/// leaf. Do not follow an arbitrary external path in order to decide that
+/// its lineage is absent. A missing or broken local ordinary link retains
+/// the existing recovery/fallback policy.
+fn require_local_runtime_link(root: &File, name: &CStr) -> Result<(), InstallError> {
+    let mut bytes = [0u8; 512];
+    // SAFETY: valid directory, constant leaf and bounded output buffer.
+    let count = unsafe {
+        libc::readlinkat(
+            root.as_raw_fd(),
+            name.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if count < 0 {
+        return if std::io::Error::last_os_error().kind() == ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(unverified())
+        };
+    }
+    if count as usize >= bytes.len() {
+        return Err(unverified());
+    }
+    let target = std::str::from_utf8(&bytes[..count as usize]).map_err(|_| unverified())?;
+    let id = target.strip_prefix("runtimes/").ok_or_else(unverified)?;
+    if !crate::host_inspection::is_runtime_id(id) {
+        return Err(unverified());
+    }
+    Ok(())
+}
+
+fn require_exact_link(root: &File, name: &CStr, expected: &Path) -> Result<(), InstallError> {
+    let target = expected.as_os_str().as_encoded_bytes();
+    let mut bytes = vec![0u8; target.len() + 1];
+    // SAFETY: held directory and NUL-terminated leaf, valid output buffer;
+    // readlinkat never traverses the symlink and does not append a NUL.
+    let count = unsafe {
+        libc::readlinkat(
+            root.as_raw_fd(),
+            name.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if count < 0 || count as usize != target.len() || &bytes[..target.len()] != target {
+        return Err(unverified());
+    }
+    Ok(())
+}

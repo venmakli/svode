@@ -63,7 +63,6 @@ fn assert_pending(
 ) {
     assert_eq!(pending_snapshot(fixture), *snapshot);
     assert!(fixture.layout.guard_ordinary_pending().is_err());
-    assert!(fixture.layout.guard_stable_retirement().is_err());
     assert!(!fixture.layout.root().join("current").exists());
 }
 

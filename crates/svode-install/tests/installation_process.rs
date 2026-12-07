@@ -3864,6 +3864,7 @@ fn verify_actual_released_catalog(old_launcher: &Path, old_payload: &Path) {
         version: "0.0.11".into(),
         binaries: Some(bin.clone()),
         ssh_bridge: false,
+        legacy_lineage_sha256: None,
     };
     fs::write(
         active.join("runtime.json"),
@@ -4330,4 +4331,46 @@ fn legacy_app_config_refuses_ambiguous_acl_without_chmod() {
     assert_eq!(app_config_mode(&config), mode);
     assert_eq!(fixture.journal(), pending);
     fixture.assert_retired_unpublished();
+}
+
+#[test]
+fn legacy_completion_classifier_preserves_ordinary_pending_and_incomplete_stage_recovery() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    assert!(layout.guard_ordinary_pending().is_ok());
+    install_standalone(&layout, &machine.archive("A"), "1.0.0").unwrap();
+    let a = layout.active().unwrap();
+    let bytes = fs::read(a.dir.join("runtime.json")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("legacyLineageSha256"));
+    let orphan = layout
+        .root()
+        .join("runtimes/.staging-ordinary-interruption");
+    fs::create_dir(&orphan).unwrap();
+    assert!(layout.guard_ordinary_pending().is_ok());
+    let executable = a.server_binary().canonicalize().unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("ordinary serving lease");
+    };
+    assert!(matches!(
+        install_standalone(&layout, &machine.archive("B"), "1.0.1").unwrap(),
+        StandaloneInstall::Pending { .. }
+    ));
+    assert!(layout.guard_ordinary_pending().is_ok());
+    assert!(!orphan.exists()); // ordinary GC still works
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
+    drop(transaction);
+    drop(handoff);
+    assert_eq!(
+        layout
+            .cancel_restart(&id, "ordinary startup loss")
+            .unwrap()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        executable
+    );
+    assert_eq!(layout.active().unwrap().dir, a.dir);
+    assert_eq!(fs::read(a.dir.join("runtime.json")).unwrap(), bytes);
+    assert!(layout.guard_ordinary_pending().is_ok());
 }

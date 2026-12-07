@@ -984,6 +984,7 @@ fn inspect_runtime(
     }
     let runtime = layout.read_runtime_record(dir.clone())?;
     if runtime.image_sha256.is_some()
+        || runtime.record.legacy_lineage_sha256.is_some()
         || runtime.record.ssh_bridge
         || runtime.record.version != "0.0.11"
         || runtime.record.binaries.as_deref() != binaries

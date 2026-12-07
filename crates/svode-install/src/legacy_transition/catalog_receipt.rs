@@ -214,6 +214,23 @@ impl LegacyCatalogReceipt {
         Ok(format!("{:x}", hash.finalize()))
     }
 
+    /// Stable migration identity independent of candidate generation IDs,
+    /// progress, boot and all future selection/completion fields. Preserve
+    /// the exact original catalog bytes and its native intent in the hash.
+    pub(super) fn lineage_sha256(
+        &self,
+        binding: &LegacyTransitionBinding,
+        layout: &LegacyLayoutIdentity,
+        inventory: &LegacyRetiredInventory,
+    ) -> Result<String, InstallError> {
+        let bytes = serde_json::to_vec(&(self, binding, layout, inventory))
+            .map_err(|_| receipt_changed())?;
+        let mut hash = Sha256::new();
+        fingerprint_field(&mut hash, b"app.svode.legacy.migration-lineage.v1");
+        fingerprint_field(&mut hash, &bytes);
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
     pub(crate) fn validate(
         &self,
         binding: &LegacyTransitionBinding,

@@ -89,6 +89,7 @@ fn desktop_ownership(
         version: desktop.version.to_string(),
         binaries: Some(desktop.binaries.to_path_buf()),
         ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+        legacy_lineage_sha256: None,
     };
     if let Some(active) = &previous
         && active.record == record
@@ -239,6 +240,7 @@ fn install_archive(
         version: version.to_string(),
         binaries: None,
         ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+        legacy_lineage_sha256: None,
     };
     let create = || {
         layout.create_runtime(&record, None, RuntimeDirectoryMode::Ordinary, |dir| {
@@ -375,7 +377,7 @@ impl Unavailable {
 /// gone, the installed standalone runtime becomes active on the way.
 pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailable> {
     layout
-        .guard_stable_retirement()
+        .guard_ordinary_pending()
         .map_err(|error| Unavailable::from_error(&error))?;
     let can_launch = |runtime: &Runtime| -> Result<bool, Unavailable> {
         if runtime.image_sha256.is_some() && !layout::is_owned_executable(&runtime.binary(name)) {
@@ -403,7 +405,7 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
             .installation_lock()
             .map_err(|error| Unavailable::from_error(&error))?;
         layout
-            .guard_stable_retirement()
+            .guard_ordinary_pending()
             .map_err(|error| Unavailable::from_error(&error))?;
         if let Some(runtime) = layout.active()
             && can_launch(&runtime)?

@@ -540,15 +540,32 @@ fn errno_address() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 
-/// Read names from the held directory itself, not from a mutable absolute
-/// path or shared parent. The set is bounded by the validated catalog;
-/// first unknown name, duplicate or native enumeration error refuses.
+/// Exact set defined by the validated catalog.
 fn require_exact_children(file: &File, children: &[&CatalogEntry]) -> Result<(), InstallError> {
     let mut expected = HashSet::new();
     for child in children {
         let leaf = Path::new(&child.path).file_name().ok_or_else(unverified)?;
         expected.insert(leaf.as_encoded_bytes());
     }
+    visit_directory_names(file, expected.len(), |name| {
+        if !expected.remove(name.to_bytes()) {
+            return Err(unverified());
+        }
+        Ok(())
+    })?;
+    if !expected.is_empty() {
+        return Err(unverified());
+    }
+    Ok(())
+}
+
+/// Bounded native enumeration of the held directory itself, not from a
+/// mutable absolute path. Used by exact catalog and installation guards.
+pub(crate) fn visit_directory_names(
+    file: &File,
+    maximum: usize,
+    mut visit: impl FnMut(&CStr) -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
     // Open "." relative to the held descriptor rather than dup: fdopendir
     // has its own offset, so the readback pass can enumerate again.
     let names = crate::update::open_at(
@@ -565,6 +582,7 @@ fn require_exact_children(file: &File, children: &[&CatalogEntry]) -> Result<(),
     }
     std::mem::forget(names);
     let stream = DirectoryStream(stream);
+    let mut count = 0usize;
     loop {
         let errno = errno_address();
         // SAFETY: readdir reports errors via errno, returns a valid entry
@@ -581,13 +599,15 @@ fn require_exact_children(file: &File, children: &[&CatalogEntry]) -> Result<(),
         }
         // SAFETY: POSIX dirent name is NUL-terminated and valid until
         // the next readdir on this stream.
-        let name = unsafe { CStr::from_ptr((*next).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." && !expected.remove(name) {
+        let name = unsafe { CStr::from_ptr((*next).d_name.as_ptr()) };
+        if name == c"." || name == c".." {
+            continue;
+        }
+        if count == maximum {
             return Err(unverified());
         }
-    }
-    if !expected.is_empty() {
-        return Err(unverified());
+        count += 1;
+        visit(name)?;
     }
     Ok(())
 }

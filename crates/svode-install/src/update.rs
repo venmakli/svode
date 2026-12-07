@@ -43,6 +43,22 @@ pub use legacy_permission_receipt::{
 };
 
 pub(crate) const PENDING: &str = "pending-install.json";
+mod legacy_completion;
+
+#[derive(Clone, Copy)]
+enum JournalSlot {
+    Pending,
+    Completed,
+}
+
+impl JournalSlot {
+    fn leaf(self) -> &'static str {
+        match self {
+            Self::Pending => PENDING,
+            Self::Completed => legacy_completion::COMPLETED_RECEIPT,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -302,6 +318,10 @@ impl Layout {
         has_work: impl FnOnce() -> bool,
     ) -> Result<Option<String>, InstallError> {
         if !self.root().join(PENDING).exists() {
+            // Retain the ordinary no-pending fast path and existing
+            // nonblocking lock behavior, but missing legacy evidence is
+            // not a clean idle installation.
+            self.guard_ordinary_pending()?;
             return Ok(None);
         }
         let Some(_transaction) = self.try_installation_lock()? else {
@@ -654,7 +674,7 @@ impl Layout {
                 let receipt = receive(&identity)?;
                 let mut transition =
                     LegacyTransition::new(binding.clone(), identity, expected_retired.clone());
-                transition.catalog_receipt = receipt;
+                transition.bind_catalog_receipt(receipt)?;
                 transition
             }
             Some(PendingJournal::Ordinary(_)) => return Err(update_in_progress()),
@@ -751,6 +771,7 @@ impl Layout {
             version: desktop.version.to_owned(),
             binaries: Some(desktop.binaries.to_owned()),
             ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+            legacy_lineage_sha256: transition.migration_lineage_sha256.clone(),
         };
 
         if self.legacy_layout_identity(transaction, idle)? != *identity {
@@ -1299,6 +1320,7 @@ impl Layout {
             version: candidate.version.clone(),
             binaries: Some(candidate.binaries.clone()),
             ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+            legacy_lineage_sha256: transition.migration_lineage_sha256.clone(),
         };
         let dir = self.runtime_dir(&candidate.id);
         if sync {
@@ -1314,19 +1336,6 @@ impl Layout {
         )?;
         if desktop.immutable_image_sha256()? != transition.binding.candidate_content_sha256 {
             return Err(legacy_candidate_changed());
-        }
-        Ok(())
-    }
-
-    /// Do not let newly prepared launchers use partial stable retirement
-    /// paths. Released legacy launchers do not honor this guard, so the
-    /// actual old namespace must still be retired independently.
-    pub(crate) fn guard_stable_retirement(&self) -> Result<(), InstallError> {
-        let Some(PendingJournal::Legacy(record)) = self.read_pending_journal()? else {
-            return Ok(());
-        };
-        if record.legacy_transition.stable_retirement.is_some() {
-            return Err(crate::host_inspection::legacy_transition_pending());
         }
         Ok(())
     }
@@ -1518,6 +1527,11 @@ impl Layout {
         // Only the narrower descriptor-bound seal completion may write it.
         if let Some(PendingJournal::Legacy(record)) = self.read_pending_journal_at(idle)? {
             let previous = record.legacy_transition;
+            if previous.catalog_receipt != transition.catalog_receipt
+                || previous.migration_lineage_sha256 != transition.migration_lineage_sha256
+            {
+                return Err(receipt_changed());
+            }
             if previous.continuity_seal.is_some() {
                 return Err(continuity_seal_changed());
             }
@@ -1566,9 +1580,11 @@ impl Layout {
             .transpose()
     }
 
-    /// Ordinary writers cannot replace or remove legacy transition progress.
-    /// Check before callbacks as well as before any durable mutation.
-    pub(crate) fn guard_ordinary_pending(&self) -> Result<(), InstallError> {
+    /// Refusal-only local installation classification. Ordinary writers
+    /// and launchers cannot bypass legacy pending, completed or orphaned
+    /// lineage evidence. No successful classification is serving proof;
+    /// use the existing installation owner and serving admission for that.
+    pub fn guard_ordinary_pending(&self) -> Result<(), InstallError> {
         self.read_pending()?;
         Ok(())
     }
@@ -1581,7 +1597,12 @@ impl Layout {
     }
 
     fn open_journal_directory(&self) -> Result<Option<File>, InstallError> {
-        match File::open(self.root()) {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.root())
+        {
             Ok(directory) => Ok(Some(directory)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(InstallError::io(self.root(), error)),
@@ -1592,8 +1613,18 @@ impl Layout {
         &self,
         directory: &File,
     ) -> Result<Option<PendingJournal>, InstallError> {
-        let path = self.root().join(PENDING);
-        let name = CString::new(PENDING).expect("constant");
+        self.classify_installation_journal(directory)?.pending()
+    }
+
+    // The existing bounded native journal reader also reads the one
+    // reserved completed slot. It does not open a writable descriptor.
+    fn read_journal_at(
+        &self,
+        directory: &File,
+        slot: JournalSlot,
+    ) -> Result<Option<PendingJournal>, InstallError> {
+        let path = self.root().join(slot.leaf());
+        let name = CString::new(slot.leaf()).expect("constant");
         let mut file = match open_at(
             directory,
             &name,
@@ -1619,6 +1650,27 @@ impl Layout {
             .read_to_end(&mut bytes)
             .map_err(|error| InstallError::io(&path, error))?;
         let journal = PendingJournal::decode(&bytes)?;
+        if matches!(slot, JournalSlot::Completed) {
+            if !matches!(&journal, PendingJournal::Legacy(_))
+                || !crate::legacy_permissions::observable_mode(&before)
+                || before.mode() & 0o7777 != 0o600
+                || before.dev()
+                    != directory
+                        .metadata()
+                        .map_err(|e| InstallError::io(self.root(), e))?
+                        .dev()
+                || serde_json::to_vec(&journal).map_err(|_| invalid_pending())? != bytes
+            {
+                return Err(invalid_pending());
+            }
+            crate::require_plain_unix_descriptor_permissions(&path, &file)?;
+            if crate::ObservedIdentity::from(&crate::legacy_permissions::require_same_open(
+                &path, &file,
+            )?) != crate::ObservedIdentity::from(&before)
+            {
+                return Err(invalid_pending());
+            }
+        }
         if let PendingJournal::Legacy(_) = &journal {
             // SAFETY: geteuid takes no arguments and cannot fail.
             let user = unsafe { libc::geteuid() };
@@ -1846,11 +1898,17 @@ impl InspectionSource for Layout {
             }
             Err(error) => return Err(InstallError::io(self.root(), error)),
         };
-        Ok(entries
+        let empty = entries
             .next()
             .transpose()
             .map_err(|error| InstallError::io(self.root(), error))?
-            .is_none())
+            .is_none();
+        if empty {
+            // Empty through a substituted/symlinked root isn't a clean
+            // installation. The ordinary nonempty path classifies pending.
+            self.guard_ordinary_pending()?;
+        }
+        Ok(empty)
     }
 
     fn check_not_project(&self) -> Result<(), InstallError> {
