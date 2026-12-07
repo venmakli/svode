@@ -235,3 +235,39 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" target/universal-apple-darwin/release/bundle/dmg/*.dmg --clobber
+
+      # The complete installed-source catalog is independently downloadable
+      # from the official release, not a self-asserted resource in the app.
+      # Record the final archive after native packaging (after code signing
+      # for the DMG), and bind the catalog to the actual uploaded asset.
+      - name: Prepare exact native package catalog
+        if: matrix.platform == 'macos-latest' || matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create_release.outputs.id }}
+          BUILD_COMMIT: ${{ steps.build_meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$RUNNER_OS" = macOS ]; then
+            target=macos-universal
+            package="target/universal-apple-darwin/release/bundle/dmg/Svode_${version}_universal.dmg"
+          else
+            target=linux-amd64
+            package="target/release/bundle/deb/Svode_${version}_amd64.deb"
+          fi
+          test -f "$package"
+          catalog="$RUNNER_TEMP/svode-$version-$target-installed-catalog-v1.json"
+          node scripts/desktop-release-catalog.mjs record "$target" "$version" "$BUILD_COMMIT" "$package" > "$catalog"
+          # Refuse a stale or mismatched release asset. GitHub may take a
+          # short time to expose the digest after the package upload.
+          expected="$(node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1])); console.log("sha256:" + c.artifact.sha256)' "$catalog")"
+          found=""
+          for attempt in 1 2 3 4 5; do
+            found="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate --slurp | jq -r --arg name "$(basename "$package")" '[.[][] | select(.name == $name and .state == "uploaded")] | if length == 1 then .[0].digest // "" else "" end')"
+            [ "$found" = "$expected" ] && break
+            sleep 2
+          done
+          test "$found" = "$expected"
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$catalog" --clobber
