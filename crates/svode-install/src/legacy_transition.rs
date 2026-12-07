@@ -1,5 +1,6 @@
 //! Prepared progress for the first legacy transition, in the existing pending
-//! installation journal. This is deliberately not a boot or drain receipt.
+//! installation journal. Neither topology nor a boot baseline establishes
+//! cessation or grants permission to serve.
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +49,64 @@ impl LegacyRetiredInventory {
         validate_digest(&self.topology_sha256)?;
         validate_digest(&self.rollback_sha256)
     }
+}
+
+/// The native boot identity source, not a clock or a client-supplied ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyBootPlatform {
+    Macos,
+    Linux,
+}
+
+/// Local generation observed by a trusted installing owner. It must hash
+/// the canonical native boot identity, not wall-clock time or uptime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyBootGeneration {
+    pub platform: LegacyBootPlatform,
+    pub generation_sha256: String,
+}
+
+impl LegacyBootGeneration {
+    fn validate(&self) -> Result<(), InstallError> {
+        validate_digest(&self.generation_sha256)?;
+        if self.generation_sha256.bytes().all(|byte| byte == b'0') {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn validate_local(&self) -> Result<(), InstallError> {
+        self.validate()?;
+        let native = match self.platform {
+            LegacyBootPlatform::Macos => cfg!(target_os = "macos"),
+            LegacyBootPlatform::Linux => cfg!(target_os = "linux"),
+        };
+        if !native {
+            return Err(boot_observation_changed());
+        }
+        Ok(())
+    }
+}
+
+/// Fresh, full installed-source and retired-inventory observation from the
+/// trusted in-process native owner, which must refuse any known live work.
+/// Not a deserializable client request or evidence copied from the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyBootObservation {
+    pub binding: LegacyTransitionBinding,
+    pub retired_inventory: LegacyRetiredInventory,
+    pub generation: LegacyBootGeneration,
+}
+
+/// A boot boundary observation only. Neither result permits publication,
+/// startup, permission repair, rollback or settlement of old work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyBootBoundary {
+    AwaitingRestart,
+    ChangedGeneration,
 }
 
 /// Recorded progress only; even RetiredTopology must be reconciled with a
@@ -221,7 +280,7 @@ impl LauncherReplacement {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyTransition {
     version: u32,
@@ -235,6 +294,8 @@ pub(crate) struct LegacyTransition {
     pub stable_retirement: Option<StableRetirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_replacement: Option<LauncherReplacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_baseline: Option<LegacyBootGeneration>,
 }
 
 impl LegacyTransition {
@@ -253,6 +314,7 @@ impl LegacyTransition {
             candidate: None,
             stable_retirement: None,
             launcher_replacement: None,
+            boot_baseline: None,
         }
     }
 
@@ -274,6 +336,16 @@ impl LegacyTransition {
         if let Some(replacement) = &self.launcher_replacement {
             replacement.validate()?;
             if self.stable_retirement.is_none() {
+                return Err(invalid());
+            }
+        }
+        if let Some(baseline) = &self.boot_baseline {
+            baseline.validate()?;
+            if self.progress != LegacyTransitionProgress::RetiredTopology
+                || self.candidate.is_none()
+                || self.stable_retirement.is_none()
+                || self.launcher_replacement.is_none()
+            {
                 return Err(invalid());
             }
         }
@@ -323,5 +395,13 @@ fn invalid() -> InstallError {
     InstallError::new(
         "INSTALL_UPDATE_INVALID",
         "The legacy transition journal is incomplete or unrecognized",
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn boot_observation_changed() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_BOOT_OBSERVATION_CHANGED",
+        "The verified legacy boot observation is unavailable or changed during observation",
     )
 }

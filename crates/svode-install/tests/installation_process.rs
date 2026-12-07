@@ -13,10 +13,10 @@ use std::process::{Child, Command, Output, Stdio};
 use serde_json::Value;
 use svode_install::host_inspection::{HostInspection, HostInstallation};
 use svode_install::{
-    DesktopRuntime, Layout, LegacyRetiredInventory, LegacyTransitionBinding,
-    LegacyTransitionProgress, Ownership, RuntimeKind, SERVER_BINARY, ServingBundle,
-    StandaloneInstall, install_delivered, install_standalone, take_desktop_ownership,
-    uninstall_standalone,
+    DesktopRuntime, Layout, LegacyBootBoundary, LegacyBootGeneration, LegacyBootObservation,
+    LegacyBootPlatform, LegacyRetiredInventory, LegacyTransitionBinding, LegacyTransitionProgress,
+    Ownership, RuntimeKind, SERVER_BINARY, ServingBundle, StandaloneInstall, install_delivered,
+    install_standalone, take_desktop_ownership, uninstall_standalone,
 };
 use tempfile::TempDir;
 
@@ -2583,6 +2583,394 @@ impl StableRetirementFixture {
             "retired_topology"
         );
     }
+}
+
+fn local_boot_platform() -> LegacyBootPlatform {
+    if cfg!(target_os = "macos") {
+        LegacyBootPlatform::Macos
+    } else {
+        LegacyBootPlatform::Linux
+    }
+}
+
+fn boot_observation(fixture: &StableRetirementFixture, generation: &str) -> LegacyBootObservation {
+    LegacyBootObservation {
+        binding: fixture.binding.clone(),
+        retired_inventory: fixture.inventory.clone(),
+        generation: LegacyBootGeneration {
+            platform: local_boot_platform(),
+            generation_sha256: generation.repeat(64),
+        },
+    }
+}
+
+#[test]
+fn legacy_boot_boundary_reopens_immutable_b0_and_never_grants_admission() {
+    const CHILD_ROOT: &str = "SVODE_TEST_LEGACY_BOOT_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let home = root.parent().unwrap();
+        assert_eq!(root.file_name().unwrap(), ".svode");
+        assert_eq!(home.file_name().unwrap(), "home");
+        assert!(home.parent().unwrap().starts_with(std::env::temp_dir()));
+        assert_eq!(
+            fs::read(home.join("boot-test-marker")).unwrap(),
+            b"isolated boot observation fixture"
+        );
+        // Synthetic trusted observation independent of the saved journal.
+        let report = LegacyBootObservation {
+            binding: LegacyTransitionBinding {
+                legacy_source_sha256: "a".repeat(64),
+                candidate_content_sha256: std::env::var("SVODE_TEST_BOOT_CANDIDATE").unwrap(),
+                host_identity_sha256: "b".repeat(64),
+                account_identity_sha256: "c".repeat(64),
+            },
+            retired_inventory: LegacyRetiredInventory {
+                topology_sha256: std::env::var("SVODE_TEST_BOOT_TOPOLOGY").unwrap(),
+                rollback_sha256: std::env::var("SVODE_TEST_BOOT_ROLLBACK").unwrap(),
+            },
+            generation: LegacyBootGeneration {
+                platform: local_boot_platform(),
+                generation_sha256: "d".repeat(64),
+            },
+        };
+        let layout = Layout::at(root);
+        let mut observations = 0;
+        layout
+            .observe_legacy_boot_boundary(|| {
+                observations += 1;
+                if observations == 3 {
+                    // The post-write revalidation is about to start. Exit
+                    // after the native durable write and first readback.
+                    std::process::exit(73);
+                }
+                Ok(report.clone())
+            })
+            .unwrap();
+        panic!("failed to reach the committed B0 interruption boundary");
+    }
+    let fixture = StableRetirementFixture::new(true);
+    fixture.retire(|| Ok(())).unwrap();
+    assert!(
+        fixture.journal()["legacy_transition"]
+            .get("boot_baseline")
+            .is_none()
+    );
+    fs::write(
+        fixture.machine.home.join("boot-test-marker"),
+        b"isolated boot observation fixture",
+    )
+    .unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "legacy_boot_boundary_reopens_immutable_b0_and_never_grants_admission",
+        ])
+        .env(CHILD_ROOT, fixture.layout.root())
+        .env(
+            "SVODE_TEST_BOOT_CANDIDATE",
+            &fixture.binding.candidate_content_sha256,
+        )
+        .env(
+            "SVODE_TEST_BOOT_TOPOLOGY",
+            &fixture.inventory.topology_sha256,
+        )
+        .env(
+            "SVODE_TEST_BOOT_ROLLBACK",
+            &fixture.inventory.rollback_sha256,
+        )
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let b0 = boot_observation(&fixture, "d");
+    assert_eq!(
+        fixture.journal()["legacy_transition"]["boot_baseline"],
+        serde_json::to_value(&b0.generation).unwrap()
+    );
+    let path = fixture.layout.root().join("pending-install.json");
+    let expected = (fs::read(&path).unwrap(), fs::metadata(&path).unwrap().ino());
+    let reopened = fixture.machine.layout();
+    for (report, result) in [
+        (&b0, LegacyBootBoundary::AwaitingRestart),
+        (
+            &boot_observation(&fixture, "e"),
+            LegacyBootBoundary::ChangedGeneration,
+        ),
+        (&b0, LegacyBootBoundary::AwaitingRestart),
+    ] {
+        assert_eq!(
+            reopened
+                .observe_legacy_boot_boundary(|| Ok(report.clone()))
+                .unwrap(),
+            result
+        );
+        assert_eq!(
+            (fs::read(&path).unwrap(), fs::metadata(&path).unwrap().ino()),
+            expected
+        );
+    }
+    fixture.assert_retired_unpublished();
+    fixture.assert_launchers_pending();
+}
+
+#[test]
+fn legacy_boot_boundary_refuses_partial_generic_and_malformed_receipts() {
+    let fixture = StableRetirementFixture::new(false);
+    for _ in 0..2 {
+        let before = fixture.journal();
+        assert!(
+            fixture
+                .layout
+                .observe_legacy_boot_boundary(|| {
+                    panic!("recorded progress alone must not permit boot observation")
+                })
+                .is_err()
+        );
+        assert_eq!(fixture.journal(), before);
+        // A generic receipt is intentionally not the physical retirement
+        // operation. Even an exact candidate cannot supply that proof.
+        fixture
+            .layout
+            .record_legacy_retired_topology(&fixture.binding, &fixture.inventory)
+            .unwrap();
+    }
+
+    let retired = StableRetirementFixture::new(false);
+    retired.retire(|| Ok(())).unwrap();
+    let path = retired.layout.root().join("pending-install.json");
+    let original = retired.journal();
+    let mut malformed = original.clone();
+    malformed["legacy_transition"]["boot_baseline"] =
+        serde_json::to_value(&boot_observation(&retired, "0").generation).unwrap();
+    fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+    assert!(
+        retired
+            .layout
+            .observe_legacy_boot_boundary(|| { panic!("malformed persisted boot evidence") })
+            .is_err()
+    );
+    assert_eq!(retired.journal(), malformed);
+    assert!(retired.layout.apply_idle_update().is_err());
+    let mut impossible = original;
+    impossible["legacy_transition"]["boot_baseline"] =
+        serde_json::to_value(&boot_observation(&retired, "d").generation).unwrap();
+    impossible["legacy_transition"]["progress"] = serde_json::json!("retiring");
+    fs::write(&path, serde_json::to_vec(&impossible).unwrap()).unwrap();
+    assert!(
+        retired
+            .layout
+            .observe_legacy_boot_boundary(|| { panic!("pre-retirement boot evidence") })
+            .is_err()
+    );
+    assert_eq!(retired.journal(), impossible);
+}
+
+#[test]
+fn legacy_boot_boundary_rejects_unknown_foreign_and_changed_fresh_observations() {
+    let fixture = StableRetirementFixture::new(true);
+    fixture.retire(|| Ok(())).unwrap();
+    let b0 = boot_observation(&fixture, "d");
+    // Apply all negative observations both before and after recording B0.
+    for with_baseline in [false, true] {
+        if with_baseline {
+            assert_eq!(
+                fixture
+                    .layout
+                    .observe_legacy_boot_boundary(|| Ok(b0.clone()))
+                    .unwrap(),
+                LegacyBootBoundary::AwaitingRestart
+            );
+        }
+        let before = fixture.journal();
+        assert!(
+            fixture
+                .layout
+                .observe_legacy_boot_boundary(|| {
+                    Err(svode_install::InstallError::new(
+                        "NATIVE_UNKNOWN",
+                        "unknown native boot or known live work",
+                    ))
+                })
+                .is_err()
+        );
+        let valid = boot_observation(&fixture, "e");
+        for change in 0..9 {
+            let mut wrong = valid.clone();
+            match change {
+                0 => wrong.binding.legacy_source_sha256 = "f".repeat(64),
+                1 => wrong.binding.candidate_content_sha256 = "f".repeat(64),
+                2 => wrong.binding.host_identity_sha256 = "f".repeat(64),
+                3 => wrong.binding.account_identity_sha256 = "f".repeat(64),
+                4 => wrong.retired_inventory.topology_sha256 = "f".repeat(64),
+                5 => wrong.retired_inventory.rollback_sha256 = "f".repeat(64),
+                6 => wrong.generation.generation_sha256 = "0".repeat(64),
+                7 => wrong.generation.generation_sha256 = "not an identity".into(),
+                8 => {
+                    wrong.generation.platform = match local_boot_platform() {
+                        LegacyBootPlatform::Macos => LegacyBootPlatform::Linux,
+                        LegacyBootPlatform::Linux => LegacyBootPlatform::Macos,
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                fixture
+                    .layout
+                    .observe_legacy_boot_boundary(|| Ok(wrong.clone()))
+                    .is_err(),
+                "wrong observation {change}"
+            );
+            assert_eq!(fixture.journal(), before);
+        }
+
+        let changed = boot_observation(&fixture, "f");
+        let mut calls = 0;
+        assert!(
+            fixture
+                .layout
+                .observe_legacy_boot_boundary(|| {
+                    calls += 1;
+                    Ok(if calls == 1 {
+                        valid.clone()
+                    } else {
+                        changed.clone()
+                    })
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(fixture.journal(), before);
+    }
+    fixture.assert_retired_unpublished();
+}
+
+#[test]
+fn legacy_boot_boundary_rechecks_actual_retirement_candidate_source_and_journal() {
+    let fixture = StableRetirementFixture::new(true);
+    fixture.retire(|| Ok(())).unwrap();
+    let b0 = boot_observation(&fixture, "d");
+    let path = fixture.layout.root().join("pending-install.json");
+    let before = fixture.journal();
+
+    // A mutation during the trusted observation must be noticed before a
+    // baseline write, rather than leaving evidence for a different source.
+    let current = fixture.layout.root().join("current");
+    assert!(
+        fixture
+            .layout
+            .observe_legacy_boot_boundary(|| {
+                symlink(
+                    Path::new("runtimes").join(fixture.active.file_name().unwrap()),
+                    &current,
+                )
+                .unwrap();
+                Ok(b0.clone())
+            })
+            .is_err()
+    );
+    assert_eq!(fixture.journal(), before);
+    fs::remove_file(&current).unwrap();
+    let mut other = before.clone();
+    other["legacy_transition"]["binding"]["account_identity_sha256"] =
+        serde_json::json!("f".repeat(64));
+    assert!(
+        fixture
+            .layout
+            .observe_legacy_boot_boundary(|| {
+                fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+                Ok(b0.clone())
+            })
+            .is_err()
+    );
+    assert_eq!(
+        fixture.journal(),
+        other,
+        "must not overwrite a changed journal"
+    );
+    fs::write(&path, serde_json::to_vec(&before).unwrap()).unwrap();
+    assert_eq!(
+        fixture
+            .layout
+            .observe_legacy_boot_boundary(|| Ok(b0.clone()))
+            .unwrap(),
+        LegacyBootBoundary::AwaitingRestart
+    );
+    let committed = fixture.journal();
+
+    for changed_file in [
+        fixture.bin.join("svode-mcp"),
+        fixture.candidate.binary("svode-mcp"),
+        fixture.backup(&fixture.active).join("runtime.json"),
+    ] {
+        let original = fs::read(&changed_file).unwrap();
+        fs::write(&changed_file, b"fixture evidence changed").unwrap();
+        assert!(
+            fixture
+                .layout
+                .observe_legacy_boot_boundary(|| {
+                    panic!("changed physical evidence must be refused before boot observation")
+                })
+                .is_err()
+        );
+        assert_eq!(fixture.journal(), committed);
+        fs::write(changed_file, original).unwrap();
+    }
+    fixture.assert_retired_unpublished();
+}
+
+#[test]
+fn legacy_boot_boundary_post_write_failure_keeps_pending_and_requires_fresh_observations() {
+    let fixture = StableRetirementFixture::new(false);
+    fixture.retire(|| Ok(())).unwrap();
+    let b0 = boot_observation(&fixture, "d");
+    let current = fixture.layout.root().join("current");
+    let mut observations = 0;
+    assert!(
+        fixture
+            .layout
+            .observe_legacy_boot_boundary(|| {
+                observations += 1;
+                if observations == 3 {
+                    symlink(
+                        Path::new("runtimes").join(fixture.active.file_name().unwrap()),
+                        &current,
+                    )
+                    .unwrap();
+                    return Ok(boot_observation(&fixture, "e"));
+                }
+                Ok(b0.clone())
+            })
+            .is_err()
+    );
+    assert_eq!(observations, 3);
+    let committed = fixture.journal();
+    assert_eq!(
+        committed["legacy_transition"]["boot_baseline"],
+        serde_json::to_value(&b0.generation).unwrap()
+    );
+    // A failed post-write observation or later reappearance is not a
+    // successful boot observation, even though B0 was written durably.
+    fixture.assert_launchers_pending();
+    assert!(fixture.layout.apply_idle_update().is_err());
+    assert!(
+        fixture
+            .layout
+            .observe_legacy_boot_boundary(|| {
+                panic!("must refuse reappeared source before comparing boot IDs")
+            })
+            .is_err()
+    );
+    assert_eq!(fixture.journal(), committed);
+    fs::remove_file(current).unwrap();
+    assert_eq!(
+        fixture
+            .layout
+            .observe_legacy_boot_boundary(|| Ok(b0.clone()))
+            .unwrap(),
+        LegacyBootBoundary::AwaitingRestart
+    );
+    assert_eq!(fixture.journal(), committed);
+    fixture.assert_retired_unpublished();
 }
 
 #[test]

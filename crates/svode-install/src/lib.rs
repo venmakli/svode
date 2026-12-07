@@ -57,6 +57,7 @@ pub use legacy_permissions::{
     LegacyStablePermissionObservation, ObservedContent, ObservedEntry, ObservedIdentity,
 };
 pub use legacy_transition::{
+    LegacyBootBoundary, LegacyBootGeneration, LegacyBootObservation, LegacyBootPlatform,
     LegacyRetiredInventory, LegacyTransitionBinding, LegacyTransitionProgress,
 };
 #[cfg(unix)]

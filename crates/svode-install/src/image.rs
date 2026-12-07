@@ -48,12 +48,22 @@ pub(crate) fn fill(
 /// journal can name it. Verify the builder's exact namespace and never
 /// follow a symlink (only the generated server alias is expected).
 pub(crate) fn sync_unpublished_candidate(dir: &Path) -> Result<(), InstallError> {
+    inspect_unpublished_candidate(dir, true)
+}
+
+/// Re-observe the already durable generation with the same namespace and
+/// ownership checks, without repeatedly syncing all its files.
+pub(crate) fn verify_unpublished_candidate(dir: &Path) -> Result<(), InstallError> {
+    inspect_unpublished_candidate(dir, false)
+}
+
+fn inspect_unpublished_candidate(dir: &Path, sync: bool) -> Result<(), InstallError> {
     require_entries(dir, &["bin", "plugins", "runtime.json"])?;
     let mut bin_names = RUNTIME_BINARIES.to_vec();
     bin_names.push(LEGACY_SERVER_BINARY);
     require_entries(&dir.join("bin"), &bin_names)?;
     require_entries(&dir.join("plugins"), &["svode"])?;
-    sync_candidate_tree(dir, &dir.join("bin").join(LEGACY_SERVER_BINARY))
+    inspect_candidate_tree(dir, &dir.join("bin").join(LEGACY_SERVER_BINARY), sync)
 }
 
 fn require_entries(dir: &Path, expected: &[&str]) -> Result<(), InstallError> {
@@ -74,7 +84,7 @@ fn require_entries(dir: &Path, expected: &[&str]) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn sync_candidate_tree(path: &Path, alias: &Path) -> Result<(), InstallError> {
+fn inspect_candidate_tree(path: &Path, alias: &Path, sync: bool) -> Result<(), InstallError> {
     let before = metadata(path)?;
     if before.is_symlink() {
         if path != alias
@@ -112,11 +122,13 @@ fn sync_candidate_tree(path: &Path, alias: &Path) -> Result<(), InstallError> {
     if before.is_dir() {
         for entry in fs::read_dir(path).map_err(|error| InstallError::io(path, error))? {
             let entry = entry.map_err(|error| InstallError::io(path, error))?;
-            sync_candidate_tree(&entry.path(), alias)?;
+            inspect_candidate_tree(&entry.path(), alias, sync)?;
         }
     }
-    file.sync_all()
-        .map_err(|error| InstallError::io(path, error))?;
+    if sync {
+        file.sync_all()
+            .map_err(|error| InstallError::io(path, error))?;
+    }
     require_same(
         path,
         &before,
