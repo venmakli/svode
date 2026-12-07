@@ -224,7 +224,7 @@ pub(crate) struct Pending {
 #[serde(untagged)]
 pub(crate) enum PendingJournal {
     Ordinary(Pending),
-    Legacy(crate::legacy_transition::LegacyPendingRecord),
+    Legacy(Box<crate::legacy_transition::LegacyPendingRecord>),
 }
 
 impl PendingJournal {
@@ -239,7 +239,7 @@ impl PendingJournal {
             let record: crate::legacy_transition::LegacyPendingRecord =
                 serde_json::from_slice(bytes).map_err(invalid)?;
             record.legacy_transition.validate()?;
-            Ok(Self::Legacy(record))
+            Ok(Self::Legacy(Box::new(record)))
         } else {
             // Preserve ordinary readers' existing tolerance for extra
             // metadata. Only the explicit legacy discriminator reserves

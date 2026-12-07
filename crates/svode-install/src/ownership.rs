@@ -364,6 +364,9 @@ impl Unavailable {
 /// The binary a launcher runs for `name`. When the active desktop app is
 /// gone, the installed standalone runtime becomes active on the way.
 pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailable> {
+    layout
+        .guard_stable_retirement()
+        .map_err(|error| Unavailable::from_error(&error))?;
     let can_launch = |runtime: &Runtime| -> Result<bool, Unavailable> {
         if runtime.image_sha256.is_some() && !layout::is_owned_executable(&runtime.binary(name)) {
             // Full image identity is verified at staging, publication and

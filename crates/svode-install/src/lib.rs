@@ -33,6 +33,8 @@ pub mod host_inspection;
 mod image;
 #[cfg(unix)]
 mod layout;
+#[cfg(unix)]
+mod legacy_retirement;
 mod legacy_transition;
 #[cfg(unix)]
 mod ownership;

@@ -570,7 +570,9 @@ impl Layout {
         };
         let mut transition = pending.legacy_transition;
         transition.require_exact(binding, &identity, expected_retired)?;
-        if transition.progress != LegacyTransitionProgress::Retiring {
+        if transition.progress != LegacyTransitionProgress::Retiring
+            || transition.stable_retirement.is_some()
+        {
             return Err(update_changed());
         }
         parse_version(desktop.version)?;
@@ -650,6 +652,142 @@ impl Layout {
         self.require_legacy_runtime_parent(&runtimes)?;
         self.require_unselected_candidate(&runtime.dir)?;
         Ok(runtime)
+    }
+
+    /// Observe the exact legacy v0.0.11 stable namespace before binding an
+    /// installation transition. Candidate origin is checked against the
+    /// actual current linked Desktop record. This does not verify the old
+    /// installed package or its process generations.
+    pub fn inspect_legacy_stable_retirement(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+    ) -> Result<LegacyRetiredInventory, InstallError> {
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        if self.read_pending_journal_at(&idle)?.is_some() {
+            return Err(update_in_progress());
+        }
+        let plan = crate::legacy_retirement::inspect(self, desktop.binaries, None)?;
+        if self.legacy_layout_identity(&transaction, &idle)? != identity {
+            return Err(legacy_layout_changed());
+        }
+        crate::legacy_retirement::inventory(&plan)
+    }
+
+    /// Retire only a complete and exactly bound stable namespace from the
+    /// supported legacy layout. The trusted native installation owner must
+    /// independently verify installed source and refuse known live work in
+    /// verify_source; its successful return is not a whole-work drain proof.
+    /// RetiredTopology is physical retirement progress only. The pending
+    /// record continues to block publication, including after this method.
+    pub fn retire_legacy_stable_namespace(
+        &self,
+        binding: &LegacyTransitionBinding,
+        expected: &LegacyRetiredInventory,
+        mut verify_source: impl FnMut() -> Result<(), InstallError>,
+    ) -> Result<(), InstallError> {
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        let Some(PendingJournal::Legacy(record)) = self.read_pending_journal_at(&idle)? else {
+            return Err(update_changed());
+        };
+        let mut transition = record.legacy_transition;
+        transition.require_exact(binding, &identity, expected)?;
+        verify_source()?;
+        let runtimes = self.legacy_runtime_parent(&idle, false)?;
+        self.verify_retirement_candidate(&transition)?;
+        self.require_legacy_runtime_parent(&runtimes)?;
+        let candidate = transition
+            .candidate
+            .as_ref()
+            .ok_or_else(update_changed)?
+            .clone();
+        if transition.stable_retirement.is_none() {
+            if transition.progress != LegacyTransitionProgress::Retiring {
+                return Err(update_changed());
+            }
+            let plan =
+                crate::legacy_retirement::inspect(self, &candidate.binaries, Some(&candidate.id))?;
+            if crate::legacy_retirement::inventory(&plan)? != *expected {
+                return Err(update_changed());
+            }
+            transition.stable_retirement = Some(plan);
+            transition.validate()?;
+            // Persist exact rollback/retirement identities before moving a
+            // single accepted legacy path.
+            self.write_legacy_transition(&transaction, &idle, transition.clone())?;
+        }
+        let plan = transition
+            .stable_retirement
+            .as_ref()
+            .ok_or_else(update_changed)?;
+        if crate::legacy_retirement::inventory(plan)? != *expected {
+            return Err(update_changed());
+        }
+        if transition.progress == LegacyTransitionProgress::RetiredTopology {
+            crate::legacy_retirement::verify_locations(self, plan, &candidate.id, true)?;
+        } else {
+            crate::legacy_retirement::retire(self, &idle, plan, &candidate.id, &mut verify_source)?;
+        }
+        // The staged and still-installed candidate must remain exact.
+        self.require_legacy_runtime_parent(&runtimes)?;
+        self.verify_retirement_candidate(&transition)?;
+        verify_source()?;
+        crate::legacy_retirement::verify_locations(self, plan, &candidate.id, true)?;
+        self.require_legacy_runtime_parent(&runtimes)?;
+        transition.progress = LegacyTransitionProgress::RetiredTopology;
+        self.write_legacy_transition(&transaction, &idle, transition)
+    }
+
+    fn verify_retirement_candidate(
+        &self,
+        transition: &LegacyTransition,
+    ) -> Result<(), InstallError> {
+        let candidate = transition.candidate.as_ref().ok_or_else(update_changed)?;
+        let desktop = DesktopRuntime {
+            binaries: &candidate.binaries,
+            payload: &candidate.payload,
+            version: &candidate.version,
+        };
+        let record = RuntimeRecord {
+            kind: RuntimeKind::Desktop,
+            version: candidate.version.clone(),
+            binaries: Some(candidate.binaries.clone()),
+            ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+        };
+        let dir = self.runtime_dir(&candidate.id);
+        crate::image::sync_unpublished_candidate(&dir)?;
+        let runtime = self.read_runtime_record(dir)?;
+        layout::verify_unpublished_image(
+            &runtime,
+            &record,
+            &transition.binding.candidate_content_sha256,
+        )?;
+        if desktop.immutable_image_sha256()? != transition.binding.candidate_content_sha256 {
+            return Err(legacy_candidate_changed());
+        }
+        Ok(())
+    }
+
+    /// Do not let newly prepared launchers use partial stable retirement
+    /// paths. Released legacy launchers do not honor this guard, so the
+    /// actual old namespace must still be retired independently.
+    pub(crate) fn guard_stable_retirement(&self) -> Result<(), InstallError> {
+        let Some(PendingJournal::Legacy(record)) = self.read_pending_journal()? else {
+            return Ok(());
+        };
+        if record.legacy_transition.stable_retirement.is_some() {
+            return Err(crate::host_inspection::legacy_transition_pending());
+        }
+        Ok(())
     }
 
     fn legacy_runtime_parent(&self, idle: &File, create: bool) -> Result<File, InstallError> {
@@ -738,6 +876,9 @@ impl Layout {
         };
         let mut transition = record.legacy_transition;
         transition.require_exact(observed_binding, &identity, observed_inventory)?;
+        if transition.stable_retirement.is_some() {
+            return Err(update_changed());
+        }
         transition.progress = LegacyTransitionProgress::RetiredTopology;
         self.write_legacy_transition(&transaction, &idle, transition)
     }
@@ -808,9 +949,9 @@ impl Layout {
         // that a legacy process might have substituted during the write.
         self.write_pending_journal_at(
             idle,
-            &PendingJournal::Legacy(LegacyPendingRecord {
+            &PendingJournal::Legacy(Box::new(LegacyPendingRecord {
                 legacy_transition: transition,
-            }),
+            })),
         )?;
         if self.legacy_layout_identity(transaction, idle)? != expected {
             return Err(legacy_layout_changed());

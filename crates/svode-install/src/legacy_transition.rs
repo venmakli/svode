@@ -1,7 +1,7 @@
 //! Prepared progress for the first legacy transition, in the existing pending
 //! installation journal. This is deliberately not a boot or drain receipt.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +107,93 @@ impl LegacyCandidate {
     }
 }
 
+/// Exact physical entries of the stable Unix namespace. This is not an
+/// image of the prior installed app: linked files remain links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StableRetirementEntry {
+    pub path: PathBuf,
+    pub digest: String,
+}
+
+impl StableRetirementEntry {
+    pub(crate) fn backup_name(&self) -> Result<String, InstallError> {
+        if matches!(self.path.to_str(), Some("current" | "standalone" | "bin")) {
+            return Ok(self.path.to_string_lossy().into_owned());
+        }
+        let id = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(invalid)?;
+        if safe_runtime_id(id) && self.path == Path::new("runtimes").join(id) {
+            Ok(format!("runtime-{id}"))
+        } else {
+            Err(invalid())
+        }
+    }
+}
+
+pub(crate) fn safe_runtime_id(id: &str) -> bool {
+    ["desktop-0.0.11-", "standalone-0.0.11-"]
+        .iter()
+        .any(|prefix| {
+            id.strip_prefix(prefix).is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StableRetirement {
+    pub entries: Vec<StableRetirementEntry>,
+}
+
+impl StableRetirement {
+    pub(crate) fn validate(&self) -> Result<(), InstallError> {
+        for entry in &self.entries {
+            entry.backup_name()?;
+            validate_digest(&entry.digest)?;
+        }
+        // Only the precise known v0.0.11 layouts are accepted. Retire the
+        // fallback directory first, then the active directory and links,
+        // then the two stable launcher copies as a single directory.
+        let mut entries = self.entries.iter();
+        let first = entries.next().ok_or_else(invalid)?;
+        let standby = is_runtime(&first.path, "standalone-0.0.11-");
+        let active = if standby {
+            entries.next().ok_or_else(invalid)?
+        } else {
+            first
+        };
+        if !is_runtime(&active.path, "desktop-0.0.11-")
+            || !entries
+                .next()
+                .is_some_and(|entry| entry.path == Path::new("current"))
+            || (standby
+                && !entries
+                    .next()
+                    .is_some_and(|entry| entry.path == Path::new("standalone")))
+            || !entries
+                .next()
+                .is_some_and(|entry| entry.path == Path::new("bin"))
+            || entries.next().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn is_runtime(path: &Path, prefix: &str) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|id| {
+            id.starts_with(prefix) && safe_runtime_id(id) && path == Path::new("runtimes").join(id)
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyTransition {
@@ -117,6 +204,8 @@ pub(crate) struct LegacyTransition {
     pub progress: LegacyTransitionProgress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<LegacyCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_retirement: Option<StableRetirement>,
 }
 
 impl LegacyTransition {
@@ -133,6 +222,7 @@ impl LegacyTransition {
             expected_retired,
             progress: LegacyTransitionProgress::Retiring,
             candidate: None,
+            stable_retirement: None,
         }
     }
 
@@ -144,6 +234,12 @@ impl LegacyTransition {
         self.expected_retired.validate()?;
         if let Some(candidate) = &self.candidate {
             candidate.validate()?;
+        }
+        if let Some(retirement) = &self.stable_retirement {
+            retirement.validate()?;
+            if self.candidate.is_none() {
+                return Err(invalid());
+            }
         }
         Ok(())
     }

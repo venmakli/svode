@@ -2393,3 +2393,375 @@ fn immutable_desktop_repreparation_recovers_abandoned_damaged_candidate_before_s
     assert_eq!(machine.svode(), "svode C --version\n");
     assert!(layout.install_status().unwrap().pending.is_none());
 }
+
+/// The released Unix v0.0.11 layout had four binaries, no server alias,
+/// and a link-only Desktop generation. The installed candidate replaces
+/// that same origin; the old copied runtime payload/standby remain on disk.
+struct StableRetirementFixture {
+    machine: Machine,
+    layout: Layout,
+    bin: PathBuf,
+    payload: PathBuf,
+    active: PathBuf,
+    standby: Option<PathBuf>,
+    binding: LegacyTransitionBinding,
+    inventory: LegacyRetiredInventory,
+    candidate: svode_install::Runtime,
+}
+
+impl StableRetirementFixture {
+    fn new(with_standby: bool) -> Self {
+        let machine = Machine::new();
+        let layout = machine.layout();
+        if with_standby {
+            install_standalone(&layout, &machine.archive("standby"), "0.0.11").unwrap();
+        }
+        let (bin, payload) = machine.desktop("legacy");
+        take_desktop_ownership(
+            &layout,
+            &DesktopRuntime {
+                binaries: &bin,
+                payload: &payload,
+                version: "0.0.11",
+            },
+        )
+        .unwrap();
+        let active = layout.active().unwrap().dir;
+        let standby = layout.standalone().map(|runtime| runtime.dir);
+        for runtime in std::iter::once(&active).chain(standby.as_ref()) {
+            for name in [
+                svode_install::SERVER_BINARY,
+                svode_install::LEGACY_SERVER_BINARY,
+            ] {
+                fs::remove_file(runtime.join("bin").join(name)).unwrap();
+            }
+            let record = runtime.join("runtime.json");
+            let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            value.as_object_mut().unwrap().remove("sshBridge");
+            fs::write(record, serde_json::to_vec(&value).unwrap()).unwrap();
+        }
+        let (candidate_bin, _) = machine.desktop("next");
+        replace_package_at_same_path(&bin, &candidate_bin);
+        let desktop = DesktopRuntime {
+            binaries: &bin,
+            payload: &payload,
+            version: "0.0.12",
+        };
+        let inventory = layout.inspect_legacy_stable_retirement(&desktop).unwrap();
+        let binding = LegacyTransitionBinding {
+            // The native installed-source authority is an independent
+            // trusted boundary; the fixture supplies a synthetic identity.
+            legacy_source_sha256: "a".repeat(64),
+            candidate_content_sha256: desktop.immutable_image_sha256().unwrap(),
+            host_identity_sha256: "b".repeat(64),
+            account_identity_sha256: "c".repeat(64),
+        };
+        layout
+            .begin_legacy_transition(&binding, &inventory)
+            .unwrap();
+        let candidate = layout
+            .prepare_legacy_candidate(&binding, &inventory, &desktop)
+            .unwrap();
+        Self {
+            machine,
+            layout,
+            bin,
+            payload,
+            active,
+            standby,
+            binding,
+            inventory,
+            candidate,
+        }
+    }
+
+    fn retire(
+        &self,
+        inspect: impl FnMut() -> Result<(), svode_install::InstallError>,
+    ) -> Result<(), svode_install::InstallError> {
+        self.layout
+            .retire_legacy_stable_namespace(&self.binding, &self.inventory, inspect)
+    }
+
+    fn backup(&self, source: &Path) -> PathBuf {
+        self.layout.root().join(".legacy-retired").join(format!(
+            "runtime-{}",
+            source.file_name().unwrap().to_str().unwrap()
+        ))
+    }
+
+    fn journal(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.layout.root().join("pending-install.json")).unwrap())
+            .unwrap()
+    }
+
+    fn assert_retired_unpublished(&self) {
+        assert!(!self.active.exists());
+        assert!(self.backup(&self.active).is_dir());
+        if let Some(standby) = &self.standby {
+            assert!(!standby.exists());
+            assert!(self.backup(standby).is_dir());
+        }
+        for name in ["current", "standalone", "bin"] {
+            assert!(fs::symlink_metadata(self.layout.root().join(name)).is_err());
+        }
+        assert_eq!(runtime_dirs(&self.layout), 1);
+        assert!(
+            self.candidate
+                .binary(svode_install::SERVER_BINARY)
+                .is_file()
+        );
+        assert!(self.layout.active().is_none());
+        assert!(self.layout.standalone().is_none());
+        assert!(self.layout.apply_idle_update().is_err());
+        assert!(
+            self.layout
+                .serving_bundle(
+                    &fs::canonicalize(self.candidate.server_binary()).unwrap(),
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(
+            self.journal()["legacy_transition"]["progress"],
+            "retired_topology"
+        );
+    }
+}
+
+#[test]
+fn stable_retirement_moves_only_exact_legacy_namespace_and_keeps_candidate_unselected() {
+    for with_standby in [true, false] {
+        let fixture = StableRetirementFixture::new(with_standby);
+        let unrelated = fixture.machine.home.join("project-data");
+        fs::write(&unrelated, b"leave this alone").unwrap();
+        let original_launcher = fs::read(fixture.layout.launcher("svode")).unwrap();
+        let original_record = fs::read(fixture.active.join("runtime.json")).unwrap();
+        let old_payload = fs::read(
+            fixture
+                .active
+                .join(svode_install::PAYLOAD)
+                .join("skills/svode/SKILL.md"),
+        )
+        .unwrap();
+        let original_target = fs::read_link(fixture.active.join("bin/svode")).unwrap();
+        let previous_standby = fixture
+            .standby
+            .as_ref()
+            .map(|dir| fs::read(dir.join("bin/svode")).unwrap());
+        let candidate_bytes = fs::read(fixture.bin.join("svode")).unwrap();
+        fixture.retire(|| Ok(())).unwrap();
+        fixture.assert_retired_unpublished();
+        assert_eq!(
+            fs::read(fixture.layout.root().join(".legacy-retired/bin/svode")).unwrap(),
+            original_launcher
+        );
+        assert_eq!(
+            fs::read(fixture.backup(&fixture.active).join("runtime.json")).unwrap(),
+            original_record
+        );
+        assert_eq!(
+            fs::read(
+                fixture
+                    .backup(&fixture.active)
+                    .join(svode_install::PAYLOAD)
+                    .join("skills/svode/SKILL.md")
+            )
+            .unwrap(),
+            old_payload
+        );
+        assert_eq!(
+            fs::read_link(fixture.backup(&fixture.active).join("bin/svode")).unwrap(),
+            original_target
+        );
+        if let Some((standby, original)) = fixture.standby.as_ref().zip(previous_standby) {
+            assert_eq!(
+                fs::read(fixture.backup(standby).join("bin/svode")).unwrap(),
+                original
+            );
+        }
+        assert_eq!(fs::read(&unrelated).unwrap(), b"leave this alone");
+        assert_eq!(
+            fs::read(fixture.bin.join("svode")).unwrap(),
+            candidate_bytes
+        );
+        assert!(fixture.payload.join(".claude-plugin/plugin.json").is_file());
+        let stored = fixture.journal();
+        fixture.retire(|| Ok(())).unwrap();
+        assert_eq!(fixture.journal(), stored);
+    }
+}
+
+#[test]
+fn stable_retirement_refuses_known_live_and_recovers_partial_exact_retirement() {
+    let fixture = StableRetirementFixture::new(true);
+    let previous = fixture.journal();
+    let busy = || {
+        svode_install::InstallError::new(
+            "INSTALL_RUNTIME_BUSY",
+            "Known native writer is still running",
+        )
+    };
+    assert_eq!(
+        fixture.retire(|| Err(busy())).unwrap_err().code,
+        "INSTALL_RUNTIME_BUSY"
+    );
+    assert_eq!(fixture.journal(), previous);
+    assert!(!fixture.layout.root().join(".legacy-retired").exists());
+    assert!(fixture.active.exists());
+    assert!(fixture.standby.as_ref().unwrap().exists());
+    let mut checks = 0;
+    let error = fixture
+        .retire(|| {
+            checks += 1;
+            if checks >= 4 { Err(busy()) } else { Ok(()) }
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "INSTALL_RUNTIME_BUSY");
+    assert_eq!(
+        fixture.journal()["legacy_transition"]["progress"],
+        "retiring"
+    );
+    assert!(fixture.journal()["legacy_transition"]["stable_retirement"].is_object());
+    assert!(fixture.active.exists());
+    let standby = fixture.standby.as_ref().unwrap();
+    assert!(!standby.exists());
+    assert!(fixture.backup(standby).exists());
+    // A caller-supplied progress receipt cannot skip actual reconciliation.
+    assert!(
+        fixture
+            .layout
+            .record_legacy_retired_topology(&fixture.binding, &fixture.inventory)
+            .is_err()
+    );
+    let launch = fixture
+        .machine
+        .command(&fixture.layout.launcher("svode"))
+        .arg("--version")
+        .run();
+    assert!(!launch.status.success());
+    assert!(!stdout(&launch).contains("next"));
+    let reopened = Layout::at(fixture.layout.root());
+    reopened
+        .retire_legacy_stable_namespace(&fixture.binding, &fixture.inventory, || Ok(()))
+        .unwrap();
+    fixture.assert_retired_unpublished();
+}
+
+#[test]
+fn stable_retirement_rejects_reappearance_tamper_and_unknown_entries() {
+    let fixture = StableRetirementFixture::new(true);
+    let unknown = fixture.layout.root().join("runtimes/unknown");
+    fs::create_dir(&unknown).unwrap();
+    let before = fixture.journal();
+    assert!(fixture.retire(|| Ok(())).is_err());
+    assert_eq!(fixture.journal(), before);
+    assert!(unknown.exists());
+    assert!(fixture.active.exists());
+    fs::remove_dir(&unknown).unwrap();
+    fixture.retire(|| Ok(())).unwrap();
+    let current = fixture.layout.root().join("current");
+    symlink(
+        Path::new("runtimes").join(fixture.active.file_name().unwrap()),
+        &current,
+    )
+    .unwrap();
+    let journal = fixture.journal();
+    assert!(fixture.retire(|| Ok(())).is_err());
+    assert_eq!(fixture.journal(), journal);
+    assert!(current.is_symlink());
+    fs::remove_file(current).unwrap();
+    let payload = fixture
+        .backup(&fixture.active)
+        .join(svode_install::PAYLOAD)
+        .join("skills/svode/SKILL.md");
+    fs::write(payload, b"changed old manifest").unwrap();
+    assert!(fixture.retire(|| Ok(())).is_err());
+    assert_eq!(fixture.journal(), journal);
+}
+
+#[test]
+fn stable_retirement_rejects_changed_candidate_source_and_changed_old_origin() {
+    let fixture = StableRetirementFixture::new(false);
+    let before = fixture.journal();
+    let old_link = fixture.active.join("bin/svode");
+    let correct = fs::read_link(&old_link).unwrap();
+    fs::remove_file(&old_link).unwrap();
+    symlink("/not-the-installed-source", &old_link).unwrap();
+    assert!(fixture.retire(|| Ok(())).is_err());
+    assert_eq!(fixture.journal(), before);
+    fs::remove_file(&old_link).unwrap();
+    symlink(correct, &old_link).unwrap();
+    // Even after an identical link was recreated, the original recorded
+    // physical inventory is not the same.
+    assert!(fixture.retire(|| Ok(())).is_err());
+    assert!(fixture.active.exists());
+    assert!(!fixture.layout.root().join(".legacy-retired").exists());
+    let second = StableRetirementFixture::new(false);
+    fs::write(second.bin.join("svode-mcp"), b"changed installed candidate").unwrap();
+    assert!(second.retire(|| Ok(())).is_err());
+    assert!(second.active.exists());
+}
+
+#[test]
+fn stable_retirement_native_abrupt_exit_resumes_exact_journal() {
+    const FIXTURE_ROOT: &str = "SVODE_TEST_STABLE_RETIREMENT_ROOT";
+    if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
+        // This branch is invoked by the parent test on its disposable
+        // fixture, never by the production launcher.
+        let root = PathBuf::from(root);
+        let home = root.parent().unwrap();
+        assert_eq!(root.file_name().unwrap(), ".svode");
+        assert_eq!(home.file_name().unwrap(), "home");
+        assert!(home.parent().unwrap().starts_with(std::env::temp_dir()));
+        assert_eq!(
+            fs::read(home.join("retirement-test-marker")).unwrap(),
+            b"temporary fixture"
+        );
+        let layout = Layout::at(root);
+        let journal: Value =
+            serde_json::from_slice(&fs::read(layout.root().join("pending-install.json")).unwrap())
+                .unwrap();
+        let binding =
+            serde_json::from_value(journal["legacy_transition"]["binding"].clone()).unwrap();
+        let inventory =
+            serde_json::from_value(journal["legacy_transition"]["expected_retired"].clone())
+                .unwrap();
+        let mut observed = 0;
+        layout
+            .retire_legacy_stable_namespace(&binding, &inventory, || {
+                observed += 1;
+                if observed == 4 {
+                    // The exact standby was moved and both parent directories
+                    // synced; no Rust stack cleanup or ordinary return.
+                    std::process::exit(73);
+                }
+                Ok(())
+            })
+            .unwrap();
+        panic!("failed to reach the native interruption boundary");
+    }
+    let fixture = StableRetirementFixture::new(true);
+    fs::write(
+        fixture.machine.home.join("retirement-test-marker"),
+        b"temporary fixture",
+    )
+    .unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("stable_retirement_native_abrupt_exit_resumes_exact_journal")
+        .env(FIXTURE_ROOT, fixture.layout.root())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let standby = fixture.standby.as_ref().unwrap();
+    assert!(!standby.exists());
+    assert!(fixture.backup(standby).exists());
+    assert!(fixture.active.exists());
+    assert_eq!(
+        fixture.journal()["legacy_transition"]["progress"],
+        "retiring"
+    );
+    fixture.retire(|| Ok(())).unwrap();
+    fixture.assert_retired_unpublished();
+}
