@@ -12,15 +12,16 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use svode_core::git::{
-    access::{PreparedRoutineRepository, RoutineClaimAttempt},
+    GitError,
+    access::{PreparedRoutineRepository, RepositoryAccessReason, RoutineClaimAttempt},
     path::{RootMode, normalize_repo_relative},
 };
 use svode_core::routines::{
     RoutineStoreError,
     automatic_admission::{
         AutomaticAdmission, MarkedAdmittedPropertyAction, MarkedRemoteAction,
-        MarkedRemoteSubmission, MarkedRemoteSubmitted, PermittedPropertyAction,
-        PrepareRemoteResult,
+        MarkedRemoteObservation, MarkedRemoteSubmission, MarkedRemoteSubmitted,
+        PermittedPropertyAction, PrepareRemoteResult,
     },
     boot_witness::RoutinePhysicalBootBinding,
     model::{
@@ -67,6 +68,8 @@ pub enum RoutineDiscoveryError {
     Source(#[from] RoutineBootRecoveryError),
     #[error(transparent)]
     Store(#[from] RoutineStoreError),
+    #[error(transparent)]
+    Git(#[from] GitError),
     #[error("Cannot verify the immutable Routine discovery evidence")]
     Unverified,
     #[error("Cannot access Routine discovery evidence: {0}")]
@@ -541,14 +544,17 @@ fn names_in(directory: &File) -> Result<BTreeSet<CString>, RoutineDiscoveryError
     Ok(result)
 }
 
-pub(crate) enum MarkedRemotePrepareResult {
+enum MarkedRemotePrepareResult {
     Submit(Box<MarkedRemoteSubmission>),
     Refused(PrepareRemoteResult),
 }
 
 pub(crate) enum MarkedRemoteResolution {
     Admitted(Box<MarkedRemoteAction>),
+    PropertyAdmitted(Box<MarkedAdmittedPropertyAction>),
     Lost,
+    Refused(PrepareRemoteResult),
+    Unresolved(RepositoryAccessReason),
 }
 
 pub(crate) enum MarkedPropertySettlement<'a> {
@@ -965,7 +971,85 @@ impl LocalOwner {
         Ok(())
     }
 
-    pub(crate) async fn prepare_marked_remote_routine(
+    /// The single actual remote prepare/submit/resolve path for either
+    /// protected automatic action. The accepted Work and marked source
+    /// have already been established by the original action owner.
+    pub(crate) async fn admit_marked_remote_routine(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        request: &AutomaticAdmission,
+        repository: &PreparedRoutineRepository<'_>,
+        current_work: impl Fn() -> bool + Sync,
+    ) -> Result<(MarkedRemoteResolution, bool), RoutineDiscoveryError> {
+        let candidate = repository
+            .prepare_candidate(
+                request.routine_id(),
+                request.run_key(),
+                request.definition_fingerprint(),
+                request.run()?.accepted_at.timestamp(),
+            )
+            .await?
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let verify_current = async || -> Result<(), RoutineDiscoveryError> {
+            if !current_work() || !repository.verify_current(Some(&candidate)).await? {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            self.verify_routine_discovery(host, lease, runtime, marker)
+                .await?;
+            if !current_work() {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            Ok(())
+        };
+        verify_current().await?;
+        let (prepared, cleared) = self
+            .prepare_marked_remote_routine(
+                host,
+                lease,
+                runtime,
+                marker,
+                request,
+                &candidate,
+                repository,
+                &current_work,
+            )
+            .await?;
+        match prepared {
+            MarkedRemotePrepareResult::Refused(result) => {
+                Ok((MarkedRemoteResolution::Refused(result), cleared))
+            }
+            MarkedRemotePrepareResult::Submit(submission) => {
+                if cleared {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+                verify_current().await?;
+                let observation = submission.submit(repository).await?;
+                verify_current().await?;
+                match observation {
+                    MarkedRemoteObservation::Unresolved(reason) => {
+                        Ok((MarkedRemoteResolution::Unresolved(reason), false))
+                    }
+                    MarkedRemoteObservation::Conclusive(proof) => {
+                        self.resolve_marked_remote_routine(
+                            host,
+                            lease,
+                            runtime,
+                            marker,
+                            *proof,
+                            repository,
+                            &current_work,
+                        )
+                        .await
+                    }
+                }
+            }
+        }
+    }
+
+    async fn prepare_marked_remote_routine(
         &self,
         host: &RuntimeHost,
         lease: &ProjectLease,
@@ -1036,7 +1120,7 @@ impl LocalOwner {
         .await
     }
 
-    pub(crate) async fn resolve_marked_remote_routine(
+    async fn resolve_marked_remote_routine(
         &self,
         host: &RuntimeHost,
         lease: &ProjectLease,
@@ -1078,6 +1162,9 @@ impl LocalOwner {
                 Ok(match result {
                     MarkedRemoteResolveStoreResult::Admitted(action) => {
                         (MarkedRemoteResolution::Admitted(action), false)
+                    }
+                    MarkedRemoteResolveStoreResult::PropertyAdmitted(action) => {
+                        (MarkedRemoteResolution::PropertyAdmitted(action), false)
                     }
                     MarkedRemoteResolveStoreResult::Lost(proof) => {
                         if !proof.matches_marker(binding.database, binding.intent_id, &request) {
@@ -1209,6 +1296,7 @@ impl LocalOwner {
         runtime: &ProjectRuntime,
         marker: &RoutineDiscoveryMarker,
         action: MarkedAdmittedPropertyAction,
+        repository: Option<&PreparedRoutineRepository<'_>>,
         current_work: impl Fn() -> bool + Sync,
     ) -> Result<Option<PermittedPropertyAction>, RoutineDiscoveryError> {
         let (permit, _) = self
@@ -1221,7 +1309,12 @@ impl LocalOwner {
                 async |verified, check| {
                     Ok((
                         verified
-                            .permit_marked_property_action(marker.intent_id(), action, check)
+                            .permit_marked_property_action(
+                                marker.intent_id(),
+                                action,
+                                repository,
+                                check,
+                            )
                             .await?,
                         false,
                     ))
@@ -1238,6 +1331,7 @@ impl LocalOwner {
         runtime: &ProjectRuntime,
         marker: &RoutineDiscoveryMarker,
         settlement: MarkedPropertySettlement<'_>,
+        repository: Option<&PreparedRoutineRepository<'_>>,
         current_work: impl Fn() -> bool + Sync,
     ) -> Result<(), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
@@ -1261,6 +1355,7 @@ impl LocalOwner {
                                     binding.intent_id,
                                     *action,
                                     detail,
+                                    repository,
                                     check,
                                 )
                                 .await?
@@ -1272,6 +1367,7 @@ impl LocalOwner {
                                     *permit,
                                     binding.runtime,
                                     outcome,
+                                    repository,
                                     check,
                                 )
                                 .await?
@@ -1284,6 +1380,17 @@ impl LocalOwner {
                     {
                         return Err(RoutineDiscoveryError::Unverified);
                     }
+                    check()?;
+                    if let Some(repository) = repository {
+                        if !repository
+                            .verify_current(None)
+                            .await
+                            .map_err(|_| RoutineDiscoveryError::Unverified)?
+                        {
+                            return Err(RoutineDiscoveryError::Unverified);
+                        }
+                    }
+                    check()?;
                     Ok(((), true))
                 },
             )

@@ -2337,7 +2337,7 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
         .await
         .is_err()
     );
-    let (AutomaticAdmitResult::Admitted(record), false) = resolve_remote_automatic_inner(
+    let (AutomaticAdmitResult::Admitted(record), false, None) = resolve_remote_automatic_inner(
         &first,
         &won,
         RemoteClaimResolver::AdmittingOwner(a.admission.runtime),
@@ -2427,7 +2427,7 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
         )
         .await
         .unwrap(),
-        (AutomaticAdmitResult::Consumed, true)
+        (AutomaticAdmitResult::Consumed, true, None)
     ));
     assert_eq!(run_count(&second).await, 0);
     assert_eq!(current_schedule(&second).await, schedule_state(CLAIM, NEXT));
@@ -2556,4 +2556,186 @@ async fn marked_remote_core_submission_requires_original_repository_witness() {
         .is_empty()
     );
     assert_eq!(run_count(&db).await, 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn marked_remote_property_core_captures_exact_snapshot_before_one_permission_and_settlement()
+{
+    use super::super::store_state::{
+        MarkedRemotePrepareStoreResult, MarkedRemoteResolveStoreResult, RoutineStoreScopeGuard,
+        RoutineStoreState,
+    };
+    use crate::git::access::PreparedRoutineRepository;
+    use crate::index::IndexKey;
+    use std::{future::Future, pin::Pin, sync::Arc};
+    struct Scope;
+    impl RoutineStoreScopeGuard for Scope {
+        fn hold<'a>(
+            &'a self,
+            key: &'a IndexKey,
+            space: &'a Path,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                if key.project() != space {
+                    return Err(invalid("wrong scope"));
+                }
+                Ok(Box::new(()) as Box<dyn Send + Sync>)
+            })
+        }
+    }
+    let remote = Remote::new(true).await;
+    let original = PreparedRoutineRepository::observe(
+        &remote.first_state,
+        &remote.cli,
+        &remote.first,
+        &remote.first_store,
+        &remote.first_access,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let foreign = PreparedRoutineRepository::observe(
+        &remote.second_state,
+        &remote.cli,
+        &remote.second,
+        &remote.second_store,
+        &remote.second_access,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".svode")).unwrap();
+    let key = IndexKey::Root(root.path().to_path_buf());
+    let store = RoutineStoreState::protected_initial_open(Arc::new(Scope));
+    let db = store
+        .prepare_verified_initial(&key, root.path())
+        .await
+        .unwrap();
+    seed_event(&db).await;
+    let template = event_request(original.repository_id(), "property", runtime());
+    let fingerprint = super::super::parser::execution_fingerprint(&template.definition);
+    let request = AutomaticAdmission::new(
+        original.repository_id(),
+        template.coordination.clone(),
+        NewAdmittedRoutineRun {
+            definition_fingerprint: &fingerprint,
+            ..template.run().unwrap()
+        },
+    )
+    .unwrap();
+    sqlx::query("UPDATE routine_event_queue SET definition_fingerprint=?")
+        .bind(&fingerprint)
+        .execute(&db)
+        .await
+        .unwrap();
+    let candidate = original
+        .prepare_candidate(
+            request.routine_id(),
+            request.run_key(),
+            request.definition_fingerprint(),
+            date(CLAIM).unwrap().timestamp(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let verified = store
+        .hold_verified_discovery_store(&key, root.path())
+        .await
+        .unwrap();
+    let intent = Uuid::new_v4();
+    let MarkedRemotePrepareStoreResult::Submit(submission) = verified
+        .prepare_marked_remote(intent, &request, &candidate, &original, async || Ok(()))
+        .await
+        .unwrap()
+    else {
+        panic!("actual CAS permit")
+    };
+    let MarkedRemoteObservation::Conclusive(proof) = submission.submit(&original).await.unwrap()
+    else {
+        panic!("direct proof")
+    };
+    let MarkedRemoteResolveStoreResult::PropertyAdmitted(action) = verified
+        .resolve_marked_remote(intent, *proof, &original, async || Ok(()))
+        .await
+        .unwrap()
+    else {
+        panic!("actual property handoff, not ACP")
+    };
+    assert_eq!(action.remote_candidate(), Some(&candidate));
+    assert_eq!(
+        event_state(&db).await,
+        ("active".into(), Some("property".into()))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        "admitted"
+    );
+    assert!(action.repository_candidate(Some(&foreign)).is_err());
+    assert!(action.repository_candidate(None).is_err());
+    let permit = verified
+        .permit_marked_property_action(intent, *action, Some(&original), || Ok(()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        verify_permitted_property_action(&db, &permit, request.admission.runtime)
+            .await
+            .unwrap()
+    );
+    let owner = sqlx::query_scalar::<_, String>("SELECT claimed_by FROM routine_remote_claims")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE routine_remote_claims SET claimed_by='changed'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        !verify_permitted_property_action(&db, &permit, request.admission.runtime)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE routine_remote_claims SET claimed_by=?")
+        .bind(owner)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        verify_permitted_property_action(&db, &permit, request.admission.runtime)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        verified
+            .settle_marked_property_action(
+                intent,
+                permit,
+                request.admission.runtime,
+                Ok(()),
+                Some(&original),
+                || Ok(())
+            )
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert_eq!(
+        event_state(&db).await,
+        ("completed".into(), Some("property".into()))
+    );
+    assert_eq!(run_count(&db).await, 1);
+    assert!(
+        read_admitted_property_action(&db, "property", request.admission.runtime)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(local_claim_count(&db).await, 0);
 }

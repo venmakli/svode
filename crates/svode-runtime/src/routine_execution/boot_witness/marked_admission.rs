@@ -5,14 +5,14 @@ use super::*;
 use crate::{
     identity::AcceptedHostWorkWitness,
     local::{
-        MarkedRemotePrepareResult, MarkedRemoteResolution, RoutineDiscoveryError,
-        RoutineDiscoveryIntent, RoutineDiscoveryMarker,
+        MarkedRemoteResolution, RoutineDiscoveryError, RoutineDiscoveryIntent,
+        RoutineDiscoveryMarker,
     },
 };
 use svode_core::routines::{
     automatic_admission::{
         AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination, MarkedRemoteAction,
-        MarkedRemoteObservation, PrepareRemoteResult,
+        PrepareRemoteResult,
     },
     model::{RoutineExecutionTrigger, RoutineRunInitiator},
     operational::{NewAdmittedRoutineRun, RoutineRunAdmitResult, validate_admission},
@@ -615,94 +615,49 @@ impl PreparedLocalRoutineExecution {
                 request,
                 repository,
             } => {
-                let candidate = repository
-                    .prepare_candidate(
-                        request.routine_id(),
-                        request.run_key(),
-                        request.definition_fingerprint(),
-                        run.accepted_at.timestamp(),
-                    )
-                    .await?
-                    .ok_or_else(wrong)?;
-                let verify_current = async || -> Result<(), PreparedRoutineAdmissionError> {
-                    if !is_current() || !repository.verify_current(Some(&candidate)).await? {
-                        return Err(wrong().into());
-                    }
-                    owner
-                        .verify_routine_discovery(host, lease, runtime, &marker)
-                        .await?;
-                    if !is_current() {
-                        return Err(wrong().into());
-                    }
-                    Ok(())
-                };
-                verify_current().await?;
-                let (prepared, cleared) = owner
-                    .prepare_marked_remote_routine(
+                let (result, cleared) = owner
+                    .admit_marked_remote_routine(
                         host,
                         lease,
                         runtime,
                         &marker,
                         &request,
-                        &candidate,
                         &repository,
                         is_current,
                     )
-                    .await?;
-                match prepared {
-                    MarkedRemotePrepareResult::Refused(result) => (
+                    .await
+                    .map_err(|error| match error {
+                        RoutineDiscoveryError::Git(error) => {
+                            PreparedRoutineAdmissionError::Git(error)
+                        }
+                        other => PreparedRoutineAdmissionError::Discovery(other),
+                    })?;
+                match result {
+                    MarkedRemoteResolution::Refused(result) => (
                         Err(PreparedRefusal::Remote(PreparedRemoteRefusal::Prepare(
                             result,
                         ))),
                         cleared,
                         None,
                     ),
-                    MarkedRemotePrepareResult::Submit(submission) => {
-                        if cleared {
-                            return Err(wrong().into());
-                        }
-                        verify_current().await?;
-                        // This consumes the only actual committed CAS permit.
-                        let observation = submission.submit(&repository).await?;
-                        verify_current().await?;
-                        match observation {
-                            MarkedRemoteObservation::Unresolved(reason) => (
-                                Err(PreparedRefusal::Remote(PreparedRemoteRefusal::Unresolved(
-                                    reason,
-                                ))),
-                                false,
-                                None,
-                            ),
-                            MarkedRemoteObservation::Conclusive(proof) => {
-                                let (resolved, cleared) = owner
-                                    .resolve_marked_remote_routine(
-                                        host,
-                                        lease,
-                                        runtime,
-                                        &marker,
-                                        *proof,
-                                        &repository,
-                                        is_current,
-                                    )
-                                    .await?;
-                                match resolved {
-                                    MarkedRemoteResolution::Lost if cleared => (
-                                        Err(PreparedRefusal::Remote(
-                                            PreparedRemoteRefusal::ResolvedLoss,
-                                        )),
-                                        true,
-                                        None,
-                                    ),
-                                    MarkedRemoteResolution::Admitted(action) if !cleared => (
-                                        Ok(action.record().clone()),
-                                        false,
-                                        Some(MarkedAutomaticStart::Remote { action, repository }),
-                                    ),
-                                    _ => return Err(wrong().into()),
-                                }
-                            }
-                        }
-                    }
+                    MarkedRemoteResolution::Unresolved(reason) if !cleared => (
+                        Err(PreparedRefusal::Remote(PreparedRemoteRefusal::Unresolved(
+                            reason,
+                        ))),
+                        false,
+                        None,
+                    ),
+                    MarkedRemoteResolution::Lost if cleared => (
+                        Err(PreparedRefusal::Remote(PreparedRemoteRefusal::ResolvedLoss)),
+                        true,
+                        None,
+                    ),
+                    MarkedRemoteResolution::Admitted(action) if !cleared => (
+                        Ok(action.record().clone()),
+                        false,
+                        Some(MarkedAutomaticStart::Remote { action, repository }),
+                    ),
+                    _ => return Err(wrong().into()),
                 }
             }
         };

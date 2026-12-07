@@ -15,15 +15,7 @@ fn validate_prepared_remote(
 ) -> Result<(), RoutineStoreError> {
     request.validate()?;
     request.verify_attempt(attempt)?;
-    if !matches!(
-        request.admission.executor,
-        RoutineExecutionAgent::Agent { agent: Some(_), .. }
-    ) || request.admission.boot_witness.is_none()
-        || request.admission.execution_scope_id.is_none()
-    {
-        return Err(invalid("invalid prepared remote ACP admission"));
-    }
-    Ok(())
+    validate_marked_automatic_request(request)
 }
 
 /// The same prepared transaction, granting a definite no-effect observation
@@ -51,7 +43,12 @@ pub(in crate::routines) async fn prepare_marked_remote(
             request.owner_path(),
             request.routine_id(),
             &request.routine_run_id,
-            request.launch_id.as_deref(),
+            Some(
+                request
+                    .launch_id
+                    .as_deref()
+                    .unwrap_or(&request.routine_run_id),
+            ),
         )
         .await?
             && marked_nonadmission_is_known(&mut transaction, request, &nonadmission, true).await?
@@ -192,7 +189,7 @@ impl MarkedRemoteSubmitted {
         pool: &SqlitePool,
         recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
     ) -> Result<MarkedRemoteResolved, RoutineStoreError> {
-        let (result, loss) = resolve_remote_automatic_inner(
+        let (result, loss, property) = resolve_remote_automatic_inner(
             pool,
             &self.proof,
             RemoteClaimResolver::AdmittingOwner(self.request.admission.runtime),
@@ -211,6 +208,23 @@ impl MarkedRemoteSubmitted {
         };
         if !self.proof.won() {
             return Err(invalid("remote admitted row without winning proof"));
+        }
+        if self.request.admission.executor == RoutineExecutionAgent::Runtime {
+            let action =
+                property.ok_or_else(|| invalid("missing committed remote property snapshot"))?;
+            return Ok(MarkedRemoteResolved::PropertyAdmitted(Box::new(
+                MarkedAdmittedPropertyAction::committed_remote(
+                    action,
+                    self.request,
+                    self.proof,
+                    self.database,
+                    self.intent_id,
+                    self.repository_witness,
+                ),
+            )));
+        }
+        if property.is_some() {
+            return Err(invalid("unexpected remote property snapshot"));
         }
         let expected = ExpectedRemoteAutomatic {
             request: &self.request,
@@ -244,6 +258,7 @@ impl MarkedRemoteSubmitted {
 
 pub(in crate::routines) enum MarkedRemoteResolved {
     Admitted(Box<MarkedRemoteAction>),
+    PropertyAdmitted(Box<MarkedAdmittedPropertyAction>),
     Lost(Box<MarkedRemoteLoss>),
 }
 
@@ -313,6 +328,16 @@ impl ExpectedRemoteAutomatic<'_> {
         row: &JournalRow,
         record: &RoutineRunRecord,
     ) -> Result<bool, RoutineStoreError> {
+        Ok(self.matches_identity(connection, row, record).await?
+            && resolved_coordination_matches(connection, self.request, true).await?)
+    }
+
+    pub(super) async fn matches_identity(
+        &self,
+        connection: &mut SqliteConnection,
+        row: &JournalRow,
+        record: &RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
         validate_prepared_remote(self.request, self.proof.candidate())?;
         if !self.proof.won()
             || row.attempt.as_ref() != Some(self.proof.candidate())
@@ -320,7 +345,7 @@ impl ExpectedRemoteAutomatic<'_> {
         {
             return Ok(false);
         }
-        Ok(recorded_winner_matches(
+        recorded_winner_matches(
             connection,
             self.request.owner_path(),
             self.request.routine_id(),
@@ -329,8 +354,7 @@ impl ExpectedRemoteAutomatic<'_> {
             self.proof.claimed_by(),
             self.proof.claimed_at(),
         )
-        .await?
-            && resolved_coordination_matches(connection, self.request, true).await?)
+        .await
     }
 }
 
@@ -443,7 +467,12 @@ pub(super) async fn exact_resolved_loss(
             request.owner_path(),
             request.routine_id(),
             &request.routine_run_id,
-            request.launch_id.as_deref(),
+            Some(
+                request
+                    .launch_id
+                    .as_deref()
+                    .unwrap_or(&request.routine_run_id),
+            ),
         )
         .await?)
 }

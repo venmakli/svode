@@ -252,6 +252,9 @@ impl VerifiedDiscoveryStore<'_> {
             MarkedRemoteResolved::Admitted(action) => {
                 MarkedRemoteResolveStoreResult::Admitted(action)
             }
+            MarkedRemoteResolved::PropertyAdmitted(action) => {
+                MarkedRemoteResolveStoreResult::PropertyAdmitted(action)
+            }
             MarkedRemoteResolved::Lost(proof) => MarkedRemoteResolveStoreResult::Lost(proof),
         })
     }
@@ -262,23 +265,26 @@ impl VerifiedDiscoveryStore<'_> {
         &self,
         intent_id: uuid::Uuid,
         action: super::automatic_admission::MarkedAdmittedPropertyAction,
-        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<Option<super::automatic_admission::PermittedPropertyAction>, RoutineStoreError>
     {
         if !action.matches_marker(self.identity, intent_id) {
             return Err(unavailable_file());
         }
-        self.recheck_incarnation()?;
+        let candidate = action.repository_candidate(repository)?;
+        let check = async || {
+            self.recheck_property_repository(repository, candidate.as_ref(), &recheck)
+                .await
+        };
+        check().await?;
         let permit = super::automatic_admission::permit_marked_property_action(
             &self.entry.pool,
             action,
-            || {
-                self.recheck_incarnation()?;
-                recheck()
-            },
+            &check,
         )
         .await?;
-        self.recheck_incarnation()?;
+        check().await?;
         Ok(permit)
     }
 
@@ -287,24 +293,27 @@ impl VerifiedDiscoveryStore<'_> {
         intent_id: uuid::Uuid,
         action: super::automatic_admission::MarkedAdmittedPropertyAction,
         detail: &str,
-        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
         if !action.matches_marker(self.identity, intent_id) {
             return Err(unavailable_file());
         }
-        self.recheck_incarnation()?;
+        let candidate = action.repository_candidate(repository)?;
+        let check = async || {
+            self.recheck_property_repository(repository, candidate.as_ref(), &recheck)
+                .await
+        };
+        check().await?;
         let result = super::automatic_admission::fail_marked_property_action(
             &self.entry.pool,
             action,
             chrono::Utc::now(),
             detail,
-            || {
-                self.recheck_incarnation()?;
-                recheck()
-            },
+            &check,
         )
         .await?;
-        self.recheck_incarnation()?;
+        check().await?;
         Ok(result)
     }
 
@@ -314,25 +323,28 @@ impl VerifiedDiscoveryStore<'_> {
         permit: super::automatic_admission::PermittedPropertyAction,
         owner: super::model::RoutineExecutionOwner,
         outcome: Result<(), &str>,
-        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
     ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
         if !permit.matches_marker(self.identity, intent_id) {
             return Err(unavailable_file());
         }
-        self.recheck_incarnation()?;
+        let candidate = permit.repository_candidate(repository)?;
+        let check = async || {
+            self.recheck_property_repository(repository, candidate.as_ref(), &recheck)
+                .await
+        };
+        check().await?;
         let result = super::automatic_admission::settle_permitted_property_action_on(
             &self.entry.pool,
             permit,
             owner,
             chrono::Utc::now(),
             outcome,
-            || {
-                self.recheck_incarnation()?;
-                recheck()
-            },
+            &check,
         )
         .await?;
-        self.recheck_incarnation()?;
+        check().await?;
         Ok(result)
     }
 
@@ -345,6 +357,27 @@ impl VerifiedDiscoveryStore<'_> {
             super::operational::read_exact_discovery_settlement(&self.entry.pool, expected).await?;
         self.recheck_incarnation()?;
         Ok(settled)
+    }
+
+    async fn recheck_property_repository(
+        &self,
+        repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,
+        candidate: Option<&crate::git::access::RoutineClaimAttempt>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<(), RoutineStoreError> {
+        self.recheck_incarnation()?;
+        recheck()?;
+        if let Some(repository) = repository {
+            if !repository
+                .verify_current(candidate)
+                .await
+                .map_err(|_| unavailable_file())?
+            {
+                return Err(unavailable_file());
+            }
+        }
+        self.recheck_incarnation()?;
+        recheck()
     }
 }
 
@@ -384,6 +417,7 @@ impl MarkedRemoteNoEffect {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub enum MarkedRemoteResolveStoreResult {
     Admitted(Box<super::automatic_admission::MarkedRemoteAction>),
+    PropertyAdmitted(Box<super::automatic_admission::MarkedAdmittedPropertyAction>),
     Lost(Box<super::automatic_admission::MarkedRemoteLoss>),
 }
 

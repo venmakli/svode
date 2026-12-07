@@ -48,9 +48,10 @@ use crate::{
     channel::RequestAddress,
     lifecycle::{Lifecycle, PropertyRoutineIntent, RoutineWorkProtection, Work, WorkLease},
     local::{
-        MarkedPropertySettlement, RoutineDiscoveryError, RoutineDiscoveryIntent,
-        RoutineDiscoveryMarker,
+        MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryError,
+        RoutineDiscoveryIntent, RoutineDiscoveryMarker,
     },
+    routine_execution::boot_witness::PreparedRemoteRefusal,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
@@ -63,6 +64,16 @@ use svode_core::routines::{
     model::{RoutineExecutionAgent, RoutineOwnerKind, RoutineRunInitiator},
     operational::{NewAdmittedRoutineRun, validate_admission},
     store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult, RoutineStoreState},
+};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_core::git::{
+    GitError,
+    access::{
+        ACCESS_STORE_FILE, PreparedRoutineRepository, RepositoryAccessSnapshot,
+        RepositoryAccessState, RoutineClaimAttempt,
+    },
+    cli::GitCli,
 };
 
 /// Internal operation identity for the actual accepted property Work, not a
@@ -83,6 +94,9 @@ pub enum PropertyActionError {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error(transparent)]
     Discovery(#[from] RoutineDiscoveryError),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[error(transparent)]
+    Git(#[from] GitError),
 }
 
 impl From<PageError> for PropertyActionError {
@@ -123,19 +137,26 @@ struct AcceptingSource<'a> {
     address: &'a ProjectAddress,
     space_id: Option<&'a str>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    retained: Option<&'a RetainedProperty>,
+    retained: Option<&'a RetainedProperty<'a>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     unmarked_run_id: Option<&'a str>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-struct RetainedProperty {
+struct RetainedProperty<'a> {
     protection: RoutineWorkProtection,
     intent: PropertyRoutineIntent,
     marker: RoutineDiscoveryMarker,
     space: PropertySpace,
     collection_key: String,
     store: Arc<RoutineStoreState>,
+    remote: Option<RemotePropertyBinding<'a>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct RemotePropertyBinding<'a> {
+    repository: Box<PreparedRoutineRepository<'a>>,
+    candidate: RoutineClaimAttempt,
 }
 
 /// Created only after descriptor-bound clearance by the exact accepting
@@ -157,7 +178,13 @@ impl VerifiedPropertyRoutineClearance<'_> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-impl RetainedProperty {
+impl RetainedProperty<'_> {
+    fn repository(&self) -> Option<&PreparedRoutineRepository<'_>> {
+        self.remote
+            .as_ref()
+            .map(|remote| remote.repository.as_ref())
+    }
+
     fn release(&self) -> Result<(), PropertyActionError> {
         if !self
             .protection
@@ -174,24 +201,61 @@ impl RetainedProperty {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub enum PreparedPropertyAdmissionResult {
-    Admitted(Box<AdmittedPreparedPropertyExecution>),
+    Admitted(Box<AdmittedPreparedPropertyExecution<'static>>),
     Refused {
         result: AutomaticAdmitResult,
         never_started_cleared: bool,
     },
 }
 
-/// The one-shot actual admitted local property action, with its original
-/// operation Work and physical discovery identity. Dropping it retains the
-/// fence; an ordinary saved-row read cannot recreate this handoff.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub struct AdmittedPreparedPropertyExecution {
-    action: MarkedAdmittedPropertyAction,
-    retained: RetainedProperty,
+pub enum PreparedRemotePropertyAdmissionResult<'a> {
+    Admitted(Box<AdmittedPreparedPropertyExecution<'a>>),
+    Refused {
+        result: PreparedRemoteRefusal,
+        never_started_cleared: bool,
+    },
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-impl AdmittedPreparedPropertyExecution {
+enum PreparedPropertyKind<'a> {
+    Local {
+        repository_id: String,
+        expires_at: chrono::DateTime<Utc>,
+    },
+    Remote {
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        snapshot: Box<RepositoryAccessSnapshot>,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum PreparedPropertyRefusal {
+    Local(AutomaticAdmitResult),
+    Remote(PreparedRemoteRefusal),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum PreparedPropertyResult<'a> {
+    Admitted(Box<AdmittedPreparedPropertyExecution<'a>>),
+    Refused {
+        result: PreparedPropertyRefusal,
+        never_started_cleared: bool,
+    },
+}
+
+/// The one-shot actual admitted marked property action, with its original
+/// operation Work and physical discovery identity. Dropping it retains the
+/// fence; an ordinary saved-row read cannot recreate this handoff.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct AdmittedPreparedPropertyExecution<'a> {
+    action: MarkedAdmittedPropertyAction,
+    retained: RetainedProperty<'a>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl AdmittedPreparedPropertyExecution<'_> {
     pub fn record(&self) -> &svode_core::routines::model::RoutineRunRecord {
         self.action.action().record()
     }
@@ -258,6 +322,103 @@ pub async fn admit_prepared_local_property_action(
     coordination: AutomaticCoordination,
     expires_at: chrono::DateTime<Utc>,
 ) -> Result<PreparedPropertyAdmissionResult, PropertyActionError> {
+    match admit_prepared_property_action(
+        host,
+        owner,
+        lease,
+        runtime,
+        lifecycle,
+        work,
+        project,
+        space_id,
+        run,
+        coordination,
+        PreparedPropertyKind::Local {
+            repository_id: repository_id.to_owned(),
+            expires_at,
+        },
+    )
+    .await?
+    {
+        PreparedPropertyResult::Admitted(execution) => {
+            Ok(PreparedPropertyAdmissionResult::Admitted(execution))
+        }
+        PreparedPropertyResult::Refused {
+            result: PreparedPropertyRefusal::Local(result),
+            never_started_cleared,
+        } => Ok(PreparedPropertyAdmissionResult::Refused {
+            result,
+            never_started_cleared,
+        }),
+        _ => Err(PropertyActionError::Unavailable),
+    }
+}
+
+/// The original accepted property Operation now uses the actual shared
+/// remote prepare/permit/submit/resolve path. No process or ACP scope.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub async fn admit_prepared_remote_property_action<'a>(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    runtime: &ProjectRuntime,
+    lifecycle: &Lifecycle,
+    work: &WorkLease,
+    project: &ProjectAddress,
+    space_id: Option<&str>,
+    run: NewAdmittedRoutineRun<'_>,
+    access: &'a RepositoryAccessState,
+    cli: &'a GitCli,
+    snapshot: &RepositoryAccessSnapshot,
+    coordination: AutomaticCoordination,
+) -> Result<PreparedRemotePropertyAdmissionResult<'a>, PropertyActionError> {
+    match admit_prepared_property_action(
+        host,
+        owner,
+        lease,
+        runtime,
+        lifecycle,
+        work,
+        project,
+        space_id,
+        run,
+        coordination,
+        PreparedPropertyKind::Remote {
+            access,
+            cli,
+            snapshot: Box::new(snapshot.clone()),
+        },
+    )
+    .await?
+    {
+        PreparedPropertyResult::Admitted(execution) => {
+            Ok(PreparedRemotePropertyAdmissionResult::Admitted(execution))
+        }
+        PreparedPropertyResult::Refused {
+            result: PreparedPropertyRefusal::Remote(result),
+            never_started_cleared,
+        } => Ok(PreparedRemotePropertyAdmissionResult::Refused {
+            result,
+            never_started_cleared,
+        }),
+        _ => Err(PropertyActionError::Unavailable),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn admit_prepared_property_action<'a>(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    runtime: &ProjectRuntime,
+    lifecycle: &Lifecycle,
+    work: &WorkLease,
+    project: &ProjectAddress,
+    space_id: Option<&str>,
+    run: NewAdmittedRoutineRun<'_>,
+    coordination: AutomaticCoordination,
+    kind: PreparedPropertyKind<'a>,
+) -> Result<PreparedPropertyResult<'a>, PropertyActionError> {
     validate_admission(&run)?;
     let source = AcceptingSource {
         host,
@@ -283,11 +444,49 @@ pub async fn admit_prepared_local_property_action(
             run.definition.action,
             RoutineAction::UpdateProperties { .. }
         )
-        || expires_at < run.accepted_at
     {
         return Err(PropertyActionError::Unavailable);
     }
-    let request = AutomaticAdmission::new(repository_id, coordination, run.clone())?;
+    let (request, expires_at, repository) = match kind {
+        PreparedPropertyKind::Local {
+            repository_id,
+            expires_at,
+        } => {
+            if expires_at < run.accepted_at {
+                return Err(PropertyActionError::Unavailable);
+            }
+            (
+                AutomaticAdmission::new(&repository_id, coordination, run.clone())?,
+                Some(expires_at),
+                None,
+            )
+        }
+        PreparedPropertyKind::Remote {
+            access,
+            cli,
+            snapshot,
+        } => {
+            let repository = PreparedRoutineRepository::observe(
+                access,
+                cli,
+                &space.space,
+                &host.config_dir().join(ACCESS_STORE_FILE),
+                &snapshot,
+            )
+            .await?
+            .ok_or(PropertyActionError::Unavailable)?;
+            if !repository.repository_path().starts_with(&space.project)
+                || !space.space.starts_with(repository.repository_path())
+            {
+                return Err(PropertyActionError::Unavailable);
+            }
+            (
+                AutomaticAdmission::new(repository.repository_id(), coordination, run.clone())?,
+                None,
+                Some(Box::new(repository)),
+            )
+        }
+    };
     let collection = resolve_owner(
         &space.project,
         &space.space,
@@ -365,48 +564,96 @@ pub async fn admit_prepared_local_property_action(
     if marker.database_incarnation() != database || !is_current() {
         return Err(PropertyActionError::Unavailable);
     }
-    let (result, cleared) = owner
-        .admit_marked_routine(
-            host,
-            lease,
-            runtime,
-            &marker,
-            &MarkedRoutineAdmission::LocalAutomatic {
-                request: &request,
-                expires_at,
-            },
-            is_current,
-        )
-        .await?;
+    let (admitted, cleared) = if let Some(repository) = repository.as_deref() {
+        let (result, cleared) = owner
+            .admit_marked_remote_routine(
+                host, lease, runtime, &marker, &request, repository, is_current,
+            )
+            .await?;
+        let admitted = match result {
+            MarkedRemoteResolution::PropertyAdmitted(action) if !cleared => Ok(action),
+            MarkedRemoteResolution::Refused(result) => Err(PreparedPropertyRefusal::Remote(
+                PreparedRemoteRefusal::Prepare(result),
+            )),
+            MarkedRemoteResolution::Lost if cleared => Err(PreparedPropertyRefusal::Remote(
+                PreparedRemoteRefusal::ResolvedLoss,
+            )),
+            MarkedRemoteResolution::Unresolved(reason) if !cleared => Err(
+                PreparedPropertyRefusal::Remote(PreparedRemoteRefusal::Unresolved(reason)),
+            ),
+            _ => return Err(PropertyActionError::Unavailable),
+        };
+        (admitted, cleared)
+    } else {
+        let (result, cleared) = owner
+            .admit_marked_routine(
+                host,
+                lease,
+                runtime,
+                &marker,
+                &MarkedRoutineAdmission::LocalAutomatic {
+                    request: &request,
+                    expires_at: expires_at.ok_or(PropertyActionError::Unavailable)?,
+                },
+                is_current,
+            )
+            .await?;
+        let admitted = match result {
+            MarkedRoutineAdmitResult::LocalPropertyAdmitted(action) if !cleared => Ok(action),
+            MarkedRoutineAdmitResult::LocalAutomatic(result)
+                if !matches!(result, AutomaticAdmitResult::Admitted(_)) =>
+            {
+                Err(PreparedPropertyRefusal::Local(result))
+            }
+            _ => return Err(PropertyActionError::Unavailable),
+        };
+        (admitted, cleared)
+    };
     if !is_current() {
         return Err(PropertyActionError::Unavailable);
     }
-    let retained = RetainedProperty {
+    let mut retained = RetainedProperty {
         protection,
         intent,
         marker,
         space,
         collection_key,
         store: runtime.routines().clone(),
+        remote: None,
     };
-    match result {
-        MarkedRoutineAdmitResult::LocalPropertyAdmitted(action)
-            if !cleared && source.belongs(&retained.space, action.action()) =>
-        {
-            Ok(PreparedPropertyAdmissionResult::Admitted(Box::new(
+    match admitted {
+        Ok(action) if !cleared && source.belongs(&retained.space, action.action()) => {
+            if let Some(repository) = repository {
+                let candidate = action
+                    .remote_candidate()
+                    .ok_or(PropertyActionError::Unavailable)?
+                    .clone();
+                if !repository.verify_current(Some(&candidate)).await?
+                    || !retained
+                        .protection
+                        .matches_property(lease, &retained.intent)
+                {
+                    return Err(PropertyActionError::Unavailable);
+                }
+                retained.remote = Some(RemotePropertyBinding {
+                    repository,
+                    candidate,
+                });
+            } else if action.remote_candidate().is_some() {
+                return Err(PropertyActionError::Unavailable);
+            }
+            Ok(PreparedPropertyResult::Admitted(Box::new(
                 AdmittedPreparedPropertyExecution {
                     action: *action,
                     retained,
                 },
             )))
         }
-        MarkedRoutineAdmitResult::LocalAutomatic(result)
-            if !matches!(result, AutomaticAdmitResult::Admitted(_)) =>
-        {
+        Err(result) => {
             if cleared {
                 retained.release()?;
             }
-            Ok(PreparedPropertyAdmissionResult::Refused {
+            Ok(PreparedPropertyResult::Refused {
                 result,
                 never_started_cleared: cleared,
             })
@@ -520,6 +767,16 @@ impl AcceptingSource<'_> {
         if let Some(retained) = self.retained {
             if !self.current_retained() {
                 return Err(PropertyActionError::Unavailable);
+            }
+            if let Some(remote) = &retained.remote {
+                if !remote
+                    .repository
+                    .verify_current(Some(&remote.candidate))
+                    .await?
+                    || !self.current_retained()
+                {
+                    return Err(PropertyActionError::Unavailable);
+                }
             }
             self.owner
                 .verify_routine_discovery(self.host, self.lease, self.runtime, &retained.marker)
@@ -688,6 +945,7 @@ impl AcceptingSource<'_> {
                         self.runtime,
                         &retained.marker,
                         MarkedPropertySettlement::BeforeAction { action, detail },
+                        retained.repository(),
                         || self.current_retained(),
                     )
                     .await?;
@@ -808,6 +1066,7 @@ where
                     runtime,
                     &retained.marker,
                     *action,
+                    retained.repository(),
                     || source.current_retained(),
                 )
                 .await?
@@ -888,6 +1147,7 @@ where
                     permit: Box::new(permit),
                     outcome,
                 },
+                retained.repository(),
                 || source.current_retained(),
             )
             .await?;
@@ -990,20 +1250,25 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::new_with_remote(None).await
+        }
+
+        async fn new_with_remote(remote: Option<&Path>) -> Self {
             let root = tempfile::tempdir().unwrap();
             let project = root.path().join("project");
+            // Real independent local clone; no cross-filesystem relocation
+            // of a Git directory or provider/network is needed.
+            let mut git = std::process::Command::new("git");
+            if let Some(remote) = remote {
+                git.args(["clone", "--no-hardlinks", "-q"])
+                    .arg(remote)
+                    .arg(&project);
+            } else {
+                git.args(["init", "-q"]).arg(&project);
+            }
+            assert!(git.status().unwrap().success());
             fs::create_dir_all(project.join(".svode")).unwrap();
             fs::write(project.join(".svode/config.json"), r#"{"name":"Project"}"#).unwrap();
-            // A real local Git repository, never a user project or network.
-            assert!(
-                std::process::Command::new("git")
-                    .arg("init")
-                    .arg("-q")
-                    .arg(&project)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
             fs::create_dir(project.join("tasks")).unwrap();
             fs::create_dir(project.join("people")).unwrap();
             fs::write(project.join("tasks/schema.yaml"),
@@ -1230,7 +1495,7 @@ mod tests {
             lifecycle: &Lifecycle,
             work: &WorkLease,
             seed: &SeededAction,
-        ) -> Box<AdmittedPreparedPropertyExecution> {
+        ) -> Box<AdmittedPreparedPropertyExecution<'static>> {
             let PreparedPropertyAdmissionResult::Admitted(execution) = self
                 .prepared(lifecycle, work, seed, "run", "fixture-repo")
                 .await
@@ -1249,7 +1514,7 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         async fn execute_prepared<F, Fut>(
             &self,
-            execution: Box<AdmittedPreparedPropertyExecution>,
+            execution: Box<AdmittedPreparedPropertyExecution<'_>>,
             authorize: F,
         ) -> Result<RoutineRunTerminalStatus, PropertyActionError>
         where
@@ -2416,5 +2681,688 @@ mod tests {
             .unwrap(),
             "admitted"
         );
+    }
+
+    // These are actual local bare Git repositories and independent clone
+    // directories, each with its existing protected Collection/store owner.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct RemotePropertyFixture {
+        _root: tempfile::TempDir,
+        bare: PathBuf,
+        cli: GitCli,
+        first: Fixture,
+        second: Fixture,
+        first_access: RepositoryAccessState,
+        second_access: RepositoryAccessState,
+        first_snapshot: RepositoryAccessSnapshot,
+        second_snapshot: RepositoryAccessSnapshot,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl RemotePropertyFixture {
+        async fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let bare = root.path().join("remote.git");
+            let cli = GitCli::detect().unwrap();
+            Self::git(
+                &cli,
+                root.path(),
+                &["init", "--bare", bare.to_str().unwrap()],
+            )
+            .await;
+            let first = Fixture::new_with_remote(Some(&bare)).await;
+            let second = Fixture::new_with_remote(Some(&bare)).await;
+            let first_access = RepositoryAccessState::new();
+            let second_access = RepositoryAccessState::new();
+            let first_snapshot = first_access
+                .verify_requested(
+                    &cli,
+                    &first.project,
+                    &first.host.config_dir().join(ACCESS_STORE_FILE),
+                    false,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            let second_snapshot = second_access
+                .verify_requested(
+                    &cli,
+                    &second.project,
+                    &second.host.config_dir().join(ACCESS_STORE_FILE),
+                    false,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            Self {
+                _root: root,
+                bare,
+                cli,
+                first,
+                second,
+                first_access,
+                second_access,
+                first_snapshot,
+                second_snapshot,
+            }
+        }
+
+        async fn git(cli: &GitCli, path: &Path, args: &[&str]) -> String {
+            let result = cli.exec(path, args).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{args:?}: {}", result.stderr);
+            result.stdout.trim().to_owned()
+        }
+
+        async fn claims(&self) -> String {
+            Self::git(
+                &self.cli,
+                &self.bare,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    "refs/svode/routines/",
+                ],
+            )
+            .await
+        }
+
+        fn hook(&self, body: &str) {
+            svode_testkit::write_executable(
+                self.bare.join("hooks/pre-receive"),
+                format!("#!/bin/sh\nset -eu\nwhile read old new ref; do\n case \"$ref\" in refs/svode/routines/*)\n{body}\n;; esac\ndone\n"),
+            ).unwrap();
+        }
+
+        async fn admit<'a>(
+            &'a self,
+            first: bool,
+            lifecycle: &Lifecycle,
+            work: &WorkLease,
+            seed: &SeededAction,
+            id: &str,
+        ) -> Result<PreparedRemotePropertyAdmissionResult<'a>, PropertyActionError> {
+            let (f, access, snapshot) = if first {
+                (&self.first, &self.first_access, &self.first_snapshot)
+            } else {
+                (&self.second, &self.second_access, &self.second_snapshot)
+            };
+            admit_prepared_remote_property_action(
+                &f.host,
+                &f.owner,
+                &f.claim,
+                &f.runtime,
+                lifecycle,
+                work,
+                &f.address,
+                None,
+                seed.run(id),
+                access,
+                &self.cli,
+                snapshot,
+                SeededAction::coordination(),
+            )
+            .await
+        }
+
+        async fn admitted<'a>(
+            &'a self,
+            lifecycle: &Lifecycle,
+            work: &WorkLease,
+            seed: &SeededAction,
+        ) -> Box<AdmittedPreparedPropertyExecution<'a>> {
+            let PreparedRemotePropertyAdmissionResult::Admitted(execution) = self
+                .admit(true, lifecycle, work, seed, "run")
+                .await
+                .unwrap()
+            else {
+                panic!("actual remote property admission")
+            };
+            execution
+        }
+
+        async fn phase(f: &Fixture) -> String {
+            sqlx::query_scalar("SELECT phase FROM routine_automatic_admissions")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap()
+        }
+
+        async fn queue(f: &Fixture) -> (String, Option<String>) {
+            sqlx::query_as("SELECT state,json_extract(payload_json,'$.executionRunId') FROM routine_event_queue WHERE queue_key='queue'")
+                .fetch_one(&f.pool).await.unwrap()
+        }
+
+        async fn assert_unresolved(f: &Fixture, lifecycle: &Lifecycle, phase: &str, old: &[u8]) {
+            assert_eq!(Self::phase(f).await, phase);
+            assert_eq!(Self::queue(f).await, ("pending".into(), None));
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_remote_claims")
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+            assert_eq!(f.markers().len(), 1);
+            f.assert_fenced(lifecycle);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_actual_marker_intent_one_permit_page_and_terminal_clearance() {
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let trace = remote.bare.join("claim-trace");
+        remote.hook(&format!(r#"
+            test -f '{config}/routine-discovery-integrity-v1'
+            set -- '{config}/.rt'/routine-discovery-v1-*
+            test "$#" -eq 1
+            test -f "$1"
+            if [ -x /usr/bin/sqlite3 ]; then
+                intent=$(/usr/bin/sqlite3 -readonly '{db}' "SELECT count(*) FROM routine_automatic_admissions WHERE phase='intent' AND intent_json IS NOT NULL AND attempt_json IS NOT NULL AND routine_run_id IS NULL")
+                runs=$(/usr/bin/sqlite3 -readonly '{db}' 'SELECT count(*) FROM routine_runs')
+            else
+                intent=$(/usr/bin/python3 -c 'import sqlite3,sys; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True);print(c.execute("SELECT count(*) FROM routine_automatic_admissions WHERE phase=? AND intent_json IS NOT NULL AND attempt_json IS NOT NULL AND routine_run_id IS NULL",("intent",)).fetchone()[0])' '{db}')
+                runs=$(/usr/bin/python3 -c 'import sqlite3,sys; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True);print(c.execute("SELECT count(*) FROM routine_runs").fetchone()[0])' '{db}')
+            fi
+            test "$intent" = 1
+            test "$runs" = 0
+            printf submitted >> '{trace}'
+        "#, config=f.host.config_dir().display(), db=svode_core::routines::storage::database_path(&f.project).display(), trace=trace.display()));
+        let execution = remote.admitted(&lifecycle, &work, &seed).await;
+        assert_eq!(fs::read_to_string(&trace).unwrap(), "submitted");
+        assert_eq!(RemotePropertyFixture::phase(f).await, "admitted");
+        assert_eq!(
+            RemotePropertyFixture::queue(f).await,
+            ("active".into(), Some("run".into()))
+        );
+        assert_eq!(f.markers().len(), 1);
+        f.assert_fenced(&lifecycle);
+        assert!(execution.record().execution_scope.is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let refs = remote.claims().await;
+        assert_eq!(refs.lines().count(), 1);
+        let authorizations = std::sync::atomic::AtomicUsize::new(0);
+        let result = f
+            .execute_prepared(execution, |paths| {
+                let lifecycle = &lifecycle;
+                let authorizations = &authorizations;
+                async move {
+                    assert_eq!(RemotePropertyFixture::phase(f).await, "action_permitted");
+                    f.assert_fenced(lifecycle);
+                    assert_eq!(f.markers().len(), 1);
+                    assert!(paths.contains(&f.project.join("tasks/Item.md")));
+                    assert!(paths.contains(&f.project.join("people/Person.md")));
+                    authorizations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(paths)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, RoutineRunTerminalStatus::Done);
+        assert_eq!(authorizations.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(
+            fs::read_to_string(f.project.join("tasks/Item.md"))
+                .unwrap()
+                .contains("reviewed: true")
+        );
+        assert!(
+            fs::read_to_string(f.project.join("people/Person.md"))
+                .unwrap()
+                .contains("Item.md")
+        );
+        f.assert_history(result, None, "completed").await;
+        assert!(f.markers().is_empty());
+        assert!(!lifecycle.has_pending_work());
+        assert!(
+            f.execute(|_| std::future::ready(Err(AppError::General("must not replay".into()))))
+                .await
+                .is_err()
+        );
+        assert_eq!(remote.claims().await, refs);
+        assert_eq!(fs::read_to_string(trace).unwrap(), "submitted");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_competing_real_clones_exact_loss_never_replays() {
+        let remote = RemotePropertyFixture::new().await;
+        let a = &remote.first;
+        let b = &remote.second;
+        let sa = a.seed(fields(), CollectionEvent::ItemCreated).await;
+        let sb = b.seed(fields(), CollectionEvent::ItemCreated).await;
+        let la = a.lifecycle();
+        let lb = b.lifecycle();
+        let wa = a.work(&la);
+        let wb = b.work(&lb);
+        let (ra, rb) = tokio::join!(
+            remote.admit(true, &la, &wa, &sa, "run"),
+            remote.admit(false, &lb, &wb, &sb, "run")
+        );
+        let (winner, win_lifecycle, loser, lose_lifecycle, lose_seed, lose_first, action) =
+            match (ra.unwrap(), rb.unwrap()) {
+                (
+                    PreparedRemotePropertyAdmissionResult::Admitted(action),
+                    PreparedRemotePropertyAdmissionResult::Refused {
+                        result: PreparedRemoteRefusal::ResolvedLoss,
+                        never_started_cleared: true,
+                    },
+                ) => (a, &la, b, &lb, &sb, false, action),
+                (
+                    PreparedRemotePropertyAdmissionResult::Refused {
+                        result: PreparedRemoteRefusal::ResolvedLoss,
+                        never_started_cleared: true,
+                    },
+                    PreparedRemotePropertyAdmissionResult::Admitted(action),
+                ) => (b, &lb, a, &la, &sa, true, action),
+                _ => panic!("exact actual winner and loss required"),
+            };
+        assert_eq!(RemotePropertyFixture::phase(loser).await, "lost");
+        assert_eq!(
+            RemotePropertyFixture::queue(loser).await,
+            ("completed".into(), None)
+        );
+        assert!(read_run_by_id(&loser.pool, "run").await.unwrap().is_none());
+        assert!(loser.markers().is_empty());
+        assert!(!lose_lifecycle.has_pending_work());
+        let old = fs::read(loser.project.join("tasks/Item.md")).unwrap();
+        assert_eq!(
+            winner
+                .execute_prepared(action, |paths| std::future::ready(Ok(paths)))
+                .await
+                .unwrap(),
+            RoutineRunTerminalStatus::Done
+        );
+        assert!(!win_lifecycle.has_pending_work());
+        let refs = remote.claims().await;
+        assert_eq!(refs.lines().count(), 1);
+        let retry = loser.work(lose_lifecycle);
+        assert!(matches!(
+            remote
+                .admit(lose_first, lose_lifecycle, &retry, lose_seed, "retry")
+                .await
+                .unwrap(),
+            PreparedRemotePropertyAdmissionResult::Refused {
+                result: PreparedRemoteRefusal::Prepare(
+                    svode_core::routines::automatic_admission::PrepareRemoteResult::Consumed
+                ),
+                never_started_cleared: false
+            }
+        ));
+        assert_eq!(loser.markers().len(), 1);
+        assert_eq!(fs::read(loser.project.join("tasks/Item.md")).unwrap(), old);
+        assert_eq!(remote.claims().await, refs);
+        drop(retry);
+        loser.assert_fenced(lose_lifecycle);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_prepared_and_post_cas_sql_unknown_never_replay() {
+        for (transition, phase, submitted) in
+            [("intent", "prepared", false), ("admitted", "intent", true)]
+        {
+            let remote = RemotePropertyFixture::new().await;
+            let f = &remote.first;
+            let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+            let lifecycle = f.lifecycle();
+            let work = f.work(&lifecycle);
+            let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+            sqlx::query(&format!("CREATE TRIGGER refuse_transition BEFORE UPDATE OF phase ON routine_automatic_admissions WHEN NEW.phase='{transition}' BEGIN SELECT RAISE(ABORT,'fixture lost response'); END"))
+                .execute(&f.pool).await.unwrap();
+            assert!(
+                remote
+                    .admit(true, &lifecycle, &work, &seed, "run")
+                    .await
+                    .is_err()
+            );
+            RemotePropertyFixture::assert_unresolved(f, &lifecycle, phase, &old).await;
+            let refs = remote.claims().await;
+            assert_eq!(!refs.is_empty(), submitted);
+            let pending = svode_core::routines::automatic_admission::pending_remote_claims(&f.pool)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(pending.may_have_submitted, submitted);
+            if submitted {
+                let observed = remote
+                    .first_access
+                    .observe_routine_claim(&remote.cli, &f.project, &pending.candidate)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(observed, svode_core::git::access::RoutineClaimObservation::Proven(proof) if proof.won())
+                );
+            }
+            sqlx::query("DROP TRIGGER refuse_transition")
+                .execute(&f.pool)
+                .await
+                .unwrap();
+            let retry = f.work(&lifecycle);
+            assert!(matches!(
+                remote
+                    .admit(true, &lifecycle, &retry, &seed, "retry")
+                    .await
+                    .unwrap(),
+                PreparedRemotePropertyAdmissionResult::Refused {
+                    result: PreparedRemoteRefusal::Prepare(
+                        svode_core::routines::automatic_admission::PrepareRemoteResult::Pending
+                    ),
+                    never_started_cleared: false
+                }
+            ));
+            assert_eq!(remote.claims().await, refs);
+            assert_eq!(f.markers().len(), 2);
+            assert!(
+                f.execute(|_| std::future::ready(Err(AppError::General(
+                    "must not execute".into()
+                ))))
+                .await
+                .is_err()
+            );
+            assert_eq!(RemotePropertyFixture::phase(f).await, phase);
+            assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_unknown_rejection_and_actual_cas_retarget_retains() {
+        for retarget in [false, true] {
+            let remote = RemotePropertyFixture::new().await;
+            let f = &remote.first;
+            let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+            let lifecycle = f.lifecycle();
+            let work = f.work(&lifecycle);
+            let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+            if retarget {
+                let other = remote._root.path().join("other.git");
+                RemotePropertyFixture::git(
+                    &remote.cli,
+                    remote._root.path(),
+                    &["init", "--bare", other.to_str().unwrap()],
+                )
+                .await;
+                remote.hook(&format!(
+                    "git --git-dir='{}' config remote.origin.url '{}'",
+                    f.project.join(".git").display(),
+                    other.display()
+                ));
+            } else {
+                remote.hook("exit 1");
+            }
+            let result = remote.admit(true, &lifecycle, &work, &seed, "run").await;
+            assert!(
+                result.is_err()
+                    || matches!(
+                        result.unwrap(),
+                        PreparedRemotePropertyAdmissionResult::Refused {
+                            result: PreparedRemoteRefusal::Unresolved(_),
+                            never_started_cleared: false
+                        }
+                    )
+            );
+            RemotePropertyFixture::assert_unresolved(f, &lifecycle, "intent", &old).await;
+            assert_eq!(!remote.claims().await.is_empty(), retarget);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_wrong_work_snapshot_stale_and_permit_unknown() {
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let wrong = lifecycle
+            .admit(Work::Operation {
+                operation: "page_update".into(),
+                address: f.work_address(),
+            })
+            .unwrap();
+        assert!(
+            remote
+                .admit(true, &lifecycle, &wrong, &seed, "wrong")
+                .await
+                .is_err()
+        );
+        drop(wrong);
+        let work = f.work(&lifecycle);
+        assert!(
+            admit_prepared_remote_property_action(
+                &f.host,
+                &f.owner,
+                &f.claim,
+                &f.runtime,
+                &lifecycle,
+                &work,
+                &f.address,
+                None,
+                seed.run("foreign"),
+                &remote.first_access,
+                &remote.cli,
+                &remote.second_snapshot,
+                SeededAction::coordination(),
+            )
+            .await
+            .is_err()
+        );
+        drop(work);
+        assert!(f.markers().is_empty());
+        assert!(remote.claims().await.is_empty());
+        sqlx::query("UPDATE routine_event_queue SET state='failed' WHERE queue_key='queue'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let stale = f.work(&lifecycle);
+        assert!(matches!(
+            remote
+                .admit(true, &lifecycle, &stale, &seed, "stale")
+                .await
+                .unwrap(),
+            PreparedRemotePropertyAdmissionResult::Refused {
+                result: PreparedRemoteRefusal::Prepare(
+                    svode_core::routines::automatic_admission::PrepareRemoteResult::Stale
+                ),
+                never_started_cleared: true
+            }
+        ));
+        assert!(f.markers().is_empty());
+        assert!(!lifecycle.has_pending_work());
+        assert!(remote.claims().await.is_empty());
+        sqlx::query("UPDATE routine_event_queue SET state='pending' WHERE queue_key='queue'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let work = f.work(&lifecycle);
+        let execution = remote.admitted(&lifecycle, &work, &seed).await;
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        sqlx::query("CREATE TRIGGER refuse_action BEFORE UPDATE OF phase ON routine_automatic_admissions WHEN NEW.phase='action_permitted' BEGIN SELECT RAISE(ABORT,'fixture lost action permission'); END").execute(&f.pool).await.unwrap();
+        assert!(
+            f.execute_prepared(
+                execution,
+                |_| -> std::future::Ready<Result<Vec<PathBuf>, AppError>> { panic!("no permit") }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(RemotePropertyFixture::phase(f).await, "admitted");
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        assert_eq!(f.markers().len(), 1);
+        drop(work);
+        f.assert_fenced(&lifecycle);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_changed_durable_winner_or_event_never_mutates() {
+        for tamper in [
+            "UPDATE routine_remote_claims SET claimed_by='changed'",
+            "UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.origin','changed') WHERE queue_key='queue'",
+        ] {
+            let remote = RemotePropertyFixture::new().await;
+            let f = &remote.first;
+            let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+            let lifecycle = f.lifecycle();
+            let work = f.work(&lifecycle);
+            let execution = remote.admitted(&lifecycle, &work, &seed).await;
+            let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+            sqlx::query(tamper).execute(&f.pool).await.unwrap();
+            assert!(
+                f.execute_prepared(
+                    execution,
+                    |_| -> std::future::Ready<Result<Vec<PathBuf>, AppError>> {
+                        panic!("different exact evidence")
+                    }
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(RemotePropertyFixture::phase(f).await, "admitted");
+            assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+            assert_eq!(f.markers().len(), 1);
+            drop(work);
+            f.assert_fenced(&lifecycle);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_retarget_after_permit_and_unknown_settlement_keep_fence() {
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = remote.admitted(&lifecycle, &work, &seed).await;
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        let other = remote._root.path().join("other.git");
+        RemotePropertyFixture::git(
+            &remote.cli,
+            remote._root.path(),
+            &["init", "--bare", other.to_str().unwrap()],
+        )
+        .await;
+        assert!(
+            f.execute_prepared(execution, |paths| {
+                let other = &other;
+                let cli = &remote.cli;
+                async move {
+                    RemotePropertyFixture::git(
+                        cli,
+                        &f.project,
+                        &["remote", "set-url", "origin", other.to_str().unwrap()],
+                    )
+                    .await;
+                    Ok(paths)
+                }
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(RemotePropertyFixture::phase(f).await, "action_permitted");
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        assert!(
+            read_run_by_id(&f.pool, "run")
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal_status
+                .is_none()
+        );
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = remote.admitted(&lifecycle, &work, &seed).await;
+        sqlx::query("CREATE TRIGGER refuse_settlement BEFORE UPDATE OF terminal_status ON routine_runs BEGIN SELECT RAISE(ABORT,'fixture unknown settlement'); END").execute(&f.pool).await.unwrap();
+        assert!(
+            f.execute_prepared(execution, |paths| std::future::ready(Ok(paths)))
+                .await
+                .is_err()
+        );
+        let item = fs::read_to_string(f.project.join("tasks/Item.md")).unwrap();
+        assert!(item.contains("reviewed: true"));
+        assert!(
+            read_run_by_id(&f.pool, "run")
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal_status
+                .is_none()
+        );
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        assert!(
+            f.execute(|_| std::future::ready(Err(AppError::General("must not replay".into()))))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(f.project.join("tasks/Item.md")).unwrap(),
+            item
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn remote_property_native_exact_before_action_failure_and_refused_page_settle() {
+        for missing in [false, true] {
+            let remote = RemotePropertyFixture::new().await;
+            let f = &remote.first;
+            let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+            let lifecycle = f.lifecycle();
+            let work = f.work(&lifecycle);
+            let execution = remote.admitted(&lifecycle, &work, &seed).await;
+            let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+            if missing {
+                fs::remove_file(f.project.join("tasks/Item.md")).unwrap();
+            }
+            let result = f
+                .execute_prepared(execution, |_| {
+                    assert!(!missing);
+                    std::future::ready(Err(AppError::General(
+                        "fixture denied exact Page plan".into(),
+                    )))
+                })
+                .await
+                .unwrap();
+            assert_eq!(result, RoutineRunTerminalStatus::Failed);
+            let reason = if missing {
+                RoutineRunReasonCode::DispatchFailed
+            } else {
+                RoutineRunReasonCode::ActionError
+            };
+            f.assert_history(result, Some(reason), "failed").await;
+            assert!(f.markers().is_empty());
+            assert!(!lifecycle.has_pending_work());
+            if !missing {
+                assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+            }
+            assert_eq!(remote.claims().await.lines().count(), 1);
+        }
     }
 }

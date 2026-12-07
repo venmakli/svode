@@ -42,9 +42,7 @@ pub use owner::{
     LocalOwner, LocalStartup, ProjectLease, lock_startup, server_lease_held, try_lock_startup,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use owner::{
-    MarkedPropertySettlement, MarkedRemotePrepareResult, MarkedRemoteResolution,
-};
+pub(crate) use owner::{MarkedPropertySettlement, MarkedRemoteResolution};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use owner::{
     RoutineDiscoveryDiagnostics, RoutineDiscoveryError, RoutineDiscoveryIntent,
