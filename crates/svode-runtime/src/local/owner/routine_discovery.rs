@@ -23,7 +23,7 @@ use svode_core::routines::{
         MarkedRemoteObservation, MarkedRemoteSubmission, MarkedRemoteSubmitted,
         PermittedPropertyAction, PrepareRemoteResult,
     },
-    boot_witness::RoutinePhysicalBootBinding,
+    boot_witness::{LocalBootObservation, RoutinePhysicalBootBinding},
     model::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
         RoutineOwnerKind,
@@ -40,8 +40,8 @@ use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 use uuid::Uuid;
 
 use super::{
-    Folder, LocalOwner, LockedFile, ProjectLease, StateDir, lock_ownership_transaction,
-    try_exclusive,
+    Folder, LocalOwner, LockedFile, ProjectLease, StateDir, instance_alive_locked,
+    lock_ownership_transaction, try_exclusive,
 };
 use crate::{
     identity::RuntimeHost,
@@ -106,6 +106,14 @@ pub struct RoutineDiscoveryMarker(MarkerRecord);
 
 /// Non-persistable observation of the exact installation anchor and set.
 pub(crate) struct RoutineDiscoveryCut(AnchorObservation);
+
+/// Only a current startup inventory's original anchor and local boot
+/// observation can open the historical counterpart of the marked store.
+struct PriorRecoveryBoot<'a> {
+    anchor: &'a RoutineDiscoveryCut,
+    observation: LocalBootObservation,
+    observe: &'a (dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+}
 
 impl RoutineDiscoveryCut {
     pub(crate) fn same_incarnation(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
@@ -1203,8 +1211,27 @@ impl LocalOwner {
             &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
         ) -> Result<(T, bool), RoutineDiscoveryError>,
     ) -> Result<(T, bool), RoutineDiscoveryError> {
+        self.with_verified_marked_store(host, lease, runtime, marker, None, current_work, operation)
+            .await
+    }
+
+    /// Prior recovery reuses this exact marked store/namespace transaction,
+    /// never the current owner's live Work or another clearing registry.
+    async fn with_verified_marked_store<T>(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        prior_boot: Option<PriorRecoveryBoot<'_>>,
+        current_work: impl Fn() -> bool + Sync,
+        operation: impl AsyncFnOnce(
+            &VerifiedDiscoveryStore<'_>,
+            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+        ) -> Result<(T, bool), RoutineDiscoveryError>,
+    ) -> Result<(T, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
-        if binding.runtime.instance_id != host.identity().instance_id {
+        if (binding.runtime.instance_id == host.identity().instance_id) == prior_boot.is_some() {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let source = self.observe_marker_source(host, lease, runtime, marker)?;
@@ -1233,7 +1260,22 @@ impl LocalOwner {
         let transaction = self.try_discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
         let inventory = namespace.verify_continuity()?;
+        // The same native ownership transaction is already held. Calling
+        // LocalOwner::instance_alive here would reacquire it and deadlock.
+        let recheck_prior_owner = || -> Result<(), RoutineDiscoveryError> {
+            if let Some(prior) = &prior_boot {
+                prior.anchor.0.same_incarnation(&inventory.anchor)?;
+                if instance_alive_locked(&namespace.dir, binding.runtime.instance_id)? {
+                    return Err(RoutineBootRecoveryError::OldOwnerLive.into());
+                }
+                if (prior.observe)()? != prior.observation {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+            }
+            Ok(())
+        };
         recheck()?;
+        recheck_prior_owner()?;
         let name = marker_name(binding.intent_id);
         let (current, observed) = namespace.read(&name, false)?;
         if current != marker.0 {
@@ -1249,6 +1291,7 @@ impl LocalOwner {
                     &inventory.anchor,
                 )?;
                 recheck()?;
+                recheck_prior_owner()?;
                 let (actual, file) = namespace.read(&name, false)?;
                 if actual != current || !same_snapshot(&snapshot, &file.metadata()?) {
                     return Err(RoutineDiscoveryError::Unverified);
@@ -1263,6 +1306,7 @@ impl LocalOwner {
         };
         let (result, clear) = operation(&verified, &check).await?;
         recheck()?;
+        recheck_prior_owner()?;
         self.recheck_verified_discovery_namespace(
             host,
             &transaction,
@@ -1297,6 +1341,71 @@ impl LocalOwner {
             &inventory.anchor,
         )?;
         Ok((result, false))
+    }
+
+    /// Recover the exact original prior ACP marker. The startup gate has
+    /// selected it from the anchored inventory, not from a requested run ID.
+    /// A durable already-released row may complete interrupted clearance;
+    /// the changed boot and ended old owner still need current proof.
+    pub(crate) async fn recover_prior_marked_acp_after_boot(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        anchor: &RoutineDiscoveryCut,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        current_startup: impl Fn() -> bool + Sync,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        if marker.action() != RoutineActionType::RunAgent
+            || marker.runtime().instance_id == host.identity().instance_id
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let observation = observe_boot()?;
+        let binding = &marker.0.binding;
+        let exact = binding.discovery_identity();
+        let (result, _) = self
+            .with_verified_marked_store(
+                host,
+                lease,
+                runtime,
+                marker,
+                Some(PriorRecoveryBoot {
+                    anchor,
+                    observation,
+                    observe: observe_boot,
+                }),
+                current_startup,
+                async |verified, check| {
+                    let result = verified
+                        .recover_marked_acp_after_boot(
+                            &exact,
+                            observation,
+                            chrono::Utc::now(),
+                            check,
+                        )
+                        .await?;
+                    if matches!(
+                        result,
+                        RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+                    ) {
+                        // No clear from a claimed result or absence. Re-read
+                        // the exact definitive durable release using the same
+                        // store owner and protect the final marker effect.
+                        check()?;
+                        if !verified.read_exact_settlement(&exact).await? {
+                            return Err(RoutineDiscoveryError::Unverified);
+                        }
+                        check()?;
+                        Ok((result, true))
+                    } else {
+                        Ok((result, false))
+                    }
+                },
+            )
+            .await?;
+        Ok(result)
     }
 
     pub(crate) async fn permit_marked_property_action(
@@ -1568,6 +1677,16 @@ impl LocalOwner {
             &inventory.anchor,
         )?;
         Ok(inventory)
+    }
+
+    /// Enumerate prior markers together with the same verified anchor
+    /// incarnation. Neither the caller nor a row supplies marker IDs.
+    pub(crate) fn read_prior_recovery_inventory(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<(RoutineDiscoveryCut, Vec<RoutineDiscoveryMarker>), RoutineDiscoveryError> {
+        let inventory = self.read_discovery_cut(host)?;
+        Ok((RoutineDiscoveryCut(inventory.anchor), inventory.markers))
     }
 
     /// Observe the actual complete anchored cut before any store read. The

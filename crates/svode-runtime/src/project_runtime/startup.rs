@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, Weak};
 use svode_core::index::IndexKey;
 use svode_core::page::{SpaceReadiness, registered_spaces, space_reference_status};
 use svode_core::project::registry;
-use svode_core::routines::boot_witness::RoutinePhysicalBootBinding;
-use svode_core::routines::model::{RoutineOwnerDescriptor, RoutineOwnerKind};
+use svode_core::routines::boot_witness::{LocalBootObservation, RoutinePhysicalBootBinding};
+use svode_core::routines::model::{RoutineActionType, RoutineOwnerDescriptor, RoutineOwnerKind};
 use svode_core::routines::store_state::{DatabaseIncarnation, RoutineStoreState};
 
 use crate::channel::RequestAddress;
@@ -19,7 +19,9 @@ use crate::local::{
     LocalOwner, Placement, ProjectLease, RoutineDiscoveryCut, RoutineDiscoveryError,
     RoutineDiscoveryMarker,
 };
-use crate::routine_execution::boot_witness::resolve_registered_routine_source;
+use crate::routine_execution::boot_witness::{
+    RoutineBootRecoveryError, observe_local_boot_session, resolve_registered_routine_source,
+};
 
 use super::ProjectRuntime;
 
@@ -393,6 +395,92 @@ impl StartupGate {
         result
     }
 
+    async fn recover_acp(
+        &self,
+        address: &ProjectAddress,
+        runtime: &ProjectRuntime,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let _scan = self.scan.lock().await;
+        // No recovery writer may obtain authority from a previously clean
+        // current owner or from an already-admitted current Work.
+        if self.inventory.lock().unwrap().clean.contains_key(address) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let result = self
+            .recover_acp_initial(address, runtime, observe_boot)
+            .await;
+        if result.is_err() {
+            self.unknown();
+        }
+        result
+    }
+
+    async fn recover_acp_initial(
+        &self,
+        address: &ProjectAddress,
+        runtime: &ProjectRuntime,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let unverified = || RoutineDiscoveryError::Unverified;
+        let registrations = self.registrations()?;
+        let registration = registrations
+            .iter()
+            .find(|entry| entry.id == address.project_id)
+            .ok_or_else(unverified)?;
+        let lease = self.claim(&registration.root).ok_or_else(unverified)?;
+        let claim = lease.observe_generation();
+        let target = self.target(address, &registrations, &lease)?;
+        let (anchor, markers) = self.owner.read_prior_recovery_inventory(&self.host)?;
+        if let Some(previous) = &self.inventory.lock().unwrap().anchor {
+            previous.same_incarnation(&anchor)?;
+        }
+        // Only the exact current registered original source may be
+        // inspected. Retargets, logical/physical aliases and other action
+        // types remain in the complete inventory and keep their fences.
+        let current_startup = || {
+            !self.inventory.lock().unwrap().clean.contains_key(address)
+                && self
+                    .registrations()
+                    .is_ok_and(|current| current == registrations)
+                && self
+                    .target(address, &registrations, &lease)
+                    .is_ok_and(|current| current == target)
+                && self
+                    .claim(&registration.root)
+                    .is_some_and(|current| current.matches_generation(&claim))
+        };
+        for marker in markers {
+            if marker.action() != RoutineActionType::RunAgent
+                || marker.project_id() != registration.id
+                || !marker
+                    .physical_binding()
+                    .matches_project_key(&registration.physical)
+                || marker.runtime().instance_id == self.host.identity().instance_id
+            {
+                continue;
+            }
+            self.owner
+                .recover_prior_marked_acp_after_boot(
+                    &self.host,
+                    &lease,
+                    runtime,
+                    &marker,
+                    &anchor,
+                    observe_boot,
+                    current_startup,
+                )
+                .await?;
+        }
+        // Recovery/clearance alone is not a clean startup credential.
+        // Re-read every applicable current verified store and the complete
+        // anchored inventory under this same startup owner and lease.
+        if !current_startup() {
+            return Err(unverified());
+        }
+        self.observe_initial(address, runtime.routines()).await
+    }
+
     async fn observe_initial(
         &self,
         address: &ProjectAddress,
@@ -485,6 +573,53 @@ impl ProjectRuntime {
             Lifecycle::with_startup_gate(host.identity().instance_id, guarantees, gate.clone());
         projects.startup = Some(gate);
         Ok((projects, lifecycle))
+    }
+
+    /// Prepared ACP recovery of an installation's prior exact anchored
+    /// markers for this project. No run, launch, scope or boot ID can be
+    /// supplied by the caller. Only a fresh native local observation may
+    /// establish the exceptional changed-boot settlement.
+    pub async fn recover_startup_acp_project(
+        &self,
+        address: &ProjectAddress,
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let observe = || {
+            observe_local_boot_session(&gate.host)
+                .map_err(RoutineBootRecoveryError::from)
+                .map_err(RoutineDiscoveryError::from)
+        };
+        self.recover_startup_acp_inner(address, &observe).await
+    }
+
+    async fn recover_startup_acp_inner(
+        &self,
+        address: &ProjectAddress,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let root = gate
+            .host
+            .resolve_project(address)
+            .map_err(|_| RoutineDiscoveryError::Unverified)?;
+        let root = Path::new(&root.path).canonicalize()?;
+        let _project = self.lifecycle_gate(&root).lock_owned().await;
+        gate.recover_acp(address, self, observe_boot).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn recover_startup_acp_with_test_observation(
+        &self,
+        address: &ProjectAddress,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        self.recover_startup_acp_inner(address, observe_boot).await
     }
 
     /// Initial observation uses only the existing current physical claim and

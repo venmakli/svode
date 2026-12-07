@@ -545,7 +545,32 @@ async fn admit_marker_acp(
     RoutineBootScope,
     LocalBootObservation,
 ) {
-    let mut admission = f.admission(false, true);
+    admit_marker_acp_with_state(
+        f,
+        intent,
+        id,
+        false,
+        bound,
+        bound,
+        fixture_boot(f.host.identity().machine.id),
+    )
+    .await
+}
+
+async fn admit_marker_acp_with_state(
+    f: &Fixture,
+    intent: &RoutineDiscoveryIntent,
+    id: &str,
+    child: bool,
+    bound: bool,
+    terminal: bool,
+    prior: LocalBootObservation,
+) -> (
+    RoutineDiscoveryMarker,
+    RoutineBootScope,
+    LocalBootObservation,
+) {
+    let mut admission = f.admission(child, true);
     let scope = RoutineBootScope {
         project_id: admission.project_id.clone(),
         owner: admission.owner.clone(),
@@ -563,7 +588,6 @@ async fn admit_marker_acp(
         &scope.owner,
     )
     .unwrap();
-    let prior = fixture_boot(scope.runtime.machine_id);
     admission.boot_witness = RoutineBootWitness::new_bound(scope.clone(), prior, physical);
     let definition = RoutineDefinition {
         name: Some("Routine".into()),
@@ -590,38 +614,61 @@ async fn admit_marker_acp(
         .prepare_routine_discovery(&f.host, &f.lease, &f.runtime, intent, &new_run())
         .await
         .unwrap();
-    let pool = f.root_pool().await;
+    let (key, dir) = if child {
+        (
+            IndexKey::Space {
+                project: f.project.clone(),
+                space_id: "child".into(),
+            },
+            f.project.join("child"),
+        )
+    } else {
+        (IndexKey::Root(f.project.clone()), f.project.clone())
+    };
+    let pool = f
+        .runtime
+        .routines()
+        .reopen_current_verified(&key, &dir)
+        .await
+        .unwrap();
     assert!(matches!(
         admit_run(&pool, new_run()).await.unwrap(),
         RoutineRunAdmitResult::Admitted(_)
     ));
     if bound {
         let scope_id = admission.execution_scope_id.unwrap();
-        #[cfg(target_os = "linux")]
-        let kind: ExecutionScopeKind = {
-            let unit = format!("svode-execution-{}.scope", scope_id.simple());
-            serde_json::from_value(serde_json::json!({
-                "kind": "linux_systemd",
-                "unit": unit,
-                "invocation": Uuid::new_v4().simple().to_string(),
-                "controlGroup": format!("/user.scope/{unit}"),
-            }))
-            .unwrap()
-        };
-        #[cfg(target_os = "macos")]
-        let kind = ExecutionScopeKind::UnixBootOnly;
-        let observation = ExecutionScopeObservation { id: scope_id, kind };
-        assert!(observation.valid());
+        let observation = fixture_execution_scope(scope_id);
         sqlx::query("UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = ?")
             .bind(serde_json::to_string(&observation).unwrap())
             .bind(id)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE routine_runs SET terminal_status = 'done', terminal_reason = 'original protocol result', terminal_observed_at = ?, updated_at = ?, session_status = NULL WHERE routine_run_id = ?")
+        if terminal {
+            sqlx::query("UPDATE routine_runs SET terminal_status = 'done', terminal_reason = 'original protocol result', terminal_observed_at = ?, updated_at = ?, session_status = NULL WHERE routine_run_id = ?")
             .bind("2026-12-07T12:34:57Z").bind("2026-12-07T12:34:57Z").bind(id).execute(&pool).await.unwrap();
+        }
     }
     (marker, scope, prior)
+}
+
+fn fixture_execution_scope(scope_id: Uuid) -> ExecutionScopeObservation {
+    #[cfg(target_os = "linux")]
+    let kind: ExecutionScopeKind = {
+        let unit = format!("svode-execution-{}.scope", scope_id.simple());
+        serde_json::from_value(serde_json::json!({
+            "kind": "linux_systemd",
+            "unit": unit,
+            "invocation": Uuid::new_v4().simple().to_string(),
+            "controlGroup": format!("/user.scope/{unit}"),
+        }))
+        .unwrap()
+    };
+    #[cfg(target_os = "macos")]
+    let kind = ExecutionScopeKind::UnixBootOnly;
+    let observation = ExecutionScopeObservation { id: scope_id, kind };
+    assert!(observation.valid());
+    observation
 }
 
 async fn release_marker_acp(
@@ -1424,6 +1471,16 @@ impl StartupFixture {
     }
 
     async fn restart_with(f: Fixture, project_id: String, after_close: impl FnOnce()) -> Self {
+        Self::restart_with_old_identity(f, project_id, |_| after_close())
+            .await
+            .0
+    }
+
+    async fn restart_with_old_identity<T>(
+        f: Fixture,
+        project_id: String,
+        after_close: impl FnOnce(&RuntimeHost) -> T,
+    ) -> (Self, T) {
         use crate::lifecycle::*;
         let Fixture {
             root,
@@ -1439,8 +1496,8 @@ impl StartupFixture {
         drop(runtime);
         drop(lease);
         drop(owner);
+        let retained = after_close(&host);
         drop(host);
-        after_close();
         let host = Arc::new(RuntimeHost::open(&config).unwrap());
         let owner = LocalOwner::elect_for_test(&host).unwrap();
         let address = host.local_project_address(project_id);
@@ -1462,15 +1519,18 @@ impl StartupFixture {
             .open_claimed_project(&NoEffects, &project, lease)
             .await
             .unwrap();
-        Self {
-            _root: root,
-            host,
-            owner,
-            project,
-            address,
-            runtime,
-            lifecycle,
-        }
+        (
+            Self {
+                _root: root,
+                host,
+                owner,
+                project,
+                address,
+                runtime,
+                lifecycle,
+            },
+            retained,
+        )
     }
 
     fn operation(&self, name: &str) -> crate::lifecycle::Work {
@@ -2151,3 +2211,6 @@ async fn startup_recovery_current_marked_work_is_not_historical_inventory() {
         marker.intent_id()
     );
 }
+
+#[path = "routine_startup_acp_recovery_tests.rs"]
+mod startup_acp_recovery;

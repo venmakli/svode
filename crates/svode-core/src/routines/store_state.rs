@@ -359,6 +359,30 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(result)
     }
 
+    /// Recover only this exact old ACP marker's admitted, bound row in the
+    /// same existing verified store and recovery transaction.
+    pub async fn recover_marked_acp_after_boot(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        observation: super::boot_witness::LocalBootObservation,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        self.recheck_incarnation()?;
+        let verify = || {
+            self.recheck_incarnation()?;
+            recheck()
+        };
+        super::operational::recover_marked_acp_after_boot(
+            &self.entry.pool,
+            expected,
+            observation,
+            observed_at,
+            verify,
+        )
+        .await
+    }
+
     pub async fn read_exact_settlement(
         &self,
         expected: &super::operational::DiscoveryRunIdentity<'_>,

@@ -918,6 +918,36 @@ pub struct DiscoveryRunIdentity<'a> {
     pub physical: &'a RoutinePhysicalBootBinding,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn read_discovery_inventory_row(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Option<(RoutineRunRecord, bool)>, RoutineStoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {} FROM routine_runs WHERE routine_run_id = ?",
+        recovery_inventory_projection()
+    ))
+    .bind(run_id)
+    .fetch_optional(connection)
+    .await?;
+    row.map(decode_inventory_row).transpose()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn matches_discovery_identity(
+    record: &RoutineRunRecord,
+    expected: &DiscoveryRunIdentity<'_>,
+) -> bool {
+    record.admission.as_ref().is_some_and(|admission| {
+        record.routine_run_id == expected.run_id
+            && record.routine_id == expected.routine_id
+            && admission.project_id == expected.project_id
+            && &admission.owner == expected.owner
+            && admission.runtime == expected.runtime
+            && admission.execution_scope_id == expected.execution_scope_id
+    })
+}
+
 /// Positive readback of one exact durable settled row. The verified pool
 /// owner independently protects the original database incarnation; this
 /// operation never settles a row, infers no effect or authorizes dispatch.
@@ -927,31 +957,16 @@ pub(super) async fn read_exact_discovery_settlement(
     expected: &DiscoveryRunIdentity<'_>,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin().await?;
-    let Some(row) = sqlx::query(&format!(
-        "SELECT {} FROM routine_runs WHERE routine_run_id = ?",
-        recovery_inventory_projection()
-    ))
-    .bind(expected.run_id)
-    .fetch_optional(&mut *transaction)
-    .await?
+    let Some((record, blocked)) =
+        read_discovery_inventory_row(&mut transaction, expected.run_id).await?
     else {
         return Ok(false);
     };
-    let (record, blocked) = decode_inventory_row(row)?;
-    let Some(admission) = record.admission.as_ref() else {
-        return Ok(false);
-    };
-    if blocked
-        || record.terminal_status.is_none()
-        || record.routine_run_id != expected.run_id
-        || record.routine_id != expected.routine_id
-        || admission.project_id != expected.project_id
-        || &admission.owner != expected.owner
-        || admission.runtime != expected.runtime
-        || admission.execution_scope_id != expected.execution_scope_id
+    if blocked || record.terminal_status.is_none() || !matches_discovery_identity(&record, expected)
     {
         return Ok(false);
     }
+    let admission = record.admission.as_ref().expect("exact admitted record");
     let settled = match (
         &admission.executor,
         expected.action,
@@ -1533,6 +1548,28 @@ pub async fn recover_admitted_run_after_boot(
     let Some(record) = run_by_id(&mut transaction, &verified_scope.routine_run_id).await? else {
         return Ok(NotFound);
     };
+    let result = recover_boot_on(
+        &mut transaction,
+        &record,
+        verified_scope,
+        verified_physical,
+        observation,
+        observed_at,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(result)
+}
+
+async fn recover_boot_on(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+    verified_scope: &RoutineBootScope,
+    verified_physical: &RoutinePhysicalBootBinding,
+    observation: Option<LocalBootObservation>,
+    observed_at: DateTime<Utc>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
     if record
         .admission
         .as_ref()
@@ -1548,13 +1585,13 @@ pub async fn recover_admitted_run_after_boot(
         || record
             .prior_boot_cessation(verified_scope, observation)
             .is_none()
-        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
+        || !super::automatic_admission::recovery_action_permitted(connection, record).await?
     {
         return Ok(InvalidTransition);
     }
     let result = apply_run_change(
-        &mut transaction,
-        &record,
+        connection,
+        record,
         observed_at,
         RoutineRunChange::Settle {
             status: RoutineRunTerminalStatus::Interrupted,
@@ -1565,7 +1602,6 @@ pub async fn recover_admitted_run_after_boot(
         record.execution_scope.is_some(),
     )
     .await?;
-    transaction.commit().await?;
     Ok(result)
 }
 
@@ -1585,6 +1621,28 @@ pub async fn release_admitted_scope_after_boot(
     let Some(record) = run_by_id(&mut transaction, &verified_scope.routine_run_id).await? else {
         return Ok(NotFound);
     };
+    let result = release_boot_on(
+        &mut transaction,
+        &record,
+        verified_scope,
+        verified_physical,
+        observation,
+        observed_at,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(result)
+}
+
+async fn release_boot_on(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+    verified_scope: &RoutineBootScope,
+    verified_physical: &RoutinePhysicalBootBinding,
+    observation: Option<LocalBootObservation>,
+    observed_at: DateTime<Utc>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
     if record
         .admission
         .as_ref()
@@ -1603,7 +1661,76 @@ pub async fn release_admitted_scope_after_boot(
     {
         return Ok(InvalidTransition);
     }
-    let result = release_terminal_scope_on(&mut transaction, &record, observed_at).await?;
+    let result = release_terminal_scope_on(connection, record, observed_at).await?;
+    Ok(result)
+}
+
+/// The prepared startup host owns the original verified store and marker.
+/// Derive the exact old ACP scope from the validated durable row within
+/// the same writer transaction; no caller scope or changed-boot proof can
+/// replace that row. Both outcome cases use the existing recovery writers.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn recover_marked_acp_after_boot(
+    pool: &SqlitePool,
+    expected: &DiscoveryRunIdentity<'_>,
+    observation: LocalBootObservation,
+    observed_at: DateTime<Utc>,
+    recheck: impl Fn() -> Result<(), RoutineStoreError>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Waiting for the SQLite writer does not preserve any host evidence.
+    recheck()?;
+    let Some((record, _)) = read_discovery_inventory_row(&mut transaction, expected.run_id).await?
+    else {
+        return Ok(NotFound);
+    };
+    if !matches_discovery_identity(&record, expected) {
+        return Ok(WrongOwner);
+    }
+    let admission = record.admission.as_ref().expect("exact admitted record");
+    if expected.action != RoutineActionType::RunAgent
+        || !matches!(admission.executor, RoutineExecutionAgent::Agent { .. })
+        || record.launch != RoutineRunLaunch::Acp
+        || expected.execution_scope_id.is_none()
+        || record.execution_scope.as_ref().map(|scope| scope.id) != expected.execution_scope_id
+        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
+    {
+        return Ok(InvalidTransition);
+    }
+    let scope = RoutineBootScope {
+        project_id: admission.project_id.clone(),
+        owner: admission.owner.clone(),
+        runtime: admission.runtime,
+        routine_id: record.routine_id.clone(),
+        routine_run_id: record.routine_run_id.clone(),
+        launch_id: record.launch_id.clone(),
+    };
+    recheck()?;
+    let result = if record.terminal_status.is_some() {
+        release_boot_on(
+            &mut transaction,
+            &record,
+            &scope,
+            expected.physical,
+            Some(observation),
+            observed_at,
+        )
+        .await?
+    } else {
+        recover_boot_on(
+            &mut transaction,
+            &record,
+            &scope,
+            expected.physical,
+            Some(observation),
+            observed_at,
+        )
+        .await?
+    };
+    // If proof changed after the update, roll back rather than emit that
+    // update under a stale marker, boot, owner or source observation.
+    recheck()?;
     transaction.commit().await?;
     Ok(result)
 }
