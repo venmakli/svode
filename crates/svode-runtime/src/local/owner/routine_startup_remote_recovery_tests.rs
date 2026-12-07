@@ -7,6 +7,7 @@ use svode_core::routines::{
     automatic_admission::{
         PrepareRemoteResult, pending_remote_claims, permit_remote_cas, prepare_remote_automatic,
     },
+    boot_witness::PropertyOwnerBootWitness,
     model::{MissedRuns, RoutineTimeBasis},
     operational::{RoutineScheduleState, schedule_state, write_schedule_state},
 };
@@ -110,7 +111,29 @@ async fn prepare(
     AutomaticAdmission,
     RoutineClaimAttempt,
 ) {
-    let mut admission = f.admission(false, true);
+    prepare_action(
+        f, remote, access, snapshot, prior, event, false, ROUTINE, RUN, "prior",
+    )
+    .await
+}
+
+async fn prepare_action(
+    f: &Fixture,
+    remote: &Remote,
+    access: &RepositoryAccessState,
+    snapshot: &RepositoryAccessSnapshot,
+    prior: LocalBootObservation,
+    event: bool,
+    property: bool,
+    routine_id: &str,
+    run_id: &str,
+    queue_key: &str,
+) -> (
+    RoutineDiscoveryIntent,
+    AutomaticAdmission,
+    RoutineClaimAttempt,
+) {
+    let mut admission = f.admission(false, !property);
     admission.initiator = RoutineRunInitiator::Automatic {
         participant_id: f.host.identity().owner().participant_id,
     };
@@ -144,38 +167,73 @@ async fn prepare(
         description: None,
         enabled: Some(true),
         trigger,
-        action: RoutineAction::RunAgent {
-            executor: "actor".into(),
+        action: if property {
+            RoutineAction::UpdateProperties {
+                target: RoutineActionTarget::TriggerItem,
+                set: std::collections::BTreeMap::from([(
+                    "status".into(),
+                    serde_json::json!("Done"),
+                )]),
+            }
+        } else {
+            RoutineAction::RunAgent {
+                executor: "actor".into(),
+            }
         },
         body: "Fixture".into(),
     };
     let fingerprint = execution_fingerprint(&definition);
-    let scope = RoutineBootScope {
-        project_id: admission.project_id.clone(),
-        owner: admission.owner.clone(),
-        runtime: admission.runtime,
-        routine_id: ROUTINE.into(),
-        routine_run_id: RUN.into(),
-        launch_id: format!("launch-{RUN}"),
-    };
     let (_, physical) = resolve_registered_routine_source(
         &f.host,
         &f.owner,
         &f.lease,
-        &scope.project_id,
-        scope.runtime.machine_id,
-        &scope.owner,
+        &admission.project_id,
+        admission.runtime.machine_id,
+        &admission.owner,
     )
     .unwrap();
-    admission.boot_witness = RoutineBootWitness::new_bound(scope.clone(), prior, physical);
+    let intent = RoutineDiscoveryIntent::generate();
+    let launch_id = if property {
+        assert!(event);
+        fs::create_dir_all(f.project.join("tasks")).unwrap();
+        fs::write(
+            f.project.join("tasks/Item.md"),
+            "---\nstatus: Todo\n---\nFixture Page\n",
+        )
+        .unwrap();
+        admission.property_owner_boot_witness = Some(Box::new(
+            PropertyOwnerBootWitness::new(
+                &admission,
+                routine_id,
+                run_id,
+                intent.id(),
+                f.host.identity().owner(),
+                physical,
+                prior,
+            )
+            .unwrap(),
+        ));
+        None
+    } else {
+        let scope = RoutineBootScope {
+            project_id: admission.project_id.clone(),
+            owner: admission.owner.clone(),
+            runtime: admission.runtime,
+            routine_id: routine_id.into(),
+            routine_run_id: run_id.into(),
+            launch_id: format!("launch-{run_id}"),
+        };
+        admission.boot_witness = RoutineBootWitness::new_bound(scope.clone(), prior, physical);
+        Some(scope.launch_id)
+    };
     let run = NewAdmittedRoutineRun {
-        routine_run_id: RUN,
-        routine_id: ROUTINE,
+        routine_run_id: run_id,
+        routine_id,
         definition_fingerprint: &fingerprint,
         definition: &definition,
         admission: &admission,
         operation_key: None,
-        launch_id: Some(&scope.launch_id),
+        launch_id: launch_id.as_deref(),
         accepted_at: fixture_time(),
     };
     let pool = f.root_pool().await;
@@ -206,15 +264,15 @@ async fn prepare(
             lineage_depth: 0,
             execution_run_id: None,
         };
-        sqlx::query("INSERT INTO routine_event_queue (queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,payload_json,observed_at,state) VALUES ('prior','prior','tasks',?, ?,?,'tasks/Item.md',?,?,'pending')")
-            .bind(ROUTINE).bind(&fingerprint).bind(CollectionEvent::ItemCreated.as_str())
+        sqlx::query("INSERT INTO routine_event_queue (queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,payload_json,observed_at,state) VALUES (?,'prior','tasks',?, ?,?,'tasks/Item.md',?,?,'pending')")
+            .bind(queue_key).bind(routine_id).bind(&fingerprint).bind(CollectionEvent::ItemCreated.as_str())
             .bind(serde_json::to_string(&payload).unwrap()).bind(fixture_time().to_rfc3339()).execute(&pool).await.unwrap();
         AutomaticCoordination::Event {
-            queue_key: "prior".into(),
+            queue_key: queue_key.into(),
             event_key: "prior".into(),
         }
     } else {
-        write_schedule_state(&pool, ".", ROUTINE, &fingerprint, BEFORE, DUE)
+        write_schedule_state(&pool, ".", routine_id, &fingerprint, BEFORE, DUE)
             .await
             .unwrap();
         AutomaticCoordination::Schedule {
@@ -222,7 +280,6 @@ async fn prepare(
             next: schedule(&fingerprint, true),
         }
     };
-    let intent = RoutineDiscoveryIntent::generate();
     f.owner
         .prepare_routine_discovery(&f.host, &f.lease, &f.runtime, &intent, &run)
         .await
@@ -239,7 +296,7 @@ async fn prepare(
             &f.project,
             &f.config.join(ACCESS_STORE_FILE),
             snapshot,
-            ROUTINE,
+            routine_id,
             request.run_key(),
             &fingerprint,
             fixture_time().timestamp(),
@@ -988,3 +1045,6 @@ async fn startup_remote_acp_positive_clearance_keeps_unrelated_prior_fence() {
     startup.assert_fenced().await;
     remote.assert_no_push();
 }
+
+#[path = "routine_startup_remote_property_recovery_tests.rs"]
+mod property;

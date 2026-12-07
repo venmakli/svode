@@ -19,6 +19,22 @@ impl PriorProperty {
     }
 }
 
+/// Both pre-row and admitted property recovery require the actual original
+/// Space and durable event timestamp, independent of current Page contents.
+pub(super) fn event_source_matches(
+    event: &super::super::observation::CollectionEventPayload,
+    observed_at: &str,
+    space: &Path,
+) -> bool {
+    let repository = Path::new(&event.repository_path);
+    repository.is_absolute()
+        && repository
+            .canonicalize()
+            .is_ok_and(|actual| actual == space)
+        && observed_at == event.observed_at
+        && date(observed_at).is_ok()
+}
+
 /// Strict admitted snapshot, not an action token. Both local claim and
 /// already-won remote claim must still agree with the exact event journal.
 async fn snapshot(
@@ -69,14 +85,9 @@ async fn snapshot(
     };
     // The event and original Space must agree, without inspecting its live
     // Page, guessed mutation result or a replacement Routine definition.
-    let repository = Path::new(&action.event.repository_path);
     if journal.run_key.is_empty()
         || action.queue_key.is_empty()
         || action.event_key.is_empty()
-        || !repository.is_absolute()
-        || !repository
-            .canonicalize()
-            .is_ok_and(|actual| actual == space)
         || record.created_at != operational::timestamp(date(&record.created_at)?)
         || record.updated_at != operational::timestamp(date(&record.updated_at)?)
         || record.updated_at < record.created_at
@@ -91,7 +102,7 @@ async fn snapshot(
             .bind(&action.queue_key)
             .fetch_one(&mut *connection)
             .await?;
-    if observed != action.event.observed_at || date(&observed).is_err() {
+    if !event_source_matches(&action.event, &observed, space) {
         return Ok(None);
     }
     if let Some(attempt) = &journal.attempt {
@@ -138,7 +149,16 @@ pub(in crate::routines) async fn recover_marked_property_after_boot(
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck()?;
     let Some(prior) = snapshot(&mut transaction, expected, space, observation).await? else {
-        return Ok(InvalidTransition);
+        return Ok(
+            if operational::run_by_id(&mut transaction, expected.run_id)
+                .await?
+                .is_none()
+            {
+                NotFound
+            } else {
+                InvalidTransition
+            },
+        );
     };
     recheck()?;
     let result = if prior.action.record.terminal_status.is_some() {

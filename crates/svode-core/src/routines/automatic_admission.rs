@@ -993,11 +993,35 @@ pub async fn recover_unsubmitted_claim(
     recover_unsubmitted_claim_inner(pool, candidate, ended, None, async || Ok(())).await
 }
 
+/// Exact live handoff, or the same request with the prior property's
+/// immutable event snapshot. The recovery path never constructs a permit.
+#[derive(Clone, Copy)]
+struct ExpectedRemoteResolution<'a> {
+    request: &'a AutomaticAdmission,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    prior_property_event: Option<&'a remote_recovery::PriorPropertyEvent>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ExpectedRemoteResolution<'_> {
+    async fn event_matches(
+        self,
+        connection: &mut SqliteConnection,
+        state: &str,
+        run: Option<&str>,
+    ) -> Result<bool, RoutineStoreError> {
+        match self.prior_property_event {
+            Some(event) => event.matches(connection, self.request, state, run).await,
+            None => Ok(true),
+        }
+    }
+}
+
 async fn recover_unsubmitted_claim_inner(
     pool: &SqlitePool,
     candidate: &RoutineClaimAttempt,
     ended: EndedRoutineOwner,
-    expected: Option<&AutomaticAdmission>,
+    expected: Option<ExpectedRemoteResolution<'_>>,
     recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1018,7 +1042,7 @@ async fn recover_unsubmitted_claim_inner(
     if let Some(expected) = expected {
         if !remote_recovery::exact_pending_before_row(&mut transaction, &row, expected, candidate)
             .await?
-            || !coordination_is_current(&mut transaction, expected).await?
+            || !coordination_is_current(&mut transaction, expected.request).await?
         {
             return Ok(false);
         }
@@ -1070,7 +1094,7 @@ async fn resolve_remote_automatic_inner(
     proof: &RoutineClaimProof,
     resolver: RemoteClaimResolver,
     observed_at: DateTime<Utc>,
-    expected: Option<&AutomaticAdmission>,
+    expected: Option<ExpectedRemoteResolution<'_>>,
     recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
 ) -> Result<(AutomaticAdmitResult, bool, Option<AdmittedPropertyAction>), RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1101,7 +1125,7 @@ async fn resolve_remote_automatic_inner(
         }
     }
     let request = row.intent.ok_or_else(|| invalid("missing claim intent"))?;
-    if expected.is_some_and(|expected| expected != &request) {
+    if expected.is_some_and(|expected| expected.request != &request) {
         return Err(invalid("marked remote intent changed"));
     }
     let owner = match resolver {
@@ -1139,8 +1163,11 @@ async fn resolve_remote_automatic_inner(
     if !won {
         advance_coordination(&mut transaction, &request, false).await?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if expected.is_some()
-            && !remote_marked::exact_resolved_loss(&mut transaction, &request, proof).await?
+        if let Some(expected) = expected
+            && (!remote_marked::exact_resolved_loss(&mut transaction, &request, proof).await?
+                || !expected
+                    .event_matches(&mut transaction, "completed", None)
+                    .await?)
         {
             return Err(invalid("exact remote loss not confirmed"));
         }
@@ -1159,11 +1186,11 @@ async fn resolve_remote_automatic_inner(
             .ok_or_else(|| invalid("settled automatic run missing"))?;
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if expected.is_some()
+    if let Some(expected) = expected
         && !(if recovering {
             record.terminal_observed_at.as_deref()
                 == Some(operational::timestamp(observed_at).as_str())
-                && remote_recovery::exact_recovered_win(&mut transaction, &request, proof, &record)
+                && remote_recovery::exact_recovered_win(&mut transaction, expected, proof, &record)
                     .await?
         } else {
             remote_marked::exact_resolved_win(&mut transaction, &request, proof, &record).await?
@@ -1636,6 +1663,16 @@ async fn property_action_on(
     property_snapshot_on(connection, journal, record, owner, phase, "active").await
 }
 
+fn property_event_items_match(payload: &super::observation::CollectionEventPayload) -> bool {
+    let entry_matches = |entry: &super::observation::IndexedItemSnapshot| {
+        entry.collection_path == payload.collection_path
+            && entry.item_path == payload.item_path
+            && entry.repository_path == payload.repository_path
+    };
+    payload.new_item.as_ref().is_none_or(entry_matches)
+        && payload.old_item.as_ref().is_none_or(entry_matches)
+}
+
 async fn property_snapshot_on(
     connection: &mut SqliteConnection,
     journal: &JournalRow,
@@ -1713,24 +1750,12 @@ async fn property_snapshot_on(
     };
     let payload_json: String = row.try_get("payload_json")?;
     let payload: super::observation::CollectionEventPayload = decode(&payload_json)?;
-    let entry_matches = |entry: &super::observation::IndexedItemSnapshot| {
-        entry.collection_path == payload.collection_path
-            && entry.item_path == payload.item_path
-            && entry.repository_path == payload.repository_path
-    };
     if payload.collection_path != record.owner_path
         || payload.item_path != *entry_path
         || payload.event_type != event.as_str()
         || payload.property_key.as_deref() != property_key
         || payload.execution_run_id.as_deref() != Some(record.routine_run_id.as_str())
-        || payload
-            .new_item
-            .as_ref()
-            .is_some_and(|item| !entry_matches(item))
-        || payload
-            .old_item
-            .as_ref()
-            .is_some_and(|item| !entry_matches(item))
+        || !property_event_items_match(&payload)
     {
         return Err(invalid("inconsistent admitted property event payload"));
     }

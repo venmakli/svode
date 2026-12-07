@@ -1434,6 +1434,51 @@ impl LocalOwner {
         Ok((result, false))
     }
 
+    /// Both prior action types share the same actual read-only claim
+    /// observation. An absent admitted row is never itself a proof.
+    async fn recover_prior_pending_remote(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        observation: LocalBootObservation,
+        access: &RepositoryAccessState,
+        cli: &GitCli,
+        verified: &VerifiedDiscoveryStore<'_>,
+        check: &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        let exact = binding.discovery_identity();
+        let source = self.observe_marker_source(host, lease, runtime, marker)?;
+        let store = host.config_dir().join(ACCESS_STORE_FILE);
+        let snapshot = access.snapshot(cli, &source.space_path, &store).await?;
+        let Some(repository) =
+            PreparedRoutineRepository::observe(access, cli, &source.space_path, &store, &snapshot)
+                .await?
+        else {
+            return Ok(false);
+        };
+        if !repository
+            .repository_path()
+            .starts_with(&source.project_path)
+            || !source.space_path.starts_with(repository.repository_path())
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let Some(proof) = verified
+            .recover_marked_remote(marker.intent_id(), &exact, observation, &repository, check)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !proof.matches_marker(binding.database, binding.intent_id, &exact, observation) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        check()?;
+        Ok(true)
+    }
+
     /// Recover the exact original prior ACP marker. The startup gate has
     /// selected it from the anchored inventory, not from a requested run ID.
     /// A durable already-released row may complete interrupted clearance;
@@ -1481,53 +1526,23 @@ impl LocalOwner {
                     if result == RoutineRunChangeResult::NotFound
                         && let Some((access, cli)) = remote
                     {
-                        // Do not infer anything from the absent run. The
-                        // original store must own an exact durable pre-row
-                        // candidate, and the actual repository/access owner
-                        // must verify the same source without a capability probe.
-                        let source = self.observe_marker_source(host, lease, runtime, marker)?;
-                        let store = host.config_dir().join(ACCESS_STORE_FILE);
-                        let snapshot = access.snapshot(cli, &source.space_path, &store).await?;
-                        let Some(repository) = PreparedRoutineRepository::observe(
-                            access,
-                            cli,
-                            &source.space_path,
-                            &store,
-                            &snapshot,
-                        )
-                        .await?
-                        else {
-                            return Ok((result, false));
-                        };
-                        if !repository
-                            .repository_path()
-                            .starts_with(&source.project_path)
-                            || !source.space_path.starts_with(repository.repository_path())
-                        {
-                            return Err(RoutineDiscoveryError::Unverified);
-                        }
-                        let Some(proof) = verified
-                            .recover_marked_remote_acp(
-                                marker.intent_id(),
-                                &exact,
+                        if self
+                            .recover_prior_pending_remote(
+                                host,
+                                lease,
+                                runtime,
+                                marker,
                                 observation,
-                                &repository,
+                                access,
+                                cli,
+                                verified,
                                 check,
                             )
                             .await?
-                        else {
-                            return Ok((result, false));
-                        };
-                        if !proof.matches_marker(
-                            binding.database,
-                            binding.intent_id,
-                            &exact,
-                            observation,
-                        ) {
-                            return Err(RoutineDiscoveryError::Unverified);
+                        {
+                            return Ok((RoutineRunChangeResult::Applied, true));
                         }
-                        check()?;
-                        return Ok((RoutineRunChangeResult::Applied, true));
+                        return Ok((result, false));
                     }
                     if matches!(
                         result,
@@ -1552,7 +1567,7 @@ impl LocalOwner {
     }
 
     /// Only a prior witnessed property owner selected by the current
-    /// anchored startup inventory can recover its exact admitted row.
+    /// anchored startup inventory can recover its exact admitted row or pending remote intent.
     pub(crate) async fn recover_prior_marked_property_after_boot(
         &self,
         host: &RuntimeHost,
@@ -1561,6 +1576,7 @@ impl LocalOwner {
         marker: &RoutineDiscoveryMarker,
         anchor: &RoutineDiscoveryCut,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        remote: Option<(&RepositoryAccessState, &GitCli)>,
         current_startup: impl Fn() -> bool + Sync,
     ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
         if marker.action() != RoutineActionType::UpdateProperties
@@ -1592,6 +1608,27 @@ impl LocalOwner {
                             check,
                         )
                         .await?;
+                    if result == RoutineRunChangeResult::NotFound
+                        && let Some((access, cli)) = remote
+                    {
+                        if self
+                            .recover_prior_pending_remote(
+                                host,
+                                lease,
+                                runtime,
+                                marker,
+                                observation,
+                                access,
+                                cli,
+                                verified,
+                                check,
+                            )
+                            .await?
+                        {
+                            return Ok((RoutineRunChangeResult::Applied, true));
+                        }
+                        return Ok((result, false));
+                    }
                     // The distinct startup writer has already re-read the
                     // exact positive terminal snapshot and changed boot.
                     // The ordinary property clearance predicate remains strict.

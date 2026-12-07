@@ -1,4 +1,4 @@
-//! Recovery of an exact prior remote ACP claim before the run row existed.
+//! Recovery of an exact prior remote claim before the run row existed.
 //! This is not a route to CAS permission, action permission or scope release.
 
 use super::super::{
@@ -9,43 +9,127 @@ use super::super::{
 };
 use super::*;
 use crate::git::access::{PreparedRoutineRepository, RoutineClaimObservation};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 fn matches_prior(
     request: &AutomaticAdmission,
+    intent_id: Uuid,
     expected: &DiscoveryRunIdentity<'_>,
     observation: LocalBootObservation,
 ) -> bool {
-    expected.action == RoutineActionType::RunAgent
-        && expected.execution_scope_id.is_some()
-        && expected.property_owner_boot_witness.is_none()
-        && request.admission.project_id == expected.project_id
-        && &request.admission.owner == expected.owner
-        && request.routine_id == expected.routine_id
-        && request.routine_run_id == expected.run_id
-        && request.admission.runtime == expected.runtime
-        && request.admission.execution_scope_id == expected.execution_scope_id
-        && request.admission.property_owner_boot_witness.is_none()
-        && super::super::parser::execution_fingerprint(&request.definition)
-            == request.definition_fingerprint
-        && matches!(
-            request.admission.executor,
-            RoutineExecutionAgent::Agent { agent: Some(_), .. }
-        )
-        && request
-            .admission
-            .boot_witness
-            .as_ref()
-            .is_some_and(|witness| {
-                witness.matches_prior_admission_boot(
-                    &request.admission,
-                    &request.routine_id,
-                    &request.routine_run_id,
-                    request.launch_id.as_deref(),
-                    expected.physical,
-                    observation,
+    if request.admission.project_id != expected.project_id
+        || &request.admission.owner != expected.owner
+        || request.routine_id != expected.routine_id
+        || request.routine_run_id != expected.run_id
+        || request.admission.runtime != expected.runtime
+        || request.admission.execution_scope_id != expected.execution_scope_id
+        || super::super::parser::execution_fingerprint(&request.definition)
+            != request.definition_fingerprint
+    {
+        return false;
+    }
+    match expected.action {
+        RoutineActionType::RunAgent => {
+            expected.execution_scope_id.is_some()
+                && expected.property_owner_boot_witness.is_none()
+                && request.admission.property_owner_boot_witness.is_none()
+                && matches!(
+                    request.admission.executor,
+                    RoutineExecutionAgent::Agent { agent: Some(_), .. }
                 )
-            })
+                && request
+                    .admission
+                    .boot_witness
+                    .as_ref()
+                    .is_some_and(|witness| {
+                        witness.matches_prior_admission_boot(
+                            &request.admission,
+                            &request.routine_id,
+                            &request.routine_run_id,
+                            request.launch_id.as_deref(),
+                            expected.physical,
+                            observation,
+                        )
+                    })
+        }
+        RoutineActionType::UpdateProperties => {
+            expected.execution_scope_id.is_none()
+                && request.launch_id.is_none()
+                && request.admission.executor == RoutineExecutionAgent::Runtime
+                && request.admission.boot_witness.is_none()
+                && request.admission.property_owner_boot_witness.as_deref()
+                    == expected.property_owner_boot_witness
+                && expected.property_owner_boot_witness.is_some_and(|witness| {
+                    witness.matches_intent(intent_id)
+                        && witness.matches_prior_boot(expected.physical, observation)
+                })
+        }
+    }
+}
+
+/// Preserve the original durable event's immutable payload while checking
+/// the existing queue transition. The executionRunId is the only payload
+/// field the existing activation writer may add.
+#[derive(PartialEq)]
+pub(super) struct PriorPropertyEvent {
+    space: PathBuf,
+    payload: serde_json::Value,
+    observed_at: String,
+}
+
+impl PriorPropertyEvent {
+    async fn read(
+        connection: &mut SqliteConnection,
+        request: &AutomaticAdmission,
+        space: &Path,
+        state: &str,
+        run: Option<&str>,
+    ) -> Result<Option<Self>, RoutineStoreError> {
+        let Some(queue_key) = request.queue_key() else {
+            return Ok(None);
+        };
+        let Some((payload, observed_at)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT payload_json, observed_at FROM routine_event_queue WHERE queue_key = ? AND state = ?",
+        )
+        .bind(queue_key)
+        .bind(state)
+        .fetch_optional(connection)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let event: super::super::observation::CollectionEventPayload = decode(&payload)?;
+        if event.execution_run_id.as_deref() != run
+            || !property_recovery::event_source_matches(&event, &observed_at, space)
+            || !property_event_items_match(&event)
+        {
+            return Ok(None);
+        }
+        let mut payload: serde_json::Value = decode(&payload)?;
+        let Some(object) = payload.as_object_mut() else {
+            return Ok(None);
+        };
+        object.remove("executionRunId");
+        Ok(Some(Self {
+            space: space.to_owned(),
+            payload,
+            observed_at,
+        }))
+    }
+
+    pub(super) async fn matches(
+        &self,
+        connection: &mut SqliteConnection,
+        request: &AutomaticAdmission,
+        state: &str,
+        run: Option<&str>,
+    ) -> Result<bool, RoutineStoreError> {
+        Ok(Self::read(connection, request, &self.space, state, run)
+            .await?
+            .as_ref()
+            == Some(self))
+    }
 }
 
 async fn pending_for_scope(
@@ -81,10 +165,13 @@ async fn remote_claim_absent(
 pub(super) async fn exact_pending_before_row(
     connection: &mut SqliteConnection,
     row: &JournalRow,
-    request: &AutomaticAdmission,
+    expected: ExpectedRemoteResolution<'_>,
     candidate: &RoutineClaimAttempt,
 ) -> Result<bool, RoutineStoreError> {
-    if row.run_id.is_some()
+    let request = expected.request;
+    if (request.admission.executor == RoutineExecutionAgent::Runtime)
+        != expected.prior_property_event.is_some()
+        || row.run_id.is_some()
         || row.attempt.as_ref() != Some(candidate)
         || row.intent.as_ref() != Some(request)
         || !matches!(row.phase.as_str(), "prepared" | "intent")
@@ -107,38 +194,47 @@ pub(super) async fn exact_pending_before_row(
                 Some(request.run_key()),
             )
             .await?
-            && remote_claim_absent(connection, request).await?,
+            && remote_claim_absent(connection, request).await?
+            && expected.event_matches(connection, "pending", None).await?,
     )
 }
 
 pub(super) async fn exact_unsubmitted_no_effect(
     connection: &mut SqliteConnection,
-    request: &AutomaticAdmission,
+    expected: ExpectedRemoteResolution<'_>,
 ) -> Result<bool, RoutineStoreError> {
-    Ok(journal_by_key(connection, request.run_key())
-        .await?
-        .is_none()
-        && operational::marked_candidate_absent(
-            connection,
-            request.owner_path(),
-            request.routine_id(),
-            &request.routine_run_id,
-            request.launch_id.as_deref(),
-        )
-        .await?
-        && remote_claim_absent(connection, request).await?
-        && coordination_is_current(connection, request).await?)
+    let request = expected.request;
+    Ok(
+        (request.admission.executor == RoutineExecutionAgent::Runtime)
+            == expected.prior_property_event.is_some()
+            && journal_by_key(connection, request.run_key())
+                .await?
+                .is_none()
+            && operational::marked_candidate_absent(
+                connection,
+                request.owner_path(),
+                request.routine_id(),
+                &request.routine_run_id,
+                request.launch_id.as_deref(),
+            )
+            .await?
+            && remote_claim_absent(connection, request).await?
+            && coordination_is_current(connection, request).await?
+            && expected.event_matches(connection, "pending", None).await?,
+    )
 }
 
 /// The already-existing recovery settlement is an ordinary Failed outcome.
 /// Its exact admitted (never permitted) journal, winner and immutable row
-/// prove pre-action settlement, not cessation of a bound process scope.
+/// prove pre-action settlement, not cessation of a bound process scope or
+/// permission for a property mutation.
 pub(super) async fn exact_recovered_win(
     connection: &mut SqliteConnection,
-    request: &AutomaticAdmission,
+    recovery: ExpectedRemoteResolution<'_>,
     proof: &RoutineClaimProof,
     record: &RoutineRunRecord,
 ) -> Result<bool, RoutineStoreError> {
+    let request = recovery.request;
     let Some(journal) = journal_by_key(connection, request.run_key()).await? else {
         return Ok(false);
     };
@@ -149,7 +245,14 @@ pub(super) async fn exact_recovered_win(
         record,
     };
     Ok(journal.phase == "admitted"
-        && record.launch == RoutineRunLaunch::Acp
+        && match request.admission.executor {
+            RoutineExecutionAgent::Agent { .. } => record.launch == RoutineRunLaunch::Acp,
+            RoutineExecutionAgent::Runtime => {
+                record.launch == RoutineRunLaunch::Runtime
+                    && recovery.prior_property_event.is_some()
+                    && definitive_property_settlement(connection, record).await?
+            }
+        }
         && record.terminal_status == Some(RoutineRunTerminalStatus::Failed)
         && record.reason_code == Some(RoutineRunReasonCode::DispatchFailed)
         && record.terminal_reason.as_deref() == Some(BEFORE_ACTION_FAILURE_DETAIL)
@@ -164,7 +267,10 @@ pub(super) async fn exact_recovered_win(
         && expected
             .matches_identity(connection, &journal, record)
             .await?
-        && remote_marked::resolved_coordination_state(connection, request, true, "failed").await?)
+        && remote_marked::resolved_coordination_state(connection, request, true, "failed").await?
+        && recovery
+            .event_matches(connection, "failed", Some(&record.routine_run_id))
+            .await?)
 }
 
 enum RecoveredOutcome {
@@ -182,6 +288,7 @@ pub struct PriorRemoteRecovery {
     request: AutomaticAdmission,
     candidate: RoutineClaimAttempt,
     outcome: RecoveredOutcome,
+    property_event: Option<PriorPropertyEvent>,
 }
 
 impl PriorRemoteRecovery {
@@ -194,18 +301,25 @@ impl PriorRemoteRecovery {
     ) -> bool {
         self.database == database
             && self.intent_id == intent_id
-            && matches_prior(&self.request, expected, observation)
+            && matches_prior(&self.request, intent_id, expected, observation)
     }
 
     async fn readback(&self, pool: &SqlitePool) -> Result<bool, RoutineStoreError> {
         let mut transaction = pool.begin().await?;
+        let expected = ExpectedRemoteResolution {
+            request: &self.request,
+            prior_property_event: self.property_event.as_ref(),
+        };
         let confirmed = match &self.outcome {
             RecoveredOutcome::NeverSubmitted => {
-                exact_unsubmitted_no_effect(&mut transaction, &self.request).await?
+                exact_unsubmitted_no_effect(&mut transaction, expected).await?
             }
             RecoveredOutcome::Lost(proof) => {
                 proof.candidate() == &self.candidate
                     && remote_marked::exact_resolved_loss(&mut transaction, &self.request, proof)
+                        .await?
+                    && expected
+                        .event_matches(&mut transaction, "completed", None)
                         .await?
             }
             RecoveredOutcome::Won(proof, record) => {
@@ -214,7 +328,7 @@ impl PriorRemoteRecovery {
                         .await?
                         .as_ref()
                         == Some(record.as_ref())
-                    && exact_recovered_win(&mut transaction, &self.request, proof, record).await?
+                    && exact_recovered_win(&mut transaction, expected, proof, record).await?
             }
         };
         transaction.commit().await?;
@@ -231,6 +345,7 @@ pub(in crate::routines) async fn recover_prior_remote(
     intent_id: Uuid,
     expected: &DiscoveryRunIdentity<'_>,
     observation: LocalBootObservation,
+    space: &Path,
     repository: &PreparedRoutineRepository<'_>,
     recheck: impl Fn() -> Result<(), RoutineStoreError>,
 ) -> Result<Option<PriorRemoteRecovery>, RoutineStoreError> {
@@ -250,10 +365,26 @@ pub(in crate::routines) async fn recover_prior_remote(
         .as_ref()
         .ok_or_else(|| invalid("missing prior remote candidate"))?;
     validate_marked_automatic_request(request)?;
-    if !matches_prior(request, expected, observation)
-        || !exact_pending_before_row(&mut read, &row, request, candidate).await?
+    if !matches_prior(request, intent_id, expected, observation)
         || !coordination_is_current(&mut read, request).await?
     {
+        return Ok(None);
+    }
+    let property_event = if expected.action == RoutineActionType::UpdateProperties {
+        let Some(event) =
+            PriorPropertyEvent::read(&mut read, request, space, "pending", None).await?
+        else {
+            return Ok(None);
+        };
+        Some(event)
+    } else {
+        None
+    };
+    let recovery = ExpectedRemoteResolution {
+        request,
+        prior_property_event: property_event.as_ref(),
+    };
+    if !exact_pending_before_row(&mut read, &row, recovery, candidate).await? {
         return Ok(None);
     }
     read.commit().await?;
@@ -273,7 +404,8 @@ pub(in crate::routines) async fn recover_prior_remote(
         owner: request.admission.runtime,
     };
     let outcome = if row.phase == "prepared" {
-        if !recover_unsubmitted_claim_inner(pool, candidate, ended, Some(request), &verify).await? {
+        if !recover_unsubmitted_claim_inner(pool, candidate, ended, Some(recovery), &verify).await?
+        {
             return Ok(None);
         }
         RecoveredOutcome::NeverSubmitted
@@ -294,7 +426,7 @@ pub(in crate::routines) async fn recover_prior_remote(
             &proof,
             RemoteClaimResolver::Recovery(ended),
             Utc::now(),
-            Some(request),
+            Some(recovery),
             &verify,
         )
         .await?;
@@ -314,6 +446,7 @@ pub(in crate::routines) async fn recover_prior_remote(
         request: request.clone(),
         candidate: candidate.clone(),
         outcome,
+        property_event,
     };
     verify().await?;
     if !recovered.readback(pool).await? {

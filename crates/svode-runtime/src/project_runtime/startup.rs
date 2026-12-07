@@ -489,6 +489,7 @@ impl StartupGate {
                             &marker,
                             &anchor,
                             observe_boot,
+                            remote,
                             current_startup,
                         )
                         .await?;
@@ -667,6 +668,49 @@ impl ProjectRuntime {
             RoutineActionType::UpdateProperties,
             &observe,
             None,
+        )
+        .await
+    }
+
+    /// Prepared exact prior property recovery, including an actual read-only
+    /// observation of a pending remote claim. No current action permission.
+    pub async fn recover_startup_property_project_with_remote(
+        &self,
+        address: &ProjectAddress,
+        access: &RepositoryAccessState,
+        cli: &GitCli,
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let observe = || {
+            observe_local_boot_session(&gate.host)
+                .map_err(RoutineBootRecoveryError::from)
+                .map_err(RoutineDiscoveryError::from)
+        };
+        self.recover_startup_action_inner(
+            address,
+            RoutineActionType::UpdateProperties,
+            &observe,
+            Some((access, cli)),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn recover_startup_property_remote_with_test_observation(
+        &self,
+        address: &ProjectAddress,
+        access: &RepositoryAccessState,
+        cli: &GitCli,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        self.recover_startup_action_inner(
+            address,
+            RoutineActionType::UpdateProperties,
+            observe_boot,
+            Some((access, cli)),
         )
         .await
     }

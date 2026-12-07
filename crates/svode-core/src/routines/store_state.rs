@@ -438,9 +438,9 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(settled)
     }
 
-    /// Resolve only the exact original pending remote ACP intent. The
+    /// Resolve only the exact original pending remote action intent. The
     /// returned proof is neither a live action token nor a scope release.
-    pub async fn recover_marked_remote_acp(
+    pub async fn recover_marked_remote(
         &self,
         intent_id: uuid::Uuid,
         expected: &super::operational::DiscoveryRunIdentity<'_>,
@@ -461,6 +461,7 @@ impl VerifiedDiscoveryStore<'_> {
             intent_id,
             expected,
             observation,
+            self.space_dir,
             repository,
             verify,
         )

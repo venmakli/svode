@@ -194,7 +194,10 @@ impl MarkedRemoteSubmitted {
             &self.proof,
             RemoteClaimResolver::AdmittingOwner(self.request.admission.runtime),
             Utc::now(),
-            Some(&self.request),
+            Some(ExpectedRemoteResolution {
+                request: &self.request,
+                prior_property_event: None,
+            }),
             &recheck,
         )
         .await?;

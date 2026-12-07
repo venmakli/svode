@@ -2358,7 +2358,10 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
             &won,
             RemoteClaimResolver::AdmittingOwner(a.admission.runtime),
             date(CLAIM).unwrap(),
-            Some(&b),
+            Some(ExpectedRemoteResolution {
+                request: &b,
+                prior_property_event: None
+            }),
             async || Ok(())
         )
         .await
@@ -2369,7 +2372,10 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
         &won,
         RemoteClaimResolver::AdmittingOwner(a.admission.runtime),
         date(CLAIM).unwrap(),
-        Some(&a),
+        Some(ExpectedRemoteResolution {
+            request: &a,
+            prior_property_event: None,
+        }),
         async || Ok(()),
     )
     .await
@@ -2449,7 +2455,10 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
             &lost,
             RemoteClaimResolver::AdmittingOwner(b.admission.runtime),
             date(CLAIM).unwrap(),
-            Some(&b),
+            Some(ExpectedRemoteResolution {
+                request: &b,
+                prior_property_event: None
+            }),
             async || Ok(())
         )
         .await
@@ -2464,7 +2473,10 @@ async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss(
             &lost,
             RemoteClaimResolver::AdmittingOwner(b.admission.runtime),
             date(CLAIM).unwrap(),
-            Some(&b),
+            Some(ExpectedRemoteResolution {
+                request: &b,
+                prior_property_event: None
+            }),
             async || Ok(())
         )
         .await
