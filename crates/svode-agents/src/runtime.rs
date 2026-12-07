@@ -398,6 +398,19 @@ impl SessionWriterWitness {
     }
 }
 
+/// The exact unprompted object actually created for this start/draft.
+/// Only the session creation owner constructs this internal selection;
+/// a caller's key or an idle/catalogue observation cannot manufacture it.
+pub(crate) struct FirstPromptSelection {
+    writer: SessionWriterWitness,
+}
+
+impl FirstPromptSelection {
+    pub(crate) fn session(&self) -> &SessionKey {
+        self.writer.session()
+    }
+}
+
 /// A weak observation produced only by the actual canonical prompt owner
 /// at fresh turn admission. The projection, not a catalogue row or the
 /// session's last turn ID, determines whether it remains current. It does
@@ -507,7 +520,9 @@ struct ScopedPromptRequest<'a> {
 
 struct CanonicalPromptRequest<'a> {
     writer: &'a SessionWriterWitness,
+    first: bool,
     current: Box<dyn Fn() -> bool + 'a>,
+    consume: Option<Box<dyn FnOnce() -> bool + 'a>>,
     accepted: Box<dyn FnOnce(SessionTurnWitness) + 'a>,
 }
 
@@ -1048,25 +1063,30 @@ impl AgentRuntime {
         if !projection.is_active_turn(&witness.turn_id) {
             return false;
         }
-        self.with_current_canonical_writer(writer, &observed, || true)
+        self.with_current_prompt_writer(writer, &observed, false, || true)
             .unwrap_or(false)
     }
 
     /// Inspect the same exact canonical route under the existing writer
     /// and peer locks. If a projection is needed, its lock comes first.
     /// Only short in-process observations run in this callback.
-    fn with_current_canonical_writer<T>(
+    fn with_current_prompt_writer<T>(
         &self,
         writer: &SessionWriterWitness,
         observed: &Arc<Session>,
+        first: bool,
         inspect: impl FnOnce() -> T,
     ) -> Option<T> {
-        self.with_session_writer(
+        self.with_session_claim(
             writer.connection_id,
             &writer.key,
+            !first,
             |session, connection, claim| {
                 if !Arc::ptr_eq(observed, session)
                     || connection.execution_scope.is_some()
+                    || (first
+                        && (!session.unprompted.load(Ordering::Acquire)
+                            || session.listed.load(Ordering::Acquire)))
                     || !self.matches_session_writer(writer, session, connection, claim)
                 {
                     return None;
@@ -1568,6 +1588,58 @@ impl AgentRuntime {
         settings: &[SettingValue],
         origin: Option<Arc<PendingSessionOrigin>>,
     ) -> Result<SessionKey, AgentRuntimeError> {
+        let session = self.create_session_entry(id, cwd, settings, origin).await?;
+        Ok(self.register_created(session))
+    }
+
+    /// Use the existing new-session/settings/origin flow. The selected
+    /// proof comes from its actual object, before publishing the key.
+    pub(crate) async fn create_selected_session(
+        &self,
+        id: ConnectionId,
+        cwd: &Path,
+        settings: &[SettingValue],
+        origin: Option<Arc<PendingSessionOrigin>>,
+    ) -> Result<FirstPromptSelection, AgentRuntimeError> {
+        let session = self.create_session_entry(id, cwd, settings, origin).await?;
+        let Some(selection) = self.created_first_selection(id, &session) else {
+            self.close_session(&session).await;
+            self.delete_unprompted(&session).await;
+            return Err(AgentRuntimeError::WriterRequired);
+        };
+        self.register_created(session);
+        Ok(selection)
+    }
+
+    fn created_first_selection(
+        &self,
+        id: ConnectionId,
+        session: &Arc<Session>,
+    ) -> Option<FirstPromptSelection> {
+        if session.connection.execution_scope.is_some()
+            || !session.unprompted.load(Ordering::Acquire)
+            || session.listed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let claim = session.writer.lock().ok()?;
+        let writer = self.session_writer_witness(
+            id,
+            &session.key(),
+            session,
+            &session.connection,
+            claim.as_ref()?,
+        )?;
+        Some(FirstPromptSelection { writer })
+    }
+
+    async fn create_session_entry(
+        &self,
+        id: ConnectionId,
+        cwd: &Path,
+        settings: &[SettingValue],
+        origin: Option<Arc<PendingSessionOrigin>>,
+    ) -> Result<Arc<Session>, AgentRuntimeError> {
         let session = self.start_session(id, cwd, None).await?;
         if let Some(origin) = origin {
             let key = session.key();
@@ -1588,7 +1660,7 @@ impl AgentRuntime {
                 return Err(error);
             }
         }
-        Ok(self.register_created(session))
+        Ok(session)
     }
 
     /// Creates a session on the agent and holds its writer, before any
@@ -1666,6 +1738,14 @@ impl AgentRuntime {
         id: ConnectionId,
         cwd: &Path,
     ) -> Result<SessionKey, AgentRuntimeError> {
+        Ok(self.new_draft_session_selected(id, cwd).await?.0)
+    }
+
+    pub(crate) async fn new_draft_session_selected(
+        &self,
+        id: ConnectionId,
+        cwd: &Path,
+    ) -> Result<(SessionKey, Option<FirstPromptSelection>), AgentRuntimeError> {
         let connection = self.connection(id)?;
         connection.require_open()?;
         if connection.info.lock().unwrap().is_none() {
@@ -1675,14 +1755,14 @@ impl AgentRuntime {
         if !draft.opens() || (draft.deletes() && !connection.declares_delete()) {
             return Err(AgentRuntimeError::DraftUnsupported);
         }
-        let key = self.create_session(id, cwd, &[], None).await?;
-        if draft.deletes()
-            && let Ok(session) = self.session(&key)
-        {
+        let session = self.create_session_entry(id, cwd, &[], None).await?;
+        let selected = self.created_first_selection(id, &session);
+        let key = self.register_created(session.clone());
+        if draft.deletes() {
             self.inner
                 .add_pending_deletion(&connection.agent, &session.acp_id);
         }
-        Ok(key)
+        Ok((key, selected))
     }
 
     /// Applies the values a new session draft chose to its draft session
@@ -1696,11 +1776,39 @@ impl AgentRuntime {
         settings: &[SettingValue],
     ) -> Result<(), AgentRuntimeError> {
         let session = self.session(key)?;
+        self.apply_first_values(&session, settings, None).await
+    }
+
+    pub(crate) async fn apply_selected_first_values(
+        &self,
+        selected: &FirstPromptSelection,
+        settings: &[SettingValue],
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), AgentRuntimeError> {
+        let session = self.selected_first_session(selected)?;
+        self.apply_first_values(&session, settings, Some((selected, current)))
+            .await
+    }
+
+    async fn apply_first_values(
+        &self,
+        session: &Arc<Session>,
+        settings: &[SettingValue],
+        selected: Option<(&FirstPromptSelection, &(dyn Fn() -> bool + Sync))>,
+    ) -> Result<(), AgentRuntimeError> {
         session.connection.require_open()?;
         if session.writer.lock().unwrap().is_none() {
             return Err(AgentRuntimeError::WriterRequired);
         }
         for value in settings {
+            if let Some((selected, current)) = selected {
+                if !current() {
+                    return Err(AgentRuntimeError::SessionOrigin {
+                        message: "The selected draft is no longer current".into(),
+                    });
+                }
+                self.selected_first_session(selected)?;
+            }
             let current = session
                 .projection
                 .lock()
@@ -1709,9 +1817,113 @@ impl AgentRuntime {
                 .iter()
                 .any(|setting| setting.id == value.setting && setting.current_value == value.value);
             if !current {
-                self.apply_setting(&session, value).await?;
+                self.apply_setting(session, value).await?;
             }
         }
+        if let Some((selected, current)) = selected {
+            if !current() {
+                return Err(AgentRuntimeError::SessionOrigin {
+                    message: "The selected draft is no longer current".into(),
+                });
+            }
+            self.selected_first_session(selected)?;
+        }
+        Ok(())
+    }
+
+    fn selected_first_session(
+        &self,
+        selected: &FirstPromptSelection,
+    ) -> Result<Arc<Session>, AgentRuntimeError> {
+        let writer = &selected.writer;
+        let session = writer
+            .session
+            .upgrade()
+            .ok_or(AgentRuntimeError::SessionNotFound)?;
+        {
+            let projection = session.projection.lock().unwrap();
+            if projection.turn_active() {
+                return Err(AgentRuntimeError::TurnActive);
+            }
+            if self
+                .with_current_prompt_writer(writer, &session, true, || ())
+                .is_none()
+            {
+                return Err(AgentRuntimeError::WriterRequired);
+            }
+        }
+        Ok(session)
+    }
+
+    /// Only a positively gone original exact draft permits the existing
+    /// closed-draft fallback. Rebound/prompted or otherwise unknown writer
+    /// evidence is not a fresh-launch permission.
+    pub(crate) fn selected_draft_closed(&self, selected: &FirstPromptSelection) -> bool {
+        let writer = &selected.writer;
+        if !writer.runtime.ptr_eq(&Arc::downgrade(&self.inner)) {
+            return false;
+        }
+        let current = self.session(&writer.key).ok();
+        let original = writer.session.upgrade();
+        match (current, original) {
+            (None, None) => true,
+            (Some(current), Some(original)) if Arc::ptr_eq(&current, &original) => {
+                !original.connection.is_open() || original.writer.lock().unwrap().is_none()
+            }
+            (None, Some(original)) => {
+                !original.connection.is_open() || original.writer.lock().unwrap().is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// Retire just this actual created generation if it never became a
+    /// user session. Never close a later object under the same key.
+    pub(crate) async fn release_selected_first(
+        &self,
+        selected: &FirstPromptSelection,
+    ) -> Result<(), AgentRuntimeError> {
+        let writer = &selected.writer;
+        if !writer.runtime.ptr_eq(&Arc::downgrade(&self.inner)) {
+            return Err(AgentRuntimeError::WriterRequired);
+        }
+        let Some(session) = writer.session.upgrade() else {
+            return Ok(());
+        };
+        {
+            let projection = session.projection.lock().unwrap();
+            if projection.turn_active() {
+                return Err(AgentRuntimeError::TurnActive);
+            }
+            if !session.unprompted.load(Ordering::Acquire) || session.listed.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            let claim = session.writer.lock().unwrap();
+            if !claim.as_ref().is_some_and(|claim| {
+                self.matches_session_writer(writer, &session, &session.connection, claim)
+            }) {
+                return Ok(());
+            }
+        }
+        // Only the same current route can receive provider close/delete.
+        // On unknown/replaced routes retire the original local writer,
+        // never address the provider by the replacement's key.
+        let exact_route = self.session(&writer.key).ok().is_some_and(|current| {
+            Arc::ptr_eq(&current, &session)
+                && session
+                    .connection
+                    .session(&session.acp_id)
+                    .is_some_and(|routed| Arc::ptr_eq(&routed, &session))
+        });
+        if exact_route {
+            self.close_session(&session).await;
+            self.delete_unprompted(&session).await;
+        } else {
+            session.end();
+            session.connection.forget(&session.acp_id, &session);
+        }
+        self.inner.catalog.changed(&session.connection.agent);
         Ok(())
     }
 
@@ -2429,7 +2641,45 @@ impl AgentRuntime {
             None,
             Some(CanonicalPromptRequest {
                 writer,
+                first: false,
                 current: Box::new(current),
+                consume: None,
+                accepted: Box::new(accepted),
+            }),
+        )
+    }
+
+    /// Prepared first prompt of the exact actual created/selected object.
+    /// The selection is internal and unprompted; no public key-based path
+    /// can obtain the first-turn producer. The consume callback belongs to
+    /// the existing draft owner and is atomic/no-I/O.
+    pub(crate) fn prompt_selected_first(
+        &self,
+        selected: &FirstPromptSelection,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        origin: Option<&PendingSessionOrigin>,
+        hold: Option<TurnHold>,
+        version_work: Option<svode_core::git::version_context::VersionWork>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+        current: impl Fn() -> bool,
+        consume: impl FnOnce() -> bool,
+        accepted: impl FnOnce(SessionTurnWitness),
+    ) -> Result<String, AgentRuntimeError> {
+        self.prompt_inner(
+            selected.session(),
+            parts,
+            mark,
+            origin,
+            hold,
+            version_work,
+            admission,
+            None,
+            Some(CanonicalPromptRequest {
+                writer: &selected.writer,
+                first: true,
+                current: Box::new(current),
+                consume: Some(Box::new(consume)),
                 accepted: Box::new(accepted),
             }),
         )
@@ -2543,13 +2793,44 @@ impl AgentRuntime {
                 // lock boundary. No filesystem effect runs under the
                 // additional route/writer/RPC locks. If the exact Work or
                 // writer retired during custody, refuse without dispatch.
-                if let Some(admission) = admission {
-                    self.with_current_canonical_writer(writer, &session, &check_work)
+                if origin.is_some() || admission.is_some() {
+                    self.with_current_prompt_writer(writer, &session, canonical.first, &check_work)
                         .ok_or(AgentRuntimeError::WriterRequired)??;
-                    admission.claim(key, &turn_id)?;
                 }
-                self.with_current_canonical_writer(writer, &session, || {
+                if let Some(origin) = origin {
+                    record_origin(key, origin)?;
+                }
+                if let Some(admission) = admission {
+                    admission.claim(key, &turn_id).map_err(|error| {
+                        if canonical.first
+                            && matches!(
+                                error,
+                                AgentRuntimeError::ConnectionClosed
+                                    | AgentRuntimeError::ConnectionNotFound
+                                    | AgentRuntimeError::SessionNotFound
+                                    | AgentRuntimeError::WriterRequired
+                            )
+                        {
+                            // The custody owner may already have claimed
+                            // the turn. A typed closed/writer error from
+                            // this fence is not pre-admission fallback.
+                            AgentRuntimeError::SessionOrigin {
+                                message: error.to_string(),
+                            }
+                        } else {
+                            error
+                        }
+                    })?;
+                }
+                let first = canonical.first;
+                let fenced = origin.is_some() || admission.is_some();
+                self.with_current_prompt_writer(writer, &session, first, || {
                     check_work()?;
+                    if canonical.consume.is_some_and(|consume| !consume()) {
+                        return Err(AgentRuntimeError::SessionOrigin {
+                            message: "The selected draft is no longer current".into(),
+                        });
+                    }
                     projection.begin_turn(&turn_id, &text, segments);
                     (canonical.accepted)(SessionTurnWitness {
                         writer: writer.clone(),
@@ -2557,7 +2838,18 @@ impl AgentRuntime {
                     });
                     Ok::<_, AgentRuntimeError>(())
                 })
-                .ok_or(AgentRuntimeError::WriterRequired)??;
+                .ok_or_else(|| {
+                    if first && fenced {
+                        // Origin/custody may already have become durable.
+                        // A refused generation is not a fresh-send retry.
+                        AgentRuntimeError::SessionOrigin {
+                            message: "The selected first prompt retired after origin/custody"
+                                .into(),
+                        }
+                    } else {
+                        AgentRuntimeError::WriterRequired
+                    }
+                })??;
                 None
             } else {
                 if let Some(origin) = origin {

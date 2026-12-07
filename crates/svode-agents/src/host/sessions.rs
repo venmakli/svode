@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use svode_core::process::execution_scope::{ExecutionScopePlan, ExecutionScopeWitness};
@@ -28,11 +28,13 @@ use crate::custom::CustomAgentDefinition;
 use crate::identity::SessionKey;
 use crate::native_settings::{NativeSessionSettings, SessionValues, session_values};
 use crate::prompt::PromptPart;
+use crate::runtime::FirstPromptSelection;
 use crate::turns::{TurnHold, TurnMark};
 use crate::writer::{ExternalLiveness, UnknownLiveness, Writer, WriterRefusal};
 use crate::{
     AcpLaunch, AgentCheck, AgentInfo, AgentRuntime, AgentRuntimeError, ConnectionLease,
-    ExistingSessionDirectory, LaunchRefused, LaunchValues, SessionSubscription, SettingValue,
+    ExistingSessionDirectory, LaunchRefused, LaunchValues, SessionSubscription, SessionTurnWitness,
+    SettingValue,
 };
 use svode_core::agent_adapters::AgentAdapterKind;
 use tokio::runtime::Handle;
@@ -124,13 +126,86 @@ struct DraftHold {
     client: AgentClientId,
     agent: String,
     _lease: ConnectionLease,
-    /// The session the draft created before its first prompt.
-    session: Option<DraftSession>,
+    cwd: PathBuf,
+    /// The session the draft created before its first prompt. A consumed
+    /// entry retains only its metadata until the existing hold is released.
+    session: Option<Arc<DraftSession>>,
 }
+
+const DRAFT_READY: u8 = 0;
+const DRAFT_SELECTED: u8 = 1;
+const DRAFT_CONSUMED: u8 = 2;
+const DRAFT_RETIRED: u8 = 3;
 
 struct DraftSession {
     key: SessionKey,
-    cwd: PathBuf,
+    selected: Option<Arc<FirstPromptSelection>>,
+    // Part of this one existing draft entry, not another owner. The
+    // prompt owner need not acquire the host resources mutex under the
+    // writer/connection locks. Release or actual acceptance wins once.
+    disposition: AtomicU8,
+}
+
+impl DraftSession {
+    fn ready(&self) -> bool {
+        self.disposition.load(Ordering::Acquire) == DRAFT_READY
+    }
+
+    fn selected(&self) -> bool {
+        self.disposition.load(Ordering::Acquire) == DRAFT_SELECTED
+    }
+
+    fn transition(&self, from: u8, to: u8) -> bool {
+        self.disposition
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn reserve(self: &Arc<Self>) -> Option<Arc<DraftAttempt>> {
+        self.transition(DRAFT_READY, DRAFT_SELECTED)
+            .then(|| Arc::new(DraftAttempt(self.clone())))
+    }
+
+    fn consume_selected(&self) -> bool {
+        self.transition(DRAFT_SELECTED, DRAFT_CONSUMED)
+    }
+
+    fn retire(&self) {
+        // Release wins over either an idle draft or a selected attempt.
+        // A prompt that already consumed the draft owns the user session.
+        let _ = self
+            .disposition
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                matches!(state, DRAFT_READY | DRAFT_SELECTED).then_some(DRAFT_RETIRED)
+            });
+    }
+
+    fn consumed(&self) -> bool {
+        self.disposition.load(Ordering::Acquire) == DRAFT_CONSUMED
+    }
+}
+
+/// A single prepared start owns the existing draft selection through
+/// awaited settings/origin/custody. Keep this metadata reservation with
+/// the already-running blocking admission too: dropping its async caller
+/// cannot let another attempt reuse the same selection while it runs.
+/// Cancellation/refusal returns it only if release/acceptance did not win.
+struct DraftAttempt(Arc<DraftSession>);
+
+impl Drop for DraftAttempt {
+    fn drop(&mut self) {
+        self.0.transition(DRAFT_SELECTED, DRAFT_READY);
+    }
+}
+
+/// In-process first-turn observer, invoked by the actual prompt owner
+/// once it admits the selected writer's first turn and before dispatch.
+/// Not a transport credential; the callback must not re-enter the runtime.
+pub type FirstPromptObserver = Arc<dyn Fn(SessionTurnWitness) + Send + Sync>;
+
+struct PreparedFirstPrompt {
+    selected: Arc<FirstPromptSelection>,
+    accepted: FirstPromptObserver,
 }
 
 /// What creating a session from a draft did.
@@ -385,14 +460,15 @@ impl AgentSessionHost {
         if launch.draft_session.opens() {
             match self
                 .runtime
-                .new_draft_session(lease.connection(), cwd)
+                .new_draft_session_selected(lease.connection(), cwd)
                 .await
             {
-                Ok(key) => {
-                    session = Some(DraftSession {
+                Ok((key, selected)) => {
+                    session = Some(Arc::new(DraftSession {
                         key,
-                        cwd: cwd.to_path_buf(),
-                    })
+                        selected: selected.map(Arc::new),
+                        disposition: AtomicU8::new(DRAFT_READY),
+                    }))
                 }
                 Err(AgentRuntimeError::AuthRequired { message }) => {
                     return refused(AgentCheck::AuthRequired { message });
@@ -412,6 +488,7 @@ impl AgentSessionHost {
             client,
             agent: agent.to_string(),
             _lease: lease,
+            cwd: cwd.to_path_buf(),
             session,
         };
         let mut resources = self.resources.lock().unwrap();
@@ -436,6 +513,9 @@ impl AgentSessionHost {
             && draft.client == client
             && let Some(draft) = resources.drafts.remove(&hold)
         {
+            if let Some(session) = &draft.session {
+                session.retire();
+            }
             drop(resources);
             self.close_draft(draft);
         }
@@ -448,10 +528,18 @@ impl AgentSessionHost {
         let Some(session) = draft.session else {
             return;
         };
+        session.retire();
+        if session.consumed() {
+            return;
+        }
         let runtime = self.runtime.clone();
         self.executor.spawn(async move {
             let _lease = draft._lease;
-            if let Err(error) = runtime.release_session(&session.key).await {
+            let closed = match &session.selected {
+                Some(selected) => runtime.release_selected_first(selected).await,
+                None => runtime.release_session(&session.key).await,
+            };
+            if let Err(error) = closed {
                 tracing::warn!("a draft session was not closed: {error}");
             }
         });
@@ -515,16 +603,91 @@ impl AgentSessionHost {
         turn_hold: Option<TurnHold>,
         admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
     ) -> Result<SessionStart, AgentRuntimeError> {
+        Box::pin(self.start_session_inner(
+            client, agent, cwd, settings, prompt, hold, mark, origin, turn_hold, admission, None,
+        ))
+        .await
+    }
+
+    /// Selects the same existing client-owned draft or actual fresh
+    /// session/new path. Only this internal prepared producer receives
+    /// the real first-turn witness, never an arbitrary unprompted key.
+    pub async fn start_session_observed(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+        settings: &[SettingValue],
+        prompt: &[PromptPart],
+        hold: Option<u64>,
+        mark: Option<TurnMark>,
+        origin: Option<PendingSessionOrigin>,
+        turn_hold: Option<TurnHold>,
+        admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
+        accepted: FirstPromptObserver,
+    ) -> Result<SessionStart, AgentRuntimeError> {
+        Box::pin(self.start_session_inner(
+            client,
+            agent,
+            cwd,
+            settings,
+            prompt,
+            hold,
+            mark,
+            origin,
+            turn_hold,
+            admission,
+            Some(accepted),
+        ))
+        .await
+    }
+
+    async fn start_session_inner(
+        &self,
+        client: AgentClientId,
+        agent: &str,
+        cwd: &Path,
+        settings: &[SettingValue],
+        prompt: &[PromptPart],
+        hold: Option<u64>,
+        mark: Option<TurnMark>,
+        origin: Option<PendingSessionOrigin>,
+        turn_hold: Option<TurnHold>,
+        admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
+        accepted: Option<FirstPromptObserver>,
+    ) -> Result<SessionStart, AgentRuntimeError> {
         crate::prompt::check(prompt)?;
         let origin = origin.map(Arc::new);
-        if let Some(hold) = hold
-            && let Some(session) = self.draft_session_for(client, hold, agent, cwd)
-        {
-            let started = match self
-                .runtime
-                .apply_before_first_prompt(&session, settings)
-                .await
-            {
+        // Both ordinary and prepared consumers select the same existing
+        // draft generation before awaited values. A simultaneous exact
+        // selection is the ordinary busy-turn refusal, never a second
+        // fresh dispatch merely because the first holds the reservation.
+        let attempt = self.reserve_draft_for(client, hold, agent, cwd, accepted.is_some())?;
+        if let Some(draft) = attempt.as_ref().map(|attempt| attempt.0.clone()) {
+            let session = draft.key.clone();
+            let prepared = if let Some(accepted) = &accepted {
+                Some(PreparedFirstPrompt {
+                    selected: draft.selected.clone().ok_or_else(selection_refused)?,
+                    accepted: accepted.clone(),
+                })
+            } else {
+                None
+            };
+            let values = match &prepared {
+                Some(prepared) => {
+                    self.runtime
+                        .apply_selected_first_values(&prepared.selected, settings, &|| {
+                            attempt.as_ref().is_some_and(|attempt| attempt.0.selected())
+                        })
+                        .await
+                }
+                None => {
+                    self.runtime
+                        .apply_before_first_prompt(&session, settings)
+                        .await
+                }
+            };
+            let started = match values {
                 Ok(()) => {
                     self.prompt_first(
                         &session,
@@ -533,24 +696,36 @@ impl AgentSessionHost {
                         origin.clone(),
                         turn_hold.clone(),
                         admission.clone(),
+                        prepared,
+                        attempt.clone(),
                     )
                     .await
                 }
                 Err(error) => Err(error),
             };
             match started {
-                Ok(turn_id) => {
-                    if let Some(draft) = self.resources.lock().unwrap().drafts.get_mut(&hold) {
-                        draft.session = None;
-                    }
-                    return Ok(SessionStart::Started { session, turn_id });
-                }
+                Ok(turn_id) => return Ok(SessionStart::Started { session, turn_id }),
                 Err(
-                    AgentRuntimeError::ConnectionClosed
+                    error @ (AgentRuntimeError::ConnectionClosed
                     | AgentRuntimeError::ConnectionNotFound
                     | AgentRuntimeError::SessionNotFound
-                    | AgentRuntimeError::WriterRequired,
-                ) => {}
+                    | AgentRuntimeError::WriterRequired),
+                ) => {
+                    let closed = draft
+                        .selected
+                        .as_ref()
+                        .is_some_and(|selected| self.runtime.selected_draft_closed(selected));
+                    if accepted.is_some() {
+                        if !closed || !draft.consume_selected() {
+                            return Err(error);
+                        }
+                    } else if closed {
+                        // Ordinary fallback remains available; a known
+                        // closed old selection cannot later be revived as
+                        // the prepared draft of another start.
+                        draft.consume_selected();
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -561,21 +736,53 @@ impl AgentSessionHost {
             }
             Err(ConnectRefusal::Failed(error)) => return Err(error),
         };
-        let session = self
-            .runtime
-            .create_session(lease.connection(), cwd, settings, origin)
-            .await?;
-        // Keep the caller's claim through cleanup when the prompt is refused.
-        match self.runtime.prompt_holding_admitted(
-            &session,
-            prompt,
-            mark,
-            turn_hold.clone(),
-            admission.as_deref(),
-        ) {
+        let prepared = if let Some(accepted) = accepted {
+            Some(PreparedFirstPrompt {
+                selected: Arc::new(
+                    self.runtime
+                        .create_selected_session(lease.connection(), cwd, settings, origin.clone())
+                        .await?,
+                ),
+                accepted,
+            })
+        } else {
+            None
+        };
+        let session = match &prepared {
+            Some(prepared) => prepared.selected.session().clone(),
+            None => {
+                self.runtime
+                    .create_session(lease.connection(), cwd, settings, origin)
+                    .await?
+            }
+        };
+        // Keep the caller's existing claim through cleanup when the
+        // prompt is refused. Origin/settings are already applied to a
+        // fresh session. Never close a replacement of a selected key.
+        let selected = prepared.as_ref().map(|prepared| prepared.selected.clone());
+        match self
+            .prompt_first(
+                &session,
+                prompt,
+                mark,
+                None,
+                turn_hold.clone(),
+                admission,
+                prepared,
+                None,
+            )
+            .await
+        {
             Ok(turn_id) => Ok(SessionStart::Started { session, turn_id }),
             Err(error) => {
-                let _ = self.runtime.release_session(&session).await;
+                match selected {
+                    Some(selected) => {
+                        let _ = self.runtime.release_selected_first(&selected).await;
+                    }
+                    None => {
+                        let _ = self.runtime.release_session(&session).await;
+                    }
+                }
                 Err(error)
             }
         }
@@ -589,23 +796,31 @@ impl AgentSessionHost {
         origin: Option<Arc<PendingSessionOrigin>>,
         turn_hold: Option<TurnHold>,
         admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
+        prepared: Option<PreparedFirstPrompt>,
+        attempt: Option<Arc<DraftAttempt>>,
     ) -> Result<String, AgentRuntimeError> {
+        let version_work = svode_core::git::version_context::VersionWork::current();
         let Some(origin) = origin else {
-            return self.runtime.prompt_holding_admitted(
+            return Self::admit_first(
+                &self.runtime,
                 session,
                 prompt,
                 mark,
+                None,
                 turn_hold,
+                version_work,
                 admission.as_deref(),
+                prepared,
+                attempt,
             );
         };
         let runtime = self.runtime.clone();
         let session = session.clone();
         let prompt = prompt.to_vec();
-        let version_work = svode_core::git::version_context::VersionWork::current();
         self.executor
             .spawn_blocking(move || {
-                runtime.prompt_admitted(
+                Self::admit_first(
+                    &runtime,
                     &session,
                     &prompt,
                     mark,
@@ -613,10 +828,123 @@ impl AgentSessionHost {
                     turn_hold,
                     version_work,
                     admission.as_deref(),
+                    prepared,
+                    attempt,
                 )
             })
             .await
             .map_err(crate::runtime::origin_error)?
+    }
+
+    fn admit_first(
+        runtime: &AgentRuntime,
+        session: &SessionKey,
+        prompt: &[PromptPart],
+        mark: Option<TurnMark>,
+        origin: Option<&PendingSessionOrigin>,
+        turn_hold: Option<TurnHold>,
+        version_work: Option<svode_core::git::version_context::VersionWork>,
+        admission: Option<&dyn crate::prompt::PromptAdmission>,
+        prepared: Option<PreparedFirstPrompt>,
+        attempt: Option<Arc<DraftAttempt>>,
+    ) -> Result<String, AgentRuntimeError> {
+        if let Some(prepared) = prepared {
+            runtime.prompt_selected_first(
+                &prepared.selected,
+                prompt,
+                mark,
+                origin,
+                turn_hold,
+                version_work,
+                admission,
+                || attempt.as_ref().is_none_or(|draft| draft.0.selected()),
+                || {
+                    attempt
+                        .as_ref()
+                        .is_none_or(|draft| draft.0.consume_selected())
+                },
+                |witness| (prepared.accepted)(witness),
+            )
+        } else {
+            let result = runtime.prompt_admitted(
+                session,
+                prompt,
+                mark,
+                origin,
+                turn_hold,
+                version_work,
+                admission,
+            );
+            if result.is_ok()
+                && let Some(attempt) = attempt
+            {
+                // Even if an async caller dropped while the existing
+                // blocking origin path ran, the accepted ordinary send
+                // consumes its actual draft. No prepared attempt can
+                // reuse it or interleave its values.
+                attempt.0.consume_selected();
+            }
+            result
+        }
+    }
+
+    fn draft_for(
+        &self,
+        client: AgentClientId,
+        hold: u64,
+        agent: &str,
+        cwd: &Path,
+    ) -> Option<Arc<DraftSession>> {
+        let resources = self.resources.lock().unwrap();
+        let draft = resources.drafts.get(&hold)?;
+        let session = draft.session.as_ref()?;
+        (draft.client == client && draft.agent == agent && draft.cwd == cwd && session.ready())
+            .then(|| session.clone())
+    }
+
+    fn reserve_draft_for(
+        &self,
+        client: AgentClientId,
+        hold: Option<u64>,
+        agent: &str,
+        cwd: &Path,
+        prepared: bool,
+    ) -> Result<Option<Arc<DraftAttempt>>, AgentRuntimeError> {
+        let resources = self.resources.lock().unwrap();
+        if prepared && !resources.clients.contains(&client) {
+            return Err(AgentRuntimeError::ConnectionClosed);
+        }
+        let Some(hold) = hold else {
+            return Ok(None);
+        };
+        let Some(draft) = resources
+            .drafts
+            .get(&hold)
+            .filter(|draft| draft.client == client && draft.agent == agent && draft.cwd == cwd)
+        else {
+            return if prepared {
+                Err(selection_refused())
+            } else {
+                Ok(None)
+            };
+        };
+        let Some(session) = &draft.session else {
+            return Ok(None);
+        };
+        if session.selected() {
+            return Err(AgentRuntimeError::TurnActive);
+        }
+        if !session.ready() {
+            return if prepared {
+                Err(selection_refused())
+            } else {
+                Ok(None)
+            };
+        }
+        session
+            .reserve()
+            .map(Some)
+            .ok_or(AgentRuntimeError::TurnActive)
     }
 
     /// The session the draft `hold` created for `agent` in `cwd`.
@@ -627,11 +955,8 @@ impl AgentSessionHost {
         agent: &str,
         cwd: &Path,
     ) -> Option<SessionKey> {
-        let resources = self.resources.lock().unwrap();
-        let draft = resources.drafts.get(&hold)?;
-        let session = draft.session.as_ref()?;
-        (draft.client == client && draft.agent == agent && session.cwd == cwd)
-            .then(|| session.key.clone())
+        self.draft_for(client, hold, agent, cwd)
+            .map(|draft| draft.key.clone())
     }
 
     /// Opens an existing session of `agent` in the chat, a C1 boundary: a
@@ -829,7 +1154,13 @@ impl AgentSessionHost {
                 .collect();
             holds
                 .into_iter()
-                .filter_map(|hold| drafts.remove(&hold))
+                .filter_map(|hold| {
+                    let draft = drafts.remove(&hold)?;
+                    if let Some(session) = &draft.session {
+                        session.retire();
+                    }
+                    Some(draft)
+                })
                 .collect::<Vec<_>>()
         };
         for draft in drafts {
@@ -966,6 +1297,12 @@ impl AgentSessionHost {
                 Err(error)
             }
         }
+    }
+}
+
+fn selection_refused() -> AgentRuntimeError {
+    AgentRuntimeError::SessionOrigin {
+        message: "The selected draft is no longer current".into(),
     }
 }
 
