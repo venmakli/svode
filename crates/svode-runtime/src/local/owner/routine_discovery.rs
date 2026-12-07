@@ -1551,6 +1551,64 @@ impl LocalOwner {
         Ok(result)
     }
 
+    /// Only a prior witnessed property owner selected by the current
+    /// anchored startup inventory can recover its exact admitted row.
+    pub(crate) async fn recover_prior_marked_property_after_boot(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        anchor: &RoutineDiscoveryCut,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        current_startup: impl Fn() -> bool + Sync,
+    ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
+        if marker.action() != RoutineActionType::UpdateProperties
+            || marker.property_owner_boot_witness().is_none()
+            || marker.runtime().instance_id == host.identity().instance_id
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let observation = observe_boot()?;
+        let exact = marker.0.binding.discovery_identity();
+        let (result, _) = self
+            .with_verified_marked_store(
+                host,
+                lease,
+                runtime,
+                marker,
+                Some(PriorRecoveryBoot {
+                    anchor,
+                    observation,
+                    observe: observe_boot,
+                }),
+                current_startup,
+                async |verified, check| {
+                    let result = verified
+                        .recover_marked_property_after_boot(
+                            &exact,
+                            observation,
+                            chrono::Utc::now(),
+                            check,
+                        )
+                        .await?;
+                    // The distinct startup writer has already re-read the
+                    // exact positive terminal snapshot and changed boot.
+                    // The ordinary property clearance predicate remains strict.
+                    check()?;
+                    Ok((
+                        result,
+                        matches!(
+                            result,
+                            RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled
+                        ),
+                    ))
+                },
+            )
+            .await?;
+        Ok(result)
+    }
+
     pub(crate) async fn permit_marked_property_action(
         &self,
         host: &RuntimeHost,
@@ -1676,6 +1734,14 @@ impl LocalOwner {
         marker: &RoutineDiscoveryMarker,
     ) -> Result<(), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
+        // Historic witnessed property actions belong to the separate
+        // startup owner-loss proof, even with an ordinary terminal row.
+        // A generic settled-row read does not prove the old boot/owner.
+        if binding.property_owner_boot_witness.is_some()
+            && binding.runtime.instance_id != host.identity().instance_id
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
         let observe = || self.observe_marker_source(host, lease, runtime, marker);
         let source = observe()?;
         // Acquire the existing per-key cache lock and ready space hold

@@ -136,6 +136,22 @@ impl PropertyOwnerBootWitness {
             && &self.physical == physical
     }
 
+    /// A matching historic property owner's generation has ended across a
+    /// verified boot boundary. The host must independently establish that
+    /// owner's end and verify the account and original physical namespace.
+    /// This predicate is neither ACP cessation nor action permission.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(in crate::routines) fn matches_prior_boot(
+        &self,
+        physical: &RoutinePhysicalBootBinding,
+        observation: LocalBootObservation,
+    ) -> bool {
+        self.valid()
+            && &self.physical == physical
+            && self.runtime.machine_id == observation.machine_id
+            && self.boot.ended_by(observation.boot)
+    }
+
     /// The actual accepting owner still has the same native boot and
     /// original physical source. No comparison to a later boot here grants
     /// cessation or a property outcome.

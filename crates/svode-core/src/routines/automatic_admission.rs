@@ -217,7 +217,7 @@ impl AutomaticAdmission {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct JournalRow {
     run_key: String,
     owner_path: String,
@@ -2088,8 +2088,9 @@ async fn settle_property_action(
 pub enum AutomaticRecoveryResult {
     FailedBeforeAction,
     AlreadySettled,
-    /// A permit was committed, so work might have started. A later recovery
-    /// path must prove its cessation before writing interrupted.
+    /// A committed permit may have started work, or a witnessed property
+    /// owner needs its own exact startup proof even before permission.
+    /// The ordinary ended-owner recovery cannot settle either case.
     RequiresExecutionEvidence,
     NotOwned,
 }
@@ -2118,7 +2119,12 @@ pub async fn recover_automatic_before_action(
     if record.terminal_status.is_some() {
         return Ok(AutomaticRecoveryResult::AlreadySettled);
     }
-    if row.phase != "admitted" {
+    if row.phase != "admitted"
+        || record
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.property_owner_boot_witness.is_some())
+    {
         return Ok(AutomaticRecoveryResult::RequiresExecutionEvidence);
     }
     settle_before_action(&mut transaction, &record, observed_at).await?;
@@ -2274,6 +2280,9 @@ pub(super) async fn finish_admitted_event(
     }
     Ok(())
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) mod property_recovery;
 
 #[cfg(test)]
 #[path = "automatic_admission_tests.rs"]

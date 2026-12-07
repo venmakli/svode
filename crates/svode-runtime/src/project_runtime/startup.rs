@@ -396,10 +396,11 @@ impl StartupGate {
         result
     }
 
-    async fn recover_acp(
+    async fn recover_prior_action(
         &self,
         address: &ProjectAddress,
         runtime: &ProjectRuntime,
+        action: RoutineActionType,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
         remote: Option<(&RepositoryAccessState, &GitCli)>,
     ) -> Result<bool, RoutineDiscoveryError> {
@@ -410,7 +411,7 @@ impl StartupGate {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let result = self
-            .recover_acp_initial(address, runtime, observe_boot, remote)
+            .recover_prior_action_initial(address, runtime, action, observe_boot, remote)
             .await;
         if result.is_err() {
             self.unknown();
@@ -418,10 +419,11 @@ impl StartupGate {
         result
     }
 
-    async fn recover_acp_initial(
+    async fn recover_prior_action_initial(
         &self,
         address: &ProjectAddress,
         runtime: &ProjectRuntime,
+        action: RoutineActionType,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
         remote: Option<(&RepositoryAccessState, &GitCli)>,
     ) -> Result<bool, RoutineDiscoveryError> {
@@ -454,7 +456,7 @@ impl StartupGate {
                     .is_some_and(|current| current.matches_generation(&claim))
         };
         for marker in markers {
-            if marker.action() != RoutineActionType::RunAgent
+            if marker.action() != action
                 || marker.project_id() != registration.id
                 || !marker
                     .physical_binding()
@@ -463,18 +465,35 @@ impl StartupGate {
             {
                 continue;
             }
-            self.owner
-                .recover_prior_marked_acp_after_boot(
-                    &self.host,
-                    &lease,
-                    runtime,
-                    &marker,
-                    &anchor,
-                    observe_boot,
-                    remote,
-                    current_startup,
-                )
-                .await?;
+            match action {
+                RoutineActionType::RunAgent => {
+                    self.owner
+                        .recover_prior_marked_acp_after_boot(
+                            &self.host,
+                            &lease,
+                            runtime,
+                            &marker,
+                            &anchor,
+                            observe_boot,
+                            remote,
+                            current_startup,
+                        )
+                        .await?;
+                }
+                RoutineActionType::UpdateProperties => {
+                    self.owner
+                        .recover_prior_marked_property_after_boot(
+                            &self.host,
+                            &lease,
+                            runtime,
+                            &marker,
+                            &anchor,
+                            observe_boot,
+                            current_startup,
+                        )
+                        .await?;
+                }
+            }
         }
         // Recovery/clearance alone is not a clean startup credential.
         // Re-read every applicable current verified store and the complete
@@ -596,7 +615,7 @@ impl ProjectRuntime {
                 .map_err(RoutineBootRecoveryError::from)
                 .map_err(RoutineDiscoveryError::from)
         };
-        self.recover_startup_acp_inner(address, &observe, None)
+        self.recover_startup_action_inner(address, RoutineActionType::RunAgent, &observe, None)
             .await
     }
 
@@ -619,13 +638,58 @@ impl ProjectRuntime {
                 .map_err(RoutineBootRecoveryError::from)
                 .map_err(RoutineDiscoveryError::from)
         };
-        self.recover_startup_acp_inner(address, &observe, Some((access, cli)))
-            .await
+        self.recover_startup_action_inner(
+            address,
+            RoutineActionType::RunAgent,
+            &observe,
+            Some((access, cli)),
+        )
+        .await
     }
 
-    async fn recover_startup_acp_inner(
+    /// Prepared prior admitted property recovery. No caller-selected run or
+    /// action permit and no inference from current Page contents.
+    pub async fn recover_startup_property_project(
         &self,
         address: &ProjectAddress,
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let observe = || {
+            observe_local_boot_session(&gate.host)
+                .map_err(RoutineBootRecoveryError::from)
+                .map_err(RoutineDiscoveryError::from)
+        };
+        self.recover_startup_action_inner(
+            address,
+            RoutineActionType::UpdateProperties,
+            &observe,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn recover_startup_property_with_test_observation(
+        &self,
+        address: &ProjectAddress,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        self.recover_startup_action_inner(
+            address,
+            RoutineActionType::UpdateProperties,
+            observe_boot,
+            None,
+        )
+        .await
+    }
+
+    async fn recover_startup_action_inner(
+        &self,
+        address: &ProjectAddress,
+        action: RoutineActionType,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
         remote: Option<(&RepositoryAccessState, &GitCli)>,
     ) -> Result<bool, RoutineDiscoveryError> {
@@ -639,7 +703,8 @@ impl ProjectRuntime {
             .map_err(|_| RoutineDiscoveryError::Unverified)?;
         let root = Path::new(&root.path).canonicalize()?;
         let _project = self.lifecycle_gate(&root).lock_owned().await;
-        gate.recover_acp(address, self, observe_boot, remote).await
+        gate.recover_prior_action(address, self, action, observe_boot, remote)
+            .await
     }
 
     #[cfg(test)]
@@ -648,7 +713,7 @@ impl ProjectRuntime {
         address: &ProjectAddress,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
     ) -> Result<bool, RoutineDiscoveryError> {
-        self.recover_startup_acp_inner(address, observe_boot, None)
+        self.recover_startup_action_inner(address, RoutineActionType::RunAgent, observe_boot, None)
             .await
     }
 
@@ -660,8 +725,13 @@ impl ProjectRuntime {
         cli: &GitCli,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
     ) -> Result<bool, RoutineDiscoveryError> {
-        self.recover_startup_acp_inner(address, observe_boot, Some((access, cli)))
-            .await
+        self.recover_startup_action_inner(
+            address,
+            RoutineActionType::RunAgent,
+            observe_boot,
+            Some((access, cli)),
+        )
+        .await
     }
 
     /// Initial observation uses only the existing current physical claim and

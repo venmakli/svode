@@ -2218,3 +2218,42 @@ mod startup_acp_recovery;
 
 #[path = "routine_startup_remote_recovery_tests.rs"]
 mod startup_remote_recovery;
+
+#[tokio::test]
+async fn startup_property_recovery_unbound_old_marker_never_promoted() {
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let intent = RoutineDiscoveryIntent::generate();
+    let marker = admit_marker_property(&f, &intent, "legacy-property").await;
+    assert!(marker.property_owner_boot_witness().is_none());
+    let before = read_run_by_id(&f.root_pool().await, "legacy-property")
+        .await
+        .unwrap()
+        .unwrap();
+    let path = f.path(&intent);
+    let bytes = fs::read(&path).unwrap();
+    let startup = StartupFixture::restart(f, id).await;
+    let changed = fixture_boot(startup.host.identity().machine.id);
+    assert!(
+        startup
+            .runtime
+            .recover_startup_property_with_test_observation(&startup.address, &|| Ok(changed))
+            .await
+            .is_err()
+    );
+    let pool = startup
+        .runtime
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(startup.project.clone()), &startup.project)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_run_by_id(&pool, "legacy-property")
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    startup.assert_fenced().await;
+}

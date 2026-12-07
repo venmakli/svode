@@ -951,7 +951,7 @@ pub struct DiscoveryRunIdentity<'a> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn read_discovery_inventory_row(
+pub(super) async fn read_discovery_inventory_row(
     connection: &mut SqliteConnection,
     run_id: &str,
 ) -> Result<Option<(RoutineRunRecord, bool)>, RoutineStoreError> {
@@ -966,7 +966,7 @@ async fn read_discovery_inventory_row(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn matches_discovery_identity(
+pub(super) fn matches_discovery_identity(
     record: &RoutineRunRecord,
     expected: &DiscoveryRunIdentity<'_>,
 ) -> bool {

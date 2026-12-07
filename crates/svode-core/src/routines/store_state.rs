@@ -402,6 +402,31 @@ impl VerifiedDiscoveryStore<'_> {
         .await
     }
 
+    /// Prior property recovery reuses this protected store/cache and the
+    /// existing automatic run/queue settlement. It produces no action permit.
+    pub async fn recover_marked_property_after_boot(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        observation: super::boot_witness::LocalBootObservation,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        self.recheck_incarnation()?;
+        let verify = || {
+            self.recheck_incarnation()?;
+            recheck()
+        };
+        super::automatic_admission::property_recovery::recover_marked_property_after_boot(
+            &self.entry.pool,
+            expected,
+            self.space_dir,
+            observation,
+            observed_at,
+            verify,
+        )
+        .await
+    }
+
     pub async fn read_exact_settlement(
         &self,
         expected: &super::operational::DiscoveryRunIdentity<'_>,

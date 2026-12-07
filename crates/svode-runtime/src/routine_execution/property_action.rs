@@ -4076,4 +4076,9 @@ mod tests {
         drop(work);
         f.assert_fenced(&lifecycle);
     }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod startup_property_recovery {
+        include!("property_action/property_startup_recovery_tests.rs");
+    }
 }
