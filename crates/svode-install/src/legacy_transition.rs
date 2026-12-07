@@ -194,6 +194,33 @@ fn is_runtime(path: &Path, prefix: &str) -> bool {
         })
 }
 
+/// Exact staged guard-aware launcher pair. The physical fingerprint tracks
+/// the directory across an atomic exchange; the content digest binds both
+/// copies to the verified immutable candidate's own launcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LauncherReplacement {
+    pub stage: String,
+    pub directory_sha256: String,
+    pub launcher_sha256: String,
+}
+
+impl LauncherReplacement {
+    pub(crate) fn validate(&self) -> Result<(), InstallError> {
+        if !self
+            .stage
+            .strip_prefix(".legacy-launchers-")
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err(invalid());
+        }
+        validate_digest(&self.directory_sha256)?;
+        validate_digest(&self.launcher_sha256)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyTransition {
@@ -206,6 +233,8 @@ pub(crate) struct LegacyTransition {
     pub candidate: Option<LegacyCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_retirement: Option<StableRetirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_replacement: Option<LauncherReplacement>,
 }
 
 impl LegacyTransition {
@@ -223,6 +252,7 @@ impl LegacyTransition {
             progress: LegacyTransitionProgress::Retiring,
             candidate: None,
             stable_retirement: None,
+            launcher_replacement: None,
         }
     }
 
@@ -238,6 +268,12 @@ impl LegacyTransition {
         if let Some(retirement) = &self.stable_retirement {
             retirement.validate()?;
             if self.candidate.is_none() {
+                return Err(invalid());
+            }
+        }
+        if let Some(replacement) = &self.launcher_replacement {
+            replacement.validate()?;
+            if self.stable_retirement.is_none() {
                 return Err(invalid());
             }
         }

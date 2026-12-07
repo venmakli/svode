@@ -4,16 +4,18 @@
 
 use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::layout::{CURRENT, RUNTIMES, STANDALONE};
-use crate::legacy_transition::{LegacyRetiredInventory, StableRetirement, StableRetirementEntry};
-use crate::{InstallError, LAUNCHERS, Layout, RuntimeKind};
+use crate::legacy_transition::{
+    LauncherReplacement, LegacyRetiredInventory, StableRetirement, StableRetirementEntry,
+};
+use crate::{InstallError, LAUNCHER_BINARY, LAUNCHERS, Layout, RuntimeKind};
 
 const BACKUP: &str = ".legacy-retired";
 const ORIGINAL_BINARIES: &[&str] = &["svode", "svode-mcp", "svode-lfs", "svode-launcher"];
@@ -95,6 +97,215 @@ pub(crate) fn inventory(plan: &StableRetirement) -> Result<LegacyRetiredInventor
     })
 }
 
+/// Stage the existing verified candidate launcher as a new pair without
+/// replacing any installed path. The resulting directory identity is bound
+/// in the same journal before it can be exchanged with the stable pair.
+pub(crate) fn stage_launchers(
+    layout: &Layout,
+    root_lease: &File,
+    candidate: &str,
+) -> Result<LauncherReplacement, InstallError> {
+    let root = layout.root();
+    require_directory(root, root_lease)?;
+    let content = read_launcher(
+        &layout
+            .runtime_dir(candidate)
+            .join("bin")
+            .join(LAUNCHER_BINARY),
+    )?;
+    let name = format!(".legacy-launchers-{}", crate::layout::unique());
+    let stage = root.join(&name);
+    let name_c = CString::new(name.as_bytes()).map_err(|_| changed())?;
+    // SAFETY: one unique leaf, relative to the already leased root.
+    if unsafe { libc::mkdirat(root_lease.as_raw_fd(), name_c.as_ptr(), 0o755) } != 0 {
+        return Err(InstallError::io(&stage, std::io::Error::last_os_error()));
+    }
+    require_directory(root, root_lease)?;
+    let dir = open_directory(&stage)?;
+    for launcher in LAUNCHERS {
+        let path = stage.join(launcher);
+        let launcher = CString::new(launcher).expect("constant");
+        let mut file = crate::update::open_at(
+            &dir,
+            &launcher,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            0o755,
+        )
+        .map_err(|e| InstallError::io(&path, e))?;
+        file.write_all(&content)
+            .map_err(|e| InstallError::io(&path, e))?;
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(|e| InstallError::io(&path, e))?;
+        file.sync_all().map_err(|e| InstallError::io(&path, e))?;
+    }
+    require_directory(&stage, &dir)?;
+    let replacement = LauncherReplacement {
+        stage: name,
+        launcher_sha256: format!("{:x}", Sha256::digest(&content)),
+        directory_sha256: fingerprint(&stage, true)?,
+    };
+    replacement.validate()?;
+    verify_new_pair(&stage, &replacement)?;
+    require_directory(root, root_lease)?;
+    require_directory(&stage, &dir)?;
+    root_lease
+        .sync_all()
+        .map_err(|e| InstallError::io(root, e))?;
+    Ok(replacement)
+}
+
+pub(crate) fn verify_candidate_launcher(
+    layout: &Layout,
+    candidate: &str,
+    replacement: &LauncherReplacement,
+) -> Result<(), InstallError> {
+    let path = layout
+        .runtime_dir(candidate)
+        .join("bin")
+        .join(LAUNCHER_BINARY);
+    if format!("{:x}", Sha256::digest(read_launcher(&path)?)) != replacement.launcher_sha256 {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+fn read_launcher(path: &Path) -> Result<Vec<u8>, InstallError> {
+    let before = metadata(path)?;
+    if !before.is_file() || !owned(&before) || before.nlink() != 1 || before.mode() & 0o111 == 0 {
+        return Err(changed());
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| InstallError::io(path, e))?;
+    if !unchanged(
+        &before,
+        &file.metadata().map_err(|e| InstallError::io(path, e))?,
+    ) {
+        return Err(changed());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| InstallError::io(path, e))?;
+    if !unchanged(
+        &before,
+        &file.metadata().map_err(|e| InstallError::io(path, e))?,
+    ) || !unchanged(&before, &metadata(path)?)
+    {
+        return Err(changed());
+    }
+    Ok(bytes)
+}
+
+fn verify_new_pair(path: &Path, replacement: &LauncherReplacement) -> Result<(), InstallError> {
+    exact_children(path, &LAUNCHERS)?;
+    for launcher in LAUNCHERS {
+        if format!("{:x}", Sha256::digest(read_launcher(&path.join(launcher))?))
+            != replacement.launcher_sha256
+        {
+            return Err(changed());
+        }
+    }
+    if fingerprint(path, false)? != replacement.directory_sha256 {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LauncherPlacement {
+    Prepared,
+    Exchanged,
+    Retired,
+}
+
+fn launcher_placement(
+    root: &Path,
+    backup: &Path,
+    original: &StableRetirementEntry,
+    replacement: &LauncherReplacement,
+) -> Result<LauncherPlacement, InstallError> {
+    replacement.validate()?;
+    let stable = root.join("bin");
+    let stage = root.join(&replacement.stage);
+    let retained = backup.join("bin");
+    let stable_digest = fingerprint(&stable, false)?;
+    if stable_digest == original.digest {
+        absent(&retained)?;
+        verify_new_pair(&stage, replacement)?;
+        return Ok(LauncherPlacement::Prepared);
+    }
+    if stable_digest != replacement.directory_sha256 {
+        return Err(changed());
+    }
+    verify_new_pair(&stable, replacement)?;
+    if exists(&stage)? {
+        absent(&retained)?;
+        if fingerprint(&stage, false)? != original.digest {
+            return Err(changed());
+        }
+        Ok(LauncherPlacement::Exchanged)
+    } else {
+        if fingerprint(&retained, false)? != original.digest {
+            return Err(changed());
+        }
+        Ok(LauncherPlacement::Retired)
+    }
+}
+
+/// One atomic directory exchange retains both stable addresses and both
+/// original copies. The old directory is then moved into nonselectable
+/// rollback storage; interruptions at either boundary reconcile by exact
+/// old/new physical fingerprints, never by guessing based on path presence.
+fn retire_launchers(
+    root: &Path,
+    root_lease: &File,
+    backup: &File,
+    original: &StableRetirementEntry,
+    replacement: &LauncherReplacement,
+    verify_source: &mut impl FnMut() -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
+    let retained = root.join(BACKUP);
+    let bin = CString::new("bin").expect("constant");
+    let stage = CString::new(replacement.stage.as_bytes()).map_err(|_| changed())?;
+    require_directory(root, root_lease)?;
+    require_directory(&retained, backup)?;
+    let placement = launcher_placement(root, &retained, original, replacement)?;
+    if placement == LauncherPlacement::Prepared {
+        rename_exchange(root_lease, &bin, &stage)
+            .map_err(|e| InstallError::io(&root.join("bin"), e))?;
+        root_lease
+            .sync_all()
+            .map_err(|e| InstallError::io(root, e))?;
+    }
+    // If a crash or newly observed live source interrupts here, the stable
+    // pair is already guard-aware, and the original still has its exact
+    // protected identity at the bound staging location.
+    verify_source()?;
+    require_directory(root, root_lease)?;
+    require_directory(&retained, backup)?;
+    match launcher_placement(root, &retained, original, replacement)? {
+        LauncherPlacement::Prepared => return Err(changed()),
+        LauncherPlacement::Exchanged => {
+            rename_exclusive(root_lease, &stage, backup, &bin)
+                .map_err(|e| InstallError::io(&retained.join("bin"), e))?;
+            root_lease
+                .sync_all()
+                .map_err(|e| InstallError::io(root, e))?;
+            backup
+                .sync_all()
+                .map_err(|e| InstallError::io(&retained, e))?;
+        }
+        LauncherPlacement::Retired => {}
+    }
+    if launcher_placement(root, &retained, original, replacement)? != LauncherPlacement::Retired {
+        return Err(changed());
+    }
+    require_directory(root, root_lease)?;
+    require_directory(&retained, backup)
+}
+
 /// Resume only the recorded exact plan. Validate every location before
 /// moving anything, so an interrupted transaction cannot adopt an unknown
 /// target or discard a reappeared original.
@@ -102,6 +313,7 @@ pub(crate) fn retire(
     layout: &Layout,
     root_lease: &File,
     plan: &StableRetirement,
+    replacement: &LauncherReplacement,
     candidate: &str,
     verify_source: &mut impl FnMut() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
@@ -127,13 +339,17 @@ pub(crate) fn retire(
         return Err(changed());
     }
     let runtimes = open_directory(&root.join(RUNTIMES))?;
-    verify_locations(layout, plan, candidate, false)?;
+    verify_locations(layout, plan, replacement, candidate, false)?;
 
     for entry in &plan.entries {
         verify_source()?;
         require_directory(&root.join(RUNTIMES), &runtimes)?;
         require_directory(&path, &backup)?;
         require_directory(root, root_lease)?;
+        if entry.path == Path::new("bin") {
+            retire_launchers(root, root_lease, &backup, entry, replacement, verify_source)?;
+            continue;
+        }
         let source = root.join(&entry.path);
         let target = path.join(entry.backup_name()?);
         if exists(&source)? {
@@ -164,7 +380,7 @@ pub(crate) fn retire(
         }
     }
     verify_source()?;
-    verify_locations(layout, plan, candidate, true)?;
+    verify_locations(layout, plan, replacement, candidate, true)?;
     runtimes
         .sync_all()
         .map_err(|e| InstallError::io(&root.join(RUNTIMES), e))?;
@@ -183,6 +399,7 @@ pub(crate) fn retire(
 pub(crate) fn verify_locations(
     layout: &Layout,
     plan: &StableRetirement,
+    replacement: &LauncherReplacement,
     candidate: &str,
     retired_only: bool,
 ) -> Result<(), InstallError> {
@@ -196,6 +413,16 @@ pub(crate) fn verify_locations(
     let mut runtime_names = vec![candidate.to_owned()];
     let mut backup_names = Vec::new();
     for entry in &plan.entries {
+        if entry.path == Path::new("bin") {
+            let placement = launcher_placement(root, &backup, entry, replacement)?;
+            if retired_only && placement != LauncherPlacement::Retired {
+                return Err(changed());
+            }
+            if placement == LauncherPlacement::Retired {
+                backup_names.push(entry.backup_name()?);
+            }
+            continue;
+        }
         let source = root.join(&entry.path);
         let target = backup.join(entry.backup_name()?);
         let present = exists(&source)?;
@@ -504,6 +731,40 @@ fn rename_exclusive(
             dst.as_raw_fd(),
             dst_name.as_ptr(),
             libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let status = -1;
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn rename_exchange(root: &File, stable: &CString, staged: &CString) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    // SAFETY: the file descriptor is the leased directory, both names
+    // are exact C-string leaves whose two directory identities were bound
+    // in the journal, and RENAME_SWAP atomically exchanges the directories.
+    let status = unsafe {
+        libc::renameatx_np(
+            root.as_raw_fd(),
+            stable.as_ptr(),
+            root.as_raw_fd(),
+            staged.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    // SAFETY: same preconditions; unsupported filesystems fail closed.
+    let status = unsafe {
+        libc::renameat2(
+            root.as_raw_fd(),
+            stable.as_ptr(),
+            root.as_raw_fd(),
+            staged.as_ptr(),
+            libc::RENAME_EXCHANGE,
         )
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

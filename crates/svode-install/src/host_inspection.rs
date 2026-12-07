@@ -257,9 +257,11 @@ impl PendingJournal {
     }
 }
 
+pub(crate) const LEGACY_TRANSITION_PENDING: &str = "INSTALL_LEGACY_TRANSITION_PENDING";
+
 pub(crate) fn legacy_transition_pending() -> InstallError {
     InstallError::new(
-        "INSTALL_LEGACY_TRANSITION_PENDING",
+        LEGACY_TRANSITION_PENDING,
         "A legacy installation transition is pending. Its recorded progress is not activation evidence.",
     )
 }

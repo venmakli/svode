@@ -58,10 +58,17 @@ mod unix {
             diagnostic::serve(&unavailable);
             std::process::exit(0);
         }
-        eprintln!(
-            "{name}: {}\n  hint: {}",
-            unavailable.message, unavailable.hint
-        );
+        if let Some(reason) = unavailable.reason {
+            eprintln!(
+                "{name}: error[{reason}]: {}\n  hint: {}",
+                unavailable.message, unavailable.hint
+            );
+        } else {
+            eprintln!(
+                "{name}: {}\n  hint: {}",
+                unavailable.message, unavailable.hint
+            );
+        }
         std::process::exit(69);
     }
 

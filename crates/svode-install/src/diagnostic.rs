@@ -60,15 +60,21 @@ pub fn respond(line: &str, unavailable: &Unavailable) -> Option<Value> {
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
         }] }),
-        "tools/call" => json!({
-            "content": [{ "type": "text", "text": format!("{} {}", unavailable.message, unavailable.hint) }],
-            "structuredContent": { "error": {
+        "tools/call" => {
+            let mut error = json!({
                 "code": CODE,
                 "message": unavailable.message,
                 "hint": unavailable.hint,
-            } },
-            "isError": true,
-        }),
+            });
+            if let Some(reason) = unavailable.reason {
+                error["reason"] = json!(reason);
+            }
+            json!({
+                "content": [{ "type": "text", "text": format!("{} {}", unavailable.message, unavailable.hint) }],
+                "structuredContent": { "error": error },
+                "isError": true,
+            })
+        }
         _ => return Some(error_response(id, -32601, "method not found")),
     };
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
@@ -86,6 +92,7 @@ mod tests {
         Unavailable {
             message: "the Svode runtime is not installed".into(),
             hint: "Install it.",
+            reason: None,
         }
     }
 

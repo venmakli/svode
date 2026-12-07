@@ -719,7 +719,18 @@ impl Layout {
             if crate::legacy_retirement::inventory(&plan)? != *expected {
                 return Err(update_changed());
             }
+            // A complete unbound staging directory can remain after a
+            // crash, but it is not at a selected or stable path. Never
+            // adopt it: only a newly created directory bound in the same
+            // record is eligible for exchange.
+            let replacement =
+                crate::legacy_retirement::stage_launchers(self, &idle, &candidate.id)?;
+            self.require_legacy_runtime_parent(&runtimes)?;
+            self.verify_retirement_candidate(&transition)?;
+            crate::legacy_retirement::verify_candidate_launcher(self, &candidate.id, &replacement)?;
+            self.require_legacy_runtime_parent(&runtimes)?;
             transition.stable_retirement = Some(plan);
+            transition.launcher_replacement = Some(replacement);
             transition.validate()?;
             // Persist exact rollback/retirement identities before moving a
             // single accepted legacy path.
@@ -732,16 +743,38 @@ impl Layout {
         if crate::legacy_retirement::inventory(plan)? != *expected {
             return Err(update_changed());
         }
+        // Prepared journals from an older retirement mechanism did not
+        // retain a guard-aware launcher pair at the stable addresses. Their
+        // topology progress must never be treated as current evidence.
+        let replacement = transition
+            .launcher_replacement
+            .as_ref()
+            .ok_or_else(update_changed)?;
+        crate::legacy_retirement::verify_candidate_launcher(self, &candidate.id, replacement)?;
         if transition.progress == LegacyTransitionProgress::RetiredTopology {
-            crate::legacy_retirement::verify_locations(self, plan, &candidate.id, true)?;
+            crate::legacy_retirement::verify_locations(
+                self,
+                plan,
+                replacement,
+                &candidate.id,
+                true,
+            )?;
         } else {
-            crate::legacy_retirement::retire(self, &idle, plan, &candidate.id, &mut verify_source)?;
+            crate::legacy_retirement::retire(
+                self,
+                &idle,
+                plan,
+                replacement,
+                &candidate.id,
+                &mut verify_source,
+            )?;
         }
         // The staged and still-installed candidate must remain exact.
         self.require_legacy_runtime_parent(&runtimes)?;
         self.verify_retirement_candidate(&transition)?;
+        crate::legacy_retirement::verify_candidate_launcher(self, &candidate.id, replacement)?;
         verify_source()?;
-        crate::legacy_retirement::verify_locations(self, plan, &candidate.id, true)?;
+        crate::legacy_retirement::verify_locations(self, plan, replacement, &candidate.id, true)?;
         self.require_legacy_runtime_parent(&runtimes)?;
         transition.progress = LegacyTransitionProgress::RetiredTopology;
         self.write_legacy_transition(&transaction, &idle, transition)
@@ -1260,7 +1293,7 @@ impl InspectionSource for Layout {
     }
 }
 
-fn open_at(
+pub(crate) fn open_at(
     directory: &File,
     name: &CStr,
     flags: libc::c_int,

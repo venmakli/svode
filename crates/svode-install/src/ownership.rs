@@ -340,6 +340,9 @@ pub fn uninstall_standalone(
 pub struct Unavailable {
     pub message: String,
     pub hint: &'static str,
+    /// Additional typed installation reason; the existing unavailable
+    /// diagnostic code and ordinary output remain compatible.
+    pub reason: Option<&'static str>,
 }
 
 const REINSTALL: &str =
@@ -350,13 +353,20 @@ impl Unavailable {
         Self {
             message: format!("could not start {}: {error}", path.display()),
             hint: REINSTALL,
+            reason: None,
         }
     }
 
     pub fn from_error(error: &InstallError) -> Self {
+        let pending = error.code == crate::host_inspection::LEGACY_TRANSITION_PENDING;
         Self {
             message: error.message.clone(),
-            hint: REINSTALL,
+            hint: if pending {
+                "Complete the guarded installation transition in Svode Desktop before retrying."
+            } else {
+                REINSTALL
+            },
+            reason: pending.then_some(error.code),
         }
     }
 }
@@ -392,6 +402,9 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
         let _transaction = layout
             .installation_lock()
             .map_err(|error| Unavailable::from_error(&error))?;
+        layout
+            .guard_stable_retirement()
+            .map_err(|error| Unavailable::from_error(&error))?;
         if let Some(runtime) = layout.active()
             && can_launch(&runtime)?
         {
@@ -426,10 +439,12 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
                 binaries.display()
             ),
             hint: REINSTALL,
+            reason: None,
         },
         _ => Unavailable {
             message: "the Svode runtime is not installed".into(),
             hint: "Install Svode Desktop and start it once, or run the standalone Svode installer.",
+            reason: None,
         },
     })
 }

@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -2495,6 +2495,51 @@ impl StableRetirementFixture {
             .unwrap()
     }
 
+    fn assert_launchers_pending(&self) {
+        let cli = self
+            .machine
+            .command(&self.layout.launcher("svode"))
+            .arg("--version")
+            .run();
+        assert_eq!(cli.status.code(), Some(69));
+        assert!(stdout(&cli).is_empty());
+        assert!(
+            stderr(&cli).contains("INSTALL_LEGACY_TRANSITION_PENDING"),
+            "{}",
+            stderr(&cli)
+        );
+        assert!(!stderr(&cli).contains("Reinstall"));
+        let mut mcp = self
+            .machine
+            .command(&self.layout.launcher("svode-mcp"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start();
+        mcp.stdin.take().unwrap().write_all(concat!(
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_page","arguments":{}}}"#, "\n",
+        ).as_bytes()).unwrap();
+        let output = mcp.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let responses = stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            responses[1]["result"]["tools"][0]["name"],
+            "get_svode_guide"
+        );
+        let error = &responses[2]["result"]["structuredContent"]["error"];
+        assert_eq!(responses[2]["result"]["isError"], true);
+        assert_eq!(error["code"], "RUNTIME_UNAVAILABLE");
+        assert_eq!(error["reason"], "INSTALL_LEGACY_TRANSITION_PENDING");
+        assert!(!error["hint"].as_str().unwrap().contains("Reinstall"));
+    }
+
     fn assert_retired_unpublished(&self) {
         assert!(!self.active.exists());
         assert!(self.backup(&self.active).is_dir());
@@ -2502,9 +2547,20 @@ impl StableRetirementFixture {
             assert!(!standby.exists());
             assert!(self.backup(standby).is_dir());
         }
-        for name in ["current", "standalone", "bin"] {
+        for name in ["current", "standalone"] {
             assert!(fs::symlink_metadata(self.layout.root().join(name)).is_err());
         }
+        for name in svode_install::LAUNCHERS {
+            assert_eq!(
+                fs::read(self.layout.launcher(name)).unwrap(),
+                fs::read(self.candidate.binary(svode_install::LAUNCHER_BINARY)).unwrap()
+            );
+        }
+        let stage = self.journal()["legacy_transition"]["launcher_replacement"]["stage"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(fs::symlink_metadata(self.layout.root().join(stage)).is_err());
         assert_eq!(runtime_dirs(&self.layout), 1);
         assert!(
             self.candidate
@@ -2535,7 +2591,11 @@ fn stable_retirement_moves_only_exact_legacy_namespace_and_keeps_candidate_unsel
         let fixture = StableRetirementFixture::new(with_standby);
         let unrelated = fixture.machine.home.join("project-data");
         fs::write(&unrelated, b"leave this alone").unwrap();
-        let original_launcher = fs::read(fixture.layout.launcher("svode")).unwrap();
+        let original_bin = fs::metadata(fixture.layout.root().join("bin"))
+            .unwrap()
+            .ino();
+        let original_launchers =
+            svode_install::LAUNCHERS.map(|name| fs::read(fixture.layout.launcher(name)).unwrap());
         let original_record = fs::read(fixture.active.join("runtime.json")).unwrap();
         let old_payload = fs::read(
             fixture
@@ -2553,9 +2613,24 @@ fn stable_retirement_moves_only_exact_legacy_namespace_and_keeps_candidate_unsel
         fixture.retire(|| Ok(())).unwrap();
         fixture.assert_retired_unpublished();
         assert_eq!(
-            fs::read(fixture.layout.root().join(".legacy-retired/bin/svode")).unwrap(),
-            original_launcher
+            fs::metadata(fixture.layout.root().join(".legacy-retired/bin"))
+                .unwrap()
+                .ino(),
+            original_bin
         );
+        assert_ne!(
+            fs::metadata(fixture.layout.root().join("bin"))
+                .unwrap()
+                .ino(),
+            original_bin
+        );
+        for (name, original) in svode_install::LAUNCHERS.into_iter().zip(original_launchers) {
+            assert_eq!(
+                fs::read(fixture.layout.root().join(".legacy-retired/bin").join(name)).unwrap(),
+                original
+            );
+        }
+        fixture.assert_launchers_pending();
         assert_eq!(
             fs::read(fixture.backup(&fixture.active).join("runtime.json")).unwrap(),
             original_record
@@ -2662,6 +2737,14 @@ fn stable_retirement_rejects_reappearance_tamper_and_unknown_entries() {
     fixture.retire(|| Ok(())).unwrap();
     let current = fixture.layout.root().join("current");
     symlink(
+        Path::new("runtimes").join(fixture.candidate.dir.file_name().unwrap()),
+        &current,
+    )
+    .unwrap();
+    fixture.assert_launchers_pending();
+    assert!(fixture.retire(|| Ok(())).is_err());
+    fs::remove_file(&current).unwrap();
+    symlink(
         Path::new("runtimes").join(fixture.active.file_name().unwrap()),
         &current,
     )
@@ -2706,9 +2789,8 @@ fn stable_retirement_rejects_changed_candidate_source_and_changed_old_origin() {
 #[test]
 fn stable_retirement_native_abrupt_exit_resumes_exact_journal() {
     const FIXTURE_ROOT: &str = "SVODE_TEST_STABLE_RETIREMENT_ROOT";
+    const FIXTURE_STEP: &str = "SVODE_TEST_STABLE_RETIREMENT_STEP";
     if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
-        // This branch is invoked by the parent test on its disposable
-        // fixture, never by the production launcher.
         let root = PathBuf::from(root);
         let home = root.parent().unwrap();
         assert_eq!(root.file_name().unwrap(), ".svode");
@@ -2718,6 +2800,11 @@ fn stable_retirement_native_abrupt_exit_resumes_exact_journal() {
             fs::read(home.join("retirement-test-marker")).unwrap(),
             b"temporary fixture"
         );
+        let step = std::env::var(FIXTURE_STEP)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!([4, 7, 8].contains(&step));
         let layout = Layout::at(root);
         let journal: Value =
             serde_json::from_slice(&fs::read(layout.root().join("pending-install.json")).unwrap())
@@ -2731,9 +2818,10 @@ fn stable_retirement_native_abrupt_exit_resumes_exact_journal() {
         layout
             .retire_legacy_stable_namespace(&binding, &inventory, || {
                 observed += 1;
-                if observed == 4 {
-                    // The exact standby was moved and both parent directories
-                    // synced; no Rust stack cleanup or ordinary return.
+                if observed == step {
+                    // Native boundary: after fsynced standby move (4), before
+                    // launcher exchange (7), or after fsynced atomic exchange
+                    // but before retaining the original bin directory (8).
                     std::process::exit(73);
                 }
                 Ok(())
@@ -2741,27 +2829,150 @@ fn stable_retirement_native_abrupt_exit_resumes_exact_journal() {
             .unwrap();
         panic!("failed to reach the native interruption boundary");
     }
-    let fixture = StableRetirementFixture::new(true);
-    fs::write(
-        fixture.machine.home.join("retirement-test-marker"),
-        b"temporary fixture",
-    )
-    .unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("stable_retirement_native_abrupt_exit_resumes_exact_journal")
-        .env(FIXTURE_ROOT, fixture.layout.root())
-        .status()
+    for step in [4, 7, 8] {
+        let fixture = StableRetirementFixture::new(true);
+        let original = fs::metadata(fixture.layout.root().join("bin"))
+            .unwrap()
+            .ino();
+        fs::write(
+            fixture.machine.home.join("retirement-test-marker"),
+            b"temporary fixture",
+        )
         .unwrap();
-    assert_eq!(status.code(), Some(73));
-    let standby = fixture.standby.as_ref().unwrap();
-    assert!(!standby.exists());
-    assert!(fixture.backup(standby).exists());
-    assert!(fixture.active.exists());
-    assert_eq!(
-        fixture.journal()["legacy_transition"]["progress"],
-        "retiring"
-    );
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("stable_retirement_native_abrupt_exit_resumes_exact_journal")
+            .env(FIXTURE_ROOT, fixture.layout.root())
+            .env(FIXTURE_STEP, step.to_string())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        let standby = fixture.standby.as_ref().unwrap();
+        assert!(!standby.exists());
+        assert!(fixture.backup(standby).exists());
+        assert_eq!(fixture.active.exists(), step == 4);
+        let journal = fixture.journal();
+        assert_eq!(journal["legacy_transition"]["progress"], "retiring");
+        let stage = fixture.layout.root().join(
+            journal["legacy_transition"]["launcher_replacement"]["stage"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(stage.is_dir());
+        assert!(fixture.layout.launcher("svode").is_file());
+        assert!(fixture.layout.launcher("svode-mcp").is_file());
+        if step == 8 {
+            assert_eq!(fs::metadata(&stage).unwrap().ino(), original);
+            assert_ne!(
+                fs::metadata(fixture.layout.root().join("bin"))
+                    .unwrap()
+                    .ino(),
+                original
+            );
+            fixture.assert_launchers_pending();
+        } else {
+            assert_ne!(fs::metadata(&stage).unwrap().ino(), original);
+            assert_eq!(
+                fs::metadata(fixture.layout.root().join("bin"))
+                    .unwrap()
+                    .ino(),
+                original
+            );
+        }
+        assert!(!fixture.layout.root().join(".legacy-retired/bin").exists());
+        fixture.retire(|| Ok(())).unwrap();
+        fixture.assert_retired_unpublished();
+        assert_eq!(
+            fs::metadata(fixture.layout.root().join(".legacy-retired/bin"))
+                .unwrap()
+                .ino(),
+            original
+        );
+    }
+}
+
+#[test]
+fn stable_retirement_refuses_tampered_staged_or_exchanged_launcher_pair() {
+    for interrupted_at in [7, 8] {
+        let fixture = StableRetirementFixture::new(true);
+        let mut observed = 0;
+        assert!(
+            fixture
+                .retire(|| {
+                    observed += 1;
+                    if observed == interrupted_at {
+                        Err(svode_install::InstallError::new(
+                            "INSTALL_RUNTIME_BUSY",
+                            "Native source requires recheck",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+        );
+        let journal = fixture.journal();
+        let stage = fixture.layout.root().join(
+            journal["legacy_transition"]["launcher_replacement"]["stage"]
+                .as_str()
+                .unwrap(),
+        );
+        let original = fs::metadata(fixture.layout.root().join("bin"))
+            .unwrap()
+            .ino();
+        let replaced = if interrupted_at == 7 {
+            stage.join("svode")
+        } else {
+            fixture.layout.launcher("svode")
+        };
+        fs::write(&replaced, b"not the candidate launcher").unwrap();
+        assert!(fixture.retire(|| Ok(())).is_err());
+        assert_eq!(fixture.journal(), journal);
+        assert_eq!(
+            fs::metadata(fixture.layout.root().join("bin"))
+                .unwrap()
+                .ino(),
+            original
+        );
+        assert!(stage.is_dir());
+        assert!(!fixture.layout.root().join(".legacy-retired/bin").exists());
+    }
+}
+
+#[test]
+fn stable_retirement_rejects_prior_absent_bin_receipt_and_never_adopts_unbound_stage() {
+    let fixture = StableRetirementFixture::new(false);
+    // A crash before the replacement was bound can leave an unused new
+    // directory, never a selected or stable path. A retry must not adopt it.
+    let orphan = fixture.layout.root().join(".legacy-launchers-abcdef");
+    fs::create_dir(&orphan).unwrap();
+    for name in svode_install::LAUNCHERS {
+        fs::copy(
+            fixture.candidate.binary(svode_install::LAUNCHER_BINARY),
+            orphan.join(name),
+        )
+        .unwrap();
+    }
+    let before = fs::metadata(&orphan).unwrap().ino();
     fixture.retire(|| Ok(())).unwrap();
     fixture.assert_retired_unpublished();
+    assert_eq!(fs::metadata(&orphan).unwrap().ino(), before);
+    assert_ne!(
+        fixture.journal()["legacy_transition"]["launcher_replacement"]["stage"],
+        ".legacy-launchers-abcdef"
+    );
+    // The previous prepared retirement shape was missing stable launchers.
+    // Its recorded topology alone is not a current transition receipt.
+    let mut previous = fixture.journal();
+    previous["legacy_transition"]
+        .as_object_mut()
+        .unwrap()
+        .remove("launcher_replacement");
+    fs::remove_dir_all(fixture.layout.root().join("bin")).unwrap();
+    let path = fixture.layout.root().join("pending-install.json");
+    fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+    assert!(fixture.retire(|| Ok(())).is_err());
+    assert_eq!(fixture.journal(), previous);
+    assert!(fs::symlink_metadata(fixture.layout.root().join("bin")).is_err());
+    assert!(fixture.layout.apply_idle_update().is_err());
 }
