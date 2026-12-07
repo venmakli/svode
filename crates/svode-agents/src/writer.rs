@@ -4,7 +4,7 @@
 //! the writer; the host supplies what it knows about external processes.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,7 @@ struct Slots {
 #[derive(Clone, Copy)]
 struct Holder {
     claim: u64,
+    binding: u64,
     writer: Writer,
 }
 
@@ -82,8 +83,32 @@ struct Holder {
 pub struct WriterClaim {
     slots: Arc<Mutex<Slots>>,
     id: u64,
+    binding: u64,
     writer: Writer,
     target: WriterTarget,
+}
+
+/// An in-process observation of an exact claim at its current target.
+///
+/// This is not a claim or caller authority: it retains neither the writer
+/// nor the registry, cannot be restored from an ID, and must be checked by
+/// the accepting registry against the expected target and writer.
+#[derive(Clone)]
+pub struct WriterClaimWitness {
+    slots: Weak<Mutex<Slots>>,
+    id: u64,
+    binding: u64,
+    writer: Writer,
+    target: WriterTarget,
+}
+
+impl WriterClaimWitness {
+    /// Correlates the identity of a claim across a target change. This
+    /// intentionally ignores the target binding and does not prove that
+    /// either observation is current or that a promotion was authorized.
+    pub fn same_claim_generation(&self, other: &Self) -> bool {
+        self.slots.ptr_eq(&other.slots) && self.id == other.id && self.writer == other.writer
+    }
 }
 
 impl WriterRegistry {
@@ -142,15 +167,49 @@ impl WriterRegistry {
             .map(|holder| holder.writer)
     }
 
+    /// Checks an observation against this registry's exact live slot. The
+    /// result is a point-in-time observation under the same mutex as binding
+    /// and release, not a hold or authorization for a later action.
+    pub fn is_current_witness(
+        &self,
+        witness: &WriterClaimWitness,
+        target: &WriterTarget,
+        writer: Writer,
+    ) -> bool {
+        if !witness.slots.ptr_eq(&Arc::downgrade(&self.slots))
+            || &witness.target != target
+            || witness.writer != writer
+        {
+            return false;
+        }
+        let Ok(slots) = self.slots.lock() else {
+            return false;
+        };
+        slots.held.get(target).is_some_and(|holder| {
+            holder.claim == witness.id
+                && holder.binding == witness.binding
+                && holder.writer == writer
+        })
+    }
+
     fn hold(&self, slots: &mut Slots, target: WriterTarget, writer: Writer) -> WriterClaim {
-        slots.next += 1;
+        slots.next = slots
+            .next
+            .checked_add(1)
+            .expect("writer claim generation exhausted");
         let id = slots.next;
-        slots
-            .held
-            .insert(target.clone(), Holder { claim: id, writer });
+        slots.held.insert(
+            target.clone(),
+            Holder {
+                claim: id,
+                binding: 0,
+                writer,
+            },
+        );
         WriterClaim {
             slots: self.slots.clone(),
             id,
+            binding: 0,
             writer,
             target,
         }
@@ -164,6 +223,18 @@ impl WriterClaim {
 
     pub fn target(&self) -> &WriterTarget {
         &self.target
+    }
+
+    /// Observes this claim's generation and current target binding without
+    /// extending its lifetime.
+    pub fn witness(&self) -> WriterClaimWitness {
+        WriterClaimWitness {
+            slots: Arc::downgrade(&self.slots),
+            id: self.id,
+            binding: self.binding,
+            writer: self.writer,
+            target: self.target.clone(),
+        }
     }
 
     /// Moves a provisional launch claim to its canonical session once the
@@ -181,14 +252,22 @@ impl WriterClaim {
                 writer: holder.writer,
             });
         }
+        // Moving back to a previously held target must not revive an old
+        // observation of it, even though the claim's identity is unchanged.
+        let binding = self
+            .binding
+            .checked_add(1)
+            .expect("writer target binding exhausted");
         slots.held.remove(&self.target);
         slots.held.insert(
             target.clone(),
             Holder {
                 claim: self.id,
+                binding,
                 writer: self.writer,
             },
         );
+        self.binding = binding;
         self.target = target;
         Ok(())
     }
@@ -382,5 +461,170 @@ mod tests {
             &WriterTarget::Launch("launch-1".to_string())
         );
         assert_eq!(registry.writer(&key("s1")), Some(Writer::Acp));
+    }
+
+    #[test]
+    fn witness_checks_the_exact_registry_target_and_writer() {
+        let first = WriterRegistry::default();
+        let second = WriterRegistry::default();
+        let a = first.claim_launch("same", Writer::Acp).unwrap();
+        let b = second.claim_launch("same", Writer::Acp).unwrap();
+        // Both registries allocate their first local generation.
+        assert_eq!(a.id, b.id);
+        let observed = a.witness();
+        assert!(first.is_current_witness(&observed, a.target(), Writer::Acp));
+        assert!(
+            first
+                .clone()
+                .is_current_witness(&observed, a.target(), Writer::Acp)
+        );
+        assert!(!second.is_current_witness(&observed, b.target(), Writer::Acp));
+        assert!(!observed.same_claim_generation(&b.witness()));
+        assert!(!first.is_current_witness(&observed, a.target(), Writer::Pty));
+        assert!(!first.is_current_witness(
+            &observed,
+            &WriterTarget::Launch("other".into()),
+            Writer::Acp,
+        ));
+    }
+
+    #[test]
+    fn witness_does_not_survive_release_and_reclaim_of_the_same_target() {
+        let registry = WriterRegistry::default();
+        let session = key("s1");
+        let target = WriterTarget::Session(session.clone());
+        let claim = registry
+            .claim(&session, Writer::Acp, ExternalLiveness::Free, UNCONFIRMED)
+            .unwrap();
+        let observed = claim.witness();
+        assert!(registry.is_current_witness(&observed, &target, Writer::Acp));
+        drop(claim);
+        assert!(!registry.is_current_witness(&observed, &target, Writer::Acp));
+        let next = registry
+            .claim(&session, Writer::Acp, ExternalLiveness::Free, UNCONFIRMED)
+            .unwrap();
+        assert!(!observed.same_claim_generation(&next.witness()));
+        assert!(!registry.is_current_witness(&observed, &target, Writer::Acp));
+        assert!(registry.is_current_witness(&next.witness(), &target, Writer::Acp));
+    }
+
+    #[test]
+    fn binding_correlates_the_claim_without_promoting_its_old_witness() {
+        let registry = WriterRegistry::default();
+        let mut launch = registry.claim_launch("launch", Writer::Acp).unwrap();
+        let provisional = launch.witness();
+        let provisional_target = launch.target().clone();
+        assert!(registry.is_current_witness(&provisional, &provisional_target, Writer::Acp));
+
+        launch.bind(&key("native")).unwrap();
+        let native = launch.witness();
+        assert!(provisional.same_claim_generation(&native));
+        assert!(!registry.is_current_witness(&provisional, &provisional_target, Writer::Acp));
+        assert!(!registry.is_current_witness(&provisional, launch.target(), Writer::Acp));
+        assert!(registry.is_current_witness(&native, launch.target(), Writer::Acp));
+
+        // Binding the same target is an existing no-op, not a new binding.
+        launch.bind(&key("native")).unwrap();
+        assert!(registry.is_current_witness(&native, launch.target(), Writer::Acp));
+        let target = launch.target().clone();
+        drop(launch);
+        assert!(!registry.is_current_witness(&native, &target, Writer::Acp));
+        // Historical correlation is not live authority.
+        assert!(provisional.same_claim_generation(&native));
+    }
+
+    #[test]
+    fn relinking_back_to_an_old_target_does_not_revive_its_witness() {
+        let registry = WriterRegistry::default();
+        let mut claim = registry
+            .claim(&key("a"), Writer::Pty, ExternalLiveness::Free, UNCONFIRMED)
+            .unwrap();
+        let a = claim.witness();
+        let a_target = claim.target().clone();
+        claim.bind(&key("b")).unwrap();
+        let b = claim.witness();
+        let b_target = claim.target().clone();
+        assert!(!registry.is_current_witness(&a, &a_target, Writer::Pty));
+        assert!(registry.is_current_witness(&b, &b_target, Writer::Pty));
+
+        claim.bind(&key("a")).unwrap();
+        let relinked = claim.witness();
+        assert!(a.same_claim_generation(&relinked));
+        assert!(!registry.is_current_witness(&a, &a_target, Writer::Pty));
+        assert!(!registry.is_current_witness(&b, &b_target, Writer::Pty));
+        assert!(registry.is_current_witness(&relinked, &a_target, Writer::Pty));
+    }
+
+    #[test]
+    fn a_refused_bind_preserves_the_original_live_witness() {
+        let registry = WriterRegistry::default();
+        let mut launch = registry.claim_launch("launch", Writer::Acp).unwrap();
+        let observed = launch.witness();
+        let _other = registry
+            .claim(
+                &key("native"),
+                Writer::Pty,
+                ExternalLiveness::Free,
+                UNCONFIRMED,
+            )
+            .unwrap();
+        assert_eq!(
+            launch.bind(&key("native")),
+            Err(WriterRefusal::WriterActive {
+                writer: Writer::Pty
+            }),
+        );
+        assert!(registry.is_current_witness(&observed, launch.target(), Writer::Acp));
+    }
+
+    #[test]
+    fn a_witness_retains_neither_the_claim_nor_the_registry() {
+        let registry = WriterRegistry::default();
+        let claim = registry.claim_launch("launch", Writer::Acp).unwrap();
+        let strong_count = Arc::strong_count(&registry.slots);
+        let observed = claim.witness();
+        let clone = observed.clone();
+        assert_eq!(Arc::strong_count(&registry.slots), strong_count);
+        let target = claim.target().clone();
+        drop(claim);
+        assert!(!registry.is_current_witness(&observed, &target, Writer::Acp));
+        let next = registry.claim_launch("launch", Writer::Acp).unwrap();
+        drop(next);
+        drop(registry);
+        assert!(observed.slots.upgrade().is_none());
+        assert!(clone.slots.upgrade().is_none());
+    }
+
+    #[test]
+    fn concurrent_observation_does_not_keep_a_released_generation_current() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let registry = WriterRegistry::default();
+        let claim = registry.claim_launch("launch", Writer::Acp).unwrap();
+        let observed = claim.witness();
+        let target = claim.target().clone();
+        let ready = Barrier::new(2);
+        let replaced = Barrier::new(2);
+        thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                let before = registry.is_current_witness(&observed, &target, Writer::Acp);
+                ready.wait();
+                // This observation may linearize on either side of Drop.
+                let _ = registry.is_current_witness(&observed, &target, Writer::Acp);
+                replaced.wait();
+                let after = registry.is_current_witness(&observed, &target, Writer::Acp);
+                (before, after)
+            });
+            ready.wait();
+            drop(claim);
+            let next = registry.claim_launch("launch", Writer::Acp);
+            replaced.wait();
+            let (before, after) = observer.join().unwrap();
+            assert!(before);
+            assert!(!after);
+            let next = next.unwrap();
+            assert!(registry.is_current_witness(&next.witness(), &target, Writer::Acp));
+        });
     }
 }
