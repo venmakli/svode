@@ -4,6 +4,8 @@ use uuid::Uuid;
 
 use super::RoutineStoreError;
 use super::boot_witness::{LocalBootObservation, RoutineBootScope, RoutinePhysicalBootBinding};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::model::RoutineActionType;
 use super::model::{
     RoutineAction, RoutineCatalogSnapshot, RoutineDefinition, RoutineExecutionAgent,
     RoutineExecutionOwner, RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerDescriptor,
@@ -771,10 +773,7 @@ pub async fn read_recovery_blockers(
     // Use bounded keyset pages so a large settled history is not retained.
     const PAGE: i64 = 128;
     let mut transaction = pool.begin().await?;
-    let projection = format!(
-        "{RUN_PROJECTION}, typeof(routine_run_id) AS recovery_key_type, CASE WHEN {} THEN 1 ELSE 0 END AS recovery_blocker",
-        super::storage::ADMISSION_BLOCKER_PREDICATE
-    );
+    let projection = recovery_inventory_projection();
     let first = format!("SELECT {projection} FROM routine_runs ORDER BY routine_run_id LIMIT ?");
     let later = format!(
         "SELECT {projection} FROM routine_runs WHERE routine_run_id > ? ORDER BY routine_run_id LIMIT ?"
@@ -790,16 +789,7 @@ pub async fn read_recovery_blockers(
         .await?;
         let count = rows.len();
         for row in rows {
-            // A TEXT PRIMARY KEY in a historic non-STRICT SQLite table
-            // does not reject NULL or every non-text storage class. Such
-            // a key cannot safely advance this text keyset cursor.
-            if row.try_get::<String, _>("recovery_key_type")? != "text" {
-                return Err(RoutineStoreError::General(
-                    "invalid Routine inventory key".into(),
-                ));
-            }
-            let blocked = row.try_get::<i64, _>("recovery_blocker")? != 0;
-            let record = routine_run_from_row(row)?;
+            let (record, blocked) = decode_inventory_row(row)?;
             if after
                 .as_ref()
                 .is_some_and(|previous| previous >= &record.routine_run_id)
@@ -808,7 +798,6 @@ pub async fn read_recovery_blockers(
                     "invalid Routine inventory key order".into(),
                 ));
             }
-            validate_inventory_admission(&record)?;
             after = Some(record.routine_run_id.clone());
             if blocked {
                 blockers.push(record);
@@ -820,6 +809,106 @@ pub async fn read_recovery_blockers(
     }
     transaction.commit().await?;
     Ok(blockers)
+}
+
+fn recovery_inventory_projection() -> String {
+    format!(
+        "{RUN_PROJECTION}, typeof(routine_run_id) AS recovery_key_type, CASE WHEN {} THEN 1 ELSE 0 END AS recovery_blocker",
+        super::storage::ADMISSION_BLOCKER_PREDICATE
+    )
+}
+
+fn decode_inventory_row(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<(RoutineRunRecord, bool), RoutineStoreError> {
+    // Historic non-STRICT TEXT PRIMARY KEY may admit NULL/non-text keys.
+    if row.try_get::<String, _>("recovery_key_type")? != "text" {
+        return Err(RoutineStoreError::General(
+            "invalid Routine inventory key".into(),
+        ));
+    }
+    let blocked = row.try_get::<i64, _>("recovery_blocker")? != 0;
+    let record = routine_run_from_row(row)?;
+    validate_inventory_admission(&record)?;
+    Ok((record, blocked))
+}
+
+/// Exact identity originally persisted by the host's discovery marker.
+/// This is not execution permission, evidence of absence or a recovery request.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct DiscoveryRunIdentity<'a> {
+    pub project_id: &'a str,
+    pub owner: &'a RoutineOwnerDescriptor,
+    pub routine_id: &'a str,
+    pub run_id: &'a str,
+    pub runtime: RoutineExecutionOwner,
+    pub action: RoutineActionType,
+    pub execution_scope_id: Option<Uuid>,
+    pub physical: &'a RoutinePhysicalBootBinding,
+}
+
+/// Positive readback of one exact durable settled row. The verified pool
+/// owner independently protects the original database incarnation; this
+/// operation never settles a row, infers no effect or authorizes dispatch.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn read_exact_discovery_settlement(
+    pool: &SqlitePool,
+    expected: &DiscoveryRunIdentity<'_>,
+) -> Result<bool, RoutineStoreError> {
+    let mut transaction = pool.begin().await?;
+    let Some(row) = sqlx::query(&format!(
+        "SELECT {} FROM routine_runs WHERE routine_run_id = ?",
+        recovery_inventory_projection()
+    ))
+    .bind(expected.run_id)
+    .fetch_optional(&mut *transaction)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let (record, blocked) = decode_inventory_row(row)?;
+    let Some(admission) = record.admission.as_ref() else {
+        return Ok(false);
+    };
+    if blocked
+        || record.terminal_status.is_none()
+        || record.routine_run_id != expected.run_id
+        || record.routine_id != expected.routine_id
+        || admission.project_id != expected.project_id
+        || &admission.owner != expected.owner
+        || admission.runtime != expected.runtime
+        || admission.execution_scope_id != expected.execution_scope_id
+    {
+        return Ok(false);
+    }
+    let settled = match (
+        &admission.executor,
+        expected.action,
+        expected.execution_scope_id,
+    ) {
+        (RoutineExecutionAgent::Agent { .. }, RoutineActionType::RunAgent, Some(id)) => {
+            // Even a legitimate terminal failure before binding is *not*
+            // a positive scope release. Absence/no-effect is a future path.
+            record
+                .execution_scope
+                .as_ref()
+                .is_some_and(|scope| scope.id == id)
+                && record.scope_cessation_at.is_some()
+                && admission
+                    .boot_witness
+                    .as_ref()
+                    .is_some_and(|boot| boot.matches_physical(expected.physical))
+                && super::automatic_admission::recovery_action_permitted(&mut transaction, &record)
+                    .await?
+        }
+        (RoutineExecutionAgent::Runtime, RoutineActionType::UpdateProperties, None) => {
+            super::automatic_admission::definitive_property_settlement(&mut transaction, &record)
+                .await?
+        }
+        _ => false,
+    };
+    transaction.commit().await?;
+    Ok(settled)
 }
 
 /// Inventory needs to trust even a closed-looking *admitted* record.

@@ -840,6 +840,20 @@ async fn property_action_on(
     owner: RoutineExecutionOwner,
     phase: &str,
 ) -> Result<Option<AdmittedPropertyAction>, RoutineStoreError> {
+    if record.terminal_status.is_some() {
+        return Ok(None);
+    }
+    property_snapshot_on(connection, journal, record, owner, phase, "active").await
+}
+
+async fn property_snapshot_on(
+    connection: &mut SqliteConnection,
+    journal: &JournalRow,
+    record: &RoutineRunRecord,
+    owner: RoutineExecutionOwner,
+    phase: &str,
+    event_state: &str,
+) -> Result<Option<AdmittedPropertyAction>, RoutineStoreError> {
     let Some(admission) = record.admission.as_ref() else {
         return Ok(None);
     };
@@ -847,7 +861,6 @@ async fn property_action_on(
         return Ok(None);
     };
     if journal.phase != phase
-        || record.terminal_status.is_some()
         || admission.runtime != owner
         || admission.executor != RoutineExecutionAgent::Runtime
         || admission.owner.kind != RoutineOwnerKind::Collection
@@ -893,7 +906,7 @@ async fn property_action_on(
         r#"SELECT event_key, payload_json FROM routine_event_queue
            WHERE queue_key = ? AND owner_path = ? AND routine_id = ?
              AND definition_fingerprint = ? AND event_type = ? AND entry_path = ?
-             AND property_key IS ? AND state = 'active'"#,
+             AND property_key IS ? AND state = ?"#,
     )
     .bind(queue_key)
     .bind(&record.owner_path)
@@ -902,6 +915,7 @@ async fn property_action_on(
     .bind(event.as_str())
     .bind(entry_path)
     .bind(property_key)
+    .bind(event_state)
     .fetch_optional(connection)
     .await?
     else {
@@ -938,6 +952,51 @@ async fn property_action_on(
         event_key: row.try_get("event_key")?,
         payload_json,
     }))
+}
+
+/// A terminal property row is definitive only together with its exact
+/// durable event and journal. No missing-row or inferred no-effect proof.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn definitive_property_settlement(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+) -> Result<bool, RoutineStoreError> {
+    use RoutineRunReasonCode::*;
+    use RoutineRunTerminalStatus::*;
+    let (phase, event_state) = match (record.terminal_status, record.reason_code.as_ref()) {
+        (Some(Done), None) => ("action_permitted", "completed"),
+        (Some(Failed), Some(ActionError)) => ("action_permitted", "failed"),
+        (Some(Failed), Some(DispatchFailed)) => ("admitted", "failed"),
+        _ => return Ok(false),
+    };
+    let Some(admission) = record.admission.as_ref() else {
+        return Ok(false);
+    };
+    let Some(ended) = record.terminal_observed_at.as_deref() else {
+        return Ok(false);
+    };
+    // Property outcomes cannot acquire a later agent-session link or a
+    // scope release. They are settled once at a canonical observed time.
+    if operational::timestamp(date(ended)?) != ended
+        || record.updated_at != ended
+        || operational::timestamp(date(&record.created_at)?) != record.created_at
+        || ended < record.created_at.as_str()
+    {
+        return Ok(false);
+    }
+    let Some(journal) = journal_by_run(connection, &record.routine_run_id).await? else {
+        return Ok(false);
+    };
+    Ok(property_snapshot_on(
+        connection,
+        &journal,
+        record,
+        admission.runtime,
+        phase,
+        event_state,
+    )
+    .await?
+    .is_some())
 }
 
 async fn read_property_action_on(

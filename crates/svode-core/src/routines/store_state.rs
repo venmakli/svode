@@ -40,6 +40,51 @@ struct CachedRoutinePool {
     protected_dir: Option<Arc<same_file::Handle>>,
 }
 
+/// Narrow discovery read guard, retaining the actual protected cache
+/// entry, not a new pool or an execution capability.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct VerifiedDiscoveryStore<'a> {
+    store: &'a RoutineStoreState,
+    space_dir: &'a Path,
+    entry: CachedRoutinePool,
+    identity: DatabaseIncarnation,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _scope: Option<Box<dyn Send + Sync>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl VerifiedDiscoveryStore<'_> {
+    pub fn incarnation(&self) -> DatabaseIncarnation {
+        self.identity
+    }
+
+    /// Synchronously recheck the same physical cache before a native
+    /// namespace effect. No second lock, pool or SQLite descriptor.
+    pub fn recheck_incarnation(&self) -> Result<(), RoutineStoreError> {
+        if self.entry.pool.is_closed() {
+            return Err(unavailable_file());
+        }
+        verify_storage_directory(self.space_dir)?;
+        self.store.use_cached(
+            self.space_dir,
+            self.entry.clone(),
+            ReopenPolicy::VerifiedCurrent,
+        )?;
+        Ok(())
+    }
+
+    pub async fn read_exact_settlement(
+        &self,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+    ) -> Result<bool, RoutineStoreError> {
+        self.recheck_incarnation()?;
+        let settled =
+            super::operational::read_exact_discovery_settlement(&self.entry.pool, expected).await?;
+        self.recheck_incarnation()?;
+        Ok(settled)
+    }
+}
+
 /// A mutable database's incarnation, not a content fingerprint. Never
 /// open or close an extra descriptor to a live SQLite file just to observe
 /// identity on Unix: that can release the process's POSIX file locks.
@@ -496,6 +541,21 @@ impl RoutineStoreState {
         key: &IndexKey,
         space_dir: &Path,
     ) -> Result<DatabaseIncarnation, RoutineStoreError> {
+        Ok(self
+            .hold_verified_discovery_store(key, space_dir)
+            .await?
+            .incarnation())
+    }
+
+    /// Retain the existing per-key open/close lock and physical source
+    /// hold across positive discovery readback and its immediate native
+    /// clearance effect. Never reopen, create or recover a store.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn hold_verified_discovery_store<'a>(
+        &'a self,
+        key: &IndexKey,
+        space_dir: &'a Path,
+    ) -> Result<VerifiedDiscoveryStore<'a>, RoutineStoreError> {
         if !self.is_protected() {
             return Err(unavailable_file());
         }
@@ -507,16 +567,23 @@ impl RoutineStoreState {
             .get(key)
             .cloned()
             .ok_or_else(unavailable_file)?;
-        let _guard = lock.lock().await;
-        let _current = self.hold_scope(key, space_dir).await?;
+        let guard = lock.lock_owned().await;
+        let scope = self.hold_scope(key, space_dir).await?;
         let entry = self.cached(key).await.ok_or_else(unavailable_file)?;
-        verify_storage_directory(space_dir)?;
         let identity = entry.verified_file.ok_or_else(unavailable_file)?;
-        self.use_cached(space_dir, entry, ReopenPolicy::VerifiedCurrent)?;
         if !identity.is_complete_for_discovery() {
             return Err(unavailable_file());
         }
-        Ok(identity)
+        let store = VerifiedDiscoveryStore {
+            store: self,
+            space_dir,
+            entry,
+            identity,
+            _guard: guard,
+            _scope: scope,
+        };
+        store.recheck_incarnation()?;
+        Ok(store)
     }
 
     async fn cached(&self, key: &IndexKey) -> Option<CachedRoutinePool> {

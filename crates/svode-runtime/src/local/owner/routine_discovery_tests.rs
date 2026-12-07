@@ -1,17 +1,33 @@
 use super::*;
 use crate::project_runtime::ProjectHost;
+use chrono::{DateTime, Utc};
+use sqlx::SqlitePool;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use svode_core::{
     index::IndexKey,
+    process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation},
     project::registry,
     routines::{
+        automatic_admission::{
+            AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination, admit_local_automatic,
+            fail_admitted_property_action, permit_admitted_property_action,
+            read_admitted_property_action, settle_permitted_property_action,
+        },
+        boot_witness::{LocalBootObservation, RoutineBootScope, RoutineBootWitness},
         model::{
             CollectionEvent, RoutineAction, RoutineActionTarget, RoutineDefinition,
-            RoutineExecutionTrigger, RoutineRunAdmission, RoutineRunInitiator, RoutineTrigger,
+            RoutineExecutionTrigger, RoutineRunAdmission, RoutineRunInitiator,
+            RoutineRunReasonCode, RoutineRunTerminalStatus, RoutineTrigger,
         },
-        operational::read_run_by_id,
+        observation::{CollectionEventPayload, IndexedItemSnapshot},
+        operational::{
+            RoutineRunAdmitResult, RoutineRunChange, RoutineRunChangeResult, admit_run,
+            change_admitted_run, read_run_by_id, release_admitted_scope_after_boot,
+        },
+        parser::execution_fingerprint,
+        storage::database_path,
     },
 };
 
@@ -181,6 +197,20 @@ impl Fixture {
                 },
             )
             .await
+    }
+
+    async fn clear(&self, marker: &RoutineDiscoveryMarker) -> Result<(), RoutineDiscoveryError> {
+        self.owner
+            .clear_settled_routine_discovery(&self.host, &self.lease, &self.runtime, marker)
+            .await
+    }
+
+    async fn root_pool(&self) -> SqlitePool {
+        self.runtime
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(self.project.clone()), &self.project)
+            .await
+            .unwrap()
     }
 
     fn path(&self, intent: &RoutineDiscoveryIntent) -> PathBuf {
@@ -472,4 +502,544 @@ async fn discovery_marker_refuses_replaced_held_namespace_and_does_not_initializ
     fs::remove_dir(&namespace).unwrap();
     fs::rename(original, namespace).unwrap();
     assert_eq!(f.inventory().unwrap().len(), 1);
+}
+
+fn fixture_time() -> DateTime<Utc> {
+    "2026-12-07T12:34:56Z".parse().unwrap()
+}
+
+fn fixture_boot(machine: Uuid) -> LocalBootObservation {
+    #[cfg(target_os = "macos")]
+    return LocalBootObservation::from_macos_read(machine, Uuid::new_v4()).unwrap();
+    #[cfg(target_os = "linux")]
+    return LocalBootObservation::from_linux_read(machine, Uuid::new_v4()).unwrap();
+}
+
+/// Historical bound-scope and protocol-terminal row, using already valid
+/// durable storage. Synthetic boot observations are confined to this fixture;
+/// no agent/provider is launched, and no host is rebooted.
+async fn admit_marker_acp(
+    f: &Fixture,
+    intent: &RoutineDiscoveryIntent,
+    id: &str,
+    bound: bool,
+) -> (
+    RoutineDiscoveryMarker,
+    RoutineBootScope,
+    LocalBootObservation,
+) {
+    let mut admission = f.admission(false, true);
+    let scope = RoutineBootScope {
+        project_id: admission.project_id.clone(),
+        owner: admission.owner.clone(),
+        runtime: admission.runtime,
+        routine_id: "routine".into(),
+        routine_run_id: id.into(),
+        launch_id: format!("fixture-launch-{id}"),
+    };
+    let (_, physical) = resolve_registered_routine_source(
+        &f.host,
+        &f.owner,
+        &f.lease,
+        &scope.project_id,
+        scope.runtime.machine_id,
+        &scope.owner,
+    )
+    .unwrap();
+    let prior = fixture_boot(scope.runtime.machine_id);
+    admission.boot_witness = RoutineBootWitness::new_bound(scope.clone(), prior, physical);
+    let definition = RoutineDefinition {
+        name: Some("Routine".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Manual,
+        action: RoutineAction::RunAgent {
+            executor: "actor".into(),
+        },
+        body: "Fixture".into(),
+    };
+    let new_run = || NewAdmittedRoutineRun {
+        routine_run_id: id,
+        routine_id: "routine",
+        definition_fingerprint: "fixture",
+        definition: &definition,
+        admission: &admission,
+        operation_key: None,
+        launch_id: Some(&scope.launch_id),
+        accepted_at: fixture_time(),
+    };
+    let marker = f
+        .owner
+        .prepare_routine_discovery(&f.host, &f.lease, &f.runtime, intent, &new_run())
+        .await
+        .unwrap();
+    let pool = f.root_pool().await;
+    assert!(matches!(
+        admit_run(&pool, new_run()).await.unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    if bound {
+        let scope_id = admission.execution_scope_id.unwrap();
+        #[cfg(target_os = "linux")]
+        let kind: ExecutionScopeKind = {
+            let unit = format!("svode-execution-{}.scope", scope_id.simple());
+            serde_json::from_value(serde_json::json!({
+                "kind": "linux_systemd",
+                "unit": unit,
+                "invocation": Uuid::new_v4().simple().to_string(),
+                "controlGroup": format!("/user.scope/{unit}"),
+            }))
+            .unwrap()
+        };
+        #[cfg(target_os = "macos")]
+        let kind = ExecutionScopeKind::UnixBootOnly;
+        let observation = ExecutionScopeObservation { id: scope_id, kind };
+        assert!(observation.valid());
+        sqlx::query("UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = ?")
+            .bind(serde_json::to_string(&observation).unwrap())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE routine_runs SET terminal_status = 'done', terminal_reason = 'original protocol result', terminal_observed_at = ?, updated_at = ?, session_status = NULL WHERE routine_run_id = ?")
+            .bind("2026-12-07T12:34:57Z").bind("2026-12-07T12:34:57Z").bind(id).execute(&pool).await.unwrap();
+    }
+    (marker, scope, prior)
+}
+
+async fn release_marker_acp(
+    f: &Fixture,
+    marker: &RoutineDiscoveryMarker,
+    scope: &RoutineBootScope,
+) {
+    let pool = f.root_pool().await;
+    assert_eq!(
+        release_admitted_scope_after_boot(
+            &pool,
+            scope,
+            marker.physical_binding(),
+            Some(fixture_boot(scope.runtime.machine_id)),
+            fixture_time() + chrono::Duration::seconds(2),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+}
+
+async fn admit_marker_property(
+    f: &Fixture,
+    intent: &RoutineDiscoveryIntent,
+    id: &str,
+) -> RoutineDiscoveryMarker {
+    let mut admission = f.admission(false, false);
+    admission.owner.kind = RoutineOwnerKind::Collection;
+    admission.owner.owner_path = "tasks".into();
+    admission.trigger = RoutineExecutionTrigger::Event {
+        event: CollectionEvent::ItemCreated,
+        entry_path: "tasks/Item.md".into(),
+    };
+    let definition = RoutineDefinition {
+        name: Some("Property".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Event {
+            event: CollectionEvent::ItemCreated,
+            match_: None,
+        },
+        action: RoutineAction::UpdateProperties {
+            target: RoutineActionTarget::TriggerItem,
+            set: std::collections::BTreeMap::from([("status".into(), serde_json::json!("Done"))]),
+        },
+        body: String::new(),
+    };
+    let fingerprint = execution_fingerprint(&definition);
+    let new_run = || NewAdmittedRoutineRun {
+        routine_run_id: id,
+        routine_id: "routine",
+        definition_fingerprint: &fingerprint,
+        definition: &definition,
+        admission: &admission,
+        operation_key: None,
+        launch_id: None,
+        accepted_at: fixture_time(),
+    };
+    let marker = f
+        .owner
+        .prepare_routine_discovery(&f.host, &f.lease, &f.runtime, intent, &new_run())
+        .await
+        .unwrap();
+    let pool = f.root_pool().await;
+    let item = IndexedItemSnapshot {
+        repository_path: f.project.to_string_lossy().into_owned(),
+        collection_path: "tasks".into(),
+        item_path: "tasks/Item.md".into(),
+        title: "Item".into(),
+        fields: std::collections::BTreeMap::new(),
+        created: fixture_time().to_rfc3339(),
+        updated: fixture_time().to_rfc3339(),
+    };
+    let payload = CollectionEventPayload {
+        repository_path: item.repository_path.clone(),
+        collection_path: item.collection_path.clone(),
+        item_path: item.item_path.clone(),
+        event_type: CollectionEvent::ItemCreated.as_str().into(),
+        property_key: None,
+        old_value: None,
+        new_value: None,
+        old_item: None,
+        new_item: Some(item),
+        observed_at: fixture_time().to_rfc3339(),
+        source_kind: "managed".into(),
+        origin: Some("managed".into()),
+        routine_run_id: None,
+        lineage_depth: 0,
+        execution_run_id: None,
+    };
+    sqlx::query("INSERT INTO routine_event_queue (queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,payload_json,observed_at,state) VALUES (?,?,'tasks','routine',?,?,'tasks/Item.md',?,?,'pending')")
+        .bind(id).bind(id).bind(&fingerprint).bind(CollectionEvent::ItemCreated.as_str())
+        .bind(serde_json::to_string(&payload).unwrap()).bind(fixture_time().to_rfc3339()).execute(&pool).await.unwrap();
+    let request = AutomaticAdmission::new(
+        "fixture-repo",
+        AutomaticCoordination::Event {
+            queue_key: id.into(),
+            event_key: id.into(),
+        },
+        new_run(),
+    )
+    .unwrap();
+    assert!(matches!(
+        admit_local_automatic(
+            &pool,
+            &request,
+            fixture_time() + chrono::Duration::minutes(1)
+        )
+        .await
+        .unwrap(),
+        AutomaticAdmitResult::Admitted(_)
+    ));
+    marker
+}
+
+#[tokio::test]
+async fn discovery_clearance_requires_release_not_terminal_or_absent_scope() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, scope, prior) = admit_marker_acp(&f, &intent, "bound", true).await;
+    let bytes = fs::read(f.path(&intent)).unwrap();
+    // A normal terminal outcome with scope fence is not enough.
+    assert!(f.clear(&marker).await.is_err());
+    let pool = f.root_pool().await;
+    assert_eq!(
+        release_admitted_scope_after_boot(
+            &pool,
+            &scope,
+            marker.physical_binding(),
+            Some(prior),
+            fixture_time() + chrono::Duration::seconds(2),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert!(f.clear(&marker).await.is_err());
+    assert_eq!(fs::read(f.path(&intent)).unwrap(), bytes);
+    release_marker_acp(&f, &marker, &scope).await;
+    let before = read_run_by_id(&pool, "bound").await.unwrap().unwrap();
+    assert!(before.scope_cessation_at.is_some());
+    // A corrupt release value must remain blocked even when the row
+    // still reports its normal historical outcome.
+    sqlx::query(
+        "UPDATE routine_runs SET scope_cessation_at = 'invalid' WHERE routine_run_id = 'bound'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(f.clear(&marker).await.is_err());
+    assert_eq!(fs::read(f.path(&intent)).unwrap(), bytes);
+    sqlx::query("UPDATE routine_runs SET scope_cessation_at = ? WHERE routine_run_id = 'bound'")
+        .bind(&before.scope_cessation_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+    f.clear(&marker).await.unwrap();
+    assert!(!f.path(&intent).exists());
+    assert!(f.inventory().unwrap().is_empty());
+    assert_eq!(
+        read_run_by_id(&pool, "bound").await.unwrap().unwrap(),
+        before
+    );
+    // A retry with lost marker evidence cannot invent clearance.
+    assert!(f.clear(&marker).await.is_err());
+
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, scope, _) = admit_marker_acp(&f, &intent, "unbound", false).await;
+    assert_eq!(
+        change_admitted_run(
+            &pool,
+            "unbound",
+            scope.runtime,
+            fixture_time() + chrono::Duration::seconds(1),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Failed,
+                reason: Some(RoutineRunReasonCode::DispatchFailed),
+                detail: None,
+                refusal: None,
+            },
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert!(f.clear(&marker).await.is_err());
+    assert!(f.path(&intent).exists());
+
+    let absent = RoutineDiscoveryIntent::generate();
+    let marker = f
+        .prepare(&absent, "missing", &f.admission(false, true))
+        .await
+        .unwrap();
+    assert!(f.clear(&marker).await.is_err());
+    assert!(f.path(&absent).exists());
+}
+
+#[tokio::test]
+async fn discovery_clearance_exact_definitive_property_outcome_and_queue() {
+    let f = Fixture::new().await;
+    for (id, outcome) in [
+        ("done", Some(Ok(()))),
+        ("error", Some(Err("fixture action failure"))),
+        ("before", None),
+    ] {
+        let intent = RoutineDiscoveryIntent::generate();
+        let marker = admit_marker_property(&f, &intent, id).await;
+        assert!(f.clear(&marker).await.is_err());
+        let pool = f.root_pool().await;
+        let action = read_admitted_property_action(&pool, id, marker.runtime())
+            .await
+            .unwrap()
+            .unwrap();
+        let result = match outcome {
+            Some(outcome) => {
+                let permit = permit_admitted_property_action(&pool, action, marker.runtime())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(f.clear(&marker).await.is_err());
+                settle_permitted_property_action(
+                    &pool,
+                    permit,
+                    marker.runtime(),
+                    fixture_time() + chrono::Duration::seconds(1),
+                    outcome,
+                )
+                .await
+                .unwrap()
+            }
+            None => fail_admitted_property_action(
+                &pool,
+                action,
+                marker.runtime(),
+                fixture_time() + chrono::Duration::seconds(1),
+                "fixture refusal",
+            )
+            .await
+            .unwrap(),
+        };
+        assert_eq!(result, RoutineRunChangeResult::Applied);
+        let original = read_run_by_id(&pool, id).await.unwrap().unwrap();
+        // A terminal-looking row without its matching durable event is not
+        // definitive positive proof, even when the SQL blocker is gone.
+        let previous_state: String =
+            sqlx::query_scalar("SELECT state FROM routine_event_queue WHERE queue_key = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE routine_event_queue SET state = 'active' WHERE queue_key = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(f.clear(&marker).await.is_err());
+        assert!(f.path(&intent).exists());
+        sqlx::query("UPDATE routine_event_queue SET state = ? WHERE queue_key = ?")
+            .bind(previous_state)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        f.clear(&marker).await.unwrap();
+        assert!(!f.path(&intent).exists());
+        assert_eq!(read_run_by_id(&pool, id).await.unwrap().unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn discovery_clearance_refuses_other_row_wrong_claim_store_and_registration() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, scope, _) = admit_marker_acp(&f, &intent, "bound", true).await;
+    release_marker_acp(&f, &marker, &scope).await;
+    let path = f.path(&intent);
+    let bytes = fs::read(&path).unwrap();
+
+    // A valid but different old owner/scope is not this observed marker.
+    let mut different = f.admission(false, true);
+    different.boot_witness = None;
+    let other = RoutineDiscoveryIntent::generate();
+    let wrong = f.prepare(&other, "bound", &different).await.unwrap();
+    assert!(f.clear(&wrong).await.is_err());
+    assert!(f.path(&other).exists());
+
+    let other_project = f.root.path().join("other");
+    fs::create_dir(&other_project).unwrap();
+    let other_lease = f.owner.claim_project(&other_project).unwrap();
+    assert!(
+        f.owner
+            .clear_settled_routine_discovery(&f.host, &other_lease, &f.runtime, &marker)
+            .await
+            .is_err()
+    );
+    // Exact row exists but path now describes another DB incarnation.
+    let db = database_path(&f.project);
+    let saved = f.root.path().join("original-db");
+    fs::rename(&db, &saved).unwrap();
+    fs::copy(&saved, &db).unwrap();
+    assert!(f.clear(&marker).await.is_err());
+    fs::remove_file(&db).unwrap();
+    fs::rename(&saved, &db).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    // Change the actual registered physical root before clearance.
+    let mut registry = registry::read(&f.config).unwrap();
+    let entry = registry
+        .spaces
+        .iter_mut()
+        .find(|entry| entry.id == f.project_id)
+        .unwrap();
+    let original = entry.path.clone();
+    entry.path = other_project.to_string_lossy().into_owned();
+    registry::write(&f.config, &registry).unwrap();
+    assert!(f.clear(&marker).await.is_err());
+    registry
+        .spaces
+        .iter_mut()
+        .find(|entry| entry.id == f.project_id)
+        .unwrap()
+        .path = original;
+    registry::write(&f.config, &registry).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    f.clear(&marker).await.unwrap();
+    assert!(f.path(&other).exists());
+}
+
+#[tokio::test]
+async fn discovery_clearance_refuses_torn_replaced_or_interrupted_namespace_observation() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, scope, _) = admit_marker_acp(&f, &intent, "bound", true).await;
+    release_marker_acp(&f, &marker, &scope).await;
+    let path = f.path(&intent);
+    let bytes = fs::read(&path).unwrap();
+
+    // Another ownership transaction (e.g. a concurrent operation) can
+    // never be bypassed or trigger deletion while it is held.
+    let hold = f.owner.discovery_transaction(&f.host).unwrap();
+    assert!(f.clear(&marker).await.is_err());
+    drop(hold);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    fs::write(&path, b"partial").unwrap();
+    assert!(f.clear(&marker).await.is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"partial");
+    fs::write(&path, &bytes).unwrap();
+
+    let original = f.root.path().join("original-marker");
+    fs::rename(&path, &original).unwrap();
+    fs::copy(&original, &path).unwrap();
+    assert!(f.clear(&marker).await.is_err());
+    assert!(path.exists() && original.exists());
+    fs::remove_file(&path).unwrap();
+    fs::rename(original, &path).unwrap();
+
+    // Simulate interruption after an observation: no unlink occurs.
+    let transaction = f.owner.discovery_transaction(&f.host).unwrap();
+    let namespace = f
+        .owner
+        .checked_discovery_namespace(&f.host, &transaction)
+        .unwrap();
+    let name = marker_name(intent.id());
+    let (observed, descriptor) = namespace.read(&name, false).unwrap();
+    let before = descriptor.metadata().unwrap();
+    fs::write(&path, b"interruption").unwrap();
+    assert!(
+        namespace
+            .unlink_observed(&name, &observed, &descriptor, &before)
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"interruption");
+    drop((namespace, transaction));
+    fs::write(&path, &bytes).unwrap();
+    f.clear(&marker).await.unwrap();
+    assert!(f.inventory().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn discovery_clearance_new_owner_can_clear_exact_existing_release() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, scope, _) = admit_marker_acp(&f, &intent, "bound", true).await;
+    release_marker_acp(&f, &marker, &scope).await;
+    let pool = f.root_pool().await;
+    let before = read_run_by_id(&pool, "bound").await.unwrap().unwrap();
+    drop(pool);
+    f.runtime.close_project(&NoEffects, &f.project, false).await;
+    let Fixture {
+        root,
+        config,
+        project,
+        host,
+        owner,
+        lease,
+        runtime,
+        ..
+    } = f;
+    drop((runtime, lease, owner, host));
+    let next_host = RuntimeHost::open(&config).unwrap();
+    assert_ne!(next_host.identity().instance_id, scope.runtime.instance_id);
+    let next_owner = LocalOwner::elect_for_test(&next_host).unwrap();
+    let next_claim = next_owner.claim_project(&project).unwrap();
+    let next_runtime = ProjectRuntime::prepared_routines();
+    next_runtime
+        .open_claimed_project(&NoEffects, &project, next_claim.clone())
+        .await
+        .unwrap();
+    next_runtime.await_index_tasks().await;
+    let key = IndexKey::Root(project.clone());
+    let next_pool = next_runtime
+        .routines()
+        .reopen_current_verified(&key, &project)
+        .await
+        .unwrap();
+    let observed = next_owner
+        .routine_discovery_inventory(&next_host)
+        .unwrap()
+        .remove(0);
+    assert!(observed.0 == marker.0);
+    next_owner
+        .clear_settled_routine_discovery(&next_host, &next_claim, &next_runtime, &observed)
+        .await
+        .unwrap();
+    assert!(
+        next_owner
+            .routine_discovery_inventory(&next_host)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        read_run_by_id(&next_pool, "bound").await.unwrap().unwrap(),
+        before
+    );
+    assert!(root.path().exists());
 }

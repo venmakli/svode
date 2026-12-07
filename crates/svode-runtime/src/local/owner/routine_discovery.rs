@@ -19,13 +19,16 @@ use svode_core::routines::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
         RoutineOwnerKind,
     },
-    operational::{NewAdmittedRoutineRun, validate_admission},
+    operational::{DiscoveryRunIdentity, NewAdmittedRoutineRun, validate_admission},
     store_state::DatabaseIncarnation,
 };
 use svode_core::runtime::identity::RuntimeIdentity;
 use uuid::Uuid;
 
-use super::{Folder, LocalOwner, LockedFile, ProjectLease, StateDir, lock_ownership_transaction};
+use super::{
+    Folder, LocalOwner, LockedFile, ProjectLease, StateDir, lock_ownership_transaction,
+    try_exclusive,
+};
 use crate::{
     identity::RuntimeHost,
     local::LocalError,
@@ -367,6 +370,39 @@ impl Namespace {
         Ok(RoutineDiscoveryMarker(record))
     }
 
+    // Called only after the exact existing settled row was established
+    // under this ownership transaction. The original read descriptor and
+    // snapshot must still describe the canonical name in the held namespace.
+    fn unlink_observed(
+        &self,
+        name: &CStr,
+        expected: &MarkerRecord,
+        observed: &File,
+        snapshot: &Metadata,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let (current, current_file) = self.read(name, false)?;
+        self.require_private_permissions(observed)?;
+        if &current != expected
+            || !same_snapshot(snapshot, &observed.metadata()?)
+            || !same_snapshot(snapshot, &current_file.metadata()?)
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        // SAFETY: this exclusively observed canonical NUL-terminated name
+        // belongs to the verified private directory descriptor; the owner
+        // transaction serializes all supported marker namespace changes.
+        if unsafe { libc::unlinkat(self.held.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        self.held.sync_all()?;
+        if observed.metadata()?.nlink() != 0
+            || !matches!(self.open_entry(name, libc::O_RDONLY), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
+    }
+
     fn inventory(&self) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
         let before = self.held.metadata()?;
         let names = names_in(&self.held)?;
@@ -642,6 +678,93 @@ impl LocalOwner {
         self.recheck_discovery_namespace(host, &transaction, &namespace)?;
         recheck_source()?;
         Ok(marker)
+    }
+
+    /// Clear only this opaque observed marker after confirming the exact
+    /// immutable row is definitively settled (including independent ACP
+    /// scope release). Neither absent evidence nor a terminal outcome
+    /// alone can clear a marker. This prepared operation grants no dispatch
+    /// authority from the marker's absence.
+    pub async fn clear_settled_routine_discovery(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        let observe = || -> Result<_, RoutineDiscoveryError> {
+            let (source, physical) = resolve_registered_routine_source(
+                host,
+                self,
+                lease,
+                &binding.project_id,
+                binding.runtime.machine_id,
+                &binding.owner,
+            )?;
+            if physical != binding.physical
+                || !runtime.routines().is_protected()
+                || !runtime.owns_project_lease(&source.project_path, lease)
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            Ok(source)
+        };
+        let source = observe()?;
+        // Acquire the existing per-key cache lock and ready space hold
+        // before entering the namespace transaction; never wait for a
+        // cache open/reconcile while holding that transaction.
+        let store = runtime.routines();
+        let verified = store
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await?;
+        if verified.incarnation() != binding.database {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let recheck = || -> Result<(), RoutineDiscoveryError> {
+            let current = observe()?;
+            if current.index_key != source.index_key || current.space_path != source.space_path {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            verified.recheck_incarnation()?;
+            Ok(())
+        };
+
+        // This path keeps the same namespace transaction over the read
+        // snapshot. Acquire it without blocking a Tokio worker on an OS
+        // lock while another async clearance owns it; busy is a refusal.
+        let (dir, _, _) = self.verified_namespace(host, host.config_dir())?;
+        let lock = dir.lock_file("p", false)?;
+        if !try_exclusive(&lock)? {
+            return Err(LocalError::OwnershipBusy.into());
+        }
+        let transaction = LockedFile::new(lock);
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        recheck()?;
+        let name = marker_name(binding.intent_id);
+        let (current, observed) = namespace.read(&name, false)?;
+        if current != marker.0 {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let snapshot = observed.metadata()?;
+        let exact = DiscoveryRunIdentity {
+            project_id: &binding.project_id,
+            owner: &binding.owner,
+            routine_id: &binding.routine_id,
+            run_id: &binding.routine_run_id,
+            runtime: binding.runtime,
+            action: binding.action,
+            execution_scope_id: binding.execution_scope_id,
+            physical: &binding.physical,
+        };
+        if !verified.read_exact_settlement(&exact).await? {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        recheck()?;
+        namespace.unlink_observed(&name, &current, &observed, &snapshot)?;
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        Ok(())
     }
 
     /// Inspect every reserved marker, including sources no longer present
