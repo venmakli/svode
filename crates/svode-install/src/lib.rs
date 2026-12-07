@@ -34,6 +34,8 @@ mod image;
 #[cfg(unix)]
 mod layout;
 #[cfg(unix)]
+mod legacy_catalog;
+#[cfg(unix)]
 mod legacy_permissions;
 #[cfg(unix)]
 mod legacy_retirement;

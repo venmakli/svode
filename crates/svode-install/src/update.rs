@@ -716,6 +716,40 @@ impl Layout {
         crate::legacy_retirement::inventory(&plan)
     }
 
+    /// Observe the strict retirement inventory tied to the officially
+    /// released old launcher copies and copied payload. The same read-only
+    /// permission observation recognizes the exact old link-only record and
+    /// its origin. A returned inventory only binds this preserved subset;
+    /// it is not proof of the historical installed main or of cessation.
+    pub fn inspect_released_legacy_stable_retirement(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+    ) -> Result<LegacyRetiredInventory, InstallError> {
+        parse_version(desktop.version)?;
+        if !desktop.binaries.is_absolute() || !desktop.payload.is_absolute() {
+            return Err(update_changed());
+        }
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        if self.read_pending_journal_at(&idle)?.is_some() {
+            return Err(update_in_progress());
+        }
+        let inventory = crate::legacy_permissions::inspect_released_retirement(
+            self,
+            desktop,
+            &transaction,
+            &idle,
+        )?;
+        if self.legacy_layout_identity(&transaction, &idle)? != identity {
+            return Err(legacy_layout_changed());
+        }
+        Ok(inventory)
+    }
+
     /// Retire only a complete and exactly bound stable namespace from the
     /// supported legacy layout. The trusted native installation owner must
     /// independently verify installed source and refuse known live work in

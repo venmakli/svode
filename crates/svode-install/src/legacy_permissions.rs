@@ -28,6 +28,17 @@ pub struct LegacyStablePermissionObservation {
     pub entries: Vec<ObservedEntry>,
 }
 
+impl LegacyStablePermissionObservation {
+    /// Check the pinned official predecessor's preserved launcher copies
+    /// and copied payload. Use only the fresh actual observation supplied
+    /// by this installing owner's pre/post permission callback. This is
+    /// not a full installed-source or known-live verifier, and cannot
+    /// authorize normalization or any later transition by itself.
+    pub fn verify_released_predecessor(&self) -> Result<(), InstallError> {
+        crate::legacy_catalog::verify(self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedIdentity {
     pub device: u64,
@@ -134,6 +145,24 @@ pub(crate) fn normalize(
     authorize(&after, &capture, &mut verify_source)?;
     let plan = crate::legacy_retirement::inspect(layout, desktop.binaries, None)?;
     if capture()? != after {
+        return Err(changed());
+    }
+    crate::legacy_retirement::inventory(&plan)
+}
+
+/// Read-only strict inventory for a known released predecessor. Bind the
+/// pin-checked exact observation to the same retirement inventory as the
+/// normalization path, with no chmod, journal or new generation.
+pub(crate) fn inspect_released_retirement(
+    layout: &Layout,
+    desktop: &DesktopRuntime<'_>,
+    transaction: &File,
+    idle: &File,
+) -> Result<LegacyRetiredInventory, InstallError> {
+    let before = observe(layout, desktop, transaction, idle)?;
+    before.verify_released_predecessor()?;
+    let plan = crate::legacy_retirement::inspect(layout, desktop.binaries, None)?;
+    if observe(layout, desktop, transaction, idle)? != before {
         return Err(changed());
     }
     crate::legacy_retirement::inventory(&plan)

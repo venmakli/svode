@@ -3807,3 +3807,118 @@ fn legacy_permissions_refuses_extended_acl_without_changing_mode() {
     assert_eq!(fixture.mode(&file), mode);
     assert_eq!(fixture.mode(fixture.layout.root()), 0o775);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the exact retained official v0.0.11 macOS app mounted read-only"]
+fn released_catalog_verifies_actual_copied_official_mac_bytes_without_installing() {
+    // Only the actual two launcher copies and copied payload are read from
+    // the retained official release. No executable from it is run and no
+    // package is installed; the replacement origin is a synthetic fixture.
+    let source = PathBuf::from(
+        std::env::var_os("SVODE_TEST_OFFICIAL_LEGACY_MAC_APP").expect("mounted official app"),
+    );
+    assert_eq!(source.file_name().unwrap(), "Svode.app");
+    assert!(source.starts_with(std::env::temp_dir()));
+    let machine = Machine::new();
+    fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o700)).unwrap();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("candidate");
+    let relative = Path::new("runtimes/desktop-0.0.11-abc");
+    let active = layout.root().join(relative);
+    fs::create_dir_all(active.join("bin")).unwrap();
+    fs::create_dir_all(layout.root().join("bin")).unwrap();
+    symlink(relative, layout.root().join("current")).unwrap();
+    for name in ["svode", "svode-mcp", "svode-launcher", "svode-lfs"] {
+        symlink(bin.join(name), active.join("bin").join(name)).unwrap();
+    }
+    let old_launcher = source.join("Contents/MacOS/svode-launcher");
+    for name in svode_install::LAUNCHERS {
+        fs::copy(&old_launcher, layout.launcher(name)).unwrap();
+    }
+    let record = svode_install::RuntimeRecord {
+        kind: RuntimeKind::Desktop,
+        version: "0.0.11".into(),
+        binaries: Some(bin.clone()),
+        ssh_bridge: false,
+    };
+    fs::write(
+        active.join("runtime.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    fn copy_regular_tree(source: &Path, target: &Path) {
+        assert!(fs::symlink_metadata(source).unwrap().is_dir());
+        fs::create_dir_all(target).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let to = target.join(entry.file_name());
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                copy_regular_tree(&entry.path(), &to);
+            } else {
+                assert!(kind.is_file());
+                fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    let old_payload = source.join("Contents/Resources/plugins/svode");
+    let copied_payload = active.join(svode_install::PAYLOAD);
+    copy_regular_tree(&old_payload, &copied_payload);
+    let desktop = DesktopRuntime {
+        binaries: &bin,
+        payload: &payload,
+        version: "0.0.12",
+    };
+
+    let exact = layout
+        .inspect_released_legacy_stable_retirement(&desktop)
+        .unwrap();
+    assert_eq!(
+        exact,
+        layout.inspect_legacy_stable_retirement(&desktop).unwrap()
+    );
+    assert!(!layout.root().join("pending-install.json").exists());
+
+    // Verify the same production comparison in all pre/post callbacks of
+    // the already authorized permission mechanism, using only this fixture.
+    // The full native-source and known-live checks are separate later gates.
+    let modified = copied_payload.join(".mcp.json");
+    let bytes = fs::read(&modified).unwrap();
+    fs::set_permissions(layout.root(), fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(&modified, fs::Permissions::from_mode(0o664)).unwrap();
+    fs::write(&modified, b"changed preserved payload").unwrap();
+    assert!(
+        layout
+            .normalize_legacy_stable_permissions(&desktop, |observation| observation
+                .verify_released_predecessor())
+            .is_err()
+    );
+    assert_eq!(fs::metadata(layout.root()).unwrap().mode() & 0o7777, 0o775);
+    assert_eq!(fs::metadata(&modified).unwrap().mode() & 0o7777, 0o664);
+    fs::write(&modified, bytes).unwrap();
+
+    let mut observations = 0;
+    let normalized = layout
+        .normalize_legacy_stable_permissions(&desktop, |observation| {
+            observations += 1;
+            observation.verify_released_predecessor()
+        })
+        .unwrap();
+    assert_eq!(observations, 3);
+    assert_eq!(fs::metadata(layout.root()).unwrap().mode() & 0o7777, 0o755);
+    assert_eq!(fs::metadata(&modified).unwrap().mode() & 0o7777, 0o644);
+    assert_eq!(
+        fs::read(&modified).unwrap(),
+        fs::read(old_payload.join(".mcp.json")).unwrap()
+    );
+    assert_eq!(
+        normalized,
+        layout
+            .inspect_released_legacy_stable_retirement(&desktop)
+            .unwrap()
+    );
+    assert_eq!(layout.active().unwrap().dir, active);
+    assert!(!layout.root().join("pending-install.json").exists());
+    assert!(!layout.root().join(".legacy-retired").exists());
+}
