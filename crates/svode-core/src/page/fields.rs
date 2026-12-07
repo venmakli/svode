@@ -46,6 +46,79 @@ where
     Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
     Err: From<PageError> + crate::git::access::RepositoryAccessRefusal,
 {
+    let space = request.space;
+    let PageWriteOutcome {
+        result,
+        source_path,
+        published_version,
+        changed_paths,
+        ..
+    } = apply_batch(
+        request,
+        runtime,
+        crate::routines::model::CollectionEventOrigin::managed(),
+        authorize,
+    )
+    .await?;
+    let current_path = result.new_path.as_deref().unwrap_or(&source_path);
+    let mut page = store::read(space, current_path)?;
+    page.warnings = result.warnings;
+    Ok(PageFieldOutcome {
+        source_path,
+        page,
+        written_version: published_version,
+        changed_paths,
+    })
+}
+
+/// Apply the already permitted runtime Routine action through the same
+/// field batch owner. Source publication and the direct index observation
+/// share its exact run origin; no post-write watcher-tagging race. Return
+/// the write outcome itself, since an unavailable Page readback after an
+/// applied source write must not be mistaken for a failed mutation.
+pub async fn update_for_routine<E, F, Fut, Err>(
+    request: PageFieldUpdate<'_>,
+    runtime: PageRuntime<'_, E>,
+    run_id: &str,
+    authorize: F,
+) -> Result<PageWriteOutcome, Err>
+where
+    E: GitDateExecutor,
+    F: Fn(Vec<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
+    Err: From<PageError> + crate::git::access::RepositoryAccessRefusal,
+{
+    if !matches!(request.intent, ItemFieldBatchIntent::Routine) || run_id.is_empty() {
+        return Err(Err::from(PageError::General(
+            "missing admitted Routine action origin".into(),
+        )));
+    }
+    use crate::routines::model::{CollectionEventOrigin, CollectionEventSourceKind};
+    apply_batch(
+        request,
+        runtime,
+        CollectionEventOrigin {
+            source_kind: CollectionEventSourceKind::Managed,
+            origin: Some("routine_update_properties".into()),
+            routine_run_id: Some(run_id.into()),
+        },
+        authorize,
+    )
+    .await
+}
+
+async fn apply_batch<E, F, Fut, Err>(
+    request: PageFieldUpdate<'_>,
+    runtime: PageRuntime<'_, E>,
+    origin: crate::routines::model::CollectionEventOrigin,
+    authorize: F,
+) -> Result<PageWriteOutcome, Err>
+where
+    E: GitDateExecutor,
+    F: Fn(Vec<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
+    Err: From<PageError> + crate::git::access::RepositoryAccessRefusal,
+{
     ensure_path_in_space(request.space, request.path).map_err(Err::from)?;
     let PageFieldUpdate {
         space,
@@ -61,17 +134,13 @@ where
         ))));
     }
     let authorize = &authorize;
-    let PageWriteOutcome {
-        result,
-        published_version,
-        changed_paths,
-        ..
-    } = super::write::on_current_source(path, || async move {
+    let origin = &origin;
+    super::write::on_current_source(path, || async move {
         let current = store::read(space, path)?;
         let batch = prepare_item_field_batch(space, project, path, values, intent)
             .map_err(PageError::from)?;
         let has_title = batch.title().is_some();
-        super::write::write(
+        super::write::write_with_origin(
             PageWrite {
                 space,
                 path,
@@ -86,6 +155,7 @@ where
                 source_version: current.source_version.as_ref(),
             },
             runtime,
+            origin.clone(),
             |paths| {
                 let authorized = authorize(paths);
                 async move { authorized.await.map_err(super::write::Attempt::Failed) }
@@ -93,16 +163,7 @@ where
         )
         .await
     })
-    .await?;
-    let current_path = result.new_path.as_deref().unwrap_or(path);
-    let mut page = store::read(space, current_path)?;
-    page.warnings = result.warnings;
-    Ok(PageFieldOutcome {
-        source_path: path.to_string(),
-        page,
-        written_version: published_version,
-        changed_paths,
-    })
+    .await
 }
 
 #[cfg(test)]
@@ -505,5 +566,161 @@ mod tests {
         assert!(error.to_string().contains("Z_Count"));
         assert_eq!(fs::read(&source_path).unwrap(), source_before);
         assert_eq!(fs::read(&target_path).unwrap(), target_before);
+    }
+
+    #[tokio::test]
+    async fn property_action_origin_keeps_inverse_watcher_behind_publication_and_rolls_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("tasks")).unwrap();
+        fs::create_dir_all(root.join("people")).unwrap();
+        fs::write(root.join("tasks/schema.yaml"),
+            "columns:\n  - name: Person\n    type: relation\n    relation: people\n    limit: one\n    two_way: Tasks\n  - { name: reviewed, type: boolean }\nviews: []\n").unwrap();
+        fs::write(root.join("people/schema.yaml"),
+            "columns:\n  - name: Tasks\n    type: relation\n    relation: tasks\n    two_way: Person\nviews: []\n").unwrap();
+        let item = root.join("tasks/Item.md");
+        let inverse = root.join("people/Person.md");
+        let before = b"---\ntitle: Item\nreviewed: false\n---\nBody\n";
+        let other_before = b"---\ntitle: Person\n---\nPerson\n";
+        fs::write(&item, before).unwrap();
+        fs::write(&inverse, other_before).unwrap();
+        let values = BTreeMap::from([
+            ("Person".into(), Value::String("Person.md".into())),
+            ("reviewed".into(), Value::Bool(true)),
+        ]);
+        let state = IndexRuntimeState::default();
+        let nonces = std::sync::Arc::new(WriteNonceRegistry::new());
+        let request = || PageFieldUpdate {
+            space: root.to_str().unwrap(),
+            path: "tasks/Item.md",
+            project: None,
+            values: &values,
+            intent: ItemFieldBatchIntent::Routine,
+        };
+        // A fault after the actual inverse relation write must restore both
+        // sources and publish neither managed origin nor watcher nonce.
+        super::super::write::inject_failure(Some("order"), None);
+        let failed = update_for_routine(
+            request(),
+            runtime(&state, &nonces),
+            "run",
+            |paths| async move { Ok::<_, PageError>(paths) },
+        )
+        .await;
+        super::super::write::inject_failure(None, None);
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&item).unwrap(), before);
+        assert_eq!(fs::read(&inverse).unwrap(), other_before);
+        assert!(
+            nonces
+                .take_metadata(&item.canonicalize().unwrap())
+                .is_none()
+        );
+
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let acquired_rx = std::sync::Arc::new(std::sync::Mutex::new(acquired_rx));
+        let watcher = std::thread::spawn({
+            let nonces = nonces.clone();
+            move || {
+                start_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                attempt_tx.send(()).unwrap();
+                nonces
+                    .with_source_publication(|| {
+                        acquired_tx.send(()).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        });
+        // At this existing checkpoint the source phase is already over,
+        // and Git's repository write guard has been released.
+        super::super::write::inject_effect(
+            "projection",
+            Box::new({
+                let acquired_rx = acquired_rx.clone();
+                move || {
+                    start_tx.send(()).unwrap();
+                    attempt_rx
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap();
+                    assert!(
+                        acquired_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_millis(50))
+                            .is_err(),
+                        "watcher must wait until direct Routine publication"
+                    );
+                }
+            }),
+        );
+        let completed = update_for_routine(
+            request(),
+            runtime(&state, &nonces),
+            "run",
+            |paths| async move { Ok::<_, PageError>(paths) },
+        )
+        .await
+        .unwrap();
+        acquired_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        watcher.join().unwrap();
+        assert!(completed.changed_paths.contains(&inverse));
+        let metadata = nonces.take_metadata(&item.canonicalize().unwrap()).unwrap();
+        assert_eq!(metadata.origin, "routine_update_properties");
+        assert_eq!(metadata.routine_run_id.as_deref(), Some("run"));
+        let inverse_metadata = nonces
+            .take_metadata(&inverse.canonicalize().unwrap())
+            .unwrap();
+        assert_eq!(inverse_metadata.origin, "routine_update_properties");
+        assert_eq!(inverse_metadata.routine_run_id.as_deref(), Some("run"));
+        assert_ne!(inverse_metadata.nonce, metadata.nonce);
+
+        // Direct projection is a derived operation, not part of rollback.
+        // Even when it fails, the exact actual inverse serialization is
+        // available to a bounded watcher echo, but a later external edit
+        // is not mislabeled as this write.
+        let cleared = BTreeMap::from([("Person".into(), Value::Null)]);
+        super::super::write::inject_failure(Some("projection"), None);
+        let projected = update_for_routine(
+            PageFieldUpdate {
+                values: &cleared,
+                ..request()
+            },
+            runtime(&state, &nonces),
+            "run-second",
+            |paths| async move { Ok::<_, PageError>(paths) },
+        )
+        .await
+        .unwrap();
+        super::super::write::inject_failure(None, None);
+        assert!(
+            projected
+                .result
+                .warnings
+                .iter()
+                .any(|w| w.kind == "projection_update_failed")
+        );
+        let inverse_metadata = nonces
+            .take_metadata(&inverse.canonicalize().unwrap())
+            .unwrap();
+        assert_eq!(
+            inverse_metadata.routine_run_id.as_deref(),
+            Some("run-second")
+        );
+        fs::write(&item, "externally replaced").unwrap();
+        assert!(
+            nonces
+                .take_metadata(&item.canonicalize().unwrap())
+                .is_none()
+        );
     }
 }

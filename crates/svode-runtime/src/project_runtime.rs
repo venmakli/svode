@@ -304,7 +304,7 @@ impl ProjectRuntime {
     }
 
     #[cfg(test)]
-    async fn await_index_tasks(&self) -> Vec<IndexKey> {
+    pub(crate) async fn await_index_tasks(&self) -> Vec<IndexKey> {
         let tasks = std::mem::take(&mut *self.index_tasks.lock().unwrap());
         let mut rebuilt = Vec::new();
         for (key, task) in tasks {
@@ -636,6 +636,23 @@ impl ProjectRuntime {
             .unwrap()
             .get(project)
             .is_some_and(|claim| claim.validate(project).is_ok())
+    }
+
+    /// Reobserve the actual lease retained by this runtime composition, not
+    /// just an equivalent project folder or another owner's lock generation.
+    pub(crate) fn owns_project_lease(
+        &self,
+        project: &Path,
+        expected: &crate::local::ProjectLease,
+    ) -> bool {
+        self.claims
+            .lock()
+            .unwrap()
+            .get(project)
+            .is_some_and(|claim| {
+                claim.matches_generation(&expected.observe_generation())
+                    && claim.validate(project).is_ok()
+            })
     }
 
     /// Repository source permission follows the actual retained project

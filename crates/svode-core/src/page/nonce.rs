@@ -58,8 +58,29 @@ impl WriteNonceRegistry {
         // suspended operation off the stack of the enclosing tool dispatch
         // future while waiting for the watcher to release publication.
         Box::pin(async move {
-            let _guard = self.source_publication.lock().await;
-            operation()
+            self.with_source_publication_retained(false, operation)
+                .await
+                .map(|(value, _)| value)
+        })
+    }
+
+    /// A Routine's direct derived observation must precede watcher echoes
+    /// of *all* its affected paths. Retain this same async guard after the
+    /// source phase, but only for that publication (not another write).
+    pub(crate) fn with_source_publication_retained<'a, T>(
+        &'a self,
+        retain: bool,
+        operation: impl FnOnce() -> Result<T, crate::page::PageError> + 'a,
+    ) -> impl std::future::Future<
+        Output = Result<(T, Option<tokio::sync::MutexGuard<'a, ()>>), crate::page::PageError>,
+    > + 'a
+    where
+        T: 'a,
+    {
+        Box::pin(async move {
+            let guard = self.source_publication.lock().await;
+            let value = operation()?;
+            Ok((value, retain.then_some(guard)))
         })
     }
 

@@ -12,9 +12,10 @@ use crate::git::access::{RoutineClaimAttempt, RoutineClaimPermit, RoutineClaimPr
 use super::RoutineStoreError;
 use super::dispatch::{event_run_key, scheduled_run_key};
 use super::model::{
-    RoutineDefinition, RoutineExecutionOwner, RoutineExecutionTrigger, RoutineRunAdmission,
-    RoutineRunInitiator, RoutineRunReasonCode, RoutineRunRecord, RoutineRunTerminalStatus,
-    RoutineTrigger,
+    RoutineAction, RoutineActionTarget, RoutineDefinition, RoutineExecutionAgent,
+    RoutineExecutionOwner, RoutineExecutionTrigger, RoutineOwnerKind, RoutineRunAdmission,
+    RoutineRunInitiator, RoutineRunLaunch, RoutineRunReasonCode, RoutineRunRecord,
+    RoutineRunTerminalStatus, RoutineTrigger,
 };
 use super::operational::{
     self, NewAdmittedRoutineRun, RoutineRunAdmitResult, RoutineRunChange, RoutineRunChangeResult,
@@ -745,6 +746,15 @@ pub async fn permit_automatic_action(
     run_id: &str,
     owner: RoutineExecutionOwner,
 ) -> Result<bool, RoutineStoreError> {
+    permit_automatic_action_inner(pool, run_id, owner, None).await
+}
+
+async fn permit_automatic_action_inner(
+    pool: &SqlitePool,
+    run_id: &str,
+    owner: RoutineExecutionOwner,
+    property: Option<&AdmittedPropertyAction>,
+) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let Some(row) = journal_by_run(&mut transaction, run_id).await? else {
         return Ok(false);
@@ -769,10 +779,311 @@ pub async fn permit_automatic_action(
     {
         return Err(invalid("automatic run lost its admitted event"));
     }
+    if let Some(expected) = property
+        && !property_action_on(&mut transaction, &row, &record, owner, "admitted")
+            .await?
+            .is_some_and(|current| current.same_as(expected))
+    {
+        return Ok(false);
+    }
     sqlx::query("UPDATE routine_automatic_admissions SET phase = 'action_permitted' WHERE routine_run_id = ?")
         .bind(run_id).execute(&mut *transaction).await?;
     transaction.commit().await?;
     Ok(true)
+}
+
+/// Exact durable runtime event action and its still-active queue payload.
+/// No caller data or current Routine definition can substitute for this
+/// accepted snapshot. It is not permission to execute.
+pub struct AdmittedPropertyAction {
+    record: RoutineRunRecord,
+    definition: RoutineDefinition,
+    event: super::observation::CollectionEventPayload,
+    queue_key: String,
+    event_key: String,
+    payload_json: String,
+}
+
+impl AdmittedPropertyAction {
+    pub fn record(&self) -> &RoutineRunRecord {
+        &self.record
+    }
+    pub fn definition(&self) -> &RoutineDefinition {
+        &self.definition
+    }
+    pub fn event(&self) -> &super::observation::CollectionEventPayload {
+        &self.event
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        self.record == other.record
+            && self.queue_key == other.queue_key
+            && self.event_key == other.event_key
+            && self.payload_json == other.payload_json
+    }
+}
+
+/// A one-use in-process receipt from the exact committed permit. Dropping
+/// or losing it never allows a later read of the row to remake it.
+pub struct PermittedPropertyAction(AdmittedPropertyAction);
+
+impl PermittedPropertyAction {
+    pub fn action(&self) -> &AdmittedPropertyAction {
+        &self.0
+    }
+}
+
+async fn property_action_on(
+    connection: &mut SqliteConnection,
+    journal: &JournalRow,
+    record: &RoutineRunRecord,
+    owner: RoutineExecutionOwner,
+    phase: &str,
+) -> Result<Option<AdmittedPropertyAction>, RoutineStoreError> {
+    let Some(admission) = record.admission.as_ref() else {
+        return Ok(None);
+    };
+    let RoutineExecutionTrigger::Event { event, entry_path } = &admission.trigger else {
+        return Ok(None);
+    };
+    if journal.phase != phase
+        || record.terminal_status.is_some()
+        || admission.runtime != owner
+        || admission.executor != RoutineExecutionAgent::Runtime
+        || admission.owner.kind != RoutineOwnerKind::Collection
+        || record.launch != RoutineRunLaunch::Runtime
+        || record.launch_id != record.routine_run_id
+        || !record.source.is_empty()
+        || !record.agent_session_id.is_empty()
+        || record.source_session_id.is_some()
+        || record.first_prompt_at.is_some()
+        || record.execution_scope.is_some()
+        || admission.execution_scope_id.is_some()
+    {
+        return Ok(None);
+    }
+    journal.verify_run(record)?;
+    let definition: RoutineDefinition = decode(&record.definition_json)?;
+    let RoutineTrigger::Event {
+        event: defined_event,
+        match_,
+    } = &definition.trigger
+    else {
+        return Err(invalid("missing admitted property event definition"));
+    };
+    if !matches!(
+        definition.action,
+        RoutineAction::UpdateProperties {
+            target: RoutineActionTarget::TriggerItem,
+            ..
+        }
+    ) || definition.enabled != Some(true)
+        || defined_event != event
+        || super::parser::execution_fingerprint(&definition) != record.definition_fingerprint
+        || record.trigger_type != admission.trigger.as_str()
+    {
+        return Err(invalid("inconsistent admitted property action definition"));
+    }
+    let property_key = match_.as_ref().map(|m| m.field.as_str());
+    let queue_key = journal
+        .event_queue_key
+        .as_deref()
+        .ok_or_else(|| invalid("missing admitted property event"))?;
+    let Some(row) = sqlx::query(
+        r#"SELECT event_key, payload_json FROM routine_event_queue
+           WHERE queue_key = ? AND owner_path = ? AND routine_id = ?
+             AND definition_fingerprint = ? AND event_type = ? AND entry_path = ?
+             AND property_key IS ? AND state = 'active'"#,
+    )
+    .bind(queue_key)
+    .bind(&record.owner_path)
+    .bind(&record.routine_id)
+    .bind(&record.definition_fingerprint)
+    .bind(event.as_str())
+    .bind(entry_path)
+    .bind(property_key)
+    .fetch_optional(connection)
+    .await?
+    else {
+        return Err(invalid("admitted property event changed"));
+    };
+    let payload_json: String = row.try_get("payload_json")?;
+    let payload: super::observation::CollectionEventPayload = decode(&payload_json)?;
+    let entry_matches = |entry: &super::observation::IndexedItemSnapshot| {
+        entry.collection_path == payload.collection_path
+            && entry.item_path == payload.item_path
+            && entry.repository_path == payload.repository_path
+    };
+    if payload.collection_path != record.owner_path
+        || payload.item_path != *entry_path
+        || payload.event_type != event.as_str()
+        || payload.property_key.as_deref() != property_key
+        || payload.execution_run_id.as_deref() != Some(record.routine_run_id.as_str())
+        || payload
+            .new_item
+            .as_ref()
+            .is_some_and(|item| !entry_matches(item))
+        || payload
+            .old_item
+            .as_ref()
+            .is_some_and(|item| !entry_matches(item))
+    {
+        return Err(invalid("inconsistent admitted property event payload"));
+    }
+    Ok(Some(AdmittedPropertyAction {
+        record: record.clone(),
+        definition,
+        event: payload,
+        queue_key: queue_key.to_owned(),
+        event_key: row.try_get("event_key")?,
+        payload_json,
+    }))
+}
+
+async fn read_property_action_on(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+    owner: RoutineExecutionOwner,
+    phase: &str,
+) -> Result<Option<AdmittedPropertyAction>, RoutineStoreError> {
+    let Some(journal) = journal_by_run(connection, run_id).await? else {
+        return Ok(None);
+    };
+    let Some(record) = operational::run_by_id(connection, run_id).await? else {
+        return Err(invalid("automatic admission lacks its run"));
+    };
+    property_action_on(connection, &journal, &record, owner, phase).await
+}
+
+pub async fn read_admitted_property_action(
+    pool: &SqlitePool,
+    run_id: &str,
+    owner: RoutineExecutionOwner,
+) -> Result<Option<AdmittedPropertyAction>, RoutineStoreError> {
+    let mut transaction = pool.begin().await?;
+    let action = read_property_action_on(&mut transaction, run_id, owner, "admitted").await?;
+    transaction.commit().await?;
+    Ok(action)
+}
+
+pub async fn permit_admitted_property_action(
+    pool: &SqlitePool,
+    expected: AdmittedPropertyAction,
+    owner: RoutineExecutionOwner,
+) -> Result<Option<PermittedPropertyAction>, RoutineStoreError> {
+    let permitted = permit_automatic_action_inner(
+        pool,
+        &expected.record.routine_run_id,
+        owner,
+        Some(&expected),
+    )
+    .await?;
+    Ok(permitted.then_some(PermittedPropertyAction(expected)))
+}
+
+/// Recheck read-only evidence after the exact successful permit and before
+/// the existing Page mutation. A permitted row by itself is never a receipt.
+pub async fn verify_permitted_property_action(
+    pool: &SqlitePool,
+    permit: &PermittedPropertyAction,
+    owner: RoutineExecutionOwner,
+) -> Result<bool, RoutineStoreError> {
+    let mut transaction = pool.begin().await?;
+    let current = read_property_action_on(
+        &mut transaction,
+        &permit.0.record.routine_run_id,
+        owner,
+        "action_permitted",
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(current.is_some_and(|current| current.same_as(&permit.0)))
+}
+
+pub async fn fail_admitted_property_action(
+    pool: &SqlitePool,
+    expected: AdmittedPropertyAction,
+    owner: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    detail: &str,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    settle_property_action(
+        pool,
+        expected,
+        owner,
+        "admitted",
+        observed_at,
+        RoutineRunTerminalStatus::Failed,
+        Some(RoutineRunReasonCode::DispatchFailed),
+        Some(detail),
+    )
+    .await
+}
+
+pub async fn settle_permitted_property_action(
+    pool: &SqlitePool,
+    permit: PermittedPropertyAction,
+    owner: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    outcome: Result<(), &str>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    let (status, reason, detail) = match outcome {
+        Ok(()) => (RoutineRunTerminalStatus::Done, None, None),
+        Err(detail) => (
+            RoutineRunTerminalStatus::Failed,
+            Some(RoutineRunReasonCode::ActionError),
+            Some(detail),
+        ),
+    };
+    settle_property_action(
+        pool,
+        permit.0,
+        owner,
+        "action_permitted",
+        observed_at,
+        status,
+        reason,
+        detail,
+    )
+    .await
+}
+
+async fn settle_property_action(
+    pool: &SqlitePool,
+    expected: AdmittedPropertyAction,
+    owner: RoutineExecutionOwner,
+    phase: &str,
+    observed_at: DateTime<Utc>,
+    status: RoutineRunTerminalStatus,
+    reason: Option<RoutineRunReasonCode>,
+    detail: Option<&str>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(current) = read_property_action_on(
+        &mut transaction,
+        &expected.record.routine_run_id,
+        owner,
+        phase,
+    )
+    .await?
+    .filter(|current| current.same_as(&expected)) else {
+        return Ok(RoutineRunChangeResult::InvalidTransition);
+    };
+    let result = operational::apply_run_change(
+        &mut transaction,
+        &current.record,
+        observed_at,
+        RoutineRunChange::Settle {
+            status,
+            reason,
+            detail,
+            refusal: None,
+        },
+        false,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(result)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

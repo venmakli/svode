@@ -16,6 +16,7 @@ mod restore_source;
 mod runtime;
 pub use restore::{PageRestore, restore};
 pub use restore_source::{PageRestoreMeta, PageRestoreSource, restore_source};
+pub(crate) use runtime::write_with_origin;
 pub use runtime::{PageRuntime, write};
 
 pub struct PageWrite<'a> {
@@ -319,7 +320,11 @@ impl SourceSnapshot {
     }
 }
 
-fn apply_sources(request: PageWrite<'_>, plan: WritePlan) -> Result<PageWriteOutcome, PageError> {
+fn apply_sources(
+    request: PageWrite<'_>,
+    plan: WritePlan,
+    collect_inverse_writes: bool,
+) -> Result<(PageWriteOutcome, Vec<collections::RelationSourceWrite>), PageError> {
     crate::page::naming::with_document_name_lock(request.space, || {
         if let Some(expected) = request.source_version
             && current_source_version(Path::new(request.space), request.path)? != *expected
@@ -356,9 +361,15 @@ fn apply_sources(request: PageWrite<'_>, plan: WritePlan) -> Result<PageWriteOut
             .as_ref()
             .map(|rename| rename_roots(&request, rename));
         let snapshot = SourceSnapshot::capture(&plan.paths, roots.clone())?;
+        let mut inverse_writes = Vec::new();
         let operation = (|| {
             if let Some(batch) = request.field_batch.as_ref() {
-                collections::apply_prepared_item_field_relations(batch)?;
+                if collect_inverse_writes {
+                    inverse_writes =
+                        collections::apply_prepared_item_field_relations_with_writes(batch)?;
+                } else {
+                    collections::apply_prepared_item_field_relations(batch)?;
+                }
             }
             let relation_paths = if let Some((old, new)) = &roots {
                 let current_paths = collections::relation_move_mutation_paths_with_project(
@@ -513,7 +524,7 @@ fn apply_sources(request: PageWrite<'_>, plan: WritePlan) -> Result<PageWriteOut
                 outcome.published_version = None;
             }
         }
-        Ok(outcome)
+        Ok((outcome, inverse_writes))
     })
 }
 

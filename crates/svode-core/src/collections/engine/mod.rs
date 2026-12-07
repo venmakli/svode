@@ -942,6 +942,7 @@ fn materialize_two_way_reverse_values_with_limit_policy(
             &[],
             &values,
             allow_limit_one_reverse,
+            None,
         )?;
     }
     Ok(())
@@ -2282,8 +2283,31 @@ fn prepare_relation_field_update(
 pub fn apply_prepared_item_field_relations(
     batch: &PreparedItemFieldBatch,
 ) -> Result<(), CollectionError> {
+    apply_prepared_item_field_relations_inner(batch, None)
+}
+
+/// The serialized bytes of an actual inverse relation write, gathered inside
+/// the existing field batch apply. They are not a readback of the source.
+pub(crate) struct RelationSourceWrite {
+    pub space: String,
+    pub path: String,
+    pub bytes: String,
+}
+
+pub(crate) fn apply_prepared_item_field_relations_with_writes(
+    batch: &PreparedItemFieldBatch,
+) -> Result<Vec<RelationSourceWrite>, CollectionError> {
+    let mut writes = Vec::new();
+    apply_prepared_item_field_relations_inner(batch, Some(&mut writes))?;
+    Ok(writes)
+}
+
+fn apply_prepared_item_field_relations_inner(
+    batch: &PreparedItemFieldBatch,
+    mut writes: Option<&mut Vec<RelationSourceWrite>>,
+) -> Result<(), CollectionError> {
     for update in &batch.relation_updates {
-        sync_reverse_relation_values(
+        sync_reverse_relation_values_with_limit_policy(
             &update.target_space,
             &update.relation,
             &update.reverse_name,
@@ -2293,6 +2317,8 @@ pub fn apply_prepared_item_field_relations(
             &update.source_value,
             &update.old_values,
             &update.new_values,
+            true,
+            writes.as_deref_mut(),
         )?;
     }
     Ok(())
@@ -2438,6 +2464,7 @@ fn sync_reverse_relation_values(
         old_values,
         new_values,
         true,
+        None,
     )
 }
 
@@ -2452,12 +2479,13 @@ fn sync_reverse_relation_values_with_limit_policy(
     old_values: &[String],
     new_values: &[String],
     allow_limit_one_reverse: bool,
+    mut writes: Option<&mut Vec<RelationSourceWrite>>,
 ) -> Result<(), CollectionError> {
     let old: HashSet<&str> = old_values.iter().map(String::as_str).collect();
     let new: HashSet<&str> = new_values.iter().map(String::as_str).collect();
     for removed in old.difference(&new) {
         let target_path = join_collection_value(target_collection, removed);
-        mutate_relation_reverse_file_with_limit_policy(
+        if let Some(bytes) = mutate_relation_reverse_file_with_limit_policy(
             space,
             &target_path,
             reverse_name,
@@ -2467,11 +2495,18 @@ fn sync_reverse_relation_values_with_limit_policy(
             source_value,
             false,
             allow_limit_one_reverse,
-        )?;
+        )? && let Some(writes) = writes.as_deref_mut()
+        {
+            writes.push(RelationSourceWrite {
+                space: space.to_owned(),
+                path: target_path,
+                bytes,
+            });
+        }
     }
     for added in new.difference(&old) {
         let target_path = join_collection_value(target_collection, added);
-        mutate_relation_reverse_file_with_limit_policy(
+        if let Some(bytes) = mutate_relation_reverse_file_with_limit_policy(
             space,
             &target_path,
             reverse_name,
@@ -2481,7 +2516,14 @@ fn sync_reverse_relation_values_with_limit_policy(
             source_value,
             true,
             allow_limit_one_reverse,
-        )?;
+        )? && let Some(writes) = writes.as_deref_mut()
+        {
+            writes.push(RelationSourceWrite {
+                space: space.to_owned(),
+                path: target_path,
+                bytes,
+            });
+        }
     }
     Ok(())
 }
@@ -2496,20 +2538,20 @@ fn mutate_relation_reverse_file_with_limit_policy(
     source_value: &str,
     add: bool,
     allow_limit_one_reverse: bool,
-) -> Result<(), CollectionError> {
+) -> Result<Option<String>, CollectionError> {
     let target_abs = Path::new(space).join(target_path);
     if !target_abs.is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let Some((target_schema, _)) = resolve_collection_schema_result(space, target_path)? else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(reverse_column) = target_schema
         .columns
         .iter()
         .find(|column| column.name == reverse_name && column.type_ == PropertyType::Relation)
     else {
-        return Ok(());
+        return Ok(None);
     };
     ensure_compatible_reverse_with_scope(
         reverse_column,
@@ -2518,7 +2560,7 @@ fn mutate_relation_reverse_file_with_limit_policy(
         source_column_name,
         allow_limit_one_reverse,
     )?;
-    mutate_frontmatter(&target_abs, |meta| {
+    mutate_frontmatter_with_bytes(&target_abs, |meta| {
         let mut values = relation_values_from_value(
             reverse_column,
             meta.extra.get(reverse_name).unwrap_or(&Value::Null),
@@ -2549,8 +2591,7 @@ fn mutate_relation_reverse_file_with_limit_policy(
             meta.extra.insert(reverse_name.to_string(), next);
         }
         Ok(())
-    })?;
-    Ok(())
+    })
 }
 
 fn relation_value_from_values(column: &Column, values: Vec<String>) -> Value {
@@ -3150,21 +3191,32 @@ fn detach_current_two_way_relation(
     Ok(())
 }
 
-fn mutate_frontmatter<F>(path: &Path, mut f: F) -> Result<bool, CollectionError>
+fn mutate_frontmatter<F>(path: &Path, f: F) -> Result<bool, CollectionError>
+where
+    F: FnMut(&mut PageMeta) -> Result<(), CollectionError>,
+{
+    mutate_frontmatter_with_bytes(path, f).map(|written| written.is_some())
+}
+
+fn mutate_frontmatter_with_bytes<F>(
+    path: &Path,
+    mut f: F,
+) -> Result<Option<String>, CollectionError>
 where
     F: FnMut(&mut PageMeta) -> Result<(), CollectionError>,
 {
     let raw = fs::read_to_string(path)?;
     let Some((mut meta, body)) = frontmatter::try_parse(&raw)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let before = meta.extra.clone();
     f(&mut meta)?;
     if meta.extra != before {
-        fs::write(path, frontmatter::serialize(&meta, &body))?;
-        return Ok(true);
+        let written = frontmatter::serialize(&meta, &body);
+        fs::write(path, &written)?;
+        return Ok(Some(written));
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Runs `f` after the repository access gate, restoring every listed path when

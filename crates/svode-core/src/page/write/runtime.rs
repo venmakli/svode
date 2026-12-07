@@ -4,8 +4,9 @@ use crate::index::backlinks::BacklinkIndex;
 use crate::index::state::IndexRuntimeState;
 use crate::index::update::{self, IndexUpdateState};
 use crate::page::dates::GitDateExecutor;
-use crate::page::nonce::WriteNonceRegistry;
+use crate::page::nonce::{WriteNonceRegistry, WriteOriginMetadata};
 use crate::page::{disk_spelling, ensure_path_in_space};
+use crate::routines::model::CollectionEventOrigin;
 
 /// Shared runtime state a Page mutation publishes into: the Project index,
 /// Routine observation, watcher echo nonces and the Git date provider.
@@ -52,6 +53,29 @@ where
     Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
     Err: From<PageError> + RepositoryAccessRefusal,
 {
+    write_with_origin(
+        request,
+        runtime,
+        CollectionEventOrigin::managed(),
+        authorize,
+    )
+    .await
+}
+
+/// The same Page mutation owner, with the admitted managed action's
+/// origin carried through source publication and the derived observation.
+pub(crate) async fn write_with_origin<E, F, Fut, Err>(
+    request: PageWrite<'_>,
+    runtime: PageRuntime<'_, E>,
+    origin: CollectionEventOrigin,
+    authorize: F,
+) -> Result<PageWriteOutcome, Err>
+where
+    E: GitDateExecutor,
+    F: Fn(Vec<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<PathBuf>, Err>>,
+    Err: From<PageError> + RepositoryAccessRefusal,
+{
     ensure_path_in_space(request.space, request.path).map_err(Err::from)?;
     let path = disk_spelling(request.space, request.path);
     let request = PageWrite {
@@ -88,24 +112,68 @@ where
     let path = request.path.to_string();
     let project = request.project.map(str::to_string);
     let scope = Path::new(request.space);
-    let mut outcome = crate::git::access::scope_authorized_mutation_paths(
+    let (mut outcome, publication) = crate::git::access::scope_authorized_mutation_paths(
         authorized,
         async {
             nonces
-                .with_source_publication_async(|| {
-                    let outcome = apply_sources(request, plan)?;
+                .with_source_publication_retained(origin.routine_run_id.is_some(), || {
+                    let (outcome, inverse_writes) =
+                        apply_sources(request, plan, origin.routine_run_id.is_some())?;
                     let current = outcome
                         .result
                         .new_path
                         .as_deref()
                         .unwrap_or(&outcome.source_path);
                     if let Some(version) = outcome.published_version.as_deref() {
-                        nonces.register(
+                        nonces.register_with_origin(
                             scope,
                             current,
                             version,
-                            outcome.result.write_nonce.clone(),
+                            WriteOriginMetadata {
+                                nonce: outcome.result.write_nonce.clone(),
+                                routine_run_id: origin.routine_run_id.clone(),
+                                origin: origin.origin.clone().unwrap_or_else(|| "managed".into()),
+                            },
                         );
+                    }
+                    // A Routine field batch cannot rename its source. Each
+                    // inverse carries bytes from its actual serialization,
+                    // not a readback that could misidentify a replacement.
+                    // Later writes to the same inverse replace earlier proof.
+                    let current_absolute = scope.join(current).canonicalize().ok();
+                    for written in inverse_writes {
+                        let target_space = Path::new(&written.space);
+                        let Ok(target) =
+                            crate::page::resolve_page_target(target_space, &written.path)
+                        else {
+                            continue;
+                        };
+                        if current_absolute.as_ref() == Some(&target.absolute)
+                            || !outcome.changed_paths.iter().any(|path| {
+                                path.canonicalize().ok().as_ref() == Some(&target.absolute)
+                            })
+                        {
+                            continue;
+                        }
+                        if let Some(version) = crate::page::source::published_source_version(
+                            target_space,
+                            &target.path,
+                            written.bytes.as_bytes(),
+                        ) {
+                            nonces.register_with_origin(
+                                target_space,
+                                &target.path,
+                                &version,
+                                WriteOriginMetadata {
+                                    nonce: ulid::Ulid::new().to_string().to_lowercase(),
+                                    routine_run_id: origin.routine_run_id.clone(),
+                                    origin: origin
+                                        .origin
+                                        .clone()
+                                        .unwrap_or_else(|| "managed".into()),
+                                },
+                            );
+                        }
                     }
                     Ok(outcome)
                 })
@@ -154,7 +222,7 @@ where
             .map(|source| source.path.clone())
             .collect();
     }
-    let projection = publish(
+    let projection = publish_with_origin(
         runtime,
         &backlink_index,
         &space,
@@ -162,8 +230,15 @@ where
         &outcome.changed_paths,
         &path,
         current,
+        origin.clone(),
     )
     .await;
+    // Git's source write guard was released before derived publication.
+    // A Routine retains only the watcher publication guard through direct
+    // observation of the entire changed set. The exact per-path origin
+    // also survives a bounded watcher echo if a direct projection fails.
+    // The ordinary write path released the guard in the source phase.
+    drop(publication);
     if let Err(error) = projection {
         outcome.result.warnings.push(PageWarning {
             kind: "projection_update_failed".into(),
@@ -333,6 +408,29 @@ pub(super) async fn publish<E: GitDateExecutor>(
     original: &str,
     current: &str,
 ) -> Result<(), PageError> {
+    publish_with_origin(
+        runtime,
+        backlinks,
+        space,
+        project,
+        paths,
+        original,
+        current,
+        CollectionEventOrigin::managed(),
+    )
+    .await
+}
+
+async fn publish_with_origin<E: GitDateExecutor>(
+    runtime: PageRuntime<'_, E>,
+    backlinks: &BacklinkIndex,
+    space: &str,
+    project: Option<&str>,
+    paths: &[PathBuf],
+    original: &str,
+    current: &str,
+    origin: CollectionEventOrigin,
+) -> Result<(), PageError> {
     checkpoint("projection")?;
     let (state, updates) = (runtime.index, runtime.updates);
     let mut errors = Vec::new();
@@ -350,8 +448,15 @@ pub(super) async fn publish<E: GitDateExecutor>(
         }
         if let Some(project) = project {
             let project = Path::new(project);
-            if let Err(error) =
-                update::publish_managed_path(state, updates, runtime.git_dates, project, path).await
+            if let Err(error) = update::publish_path_with_origin(
+                state,
+                updates,
+                runtime.git_dates,
+                project,
+                path,
+                origin.clone(),
+            )
+            .await
             {
                 errors.push(error.to_string());
             }
