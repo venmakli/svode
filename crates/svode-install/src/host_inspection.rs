@@ -17,7 +17,7 @@ pub enum RuntimeKind {
 pub struct RuntimeRecord {
     pub kind: RuntimeKind,
     pub version: String,
-    /// Directory of the desktop app binaries that a desktop runtime links to.
+    /// Origin directory of the Desktop app binaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binaries: Option<PathBuf>,
     /// Older installations predate the stdio bridge.

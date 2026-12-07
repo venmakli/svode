@@ -1320,3 +1320,471 @@ fn broken_canonical_server_is_not_hidden_by_a_working_legacy_file() {
     assert!(install_standalone(&layout, &archive, "1.1.0").is_err());
     assert_eq!(layout.active().unwrap().dir, active.dir);
 }
+
+fn prepare_image(
+    layout: &Layout,
+    binaries: &Path,
+    payload: &Path,
+) -> Result<Ownership, svode_install::InstallError> {
+    svode_install::prepare_immutable_desktop_ownership(
+        layout,
+        &DesktopRuntime {
+            binaries,
+            payload,
+            version: "1.0.0",
+        },
+    )
+}
+
+fn assert_image(runtime: &svode_install::Runtime, files: &[Vec<u8>], payload: &str) {
+    for (name, bytes) in svode_install::RUNTIME_BINARIES.into_iter().zip(files) {
+        let path = runtime.binary(name);
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{name}");
+    }
+    let alias = runtime.binary(svode_install::LEGACY_SERVER_BINARY);
+    assert_eq!(fs::read_link(&alias).unwrap(), Path::new(SERVER_BINARY));
+    assert_eq!(
+        alias.canonicalize().unwrap(),
+        runtime.server_binary().canonicalize().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(
+            runtime
+                .dir
+                .join(svode_install::PAYLOAD)
+                .join("skills/svode/SKILL.md")
+        )
+        .unwrap(),
+        payload
+    );
+}
+
+fn companion_bytes(bin: &Path) -> Vec<Vec<u8>> {
+    svode_install::RUNTIME_BINARIES
+        .into_iter()
+        .map(|name| fs::read(bin.join(name)).unwrap())
+        .collect()
+}
+
+fn replace_package_at_same_path(bin: &Path, new_bin: &Path) {
+    let app = bin.parent().unwrap().parent().unwrap();
+    let next = new_bin.parent().unwrap().parent().unwrap();
+    let retired = app.with_file_name("obsolete-fixture.app");
+    fs::rename(app, &retired).unwrap();
+    fs::rename(next, app).unwrap();
+    fs::remove_dir_all(retired).unwrap();
+}
+
+#[test]
+fn immutable_desktop_same_path_same_version_replacement_retains_exact_leased_image() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    let files_a = companion_bytes(&bin);
+    assert!(matches!(
+        prepare_image(&layout, &bin, &payload).unwrap(),
+        Ownership::Taken { previous: None }
+    ));
+    let a = layout.active().unwrap();
+    assert_eq!(
+        prepare_image(&layout, &bin, &payload).unwrap(),
+        Ownership::Unchanged
+    );
+    assert_eq!(runtime_dirs(&layout), 1);
+    assert_eq!(a.record.binaries.as_deref(), Some(bin.as_path()));
+    assert_image(&a, &files_a, "A");
+    // Old/public readers still understand the record, independently of the
+    // content identity the new preparation stores alongside those fields.
+    let raw = fs::read(a.dir.join("runtime.json")).unwrap();
+    let old_reader: svode_install::RuntimeRecord = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(old_reader, a.record);
+    let raw: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(raw["imageSha256"].as_str().unwrap().len(), 64);
+    assert_eq!(machine.inspect_host(), machine.inspect_portable());
+
+    let executable = a.server_binary().canonicalize().unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("leased immutable image")
+    };
+    let (b_bin, _) = machine.desktop("B");
+    let files_b = companion_bytes(&b_bin);
+    replace_package_at_same_path(&bin, &b_bin);
+    assert_eq!(machine.svode(), "svode A --version\n");
+    assert_eq!(
+        prepare_image(&layout, &bin, &payload).unwrap(),
+        Ownership::Pending {
+            active: a.record.clone()
+        }
+    );
+    let pending = layout.install_status().unwrap().pending.unwrap();
+    assert_eq!(pending.candidate.version, a.record.version);
+    assert_ne!(pending.id, a.dir.file_name().unwrap().to_str().unwrap());
+    assert_image(&layout.active().unwrap(), &files_a, "A");
+    assert!(!layout.apply_idle_update().unwrap());
+    assert!(
+        layout
+            .reserve_restart(|_| panic!("work retained"), || true)
+            .unwrap()
+            .is_none()
+    );
+
+    // A subsequent package replacement cannot mutate either copied image.
+    let (c_bin, _) = machine.desktop("C");
+    replace_package_at_same_path(&bin, &c_bin);
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    assert_eq!(id, pending.id);
+    let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
+    drop(transaction);
+    assert_eq!(
+        candidate.canonicalize().unwrap(),
+        layout
+            .active()
+            .unwrap()
+            .server_binary()
+            .canonicalize()
+            .unwrap()
+    );
+    assert_eq!(machine.svode(), "svode B --version\n");
+    assert_image(&layout.active().unwrap(), &files_b, "B");
+    assert_image(&a, &files_a, "A");
+    layout.finish_restart(&id).unwrap();
+    drop(handoff);
+    assert!(!a.dir.exists());
+}
+
+#[test]
+fn immutable_desktop_restores_exact_old_image_after_failed_and_interrupted_restart() {
+    for interrupted in [false, true] {
+        let machine = Machine::new();
+        let layout = machine.layout();
+        let (bin, payload) = machine.desktop("A");
+        // A distinct launcher byte image, not a change to selection policy.
+        let launcher_a = b"#!/bin/sh\nexec \"$HOME/.svode/current/bin/svode\" \"$@\"\n# A\n";
+        let launcher_b = b"#!/bin/sh\nexec \"$HOME/.svode/current/bin/svode\" \"$@\"\n# B\n";
+        svode_testkit::write_executable(bin.join("svode-launcher"), launcher_a).unwrap();
+        let files_a = companion_bytes(&bin);
+        prepare_image(&layout, &bin, &payload).unwrap();
+        let a = layout.active().unwrap();
+        let executable = a.server_binary().canonicalize().unwrap();
+        let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap()
+        else {
+            panic!("leased immutable image")
+        };
+        let (b_bin, _) = machine.desktop("B");
+        svode_testkit::write_executable(b_bin.join("svode-launcher"), launcher_b).unwrap();
+        replace_package_at_same_path(&bin, &b_bin);
+        prepare_image(&layout, &bin, &payload).unwrap();
+        let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+        let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
+        drop(transaction);
+        assert_eq!(fs::read(layout.launcher("svode")).unwrap(), launcher_b);
+        drop(handoff);
+        if interrupted {
+            assert!(
+                layout
+                    .install_status()
+                    .unwrap()
+                    .pending
+                    .unwrap()
+                    .error
+                    .is_some()
+            );
+        } else {
+            assert_eq!(
+                layout
+                    .cancel_restart(&id, "fixture startup failed")
+                    .unwrap()
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                executable
+            );
+        }
+        assert_eq!(layout.active().unwrap().dir, a.dir);
+        assert_image(&layout.active().unwrap(), &files_a, "A");
+        for name in svode_install::LAUNCHERS {
+            assert_eq!(fs::read(layout.launcher(name)).unwrap(), launcher_a);
+        }
+        assert_eq!(machine.svode(), "svode A --version\n");
+    }
+}
+
+#[test]
+fn immutable_desktop_compares_every_companion_payload_and_origin() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let mut previous = layout.active().unwrap().dir;
+    for name in [
+        "svode",
+        "svode-mcp",
+        "svode-lfs",
+        "svode-launcher",
+        SERVER_BINARY,
+    ] {
+        // Preserve executable behavior but change the exact bytes of one
+        // companion. The launcher is replaced by a distinct valid fixture.
+        let path = bin.join(name);
+        let bytes = if name == "svode-launcher" {
+            b"#!/bin/sh\nexit 0\n".to_vec()
+        } else {
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.extend_from_slice(b"# content changed\n");
+            bytes
+        };
+        svode_testkit::write_executable(path, bytes).unwrap();
+        assert!(
+            matches!(
+                prepare_image(&layout, &bin, &payload).unwrap(),
+                Ownership::Taken { .. }
+            ),
+            "{name}"
+        );
+        let active = layout.active().unwrap().dir;
+        assert_ne!(active, previous);
+        previous = active;
+        assert_eq!(
+            prepare_image(&layout, &bin, &payload).unwrap(),
+            Ownership::Unchanged
+        );
+    }
+    let file = payload.join("skills/svode/additional.md");
+    fs::write(&file, "new payload bytes").unwrap();
+    assert!(matches!(
+        prepare_image(&layout, &bin, &payload).unwrap(),
+        Ownership::Taken { .. }
+    ));
+    let after_add = layout.active().unwrap().dir;
+    fs::remove_file(file).unwrap();
+    assert!(matches!(
+        prepare_image(&layout, &bin, &payload).unwrap(),
+        Ownership::Taken { .. }
+    ));
+    assert_ne!(layout.active().unwrap().dir, after_add);
+
+    // Identical package bytes from a different installed origin are not
+    // evidence that the same installed app was started.
+    let (other_bin, other_payload) = machine.desktop("other");
+    for name in svode_install::RUNTIME_BINARIES {
+        fs::copy(bin.join(name), other_bin.join(name)).unwrap();
+    }
+    for path in [".claude-plugin/plugin.json", "skills/svode/SKILL.md"] {
+        fs::copy(payload.join(path), other_payload.join(path)).unwrap();
+    }
+    assert!(matches!(
+        prepare_image(&layout, &other_bin, &other_payload).unwrap(),
+        Ownership::Taken { .. }
+    ));
+    assert_eq!(
+        layout.active().unwrap().record.binaries.as_deref(),
+        Some(other_bin.as_path())
+    );
+}
+
+#[test]
+fn immutable_desktop_rejects_partial_or_linked_package_and_unknown_legacy_previous() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    let companion = bin.join("svode-mcp");
+    fs::remove_file(&companion).unwrap();
+    assert!(prepare_image(&layout, &bin, &payload).is_err());
+    assert!(layout.active().is_none());
+    symlink(bin.join("svode"), &companion).unwrap();
+    assert!(prepare_image(&layout, &bin, &payload).is_err());
+    assert!(layout.active().is_none());
+    fs::remove_file(&companion).unwrap();
+    fs::copy(bin.join("svode"), &companion).unwrap();
+    let link = payload.join("skills/svode/linked.md");
+    symlink(payload.join("skills/svode/SKILL.md"), &link).unwrap();
+    assert!(prepare_image(&layout, &bin, &payload).is_err());
+    assert!(layout.active().is_none());
+    fs::remove_file(link).unwrap();
+    // The legacy production caller retains its existing linked image;
+    // the prepared path must never advertise it as a pinned predecessor.
+    take_desktop(&machine, &bin, &payload);
+    let legacy = layout.active().unwrap();
+    assert!(legacy.server_binary().is_symlink());
+    assert_eq!(
+        prepare_image(&layout, &bin, &payload).unwrap_err().code,
+        "INSTALL_LEGACY_DESKTOP"
+    );
+    assert_eq!(layout.active().unwrap().dir, legacy.dir);
+    assert!(layout.install_status().unwrap().pending.is_none());
+    assert_eq!(take_desktop(&machine, &bin, &payload), Ownership::Unchanged);
+}
+
+#[test]
+fn immutable_desktop_never_retires_for_changed_staged_image_or_publishes_changed_reserved_image() {
+    for after_reservation in [false, true] {
+        let machine = Machine::new();
+        let layout = machine.layout();
+        let (bin, payload) = machine.desktop("A");
+        prepare_image(&layout, &bin, &payload).unwrap();
+        let a = layout.active().unwrap();
+        let ServingBundle::Installed(lease) = layout
+            .serving_bundle(&a.server_binary().canonicalize().unwrap(), None)
+            .unwrap()
+        else {
+            panic!("leased immutable image")
+        };
+        let (b_bin, _) = machine.desktop("B");
+        replace_package_at_same_path(&bin, &b_bin);
+        prepare_image(&layout, &bin, &payload).unwrap();
+        let pending = layout.install_status().unwrap().pending.unwrap();
+        let candidate = layout.root().join("runtimes").join(&pending.id);
+        if after_reservation {
+            // The payload is still structurally present but its verified
+            // bytes changed after the admission fence was reserved.
+            let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+            fs::write(
+                candidate
+                    .join(svode_install::PAYLOAD)
+                    .join("skills/svode/SKILL.md"),
+                "changed",
+            )
+            .unwrap();
+            assert!(
+                matches!(layout.publish_restart(&id, lease), Err(error) if error.code == "INSTALL_IMAGE_CHANGED")
+            );
+        } else {
+            // Even a link to the exact originally observed executable
+            // cannot substitute for the owned immutable copy.
+            let server = candidate.join("bin").join(SERVER_BINARY);
+            fs::remove_file(&server).unwrap();
+            symlink(bin.join(SERVER_BINARY), server).unwrap();
+            assert!(
+                layout
+                    .reserve_restart(|_| panic!("cannot retire for linked image"), || false)
+                    .is_err()
+            );
+            drop(lease);
+        }
+        assert_eq!(layout.active().unwrap().dir, a.dir);
+        assert!(
+            layout
+                .install_status()
+                .unwrap()
+                .pending
+                .unwrap()
+                .error
+                .is_some()
+        );
+        assert_eq!(machine.svode(), "svode A --version\n");
+    }
+}
+
+#[test]
+fn immutable_desktop_rejects_substituted_active_executable_and_cannot_prove_corrupt_rollback() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let a = layout.active().unwrap();
+    let ServingBundle::Installed(lease) = layout
+        .serving_bundle(&a.server_binary().canonicalize().unwrap(), None)
+        .unwrap()
+    else {
+        panic!("leased immutable image")
+    };
+    let (b_bin, _) = machine.desktop("B");
+    replace_package_at_same_path(&bin, &b_bin);
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let (transaction, handoff, candidate) = layout.publish_restart(&id, lease).unwrap();
+    drop(transaction);
+
+    let b = layout.active().unwrap();
+    fs::remove_file(b.binary("svode")).unwrap();
+    symlink(bin.join("svode"), b.binary("svode")).unwrap();
+    assert!(svode_install::resolve_launch(&layout, "svode").is_err());
+    // A fresh serving process cannot admit work from a changed publication.
+    drop(handoff);
+    assert!(
+        layout
+            .serving_bundle(&candidate.canonicalize().unwrap(), Some(&id))
+            .is_err()
+    );
+    fs::write(
+        a.dir
+            .join(svode_install::PAYLOAD)
+            .join("skills/svode/SKILL.md"),
+        "not A",
+    )
+    .unwrap();
+    assert!(layout.cancel_restart(&id, "candidate failed").is_err());
+    assert_eq!(layout.active().unwrap().dir, b.dir);
+}
+
+#[test]
+fn immutable_desktop_can_stage_over_a_copied_standalone_without_needing_legacy_migration() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let archive = machine.archive("A");
+    install_standalone(&layout, &archive, "1.0.0").unwrap();
+    let a = layout.active().unwrap();
+    let files_a = companion_bytes(&a.dir.join("bin"));
+    let executable = a.server_binary().canonicalize().unwrap();
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("leased copied standalone")
+    };
+    let (bin, payload) = machine.desktop("B");
+    assert!(matches!(
+        prepare_image(&layout, &bin, &payload).unwrap(),
+        Ownership::Pending { .. }
+    ));
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
+    drop(transaction);
+    assert_eq!(layout.active().unwrap().record.kind, RuntimeKind::Desktop);
+    assert_eq!(layout.standalone().unwrap().dir, a.dir);
+    drop(handoff);
+    assert_eq!(
+        layout
+            .cancel_restart(&id, "fixture startup failed")
+            .unwrap()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        executable
+    );
+    assert_eq!(layout.active().unwrap().dir, a.dir);
+    assert_eq!(layout.standalone().unwrap().dir, a.dir);
+    assert_image(&layout.active().unwrap(), &files_a, "A");
+}
+
+#[test]
+fn immutable_desktop_repreparation_recovers_abandoned_damaged_candidate_before_staging() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let (bin, payload) = machine.desktop("A");
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let a = layout.active().unwrap();
+    let ServingBundle::Installed(lease) = layout
+        .serving_bundle(&a.server_binary().canonicalize().unwrap(), None)
+        .unwrap()
+    else {
+        panic!("leased immutable image")
+    };
+    let (b_bin, _) = machine.desktop("B");
+    replace_package_at_same_path(&bin, &b_bin);
+    prepare_image(&layout, &bin, &payload).unwrap();
+    let id = layout.reserve_restart(|_| true, || false).unwrap().unwrap();
+    let (transaction, handoff, _) = layout.publish_restart(&id, lease).unwrap();
+    drop(transaction);
+    drop(handoff);
+    let abandoned = layout.active().unwrap();
+    fs::remove_file(abandoned.binary("svode")).unwrap();
+    // A new preparation recovers the verified predecessor even though the
+    // previously published startup candidate has incomplete contents.
+    let (c_bin, _) = machine.desktop("C");
+    replace_package_at_same_path(&bin, &c_bin);
+    assert!(matches!(
+        prepare_image(&layout, &bin, &payload).unwrap(),
+        Ownership::Taken { previous: Some(previous) } if previous == a.record
+    ));
+    assert_eq!(machine.svode(), "svode C --version\n");
+    assert!(layout.install_status().unwrap().pending.is_none());
+}

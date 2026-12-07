@@ -101,6 +101,7 @@ impl Layout {
         let Some(active) = self.active() else {
             return Ok(ServingBundle::External);
         };
+        active.verify_image()?;
         let active_binary = active.server_binary();
         let packaged = fs::canonicalize(self.root())
             .is_ok_and(|root| executable.starts_with(root.join("runtimes")));
@@ -354,6 +355,7 @@ impl Layout {
         {
             return Err(update_changed());
         }
+        self.pending_runtime(id)?.verify_image()?;
         let previous = pending
             .previous
             .as_deref()
@@ -393,6 +395,9 @@ impl Layout {
         } else {
             self.require_previous(&pending)?;
         }
+        if let Some(previous) = &previous {
+            previous.verify_image()?;
+        }
         pending.phase = Phase::Failed;
         pending.confirmation = None;
         pending.error = Some(reason.to_owned());
@@ -405,23 +410,52 @@ impl Layout {
         let candidate = self.pending_runtime(&pending.candidate)?;
         validate_runtime(&candidate)?;
         check_executable(&candidate.server_binary())?;
-        self.install_launchers(&candidate.binary(LAUNCHER_BINARY), Launchers::Owner)?;
+        let launchers =
+            self.install_launchers(&candidate.binary(LAUNCHER_BINARY), Launchers::Owner);
+        if let Err(error) = launchers {
+            if candidate.image_sha256.is_some() {
+                self.restore_image_launchers(pending)?;
+            }
+            return Err(error);
+        }
         if candidate.record.kind == RuntimeKind::Standalone {
             self.set_standalone(&candidate)?;
         }
         if let Err(error) = self.activate(&candidate) {
             self.restore_standalone(pending)?;
+            if candidate.image_sha256.is_some() {
+                self.restore_image_launchers(pending)?;
+            }
             return Err(error);
         }
         Ok(())
     }
 
     fn restore_previous(&self, pending: &Pending) -> Result<(), InstallError> {
+        self.restore_image_launchers(pending)?;
         self.restore_standalone(pending)?;
         match &pending.previous {
             Some(previous) => self.activate(&self.pending_runtime(previous)?),
             None => self.remove_active_link(),
         }
+    }
+
+    fn restore_image_launchers(&self, pending: &Pending) -> Result<(), InstallError> {
+        if let Some(previous) = &pending.previous {
+            let previous = self.pending_runtime(previous)?;
+            // A linked generation cannot prove its former launcher bytes.
+            // Leave legacy rollback behavior to its existing transition.
+            let replacing_with_image = self
+                .pending_runtime(&pending.candidate)
+                .is_ok_and(|candidate| candidate.image_sha256.is_some());
+            if previous.image_sha256.is_some()
+                || (previous.record.kind == RuntimeKind::Standalone && replacing_with_image)
+            {
+                validate_runtime(&previous)?;
+                self.install_launchers(&previous.binary(LAUNCHER_BINARY), Launchers::Owner)?;
+            }
+        }
+        Ok(())
     }
 
     fn restore_standalone(&self, pending: &Pending) -> Result<(), InstallError> {
@@ -432,13 +466,13 @@ impl Layout {
     }
 
     fn require_previous(&self, pending: &Pending) -> Result<(), InstallError> {
-        if self
-            .active()
-            .as_ref()
-            .and_then(|active| runtime_id(active).ok())
-            != pending.previous.as_deref()
+        let active = self.active();
+        if active.as_ref().and_then(|active| runtime_id(active).ok()) != pending.previous.as_deref()
         {
             return Err(update_changed());
+        }
+        if let Some(active) = active {
+            active.verify_image()?;
         }
         Ok(())
     }

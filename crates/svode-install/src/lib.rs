@@ -18,10 +18,10 @@
 //!     plugins/svode/              the plugin payload of that version
 //! ```
 //!
-//! A desktop runtime links its binaries into the app bundle, a standalone
-//! runtime holds them. The payload is always a copy, so after the desktop
-//! app is removed the plugin and skill of a client stay loaded and the
-//! launchers can tell the agent what happened. `~/.svode/config.json` is
+//! The ordinary (legacy) Desktop takeover links binaries into its app bundle.
+//! Standalone and opt-in immutable Desktop generations hold their own copies.
+//! The payload is always a copy; after a linked Desktop app is removed the
+//! skill stays loaded and the launchers can tell the agent what happened. `~/.svode/config.json` is
 //! never created: it would make the home directory a Svode project.
 
 pub mod archive;
@@ -29,6 +29,8 @@ pub mod archive;
 pub mod diagnostic;
 mod error;
 pub mod host_inspection;
+#[cfg(unix)]
+mod image;
 #[cfg(unix)]
 mod layout;
 #[cfg(unix)]
@@ -48,8 +50,9 @@ pub use layout::{Layout, Runtime};
 #[cfg(unix)]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,
-    install_delivered, install_delivered_with_consent, install_standalone, resolve_launch,
-    take_desktop_ownership, uninstall_standalone,
+    install_delivered, install_delivered_with_consent, install_standalone,
+    prepare_immutable_desktop_ownership, resolve_launch, take_desktop_ownership,
+    uninstall_standalone,
 };
 #[cfg(unix)]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};

@@ -7,6 +7,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::InstallError;
 use crate::{LAUNCHERS, LEGACY_SERVER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord, SERVER_BINARY};
 
@@ -21,6 +23,21 @@ const STAGING: &str = ".staging-";
 pub struct Runtime {
     pub dir: PathBuf,
     pub record: RuntimeRecord,
+    pub(crate) image_sha256: Option<String>,
+}
+
+/// The public inspection record remains unchanged. Older readers ignore the
+/// extra content identity; legacy link-only and standalone records lack it.
+#[derive(Serialize, Deserialize)]
+struct StoredRuntime {
+    #[serde(flatten)]
+    record: RuntimeRecord,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "imageSha256"
+    )]
+    image_sha256: Option<String>,
 }
 
 impl Runtime {
@@ -28,8 +45,8 @@ impl Runtime {
         self.dir.join("bin").join(name)
     }
 
-    /// Whether `name` of this runtime can be started: false for a desktop
-    /// runtime whose app was removed or moved.
+    /// Whether `name` of this runtime can be started. A linked Desktop
+    /// generation loses its executables if its app is removed or moved.
     pub fn runs(&self, name: &str) -> bool {
         is_executable(&self.binary(name))
     }
@@ -47,6 +64,23 @@ impl Runtime {
         self.runs(SERVER_BINARY)
             && fs::read_link(self.binary(LEGACY_SERVER_BINARY))
                 .is_ok_and(|target| target == Path::new(SERVER_BINARY))
+    }
+
+    pub(crate) fn verify_image(&self) -> Result<(), InstallError> {
+        if let Some(expected) = &self.image_sha256
+            && (!self.has_canonical_server()
+                || crate::image::digest(&self.dir.join("bin"), &self.dir.join(PAYLOAD))?
+                    != *expected)
+        {
+            return Err(InstallError::new(
+                "INSTALL_IMAGE_CHANGED",
+                format!(
+                    "The prepared runtime image is incomplete or changed: {}",
+                    self.dir.display()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn has_payload(&self) -> bool {
@@ -133,10 +167,14 @@ impl Layout {
     pub(crate) fn read_runtime_record(&self, dir: PathBuf) -> Result<Runtime, InstallError> {
         let path = dir.join(RECORD);
         let bytes = fs::read(&path).map_err(|error| InstallError::io(&path, error))?;
-        let record = serde_json::from_slice(&bytes).map_err(|error| {
+        let stored: StoredRuntime = serde_json::from_slice(&bytes).map_err(|error| {
             InstallError::new("INVALID_RUNTIME", format!("{}: {error}", path.display()))
         })?;
-        Ok(Runtime { dir, record })
+        Ok(Runtime {
+            dir,
+            record: stored.record,
+            image_sha256: stored.image_sha256,
+        })
     }
 
     pub(crate) fn runtime_dir(&self, id: &str) -> PathBuf {
@@ -165,6 +203,7 @@ impl Layout {
     pub(crate) fn create_runtime(
         &self,
         record: &RuntimeRecord,
+        image_sha256: Option<&str>,
         fill: impl FnOnce(&Path) -> Result<(), InstallError>,
     ) -> Result<Runtime, InstallError> {
         if !record
@@ -187,8 +226,11 @@ impl Layout {
         let built = (|| {
             create_dir(&staging.join("bin"))?;
             fill(&staging)?;
-            let json = serde_json::to_vec_pretty(record)
-                .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))?;
+            let json = serde_json::to_vec_pretty(&StoredRuntime {
+                record: record.clone(),
+                image_sha256: image_sha256.map(str::to_owned),
+            })
+            .map_err(|error| InstallError::new("INSTALL_IO_ERROR", error.to_string()))?;
             write(&staging.join(RECORD), &json)
         })();
         if let Err(error) = built {
@@ -200,6 +242,7 @@ impl Layout {
         Ok(Runtime {
             dir,
             record: record.clone(),
+            image_sha256: image_sha256.map(str::to_owned),
         })
     }
 
@@ -311,8 +354,8 @@ impl Layout {
     }
 }
 
-/// Copies a runtime source into `dir`: binaries as links for a desktop
-/// runtime, as files for a standalone one, and the payload always as files.
+/// Fills a generation in `dir`: linked binaries for the legacy Desktop
+/// caller or files for a copied generation, and a copy of the payload.
 pub(crate) fn fill_runtime(
     dir: &Path,
     binaries: &Path,
@@ -345,7 +388,8 @@ pub(crate) fn check_installed(runtime: &Runtime) -> Result<(), InstallError> {
         &runtime.dir.join("bin"),
         &runtime.dir.join(PAYLOAD),
         runtime.server_binary(),
-    )
+    )?;
+    runtime.verify_image()
 }
 
 fn check_bundle(binaries: &Path, payload: &Path, server: PathBuf) -> Result<(), InstallError> {
@@ -388,6 +432,11 @@ fn select_server(binaries: &Path) -> PathBuf {
     } else {
         canonical
     }
+}
+
+pub(crate) fn is_owned_executable(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {

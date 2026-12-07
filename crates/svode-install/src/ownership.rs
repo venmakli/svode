@@ -34,29 +34,74 @@ pub fn take_desktop_ownership(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
 ) -> Result<Ownership, InstallError> {
+    desktop_ownership(layout, desktop, false)
+}
+
+/// Prepare a copied, content-verified generation using the same installation
+/// transaction. Opt-in for an isolated target layout only: this does not
+/// establish that an installed legacy Desktop writer has stopped. Leave the
+/// ordinary startup caller on `take_desktop_ownership` until native migration
+/// and installed selection have been proved.
+pub fn prepare_immutable_desktop_ownership(
+    layout: &Layout,
+    desktop: &DesktopRuntime<'_>,
+) -> Result<Ownership, InstallError> {
+    desktop_ownership(layout, desktop, true)
+}
+
+fn desktop_ownership(
+    layout: &Layout,
+    desktop: &DesktopRuntime<'_>,
+    immutable: bool,
+) -> Result<Ownership, InstallError> {
     layout.check_not_project()?;
     layout::check_source(desktop.binaries, desktop.payload)?;
     let _transaction = layout.installation_lock()?;
+    let image = if immutable {
+        prepared_previous(layout)?;
+        Some(crate::image::digest(desktop.binaries, desktop.payload)?)
+    } else {
+        None
+    };
     layout.prepare_update()?;
-    let launcher = desktop.binaries.join(LAUNCHER_BINARY);
+    let previous = if immutable {
+        // An abandoned candidate may itself be damaged. Let the existing
+        // restart recovery restore the prior image before verifying it.
+        let previous = prepared_previous(layout)?;
+        if let Some(active) = &previous {
+            active.verify_image()?;
+        }
+        previous
+    } else {
+        layout.active()
+    };
     let record = RuntimeRecord {
         kind: RuntimeKind::Desktop,
         version: desktop.version.to_string(),
         binaries: Some(desktop.binaries.to_path_buf()),
         ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
     };
-    let previous = layout.active();
     if let Some(active) = &previous
         && active.record == record
         && active.has_payload()
         && active.has_canonical_server()
+        && (!immutable || (active.image_sha256 == image && !layout.has_desktop_update()?))
     {
+        let launcher = if immutable {
+            active.binary(LAUNCHER_BINARY)
+        } else {
+            desktop.binaries.join(LAUNCHER_BINARY)
+        };
         layout.install_launchers(&launcher, Launchers::Missing)?;
         return Ok(Ownership::Unchanged);
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
-    let runtime = layout.create_runtime(&record, |dir| {
-        layout::fill_runtime(dir, desktop.binaries, desktop.payload, true)
+    let runtime = layout.create_runtime(&record, image.as_deref(), |dir| {
+        if let Some(expected) = &image {
+            crate::image::fill(dir, desktop.binaries, desktop.payload, expected)
+        } else {
+            layout::fill_runtime(dir, desktop.binaries, desktop.payload, true)
+        }
     })?;
     if layout.stage_update(&runtime)? {
         Ok(Ownership::Taken {
@@ -66,6 +111,23 @@ pub fn take_desktop_ownership(
         Ok(Ownership::Pending {
             active: previous.ok_or_else(missing_active)?.record,
         })
+    }
+}
+
+fn prepared_previous(layout: &Layout) -> Result<Option<Runtime>, InstallError> {
+    if let Some(active) = layout.active() {
+        if active.record.kind == RuntimeKind::Desktop && active.image_sha256.is_none() {
+            return Err(InstallError::new(
+                "INSTALL_LEGACY_DESKTOP",
+                "The active Desktop generation has no verified immutable image. A supported installed transition is required.",
+            ));
+        }
+        Ok(Some(active))
+    } else {
+        match std::fs::symlink_metadata(layout.root().join(layout::CURRENT)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(missing_active()),
+        }
     }
 }
 
@@ -153,7 +215,7 @@ fn install_archive(
         ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
     };
     let create = || {
-        layout.create_runtime(&record, |dir| {
+        layout.create_runtime(&record, None, |dir| {
             layout::fill_runtime(dir, &binaries, &payload, false)
         })
     };
@@ -269,8 +331,22 @@ impl Unavailable {
 /// The binary a launcher runs for `name`. When the active desktop app is
 /// gone, the installed standalone runtime becomes active on the way.
 pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailable> {
+    let can_launch = |runtime: &Runtime| -> Result<bool, Unavailable> {
+        if runtime.image_sha256.is_some() && !layout::is_owned_executable(&runtime.binary(name)) {
+            // Full image identity is verified at staging, publication and
+            // serving admission. Keep short CLI/MCP starts out of that
+            // expensive transaction, but never follow a substituted link.
+            return Err(Unavailable::from_error(&InstallError::new(
+                "INSTALL_IMAGE_CHANGED",
+                "The prepared runtime executable is incomplete or changed",
+            )));
+        }
+        Ok(runtime.runs(name))
+    };
     let active = layout.active();
-    if active.as_ref().is_some_and(|runtime| runtime.runs(name)) {
+    if let Some(runtime) = &active
+        && can_launch(runtime)?
+    {
         return Ok(layout.active_binary(name));
     }
     if layout
@@ -280,7 +356,9 @@ pub fn resolve_launch(layout: &Layout, name: &str) -> Result<PathBuf, Unavailabl
         let _transaction = layout
             .installation_lock()
             .map_err(|error| Unavailable::from_error(&error))?;
-        if layout.active().is_some_and(|runtime| runtime.runs(name)) {
+        if let Some(runtime) = layout.active()
+            && can_launch(&runtime)?
+        {
             return Ok(layout.active_binary(name));
         }
         let _idle = layout
