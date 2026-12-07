@@ -198,14 +198,48 @@ impl Drop for DraftAttempt {
     }
 }
 
-/// In-process first-turn observer, invoked by the actual prompt owner
-/// once it admits the selected writer's first turn and before dispatch.
-/// Not a transport credential; the callback must not re-enter the runtime.
-pub type FirstPromptObserver = Arc<dyn Fn(SessionTurnWitness) + Send + Sync>;
+/// In-process hook of the selected first-prompt owner, never a transport
+/// credential. The verification runs outside writer/RPC locks. Currentness
+/// and acceptance run inside the actual prompt boundary: only synchronous
+/// in-process owner checks and the existing atomic draft selection commit
+/// are permitted there. The hook must not re-enter the agent runtime.
+pub trait FirstPromptObserver: Send + Sync {
+    fn verify_selected(&self, _session: &SessionKey, _cwd: &Path) -> Result<(), AgentRuntimeError> {
+        Ok(())
+    }
+
+    fn current(&self) -> bool {
+        true
+    }
+
+    /// The callback must consume the exact selection only when its own
+    /// checks agree, and commit its remaining in-process state without a
+    /// fallible step after consumption. Returning Ok without consuming
+    /// is refused by the runtime.
+    fn accept(
+        &self,
+        witness: SessionTurnWitness,
+        consume: &mut dyn FnMut() -> bool,
+    ) -> Result<(), AgentRuntimeError>;
+}
+
+impl<F: Fn(SessionTurnWitness) + Send + Sync> FirstPromptObserver for F {
+    fn accept(
+        &self,
+        witness: SessionTurnWitness,
+        consume: &mut dyn FnMut() -> bool,
+    ) -> Result<(), AgentRuntimeError> {
+        if !consume() {
+            return Err(selection_refused());
+        }
+        self(witness);
+        Ok(())
+    }
+}
 
 struct PreparedFirstPrompt {
     selected: Arc<FirstPromptSelection>,
-    accepted: FirstPromptObserver,
+    accepted: Arc<dyn FirstPromptObserver>,
 }
 
 /// What creating a session from a draft did.
@@ -624,7 +658,7 @@ impl AgentSessionHost {
         origin: Option<PendingSessionOrigin>,
         turn_hold: Option<TurnHold>,
         admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
-        accepted: FirstPromptObserver,
+        accepted: Arc<dyn FirstPromptObserver>,
     ) -> Result<SessionStart, AgentRuntimeError> {
         Box::pin(self.start_session_inner(
             client,
@@ -654,7 +688,7 @@ impl AgentSessionHost {
         origin: Option<PendingSessionOrigin>,
         turn_hold: Option<TurnHold>,
         admission: Option<Arc<dyn crate::prompt::PromptAdmission>>,
-        accepted: Option<FirstPromptObserver>,
+        accepted: Option<Arc<dyn FirstPromptObserver>>,
     ) -> Result<SessionStart, AgentRuntimeError> {
         crate::prompt::check(prompt)?;
         let origin = origin.map(Arc::new);
@@ -857,13 +891,21 @@ impl AgentSessionHost {
                 turn_hold,
                 version_work,
                 admission,
-                || attempt.as_ref().is_none_or(|draft| draft.0.selected()),
+                || {
+                    prepared
+                        .accepted
+                        .verify_selected(prepared.selected.session(), prepared.selected.workdir())
+                },
+                || {
+                    prepared.accepted.current()
+                        && attempt.as_ref().is_none_or(|draft| draft.0.selected())
+                },
                 || {
                     attempt
                         .as_ref()
                         .is_none_or(|draft| draft.0.consume_selected())
                 },
-                |witness| (prepared.accepted)(witness),
+                |witness, consume| prepared.accepted.accept(witness, consume),
             )
         } else {
             let result = runtime.prompt_admitted(

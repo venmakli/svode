@@ -4,18 +4,21 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use svode_agents::activity::{DetailOutcome, MediaOutcome};
+use svode_agents::adapters::LaunchUnavailable;
 use svode_agents::drafts::AgentDeclaration;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::host::session_types::{DraftAgent, OpenIntent, SessionOpening};
-use svode_agents::host::sessions::{AgentClientId, AgentSessionHost, SessionStart};
+use svode_agents::host::sessions::{
+    AgentClientId, AgentSessionHost, FirstPromptObserver, SessionStart,
+};
 use svode_agents::identity::SessionKey;
 use svode_agents::interaction::{AnswerOutcome, InteractionAnswer};
 use svode_agents::prompt::{PromptAdmission, PromptPart};
 use svode_agents::turns::{TurnHold, TurnMark};
-use svode_agents::{AgentCheck, AgentRuntime, SessionTurnWitness, SettingValue};
+use svode_agents::{AgentCheck, AgentRuntime, AgentRuntimeError, SessionTurnWitness, SettingValue};
 use svode_core::agent_adapters::AgentId;
 
 use crate::RuntimeError;
@@ -26,6 +29,7 @@ use crate::local::{LocalOwner, ProjectLease};
 use crate::stream::Stream;
 
 use super::catalog::{AgentSession, AgentSessionsHotStatusResult, AgentSessionsListResult};
+use super::origins::begin_accepted_work_origin;
 use super::{
     AgentRuntimeOperations, AgentSessionCatalog, AgentSessionsOperations, CatalogTerminals,
     StartedSession, begin_session_origin, catalog_session_id, normalize_project_path,
@@ -250,6 +254,182 @@ pub async fn prompt_canonical_managed(
             }
         })?;
     accepted.ok_or(RuntimeError::OperationOutcomeUnknown)
+}
+
+/// Result of the prepared in-process first send. An unavailable launch
+/// preserves the ordinary start reason and carries no managed observation.
+pub enum AcceptedManagedStart {
+    Started(Box<AcceptedCanonicalTurn>),
+    Unavailable { reason: LaunchUnavailable },
+}
+
+struct FirstPromptState {
+    pending: Option<AcceptedHostWorkWitness>,
+    accepted: Option<AcceptedCanonicalTurn>,
+    denied: bool,
+}
+
+/// Lives only for the one first-send attempt (including its existing
+/// blocking origin/custody path). The provider task/observer receives the
+/// same original hold, not a second Work. The result carries weak evidence.
+struct ManagedFirstPrompt {
+    identity: Arc<RuntimeHost>,
+    lifecycle: Lifecycle,
+    owner: LocalOwner,
+    hold: Arc<(ProjectLease, WorkLease)>,
+    state: Mutex<FirstPromptState>,
+}
+
+fn provisional_refused() -> AgentRuntimeError {
+    AgentRuntimeError::SessionOrigin {
+        message: "The accepted provisional host Work is no longer current".into(),
+    }
+}
+
+impl FirstPromptObserver for ManagedFirstPrompt {
+    fn verify_selected(&self, session: &SessionKey, cwd: &Path) -> Result<(), AgentRuntimeError> {
+        let mut state = self.state.lock().unwrap();
+        let valid = state.pending.as_ref().is_some_and(|work| {
+            matches!(work.work(), Work::AgentTurn { agent, session: None, .. }
+                if agent == &session.agent)
+                && work.matches_workdir(cwd)
+                && self
+                    .identity
+                    .validate_accepted_agent_work(&self.lifecycle, &self.owner, &self.hold.0, work)
+                    .is_ok()
+                && work.is_current_provisional_work(&self.lifecycle, &self.hold.0)
+        });
+        if !valid {
+            state.denied = true;
+            return Err(provisional_refused());
+        }
+        Ok(())
+    }
+
+    fn current(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let current = state
+            .pending
+            .as_ref()
+            .is_some_and(|work| work.is_current_provisional_work(&self.lifecycle, &self.hold.0));
+        state.denied |= !current;
+        current
+    }
+
+    fn accept(
+        &self,
+        turn: SessionTurnWitness,
+        consume: &mut dyn FnMut() -> bool,
+    ) -> Result<(), AgentRuntimeError> {
+        let mut state = self.state.lock().unwrap();
+        let mut work = state.pending.take().ok_or_else(provisional_refused)?;
+        match work.promote_provisional(&self.lifecycle, &self.hold.0, &turn, consume) {
+            Ok(true) => {
+                state.accepted = Some(AcceptedCanonicalTurn { work, turn });
+                Ok(())
+            }
+            Ok(false) => Err(AgentRuntimeError::SessionOrigin {
+                message: "The selected draft is no longer current".into(),
+            }),
+            Err(_) => {
+                state.denied = true;
+                Err(provisional_refused())
+            }
+        }
+    }
+}
+
+/// Prepared selected-draft/fresh start of the accepting host's actual
+/// provisional Work. The actual launch takes its agent, directory and
+/// Project from that Work, never from a caller-supplied session key.
+/// The existing selected first-prompt owner rechecks the same physical
+/// source and promotes this Work before publishing or sending the turn.
+/// Not yet connected to any transport or production start route.
+pub async fn start_provisional_managed(
+    host: &impl AgentHost,
+    identity: Arc<RuntimeHost>,
+    lifecycle: &Lifecycle,
+    owner: &LocalOwner,
+    work: WorkLease,
+    claim: ProjectLease,
+    settings: &[SettingValue],
+    prompt: &[PromptPart],
+    draft: Option<u64>,
+    mark: Option<TurnMark>,
+    admission: Option<Arc<dyn PromptAdmission>>,
+) -> Result<AcceptedManagedStart, RuntimeError> {
+    if !std::ptr::eq(host.identity_host(), identity.as_ref()) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    let observed = identity.observe_accepted_agent_work(lifecycle, owner, &work, &claim)?;
+    let Work::AgentTurn {
+        agent,
+        session: None,
+        cwd,
+    } = observed.work()
+    else {
+        return Err(RuntimeError::AddressDenied);
+    };
+    if !observed.is_current_provisional_work(lifecycle, &claim) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    let agent = agent.clone();
+    let cwd = cwd.clone();
+    AgentId::parse(&agent)
+        .map_err(|error| AppError::General(format!("invalid agent id: {error}")))?;
+    // Preserve the ordinary first-send preparation and the same origin
+    // store, binding to the exact accepted Project/Space.
+    host.prepare_turn(&cwd, mark).await?;
+    identity.validate_accepted_agent_work(lifecycle, owner, &claim, &observed)?;
+    let origin = begin_accepted_work_origin(&identity, &observed).await?;
+    identity.validate_accepted_agent_work(lifecycle, owner, &claim, &observed)?;
+    if !observed.is_current_provisional_work(lifecycle, &claim) {
+        return Err(RuntimeError::AddressDenied);
+    }
+
+    let producer = Arc::new(ManagedFirstPrompt {
+        identity,
+        lifecycle: lifecycle.clone(),
+        owner: owner.clone(),
+        hold: Arc::new((claim, work)),
+        state: Mutex::new(FirstPromptState {
+            pending: Some(observed),
+            accepted: None,
+            denied: false,
+        }),
+    });
+    let result = Box::pin(host.sessions().start_session_observed(
+        host.agent_client(),
+        &agent,
+        &cwd,
+        settings,
+        prompt,
+        draft,
+        mark,
+        Some(origin),
+        Some(producer.hold.clone()),
+        admission,
+        producer.clone(),
+    ))
+    .await;
+    let mut state = producer.state.lock().unwrap();
+    match result {
+        Ok(SessionStart::Started { session, turn_id }) => {
+            let accepted = state
+                .accepted
+                .take()
+                .ok_or(RuntimeError::OperationOutcomeUnknown)?;
+            if accepted.session() != &session || accepted.turn_id() != turn_id {
+                return Err(RuntimeError::OperationOutcomeUnknown);
+            }
+            Ok(AcceptedManagedStart::Started(Box::new(accepted)))
+        }
+        Ok(SessionStart::Unavailable { reason }) => {
+            Ok(AcceptedManagedStart::Unavailable { reason })
+        }
+        Err(_) if state.denied => Err(RuntimeError::AddressDenied),
+        Err(error) => Err(AppError::from(error).into()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

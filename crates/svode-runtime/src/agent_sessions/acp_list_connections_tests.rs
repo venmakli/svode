@@ -1869,7 +1869,8 @@ mod canonical_managed {
     use super::*;
     use crate::RuntimeError;
     use crate::agent_sessions::operations_host::{
-        AcceptedCanonicalTurn, AgentHost, prompt_canonical_managed,
+        AcceptedCanonicalTurn, AcceptedManagedStart, AgentHost, prompt_canonical_managed,
+        start_provisional_managed,
     };
     use crate::agent_sessions::{AgentSessionCatalog, CatalogTerminals, catalog::AgentSession};
     use crate::error::AppError;
@@ -1889,8 +1890,9 @@ mod canonical_managed {
     use svode_core::git::version_context::VersionWork;
 
     struct Host {
-        identity: RuntimeHost,
+        identity: Arc<RuntimeHost>,
         sessions: Arc<AgentSessionHost>,
+        client: AgentClientId,
         prepared: AtomicUsize,
     }
 
@@ -1911,7 +1913,7 @@ mod canonical_managed {
             unreachable!()
         }
         fn agent_client(&self) -> AgentClientId {
-            unreachable!()
+            self.client
         }
         fn activity_stream(&self) -> Option<Stream> {
             unreachable!()
@@ -1960,10 +1962,18 @@ mod canonical_managed {
     struct Observer {
         started: Mutex<Vec<TurnBoundary>>,
         ended: Mutex<Vec<(TurnBoundary, Option<TurnHold>)>>,
+        promoted_at_begin: Mutex<Option<(Lifecycle, u64)>>,
     }
 
     impl TurnObserver for Observer {
         fn began(&self, turn: &TurnBoundary, _: Option<VersionWork>) -> TurnFuture {
+            if let Some((lifecycle, id)) = self.promoted_at_begin.lock().unwrap().as_ref() {
+                let status = lifecycle.status();
+                assert_eq!(status.work.len(), 1);
+                assert_eq!(status.work[0].id, *id);
+                assert!(matches!(&status.work[0].work,
+                    Work::AgentTurn { session: Some(session), .. } if session == &turn.session));
+            }
             self.started.lock().unwrap().push(turn.clone());
             Box::pin(async {})
         }
@@ -2023,7 +2033,7 @@ mod canonical_managed {
             write_config(&cwd, r#"{"name":"Child"}"#);
             write_config(&root.join("Other"), r#"{"name":"Other"}"#);
 
-            let identity = RuntimeHost::open(&temp.path().join("cfg")).unwrap();
+            let identity = Arc::new(RuntimeHost::open(&temp.path().join("cfg")).unwrap());
             let project =
                 svode_core::project::registry::register(identity.config_dir(), &root).unwrap();
             let address = identity.local_project_address(project);
@@ -2054,11 +2064,13 @@ while IFS= read -r line; do
   method=${line#*'"method":"'}; method=${method%%'"'*}
   printf '%s\n' "$method" >> "$SVODE_CALLS"
   case "$line" in
-    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}},"agentInfo":{"name":"scripted","version":"1.0.0"}}}\n' "$id";;
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{},"delete":{}}},"agentInfo":{"name":"scripted","version":"1.0.0"}}}\n' "$id";;
     *'"method":"session/load"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
+    *'"method":"session/new"'*) new=$(grep -c '^session/new$' "$SVODE_CALLS")
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"new%s"}}\n' "$id" "$new";;
     *'"method":"session/prompt"'*) n=$((n + 1)); while [ ! -f "$SVODE_GATE.$n" ]; do sleep 0.01; done
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
-    *'"method":"session/close"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
+    *'"method":"session/close"'*|*'"method":"session/delete"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
   esac
 done"#;
             launch.args = vec!["-c".into(), SCRIPT.into()];
@@ -2066,7 +2078,9 @@ done"#;
                 .env
                 .insert("SVODE_GATE".into(), gate.to_string_lossy().into_owned());
             launch.cwd = cwd.clone();
+            launch.draft_session = svode_agents::drafts::DraftSession::Deleted;
             let (sessions, _) = super::owner(&runtime, vec![("codex", Ok(launch))]);
+            let client = sessions.open_client();
             Self {
                 _temp: temp,
                 root,
@@ -2076,6 +2090,7 @@ done"#;
                 host: Host {
                     identity,
                     sessions,
+                    client,
                     prepared: AtomicUsize::new(0),
                 },
                 owner,
@@ -2177,13 +2192,317 @@ done"#;
         async fn terminal(&self, witness: &AcceptedCanonicalTurn, n: usize) {
             self.reply(n);
             self.until(|| {
-                self.runtime().watch(&self.key).is_ok_and(|sub| {
+                self.runtime().watch(witness.session()).is_ok_and(|sub| {
                     sub.snapshot.turn.phase == TurnPhase::None
                         && sub.snapshot.turn.turn_id.as_deref() == Some(witness.turn_id())
                 }) && self.observer.ended.lock().unwrap().len() == n
             })
             .await;
         }
+    }
+
+    impl Fixture {
+        async fn start(
+            &self,
+            work: WorkLease,
+            claim: ProjectLease,
+            draft: Option<u64>,
+            custody: Option<Arc<dyn PromptAdmission>>,
+        ) -> Result<AcceptedManagedStart, RuntimeError> {
+            start_provisional_managed(
+                &self.host,
+                self.host.identity.clone(),
+                &self.lifecycle,
+                &self.owner,
+                work,
+                claim,
+                &[],
+                &[PromptPart::text("First")],
+                draft,
+                Some(TurnMark::AgentCommits),
+                custody,
+            )
+            .await
+        }
+
+        async fn draft(&self, client: AgentClientId) -> (u64, SessionKey) {
+            let draft = self
+                .host
+                .sessions
+                .hold_draft(client, "codex", &self.cwd)
+                .await;
+            (draft.hold.unwrap(), draft.session.unwrap())
+        }
+    }
+
+    fn started(result: Result<AcceptedManagedStart, RuntimeError>) -> AcceptedCanonicalTurn {
+        let Ok(AcceptedManagedStart::Started(turn)) = result else {
+            panic!("actual first prompt was not started")
+        };
+        *turn
+    }
+
+    #[tokio::test]
+    async fn provisional_managed_native_promotes_same_work_before_first_prompt_fresh_and_draft() {
+        for use_draft in [false, true] {
+            let fixture = Fixture::new();
+            let draft = if use_draft {
+                Some(fixture.draft(fixture.host.client).await)
+            } else {
+                None
+            };
+            let work = fixture.work(None, &fixture.cwd);
+            let provisional = fixture
+                .host
+                .identity
+                .observe_accepted_agent_work(
+                    &fixture.lifecycle,
+                    &fixture.owner,
+                    &work,
+                    &fixture.claim,
+                )
+                .unwrap();
+            assert!(matches!(
+                provisional.work(),
+                Work::AgentTurn { session: None, .. }
+            ));
+            let id = provisional.work_id();
+            let before = fixture.lifecycle.status();
+            *fixture.observer.promoted_at_begin.lock().unwrap() =
+                Some((fixture.lifecycle.clone(), id));
+            if let Some((_, key)) = &draft {
+                assert!(
+                    fixture
+                        .runtime()
+                        .observe_canonical_session_writer(key)
+                        .is_none()
+                );
+            }
+            assert_eq!(fixture.prompt_count(), 0);
+            let first = started(
+                fixture
+                    .start(
+                        work,
+                        fixture.claim.clone(),
+                        draft.as_ref().map(|(hold, _)| *hold),
+                        None,
+                    )
+                    .await,
+            );
+            fixture.until(|| fixture.prompt_count() == 1).await;
+            if let Some((hold, key)) = draft {
+                assert_eq!(first.session(), &key);
+                fixture
+                    .host
+                    .sessions
+                    .release_draft(fixture.host.client, hold);
+            }
+            assert_eq!(first.work_id(), id);
+            assert_eq!(first.work().space_id(), Some("child"));
+            let origin =
+                crate::agent_sessions::origins::SessionOrigins::for_host(&fixture.host.identity)
+                    .lookup(first.session())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(origin.project_id, fixture.address.project_id);
+            assert_eq!(origin.space_id.as_deref(), Some("child"));
+            assert!(fixture.validate(&first).is_ok());
+            assert!(
+                fixture
+                    .host
+                    .identity
+                    .validate_accepted_agent_work(
+                        &fixture.lifecycle,
+                        &fixture.owner,
+                        &fixture.claim,
+                        &provisional
+                    )
+                    .is_err()
+            );
+            let current = fixture.lifecycle.status();
+            assert_eq!(current.work[0].id, id);
+            assert_ne!(current.confirmation, before.confirmation);
+            assert!(
+                !fixture
+                    .lifecycle
+                    .stop_for_update(Some(&before.confirmation))
+            );
+            assert_eq!(
+                calls(&fixture.log)
+                    .iter()
+                    .filter(|call| *call == "session/new")
+                    .count(),
+                1
+            );
+
+            // Terminal revokes the producer even when the existing Git
+            // observer keeps the same original Work through settlement.
+            fixture.terminal(&first, 1).await;
+            assert!(fixture.validate(&first).is_err());
+            assert_eq!(fixture.lifecycle.status().work[0].id, id);
+            fixture.observer.ended.lock().unwrap()[0].1.take();
+            assert!(fixture.lifecycle.status().work.is_empty());
+            fixture.runtime().shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn provisional_managed_native_refuses_foreign_draft_and_retarget_during_custody() {
+        struct Retarget(PathBuf);
+        impl PromptAdmission for Retarget {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                write_config(
+                    &self.0,
+                    r#"{"name":"Root","spaces":[{"id":"child","path":"Other"}]}"#,
+                );
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new();
+        let foreign = fixture.host.sessions.open_client();
+        let (foreign_hold, _) = fixture.draft(foreign).await;
+        assert!(
+            fixture
+                .start(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(foreign_hold),
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        fixture.host.sessions.release_draft(foreign, foreign_hold);
+        let (hold, key) = fixture.draft(fixture.host.client).await;
+        assert!(matches!(
+            fixture
+                .start(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(hold),
+                    Some(Arc::new(Retarget(fixture.root.clone()))),
+                )
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        assert!(fixture.lifecycle.status().work.is_empty());
+        assert_eq!(fixture.prompt_count(), 0);
+        assert!(fixture.observer.started.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .runtime()
+                .observe_canonical_session_writer(&key)
+                .is_none()
+        );
+
+        // The established pre-existing draft was not consumed on refusal.
+        // Explicitly retry with a new accepted Work only after restoring its
+        // exact source; the refused Work cannot be revived.
+        write_config(&fixture.root, PROJECT);
+        let first = started(
+            fixture
+                .start(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    Some(hold),
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(first.session(), &key);
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        fixture.terminal(&first, 1).await;
+        fixture.observer.ended.lock().unwrap()[0].1.take();
+        fixture
+            .host
+            .sessions
+            .release_draft(fixture.host.client, hold);
+        fixture.runtime().shutdown().await;
+        assert!(fixture.lifecycle.status().work.is_empty());
+    }
+
+    #[tokio::test]
+    async fn provisional_managed_native_refuses_stop_and_routine_protection_without_dispatch() {
+        use svode_core::routines::boot_witness::RoutineBootScope;
+        use svode_core::routines::model::{
+            RoutineExecutionOwner, RoutineOwnerDescriptor, RoutineOwnerKind,
+        };
+        struct StopDuringCustody(Lifecycle);
+        impl PromptAdmission for StopDuringCustody {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                let confirmation = self.0.status().confirmation;
+                assert!(self.0.stop_for_update(Some(&confirmation)));
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new();
+        let work = fixture.work(None, &fixture.cwd);
+        let observed = fixture
+            .host
+            .identity
+            .observe_accepted_agent_work(&fixture.lifecycle, &fixture.owner, &work, &fixture.claim)
+            .unwrap();
+        let scope = RoutineBootScope {
+            project_id: fixture.address.project_id.clone(),
+            owner: RoutineOwnerDescriptor {
+                kind: RoutineOwnerKind::Space,
+                space_id: "child".into(),
+                owner_path: ".".into(),
+            },
+            runtime: RoutineExecutionOwner {
+                machine_id: fixture.address.machine_id,
+                instance_id: fixture.host.identity.identity().instance_id,
+            },
+            routine_id: "routine".into(),
+            routine_run_id: "run".into(),
+            launch_id: "launch".into(),
+        };
+        let scope_id = uuid::Uuid::new_v4();
+        let protected = fixture
+            .lifecycle
+            .protect_routine_work(
+                &work,
+                observed.project(),
+                observed.work(),
+                &fixture.claim,
+                &fixture.root,
+                &scope,
+                scope_id,
+            )
+            .unwrap();
+        assert!(matches!(
+            fixture.start(work, fixture.claim.clone(), None, None).await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        // No ordinary first send or release can consume the Routine's
+        // separately protected Work or bypass Stop/Update.
+        assert!(protected.matches(&fixture.claim, &scope, scope_id));
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        assert!(
+            !fixture
+                .lifecycle
+                .stop_for_update(Some(&fixture.lifecycle.status().confirmation))
+        );
+        assert_eq!(fixture.prompt_count(), 0);
+        fixture.runtime().shutdown().await;
+
+        let fixture = Fixture::new();
+        assert!(matches!(
+            fixture
+                .start(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                    Some(Arc::new(StopDuringCustody(fixture.lifecycle.clone()))),
+                )
+                .await,
+            Err(RuntimeError::AddressDenied)
+        ));
+        assert!(fixture.lifecycle.status().stopping);
+        assert!(fixture.lifecycle.status().work.is_empty());
+        assert!(fixture.observer.started.lock().unwrap().is_empty());
+        fixture.runtime().shutdown().await;
+        assert_eq!(fixture.prompt_count(), 0);
     }
 
     #[tokio::test]

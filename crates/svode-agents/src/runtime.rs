@@ -409,6 +409,10 @@ impl FirstPromptSelection {
     pub(crate) fn session(&self) -> &SessionKey {
         self.writer.session()
     }
+
+    pub(crate) fn workdir(&self) -> &Path {
+        self.writer.workdir()
+    }
 }
 
 /// A weak observation produced only by the actual canonical prompt owner
@@ -522,8 +526,8 @@ struct CanonicalPromptRequest<'a> {
     writer: &'a SessionWriterWitness,
     first: bool,
     current: Box<dyn Fn() -> bool + 'a>,
-    consume: Option<Box<dyn FnOnce() -> bool + 'a>>,
-    accepted: Box<dyn FnOnce(SessionTurnWitness) + 'a>,
+    verify_selected: Option<Box<dyn Fn() -> Result<(), AgentRuntimeError> + 'a>>,
+    accepted: Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + 'a>,
 }
 
 struct ScopedPromptBinding {
@@ -2643,8 +2647,11 @@ impl AgentRuntime {
                 writer,
                 first: false,
                 current: Box::new(current),
-                consume: None,
-                accepted: Box::new(accepted),
+                verify_selected: None,
+                accepted: Box::new(|witness| {
+                    accepted(witness);
+                    Ok(())
+                }),
             }),
         )
     }
@@ -2662,9 +2669,13 @@ impl AgentRuntime {
         hold: Option<TurnHold>,
         version_work: Option<svode_core::git::version_context::VersionWork>,
         admission: Option<&dyn prompt::PromptAdmission>,
+        verify_selected: impl Fn() -> Result<(), AgentRuntimeError>,
         current: impl Fn() -> bool,
         consume: impl FnOnce() -> bool,
-        accepted: impl FnOnce(SessionTurnWitness),
+        accepted: impl FnOnce(
+            SessionTurnWitness,
+            &mut dyn FnMut() -> bool,
+        ) -> Result<(), AgentRuntimeError>,
     ) -> Result<String, AgentRuntimeError> {
         self.prompt_inner(
             selected.session(),
@@ -2679,8 +2690,27 @@ impl AgentRuntime {
                 writer: &selected.writer,
                 first: true,
                 current: Box::new(current),
-                consume: Some(Box::new(consume)),
-                accepted: Box::new(accepted),
+                verify_selected: Some(Box::new(verify_selected)),
+                accepted: Box::new(|witness| {
+                    // The exact owner can atomically commit its host Work
+                    // and consume this selection. Success is not sufficient
+                    // unless the one actual selection was consumed.
+                    let mut consume = Some(consume);
+                    let mut consumed = false;
+                    accepted(witness, &mut || {
+                        let Some(consume) = consume.take() else {
+                            return false;
+                        };
+                        consumed = consume();
+                        consumed
+                    })?;
+                    if !consumed {
+                        return Err(AgentRuntimeError::SessionOrigin {
+                            message: "The selected draft is no longer current".into(),
+                        });
+                    }
+                    Ok(())
+                }),
             }),
         )
     }
@@ -2735,6 +2765,12 @@ impl AgentRuntime {
         let blocks = prompt::blocks(parts, images)?;
         let (text, segments) = prompt::message(parts);
         let turn_id = ulid::Ulid::new().to_string().to_ascii_lowercase();
+        if let Some(verify) = canonical
+            .as_ref()
+            .and_then(|request| request.verify_selected.as_ref())
+        {
+            verify()?;
+        }
         let scoped = {
             let mut projection = session.projection.lock().unwrap();
             if projection.turn_active() {
@@ -2824,18 +2860,25 @@ impl AgentRuntime {
                 }
                 let first = canonical.first;
                 let fenced = origin.is_some() || admission.is_some();
+                if fenced && let Some(verify) = &canonical.verify_selected {
+                    // Origin/custody used only the projection lock. Check
+                    // the physical source again before taking writer/RPC
+                    // locks for the synchronous, in-process commit.
+                    verify()?;
+                }
                 self.with_current_prompt_writer(writer, &session, first, || {
                     check_work()?;
-                    if canonical.consume.is_some_and(|consume| !consume()) {
-                        return Err(AgentRuntimeError::SessionOrigin {
-                            message: "The selected draft is no longer current".into(),
-                        });
-                    }
-                    projection.begin_turn(&turn_id, &text, segments);
-                    (canonical.accepted)(SessionTurnWitness {
+                    let witness = SessionTurnWitness {
                         writer: writer.clone(),
                         turn_id: turn_id.clone(),
-                    });
+                    };
+                    if first {
+                        (canonical.accepted)(witness)?;
+                        projection.begin_turn(&turn_id, &text, segments);
+                    } else {
+                        projection.begin_turn(&turn_id, &text, segments);
+                        (canonical.accepted)(witness)?;
+                    }
                     Ok::<_, AgentRuntimeError>(())
                 })
                 .ok_or_else(|| {

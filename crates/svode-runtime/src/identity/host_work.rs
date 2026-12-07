@@ -36,6 +36,30 @@ impl AcceptedHostWorkWitness {
         lifecycle.matches_agent_work(&self.work) && claim.matches_generation(&self.claim)
     }
 
+    pub(crate) fn is_current_provisional_work(
+        &self,
+        lifecycle: &Lifecycle,
+        claim: &ProjectLease,
+    ) -> bool {
+        lifecycle.matches_provisional_agent_work(&self.work)
+            && claim.matches_generation(&self.claim)
+    }
+
+    /// The exact selected first-prompt owner supplies the canonical key
+    /// and consumes its draft selection in the lifecycle commit boundary.
+    pub(crate) fn promote_provisional(
+        &mut self,
+        lifecycle: &Lifecycle,
+        claim: &ProjectLease,
+        turn: &svode_agents::SessionTurnWitness,
+        consume: impl FnOnce() -> bool,
+    ) -> Result<bool, RuntimeError> {
+        if !claim.matches_generation(&self.claim) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        lifecycle.promote_provisional_agent_work(&mut self.work, turn.session(), consume)
+    }
+
     /// The actual producer's working directory must have the same physical
     /// generation observed at Work admission, not just a matching spelling.
     pub(crate) fn matches_workdir(&self, cwd: &Path) -> bool {

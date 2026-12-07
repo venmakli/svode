@@ -393,9 +393,9 @@ done"#;
             self.host.runtime()
         }
 
-        fn observer(&self) -> FirstPromptObserver {
+        fn observer(&self) -> Arc<dyn FirstPromptObserver> {
             let effects = self.effects.clone();
-            Arc::new(move |receipt| {
+            Arc::new(move |receipt: SessionTurnWitness| {
                 // Only ephemeral local evidence in the actual prompt lock.
                 effects.receipts.lock().unwrap().push(receipt);
             })

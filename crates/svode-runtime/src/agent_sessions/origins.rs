@@ -147,6 +147,24 @@ pub async fn begin_session_origin(
         .map_err(|error| AppError::General(error.to_string()))?
 }
 
+/// The prepared managed start already has an observed exact physical
+/// Project/Space; it must not infer a different origin from folder aliases
+/// or the catalogue. Use the same existing origin owner and pending record.
+pub(super) async fn begin_accepted_work_origin(
+    host: &RuntimeHost,
+    work: &crate::identity::AcceptedHostWorkWitness,
+) -> Result<PendingSessionOrigin, AppError> {
+    let origins = SessionOrigins::for_host(host);
+    let origin = SessionOrigin {
+        project_id: work.project().project_id.clone(),
+        space_id: work.space_id().map(str::to_owned),
+    };
+    super::executor()
+        .spawn_blocking(move || origins.store.begin(origin).map_err(origin_error))
+        .await
+        .map_err(|error| AppError::General(error.to_string()))?
+}
+
 /// Bind a separately attributed launch, such as a Routine, as soon as
 /// the provider reports a session. A refusal can also leave provider evidence.
 pub async fn bind_session_origin(

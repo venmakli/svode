@@ -302,14 +302,82 @@ impl Lifecycle {
     }
 
     pub(crate) fn matches_agent_work(&self, witness: &AgentWorkWitness) -> bool {
-        if !witness.lifecycle.ptr_eq(&Arc::downgrade(&self.0))
-            || witness.instance_id != self.0.instance_id
-        {
+        if !self.matches_work_owner(witness) {
             return false;
         }
         self.0.state.lock().ok().is_some_and(|state| {
             state.agent_work(witness.id) == Some((&witness.project, &witness.work))
         })
+    }
+
+    /// Regular selected chat starts cannot become the producer of a
+    /// Routine's separately protected execution scope.
+    pub(crate) fn matches_provisional_agent_work(&self, witness: &AgentWorkWitness) -> bool {
+        self.matches_work_owner(witness)
+            && self
+                .0
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|state| Self::is_provisional(&state, witness))
+    }
+
+    fn matches_work_owner(&self, witness: &AgentWorkWitness) -> bool {
+        witness.lifecycle.ptr_eq(&Arc::downgrade(&self.0))
+            && witness.instance_id == self.0.instance_id
+    }
+
+    fn is_provisional(state: &State, witness: &AgentWorkWitness) -> bool {
+        matches!(&witness.work, Work::AgentTurn { session: None, .. })
+            && state.agent_work(witness.id) == Some((&witness.project, &witness.work))
+            && state
+                .work
+                .get(&witness.id)
+                .is_some_and(|entry| entry.protection.is_none())
+    }
+
+    /// Promote the single actual accepted Work under its existing lock.
+    /// The selected draft must be consumed in this same synchronous
+    /// boundary; a retired draft or stopped Work cannot mint a canonical
+    /// generation. The callback is only the agent owner's atomic selection
+    /// commit, and must not re-enter either owner.
+    pub(crate) fn promote_provisional_agent_work(
+        &self,
+        witness: &mut AgentWorkWitness,
+        session: &SessionKey,
+        consume: impl FnOnce() -> bool,
+    ) -> Result<bool, RuntimeError> {
+        if !self.matches_work_owner(witness) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        if !Self::is_provisional(&state, witness)
+            || !matches!(&witness.work, Work::AgentTurn { agent, .. }
+                if agent == &session.agent && !session.session_id.is_empty())
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        if !consume() {
+            return Ok(false);
+        }
+        let Work::AgentTurn {
+            session: accepted, ..
+        } = &mut state
+            .work
+            .get_mut(&witness.id)
+            .expect("validated Work")
+            .work
+        else {
+            unreachable!()
+        };
+        *accepted = Some(session.clone());
+        witness.work = state.work[&witness.id].work.clone();
+        state.work_revision += 1; // A pre-promotion Stop confirmation is stale.
+        Ok(true)
     }
 
     /// Retain precisely the actual accepted work before releasing any
