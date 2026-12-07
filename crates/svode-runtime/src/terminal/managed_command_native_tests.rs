@@ -87,10 +87,25 @@ impl NativeFixture {
 #include <stdio.h>
 #include <stdlib.h>
 
+static int mark_transition(const char *path, const char *state) {
+    FILE *marker = fopen(path, "w");
+    if (!marker) return -1;
+    if (fputs(state, marker) == EOF) { fclose(marker); return -1; }
+    return fclose(marker);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
-    pid_t child = fork();
-    if (child < 0) return 3;
+    if (argc < 4) return 2;
+    // These modes are only for the synthetic native process fixtures.
+    // Keep the same original nested connector live across a benign exec
+    // or cwd change so a changed argv is not mistaken for a dead peer.
+    int changing_exec = argc >= 8 && strcmp(argv[4], "self-exec-original") == 0;
+    int changed_exec = argc >= 8 && strcmp(argv[4], "self-exec-mutated") == 0;
+    int resumed = changed_exec || (changing_exec && access(argv[6], F_OK) == 0);
+    int changing_cwd = argc >= 8 && strcmp(argv[4], "change-cwd-fixture") == 0;
+    pid_t child = resumed ? -1 : fork();
+    if (child < 0 && !resumed) return 3;
+    if (resumed && mark_transition(argv[7], changed_exec ? "altered" : "restored") != 0) return 10;
     if (child == 0) {
         int sock = socket(AF_UNIX, SOCK_STREAM, 0);
         if (sock < 0) _exit(4);
@@ -111,7 +126,26 @@ int main(int argc, char **argv) {
         _exit(0);
     }
     int status;
-    if (waitpid(child, &status, 0) != child
+    pid_t waited;
+    int cwd_changed = 0;
+    while ((waited = waitpid(child, &status, WNOHANG)) == 0) {
+        if (changing_exec && !resumed && access(argv[5], F_OK) == 0) {
+            argv[4] = (char *)"self-exec-mutated";
+            execv(argv[0], argv);
+            return 11;
+        }
+        if (changed_exec && access(argv[6], F_OK) == 0) {
+            argv[4] = (char *)"self-exec-original";
+            execv(argv[0], argv);
+            return 12;
+        }
+        if (changing_cwd && !cwd_changed && access(argv[5], F_OK) == 0) {
+            if (chdir(argv[6]) != 0 || mark_transition(argv[7], "changed") != 0) return 13;
+            cwd_changed = 1;
+        }
+        usleep(15000);
+    }
+    if (waited < 0 || (!resumed && waited != child)
         || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 8;
     FILE *marker = fopen(argv[2], "a");
     if (!marker) return 9;
@@ -263,6 +297,7 @@ async fn native_direct_peer_initial_command_outsider_and_later_same_command() {
     assert!(!native.has_peer(&witness, &outsider));
     drop(outsider);
     drop(outsider_stream);
+    assert!(native.has_peer(&witness, &peer));
 
     // The originally captured child and actual peer terminate, with the
     // accepting stream/witness and the same original interactive shell held.
@@ -451,3 +486,6 @@ async fn native_direct_peer_competing_input_and_attach_cancel_pending_capture() 
 
 #[path = "managed_command_host_tests.rs"]
 mod host_binding;
+
+#[path = "managed_command_argv_tests.rs"]
+mod argv_binding;

@@ -152,6 +152,46 @@ impl NativeExecutableSource {
     pub fn matches_loaded(&self, process: &NativeProcessObservation) -> bool {
         native::matches_loaded(self, process)
     }
+
+    /// The exact native argv of the current selected image (including its
+    /// canonical absolute program as argv[0]). Never returns observed args
+    /// or environment to a caller. Changed, missing and oversized data
+    /// refuse; this is only sampled process evidence.
+    pub fn matches_current_argv(
+        &self,
+        process: &NativeProcessObservation,
+        args: &[String],
+    ) -> bool {
+        native::matches_invocation(self, process, args, None)
+    }
+
+    /// At the initial capture require the same exact argv/image and the
+    /// actual physical working directory selected before the command write.
+    /// Later cwd changes are not used to infer a different accepted source.
+    pub fn matches_initial_invocation(
+        &self,
+        process: &NativeProcessObservation,
+        args: &[String],
+        cwd: &NativeWorkingDirectory,
+    ) -> bool {
+        native::matches_invocation(self, process, args, Some(cwd))
+    }
+}
+
+/// Non-persistable physical observation of a canonical selected directory
+/// for the same initial native command, not a ProjectLease or a new hold.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeWorkingDirectory {
+    path: PathBuf,
+    identity: native::DirectoryIdentity,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl NativeWorkingDirectory {
+    pub fn observe(path: &Path) -> Option<Self> {
+        native::observe_working_directory(path)
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

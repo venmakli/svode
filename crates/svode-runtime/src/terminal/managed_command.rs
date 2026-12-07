@@ -327,6 +327,7 @@ impl TerminalManager {
                         process,
                         shell,
                         Path::new(&prepared.generation.facts.program),
+                        Path::new(&prepared.generation.facts.cwd),
                     );
                 }
                 prepared.observed = true;

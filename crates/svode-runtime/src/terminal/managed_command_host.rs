@@ -132,12 +132,15 @@ impl TerminalManager {
         accepted: &AcceptedAgent,
     ) -> bool {
         self.with_current_managed_command(witness, |process, _| {
-            let Some(prepared) = process.generated_resume.as_ref() else {
-                return false;
-            };
-            host.is_current(process, prepared)
+            process
+                .generated_resume
+                .as_ref()
+                .is_some_and(|prepared| host.is_current(process, prepared))
                 && native::current_native_peer_matches(process, accepted)
-                && host.is_current(process, prepared)
+                && process
+                    .generated_resume
+                    .as_ref()
+                    .is_some_and(|prepared| host.is_current(process, prepared))
         })
         .unwrap_or(false)
     }

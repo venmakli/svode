@@ -1,7 +1,7 @@
 use super::*;
 use crate::project_runtime::ProjectRuntime;
 
-fn prepared_host<'a>(
+pub(super) fn prepared_host<'a>(
     native: &'a NativeFixture,
     projects: &'a ProjectRuntime,
 ) -> PreparedTerminalHost<'a> {
@@ -13,7 +13,7 @@ fn prepared_host<'a>(
     )
 }
 
-fn prepared_start(
+pub(super) fn prepared_start(
     native: &NativeFixture,
     host: PreparedTerminalHost<'_>,
     session: TerminalSession,
@@ -31,7 +31,7 @@ fn prepared_start(
     witness.unwrap()
 }
 
-fn has_host_peer(
+pub(super) fn has_host_peer(
     native: &NativeFixture,
     host: PreparedTerminalHost<'_>,
     witness: &ManagedTerminalCommandWitness,

@@ -3,7 +3,8 @@
 
 use super::*;
 use svode_core::process::native_sources::{
-    NativeExecutableSource, NativeProcessObservation, observe_same_account_process,
+    NativeExecutableSource, NativeProcessObservation, NativeWorkingDirectory,
+    observe_same_account_process,
 };
 
 const CAPTURE_WAIT: Duration = Duration::from_secs(2);
@@ -56,6 +57,7 @@ fn foreground(process: &TerminalProcess) -> Option<libc::pid_t> {
 pub(super) struct NativeInitialCommand {
     shell: ShellGeneration,
     expected: NativeExecutableSource,
+    initial_cwd: NativeWorkingDirectory,
     phase: Phase,
 }
 
@@ -71,20 +73,29 @@ enum Sample {
     Refused,
 }
 
+enum PeerObservation {
+    Matched,
+    Refused,
+    Retired,
+}
+
 impl NativeInitialCommand {
     pub(super) fn begin(
         process: &TerminalProcess,
         shell_program: &Path,
         selected_program: &Path,
+        selected_cwd: &Path,
     ) -> Option<Self> {
         // This leaf only proves a direct canonical native executable.
         // Shell scripts/interpreters/future adapter wrappers must not match
         // through a basename, a fallback path or a guessed executable.
         let expected = NativeExecutableSource::observe(selected_program)?;
+        let initial_cwd = NativeWorkingDirectory::observe(selected_cwd)?;
         let shell = ShellGeneration::begin(process, shell_program)?;
         Some(Self {
             shell,
             expected,
+            initial_cwd,
             phase: Phase::WaitingForInitialForeground,
         })
     }
@@ -93,7 +104,7 @@ impl NativeInitialCommand {
         !matches!(self.phase, Phase::Captured(_))
     }
 
-    fn sample(&mut self, process: &TerminalProcess) -> Sample {
+    fn sample(&mut self, process: &TerminalProcess, args: &[String]) -> Sample {
         if !self.shell.is_current(process) {
             return Sample::Refused;
         }
@@ -133,6 +144,15 @@ impl NativeInitialCommand {
         if !self.expected.matches_loaded(job) {
             return Sample::Pending;
         }
+        // Once the selected direct native image is observed, different
+        // or unavailable actual argv/initial physical cwd is not another
+        // opportunity to bind a later exec of the same PID.
+        if !self
+            .expected
+            .matches_initial_invocation(job, args, &self.initial_cwd)
+        {
+            return Sample::Refused;
+        }
         if foreground(process) != Some(group)
             || !self.shell.is_current(process)
             || !job.is_direct_child_of(&self.shell.process)
@@ -143,18 +163,42 @@ impl NativeInitialCommand {
         Sample::Captured
     }
 
-    fn matches_peer(&self, process: &TerminalProcess, peer: &NativeProcessObservation) -> bool {
-        let Phase::Captured(job) = &self.phase else {
-            return false;
-        };
+    fn current_job(
+        &self,
+        process: &TerminalProcess,
+        job: &NativeProcessObservation,
+        args: &[String],
+    ) -> bool {
         self.shell.is_current(process)
             && foreground(process) == Some(job.process_group())
             && job.is_direct_child_of(&self.shell.process)
-            && self.expected.matches_loaded(job)
-            && peer.has_current_ancestor(job)
-            && self.expected.matches_loaded(job)
+            && self.expected.matches_current_argv(job, args)
             && foreground(process) == Some(job.process_group())
             && self.shell.is_current(process)
+    }
+
+    fn matches_peer(
+        &self,
+        process: &TerminalProcess,
+        args: &[String],
+        peer: &NativeProcessObservation,
+    ) -> PeerObservation {
+        let Phase::Captured(job) = &self.phase else {
+            return PeerObservation::Refused;
+        };
+        if !self.current_job(process, job, args) {
+            return PeerObservation::Retired;
+        }
+        let belongs = peer.has_current_ancestor(job);
+        if !self.current_job(process, job, args) {
+            return PeerObservation::Retired;
+        }
+        if belongs {
+            PeerObservation::Matched
+        } else {
+            // An unrelated peer must not revoke the still-current job.
+            PeerObservation::Refused
+        }
     }
 }
 
@@ -173,7 +217,8 @@ impl TerminalManager {
                 if !panel.attachments.never_attached() || Instant::now() >= deadline {
                     return None;
                 }
-                match capture.sample(process) {
+                let args = &process.generated_resume.as_ref()?.generation.facts.args;
+                match capture.sample(process, args) {
                     Sample::Refused => None,
                     sample => {
                         process.generated_resume.as_mut()?.native_capture = Some(capture);
@@ -209,17 +254,28 @@ impl TerminalManager {
 /// the prepared physical host path; caller holds the existing terminal
 /// generation/owner validation boundary.
 pub(super) fn current_native_peer_matches(
-    process: &TerminalProcess,
+    process: &mut TerminalProcess,
     accepted: &crate::local::AcceptedAgent,
 ) -> bool {
     let Some(prepared) = process.generated_resume.as_ref() else {
         return false;
     };
-    let Some(peer) = accepted.native_peer(prepared.generation.facts.runtime_instance) else {
+    let facts = &prepared.generation.facts;
+    let Some(peer) = accepted.native_peer(facts.runtime_instance) else {
         return false;
     };
-    prepared.native_capture.as_ref().is_some_and(|native| {
-        native.matches_peer(process, peer)
-            && accepted.native_peer(prepared.generation.facts.runtime_instance) == Some(peer)
-    })
+    let Some(native) = prepared.native_capture.as_ref() else {
+        return false;
+    };
+    match native.matches_peer(process, &facts.args, peer) {
+        PeerObservation::Matched => accepted.native_peer(facts.runtime_instance) == Some(peer),
+        PeerObservation::Refused => false,
+        PeerObservation::Retired => {
+            // An observed native generation/image/argv loss irrevocably
+            // retires this direct-command capture. Even the same PID and
+            // later restored argv cannot remint its original evidence.
+            process.generated_resume.as_mut().unwrap().native_capture = None;
+            false
+        }
+    }
 }

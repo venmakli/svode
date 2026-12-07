@@ -217,3 +217,73 @@ fn native_process_ancestry_and_direct_image_reject_later_generation() {
     assert!(!later.has_current_ancestor(&first));
     assert!(!first.has_current_ancestor(&parent));
 }
+
+#[test]
+fn exact_native_argv_expected_bounds_refuse_unrepresentable_commands() {
+    assert!(ExpectedArgv::new(b"", &[]).is_none());
+    assert!(ExpectedArgv::new(b"/tmp/direct\0other", &[]).is_none());
+    assert!(ExpectedArgv::new(b"/tmp/direct", &["arg\0other".into()]).is_none());
+    assert!(ExpectedArgv::new(b"/tmp/direct", &[]).is_some());
+    let excessive = vec![String::new(); MAX_ARGC];
+    assert!(ExpectedArgv::new(b"/tmp/direct", &excessive).is_none());
+    assert!(ExpectedArgv::new(b"/tmp/direct", &["a".repeat(MAX_ARGV_BYTES)]).is_none());
+}
+
+#[test]
+#[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+fn native_process_direct_invocation_matches_exact_args_and_initial_physical_cwd() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let code = root.join("child.c");
+    std::fs::write(
+        &code,
+        b"#include <stdio.h>\nint main(void) { if (fputc(GEN, stdout) == EOF || fflush(stdout) != 0) return 1; while (fgetc(stdin) != EOF) {} return 0; }\n",
+    ).unwrap();
+    let executable = root.join("direct");
+    make_fixture(&code, &executable, b'A');
+    let cwd = root.join("working folder");
+    let unrelated = root.join("other");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&unrelated).unwrap();
+    let source = NativeExecutableSource::observe(&executable).unwrap();
+    let directory = NativeWorkingDirectory::observe(&cwd).unwrap();
+    let wrong = NativeWorkingDirectory::observe(&unrelated).unwrap();
+    let args = vec!["two words".to_owned(), "Своде".to_owned(), String::new()];
+    let mut child = FixtureChild(
+        Command::new(&executable)
+            .args(&args)
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = [0u8; 1];
+    child
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, [b'A']);
+    let generation = observe_same_account_process(child.pid()).unwrap();
+    assert!(source.matches_initial_invocation(&generation, &args, &directory));
+    assert!(source.matches_current_argv(&generation, &args));
+    assert!(!source.matches_initial_invocation(&generation, &args, &wrong));
+    assert!(!source.matches_current_argv(&generation, &args[..2]));
+    let mut wrong_args = args.clone();
+    wrong_args[1] = "different".into();
+    assert!(!source.matches_current_argv(&generation, &wrong_args));
+
+    // Same cwd spelling after physical replacement is not the initial
+    // directory. Re-reading current argv does not require its cwd now.
+    let parked = root.join("parked");
+    std::fs::rename(&cwd, &parked).unwrap();
+    std::fs::create_dir(&cwd).unwrap();
+    assert!(!source.matches_initial_invocation(&generation, &args, &directory));
+    assert!(source.matches_current_argv(&generation, &args));
+    drop(child);
+    assert!(!source.matches_current_argv(&generation, &args));
+}
