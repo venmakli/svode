@@ -34,6 +34,8 @@ mod image;
 #[cfg(unix)]
 mod layout;
 #[cfg(unix)]
+mod legacy_permissions;
+#[cfg(unix)]
 mod legacy_retirement;
 mod legacy_transition;
 #[cfg(unix)]
@@ -50,6 +52,10 @@ pub use error::InstallError;
 pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
 #[cfg(unix)]
 pub use layout::{Layout, Runtime};
+#[cfg(unix)]
+pub use legacy_permissions::{
+    LegacyStablePermissionObservation, ObservedContent, ObservedEntry, ObservedIdentity,
+};
 pub use legacy_transition::{
     LegacyRetiredInventory, LegacyTransitionBinding, LegacyTransitionProgress,
 };

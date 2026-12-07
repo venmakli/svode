@@ -2976,3 +2976,446 @@ fn stable_retirement_rejects_prior_absent_bin_receipt_and_never_adopts_unbound_s
     assert!(fs::symlink_metadata(fixture.layout.root().join("bin")).is_err());
     assert!(fixture.layout.apply_idle_update().is_err());
 }
+
+/// Run each permission fixture in its own test process with the actual
+/// legacy-producing umask (never change the process-wide umask of a
+/// concurrently running test suite or the user's shell).
+fn permission_fixture_child(test: &str) -> bool {
+    const CHILD: &str = "SVODE_TEST_LEGACY_PERMISSION_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        // SAFETY: the fixture subprocess runs this one test, before any
+        // fixture files are created.
+        unsafe { libc::umask(0o002) };
+        return true;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(test)
+        .env(CHILD, test)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+struct LegacyPermissionFixture {
+    machine: Machine,
+    layout: Layout,
+    bin: PathBuf,
+    payload: PathBuf,
+    active: PathBuf,
+    standby: PathBuf,
+}
+
+impl LegacyPermissionFixture {
+    fn new() -> Self {
+        let machine = Machine::new();
+        // Explicit safe fixture HOME; the application-managed legacy
+        // namespace itself still inherits ordinary umask0002.
+        fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o700)).unwrap();
+        let layout = machine.layout();
+        install_standalone(&layout, &machine.archive("standby"), "0.0.11").unwrap();
+        let (bin, payload) = machine.desktop("legacy");
+        take_desktop_ownership(
+            &layout,
+            &DesktopRuntime {
+                binaries: &bin,
+                payload: &payload,
+                version: "0.0.11",
+            },
+        )
+        .unwrap();
+        let active = layout.active().unwrap().dir;
+        let standby = layout.standalone().unwrap().dir;
+        for runtime in [&active, &standby] {
+            for binary in [
+                svode_install::SERVER_BINARY,
+                svode_install::LEGACY_SERVER_BINARY,
+            ] {
+                fs::remove_file(runtime.join("bin").join(binary)).unwrap();
+            }
+            let record = runtime.join("runtime.json");
+            let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            value.as_object_mut().unwrap().remove("sshBridge");
+            fs::write(record, serde_json::to_vec(&value).unwrap()).unwrap();
+        }
+        // The replacement package has its own installed file modes; old
+        // stable entries continue to be the actual ordinary-umask result.
+        // SAFETY: still this isolated test process only.
+        unsafe { libc::umask(0o022) };
+        let (new_bin, _) = machine.desktop("next");
+        replace_package_at_same_path(&bin, &new_bin);
+        unsafe { libc::umask(0o002) };
+        let fixture = Self {
+            machine,
+            layout,
+            bin,
+            payload,
+            active,
+            standby,
+        };
+        assert_eq!(fixture.mode(fixture.layout.root()), 0o775);
+        assert_eq!(fixture.mode(&fixture.active.join("runtime.json")), 0o664);
+        assert_eq!(fixture.mode(&fixture.machine.home), 0o700);
+        fixture
+    }
+
+    fn desktop(&self) -> DesktopRuntime<'_> {
+        DesktopRuntime {
+            binaries: &self.bin,
+            payload: &self.payload,
+            version: "0.0.12",
+        }
+    }
+
+    fn mode(&self, path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn normalize(
+        &self,
+        verify: impl FnMut(
+            &svode_install::LegacyStablePermissionObservation,
+        ) -> Result<(), svode_install::InstallError>,
+    ) -> Result<LegacyRetiredInventory, svode_install::InstallError> {
+        self.layout
+            .normalize_legacy_stable_permissions(&self.desktop(), verify)
+    }
+
+    fn assert_still_group_writable(&self) {
+        assert_eq!(self.mode(self.layout.root()), 0o775);
+        assert_eq!(self.mode(&self.active.join("runtime.json")), 0o664);
+        assert_eq!(self.mode(&self.standby), 0o775);
+        assert!(self.layout.root().join("current").is_symlink());
+        assert!(!self.layout.root().join("pending-install.json").exists());
+    }
+}
+
+#[test]
+fn legacy_permissions_native_umask_normalizes_only_observed_entries_and_feeds_retirement() {
+    if !permission_fixture_child(
+        "legacy_permissions_native_umask_normalizes_only_observed_entries_and_feeds_retirement",
+    ) {
+        return;
+    }
+    let fixture = LegacyPermissionFixture::new();
+    let unrelated = fixture.machine.home.join("project-data");
+    fs::write(&unrelated, b"leave untouched").unwrap();
+    assert_eq!(fixture.mode(&unrelated), 0o664);
+    // Neither an ordinary launcher lookup nor the strict retirement
+    // inspection implicitly repairs any existing legacy permissions.
+    assert!(svode_install::resolve_launch(&fixture.layout, "svode").is_ok());
+    assert!(
+        fixture
+            .layout
+            .inspect_legacy_stable_retirement(&fixture.desktop())
+            .is_err()
+    );
+    fixture.assert_still_group_writable();
+    let mut observations = Vec::new();
+    let inventory = fixture
+        .normalize(|observation| {
+            assert_eq!(
+                observation.namespace,
+                fs::canonicalize(fixture.layout.root()).unwrap()
+            );
+            assert_eq!(observation.candidate_binaries, fixture.bin);
+            assert!(
+                observation
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path == Path::new("current")
+                        && matches!(entry.content, svode_install::ObservedContent::Link { .. }))
+            );
+            assert!(
+                observation
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path.ends_with("runtime.json")
+                        && matches!(entry.content, svode_install::ObservedContent::File { .. }))
+            );
+            observations.push(observation.clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(observations.len(), 3);
+    let before = &observations[0];
+    let after = &observations[2];
+    assert_eq!(before.parent, after.parent);
+    assert_eq!(
+        before.candidate_content_sha256,
+        after.candidate_content_sha256
+    );
+    assert_eq!(before.entries.len(), after.entries.len());
+    for (prior, actual) in before.entries.iter().zip(&after.entries) {
+        let mut expected = prior.clone();
+        if !matches!(prior.content, svode_install::ObservedContent::Link { .. }) {
+            expected.identity.mode &= !0o020;
+            expected.identity.changed = actual.identity.changed;
+            assert_eq!(actual.identity.mode & 0o022, 0);
+        }
+        assert_eq!(&expected, actual);
+    }
+    assert_eq!(fixture.mode(&fixture.machine.home), 0o700);
+    assert_eq!(fixture.mode(&unrelated), 0o664);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"leave untouched");
+    assert_eq!(fixture.mode(&fixture.active.join("runtime.json")), 0o644);
+    assert_eq!(
+        fixture
+            .layout
+            .inspect_legacy_stable_retirement(&fixture.desktop())
+            .unwrap(),
+        inventory
+    );
+    let mut retries = 0;
+    let repeated = fixture
+        .normalize(|observed| {
+            retries += 1;
+            assert_eq!(observed, after);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(retries, 2);
+    assert_eq!(repeated, inventory);
+    let binding = LegacyTransitionBinding {
+        legacy_source_sha256: "a".repeat(64),
+        candidate_content_sha256: fixture.desktop().immutable_image_sha256().unwrap(),
+        host_identity_sha256: "b".repeat(64),
+        account_identity_sha256: "c".repeat(64),
+    };
+    fixture
+        .layout
+        .begin_legacy_transition(&binding, &inventory)
+        .unwrap();
+    let candidate = fixture
+        .layout
+        .prepare_legacy_candidate(&binding, &inventory, &fixture.desktop())
+        .unwrap();
+    fixture
+        .layout
+        .retire_legacy_stable_namespace(&binding, &inventory, || Ok(()))
+        .unwrap();
+    assert!(fixture.layout.active().is_none());
+    assert!(fixture.layout.standalone().is_none());
+    assert!(fixture.layout.launcher("svode").is_file());
+    assert!(
+        fixture
+            .layout
+            .serving_bundle(&fs::canonicalize(candidate.server_binary()).unwrap(), None)
+            .is_err()
+    );
+    assert_eq!(fixture.mode(&fixture.machine.home), 0o700);
+    assert_eq!(fixture.mode(&unrelated), 0o664);
+}
+
+#[test]
+fn legacy_permissions_refuses_live_or_changed_observation_and_revalidates_partial_retry() {
+    if !permission_fixture_child(
+        "legacy_permissions_refuses_live_or_changed_observation_and_revalidates_partial_retry",
+    ) {
+        return;
+    }
+    let fixture = LegacyPermissionFixture::new();
+    let busy =
+        || svode_install::InstallError::new("INSTALL_RUNTIME_BUSY", "Known live native writer");
+    assert_eq!(
+        fixture.normalize(|_| Err(busy())).unwrap_err().code,
+        "INSTALL_RUNTIME_BUSY"
+    );
+    fixture.assert_still_group_writable();
+    let payload = fixture
+        .active
+        .join(svode_install::PAYLOAD)
+        .join("skills/svode/SKILL.md");
+    assert!(
+        fixture
+            .normalize(|_| {
+                fs::write(&payload, b"changed while verifier observed").unwrap();
+                Ok(())
+            })
+            .is_err()
+    );
+    fixture.assert_still_group_writable();
+
+    let retry_fixture = LegacyPermissionFixture::new();
+    let mut checks = 0;
+    assert_eq!(
+        retry_fixture
+            .normalize(|observation| {
+                checks += 1;
+                if checks == 2 {
+                    assert_eq!(observation.entries[0].identity.mode & 0o777, 0o755);
+                    Err(busy())
+                } else {
+                    assert_eq!(observation.entries[0].identity.mode & 0o777, 0o775);
+                    Ok(())
+                }
+            })
+            .unwrap_err()
+            .code,
+        "INSTALL_RUNTIME_BUSY"
+    );
+    assert_eq!(retry_fixture.mode(retry_fixture.layout.root()), 0o755);
+    assert_eq!(
+        retry_fixture.mode(&retry_fixture.active.join("runtime.json")),
+        0o664
+    );
+    assert!(
+        !retry_fixture
+            .layout
+            .root()
+            .join("pending-install.json")
+            .exists()
+    );
+    let mut checked_again = 0;
+    let result = retry_fixture
+        .normalize(|observation| {
+            checked_again += 1;
+            assert_eq!(observation.entries[0].identity.mode & 0o777, 0o755);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(checked_again, 3);
+    assert_eq!(
+        retry_fixture
+            .layout
+            .inspect_legacy_stable_retirement(&retry_fixture.desktop())
+            .unwrap(),
+        result
+    );
+}
+
+#[test]
+fn legacy_permissions_refuses_shared_parent_unknown_entry_and_unrecognized_links() {
+    if !permission_fixture_child(
+        "legacy_permissions_refuses_shared_parent_unknown_entry_and_unrecognized_links",
+    ) {
+        return;
+    }
+    let fixture = LegacyPermissionFixture::new();
+    let refuse_before_verifier =
+        || fixture.normalize(|_| panic!("unknown namespace must not reach verifier"));
+    fs::set_permissions(&fixture.machine.home, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(refuse_before_verifier().is_err());
+    assert_eq!(fixture.mode(&fixture.machine.home), 0o775);
+    fixture.assert_still_group_writable();
+    fs::set_permissions(&fixture.machine.home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let unknown = fixture.layout.root().join("unknown");
+    fs::write(&unknown, b"unknown").unwrap();
+    assert!(refuse_before_verifier().is_err());
+    fixture.assert_still_group_writable();
+    assert_eq!(fixture.mode(&unknown), 0o664);
+    fs::remove_file(unknown).unwrap();
+
+    let outside = fixture.machine.home.join("not-application-data");
+    fs::write(&outside, b"outside").unwrap();
+    let payload = fixture.active.join(svode_install::PAYLOAD);
+    let extra = payload.join("unknown-link");
+    symlink(&outside, &extra).unwrap();
+    assert!(refuse_before_verifier().is_err());
+    fixture.assert_still_group_writable();
+    assert_eq!(fixture.mode(&outside), 0o664);
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    fs::remove_file(extra).unwrap();
+
+    let extra = payload.join("unknown-hardlink");
+    fs::hard_link(&outside, &extra).unwrap();
+    assert!(refuse_before_verifier().is_err());
+    fixture.assert_still_group_writable();
+    assert_eq!(fixture.mode(&outside), 0o664);
+    assert_eq!(fs::metadata(&outside).unwrap().nlink(), 2);
+    fs::remove_file(extra).unwrap();
+
+    // Exact known payload *provenance* is the native verifier's duty,
+    // not a blanket permission grant to any file under the plugin path.
+    let unknown_payload = payload.join("unexpected-data");
+    fs::write(&unknown_payload, b"not in the verified package manifest").unwrap();
+    assert!(
+        fixture
+            .normalize(|observation| {
+                assert!(
+                    observation
+                        .entries
+                        .iter()
+                        .any(|entry| entry.path.ends_with("unexpected-data"))
+                );
+                Err(svode_install::InstallError::new(
+                    "UNVERIFIED_SOURCE",
+                    "Unexpected payload file",
+                ))
+            })
+            .is_err()
+    );
+    fixture.assert_still_group_writable();
+    assert_eq!(fixture.mode(&unknown_payload), 0o664);
+    fs::remove_file(unknown_payload).unwrap();
+
+    let record = fixture.active.join("runtime.json");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(refuse_before_verifier().is_err());
+    assert_eq!(fixture.mode(&record), 0o666);
+    assert_eq!(fixture.mode(fixture.layout.root()), 0o775);
+}
+
+#[test]
+fn legacy_permissions_refuses_extended_acl_without_changing_mode() {
+    if !permission_fixture_child("legacy_permissions_refuses_extended_acl_without_changing_mode") {
+        return;
+    }
+    let fixture = LegacyPermissionFixture::new();
+    let file = fixture.active.join("runtime.json");
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/bin/chmod")
+            .arg("+a")
+            .arg("everyone allow read")
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "native file ACL fixture creation failed");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux native POSIX ACL xattr: owner, named user, owning group,
+        // mask and other. This is only the test-owned regular file.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        // SAFETY: geteuid has no arguments; choose a distinct named user.
+        let named_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, named_uid),
+            (4, 6, u32::MAX),
+            (0x10, 6, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: C strings, initialized ACL fixture bytes; only our temp file.
+        let result = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "native ACL fixture: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let mode = fixture.mode(&file);
+    let error = fixture
+        .normalize(|_| panic!("ambiguous ACL reached verifier"))
+        .unwrap_err();
+    assert_eq!(error.code, "INSTALL_LEGACY_PERMISSIONS_UNVERIFIED");
+    assert_eq!(fixture.mode(&file), mode);
+    assert_eq!(fixture.mode(fixture.layout.root()), 0o775);
+}

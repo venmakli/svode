@@ -654,6 +654,34 @@ impl Layout {
         Ok(runtime)
     }
 
+    /// Prepare the known legacy stable namespace for strict retirement.
+    /// Only the trusted in-process native installation owner may invoke
+    /// this explicit transition step, and independently verify the entire
+    /// observation (including source and known-live refusal) before and
+    /// after mode normalization. No source provenance, historical drain,
+    /// journal, boot or publication authority is returned.
+    pub fn normalize_legacy_stable_permissions(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+        verify_source: impl FnMut(&crate::LegacyStablePermissionObservation) -> Result<(), InstallError>,
+    ) -> Result<LegacyRetiredInventory, InstallError> {
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        if self.read_pending_journal_at(&idle)?.is_some() {
+            return Err(update_in_progress());
+        }
+        crate::legacy_permissions::normalize(self, desktop, &transaction, &idle, verify_source)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        let plan = crate::legacy_retirement::inspect(self, desktop.binaries, None)?;
+        if self.legacy_layout_identity(&transaction, &idle)? != identity {
+            return Err(legacy_layout_changed());
+        }
+        crate::legacy_retirement::inventory(&plan)
+    }
+
     /// Observe the exact legacy v0.0.11 stable namespace before binding an
     /// installation transition. Candidate origin is checked against the
     /// actual current linked Desktop record. This does not verify the old

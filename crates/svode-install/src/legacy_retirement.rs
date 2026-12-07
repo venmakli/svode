@@ -18,7 +18,8 @@ use crate::legacy_transition::{
 use crate::{InstallError, LAUNCHER_BINARY, LAUNCHERS, Layout, RuntimeKind};
 
 const BACKUP: &str = ".legacy-retired";
-const ORIGINAL_BINARIES: &[&str] = &["svode", "svode-mcp", "svode-lfs", "svode-launcher"];
+pub(crate) const ORIGINAL_BINARIES: &[&str] =
+    &["svode", "svode-mcp", "svode-lfs", "svode-launcher"];
 
 /// Inspect the exact supported link-only stable layout. This does not infer
 /// the pre-replacement installed package's content from its existing links.
@@ -27,6 +28,57 @@ pub(crate) fn inspect(
     binaries: &Path,
     candidate: Option<&str>,
 ) -> Result<StableRetirement, InstallError> {
+    let paths = recognize(layout, binaries, candidate, NamespacePermissions::Strict)?;
+    let root = layout.root();
+    let entries = paths
+        .into_iter()
+        .map(|path| {
+            let digest = fingerprint(&root.join(&path), true)?;
+            Ok(StableRetirementEntry { path, digest })
+        })
+        .collect::<Result<Vec<_>, InstallError>>()?;
+    let result = StableRetirement { entries };
+    result.validate()?;
+    Ok(result)
+}
+
+/// The same structural legacy recognition used by strict retirement, but
+/// with a conservative observation-only permission policy. This path never
+/// grants ownership or admits a retirement; it is restricted to preflight
+/// before any journal or new generation exists.
+pub(crate) fn recognize_for_permission_preflight(
+    layout: &Layout,
+    binaries: &Path,
+) -> Result<Vec<PathBuf>, InstallError> {
+    recognize(
+        layout,
+        binaries,
+        None,
+        NamespacePermissions::LegacyObservation,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NamespacePermissions {
+    Strict,
+    LegacyObservation,
+}
+
+impl NamespacePermissions {
+    fn accepts(self, metadata: &Metadata) -> bool {
+        match self {
+            Self::Strict => owned(metadata),
+            Self::LegacyObservation => crate::legacy_permissions::observable_mode(metadata),
+        }
+    }
+}
+
+fn recognize(
+    layout: &Layout,
+    binaries: &Path,
+    candidate: Option<&str>,
+    permissions: NamespacePermissions,
+) -> Result<Vec<PathBuf>, InstallError> {
     let root = layout.root();
     absent(&root.join(BACKUP))?;
     let active = selected(layout, CURRENT)?;
@@ -34,9 +86,9 @@ pub(crate) fn inspect(
     if standby.as_ref() == Some(&active) {
         return Err(changed());
     }
-    inspect_runtime(layout, &active, Some(binaries))?;
+    inspect_runtime(layout, &active, Some(binaries), permissions)?;
     if let Some(standby) = &standby {
-        inspect_runtime(layout, standby, None)?;
+        inspect_runtime(layout, standby, None, permissions)?;
     }
 
     let mut runtime_names = vec![active.as_str()];
@@ -46,14 +98,22 @@ pub(crate) fn inspect(
     if let Some(candidate) = candidate {
         runtime_names.push(candidate);
     }
-    exact_children(&root.join(RUNTIMES), &runtime_names)?;
+    exact_children_with_permissions(&root.join(RUNTIMES), &runtime_names, permissions)?;
 
-    exact_children(&root.join("bin"), &LAUNCHERS)?;
+    exact_children_with_permissions(&root.join("bin"), &LAUNCHERS, permissions)?;
     for launcher in LAUNCHERS {
         let path = layout.launcher(launcher);
-        if !owned(&metadata(&path)?) || !crate::layout::is_owned_executable(&path) {
+        if !permissions.accepts(&metadata(&path)?) || !crate::layout::is_owned_executable(&path) {
             return Err(changed());
         }
+    }
+
+    if permissions == NamespacePermissions::LegacyObservation {
+        let mut names = vec!["bin", CURRENT, RUNTIMES];
+        if standby.is_some() {
+            names.push(STANDALONE);
+        }
+        exact_children_with_permissions(root, &names, permissions)?;
     }
 
     let mut paths = Vec::new();
@@ -69,16 +129,7 @@ pub(crate) fn inspect(
     }
     paths.push(PathBuf::from("bin"));
 
-    let entries = paths
-        .into_iter()
-        .map(|path| {
-            let digest = fingerprint(&root.join(&path), true)?;
-            Ok(StableRetirementEntry { path, digest })
-        })
-        .collect::<Result<Vec<_>, InstallError>>()?;
-    let result = StableRetirement { entries };
-    result.validate()?;
-    Ok(result)
+    Ok(paths)
 }
 
 pub(crate) fn inventory(plan: &StableRetirement) -> Result<LegacyRetiredInventory, InstallError> {
@@ -461,14 +512,19 @@ pub(crate) fn verify_locations(
     exact_children(&root.join(RUNTIMES), &names)
 }
 
-fn inspect_runtime(layout: &Layout, id: &str, binaries: Option<&Path>) -> Result<(), InstallError> {
+fn inspect_runtime(
+    layout: &Layout,
+    id: &str,
+    binaries: Option<&Path>,
+    permissions: NamespacePermissions,
+) -> Result<(), InstallError> {
     let dir = layout.runtime_dir(id);
-    exact_children(&dir, &["bin", "plugins", "runtime.json"])?;
-    exact_children(&dir.join("bin"), ORIGINAL_BINARIES)?;
-    exact_children(&dir.join("plugins"), &["svode"])?;
+    exact_children_with_permissions(&dir, &["bin", "plugins", "runtime.json"], permissions)?;
+    exact_children_with_permissions(&dir.join("bin"), ORIGINAL_BINARIES, permissions)?;
+    exact_children_with_permissions(&dir.join("plugins"), &["svode"], permissions)?;
     let payload = dir.join(crate::PAYLOAD);
-    open_directory(&payload)?;
-    open_directory(&payload.join(".claude-plugin"))?;
+    open_directory_with_permissions(&payload, permissions)?;
+    open_directory_with_permissions(&payload.join(".claude-plugin"), permissions)?;
     if !metadata(&dir.join("runtime.json"))?.is_file() {
         return Err(changed());
     }
@@ -546,7 +602,15 @@ fn absent(path: &Path) -> Result<(), InstallError> {
 }
 
 fn exact_children(path: &Path, expected: &[&str]) -> Result<(), InstallError> {
-    let directory = open_directory(path)?;
+    exact_children_with_permissions(path, expected, NamespacePermissions::Strict)
+}
+
+fn exact_children_with_permissions(
+    path: &Path,
+    expected: &[&str],
+    permissions: NamespacePermissions,
+) -> Result<(), InstallError> {
+    let directory = open_directory_with_permissions(path, permissions)?;
     let mut names = fs::read_dir(path)
         .and_then(|entries| {
             entries
@@ -562,23 +626,38 @@ fn exact_children(path: &Path, expected: &[&str]) -> Result<(), InstallError> {
     {
         return Err(changed());
     }
-    require_directory(path, &directory)
+    require_directory_with_permissions(path, &directory, permissions)
 }
 
 fn open_directory(path: &Path) -> Result<File, InstallError> {
+    open_directory_with_permissions(path, NamespacePermissions::Strict)
+}
+
+fn open_directory_with_permissions(
+    path: &Path,
+    permissions: NamespacePermissions,
+) -> Result<File, InstallError> {
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| InstallError::io(path, e))?;
-    require_directory(path, &dir)?;
+    require_directory_with_permissions(path, &dir, permissions)?;
     Ok(dir)
 }
 
 fn require_directory(path: &Path, file: &File) -> Result<(), InstallError> {
+    require_directory_with_permissions(path, file, NamespacePermissions::Strict)
+}
+
+fn require_directory_with_permissions(
+    path: &Path,
+    file: &File,
+    permissions: NamespacePermissions,
+) -> Result<(), InstallError> {
     let before = metadata(path)?;
     let opened = file.metadata().map_err(|e| InstallError::io(path, e))?;
-    if !before.is_dir() || !owned(&before) || identity(&before) != identity(&opened) {
+    if !before.is_dir() || !permissions.accepts(&before) || identity(&before) != identity(&opened) {
         return Err(changed());
     }
     Ok(())
