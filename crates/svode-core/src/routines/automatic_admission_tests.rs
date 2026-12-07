@@ -3,7 +3,9 @@ use crate::git::access::{
     RepositoryAccessSnapshot, RepositoryAccessState, RoutineClaimObservation, RoutineClaimResult,
 };
 use crate::git::cli::GitCli;
-use crate::routines::boot_witness::{LocalBootObservation, RoutineBootScope, RoutineBootWitness};
+use crate::routines::boot_witness::{
+    LocalBootObservation, RoutineBootScope, RoutineBootWitness, RoutinePhysicalBootBinding,
+};
 use crate::routines::model::{
     CollectionEvent, MissedRuns, RoutineAction, RoutineActionTarget, RoutineExecutionAgent,
     RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunInitiator, RoutineRunLaunch,
@@ -19,6 +21,16 @@ const DUE: &str = "2026-12-05T09:00:00Z";
 const CLAIM: &str = "2026-12-05T09:00:01Z";
 const LATER: &str = "2026-12-05T09:01:00Z";
 const NEXT: &str = "2026-12-05T10:00:00Z";
+
+fn physical_binding() -> RoutinePhysicalBootBinding {
+    RoutinePhysicalBootBinding::new(
+        "p-1-1".into(),
+        "p-1-2".into(),
+        "p-1-3".into(),
+        "p-1-4".into(),
+    )
+    .unwrap()
+}
 
 fn runtime() -> RoutineExecutionOwner {
     RoutineExecutionOwner {
@@ -1217,7 +1229,8 @@ fn attach_boot_witness(
     };
     let boot =
         LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()).unwrap();
-    request.admission.boot_witness = Some(RoutineBootWitness::new(scope.clone(), boot).unwrap());
+    request.admission.boot_witness =
+        Some(RoutineBootWitness::new_bound(scope.clone(), boot, physical_binding()).unwrap());
     let changed =
         LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()).unwrap();
     (scope, changed)
@@ -1244,6 +1257,7 @@ async fn boot_recovery_keeps_automatic_pre_action_failure_and_requires_its_journ
         operational::recover_admitted_run_after_boot(
             &db,
             &scope,
+            &physical_binding(),
             Some(changed),
             date(LATER).unwrap(),
         )
@@ -1282,6 +1296,7 @@ async fn boot_recovery_keeps_automatic_pre_action_failure_and_requires_its_journ
         operational::recover_admitted_run_after_boot(
             &db,
             &scope,
+            &physical_binding(),
             Some(changed),
             date(NEXT).unwrap(),
         )
@@ -1312,6 +1327,7 @@ async fn boot_recovery_keeps_automatic_pre_action_failure_and_requires_its_journ
         operational::recover_admitted_run_after_boot(
             &missing,
             &scope,
+            &physical_binding(),
             Some(changed),
             date(LATER).unwrap(),
         )
@@ -1379,6 +1395,7 @@ async fn boot_recovery_settles_permitted_automatic_event_atomically_and_never_re
         operational::recover_admitted_run_after_boot(
             &db,
             &scope,
+            &physical_binding(),
             Some(changed),
             date(LATER).unwrap()
         )
@@ -1402,6 +1419,7 @@ async fn boot_recovery_settles_permitted_automatic_event_atomically_and_never_re
         operational::recover_admitted_run_after_boot(
             &db,
             &scope,
+            &physical_binding(),
             Some(changed),
             date(LATER).unwrap(),
         )
@@ -1421,16 +1439,19 @@ async fn boot_recovery_settles_permitted_automatic_event_atomically_and_never_re
         .await
         .unwrap();
     let other = pool(&path).await;
+    let physical = physical_binding();
     let (one, two) = tokio::join!(
         operational::recover_admitted_run_after_boot(
             &db,
             &scope,
+            &physical,
             Some(changed),
             date(LATER).unwrap()
         ),
         operational::recover_admitted_run_after_boot(
             &other,
             &scope,
+            &physical,
             Some(changed),
             date(LATER).unwrap()
         )

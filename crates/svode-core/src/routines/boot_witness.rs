@@ -112,12 +112,76 @@ impl LocalBootObservation {
     }
 }
 
+/// Physical folder identities observed by the accepting local installation.
+/// These are the existing host Folder keys, not caller paths. The lock
+/// namespace is bound as well as the installation directory so replacing
+/// local ownership evidence cannot silently prove cessation.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoutinePhysicalBootBinding {
+    installation: String,
+    ownership: String,
+    project: String,
+    space: String,
+}
+
+impl fmt::Debug for RoutinePhysicalBootBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoutinePhysicalBootBinding")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RoutinePhysicalBootBinding {
+    pub fn new(
+        installation: String,
+        ownership: String,
+        project: String,
+        space: String,
+    ) -> Option<Self> {
+        let binding = Self {
+            installation,
+            ownership,
+            project,
+            space,
+        };
+        binding.valid().then_some(binding)
+    }
+
+    fn valid(&self) -> bool {
+        // Folder::lock_name supplies p-<device>-<file id>. Bound both
+        // components, reject noncanonical numbers and the empty identity.
+        [
+            &self.installation,
+            &self.ownership,
+            &self.project,
+            &self.space,
+        ]
+        .into_iter()
+        .all(|key| {
+            key.strip_prefix("p-")
+                .and_then(|key| key.split_once('-'))
+                .is_some_and(|(device, file)| {
+                    [device, file].into_iter().all(|part| {
+                        !part.is_empty()
+                            && part.len() <= 32
+                            && (part.len() == 1 || !part.starts_with('0'))
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    }) && file != "0"
+                })
+        })
+    }
+}
+
 /// Immutable operational admission metadata, prepared before spawn/prompt.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(from = "StoredBootWitness", into = "StoredBootWitness")]
 pub struct RoutineBootWitness {
     scope: RoutineBootScope,
     boot: BootSession,
+    physical_binding: Option<RoutinePhysicalBootBinding>,
 }
 
 // Preserve the existing macOS object byte shape. Exactly one platform field
@@ -129,10 +193,14 @@ enum StoredBootWitness {
     MacOs {
         scope: RoutineBootScope,
         macos_boot_session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        physical_binding: Option<RoutinePhysicalBootBinding>,
     },
     Linux {
         scope: RoutineBootScope,
         linux_boot_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        physical_binding: Option<RoutinePhysicalBootBinding>,
     },
 }
 
@@ -142,16 +210,20 @@ impl From<StoredBootWitness> for RoutineBootWitness {
             StoredBootWitness::MacOs {
                 scope,
                 macos_boot_session_id,
+                physical_binding,
             } => Self {
                 scope,
                 boot: BootSession::MacOs(macos_boot_session_id),
+                physical_binding,
             },
             StoredBootWitness::Linux {
                 scope,
                 linux_boot_id,
+                physical_binding,
             } => Self {
                 scope,
                 boot: BootSession::Linux(linux_boot_id),
+                physical_binding,
             },
         }
     }
@@ -159,15 +231,21 @@ impl From<StoredBootWitness> for RoutineBootWitness {
 
 impl From<RoutineBootWitness> for StoredBootWitness {
     fn from(witness: RoutineBootWitness) -> Self {
-        let RoutineBootWitness { scope, boot } = witness;
+        let RoutineBootWitness {
+            scope,
+            boot,
+            physical_binding,
+        } = witness;
         match boot {
             BootSession::MacOs(macos_boot_session_id) => Self::MacOs {
                 scope,
                 macos_boot_session_id,
+                physical_binding,
             },
             BootSession::Linux(linux_boot_id) => Self::Linux {
                 scope,
                 linux_boot_id,
+                physical_binding,
             },
         }
     }
@@ -186,7 +264,27 @@ impl RoutineBootWitness {
         (scope.valid() && scope.runtime.machine_id == boot.machine_id).then_some(Self {
             scope,
             boot: boot.boot,
+            physical_binding: None,
         })
+    }
+
+    /// Prepare physical binding before accepting the ACP spawn. An existing
+    /// unbound run must not be rewritten with a retrospective observation.
+    pub fn new_bound(
+        scope: RoutineBootScope,
+        boot: LocalBootObservation,
+        physical_binding: RoutinePhysicalBootBinding,
+    ) -> Option<Self> {
+        let mut witness = Self::new(scope, boot)?;
+        if !physical_binding.valid() {
+            return None;
+        }
+        witness.physical_binding = Some(physical_binding);
+        Some(witness)
+    }
+
+    pub(super) fn matches_physical(&self, observed: &RoutinePhysicalBootBinding) -> bool {
+        observed.valid() && self.physical_binding.as_ref() == Some(observed)
     }
 
     pub(super) fn matches(
@@ -197,6 +295,10 @@ impl RoutineBootWitness {
         launch_id: Option<&str>,
     ) -> bool {
         self.boot.valid()
+            && self
+                .physical_binding
+                .as_ref()
+                .is_none_or(RoutinePhysicalBootBinding::valid)
             && self
                 .scope
                 .matches(admission, routine_id, routine_run_id, launch_id)

@@ -1,8 +1,21 @@
 //! Trusted boot-session observation on the local host, not a bridge operation.
 
-use svode_core::routines::boot_witness::LocalBootObservation;
+use chrono::{DateTime, Utc};
+use svode_core::routines::{
+    RoutineStoreError,
+    boot_witness::{
+        LocalBootObservation, RoutineBootScope, RoutineBootWitness, RoutinePhysicalBootBinding,
+    },
+    model::ResolvedRoutineOwner,
+    operational::{RoutineRunChangeResult, recover_admitted_run_after_boot},
+    service::RoutineServiceError,
+};
 
-use crate::identity::RuntimeHost;
+use crate::{
+    identity::{ProjectAddressError, RuntimeHost},
+    local::{LocalError, LocalOwner, ProjectLease},
+    project_runtime::ProjectRuntime,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BootSessionReadError {
@@ -37,6 +50,190 @@ pub fn observe_local_boot_session(
     {
         let _ = host;
         Err(BootSessionReadError::UnsupportedPlatform)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RoutineBootRecoveryError {
+    #[error(transparent)]
+    Observation(#[from] BootSessionReadError),
+    #[error(transparent)]
+    Ownership(#[from] LocalError),
+    #[error(transparent)]
+    Address(#[from] ProjectAddressError),
+    #[error(transparent)]
+    Routine(#[from] RoutineServiceError),
+    #[error(transparent)]
+    Store(#[from] RoutineStoreError),
+    #[error("The registered Routine source or runtime owner does not match")]
+    WrongScope,
+    #[error("The prior local runtime instance is still alive")]
+    OldOwnerLive,
+}
+
+/// Capture the immutable observation before accepting a spawn. The caller
+/// persists it in the existing run admission, never in an already admitted
+/// record. The current owner and registered source, not the request or an
+/// environment variable, provide the physical binding.
+pub fn prepare_bound_boot_witness(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    scope: &RoutineBootScope,
+) -> Result<RoutineBootWitness, RoutineBootRecoveryError> {
+    prepare_with_observation(host, owner, lease, scope, observe_local_boot_session(host)?)
+}
+
+fn prepare_with_observation(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    scope: &RoutineBootScope,
+    observation: LocalBootObservation,
+) -> Result<RoutineBootWitness, RoutineBootRecoveryError> {
+    if scope.runtime.instance_id != host.identity().instance_id {
+        return Err(RoutineBootRecoveryError::WrongScope);
+    }
+    let (source, binding) = resolve_physical_source(host, owner, lease, scope)?;
+    // A new admission needs a real current owner. Recovery below never
+    // requires the definition (or its collection) to still exist.
+    use svode_core::routines::{
+        model::{RoutineOwnerInputKind, RoutineOwnerKind},
+        service::resolve_owner,
+    };
+    let input_kind = match scope.owner.kind {
+        RoutineOwnerKind::Project | RoutineOwnerKind::Space => {
+            RoutineOwnerInputKind::RegisteredSpace
+        }
+        RoutineOwnerKind::Collection => RoutineOwnerInputKind::CollectionDirectory,
+    };
+    let current = resolve_owner(
+        &source.project_path,
+        &source.space_path,
+        &scope.owner.space_id,
+        &scope.owner.owner_path,
+        input_kind,
+    )?;
+    if current.descriptor != scope.owner {
+        return Err(RoutineBootRecoveryError::WrongScope);
+    }
+    RoutineBootWitness::new_bound(scope.clone(), observation, binding)
+        .ok_or(RoutineBootRecoveryError::WrongScope)
+}
+
+/// Recover only a previously bound local run under a new physical owner.
+/// This is a preparation API, not a scheduler, dispatch or admission entry.
+pub async fn recover_run_after_local_boot(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    project_runtime: &ProjectRuntime,
+    scope: &RoutineBootScope,
+) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+    recover_with_observation(
+        host,
+        owner,
+        lease,
+        project_runtime,
+        scope,
+        observe_local_boot_session(host)?,
+        Utc::now(),
+    )
+    .await
+}
+
+async fn recover_with_observation(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    project_runtime: &ProjectRuntime,
+    scope: &RoutineBootScope,
+    observation: LocalBootObservation,
+    observed_at: DateTime<Utc>,
+) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
+    let (source, binding) = resolve_physical_source(host, owner, lease, scope)?;
+    require_old_owner_ended(owner, scope)?;
+    // Use the same per-owner pool and initializer lock. No creating,
+    // rebuilding or quarantining an absent or damaged store for recovery.
+    project_runtime
+        .routines()
+        .reopen_current_verified(&source.index_key, &source.space_path)
+        .await?;
+    // Re-resolve after the asynchronous reopen, while the exact physical
+    // lease is still held. Core re-reads the row and compares this binding
+    // in the same write transaction that applies the terminal outcome.
+    let (current, current_binding) = resolve_physical_source(host, owner, lease, scope)?;
+    if source.index_key != current.index_key || binding != current_binding {
+        return Err(RoutineBootRecoveryError::WrongScope);
+    }
+    require_old_owner_ended(owner, scope)?;
+    let pool = project_runtime
+        .routines()
+        .reopen_current_verified(&current.index_key, &current.space_path)
+        .await?;
+    Ok(recover_admitted_run_after_boot(
+        &pool,
+        scope,
+        &current_binding,
+        Some(observation),
+        observed_at,
+    )
+    .await?)
+}
+
+fn require_old_owner_ended(
+    owner: &LocalOwner,
+    scope: &RoutineBootScope,
+) -> Result<(), RoutineBootRecoveryError> {
+    if owner.instance_alive(scope.runtime.instance_id)? {
+        return Err(RoutineBootRecoveryError::OldOwnerLive);
+    }
+    Ok(())
+}
+
+fn resolve_physical_source(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    scope: &RoutineBootScope,
+) -> Result<(ResolvedRoutineOwner, RoutinePhysicalBootBinding), RoutineBootRecoveryError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use crate::identity::ProjectAddress;
+        use svode_core::routines::{
+            model::{RoutineOwnerInputKind, RoutineOwnerKind},
+            service::resolve_owner,
+        };
+        let address = ProjectAddress {
+            machine_id: scope.runtime.machine_id,
+            project_id: scope.project_id.clone(),
+        };
+        let space_id = &scope.owner.space_id;
+        let space =
+            host.resolve_space(&address, (space_id != "root").then_some(space_id.as_str()))?;
+        // Resolve the registered Space itself to get the existing
+        // operational store key. The immutable historic collection owner
+        // belongs to the run record, not today's collection/definition.
+        let source = resolve_owner(
+            &space.project_path,
+            &space.space_path,
+            space_id,
+            ".",
+            RoutineOwnerInputKind::RegisteredSpace,
+        )?;
+        if scope.owner.kind != RoutineOwnerKind::Collection && source.descriptor != scope.owner {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        let [installation, ownership, project, space] =
+            owner.physical_project_keys(host, lease, &source.project_path, &source.space_path)?;
+        let binding = RoutinePhysicalBootBinding::new(installation, ownership, project, space)
+            .ok_or(RoutineBootRecoveryError::WrongScope)?;
+        Ok((source, binding))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (host, owner, lease, scope);
+        Err(BootSessionReadError::UnsupportedPlatform.into())
     }
 }
 
@@ -137,3 +334,7 @@ mod tests {
         assert_eq!(Some(after), direct);
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "boot_recovery_tests.rs"]
+mod boot_recovery_tests;

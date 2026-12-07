@@ -3,7 +3,7 @@ use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use super::RoutineStoreError;
-use super::boot_witness::{LocalBootObservation, RoutineBootScope};
+use super::boot_witness::{LocalBootObservation, RoutineBootScope, RoutinePhysicalBootBinding};
 use super::model::{
     RoutineAction, RoutineCatalogSnapshot, RoutineDefinition, RoutineExecutionAgent,
     RoutineExecutionOwner, RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerDescriptor,
@@ -850,6 +850,7 @@ pub async fn change_admitted_run(
 pub async fn recover_admitted_run_after_boot(
     pool: &SqlitePool,
     verified_scope: &RoutineBootScope,
+    verified_physical: &RoutinePhysicalBootBinding,
     observation: Option<LocalBootObservation>,
     observed_at: DateTime<Utc>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
@@ -866,8 +867,13 @@ pub async fn recover_admitted_run_after_boot(
         return Ok(WrongOwner);
     }
     if record
-        .prior_boot_cessation(verified_scope, observation)
-        .is_none()
+        .admission
+        .as_ref()
+        .and_then(|admission| admission.boot_witness.as_ref())
+        .is_none_or(|witness| !witness.matches_physical(verified_physical))
+        || record
+            .prior_boot_cessation(verified_scope, observation)
+            .is_none()
         || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
     {
         return Ok(InvalidTransition);

@@ -60,6 +60,10 @@ struct Instance {
     _election: Option<LockedFile>,
     dir: StateDir,
     identity: OwnerIdentity,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    installation_folder: Folder,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ownership_folder: Folder,
     projects: Mutex<HashMap<Folder, Weak<Claim>>>,
 }
 
@@ -105,6 +109,10 @@ impl LocalOwner {
         // Publish and inspect instance evidence under the same transaction.
         // A temporary lock acquired by an observer is not a live owner.
         let _transaction = ownership_transaction(&dir)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let installation_folder = Folder::read(host.config_dir())?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let ownership_folder = Folder::read(dir.directory())?;
         let instance_id = host.identity().instance_id;
         let liveness = dir.lock_file(&instance_file(instance_id), true)?;
         if !try_exclusive(&liveness)? {
@@ -116,10 +124,20 @@ impl LocalOwner {
                 placement,
                 instance_id,
             },
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            installation_folder,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ownership_folder,
             projects: Mutex::default(),
             _liveness: LockedFile::new(liveness),
             _election: election,
         })))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn elect_for_test(host: &RuntimeHost) -> Result<Self, LocalError> {
+        let dir = StateDir::open(host.config_dir())?;
+        try_elect(host, &dir)?.ok_or(LocalError::OwnershipBusy)
     }
 
     pub fn identity(&self) -> OwnerIdentity {
@@ -135,6 +153,64 @@ impl LocalOwner {
     /// or unreadable file leaves the outcome unknown to the caller.
     pub fn instance_alive(&self, instance: Uuid) -> Result<bool, LocalError> {
         instance_alive(&self.0.dir, instance)
+    }
+
+    /// Observe the existing physical Folder keys under this exact live
+    /// standalone owner and project lease. Replacing an ownership directory
+    /// or any of the held lock files does not carry the former lease to the
+    /// replacement. No claim is taken or reconstructed here.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn physical_project_keys(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        project: &Path,
+        space: &Path,
+    ) -> Result<[String; 4], LocalError> {
+        use std::os::unix::fs::MetadataExt;
+
+        fn same_lock(held: &File, current: &File) -> Result<bool, LocalError> {
+            let held = held.metadata()?;
+            let current = current.metadata()?;
+            Ok((held.dev(), held.ino()) == (current.dev(), current.ino()))
+        }
+
+        let unknown = || LocalError::UnknownOwner(project.to_path_buf());
+        if self.identity().placement != Placement::Standalone
+            || self.identity().instance_id != host.identity().instance_id
+            || !Arc::ptr_eq(&self.0, &lease._claim._instance)
+        {
+            return Err(unknown());
+        }
+        lease.validate(project)?;
+        let dir = StateDir::existing(host.config_dir())?;
+        let installation = Folder::read(host.config_dir())?;
+        let ownership = Folder::read(dir.directory())?;
+        if installation != self.0.installation_folder
+            || ownership != self.0.ownership_folder
+            || Folder::read(self.0.dir.directory())? != ownership
+        {
+            return Err(unknown());
+        }
+        let election = self.0._election.as_ref().ok_or_else(unknown)?;
+        let project_key = lease._claim.folder.lock_name();
+        if !same_lock(election, &dir.lock_file("d", false)?)?
+            || !same_lock(
+                &self.0._liveness,
+                &dir.lock_file(&instance_file(self.identity().instance_id), false)?,
+            )?
+            || !same_lock(&lease._claim._file, &dir.lock_file(&project_key, false)?)?
+        {
+            return Err(unknown());
+        }
+        let space_folder = Folder::read(space)?;
+        lease.validate(project)?;
+        Ok([
+            installation.lock_name(),
+            ownership.lock_name(),
+            project_key,
+            space_folder.lock_name(),
+        ])
     }
 
     pub fn claim_project(&self, project: &Path) -> Result<ProjectLease, LocalError> {

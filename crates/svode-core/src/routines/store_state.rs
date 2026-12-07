@@ -10,8 +10,59 @@ use crate::index::{IndexKey, db};
 
 #[derive(Default)]
 pub struct RoutineStoreState {
-    pools: Mutex<HashMap<IndexKey, SqlitePool>>,
+    pools: Mutex<HashMap<IndexKey, CachedRoutinePool>>,
     open_locks: Mutex<HashMap<IndexKey, Arc<Mutex<()>>>>,
+}
+
+#[derive(Clone)]
+struct CachedRoutinePool {
+    pool: SqlitePool,
+    // File incarnation evidence retained by the existing pool owner. This
+    // is not a project/Space Folder identity or a second ownership lock.
+    verified_file: Option<DatabaseIncarnation>,
+}
+
+/// A mutable database's incarnation, not a content fingerprint. Never
+/// open or close an extra descriptor to a live SQLite file just to observe
+/// identity: on Unix that can release the process's POSIX file locks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DatabaseIncarnation {
+    device: u64,
+    inode: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+fn observe_database_file(space_dir: &Path) -> Option<DatabaseIncarnation> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(storage::database_path(space_dir)).ok()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return None;
+        }
+        Some(DatabaseIncarnation {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created: metadata.created().ok(),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = space_dir;
+        None
+    }
+}
+
+fn verified_file_after_open(
+    before: Option<DatabaseIncarnation>,
+    space_dir: &Path,
+) -> Option<DatabaseIncarnation> {
+    let before = before?;
+    (observe_database_file(space_dir) == Some(before)).then_some(before)
+}
+
+fn unavailable_file() -> RoutineStoreError {
+    RoutineStoreError::General("Cannot verify the physical Routines database of this pool".into())
 }
 
 impl RoutineStoreState {
@@ -30,9 +81,9 @@ impl RoutineStoreState {
             .await
             .get(key)
             .cloned()
-            .filter(|pool| !pool.is_closed())
+            .filter(|entry| !entry.pool.is_closed())
         {
-            return Ok(pool);
+            return Ok(pool.pool);
         }
         let lock = {
             let mut locks = self.open_locks.lock().await;
@@ -48,11 +99,12 @@ impl RoutineStoreState {
             .await
             .get(key)
             .cloned()
-            .filter(|pool| !pool.is_closed())
+            .filter(|entry| !entry.pool.is_closed())
         {
-            return Ok(pool);
+            return Ok(pool.pool);
         }
         self.pools.lock().await.remove(key);
+        let before = observe_database_file(space_dir);
         let previously_created = authority::storage_was_created(space_dir)?;
         let outcome =
             storage::open_pool(&storage::database_path(space_dir), previously_created).await?;
@@ -68,9 +120,15 @@ impl RoutineStoreState {
         let mut pools = self.pools.lock().await;
         if let Some(existing) = pools.get(key) {
             db::close_pool(&outcome.pool).await;
-            return Ok(existing.clone());
+            return Ok(existing.pool.clone());
         }
-        pools.insert(key.clone(), outcome.pool.clone());
+        pools.insert(
+            key.clone(),
+            CachedRoutinePool {
+                pool: outcome.pool.clone(),
+                verified_file: verified_file_after_open(before, space_dir),
+            },
+        );
         Ok(outcome.pool)
     }
 
@@ -80,6 +138,27 @@ impl RoutineStoreState {
         &self,
         key: &IndexKey,
         space_dir: &Path,
+    ) -> Result<SqlitePool, RoutineStoreError> {
+        self.reopen_current_inner(key, space_dir, false).await
+    }
+
+    /// Recovery must not trust a cached connection opened against a different
+    /// file that later moved/reappeared at the registered Space path. Keep
+    /// the same single pool owner and refuse unknown/stale evidence without
+    /// closing live readers or constructing a competing pool.
+    pub async fn reopen_current_verified(
+        &self,
+        key: &IndexKey,
+        space_dir: &Path,
+    ) -> Result<SqlitePool, RoutineStoreError> {
+        self.reopen_current_inner(key, space_dir, true).await
+    }
+
+    async fn reopen_current_inner(
+        &self,
+        key: &IndexKey,
+        space_dir: &Path,
+        verify_file: bool,
     ) -> Result<SqlitePool, RoutineStoreError> {
         let lock = {
             let mut locks = self.open_locks.lock().await;
@@ -95,13 +174,34 @@ impl RoutineStoreState {
             .await
             .get(key)
             .cloned()
-            .filter(|pool| !pool.is_closed())
+            .filter(|entry| !entry.pool.is_closed())
         {
-            return Ok(pool);
+            if verify_file
+                && (pool.verified_file.is_none()
+                    || observe_database_file(space_dir) != pool.verified_file)
+            {
+                return Err(unavailable_file());
+            }
+            return Ok(pool.pool);
         }
         self.pools.lock().await.remove(key);
+        let before = observe_database_file(space_dir);
+        if verify_file && before.is_none() {
+            return Err(unavailable_file());
+        }
         let pool = storage::reopen_current_pool(&storage::database_path(space_dir)).await?;
-        self.pools.lock().await.insert(key.clone(), pool.clone());
+        let verified_file = verified_file_after_open(before, space_dir);
+        if verify_file && verified_file.is_none() {
+            db::close_pool(&pool).await;
+            return Err(unavailable_file());
+        }
+        self.pools.lock().await.insert(
+            key.clone(),
+            CachedRoutinePool {
+                pool: pool.clone(),
+                verified_file,
+            },
+        );
         Ok(pool)
     }
 
@@ -129,7 +229,7 @@ impl RoutineStoreState {
         let _guard = lock.lock().await;
         if let Some(pool) = self.pools.lock().await.remove(key) {
             tracing::info!(?key, "closing routines pool");
-            db::close_pool(&pool).await;
+            db::close_pool(&pool.pool).await;
         }
     }
 

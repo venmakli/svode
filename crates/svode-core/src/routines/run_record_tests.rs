@@ -1,5 +1,7 @@
 use super::*;
-use crate::routines::boot_witness::{LocalBootObservation, RoutineBootScope, RoutineBootWitness};
+use crate::routines::boot_witness::{
+    LocalBootObservation, RoutineBootScope, RoutineBootWitness, RoutinePhysicalBootBinding,
+};
 use crate::routines::model::{
     CollectionEvent, RoutineActionTarget, RoutineLiveEvidence, RoutinePendingInputKind,
 };
@@ -9,6 +11,16 @@ use crate::runtime::identity::CallerIdentity;
 const ACCEPTED: &str = "2026-12-05T12:00:00Z";
 const LATER: &str = "2026-12-05T12:00:01Z";
 const ENDED: &str = "2026-12-05T12:00:02Z";
+
+fn physical_binding() -> RoutinePhysicalBootBinding {
+    RoutinePhysicalBootBinding::new(
+        "p-1-1".into(),
+        "p-1-2".into(),
+        "p-1-3".into(),
+        "p-1-4".into(),
+    )
+    .unwrap()
+}
 
 fn time(value: &str) -> DateTime<Utc> {
     value.parse().unwrap()
@@ -585,6 +597,7 @@ async fn original_schema_and_readers_remain_compatible_without_activating_writer
         recover_admitted_run_after_boot(
             &a,
             &scope,
+            &physical_binding(),
             LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()),
             time(ENDED),
         )
@@ -863,6 +876,17 @@ fn boot_witness_preserves_exact_macos_json_and_distinguishes_linux() {
             serde_json::from_str::<RoutineBootWitness>(&expected).unwrap(),
             witness
         );
+        let bound =
+            RoutineBootWitness::new_bound(scope.clone(), current, physical_binding()).unwrap();
+        let stored = serde_json::to_value(&bound).unwrap();
+        assert_eq!(
+            stored["physicalBinding"],
+            serde_json::to_value(physical_binding()).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<RoutineBootWitness>(stored).unwrap(),
+            bound
+        );
         let mut mixed = serde_json::to_value(&witness).unwrap();
         let other_field = platform.other().json_field();
         for value in [serde_json::json!(other_boot), serde_json::Value::Null] {
@@ -1048,9 +1072,15 @@ async fn old_admission_without_boot_metadata_cannot_gain_witness_on_replay_case(
             .is_none()
     );
     assert_eq!(
-        recover_admitted_run_after_boot(&a, &scope, Some(current), time(ENDED))
-            .await
-            .unwrap(),
+        recover_admitted_run_after_boot(
+            &a,
+            &scope,
+            &physical_binding(),
+            Some(current),
+            time(ENDED)
+        )
+        .await
+        .unwrap(),
         RoutineRunChangeResult::InvalidTransition
     );
     assert_eq!(record(&a, "accepted").await, original);
@@ -1163,6 +1193,7 @@ async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback_case
             recover_admitted_run_after_boot(
                 &a,
                 &boot_scope(&admission, "accepted"),
+                &physical_binding(),
                 Some(observe(machine, Uuid::new_v4())),
                 time(ENDED),
             )
@@ -1253,7 +1284,8 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
         let machine = scope.runtime.machine_id;
         let observation = platform.observe(machine, boot);
         let changed = platform.observe(machine, next_boot);
-        admission.boot_witness = RoutineBootWitness::new(scope.clone(), observation.unwrap());
+        admission.boot_witness =
+            RoutineBootWitness::new_bound(scope.clone(), observation.unwrap(), physical_binding());
         let key = Some(Uuid::new_v4());
         let def = definition();
         admit_run(&a, run("accepted", &def, &admission, key))
@@ -1290,6 +1322,17 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
         let b = pool(&path).await;
         let accepted = record(&b, "accepted").await;
         assert!(accepted.blocks_relaunch(&RoutineLiveEvidence::default()));
+        for field in ["installation", "ownership", "project", "space"] {
+            let mut physical = serde_json::to_value(physical_binding()).unwrap();
+            physical[field] = serde_json::json!("p-2-a");
+            let physical = serde_json::from_value::<RoutinePhysicalBootBinding>(physical).unwrap();
+            assert_eq!(
+                recover_admitted_run_after_boot(&b, &scope, &physical, changed, time(ENDED))
+                    .await
+                    .unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+        }
 
         for unproven in [
             None,
@@ -1298,9 +1341,15 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
             platform.other().observe(machine, next_boot),
         ] {
             assert_eq!(
-                recover_admitted_run_after_boot(&b, &scope, unproven, time(ENDED))
-                    .await
-                    .unwrap(),
+                recover_admitted_run_after_boot(
+                    &b,
+                    &scope,
+                    &physical_binding(),
+                    unproven,
+                    time(ENDED)
+                )
+                .await
+                .unwrap(),
                 RoutineRunChangeResult::InvalidTransition
             );
         }
@@ -1326,9 +1375,15 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
             },
         ] {
             assert_eq!(
-                recover_admitted_run_after_boot(&b, &wrong, changed, time(ENDED))
-                    .await
-                    .unwrap(),
+                recover_admitted_run_after_boot(
+                    &b,
+                    &wrong,
+                    &physical_binding(),
+                    changed,
+                    time(ENDED)
+                )
+                .await
+                .unwrap(),
                 RoutineRunChangeResult::InvalidTransition
             );
         }
@@ -1340,9 +1395,15 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
             ..scope.clone()
         };
         assert_eq!(
-            recover_admitted_run_after_boot(&b, &replacement, changed, time(ENDED))
-                .await
-                .unwrap(),
+            recover_admitted_run_after_boot(
+                &b,
+                &replacement,
+                &physical_binding(),
+                changed,
+                time(ENDED)
+            )
+            .await
+            .unwrap(),
             RoutineRunChangeResult::WrongOwner
         );
         let other = RoutineBootScope {
@@ -1350,16 +1411,22 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
             ..scope.clone()
         };
         assert_eq!(
-            recover_admitted_run_after_boot(&b, &other, changed, time(ENDED))
+            recover_admitted_run_after_boot(&b, &other, &physical_binding(), changed, time(ENDED))
                 .await
                 .unwrap(),
             RoutineRunChangeResult::NotFound
         );
         // A reboot proof does not override ordinary monotonic write times.
         assert_eq!(
-            recover_admitted_run_after_boot(&b, &scope, changed, time(ACCEPTED))
-                .await
-                .unwrap(),
+            recover_admitted_run_after_boot(
+                &b,
+                &scope,
+                &physical_binding(),
+                changed,
+                time(ACCEPTED)
+            )
+            .await
+            .unwrap(),
             RoutineRunChangeResult::InvalidTransition
         );
         assert_eq!(record(&b, "accepted").await, accepted);
@@ -1371,7 +1438,7 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
         );
 
         assert_eq!(
-            recover_admitted_run_after_boot(&b, &scope, changed, time(ENDED))
+            recover_admitted_run_after_boot(&b, &scope, &physical_binding(), changed, time(ENDED))
                 .await
                 .unwrap(),
             RoutineRunChangeResult::Applied
@@ -1390,7 +1457,7 @@ async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen()
         assert_eq!(terminal, expected);
         assert!(!terminal.blocks_relaunch(&RoutineLiveEvidence::default()));
         assert_eq!(
-            recover_admitted_run_after_boot(&c, &scope, changed, time(ENDED))
+            recover_admitted_run_after_boot(&c, &scope, &physical_binding(), changed, time(ENDED))
                 .await
                 .unwrap(),
             RoutineRunChangeResult::InvalidTransition
@@ -1433,13 +1500,15 @@ async fn boot_recovery_and_late_writer_can_settle_the_run_only_once() {
     let scope = boot_scope(&admission, "race");
     let observation =
         LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4());
-    admission.boot_witness = RoutineBootWitness::new(scope.clone(), observation.unwrap());
+    admission.boot_witness =
+        RoutineBootWitness::new_bound(scope.clone(), observation.unwrap(), physical_binding());
     let changed = LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4());
     admit_run(&a, run("race", &definition(), &admission, None))
         .await
         .unwrap();
+    let physical = physical_binding();
     let (recovery, late_writer) = tokio::join!(
-        recover_admitted_run_after_boot(&a, &scope, changed, time(ENDED)),
+        recover_admitted_run_after_boot(&a, &scope, &physical, changed, time(ENDED)),
         change_admitted_run(
             &b,
             "race",
@@ -1473,7 +1542,7 @@ async fn boot_recovery_and_late_writer_can_settle_the_run_only_once() {
     }
     assert_eq!(record(&a, "race").await, terminal);
     assert_eq!(
-        recover_admitted_run_after_boot(&a, &scope, changed, time(ENDED))
+        recover_admitted_run_after_boot(&a, &scope, &physical_binding(), changed, time(ENDED))
             .await
             .unwrap(),
         RoutineRunChangeResult::InvalidTransition
