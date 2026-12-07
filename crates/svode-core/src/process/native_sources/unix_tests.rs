@@ -79,6 +79,16 @@ fn make_fixture(source: &Path, executable: &Path, marker: u8) {
 }
 
 #[test]
+fn current_native_source_is_the_actual_loaded_generation() {
+    let current = observe_current_native_source().unwrap();
+    assert_eq!(
+        current.path(),
+        std::env::current_exe().unwrap().canonicalize().unwrap()
+    );
+    assert_eq!(observe_current_native_source().unwrap(), current);
+}
+
+#[test]
 fn native_source_scope_refuses_nonabsolute_or_parent_paths() {
     assert_eq!(
         observe_known_live_sources(Path::new("relative"), &[]),

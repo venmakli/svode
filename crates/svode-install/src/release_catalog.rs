@@ -81,10 +81,27 @@ impl DesktopReleaseTarget {
         )
     }
 
+    /// Exact binary location in the supported native package, not an
+    /// arbitrary executable catalog entry or a stable launcher alias.
+    pub fn is_installed_binary(self, relative: &std::path::Path) -> bool {
+        relative.parent() == Some(std::path::Path::new(self.binary_directory()))
+            && relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| BINARIES.contains(&name))
+    }
+
+    fn binary_directory(self) -> &'static str {
+        match self {
+            Self::MacosUniversal => "Contents/MacOS",
+            Self::LinuxAmd64 => "usr/bin",
+        }
+    }
+
     fn required_files(self) -> impl Iterator<Item = (String, bool)> {
-        let (bin, payload, platform) = match self {
+        let bin = self.binary_directory();
+        let (payload, platform) = match self {
             Self::MacosUniversal => (
-                "Contents/MacOS",
                 "Contents/Resources/plugins/svode",
                 [
                     "Contents/Info.plist",
@@ -93,7 +110,6 @@ impl DesktopReleaseTarget {
                 ],
             ),
             Self::LinuxAmd64 => (
-                "usr/bin",
                 "usr/lib/Svode/plugins/svode",
                 [
                     "usr/share/applications/Svode.desktop",
@@ -373,6 +389,29 @@ pub fn verify_desktop_release_catalog(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn exact_native_installed_binary_paths_only() {
+        use std::path::Path;
+        for (target, dir) in [
+            (DesktopReleaseTarget::MacosUniversal, "Contents/MacOS"),
+            (DesktopReleaseTarget::LinuxAmd64, "usr/bin"),
+        ] {
+            for binary in BINARIES {
+                assert!(target.is_installed_binary(&Path::new(dir).join(binary)));
+            }
+            for wrong in [
+                "svode",
+                "bin/svode",
+                "foo/usr/bin/svode",
+                ".svode/active/bin/svode",
+                "Contents/Resources/plugins/svode/bin/svode",
+            ] {
+                assert!(!target.is_installed_binary(Path::new(wrong)));
+            }
+            assert!(!target.is_installed_binary(&Path::new(dir).join("svode-remote-agent")));
+        }
+    }
 
     const VERSION: &str = "0.0.12";
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

@@ -18,6 +18,44 @@ pub enum NativeSourceProcessError {
     GenerationUnverified,
 }
 
+/// An exact observation of the actual current process image. This does not
+/// inspect other processes, grant authority, or attest installed package bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CurrentNativeSource {
+    path: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    generation: native::Generation,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    identity: native::FileIdentity,
+}
+
+impl CurrentNativeSource {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::fmt::Debug for CurrentNativeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurrentNativeSource")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Derive the current executable from the native live-process observer, not
+/// argv, environment or a caller path. Re-observe around installed-source
+/// checks and compare the exact observations; they must agree.
+pub fn observe_current_native_source() -> Result<CurrentNativeSource, NativeSourceProcessError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        native::observe_current_source()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(NativeSourceProcessError::UnsupportedPlatform)
+    }
+}
+
 /// A scoped negative observation, never proof of whole-installation drain,
 /// reboot eligibility, retirement continuity or admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -179,6 +179,25 @@ fn verify_current(
     }
 }
 
+pub(super) fn observe_current_source() -> Result<CurrentNativeSource, NativeSourceProcessError> {
+    use NativeSourceProcessError::CurrentImageUnverified;
+    // SAFETY: current PID and effective UID, never caller-provided values.
+    let (pid, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+    let Presence::Present(loaded) = platform::loaded_path(pid) else {
+        return Err(CurrentImageUnverified);
+    };
+    if loaded.deleted {
+        return Err(CurrentImageUnverified);
+    }
+    let identity = FileIdentity::read(&loaded.path).ok_or(CurrentImageUnverified)?;
+    let generation = verify_current(pid, uid, &loaded.path, &identity)?;
+    Ok(CurrentNativeSource {
+        path: loaded.path,
+        generation,
+        identity,
+    })
+}
+
 pub(super) fn observe(
     current_source: &Path,
     supported_locations: &[PathBuf],
