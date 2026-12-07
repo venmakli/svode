@@ -1,0 +1,664 @@
+//! Prepared, installation-local discovery of original Routine sources.
+//! A marker is only a reason to investigate an exact store. It is never a
+//! run record, a recovery receipt, permission to dispatch or cessation proof.
+
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use svode_core::git::path::{RootMode, normalize_repo_relative};
+use svode_core::routines::{
+    RoutineStoreError,
+    boot_witness::RoutinePhysicalBootBinding,
+    model::{
+        RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
+        RoutineOwnerKind,
+    },
+    operational::{NewAdmittedRoutineRun, validate_admission},
+    store_state::DatabaseIncarnation,
+};
+use svode_core::runtime::identity::RuntimeIdentity;
+use uuid::Uuid;
+
+use super::{Folder, LocalOwner, LockedFile, ProjectLease, StateDir, lock_ownership_transaction};
+use crate::{
+    identity::RuntimeHost,
+    local::LocalError,
+    project_runtime::ProjectRuntime,
+    routine_execution::boot_witness::{
+        RoutineBootRecoveryError, resolve_registered_routine_source,
+    },
+};
+
+const RESERVED_PREFIX: &str = "routine-discovery-";
+const PREFIX: &str = "routine-discovery-v1-";
+const MAX_MARKER_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RoutineDiscoveryError {
+    #[error(transparent)]
+    Ownership(#[from] LocalError),
+    #[error(transparent)]
+    Source(#[from] RoutineBootRecoveryError),
+    #[error(transparent)]
+    Store(#[from] RoutineStoreError),
+    #[error("Cannot verify the immutable Routine discovery evidence")]
+    Unverified,
+    #[error("Cannot access Routine discovery evidence: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Host-generated identity of one intended admission; exact retries use the
+/// same intent, and no request or persisted record can construct one.
+pub struct RoutineDiscoveryIntent(Uuid);
+
+impl RoutineDiscoveryIntent {
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.0
+    }
+}
+
+/// Discovery evidence returned only by the accepting owner's verified
+/// namespace. Its original source may no longer be registered or accessible.
+pub struct RoutineDiscoveryMarker(MarkerRecord);
+
+impl RoutineDiscoveryMarker {
+    pub fn intent_id(&self) -> Uuid {
+        self.0.binding.intent_id
+    }
+    pub fn project_id(&self) -> &str {
+        &self.0.binding.project_id
+    }
+    pub fn routine_id(&self) -> &str {
+        &self.0.binding.routine_id
+    }
+    pub fn routine_run_id(&self) -> &str {
+        &self.0.binding.routine_run_id
+    }
+    pub fn owner(&self) -> &RoutineOwnerDescriptor {
+        &self.0.binding.owner
+    }
+    pub fn runtime(&self) -> RoutineExecutionOwner {
+        self.0.binding.runtime
+    }
+    pub fn action(&self) -> RoutineActionType {
+        self.0.binding.action
+    }
+    pub fn execution_scope_id(&self) -> Option<Uuid> {
+        self.0.binding.execution_scope_id
+    }
+    pub fn physical_binding(&self) -> &RoutinePhysicalBootBinding {
+        &self.0.binding.physical
+    }
+    pub fn database_incarnation(&self) -> DatabaseIncarnation {
+        self.0.binding.database
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MarkerBinding {
+    intent_id: Uuid,
+    project_id: String,
+    routine_id: String,
+    routine_run_id: String,
+    owner: RoutineOwnerDescriptor,
+    runtime: RoutineExecutionOwner,
+    action: RoutineActionType,
+    execution_scope_id: Option<Uuid>,
+    physical: RoutinePhysicalBootBinding,
+    database: DatabaseIncarnation,
+}
+
+impl MarkerBinding {
+    fn valid(&self, installation: Folder, namespace: Folder, machine: Uuid) -> bool {
+        let valid_id = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 512
+                && id.trim() == id
+                && id != "."
+                && id != ".."
+                && !id.contains(['/', '\\'])
+                && !id.chars().any(char::is_control)
+        };
+        let owner_path_valid = match self.owner.kind {
+            RoutineOwnerKind::Collection => {
+                normalize_repo_relative(&self.owner.owner_path, RootMode::Reject)
+                    .is_ok_and(|normalized| normalized == self.owner.owner_path)
+            }
+            _ => self.owner.owner_path == ".",
+        };
+        !self.intent_id.is_nil()
+            && valid_id(&self.project_id)
+            && valid_id(&self.routine_id)
+            && valid_id(&self.routine_run_id)
+            && valid_id(&self.owner.space_id)
+            && owner_path_valid
+            && !self.runtime.machine_id.is_nil()
+            && self.runtime.machine_id == machine
+            && !self.runtime.instance_id.is_nil()
+            && match (self.action, self.execution_scope_id) {
+                (RoutineActionType::RunAgent, Some(id)) => !id.is_nil(),
+                (RoutineActionType::UpdateProperties, None) => true,
+                _ => false,
+            }
+            && self.database.is_complete_for_discovery()
+            && self
+                .physical
+                .matches_installation(&installation.lock_name(), &namespace.lock_name())
+    }
+}
+
+/// The marker itself is bound to its original private file incarnation. A
+/// copied/recreated pathname cannot retain a previously written marker.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MarkerFile {
+    device: u64,
+    inode: u64,
+    created: SystemTime,
+}
+
+impl MarkerFile {
+    fn inspect(metadata: &Metadata, uid: u32) -> Result<Self, RoutineDiscoveryError> {
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+            || metadata.ino() == 0
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let created = metadata.created()?;
+        if created.duration_since(SystemTime::UNIX_EPOCH).is_err() {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MarkerRecord {
+    version: u8,
+    file: MarkerFile,
+    binding: MarkerBinding,
+}
+
+fn encode(record: &MarkerRecord) -> Result<Vec<u8>, RoutineDiscoveryError> {
+    let bytes = serde_json::to_vec(record).map_err(|_| RoutineDiscoveryError::Unverified)?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(RoutineDiscoveryError::Unverified);
+    }
+    Ok(bytes)
+}
+
+fn marker_name(intent: Uuid) -> CString {
+    CString::new(format!("{PREFIX}{intent}")).expect("canonical UUID has no NUL")
+}
+
+fn same_snapshot(left: &Metadata, right: &Metadata) -> bool {
+    (
+        left.dev(),
+        left.ino(),
+        left.mode(),
+        left.uid(),
+        left.nlink(),
+        left.size(),
+    ) == (
+        right.dev(),
+        right.ino(),
+        right.mode(),
+        right.uid(),
+        right.nlink(),
+        right.size(),
+    ) && (
+        left.mtime(),
+        left.mtime_nsec(),
+        left.ctime(),
+        left.ctime_nsec(),
+    ) == (
+        right.mtime(),
+        right.mtime_nsec(),
+        right.ctime(),
+        right.ctime_nsec(),
+    )
+}
+
+struct Namespace {
+    dir: StateDir,
+    held: File,
+    installation: Folder,
+    identity: Folder,
+    machine: Uuid,
+}
+
+impl Namespace {
+    fn valid_binding(&self, binding: &MarkerBinding) -> bool {
+        binding.valid(self.installation, self.identity, self.machine)
+    }
+
+    fn open_entry(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        open_at(
+            &self.held,
+            name,
+            flags | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0o600,
+        )
+    }
+
+    fn require_private_permissions(&self, file: &File) -> Result<(), RoutineDiscoveryError> {
+        svode_install::require_plain_unix_descriptor_permissions(self.dir.directory(), file)
+            .map_err(|_| RoutineDiscoveryError::Unverified)
+    }
+
+    fn read(
+        &self,
+        name: &CStr,
+        writable: bool,
+    ) -> Result<(MarkerRecord, File), RoutineDiscoveryError> {
+        let mut file = self.open_entry(
+            name,
+            if writable {
+                libc::O_RDWR
+            } else {
+                libc::O_RDONLY
+            },
+        )?;
+        let before = file.metadata()?;
+        self.require_private_permissions(&file)?;
+        let identity = MarkerFile::inspect(&before, self.dir.uid)?;
+        if before.len() == 0 || before.len() > MAX_MARKER_BYTES as u64 {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take((MAX_MARKER_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let record: MarkerRecord =
+            serde_json::from_slice(&bytes).map_err(|_| RoutineDiscoveryError::Unverified)?;
+        // The encoding is written only by this owner. Canonical readback
+        // additionally rejects ignored/duplicate nested fields and
+        // noncanonical UUIDs, even when the existing domain serde types
+        // are deliberately tolerant of their legacy representations.
+        if record.version != 1
+            || record.file != identity
+            || !self.valid_binding(&record.binding)
+            || marker_name(record.binding.intent_id).as_c_str() != name
+            || encode(&record)? != bytes
+            || !same_snapshot(&before, &file.metadata()?)
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let current = self.open_entry(name, libc::O_RDONLY)?;
+        self.require_private_permissions(&current)?;
+        if !same_snapshot(&before, &current.metadata()?) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok((record, file))
+    }
+
+    fn persist(
+        &self,
+        binding: MarkerBinding,
+    ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
+        if !self.valid_binding(&binding) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        // Bound the binding before exclusive creation, not after making a
+        // malformed marker that would need a separate recovery decision.
+        if serde_json::to_vec(&binding)
+            .map_err(|_| RoutineDiscoveryError::Unverified)?
+            .len()
+            > MAX_MARKER_BYTES / 2
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let name = marker_name(binding.intent_id);
+        let record = match self.open_entry(&name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) {
+            Ok(mut file) => {
+                self.require_private_permissions(&file)?;
+                let record = MarkerRecord {
+                    version: 1,
+                    file: MarkerFile::inspect(&file.metadata()?, self.dir.uid)?,
+                    binding: binding.clone(),
+                };
+                file.write_all(&encode(&record)?)?;
+                file.sync_all()?;
+                // No rename or overwrite. If any of these operations fail,
+                // the incomplete marker stays visible to discovery as a blocker.
+                self.held.sync_all()?;
+                let (readback, _) = self.read(&name, false)?;
+                if readback != record {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+                record
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let (record, file) = self.read(&name, true)?;
+                if record.binding != binding {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+                // An earlier exact write might have failed its sync. An
+                // exact retry must establish durability again before success.
+                file.sync_all()?;
+                self.held.sync_all()?;
+                let (readback, _) = self.read(&name, false)?;
+                if readback != record {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+                record
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(RoutineDiscoveryMarker(record))
+    }
+
+    fn inventory(&self) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
+        let before = self.held.metadata()?;
+        let names = names_in(&self.held)?;
+        let mut markers = Vec::with_capacity(names.len());
+        for name in names {
+            markers.push(RoutineDiscoveryMarker(self.read(&name, false)?.0));
+        }
+        if !same_snapshot(&before, &self.held.metadata()?) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(markers)
+    }
+}
+
+fn open_at(
+    directory: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<File> {
+    // SAFETY: the descriptor is live, the CStr is NUL terminated, and we
+    // own any descriptor returned by the native openat call.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+struct DirectoryStream(*mut libc::DIR);
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        // SAFETY: this stream owns the descriptor passed to fdopendir.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn errno_address() -> *mut libc::c_int {
+    // SAFETY: native thread-local errno.
+    unsafe { libc::__error() }
+}
+#[cfg(target_os = "linux")]
+fn errno_address() -> *mut libc::c_int {
+    // SAFETY: native thread-local errno.
+    unsafe { libc::__errno_location() }
+}
+
+fn names_in(directory: &File) -> Result<BTreeSet<CString>, RoutineDiscoveryError> {
+    let names = open_at(
+        directory,
+        c".",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    )?;
+    // SAFETY: fdopendir takes descriptor ownership only on success.
+    let stream = unsafe { libc::fdopendir(names.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    std::mem::forget(names);
+    let stream = DirectoryStream(stream);
+    let mut result = BTreeSet::new();
+    loop {
+        let errno = errno_address();
+        // SAFETY: readdir reports errors via errno. The returned entry is
+        // valid until the next call on this exclusively owned stream.
+        let entry = unsafe {
+            *errno = 0;
+            libc::readdir(stream.0)
+        };
+        if entry.is_null() {
+            if unsafe { *errno } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        // A case-aliased reserved name is not an unrelated file. On a
+        // case-insensitive installation it can collide with the exact
+        // canonical marker path; refuse its spelling on every platform.
+        if !name
+            .to_bytes()
+            .get(..RESERVED_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_PREFIX.as_bytes()))
+        {
+            continue;
+        }
+        let id = name
+            .to_str()
+            .ok()
+            .and_then(|name| name.strip_prefix(PREFIX))
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .filter(|id| !id.is_nil())
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        if marker_name(id).as_c_str() != name || !result.insert(name.to_owned()) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+    }
+    Ok(result)
+}
+
+impl LocalOwner {
+    fn discovery_transaction(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<LockedFile, RoutineDiscoveryError> {
+        let (dir, _, _) = self.verified_namespace(host, host.config_dir())?;
+        // A discovery-only read must not create a transaction file in a
+        // directory that no longer contains this owner's leases.
+        Ok(lock_ownership_transaction(dir.lock_file("p", false)?)?)
+    }
+
+    fn checked_discovery_namespace(
+        &self,
+        host: &RuntimeHost,
+        transaction: &LockedFile,
+    ) -> Result<Namespace, RoutineDiscoveryError> {
+        let (dir, installation, identity) = self.verified_namespace(host, host.config_dir())?;
+        if !dir.matches_lock("p", transaction)? {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let (machine, account) = RuntimeIdentity::read_local(host.config_dir())
+            .map_err(|_| RoutineDiscoveryError::Unverified)?;
+        if machine.id != host.identity().machine.id || account != host.identity().owner() {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let held = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.directory())?;
+        let metadata = held.metadata()?;
+        if Folder::from_metadata(&metadata) != Some(identity)
+            || metadata.uid() != dir.uid
+            || metadata.mode() & 0o7077 != 0
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        svode_install::require_plain_unix_descriptor_permissions(dir.directory(), &held)
+            .map_err(|_| RoutineDiscoveryError::Unverified)?;
+        Ok(Namespace {
+            dir,
+            held,
+            installation,
+            identity,
+            machine: machine.id,
+        })
+    }
+
+    fn recheck_discovery_namespace(
+        &self,
+        host: &RuntimeHost,
+        transaction: &LockedFile,
+        namespace: &Namespace,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let current = self.checked_discovery_namespace(host, transaction)?;
+        if (current.installation, current.identity, current.machine)
+            != (
+                namespace.installation,
+                namespace.identity,
+                namespace.machine,
+            )
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let metadata = namespace.held.metadata()?;
+        if Folder::from_metadata(&metadata) != Some(namespace.identity)
+            || metadata.uid() != namespace.dir.uid
+            || metadata.mode() & 0o7077 != 0
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        namespace.require_private_permissions(&namespace.held)?;
+        Ok(())
+    }
+
+    /// Store the original claimed, registered source before durable
+    /// admission. This prepared operation neither admits the run nor
+    /// starts execution. The caller must already have the protected pool.
+    pub async fn prepare_routine_discovery(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        intent: &RoutineDiscoveryIntent,
+        run: &NewAdmittedRoutineRun<'_>,
+    ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
+        validate_admission(run)?;
+        let admission = run.admission;
+        if admission.runtime.instance_id != host.identity().instance_id
+            || admission.runtime.machine_id != host.identity().machine.id
+            || (matches!(admission.executor, RoutineExecutionAgent::Agent { .. })
+                && admission.execution_scope_id.is_none())
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let observe = || -> Result<_, RoutineDiscoveryError> {
+            let (source, physical) = resolve_registered_routine_source(
+                host,
+                self,
+                lease,
+                &admission.project_id,
+                admission.runtime.machine_id,
+                &admission.owner,
+            )?;
+            if !runtime.routines().is_protected()
+                || !runtime.owns_project_lease(&source.project_path, lease)
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            Ok((source, physical))
+        };
+        let (source, physical) = observe()?;
+        let store = runtime.routines();
+        let database = store
+            .observe_verified_incarnation(&source.index_key, &source.space_path)
+            .await?;
+        let recheck_source = || -> Result<(), RoutineDiscoveryError> {
+            let (current, current_physical) = observe()?;
+            if current.index_key != source.index_key
+                || current.space_path != source.space_path
+                || current_physical != physical
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            Ok(())
+        };
+        let validated_binding = MarkerBinding {
+            intent_id: intent.id(),
+            project_id: admission.project_id.clone(),
+            routine_id: run.routine_id.to_owned(),
+            routine_run_id: run.routine_run_id.to_owned(),
+            owner: admission.owner.clone(),
+            runtime: admission.runtime,
+            action: run.definition.action.kind(),
+            execution_scope_id: admission.execution_scope_id,
+            physical: physical.clone(),
+            database,
+        };
+        let marker = {
+            let transaction = self.discovery_transaction(host)?;
+            let namespace = self.checked_discovery_namespace(host, &transaction)?;
+            recheck_source()?;
+            let marker = namespace.persist(validated_binding)?;
+            self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+            recheck_source()?;
+            marker
+        };
+        // No asynchronous wait while holding the ownership transaction.
+        // Reobserve the same protected pool/claim; failure leaves the
+        // existing marker in place, without any permission to admit.
+        if database
+            != store
+                .observe_verified_incarnation(&source.index_key, &source.space_path)
+                .await?
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        recheck_source()?;
+        let transaction = self.discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let (current, _) = namespace.read(&marker_name(intent.id()), false)?;
+        if current != marker.0 {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        recheck_source()?;
+        Ok(marker)
+    }
+
+    /// Inspect every reserved marker, including sources no longer present
+    /// in today's registry. Unknown evidence is an error, never an empty
+    /// catalog. No marker is removed or used to reopen a project here.
+    pub fn routine_discovery_inventory(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
+        let transaction = self.discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let markers = namespace.inventory()?;
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        Ok(markers)
+    }
+}
+
+#[cfg(test)]
+#[path = "routine_discovery_tests.rs"]
+mod tests;

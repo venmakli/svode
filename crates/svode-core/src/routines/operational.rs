@@ -497,7 +497,10 @@ fn encode_json(value: &impl serde::Serialize) -> Result<String, RoutineStoreErro
     serde_json::to_string(value).map_err(|error| RoutineStoreError::General(error.to_string()))
 }
 
-pub(super) fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), RoutineStoreError> {
+/// The same pure admission validation used inside the atomic store
+/// transaction. Prepared discovery may check it before recording an
+/// intended admission, but that check does not grant dispatch permission.
+pub fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), RoutineStoreError> {
     let metadata = run.admission;
     let valid_owner = !metadata.owner.space_id.is_empty()
         && !metadata.owner.owner_path.is_empty()

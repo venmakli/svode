@@ -468,11 +468,12 @@ pub(super) struct Folder {
 
 impl Folder {
     pub(super) fn read(project: &Path) -> Result<Self, LocalError> {
-        let info = fs::metadata(project)?;
-        if !info.is_dir() {
-            return Err(LocalError::UnknownOwner(project.to_path_buf()));
-        }
-        Ok(Self {
+        Self::from_metadata(&fs::metadata(project)?)
+            .ok_or_else(|| LocalError::UnknownOwner(project.to_path_buf()))
+    }
+
+    pub(super) fn from_metadata(info: &Metadata) -> Option<Self> {
+        info.is_dir().then(|| Self {
             device: info.dev(),
             inode: info.ino(),
         })

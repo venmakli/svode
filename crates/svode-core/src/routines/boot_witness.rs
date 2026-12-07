@@ -148,6 +148,13 @@ impl RoutinePhysicalBootBinding {
         binding.valid().then_some(binding)
     }
 
+    /// Validate persisted physical evidence against the current installation
+    /// namespace without assuming the historic project or Space still
+    /// resolves. This does not prove any old execution or its cessation.
+    pub fn matches_installation(&self, installation: &str, ownership: &str) -> bool {
+        self.valid() && self.installation == installation && self.ownership == ownership
+    }
+
     fn valid(&self) -> bool {
         // Folder::lock_name supplies p-<device>-<file id>. Bound both
         // components, reject noncanonical numbers and the empty identity.

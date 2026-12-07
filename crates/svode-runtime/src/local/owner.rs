@@ -13,6 +13,13 @@ use crate::identity::RuntimeHost;
 use super::platform::{Folder, StateDir};
 use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVAL, try_exclusive};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod routine_discovery;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use routine_discovery::{
+    RoutineDiscoveryError, RoutineDiscoveryIntent, RoutineDiscoveryMarker,
+};
+
 /// An acquired OS lock, including temporary inspection/transaction locks.
 /// On Unix a child between fork and exec can inherit the file description.
 /// Explicitly unlock instead of depending on closing the parent descriptor.
@@ -170,6 +177,39 @@ impl LocalOwner {
         instance_alive(&self.0.dir, instance)
     }
 
+    // Recheck the installation and the standalone instance leases even for
+    // discovery of old sources whose project claim cannot be established.
+    fn verified_namespace(
+        &self,
+        host: &RuntimeHost,
+        subject: &Path,
+    ) -> Result<(StateDir, Folder, Folder), LocalError> {
+        let unknown = || LocalError::UnknownOwner(subject.to_path_buf());
+        if self.identity().placement != Placement::Standalone
+            || self.identity().instance_id != host.identity().instance_id
+        {
+            return Err(unknown());
+        }
+        let dir = StateDir::existing(host.config_dir())?;
+        let installation = Folder::read(host.config_dir())?;
+        let ownership = dir.physical_folder()?;
+        if self.0.physical_folders != Some((installation, ownership))
+            || self.0.dir.physical_folder()? != ownership
+        {
+            return Err(unknown());
+        }
+        let election = self.0._election.as_ref().ok_or_else(unknown)?;
+        if !dir.matches_lock("d", election)?
+            || !dir.matches_lock(
+                &instance_file(self.identity().instance_id),
+                &self.0._liveness,
+            )?
+        {
+            return Err(unknown());
+        }
+        Ok((dir, installation, ownership))
+    }
+
     /// Observe the existing physical Folder keys under this exact live
     /// standalone owner and project lease. Replacing an ownership directory
     /// or any of the held lock files does not carry the former lease to the
@@ -189,23 +229,9 @@ impl LocalOwner {
             return Err(unknown());
         }
         lease.validate(project)?;
-        let dir = StateDir::existing(host.config_dir())?;
-        let installation = Folder::read(host.config_dir())?;
-        let ownership = dir.physical_folder()?;
-        if self.0.physical_folders != Some((installation, ownership))
-            || self.0.dir.physical_folder()? != ownership
-        {
-            return Err(unknown());
-        }
-        let election = self.0._election.as_ref().ok_or_else(unknown)?;
+        let (dir, installation, ownership) = self.verified_namespace(host, project)?;
         let project_key = lease._claim.folder.lock_name();
-        if !dir.matches_lock("d", election)?
-            || !dir.matches_lock(
-                &instance_file(self.identity().instance_id),
-                &self.0._liveness,
-            )?
-            || !dir.matches_lock(&project_key, &lease._claim._file)?
-        {
+        if !dir.matches_lock(&project_key, &lease._claim._file)? {
             return Err(unknown());
         }
         let space_folder = Folder::read(space)?;
@@ -323,7 +349,10 @@ impl LocalOwner {
 /// bytes are irrelevant if the project lock is free; an inspector's temporary
 /// instance lock is never reported as the owner being alive.
 fn ownership_transaction(dir: &StateDir) -> Result<LockedFile, LocalError> {
-    let file = dir.lock_file("p", true)?;
+    lock_ownership_transaction(dir.lock_file("p", true)?)
+}
+
+fn lock_ownership_transaction(file: File) -> Result<LockedFile, LocalError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
         if try_exclusive(&file)? {

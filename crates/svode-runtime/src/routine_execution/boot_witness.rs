@@ -1057,42 +1057,63 @@ fn resolve_physical_source(
 ) -> Result<(ResolvedRoutineOwner, RoutinePhysicalBootBinding), RoutineBootRecoveryError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        use crate::identity::ProjectAddress;
-        use svode_core::routines::{
-            model::{RoutineOwnerInputKind, RoutineOwnerKind},
-            service::resolve_owner,
-        };
-        let address = ProjectAddress {
-            machine_id: scope.runtime.machine_id,
-            project_id: scope.project_id.clone(),
-        };
-        let space_id = &scope.owner.space_id;
-        let space =
-            host.resolve_space(&address, (space_id != "root").then_some(space_id.as_str()))?;
-        // Resolve the registered Space itself to get the existing
-        // operational store key. The immutable historic collection owner
-        // belongs to the run record, not today's collection/definition.
-        let source = resolve_owner(
-            &space.project_path,
-            &space.space_path,
-            space_id,
-            ".",
-            RoutineOwnerInputKind::RegisteredSpace,
-        )?;
-        if scope.owner.kind != RoutineOwnerKind::Collection && source.descriptor != scope.owner {
-            return Err(RoutineBootRecoveryError::WrongScope);
-        }
-        let [installation, ownership, project, space] =
-            owner.physical_project_keys(host, lease, &source.project_path, &source.space_path)?;
-        let binding = RoutinePhysicalBootBinding::new(installation, ownership, project, space)
-            .ok_or(RoutineBootRecoveryError::WrongScope)?;
-        Ok((source, binding))
+        resolve_registered_routine_source(
+            host,
+            owner,
+            lease,
+            &scope.project_id,
+            scope.runtime.machine_id,
+            &scope.owner,
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (host, owner, lease, scope);
         Err(BootSessionReadError::UnsupportedPlatform.into())
     }
+}
+
+/// Resolve the existing operational store of a registered physical Space.
+/// Neither a historic run nor a discovery marker is authority to reopen a
+/// removed/retargeted source.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn resolve_registered_routine_source(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    project_id: &str,
+    machine_id: uuid::Uuid,
+    descriptor: &svode_core::routines::model::RoutineOwnerDescriptor,
+) -> Result<(ResolvedRoutineOwner, RoutinePhysicalBootBinding), RoutineBootRecoveryError> {
+    use crate::identity::ProjectAddress;
+    use svode_core::routines::{
+        model::{RoutineOwnerInputKind, RoutineOwnerKind},
+        service::resolve_owner,
+    };
+    let address = ProjectAddress {
+        machine_id,
+        project_id: project_id.to_owned(),
+    };
+    let space_id = &descriptor.space_id;
+    let space = host.resolve_space(&address, (space_id != "root").then_some(space_id.as_str()))?;
+    // Resolve the registered Space itself to get the existing
+    // operational store key. The immutable historic collection owner
+    // belongs to the run record, not today's collection/definition.
+    let source = resolve_owner(
+        &space.project_path,
+        &space.space_path,
+        space_id,
+        ".",
+        RoutineOwnerInputKind::RegisteredSpace,
+    )?;
+    if descriptor.kind != RoutineOwnerKind::Collection && &source.descriptor != descriptor {
+        return Err(RoutineBootRecoveryError::WrongScope);
+    }
+    let [installation, ownership, project, space] =
+        owner.physical_project_keys(host, lease, &source.project_path, &source.space_path)?;
+    let binding = RoutinePhysicalBootBinding::new(installation, ownership, project, space)
+        .ok_or(RoutineBootRecoveryError::WrongScope)?;
+    Ok((source, binding))
 }
 
 #[cfg(test)]

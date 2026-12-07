@@ -76,6 +76,18 @@ pub use ownership::{
 #[cfg(unix)]
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};
 
+/// The existing native descriptor permission check, also usable by an
+/// installation-local runtime owner. The path is for error context only;
+/// both filesystem and ACL evidence are obtained from the supplied file.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn require_plain_unix_descriptor_permissions(
+    path: &std::path::Path,
+    file: &std::fs::File,
+) -> Result<(), InstallError> {
+    legacy_permissions::require_plain_mode_filesystem(path, file)?;
+    legacy_permissions::no_acl(path, file)
+}
+
 /// Launchers of the stable location, by the file name they run as.
 pub const LAUNCHERS: [&str; 2] = ["svode", "svode-mcp"];
 /// Binaries of every runtime, next to each other.

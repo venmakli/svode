@@ -43,9 +43,10 @@ struct CachedRoutinePool {
 /// A mutable database's incarnation, not a content fingerprint. Never
 /// open or close an extra descriptor to a live SQLite file just to observe
 /// identity on Unix: that can release the process's POSIX file locks.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg(not(windows))]
-struct DatabaseIncarnation {
+pub struct DatabaseIncarnation {
     device: u64,
     inode: u64,
     created: Option<std::time::SystemTime>,
@@ -53,6 +54,16 @@ struct DatabaseIncarnation {
 
 #[cfg(not(windows))]
 impl DatabaseIncarnation {
+    /// Durable discovery needs creation identity as well as the live cache's
+    /// device and inode. Missing native creation evidence cannot distinguish
+    /// a reused inode after an owner restart.
+    pub fn is_complete_for_discovery(&self) -> bool {
+        self.inode != 0
+            && self
+                .created
+                .is_some_and(|creation| creation.duration_since(std::time::UNIX_EPOCH).is_ok())
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
@@ -476,6 +487,38 @@ impl RoutineStoreState {
             .await
     }
 
+    /// Observe only the incarnation already verified by this protected
+    /// store owner. No opening, initialization, fallback or extra SQLite
+    /// file descriptor. This is discovery evidence, not admission authority.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn observe_verified_incarnation(
+        &self,
+        key: &IndexKey,
+        space_dir: &Path,
+    ) -> Result<DatabaseIncarnation, RoutineStoreError> {
+        if !self.is_protected() {
+            return Err(unavailable_file());
+        }
+        let _scope = self.hold_scope(key, space_dir).await?;
+        let lock = self
+            .open_locks
+            .lock()
+            .await
+            .get(key)
+            .cloned()
+            .ok_or_else(unavailable_file)?;
+        let _guard = lock.lock().await;
+        let _current = self.hold_scope(key, space_dir).await?;
+        let entry = self.cached(key).await.ok_or_else(unavailable_file)?;
+        verify_storage_directory(space_dir)?;
+        let identity = entry.verified_file.ok_or_else(unavailable_file)?;
+        self.use_cached(space_dir, entry, ReopenPolicy::VerifiedCurrent)?;
+        if !identity.is_complete_for_discovery() {
+            return Err(unavailable_file());
+        }
+        Ok(identity)
+    }
+
     async fn cached(&self, key: &IndexKey) -> Option<CachedRoutinePool> {
         self.pools
             .lock()
@@ -846,6 +889,74 @@ mod prepared_tests {
                 Ok(Box::new(()) as Box<dyn Send + Sync>)
             })
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_incarnation_observes_only_the_current_verified_cache() {
+        let (root, key) = fixture();
+        let store = RoutineStoreState::protected_initial_open(Arc::new(IsolatedScope));
+        assert!(
+            store
+                .observe_verified_incarnation(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert!(!storage::database_path(root.path()).exists());
+        let pool = store
+            .prepare_verified_initial(&key, root.path())
+            .await
+            .unwrap();
+        let first = store
+            .observe_verified_incarnation(&key, root.path())
+            .await
+            .unwrap();
+        assert!(first.is_complete_for_discovery());
+        let serialized = serde_json::to_vec(&first).unwrap();
+        let decoded = serde_json::from_slice::<DatabaseIncarnation>(&serialized).unwrap();
+        assert!(first == decoded);
+        assert!(!pool.is_closed());
+
+        // The same physical file moved out and a different regular file
+        // given the same name must not be mistaken for this live cache.
+        let db_path = storage::database_path(root.path());
+        let moved = root.path().join("original.sqlite");
+        fs::rename(&db_path, &moved).unwrap();
+        fs::copy(&moved, &db_path).unwrap();
+        assert!(
+            store
+                .observe_verified_incarnation(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert!(!pool.is_closed());
+        fs::remove_file(&db_path).unwrap();
+        fs::rename(&moved, &db_path).unwrap();
+        assert!(
+            first
+                == store
+                    .observe_verified_incarnation(&key, root.path())
+                    .await
+                    .unwrap()
+        );
+        store.close_key(&key).await;
+        assert!(
+            store
+                .observe_verified_incarnation(&key, root.path())
+                .await
+                .is_err()
+        );
+
+        // A separately opened default owner is not a source of this proof.
+        let ordinary = RoutineStoreState::new();
+        ordinary.get_or_create(&key, root.path()).await.unwrap();
+        assert!(
+            ordinary
+                .observe_verified_incarnation(&key, root.path())
+                .await
+                .is_err()
+        );
+        ordinary.close_key(&key).await;
     }
 
     #[tokio::test]
