@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 use tokio::process::{Child, Command};
 
 pub mod execution_scope;
+pub mod native_sources;
 use execution_scope::ExecutionScopeWitness;
 
 #[cfg(windows)]

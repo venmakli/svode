@@ -1,0 +1,166 @@
+use super::*;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+
+struct FixtureChild(Child);
+
+impl FixtureChild {
+    fn spawn(path: &Path, marker: u8) -> Self {
+        let mut child = Self(
+            Command::new(path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut found = [0u8; 1];
+        child
+            .0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut found)
+            .unwrap();
+        assert_eq!(found, [marker]);
+        child
+    }
+
+    fn pid(&self) -> libc::pid_t {
+        self.0.id() as libc::pid_t
+    }
+
+    fn still_live(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for FixtureChild {
+    fn drop(&mut self) {
+        // The fixture exits normally when its own controller closes stdin.
+        // No process signal, including on failure of the observation.
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+fn make_fixture(source: &Path, executable: &Path, marker: u8) {
+    let generation = format!("-DGEN={marker}");
+    assert!(
+        Command::new("/usr/bin/clang")
+            .args(["-O2", &generation])
+            .arg(source)
+            .arg("-o")
+            .arg(executable)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--timestamp=none",
+                "--identifier",
+                "app.svode.qa.native-source"
+            ])
+            .arg(executable)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn native_source_scope_refuses_nonabsolute_or_parent_paths() {
+    assert_eq!(
+        observe_known_live_sources(Path::new("relative"), &[]),
+        Err(NativeSourceProcessError::UnverifiedScope)
+    );
+    assert_eq!(
+        observe_known_live_sources(Path::new("/tmp/../other"), &[]),
+        Err(NativeSourceProcessError::UnverifiedScope)
+    );
+}
+
+#[test]
+#[ignore = "requires native macOS clang, code-signing and own-account process observation"]
+fn native_source_observer_distinguishes_same_path_generations_and_keeps_children_live() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("child.c");
+    std::fs::write(
+        &source,
+        b"#include <stdio.h>\nint main(void) { if (fputc(GEN, stdout) == EOF || fflush(stdout) != 0) return 1; while (fgetc(stdin) != EOF) {} return 0; }\n",
+    ).unwrap();
+    let active = root.join("active");
+    let candidate = root.join("candidate");
+    let unrelated_path = root.join("unrelated");
+    make_fixture(&source, &active, b'A');
+    make_fixture(&source, &candidate, b'B');
+    make_fixture(&source, &unrelated_path, b'C');
+
+    // SAFETY: actual current account and PID, no supplied process target.
+    let (self_pid, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+    let current = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let own_origin = FileIdentity::read(&current).unwrap();
+    verify_current(self_pid, uid, &current, &own_origin)
+        .expect("current image must match its own source");
+
+    let locations = HashSet::from([active.as_path()]);
+    let mut old = FixtureChild::spawn(&active, b'A');
+    let before = match probe(old.pid(), uid, &locations) {
+        Occupant::Relevant {
+            generation,
+            image: ImageMatch::Current,
+        } => generation,
+        observed => panic!("expected current fixture generation: {observed:?}"),
+    };
+    let old_file = FileIdentity::read(&active).unwrap();
+    std::fs::rename(&candidate, &active).unwrap();
+    let new_file = FileIdentity::read(&active).unwrap();
+    assert_ne!(old_file, new_file);
+    assert_eq!(
+        probe(old.pid(), uid, &locations),
+        Occupant::Relevant {
+            generation: before,
+            image: ImageMatch::Stale
+        }
+    );
+
+    let mut new = FixtureChild::spawn(&active, b'B');
+    let after = verify_current(new.pid(), uid, &active, &new_file).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(
+        verify_current(old.pid(), uid, &active, &new_file),
+        Err(NativeSourceProcessError::CurrentImageUnverified)
+    );
+    assert_eq!(
+        observe_known_live_sources(&active, &[]),
+        Err(NativeSourceProcessError::CurrentImageUnverified)
+    );
+    let mut unrelated = FixtureChild::spawn(&unrelated_path, b'C');
+    assert_eq!(
+        probe(unrelated.pid(), uid, &locations),
+        Occupant::AbsentOrUnrelated
+    );
+    assert_eq!(
+        observe_known_live_sources(&current, std::slice::from_ref(&active)),
+        Err(NativeSourceProcessError::KnownLiveSource)
+    );
+    assert!(old.still_live());
+    assert!(new.still_live());
+    assert!(unrelated.still_live());
+    drop(old);
+    drop(new);
+    // A different live harmless process is still outside the exact scope.
+    // Other unclassifiable own-account processes may conservatively refuse
+    // this sampled negative observation; no assertion of global absence.
+    assert!(matches!(
+        observe_known_live_sources(&current, std::slice::from_ref(&active)),
+        Ok(_) | Err(NativeSourceProcessError::GenerationUnverified)
+    ));
+    assert!(unrelated.still_live());
+}
