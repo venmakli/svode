@@ -767,6 +767,16 @@ pub(crate) struct RoutineWorkProtection {
     generation: Weak<()>,
 }
 
+/// Observation only: unlike the settlement handle, dropping this weak
+/// generation does not deactivate the existing producer or release Work.
+pub(crate) struct RoutineProducerGeneration(Weak<()>);
+
+impl RoutineProducerGeneration {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 impl RoutineWorkProtection {
     fn entry<'a>(&self, state: &'a State) -> Option<&'a RetainedRoutineWork> {
         let protection = state.work.get(&self.work_id)?.protection.as_ref()?;
@@ -792,6 +802,37 @@ impl RoutineWorkProtection {
                         && entry.claim.matches_generation(&claim.observe_generation())
                 })
         })
+    }
+
+    /// Actionability is strictly narrower than the retained settlement
+    /// fence. This checks the exact original accepted Work and protection
+    /// generation, without a filesystem operation or another hold.
+    pub(crate) fn observe_producer(
+        &self,
+        work: &AgentWorkWitness,
+        claim: &ProjectLease,
+        scope: &RoutineBootScope,
+        scope_id: Uuid,
+    ) -> Option<RoutineProducerGeneration> {
+        let owner = self.owner.upgrade()?;
+        if !self.owner.ptr_eq(&work.lifecycle)
+            || work.id != self.work_id
+            || work.instance_id != owner.instance_id
+        {
+            return None;
+        }
+        let state = owner.state.lock().ok()?;
+        let protection = self.entry(&state)?;
+        if state.agent_work(self.work_id) != Some((&work.project, &work.work))
+            || protection.scope != *scope
+            || protection.scope_id != scope_id
+            || !protection
+                .claim
+                .matches_generation(&claim.observe_generation())
+        {
+            return None;
+        }
+        Some(RoutineProducerGeneration(self.generation.clone()))
     }
 
     pub(crate) fn same_generation(&self, other: &Self) -> bool {

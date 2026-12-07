@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 use svode_core::agent_adapters::AgentAdapterKind;
 use svode_core::process::{
     ProcessTree, TreeStop,
-    execution_scope::{ExecutionScopePlan, ExecutionScopeWitness},
+    execution_scope::{ExecutionScopeObservation, ExecutionScopePlan, ExecutionScopeWitness},
 };
 use svode_core::runtime::session_origin::PendingSessionOrigin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -422,6 +422,7 @@ impl FirstPromptSelection {
 pub struct SessionTurnWitness {
     writer: SessionWriterWitness,
     turn_id: String,
+    scope: Option<ExecutionScopeObservation>,
 }
 
 impl SessionTurnWitness {
@@ -435,6 +436,10 @@ impl SessionTurnWitness {
 
     pub fn turn_id(&self) -> &str {
         &self.turn_id
+    }
+
+    pub fn execution_scope(&self) -> Option<&ExecutionScopeObservation> {
+        self.scope.as_ref()
     }
 }
 
@@ -520,6 +525,7 @@ impl ScopedTerminalReceipt {
 struct ScopedPromptRequest<'a> {
     lease: &'a ConnectionLease,
     terminal: oneshot::Sender<ScopedTerminalReceipt>,
+    accepted: Option<Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + 'a>>,
 }
 
 struct CanonicalPromptRequest<'a> {
@@ -1067,8 +1073,10 @@ impl AgentRuntime {
         if !projection.is_active_turn(&witness.turn_id) {
             return false;
         }
-        self.with_current_prompt_writer(writer, &observed, false, || true)
-            .unwrap_or(false)
+        self.with_current_prompt_writer(writer, &observed, false, witness.execution_scope(), || {
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Inspect the same exact canonical route under the existing writer
@@ -1079,6 +1087,7 @@ impl AgentRuntime {
         writer: &SessionWriterWitness,
         observed: &Arc<Session>,
         first: bool,
+        scope: Option<&ExecutionScopeObservation>,
         inspect: impl FnOnce() -> T,
     ) -> Option<T> {
         self.with_session_claim(
@@ -1087,7 +1096,15 @@ impl AgentRuntime {
             !first,
             |session, connection, claim| {
                 if !Arc::ptr_eq(observed, session)
-                    || connection.execution_scope.is_some()
+                    || match (&connection.execution_scope, scope) {
+                        (None, None) => false,
+                        (Some(scope), Some(observed)) => {
+                            scope.observation() != observed
+                                || scope.awaiting_activation()
+                                || scope.confirmed_cessation().is_some()
+                        }
+                        _ => true,
+                    }
                     || (first
                         && (!session.unprompted.load(Ordering::Acquire)
                             || session.listed.load(Ordering::Acquire)))
@@ -1850,7 +1867,7 @@ impl AgentRuntime {
                 return Err(AgentRuntimeError::TurnActive);
             }
             if self
-                .with_current_prompt_writer(writer, &session, true, || ())
+                .with_current_prompt_writer(writer, &session, true, None, || ())
                 .is_none()
             {
                 return Err(AgentRuntimeError::WriterRequired);
@@ -2599,6 +2616,34 @@ impl AgentRuntime {
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
     ) -> Result<ScopedPrompt, AgentRuntimeError> {
+        self.prompt_scoped_inner(lease, key, parts, mark, hold, None)
+    }
+
+    /// Observe only the actual admission of the scoped connection's turn.
+    /// The accepting host checks its exact actionable Work generation in
+    /// this fallible, synchronous callback. No I/O or re-entry into the
+    /// agent runtime may occur under the existing admission locks.
+    pub fn prompt_scoped_observed(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        accepted: impl FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError>,
+    ) -> Result<ScopedPrompt, AgentRuntimeError> {
+        self.prompt_scoped_inner(lease, key, parts, mark, hold, Some(Box::new(accepted)))
+    }
+
+    fn prompt_scoped_inner(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        accepted: Option<Box<dyn FnOnce(SessionTurnWitness) -> Result<(), AgentRuntimeError> + '_>>,
+    ) -> Result<ScopedPrompt, AgentRuntimeError> {
         let (terminal, receiver) = oneshot::channel();
         let turn_id = self.prompt_inner(
             key,
@@ -2608,7 +2653,11 @@ impl AgentRuntime {
             hold,
             svode_core::git::version_context::VersionWork::current(),
             None,
-            Some(ScopedPromptRequest { lease, terminal }),
+            Some(ScopedPromptRequest {
+                lease,
+                terminal,
+                accepted,
+            }),
             None,
         )?;
         Ok(ScopedPrompt {
@@ -2803,16 +2852,26 @@ impl AgentRuntime {
                                 claim,
                             )?;
                             connection.rpc.while_open(|| {
+                                if let Some(accepted) = scoped.accepted {
+                                    if scope.confirmed_cessation().is_some() {
+                                        return Err(AgentRuntimeError::WriterRequired);
+                                    }
+                                    accepted(SessionTurnWitness {
+                                        writer: writer.clone(),
+                                        turn_id: turn_id.clone(),
+                                        scope: Some(scope.observation().clone()),
+                                    })?;
+                                }
                                 projection.begin_turn(&turn_id, &text, segments);
-                                ScopedPromptBinding {
+                                Ok(ScopedPromptBinding {
                                     writer,
                                     scope,
                                     terminal: scoped.terminal,
-                                }
+                                })
                             })
                         },
                     )
-                    .ok_or(AgentRuntimeError::WriterRequired)?,
+                    .ok_or(AgentRuntimeError::WriterRequired)??,
                 )
             } else if let Some(canonical) = canonical {
                 let writer = canonical.writer;
@@ -2830,8 +2889,14 @@ impl AgentRuntime {
                 // additional route/writer/RPC locks. If the exact Work or
                 // writer retired during custody, refuse without dispatch.
                 if origin.is_some() || admission.is_some() {
-                    self.with_current_prompt_writer(writer, &session, canonical.first, &check_work)
-                        .ok_or(AgentRuntimeError::WriterRequired)??;
+                    self.with_current_prompt_writer(
+                        writer,
+                        &session,
+                        canonical.first,
+                        None,
+                        &check_work,
+                    )
+                    .ok_or(AgentRuntimeError::WriterRequired)??;
                 }
                 if let Some(origin) = origin {
                     record_origin(key, origin)?;
@@ -2866,11 +2931,12 @@ impl AgentRuntime {
                     // locks for the synchronous, in-process commit.
                     verify()?;
                 }
-                self.with_current_prompt_writer(writer, &session, first, || {
+                self.with_current_prompt_writer(writer, &session, first, None, || {
                     check_work()?;
                     let witness = SessionTurnWitness {
                         writer: writer.clone(),
                         turn_id: turn_id.clone(),
+                        scope: None,
                     };
                     if first {
                         (canonical.accepted)(witness)?;

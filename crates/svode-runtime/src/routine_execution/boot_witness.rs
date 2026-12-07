@@ -1,12 +1,12 @@
 //! Trusted boot-session observation on the local host, not a bridge operation.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 use svode_agents::{
     AcpLaunch, AgentRuntime, AgentRuntimeError, ConnectionLease, LaunchRefused, LaunchValues,
-    ScopedPrompt, ScopedTerminalOrigin, ScopedTerminalReceipt,
+    ScopedPrompt, ScopedTerminalOrigin, ScopedTerminalReceipt, SessionTurnWitness,
     host::sessions::AgentSessionHost,
     identity::SessionKey,
     prompt::PromptPart,
@@ -42,8 +42,8 @@ use svode_core::{
 };
 
 use crate::{
-    identity::{ProjectAddressError, RuntimeHost},
-    lifecycle::{Lifecycle, RoutineWorkProtection, Work, WorkLease},
+    identity::{AcceptedHostWorkWitness, ProjectAddressError, RuntimeHost},
+    lifecycle::{Lifecycle, RoutineProducerGeneration, RoutineWorkProtection, Work, WorkLease},
     local::{LocalError, LocalOwner, ProjectLease, ProjectLeaseWitness},
     project_runtime::ProjectRuntime,
 };
@@ -328,7 +328,7 @@ impl PreparedLocalRoutineExecution {
         let protected = &protection;
         let admitted = &record;
         let launch_scope_id = plan.id();
-        let accepted = &accepted;
+        let accepted_work = &accepted;
         // Recheck physical ownership under the same lease after preparing
         // the OS scope; then make the scope binding crash-durable before
         // the common process owner can release its gate.
@@ -341,7 +341,7 @@ impl PreparedLocalRoutineExecution {
             let current = observe().map_err(|error| refuse(error).error)?;
             if !protected.matches(lease, bind_scope, launch_scope_id)
                 || host
-                    .validate_accepted_agent_work(lifecycle, owner, lease, accepted)
+                    .validate_accepted_agent_work(lifecycle, owner, lease, accepted_work)
                     .is_err()
                 || bind_source.index_key != current.index_key
                 || std::fs::canonicalize(bind_cwd).ok().as_ref() != Some(bind_cwd)
@@ -357,7 +357,7 @@ impl PreparedLocalRoutineExecution {
             let current = observe().map_err(|error| refuse(error).error)?;
             if !protected.matches(lease, bind_scope, launch_scope_id)
                 || host
-                    .validate_accepted_agent_work(lifecycle, owner, lease, accepted)
+                    .validate_accepted_agent_work(lifecycle, owner, lease, accepted_work)
                     .is_err()
                 || bind_pool.is_closed()
                 || bind_source.index_key != current.index_key
@@ -391,6 +391,7 @@ impl PreparedLocalRoutineExecution {
             boot,
             lease_generation,
             admitted: record,
+            accepted,
             protected: protection,
             store: project_runtime.routines().clone(),
             key: source.index_key,
@@ -414,6 +415,7 @@ pub struct StartedLocalRoutineExecution {
     // These observations never keep it alive by themselves.
     lease_generation: ProjectLeaseWitness,
     admitted: RoutineRunRecord,
+    accepted: AcceptedHostWorkWitness,
     protected: RoutineWorkProtection,
     store: Arc<RoutineStoreState>,
     key: IndexKey,
@@ -422,6 +424,72 @@ pub struct StartedLocalRoutineExecution {
     session: SessionKey,
     connection: ConnectionLease,
     turn: LocalRoutineTurn,
+}
+
+/// Prepared observation of the actual scoped prompt. It is independent of
+/// the terminal receipt and owns neither a Work, scope, route nor process.
+pub struct RoutinePromptProducer {
+    scope: RoutineBootScope,
+    scope_id: uuid::Uuid,
+    work_id: u64,
+    generation: RoutineProducerGeneration,
+    turn: SessionTurnWitness,
+}
+
+impl RoutinePromptProducer {
+    pub fn scope(&self) -> &RoutineBootScope {
+        &self.scope
+    }
+
+    pub fn scope_id(&self) -> uuid::Uuid {
+        self.scope_id
+    }
+
+    pub fn work_id(&self) -> u64 {
+        self.work_id
+    }
+
+    pub fn session(&self) -> &SessionKey {
+        self.turn.session()
+    }
+
+    pub fn turn_id(&self) -> &str {
+        self.turn.turn_id()
+    }
+
+    /// Recheck against the actual existing execution/store and original
+    /// source. A retained terminal fence, even if it still owns the claim,
+    /// is not a producer.
+    pub async fn validate(
+        &self,
+        execution: &StartedLocalRoutineExecution,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+    ) -> Result<(), RoutineBootRecoveryError> {
+        if self.scope != execution.scope
+            || self.work_id != execution.accepted.work_id()
+            || !matches!(&execution.turn, LocalRoutineTurn::Accepted(prompt)
+                if prompt.turn_id() == self.turn_id())
+        {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        let record = execution
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        execution.require_link(&record, &execution.catalog_session_id()?)?;
+        let (cwd, scope_id, generation) =
+            execution.observe_actionable_source(host, owner, lease, &record)?;
+        if scope_id != self.scope_id
+            || !self.generation.matches(&generation)
+            || !execution.matches_producer_turn(&self.turn, &cwd, scope_id)
+            || !execution.agents.is_current_session_turn(&self.turn)
+        {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        Ok(())
+    }
 }
 
 // The existing async turn task owns its ordinary hold until completion.
@@ -602,6 +670,61 @@ impl StartedLocalRoutineExecution {
         Ok(())
     }
 
+    /// Fresh durable and physical checks precede the narrow in-process
+    /// acceptance callback. This also verifies the original Work's actual
+    /// working directory, independently from the Routine owner's Space.
+    fn observe_actionable_source(
+        &self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        record: &RoutineRunRecord,
+    ) -> Result<(PathBuf, uuid::Uuid, RoutineProducerGeneration), RoutineBootRecoveryError> {
+        if record.terminal_status.is_some()
+            || record.first_prompt_at.is_some()
+            || record.scope_cessation_at.is_some()
+        {
+            return Err(RoutineBootRecoveryError::UnboundExecution);
+        }
+        host.validate_accepted_agent_work_source(owner, lease, &self.accepted)
+            .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
+        let Work::AgentTurn {
+            agent,
+            session: None,
+            cwd,
+        } = self.accepted.work()
+        else {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        };
+        let cwd = cwd
+            .canonicalize()
+            .map_err(|_| RoutineBootRecoveryError::WrongScope)?;
+        if agent != &self.session.agent || !self.accepted.matches_workdir(&cwd) {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        let scope_id = self.scope_witness()?.observation().id;
+        let generation = self
+            .accepted
+            .observe_routine_producer(&self.protected, lease, &self.scope, scope_id)
+            .ok_or(RoutineBootRecoveryError::WrongScope)?;
+        Ok((cwd, scope_id, generation))
+    }
+
+    // Only exact cached in-process observations under agent admission
+    // locks; no filesystem/SQLite work or acquisition of another lease.
+    fn matches_producer_turn(
+        &self,
+        turn: &SessionTurnWitness,
+        cwd: &std::path::Path,
+        scope_id: uuid::Uuid,
+    ) -> bool {
+        turn.session() == &self.session
+            && turn.workdir() == cwd
+            && turn
+                .execution_scope()
+                .is_some_and(|scope| scope.id == scope_id)
+    }
+
     /// Bind the actual canonical session before accepting the one prompt
     /// from this connection. No first-prompt time is fabricated at accept:
     /// only the exact terminal protocol receipt can confirm it was sent.
@@ -614,6 +737,57 @@ impl StartedLocalRoutineExecution {
         parts: &[PromptPart],
         mark: Option<TurnMark>,
         hold: Option<TurnHold>,
+    ) -> Result<String, RoutineBootRecoveryError> {
+        self.accept_prompt_inner(
+            host,
+            owner,
+            lease,
+            project_runtime,
+            parts,
+            mark,
+            hold,
+            None::<fn(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
+        )
+        .await
+    }
+
+    /// Optional prepared producer observation at the one actual prompt
+    /// admission. Its fallible synchronous callback runs before the
+    /// provider task; it must not re-enter agent locks or perform I/O.
+    pub async fn accept_prompt_observed(
+        &mut self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        observe: impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>,
+    ) -> Result<String, RoutineBootRecoveryError> {
+        self.accept_prompt_inner(
+            host,
+            owner,
+            lease,
+            project_runtime,
+            parts,
+            mark,
+            hold,
+            Some(observe),
+        )
+        .await
+    }
+
+    async fn accept_prompt_inner(
+        &mut self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        project_runtime: &ProjectRuntime,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        observe: Option<impl FnOnce(RoutinePromptProducer) -> Result<(), AgentRuntimeError>>,
     ) -> Result<String, RoutineBootRecoveryError> {
         if !matches!(self.turn, LocalRoutineTurn::Ready) {
             return Err(RoutineBootRecoveryError::TurnUnavailable);
@@ -656,6 +830,13 @@ impl StartedLocalRoutineExecution {
         {
             return Err(RoutineBootRecoveryError::UnboundExecution);
         }
+        let producer = observe
+            .map(|observe| {
+                let (cwd, scope_id, generation) =
+                    self.observe_actionable_source(host, owner, lease, &record)?;
+                Ok::<_, RoutineBootRecoveryError>((observe, cwd, scope_id, generation))
+            })
+            .transpose()?;
         // Once the actual acceptance is attempted nothing here retries
         // it. The runtime task itself owns one accepted turn.
         self.turn = LocalRoutineTurn::Consumed;
@@ -663,9 +844,41 @@ impl StartedLocalRoutineExecution {
             _hold: hold,
             _protection: self.protected.clone(),
         });
-        let prompt =
+        let prompt = if let Some((observe, cwd, scope_id, generation)) = producer {
+            self.agents.prompt_scoped_observed(
+                &self.connection,
+                &self.session,
+                parts,
+                mark,
+                Some(hold),
+                |turn| {
+                    let current = || {
+                        self.accepted
+                            .observe_routine_producer(&self.protected, lease, &self.scope, scope_id)
+                            .filter(|observed| generation.matches(observed))
+                            .ok_or(AgentRuntimeError::WriterRequired)
+                    };
+                    if !self.matches_producer_turn(&turn, &cwd, scope_id) {
+                        return Err(AgentRuntimeError::WriterRequired);
+                    }
+                    let accepted = current()?;
+                    observe(RoutinePromptProducer {
+                        scope: self.scope.clone(),
+                        scope_id,
+                        work_id: self.accepted.work_id(),
+                        generation: accepted,
+                        turn,
+                    })?;
+                    // A fallible observing owner cannot retire the Work
+                    // inside its callback and then admit the prompt.
+                    current()?;
+                    Ok(())
+                },
+            )?
+        } else {
             self.agents
-                .prompt_scoped(&self.connection, &self.session, parts, mark, Some(hold))?;
+                .prompt_scoped(&self.connection, &self.session, parts, mark, Some(hold))?
+        };
         let turn_id = prompt.turn_id().to_owned();
         self.turn = LocalRoutineTurn::Accepted(prompt);
         Ok(turn_id)

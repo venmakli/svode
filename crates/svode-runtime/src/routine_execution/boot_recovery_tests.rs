@@ -1653,6 +1653,393 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct ScopedProducerGate {
+    entered: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+    callback_seen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl svode_agents::turns::TurnObserver for ScopedProducerGate {
+    fn began(
+        &self,
+        _: &svode_agents::turns::TurnBoundary,
+        _: Option<svode_core::git::version_context::VersionWork>,
+    ) -> svode_agents::turns::TurnFuture {
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        assert!(
+            self.callback_seen
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        Box::pin(async move {
+            entered.add_permits(1);
+            release.acquire().await.unwrap().forget();
+        })
+    }
+    fn ended(&self, _: &svode_agents::turns::TurnBoundary) {}
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn scoped_routine_producer_matches_actual_work_turn_store_and_retained_fence() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut x = ScopedReceiptFixture::new().await;
+    let work = x.lifecycle.status().work;
+    let generation = x.lease.observe_generation();
+    let callback_seen = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(ScopedProducerGate {
+        entered: Arc::new(tokio::sync::Semaphore::new(0)),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+        callback_seen: callback_seen.clone(),
+    });
+    x.agents.runtime().observe_turns(gate.clone());
+    let mut producer = None;
+    let turn_id = x
+        .execution
+        .accept_prompt_observed(
+            &x.host,
+            &x.owner,
+            &x.lease,
+            &x.runtime,
+            &[PromptPart::text("complete")],
+            None,
+            None,
+            |observed| {
+                assert!(!callback_seen.swap(true, Ordering::Release));
+                producer = Some(observed);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    let producer = producer.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert_eq!(producer.scope(), &x.scope);
+    assert_eq!(Some(producer.scope_id()), x.admission.execution_scope_id);
+    assert_eq!(producer.work_id(), work[0].id);
+    assert_eq!(producer.session(), x.execution.session());
+    assert_eq!(producer.turn_id(), turn_id);
+    assert_eq!(x.lifecycle.status().work, work);
+    assert!(matches!(
+        work[0].work,
+        Work::AgentTurn { session: None, .. }
+    ));
+    assert!(x.lease.matches_generation(&generation));
+    assert!(!x.trace.exists());
+    let before = x.record().await;
+    assert_eq!(
+        before.source_session_id.as_deref(),
+        Some("actual-receipt-session")
+    );
+    assert!(before.first_prompt_at.is_none());
+    producer
+        .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+        .await
+        .unwrap();
+
+    let foreign = ScopedReceiptFixture::new().await;
+    assert!(
+        producer
+            .validate(
+                &foreign.execution,
+                &foreign.host,
+                &foreign.owner,
+                &foreign.lease,
+                &foreign.runtime
+            )
+            .await
+            .is_err()
+    );
+    foreign.close_connection().await;
+    assert!(
+        producer
+            .validate(
+                &x.execution,
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &ProjectRuntime::default()
+            )
+            .await
+            .is_err()
+    );
+    let other = x.f._root.path().join("other-producer-claim");
+    fs::create_dir(&other).unwrap();
+    let other_lease = x.owner.claim_project(&other).unwrap();
+    assert!(
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &other_lease, &x.runtime)
+            .await
+            .is_err()
+    );
+
+    sqlx::query("UPDATE routine_runs SET definition_fingerprint='foreign' WHERE routine_run_id='receipt-run'")
+        .execute(&x.pool).await.unwrap();
+    assert!(
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "UPDATE routine_runs SET definition_fingerprint=? WHERE routine_run_id='receipt-run'",
+    )
+    .bind(&before.definition_fingerprint)
+    .execute(&x.pool)
+    .await
+    .unwrap();
+    let config = x.f.project.join(".svode/config.json");
+    let original = fs::read(&config).unwrap();
+    write_config(&x.f.project, r#"{"name":"Project","spaces":[]}"#);
+    assert!(
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    fs::write(config, original).unwrap();
+
+    // Observing/dropping a weak producer generation itself does not
+    // deactivate the actual running Work.
+    let transient = x
+        .execution
+        .accepted
+        .observe_routine_producer(
+            &x.execution.protected,
+            &x.lease,
+            &x.scope,
+            producer.scope_id(),
+        )
+        .unwrap();
+    drop(transient);
+    producer
+        .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+        .await
+        .unwrap();
+    gate.release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while x.agents.runtime().is_current_session_turn(&producer.turn) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Producer revokes independently of receipt consumer/settlement.
+    assert!(x.record().await.terminal_status.is_none());
+    assert!(
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+    let terminal = x.record().await;
+    assert_eq!(
+        terminal.terminal_status,
+        Some(RoutineRunTerminalStatus::Done)
+    );
+    assert!(terminal.has_unreleased_execution_scope());
+    assert_eq!(
+        x.next_admit().await,
+        RoutineRunAdmitResult::Fenced(terminal)
+    );
+    assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
+    assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+    assert!(
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    x.close_connection().await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn scoped_routine_producer_refuses_callback_and_retained_inactive_work_without_dispatch() {
+    let mut x = ScopedReceiptFixture::new().await;
+    let work = x.lifecycle.status().work;
+    let mut refused = None;
+    assert!(
+        x.execution
+            .accept_prompt_observed(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &[PromptPart::text("refused")],
+                None,
+                None,
+                |observed| {
+                    refused = Some(observed);
+                    Err(AgentRuntimeError::WriterRequired)
+                }
+            )
+            .await
+            .is_err()
+    );
+    let refused = refused.unwrap();
+    assert!(
+        refused
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        x.execution
+            .accept_prompt_observed(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &[PromptPart::text("repeat")],
+                None,
+                None,
+                |_| panic!("a refusal after actual acceptance attempt cannot replay")
+            )
+            .await,
+        Err(RoutineBootRecoveryError::TurnUnavailable)
+    ));
+    let record = x.record().await;
+    assert!(record.first_prompt_at.is_none());
+    assert!(record.terminal_status.is_none());
+    assert!(record.has_unreleased_execution_scope());
+    assert!(!x.trace.exists());
+    assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+    x.close_connection().await;
+
+    let mut x = ScopedReceiptFixture::new().await;
+    let work = x.lifecycle.status().work;
+    x.execution.protected.deactivate_producer();
+    // This remains a retained operational fence, not a current producer.
+    let id = x.admission.execution_scope_id.unwrap();
+    assert!(x.execution.protected.matches(&x.lease, &x.scope, id));
+    assert!(
+        x.execution
+            .accept_prompt_observed(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &[PromptPart::text("inactive")],
+                None,
+                None,
+                |_| panic!("inactive protection is not producer evidence")
+            )
+            .await
+            .is_err()
+    );
+    assert!(!x.trace.exists());
+    assert!(x.record().await.first_prompt_at.is_none());
+    assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+    x.close_connection().await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn scoped_routine_producer_rechecks_retirement_during_callback_and_connection_loss() {
+    let mut x = ScopedReceiptFixture::new().await;
+    let consumer = x.work.take().unwrap();
+    let mut refused = None;
+    assert!(
+        x.execution
+            .accept_prompt_observed(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &[PromptPart::text("retired")],
+                None,
+                None,
+                |observed| {
+                    refused = Some(observed);
+                    drop(consumer);
+                    Ok(())
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        refused
+            .unwrap()
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    assert!(!x.trace.exists());
+    assert!(x.record().await.first_prompt_at.is_none());
+    x.close_connection().await;
+
+    let mut x = ScopedReceiptFixture::new().await;
+    let gate = Arc::new(ScopedProducerGate {
+        entered: Arc::new(tokio::sync::Semaphore::new(0)),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+        callback_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    x.agents.runtime().observe_turns(gate.clone());
+    let work = x.lifecycle.status().work;
+    let mut producer = None;
+    x.execution
+        .accept_prompt_observed(
+            &x.host,
+            &x.owner,
+            &x.lease,
+            &x.runtime,
+            &[PromptPart::text("loss")],
+            None,
+            None,
+            |observed| {
+                producer = Some(observed);
+                gate.callback_seen
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    let producer = producer.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    producer
+        .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+        .await
+        .unwrap();
+    gate.release.add_permits(1);
+    assert_eq!(x.observe().await, None);
+    assert!(
+        producer
+            .validate(&x.execution, &x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .is_err()
+    );
+    assert!(x.record().await.terminal_status.is_none());
+    assert!(x.record().await.has_unreleased_execution_scope());
+    assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
+    assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn scoped_receipt_presend_cancel_does_not_invent_prompt_and_loss_does_not_invent_outcome() {

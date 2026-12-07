@@ -7380,6 +7380,140 @@ async fn scoped_prompt_receipts_require_actual_definitive_current_turn_and_exact
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn scoped_prompt_producer_observes_only_the_actual_fresh_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::default();
+    let (lease, key, trace) = scoped_fixture(&runtime, dir.path(), "producer").await;
+    let (other, other_key, other_trace) = scoped_fixture(&runtime, dir.path(), "foreign").await;
+    let observer = observed(&runtime);
+    let scope_id = lease.execution_scope().unwrap().observation().id;
+
+    assert!(
+        runtime
+            .prompt_scoped_observed(
+                &other,
+                &key,
+                &[PromptPart::text("wrong")],
+                None,
+                None,
+                |_| panic!("wrong lease cannot observe a producer")
+            )
+            .is_err()
+    );
+    assert!(
+        runtime
+            .prompt_scoped_observed(
+                &lease,
+                &other_key,
+                &[PromptPart::text("wrong")],
+                None,
+                None,
+                |_| panic!("wrong session cannot observe a producer")
+            )
+            .is_err()
+    );
+    let mut refused = None;
+    assert!(
+        runtime
+            .prompt_scoped_observed(
+                &lease,
+                &key,
+                &[PromptPart::text("refused")],
+                None,
+                None,
+                |turn| {
+                    refused = Some(turn);
+                    Err(AgentRuntimeError::WriterRequired)
+                }
+            )
+            .is_err()
+    );
+    let refused = refused.unwrap();
+    assert!(!runtime.is_current_session_turn(&refused));
+    assert!(observer.events().is_empty());
+    assert_eq!(received_prompts(&trace), 0);
+    assert!(
+        runtime
+            .subscribe(&key)
+            .unwrap()
+            .snapshot
+            .turn
+            .turn_id
+            .is_none()
+    );
+
+    let mut witness = None;
+    let prompt = runtime
+        .prompt_scoped_observed(
+            &lease,
+            &key,
+            &[PromptPart::text("end")],
+            None,
+            None,
+            |turn| {
+                // The actual callback precedes even the task's observer, so
+                // no second prompt/session path can have already dispatched.
+                assert!(observer.events().is_empty());
+                witness = Some(turn);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let witness = witness.unwrap();
+    assert_eq!(witness.session(), &key);
+    assert_eq!(witness.turn_id(), prompt.turn_id());
+    assert_eq!(
+        witness.execution_scope().map(|scope| scope.id),
+        Some(scope_id)
+    );
+    observer.until(1).await;
+    assert_eq!(received_prompts(&trace), 0);
+    assert!(runtime.is_current_session_turn(&witness));
+    assert!(!runtime.is_current_session_turn(&refused));
+    assert!(!AgentRuntime::default().is_current_session_turn(&witness));
+    observer.release.add_permits(1);
+    let receipt = scoped_terminal(prompt).await.unwrap();
+    assert!(receipt.is_for(&runtime, &lease, &key, witness.turn_id()));
+    assert_eq!(receipt.outcome(), StopReason::EndTurn);
+    assert_eq!(receipt.origin(), ScopedTerminalOrigin::ProtocolResponse);
+    assert_eq!(receipt.scope().observation().id, scope_id);
+    assert!(!runtime.is_current_session_turn(&witness));
+    assert_eq!(received_prompts(&trace), 1);
+
+    let mut second = None;
+    let prompt = runtime
+        .prompt_scoped_observed(
+            &lease,
+            &key,
+            &[PromptPart::text("end")],
+            None,
+            None,
+            |turn| {
+                second = Some(turn);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let second = second.unwrap();
+    observer.until(3).await;
+    assert!(runtime.is_current_session_turn(&second));
+    assert!(!runtime.is_current_session_turn(&witness));
+    runtime.cancel(&key).unwrap();
+    observer.release.add_permits(1);
+    let receipt = scoped_terminal(prompt).await.unwrap();
+    assert_eq!(
+        receipt.origin(),
+        ScopedTerminalOrigin::CancelledBeforePrompt
+    );
+    assert!(!runtime.is_current_session_turn(&second));
+    assert_eq!(received_prompts(&trace), 1);
+    assert_eq!(received_prompts(&other_trace), 0);
+    runtime.close_connection(lease.connection()).await.unwrap();
+    runtime.close_connection(other.connection()).await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn scoped_prompt_cancel_and_connection_loss_do_not_confuse_outcome_or_fence() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = AgentRuntime::default();

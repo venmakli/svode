@@ -4,11 +4,14 @@
 use std::path::Path;
 
 use svode_core::page::{ResolvedSpaceTarget, registered_spaces};
+use svode_core::routines::boot_witness::RoutineBootScope;
 use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 
 use super::{ProjectAddress, RuntimeHost};
 use crate::RuntimeError;
-use crate::lifecycle::{AgentWorkWitness, Lifecycle, Work, WorkLease};
+use crate::lifecycle::{
+    AgentWorkWitness, Lifecycle, RoutineProducerGeneration, RoutineWorkProtection, Work, WorkLease,
+};
 use crate::local::{LocalOwner, ProjectLease, ProjectLeaseWitness};
 
 /// Weak, non-serializable evidence only: it retains neither the accepted
@@ -43,6 +46,21 @@ impl AcceptedHostWorkWitness {
     ) -> bool {
         lifecycle.matches_provisional_agent_work(&self.work)
             && claim.matches_generation(&self.claim)
+    }
+
+    /// Protected Routine work keeps its original accepted (unpromoted)
+    /// identity. Observe only its exact actionable generation.
+    pub(crate) fn observe_routine_producer(
+        &self,
+        protection: &RoutineWorkProtection,
+        claim: &ProjectLease,
+        scope: &RoutineBootScope,
+        scope_id: uuid::Uuid,
+    ) -> Option<RoutineProducerGeneration> {
+        if !claim.matches_generation(&self.claim) {
+            return None;
+        }
+        protection.observe_producer(&self.work, claim, scope, scope_id)
     }
 
     /// The exact selected first-prompt owner supplies the canonical key
@@ -126,8 +144,25 @@ impl RuntimeHost {
         if !witness.is_current_work(lifecycle, claim) {
             return Err(RuntimeError::AddressDenied);
         }
-        let source = self.observe_work_source(owner, claim, &witness.work)?;
-        if source != witness.source || !lifecycle.matches_agent_work(&witness.work) {
+        self.validate_accepted_agent_work_source(owner, claim, witness)?;
+        if !lifecycle.matches_agent_work(&witness.work) {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(())
+    }
+
+    /// Physical/source recheck shared with the protected Routine producer.
+    /// A caller must independently check the actual existing Work
+    /// generation; this function is not Work or caller authority.
+    pub(crate) fn validate_accepted_agent_work_source(
+        &self,
+        owner: &LocalOwner,
+        claim: &ProjectLease,
+        witness: &AcceptedHostWorkWitness,
+    ) -> Result<(), RuntimeError> {
+        if !claim.matches_generation(&witness.claim)
+            || self.observe_work_source(owner, claim, &witness.work)? != witness.source
+        {
             return Err(RuntimeError::AddressDenied);
         }
         Ok(())
