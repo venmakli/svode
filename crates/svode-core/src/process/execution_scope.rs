@@ -45,8 +45,17 @@ impl ExecutionScopePlan {
         #[cfg(target_os = "linux")]
         {
             let mut command = Command::new("/usr/bin/systemd-run");
+            // The scope launcher must pass the gate and agent argv
+            // verbatim; systemd's default environment expansion would
+            // otherwise reinterpret even positional shell arguments.
             command
-                .args(["--user", "--scope", "--quiet", "--unit"])
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--expand-environment=no",
+                    "--unit",
+                ])
                 .arg(linux_scope::unit_name(self.0))
                 .args([
                     "--property=KillMode=control-group",
@@ -432,15 +441,20 @@ mod native_linux_tests {
         let marker = root.path().join("started");
         let plan = ExecutionScopePlan::new();
         let id = plan.id();
-        let command = plan.command(
+        let literal = "${SVODE_SCOPE_LITERAL} $$ $NOT_A_VARIABLE ${id%%,*}";
+        let mut command = plan.command(
             OsStr::new("/bin/sh"),
             &[
                 "-c".into(),
-                "touch \"$1\"; sleep 30".into(),
+                "printf '%s' \"$2\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; sleep 30".into(),
                 "agent".into(),
                 marker.to_string_lossy().into_owned(),
+                literal.into(),
             ],
         );
+        command
+            .configure()
+            .env("SVODE_SCOPE_LITERAL", "would-have-expanded");
         let prepared = command.prepare().await.unwrap();
         let witness = prepared.witness().clone();
         assert_eq!(witness.observation().id, id);
@@ -455,6 +469,7 @@ mod native_linux_tests {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), literal);
         tree.kill().await;
         assert!(witness.confirmed_cessation().is_none());
     }

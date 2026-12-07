@@ -659,8 +659,11 @@ async fn physical_recovery_rejects_a_copied_installation_even_with_the_same_logi
     runtime.routines().close_key(&source.index_key).await;
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
 async fn prepared_local_execution_commits_exact_scope_before_agent_exec_and_denies_replay() {
     use std::collections::BTreeMap;
     use svode_agents::{AgentRuntime, host::AgentSetupHost};
@@ -755,7 +758,11 @@ async fn prepared_local_execution_commits_exact_scope_before_agent_exec_and_deni
         // Independent actual DB reader in the executing process: if the
         // gate were released before the scope binding commit, startup fails.
         args: vec!["-c".into(), r#"
-value=$(/usr/bin/sqlite3 -readonly "$SVODE_DB" "SELECT json_extract(execution_scope_json, '$.id') FROM routine_runs WHERE routine_run_id = 'scope-run'")
+if [ -x /usr/bin/sqlite3 ]; then
+  value=$(/usr/bin/sqlite3 -readonly "$SVODE_DB" "SELECT json_extract(execution_scope_json, '$.id') FROM routine_runs WHERE routine_run_id = 'scope-run'")
+else
+  value=$(/usr/bin/python3 -c 'import pathlib, sqlite3, sys; db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True); print(db.execute("SELECT json_extract(execution_scope_json, ?) FROM routine_runs WHERE routine_run_id = ?", ("$.id", "scope-run")).fetchone()[0])' "$SVODE_DB")
+fi
 [ "$value" = "$SVODE_EXPECTED_SCOPE" ] || exit 71
 printf '%s' "$value" > "$SVODE_MARKER"
 while IFS= read -r line; do
