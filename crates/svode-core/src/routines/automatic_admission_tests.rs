@@ -3,6 +3,7 @@ use crate::git::access::{
     RepositoryAccessSnapshot, RepositoryAccessState, RoutineClaimObservation, RoutineClaimResult,
 };
 use crate::git::cli::GitCli;
+use crate::routines::boot_witness::{MacOsBootObservation, RoutineBootScope, RoutineBootWitness};
 use crate::routines::model::{
     CollectionEvent, MissedRuns, RoutineAction, RoutineActionTarget, RoutineExecutionAgent,
     RoutineOwnerDescriptor, RoutineOwnerKind, RoutineRunInitiator, RoutineRunLaunch,
@@ -74,6 +75,7 @@ fn schedule_request(
             participant_id: Uuid::new_v4(),
         },
         runtime: owner,
+        boot_witness: None,
     };
     AutomaticAdmission::new(
         repository,
@@ -130,6 +132,7 @@ fn event_request(
             participant_id: Uuid::new_v4(),
         },
         runtime: owner,
+        boot_witness: None,
     };
     AutomaticAdmission::new(
         repository,
@@ -608,8 +611,25 @@ async fn shared_claim_competes_exactly_even_for_two_clones_of_one_installation_a
         seed_schedule(&first_db).await;
         seed_schedule(&second_db).await;
         let repo = remote.repo_id().await;
-        let one = schedule_request(&repo, "first-run", runtime());
-        let two = schedule_request(&repo, "second-run", runtime());
+        let mut one = schedule_request(&repo, "first-run", runtime());
+        let mut two = schedule_request(&repo, "second-run", runtime());
+        // Synthetic native evidence stays in each local automatic intent and
+        // durable run; it is not part of the shared Git claim.
+        for request in [&mut one, &mut two] {
+            let scope = RoutineBootScope {
+                project_id: request.admission.project_id.clone(),
+                owner: request.admission.owner.clone(),
+                runtime: request.admission.runtime,
+                routine_id: request.routine_id.clone(),
+                routine_run_id: request.routine_run_id.clone(),
+                launch_id: request.launch_id.clone().unwrap(),
+            };
+            let observation =
+                MacOsBootObservation::from_local_read(scope.runtime.machine_id, Uuid::new_v4())
+                    .unwrap();
+            request.admission.boot_witness = RoutineBootWitness::new(scope, observation);
+            assert!(request.admission.boot_witness.is_some());
+        }
         let attempt_one = remote.prepare(&first_db, &one, true).await;
         let attempt_two = remote.prepare(&second_db, &two, false).await;
         assert_ne!(attempt_one.attempt_id(), attempt_two.attempt_id());
@@ -726,6 +746,10 @@ async fn shared_claim_competes_exactly_even_for_two_clones_of_one_installation_a
                 };
                 assert_eq!(run.terminal_status, Some(RoutineRunTerminalStatus::Failed));
                 assert_eq!(run.reason_code, Some(RoutineRunReasonCode::DispatchFailed));
+                assert_eq!(
+                    run.admission.as_ref().unwrap().boot_witness,
+                    request.admission.boot_witness
+                );
                 assert!(
                     !permit_automatic_action(db, &run.routine_run_id, request.admission.runtime)
                         .await

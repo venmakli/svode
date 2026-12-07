@@ -683,6 +683,8 @@ pub struct RoutineRunAdmission {
     pub trigger: RoutineExecutionTrigger,
     pub initiator: RoutineRunInitiator,
     pub runtime: RoutineExecutionOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_witness: Option<super::boot_witness::RoutineBootWitness>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

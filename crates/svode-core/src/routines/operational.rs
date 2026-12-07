@@ -553,7 +553,10 @@ pub(super) fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), 
         }
         _ => false,
     };
-    if !(valid_owner && valid_identity && valid_trigger && valid_action)
+    let valid_boot_witness = metadata.boot_witness.as_ref().is_none_or(|witness| {
+        witness.matches(metadata, run.routine_id, run.routine_run_id, run.launch_id)
+    });
+    if !(valid_owner && valid_identity && valid_trigger && valid_action && valid_boot_witness)
         || run.routine_id.is_empty()
         || run.routine_run_id.is_empty()
         || run.definition_fingerprint.is_empty()
@@ -1206,7 +1209,15 @@ fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, s
                     && record.first_prompt_at.is_none()
             }
         };
-        if !(valid_scope && valid_lifecycle && valid_action) {
+        let valid_boot_witness = metadata.boot_witness.as_ref().is_none_or(|witness| {
+            witness.matches(
+                metadata,
+                &record.routine_id,
+                &record.routine_run_id,
+                Some(&record.launch_id),
+            )
+        });
+        if !(valid_scope && valid_lifecycle && valid_action && valid_boot_witness) {
             return Err(sqlx::Error::Protocol(
                 "invalid durable Routine run record".into(),
             ));

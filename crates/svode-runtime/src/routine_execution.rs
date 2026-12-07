@@ -1,4 +1,6 @@
 //! Routines' execution and authority (not enabled on a headless project until phase 4).
+pub mod boot_witness;
+
 use crate::{Address, error::AppError, registry::operations};
 use svode_core::routines::model::{
     RoutineAutomaticConsent, RoutineLaunchLink, RoutineManualDispatchResult, RoutineOwnerInputKind,

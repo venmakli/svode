@@ -1,4 +1,5 @@
 use super::*;
+use crate::routines::boot_witness::{MacOsBootObservation, RoutineBootScope, RoutineBootWitness};
 use crate::routines::model::{
     CollectionEvent, RoutineActionTarget, RoutineLiveEvidence, RoutinePendingInputKind,
 };
@@ -53,6 +54,7 @@ fn metadata() -> RoutineRunAdmission {
             machine_id: Uuid::new_v4(),
             instance_id: Uuid::new_v4(),
         },
+        boot_witness: None,
     }
 }
 
@@ -784,4 +786,298 @@ async fn interrupted_is_distinct_from_human_stop_and_unknown() {
             .historical_outcome(&RoutineLiveEvidence::default()),
         Some(RoutineRunTerminalStatus::Interrupted)
     );
+}
+
+fn boot_scope(admission: &RoutineRunAdmission, run_id: &str) -> RoutineBootScope {
+    RoutineBootScope {
+        project_id: admission.project_id.clone(),
+        owner: admission.owner.clone(),
+        runtime: admission.runtime,
+        routine_id: "routine".into(),
+        routine_run_id: run_id.into(),
+        launch_id: run_id.into(),
+    }
+}
+
+fn observe(machine: Uuid, boot: Uuid) -> MacOsBootObservation {
+    MacOsBootObservation::from_local_read(machine, boot).unwrap()
+}
+
+#[tokio::test]
+async fn boot_witness_survives_reopen_and_key_replay_without_changing_admission() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let a = pool(&path).await;
+    let mut admission = metadata();
+    let scope = boot_scope(&admission, "accepted");
+    let boot = Uuid::new_v4();
+    let machine = scope.runtime.machine_id;
+    admission.boot_witness = RoutineBootWitness::new(scope.clone(), observe(machine, boot));
+    assert!(admission.boot_witness.is_some());
+
+    let key = Some(Uuid::new_v4());
+    assert!(matches!(
+        admit_run(&a, run("accepted", &definition(), &admission, key))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    a.close().await;
+    let b = pool(&path).await;
+    let accepted = record(&b, "accepted").await;
+    assert_eq!(accepted.admission.as_ref(), Some(&admission));
+    assert!(accepted.terminal_status.is_none());
+    assert!(accepted.blocks_relaunch(&RoutineLiveEvidence::default()));
+    assert!(!format!("{accepted:?}").contains(&boot.to_string()));
+    assert!(
+        !serde_json::to_value(accepted.to_ref(&RoutineLiveEvidence::default()))
+            .unwrap()
+            .to_string()
+            .contains("bootWitness")
+    );
+
+    let next_boot = Uuid::new_v4();
+    assert!(accepted.prior_boot_cessation(&scope, None).is_none());
+    assert!(
+        accepted
+            .prior_boot_cessation(&scope, Some(observe(machine, boot)))
+            .is_none()
+    );
+    assert!(
+        accepted
+            .prior_boot_cessation(&scope, Some(observe(Uuid::new_v4(), next_boot)))
+            .is_none()
+    );
+    let changed = observe(machine, next_boot);
+    assert!(!format!("{changed:?}").contains(&next_boot.to_string()));
+    let mut wrong_scope = scope.clone();
+    wrong_scope.project_id.push_str("-other");
+    assert!(
+        accepted
+            .prior_boot_cessation(&wrong_scope, Some(changed))
+            .is_none()
+    );
+    wrong_scope = scope.clone();
+    wrong_scope.owner.space_id.push_str("-other");
+    assert!(
+        accepted
+            .prior_boot_cessation(&wrong_scope, Some(changed))
+            .is_none()
+    );
+    wrong_scope = scope.clone();
+    wrong_scope.runtime.instance_id = Uuid::nil();
+    assert!(
+        accepted
+            .prior_boot_cessation(&wrong_scope, Some(changed))
+            .is_none()
+    );
+    wrong_scope = scope.clone();
+    wrong_scope.routine_run_id.push_str("-other");
+    assert!(
+        accepted
+            .prior_boot_cessation(&wrong_scope, Some(changed))
+            .is_none()
+    );
+    let proof = accepted
+        .prior_boot_cessation(&scope, Some(changed))
+        .unwrap();
+    assert_eq!(proof.scope(), &scope);
+
+    // A second runtime's request cannot attach its boot to the first admission.
+    let mut replacement = admission.clone();
+    replacement.runtime.instance_id = Uuid::new_v4();
+    replacement.boot_witness =
+        RoutineBootWitness::new(boot_scope(&replacement, "another"), changed);
+    assert_eq!(
+        admit_run(&b, run("another", &definition(), &replacement, key))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Existing(accepted.clone())
+    );
+    assert_eq!(
+        change_admitted_run(
+            &b,
+            "accepted",
+            replacement.runtime,
+            time(LATER),
+            RoutineRunChange::FirstPrompt
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::WrongOwner
+    );
+    assert_eq!(record(&b, "accepted").await, accepted);
+    assert!(read_run_by_id(&b, "another").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn old_admission_without_boot_metadata_cannot_gain_witness_on_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = pool(&temp.path().join("routines.db")).await;
+    let mut admission = metadata();
+    let old_json = serde_json::to_value(&admission).unwrap();
+    assert!(old_json.get("bootWitness").is_none());
+    assert_eq!(
+        serde_json::from_value::<RoutineRunAdmission>(old_json).unwrap(),
+        admission
+    );
+    let key = Some(Uuid::new_v4());
+    admit_run(&a, run("accepted", &definition(), &admission, key))
+        .await
+        .unwrap();
+    let original = record(&a, "accepted").await;
+    let scope = boot_scope(&admission, "accepted");
+    let current = observe(admission.runtime.machine_id, Uuid::new_v4());
+    admission.boot_witness = RoutineBootWitness::new(scope.clone(), current);
+    assert_eq!(
+        admit_run(&a, run("accepted", &definition(), &admission, key))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Existing(original.clone())
+    );
+    assert!(
+        original
+            .prior_boot_cessation(&scope, Some(current))
+            .is_none()
+    );
+    assert!(
+        record(&a, "accepted")
+            .await
+            .admission
+            .unwrap()
+            .boot_witness
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = pool(&temp.path().join("routines.db")).await;
+    let mut admission = metadata();
+    let scope = boot_scope(&admission, "accepted");
+    let machine = admission.runtime.machine_id;
+    let boot = Uuid::new_v4();
+    assert!(MacOsBootObservation::from_local_read(machine, Uuid::nil()).is_none());
+    assert!(MacOsBootObservation::from_local_read(Uuid::nil(), boot).is_none());
+    assert!(RoutineBootWitness::new(scope.clone(), observe(Uuid::new_v4(), boot)).is_none());
+
+    let observation = observe(machine, boot);
+    let mut bad_scope = scope.clone();
+    bad_scope.runtime.instance_id = Uuid::nil();
+    assert!(RoutineBootWitness::new(bad_scope, observation).is_none());
+
+    let mut mismatches = Vec::new();
+    let mut wrong = scope.clone();
+    wrong.project_id.push_str("-other");
+    mismatches.push(wrong);
+    wrong = scope.clone();
+    wrong.owner.space_id.push_str("-other");
+    mismatches.push(wrong);
+    wrong = scope.clone();
+    wrong.runtime.instance_id = Uuid::new_v4();
+    mismatches.push(wrong);
+    wrong = scope.clone();
+    wrong.runtime.machine_id = Uuid::new_v4();
+    mismatches.push(wrong);
+    wrong = scope.clone();
+    wrong.routine_id.push_str("-other");
+    mismatches.push(wrong);
+    wrong = scope.clone();
+    wrong.routine_run_id.push_str("-other");
+    mismatches.push(wrong);
+    wrong = scope.clone();
+    wrong.launch_id.push_str("-other");
+    mismatches.push(wrong);
+    for wrong in mismatches {
+        let from_machine = wrong.runtime.machine_id;
+        admission.boot_witness = RoutineBootWitness::new(wrong, observe(from_machine, boot));
+        assert!(admission.boot_witness.is_some());
+        assert!(
+            admit_run(&a, run("accepted", &definition(), &admission, None))
+                .await
+                .is_err()
+        );
+    }
+    assert!(read_run_by_id(&a, "accepted").await.unwrap().is_none());
+
+    admission.boot_witness = RoutineBootWitness::new(scope, observation);
+    let valid = serde_json::to_value(&admission).unwrap();
+    let mut malformed = valid.clone();
+    malformed["bootWitness"]["macosBootSessionId"] = serde_json::json!("not-a-uuid");
+    assert!(serde_json::from_value::<RoutineRunAdmission>(malformed.clone()).is_err());
+    let mut nil = valid.clone();
+    nil["bootWitness"]["macosBootSessionId"] = serde_json::json!(Uuid::nil());
+    let invalid = serde_json::from_value(nil.clone()).unwrap();
+    assert!(
+        admit_run(&a, run("accepted", &definition(), &invalid, None))
+            .await
+            .is_err()
+    );
+    admit_run(&a, run("accepted", &definition(), &admission, None))
+        .await
+        .unwrap();
+
+    let mut transplanted = valid;
+    transplanted["bootWitness"]["scope"]["launchId"] = serde_json::json!("other");
+    for damaged in [nil, malformed, transplanted] {
+        sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'accepted'")
+            .bind(damaged.to_string())
+            .execute(&a)
+            .await
+            .unwrap();
+        assert!(read_run_by_id(&a, "accepted").await.is_err());
+        let mut legacy_compatible = admission.clone();
+        legacy_compatible.boot_witness = None;
+        assert!(
+            admit_run(&a, run("another", &definition(), &legacy_compatible, None))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn boot_witness_never_attaches_to_runtime_only_action() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = pool(&temp.path().join("routines.db")).await;
+    let mut admission = metadata();
+    admission.owner = RoutineOwnerDescriptor {
+        kind: RoutineOwnerKind::Collection,
+        space_id: "root".into(),
+        owner_path: "tasks".into(),
+    };
+    admission.executor = RoutineExecutionAgent::Runtime;
+    admission.trigger = RoutineExecutionTrigger::Event {
+        event: CollectionEvent::ItemCreated,
+        entry_path: "tasks/one.md".into(),
+    };
+    admission.initiator = RoutineRunInitiator::Automatic {
+        participant_id: Uuid::new_v4(),
+    };
+    let def = RoutineDefinition {
+        name: Some("Properties".into()),
+        trigger: RoutineTrigger::Event {
+            event: CollectionEvent::ItemCreated,
+            match_: None,
+        },
+        action: RoutineAction::UpdateProperties {
+            target: RoutineActionTarget::TriggerItem,
+            set: [("status".into(), serde_json::json!("done"))].into(),
+        },
+        ..definition()
+    };
+    let scope = boot_scope(&admission, "run");
+    admission.boot_witness =
+        RoutineBootWitness::new(scope, observe(admission.runtime.machine_id, Uuid::new_v4()));
+    let mut request = run("run", &def, &admission, None);
+    request.launch_id = None;
+    assert!(admit_run(&a, request).await.is_err());
+    admission.boot_witness = None;
+    let mut request = run("run", &def, &admission, None);
+    request.launch_id = None;
+    assert!(matches!(
+        admit_run(&a, request).await.unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
 }
