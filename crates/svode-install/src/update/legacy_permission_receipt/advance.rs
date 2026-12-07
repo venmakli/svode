@@ -8,6 +8,7 @@ use legacy_retirement::SelectionLocation;
 
 mod completion;
 mod config;
+mod history;
 mod seal;
 mod selection;
 use config::BoundConfigTarget;

@@ -6,7 +6,8 @@ use super::*;
 use crate::legacy_transition::{LegacyBootGeneration, UNSEALED_CONTINUITY};
 use seal::{ReservedField, ReservedRecord, SealFile, canonical_record};
 use selection::{
-    FreshSelection, intent_value, proof_digest, require_final_config, selection_value,
+    FreshSelection, intent_value, intent_value_at_generation, proof_digest_at_generation,
+    require_final_config, selection_value,
 };
 use sha2::Digest;
 
@@ -82,25 +83,16 @@ impl Layout {
         let mut file =
             SealFile::open_at_slot(self, &locked.idle, locked.slot, &before.0.pending, pending)?;
         file.require_observed(&canonical_record(&transition)?, &before.0.pending)?;
-        require_selection_chain(&transition, &file, &before, pending)?;
         if !pending {
             let proof = ReservedRecord::new(&transition, ReservedField::FinalSeal)?;
-            // The pre-rename selection seal cannot be recomputed from the
-            // intentionally changed root. Its actual value and the decision
-            // are bound by the exact initial final seal, with the actual B1.
-            if completion_value(
-                b"app.svode.legacy.final-completion-seal.v1",
-                &proof,
-                &file,
-                &before,
-            )? != completion.final_seal
-                || fresh(&locked, &transition)? != before
-            {
+            require_final_chain(&transition, &file, &before, &before.1)?;
+            if fresh(&locked, &transition)? != before {
                 return Err(completion_unverified());
             }
             return file.require_observed(&proof.actual, &before.0.pending);
         }
 
+        require_selection_chain(&transition, &file, &before)?;
         let decision = ReservedRecord::new(&transition, ReservedField::CompletionDecision)?;
         let expected = completion_value(
             b"app.svode.legacy.completion-decision.v1",
@@ -137,7 +129,7 @@ impl Layout {
         if fresh(&locked, &transition)? != pre {
             return Err(completion_unverified());
         }
-        require_selection_chain(&transition, &file, &pre, true)?;
+        require_selection_chain(&transition, &file, &pre)?;
         if completion_value(
             b"app.svode.legacy.completion-decision.v1",
             &decision,
@@ -208,7 +200,6 @@ fn require_selection_chain(
     transition: &LegacyTransition,
     file: &SealFile,
     observed: &FreshSelection,
-    pending: bool,
 ) -> Result<(), InstallError> {
     let selection = transition
         .selection
@@ -220,11 +211,47 @@ fn require_selection_chain(
     {
         return Err(completion_unverified());
     }
-    if pending {
-        let proof = ReservedRecord::new(transition, ReservedField::SelectionSeal)?;
-        if selection_value(&proof, file, observed)? != selection.selection_seal {
-            return Err(completion_unverified());
-        }
+    let proof = ReservedRecord::new(transition, ReservedField::SelectionSeal)?;
+    if selection_value(&proof, file, observed)? != selection.selection_seal {
+        return Err(completion_unverified());
+    }
+    Ok(())
+}
+
+/// The pre-rename selection seal cannot be recomputed from the intentionally
+/// changed root. Its actual value and the decision are bound by the exact
+/// initial final seal. Normal completion uses the actual observed B1;
+/// historical authorization alone may supply the validated recorded B1.
+pub(super) fn require_final_chain(
+    transition: &LegacyTransition,
+    file: &SealFile,
+    observed: &FreshSelection,
+    original_b1: &LegacyBootGeneration,
+) -> Result<(), InstallError> {
+    let selection = transition
+        .selection
+        .as_ref()
+        .ok_or_else(completion_unverified)?;
+    let completion = transition
+        .completion
+        .as_ref()
+        .ok_or_else(completion_unverified)?;
+    let intent = ReservedRecord::new(transition, ReservedField::ActivationIntent)?;
+    let proof = ReservedRecord::new(transition, ReservedField::FinalSeal)?;
+    if selection.selection_seal == UNSEALED_CONTINUITY
+        || completion.decision == UNSEALED_CONTINUITY
+        || completion.final_seal == UNSEALED_CONTINUITY
+        || intent_value_at_generation(&intent, file, observed, original_b1)?
+            != selection.activation_intent
+        || completion_value_at_generation(
+            b"app.svode.legacy.final-completion-seal.v1",
+            &proof,
+            file,
+            observed,
+            original_b1,
+        )? != completion.final_seal
+    {
+        return Err(completion_unverified());
     }
     Ok(())
 }
@@ -235,10 +262,20 @@ fn completion_value(
     file: &SealFile,
     observed: &FreshSelection,
 ) -> Result<String, InstallError> {
+    completion_value_at_generation(domain, record, file, observed, &observed.1)
+}
+
+fn completion_value_at_generation(
+    domain: &[u8],
+    record: &ReservedRecord,
+    file: &SealFile,
+    observed: &FreshSelection,
+    generation: &LegacyBootGeneration,
+) -> Result<String, InstallError> {
     use crate::release_catalog::fingerprint_field as field;
     // The exact original canonical receipt, B0, intent, selection, and
     // actual decision (for final seal) are retained in digest_record.
-    let mut digest = proof_digest(domain, record, file, observed)?;
+    let mut digest = proof_digest_at_generation(domain, record, file, observed, generation)?;
     let topology = observed
         .0
         .topology

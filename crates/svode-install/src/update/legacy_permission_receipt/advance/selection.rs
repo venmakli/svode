@@ -374,17 +374,30 @@ pub(super) fn intent_value(
     file: &SealFile,
     fresh: &FreshSelection,
 ) -> Result<String, InstallError> {
-    let digest = proof_digest(
+    intent_value_at_generation(record, file, fresh, &fresh.1)
+}
+
+// Only the historical authorization owner may recompute an already
+// finalized proof using its recorded B1; it still observes native boot
+// independently. The normal selection path always uses the actual sample.
+pub(super) fn intent_value_at_generation(
+    record: &ReservedRecord,
+    file: &SealFile,
+    fresh: &FreshSelection,
+    generation: &LegacyBootGeneration,
+) -> Result<String, InstallError> {
+    let digest = proof_digest_at_generation(
         b"app.svode.legacy.activation-intent.v1",
         record,
         file,
         fresh,
+        generation,
     )?;
     let proof = format!("{:x}", digest.finalize());
     if proof == UNSEALED_CONTINUITY {
         return Err(selection_unverified());
     }
-    Ok(format!("{}{}", fresh.1.generation_sha256, proof))
+    Ok(format!("{}{}", generation.generation_sha256, proof))
 }
 
 pub(super) fn selection_value(
@@ -422,6 +435,16 @@ pub(super) fn proof_digest(
     file: &SealFile,
     fresh: &FreshSelection,
 ) -> Result<Sha256, InstallError> {
+    proof_digest_at_generation(domain, record, file, fresh, &fresh.1)
+}
+
+pub(super) fn proof_digest_at_generation(
+    domain: &[u8],
+    record: &ReservedRecord,
+    file: &SealFile,
+    fresh: &FreshSelection,
+    generation: &LegacyBootGeneration,
+) -> Result<Sha256, InstallError> {
     use crate::release_catalog::fingerprint_field as field;
     let mut digest = Sha256::new();
     field(&mut digest, domain);
@@ -430,7 +453,7 @@ pub(super) fn proof_digest(
     file.identity.fingerprint(&mut digest);
     field(
         &mut digest,
-        &serde_json::to_vec(&fresh.1).map_err(|_| selection_unverified())?,
+        &serde_json::to_vec(generation).map_err(|_| selection_unverified())?,
     );
     field(
         &mut digest,

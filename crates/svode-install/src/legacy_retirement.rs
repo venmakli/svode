@@ -382,6 +382,76 @@ fn verify_new_pair(path: &Path, replacement: &LauncherReplacement) -> Result<(),
     Ok(())
 }
 
+/// Historical lineage tolerates a legitimately changed ordinary current
+/// generation, but never an unrecognized stable launcher or missing old
+/// retirement inventory. No initial root timestamp enters this check.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn verify_historical_namespace(
+    layout: &Layout,
+    plan: &StableRetirement,
+    active: &crate::layout::Runtime,
+) -> Result<(), InstallError> {
+    plan.validate()?;
+    let root = layout.root();
+    let backup = root.join(BACKUP);
+    let directory = open_directory(&backup)?;
+    let before = metadata(&backup)?;
+    if before.mode() & 0o077 != 0 || before.dev() != metadata(root)?.dev() {
+        return Err(changed());
+    }
+    crate::require_plain_unix_descriptor_permissions(&backup, &directory)?;
+    let names = plan
+        .entries
+        .iter()
+        .map(|entry| entry.backup_name())
+        .collect::<Result<Vec<_>, _>>()?;
+    let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    exact_children(&backup, &name_refs)?;
+    for (entry, name) in plan.entries.iter().zip(names) {
+        if fingerprint_with_permissions(
+            &backup.join(name),
+            false,
+            NamespacePermissions::ReceiptStrict,
+        )? != entry.digest
+        {
+            return Err(changed());
+        }
+    }
+    require_directory(&backup, &directory)?;
+    if !unchanged(&before, &metadata(&backup)?) {
+        return Err(changed());
+    }
+    let bin = root.join("bin");
+    let dir = open_directory(&bin)?;
+    let before = metadata(&bin)?;
+    if before.dev() != metadata(root)?.dev() {
+        return Err(changed());
+    }
+    let fingerprint_before = historical_tree_fingerprint(&bin)?;
+    exact_children(&bin, &LAUNCHERS)?;
+    let launcher = read_launcher(&active.binary(LAUNCHER_BINARY))?;
+    for name in LAUNCHERS {
+        if read_launcher(&bin.join(name))? != launcher {
+            return Err(changed());
+        }
+    }
+    require_directory(&bin, &dir)?;
+    if !unchanged(&before, &metadata(&bin)?)
+        || historical_tree_fingerprint(&bin)? != fingerprint_before
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+/// Current private tree observation, not a comparison with the original
+/// B1 generation or an old root timestamp. Keep the native permissions
+/// and identity policy of the original receipt-bound tree owner.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn historical_tree_fingerprint(path: &Path) -> Result<String, InstallError> {
+    fingerprint_with_permissions(path, false, NamespacePermissions::ReceiptContinuity)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LauncherPlacement {
     Prepared,

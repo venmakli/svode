@@ -312,13 +312,18 @@ fn legacy_completion_valid_local_completed_shapes_remain_blocked_and_offline() {
         },
     ] {
         let mut local = record.clone();
+        let claimed_history = fields.historical_authorization != UNSEALED_CONTINUITY;
         local.completion = Some(fields);
         let bytes = record_bytes(local);
         fs::write(&path, &bytes).unwrap();
-        assert!(matches!(
-            classify_completed(&fixture).unwrap(),
-            JournalClassification::PreparedCompleted
-        ));
+        if claimed_history {
+            assert!(classify_completed(&fixture).is_err());
+        } else {
+            assert!(matches!(
+                classify_completed(&fixture).unwrap(),
+                JournalClassification::PreparedCompleted
+            ));
+        }
         assert_denied(&fixture);
         assert!(provider.prepare().is_err());
         assert!(advance(&fixture, &mut provider, 'b').is_err());
@@ -1093,4 +1098,439 @@ fn legacy_completion_final_late_transient_after_seal_never_reseals() {
     assert_eq!(snapshot(&completed(&fixture)), sealed);
     assert_eq!(identity(fixture.layout.root()), root);
     assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+}
+
+fn authorize_history(
+    fixture: &Bootstrap,
+    provider: &mut impl LegacyConfigTargetProvider,
+    generation: char,
+) -> Result<(), InstallError> {
+    fixture.layout.authorize_legacy_history_with_pins(
+        &fixture.desktop(),
+        provider,
+        || Ok(boot_generation(generation)),
+        test_predecessor::verify,
+    )
+}
+
+#[test]
+fn legacy_history_exact_native_field_only_same_or_later_boot() {
+    if !isolated("legacy_history_exact_native_field_only_same_or_later_boot") {
+        return;
+    }
+    for generation in ['b', 'c'] {
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = prepare(&fixture, &acquisitions, &recovered);
+        fs::create_dir(&provider.config_path).unwrap();
+        fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o775)).unwrap();
+        select(&fixture, &mut provider);
+        finish(&fixture, &mut provider, 'b').unwrap();
+        let leaf = completed(&fixture);
+        let original = completed_record(&fixture);
+        let before = snapshot(&leaf);
+        let root = identity(fixture.layout.root());
+        let current = identity(&fixture.layout.root().join("current"));
+        let config = identity(&provider.config_path);
+        let candidate = snapshot(&candidate_record(&fixture, &original));
+
+        if generation == 'c' {
+            assert!(finish(&fixture, &mut provider, generation).is_err());
+        }
+        authorize_history(&fixture, &mut provider, generation).unwrap();
+        let after = snapshot(&leaf);
+        let mut historical = completed_record(&fixture);
+        assert_ne!(
+            historical
+                .completion
+                .as_ref()
+                .unwrap()
+                .historical_authorization,
+            UNSEALED_CONTINUITY
+        );
+        historical
+            .completion
+            .as_mut()
+            .unwrap()
+            .historical_authorization = UNSEALED_CONTINUITY.to_owned();
+        assert_eq!(historical, original);
+        assert_eq!(record_bytes(historical), before.0);
+        let mut physical = before.1;
+        physical.modified = after.1.modified;
+        physical.changed = after.1.changed;
+        assert_eq!(physical, after.1);
+        assert_eq!(identity(fixture.layout.root()), root);
+        assert_eq!(identity(&fixture.layout.root().join("current")), current);
+        assert_eq!(identity(&provider.config_path), config);
+        assert_eq!(snapshot(&candidate_record(&fixture, &original)), candidate);
+        assert!(matches!(
+            classify_completed(&fixture).unwrap(),
+            JournalClassification::PreparedHistorical
+        ));
+        assert_denied(&fixture);
+        assert!(provider.prepare().is_err());
+        assert!(finish(&fixture, &mut provider, 'b').is_err());
+        authorize_history(&fixture, &mut provider, 'd').unwrap();
+        assert_eq!(snapshot(&leaf), after);
+        assert_eq!(identity(fixture.layout.root()), root);
+        assert!(!fixture.journal().exists());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn legacy_history_lost_ack_read_only_exact_receipt() {
+    if !isolated("legacy_history_lost_ack_read_only_exact_receipt") {
+        return;
+    }
+    let fixture = Bootstrap::synthetic();
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    select(&fixture, &mut provider);
+    finish(&fixture, &mut provider, 'b').unwrap();
+    let root = identity(fixture.layout.root());
+    let before = identity(&completed(&fixture));
+    let mut offline = OfflineFixture {
+        provider,
+        before: |_: &LegacyReceiptScope| {
+            if completed_record(&fixture)
+                .completion
+                .unwrap()
+                .historical_authorization
+                != UNSEALED_CONTINUITY
+            {
+                return Err(interrupted());
+            }
+            Ok(())
+        },
+    };
+    assert!(authorize_history(&fixture, &mut offline, 'c').is_err());
+    assert_ne!(
+        completed_record(&fixture)
+            .completion
+            .unwrap()
+            .historical_authorization,
+        UNSEALED_CONTINUITY
+    );
+    let sealed = snapshot(&completed(&fixture));
+    assert_eq!(sealed.1.inode, before.inode);
+    assert_eq!(identity(fixture.layout.root()), root);
+    let mut provider = offline.provider;
+    authorize_history(&fixture, &mut provider, 'd').unwrap();
+    assert_eq!(snapshot(&completed(&fixture)), sealed);
+    assert_eq!(identity(fixture.layout.root()), root);
+    assert_denied(&fixture);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_history_later_boot_refuses_invalid_initial_final_chain_or_source() {
+    if !isolated("legacy_history_later_boot_refuses_invalid_initial_final_chain_or_source") {
+        return;
+    }
+    for case in [
+        "pending",
+        "missing",
+        "both",
+        "foreign",
+        "replaced",
+        "broken-final",
+        "unsealed",
+        "torn-history",
+        "recorded-b0",
+        "recorded-b1",
+        "stale-b0",
+        "wrong-platform",
+        "zero",
+        "wrong-host",
+        "wrong-account",
+        "known-live",
+        "root",
+        "current",
+        "config",
+        "source",
+    ] {
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = prepare(&fixture, &acquisitions, &recovered);
+        fs::create_dir(&provider.config_path).unwrap();
+        select(&fixture, &mut provider);
+        if case != "pending" {
+            finish(&fixture, &mut provider, 'b').unwrap();
+        }
+        let leaf = completed(&fixture);
+        let mut boot = boot_generation('c');
+        match case {
+            "pending" => {}
+            "missing" => fs::remove_file(&leaf).unwrap(),
+            "both" => {
+                fs::copy(&leaf, fixture.journal()).unwrap();
+            }
+            "foreign" => fs::write(&leaf, b"foreign").unwrap(),
+            "replaced" => {
+                let bytes = fs::read(&leaf).unwrap();
+                fs::rename(&leaf, fixture.layout.root().parent().unwrap().join("old")).unwrap();
+                fs::write(&leaf, bytes).unwrap();
+                fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            "broken-final" | "unsealed" | "torn-history" | "recorded-b0" | "recorded-b1" => {
+                let mut record = completed_record(&fixture);
+                match case {
+                    "broken-final" => {
+                        record.completion.as_mut().unwrap().final_seal = "f".repeat(64)
+                    }
+                    "unsealed" => {
+                        record.completion.as_mut().unwrap().final_seal =
+                            UNSEALED_CONTINUITY.to_owned()
+                    }
+                    "torn-history" => record
+                        .completion
+                        .as_mut()
+                        .unwrap()
+                        .historical_authorization
+                        .replace_range(..2, "aa"),
+                    "recorded-b0" | "recorded-b1" => record
+                        .selection
+                        .as_mut()
+                        .unwrap()
+                        .activation_intent
+                        .replace_range(
+                            ..64,
+                            &if case == "recorded-b0" {
+                                "a".repeat(64)
+                            } else {
+                                "f".repeat(64)
+                            },
+                        ),
+                    _ => unreachable!(),
+                }
+                fs::write(&leaf, record_bytes(record)).unwrap();
+            }
+            "stale-b0" => boot = boot_generation('a'),
+            "wrong-platform" => {
+                boot.platform = match boot.platform {
+                    crate::LegacyBootPlatform::Linux => crate::LegacyBootPlatform::Macos,
+                    crate::LegacyBootPlatform::Macos => crate::LegacyBootPlatform::Linux,
+                }
+            }
+            "zero" => boot.generation_sha256 = UNSEALED_CONTINUITY.to_owned(),
+            "wrong-host" => provider.wrong_host = true,
+            "wrong-account" => provider.wrong_account = true,
+            "known-live" => provider.refuse_observation = true,
+            "root" => {
+                let tmp = fixture.layout.root().join("transient");
+                std::thread::sleep(Duration::from_millis(2));
+                fs::write(&tmp, b"").unwrap();
+                fs::remove_file(tmp).unwrap();
+            }
+            "current" => {
+                let current = fixture.layout.root().join("current");
+                fs::remove_file(&current).unwrap();
+                symlink(&fixture.active, current).unwrap();
+            }
+            "config" => {
+                fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o775))
+                    .unwrap()
+            }
+            "source" => fs::write(fixture.bin.join(crate::SERVER_BINARY), b"changed").unwrap(),
+            _ => unreachable!(),
+        }
+        let root = identity(fixture.layout.root());
+        let journal = leaf.exists().then(|| snapshot(&leaf));
+        assert!(
+            fixture
+                .layout
+                .authorize_legacy_history_with_pins(
+                    &fixture.desktop(),
+                    &mut provider,
+                    || Ok(boot.clone()),
+                    test_predecessor::verify,
+                )
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(identity(fixture.layout.root()), root, "{case}");
+        assert_eq!(leaf.exists().then(|| snapshot(&leaf)), journal, "{case}");
+        assert_denied(&fixture);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn legacy_history_prepared_read_of_later_owned_same_lineage_generation() {
+    if !isolated("legacy_history_prepared_read_of_later_owned_same_lineage_generation") {
+        return;
+    }
+    let fixture = Bootstrap::synthetic();
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    select(&fixture, &mut provider);
+    finish(&fixture, &mut provider, 'b').unwrap();
+    authorize_history(&fixture, &mut provider, 'b').unwrap();
+    let receipt = snapshot(&completed(&fixture));
+    let previous = fixture.layout.active().unwrap();
+    let previous_root = identity(fixture.layout.root());
+
+    // Simulate a later ordinary authorized topology in this isolated
+    // fixture only; the real ordinary writers still refuse every effect.
+    fs::write(
+        fixture.bin.join(crate::SERVER_BINARY),
+        b"later copied image",
+    )
+    .unwrap();
+    let image = fixture.desktop().immutable_image_sha256().unwrap();
+    let mut record = previous.record.clone();
+    record.version = "0.0.13".into();
+    let next = fixture
+        .layout
+        .create_runtime(
+            &record,
+            Some(&image),
+            layout::RuntimeDirectoryMode::Owned,
+            |dir| {
+                crate::image::fill(
+                    dir,
+                    &fixture.bin,
+                    &fixture.payload,
+                    &image,
+                    layout::RuntimeDirectoryMode::Owned,
+                )
+            },
+        )
+        .unwrap();
+    fixture.layout.activate(&next).unwrap();
+    fs::remove_dir_all(previous.dir).unwrap();
+    fs::remove_dir_all(&fixture.bin).unwrap(); // old package no longer exists
+    assert_ne!(identity(fixture.layout.root()), previous_root);
+    assert!(authorize_history(&fixture, &mut provider, 'c').is_err()); // initial final proof no longer holds
+    assert!(matches!(
+        classify_completed(&fixture).unwrap(),
+        JournalClassification::PreparedHistorical
+    ));
+    assert_eq!(snapshot(&completed(&fixture)), receipt);
+    assert_denied(&fixture);
+
+    // No selected source substitution, missing lineage, foreign standby
+    // or pending effect can be treated as historical evidence.
+    let manifest = next.dir.join(layout::RECORD);
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    let mut foreign = record.clone();
+    foreign.legacy_lineage_sha256 = Some("f".repeat(64));
+    for altered in [
+        foreign,
+        RuntimeRecord {
+            legacy_lineage_sha256: None,
+            ..record
+        },
+    ] {
+        fs::write(
+            &manifest,
+            layout::runtime_record_bytes(&altered, Some(&image)).unwrap(),
+        )
+        .unwrap();
+        assert!(classify_completed(&fixture).is_err());
+    }
+    fs::write(&manifest, manifest_bytes).unwrap();
+    assert!(matches!(
+        classify_completed(&fixture).unwrap(),
+        JournalClassification::PreparedHistorical
+    ));
+    let unknown = fixture.layout.root().join("unexpected");
+    fs::write(&unknown, b"").unwrap();
+    assert!(classify_completed(&fixture).is_err());
+    fs::remove_file(unknown).unwrap();
+    fs::copy(completed(&fixture), fixture.journal()).unwrap();
+    assert!(classify_completed(&fixture).is_err());
+    fs::remove_file(fixture.journal()).unwrap();
+    fs::write(next.binary(crate::SERVER_BINARY), b"corrupted").unwrap();
+    assert!(classify_completed(&fixture).is_err());
+    assert_denied(&fixture);
+    assert_eq!(snapshot(&completed(&fixture)), receipt);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_history_prepared_read_rejects_changed_or_replaced_receipt() {
+    if !isolated("legacy_history_prepared_read_rejects_changed_or_replaced_receipt") {
+        return;
+    }
+    for case in [
+        "history",
+        "final",
+        "decision",
+        "replacement",
+        "missing",
+        "root-copy",
+        "retired",
+        "launcher",
+        "original-record",
+    ] {
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = prepare(&fixture, &acquisitions, &recovered);
+        select(&fixture, &mut provider);
+        finish(&fixture, &mut provider, 'b').unwrap();
+        authorize_history(&fixture, &mut provider, 'c').unwrap();
+        let leaf = completed(&fixture);
+        match case {
+            "history" | "final" | "decision" => {
+                let mut record = completed_record(&fixture);
+                let completion = record.completion.as_mut().unwrap();
+                let field = match case {
+                    "history" => &mut completion.historical_authorization,
+                    "final" => &mut completion.final_seal,
+                    "decision" => &mut completion.decision,
+                    _ => unreachable!(),
+                };
+                let changed = if field.starts_with('0') { "1" } else { "0" };
+                field.replace_range(..1, changed);
+                fs::write(&leaf, record_bytes(record)).unwrap();
+            }
+            "replacement" => {
+                let bytes = fs::read(&leaf).unwrap();
+                fs::rename(&leaf, fixture.layout.root().parent().unwrap().join("old")).unwrap();
+                fs::write(&leaf, bytes).unwrap();
+                fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            "missing" => fs::remove_file(&leaf).unwrap(),
+            "root-copy" => {
+                // Same inode moved under a new path is not the original physical layout.
+                let other = fixture.layout.root().parent().unwrap().join("other");
+                fs::rename(fixture.layout.root(), &other).unwrap();
+                assert!(
+                    Layout::at(&other)
+                        .classify_installation_journal(&File::open(&other).unwrap())
+                        .is_err()
+                );
+                fs::rename(&other, fixture.layout.root()).unwrap();
+                continue;
+            }
+            "retired" => fs::remove_dir_all(fixture.layout.root().join(".legacy-retired")).unwrap(),
+            "original-record" => {
+                let runtime = fixture.layout.active().unwrap();
+                let record = RuntimeRecord {
+                    binaries: Some(PathBuf::from("/other/desktop")),
+                    ..runtime.record
+                };
+                fs::write(
+                    runtime.dir.join(layout::RECORD),
+                    layout::runtime_record_bytes(&record, runtime.image_sha256.as_deref()).unwrap(),
+                )
+                .unwrap();
+            }
+            "launcher" => {
+                fs::write(fixture.layout.root().join("bin/svode"), b"foreign launcher").unwrap()
+            }
+            _ => unreachable!(),
+        }
+        assert!(classify_completed(&fixture).is_err(), "{case}");
+        assert!(provider.prepare().is_err());
+        assert_denied(&fixture);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
 }

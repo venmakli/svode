@@ -71,14 +71,17 @@ pub(super) enum ReservedField {
     SelectionSeal,
     CompletionDecision,
     FinalSeal,
+    HistoricalAuthorization,
 }
 
 impl ReservedField {
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Continuity | Self::SelectionSeal | Self::CompletionDecision | Self::FinalSeal => {
-                UNSEALED_CONTINUITY
-            }
+            Self::Continuity
+            | Self::SelectionSeal
+            | Self::CompletionDecision
+            | Self::FinalSeal
+            | Self::HistoricalAuthorization => UNSEALED_CONTINUITY,
             Self::ActivationIntent => UNSEALED_INTENT,
         }
     }
@@ -99,6 +102,10 @@ impl ReservedField {
                 .completion
                 .as_ref()
                 .map(|c| c.final_seal.as_str()),
+            Self::HistoricalAuthorization => transition
+                .completion
+                .as_ref()
+                .map(|c| c.historical_authorization.as_str()),
         }
         .ok_or_else(continuity_seal_changed)
     }
@@ -137,6 +144,13 @@ impl ReservedField {
                     .as_mut()
                     .ok_or_else(continuity_seal_changed)?
                     .final_seal = value
+            }
+            Self::HistoricalAuthorization => {
+                transition
+                    .completion
+                    .as_mut()
+                    .ok_or_else(continuity_seal_changed)?
+                    .historical_authorization = value
             }
         }
         Ok(())
@@ -177,13 +191,15 @@ impl ReservedRecord {
                 }
                 ReservedField::SelectionSeal
                 | ReservedField::CompletionDecision
-                | ReservedField::FinalSeal => {}
+                | ReservedField::FinalSeal
+                | ReservedField::HistoricalAuthorization => {}
             }
         }
         // Earlier proofs retain the exact before-B0 reservation bytes.
         // The decision excludes only its own and future field values; the
         // final seal includes the actual decision and canonicalizes its
-        // own and the reserved historical authorization. No history writer.
+        // own and the reserved historical authorization. History retains
+        // the actual complete prior proof chain.
         if let Some(completion) = &mut probe.completion {
             match field {
                 ReservedField::Continuity
@@ -194,7 +210,7 @@ impl ReservedRecord {
                 ReservedField::CompletionDecision => {
                     completion.final_seal = UNSEALED_CONTINUITY.to_owned()
                 }
-                ReservedField::FinalSeal => {}
+                ReservedField::FinalSeal | ReservedField::HistoricalAuthorization => {}
             }
             completion.historical_authorization = UNSEALED_CONTINUITY.to_owned();
         }
@@ -255,10 +271,19 @@ pub(super) fn canonical_record(transition: &LegacyTransition) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteAuthority {
+    ReadOnly,
+    Pending,
+    MovedFinal,
+    Historical,
+}
+
 pub(super) struct SealFile {
     file: File,
     path: PathBuf,
     slot: JournalSlot,
+    authority: WriteAuthority,
     pub(super) identity: SealFileIdentity,
 }
 
@@ -279,14 +304,50 @@ impl SealFile {
         pending: &ObservedEntry,
         writable: bool,
     ) -> Result<Self, InstallError> {
-        // Completed recovery has no writer. Only a successful native
-        // move of this live pending descriptor can enable its final seal.
+        // Completed recovery has no final-seal writer. Only a successful
+        // native move of this live pending descriptor can enable that field.
         if slot == JournalSlot::Completed && writable {
             return Err(continuity_seal_changed());
         }
+        Self::open_descriptor(
+            layout,
+            idle,
+            slot,
+            pending,
+            if writable {
+                WriteAuthority::Pending
+            } else {
+                WriteAuthority::ReadOnly
+            },
+        )
+    }
+
+    /// Only the separately verified initial final proof owner can open
+    /// this capability. It cannot complete a final seal or any other field.
+    pub(super) fn open_historical(
+        layout: &Layout,
+        idle: &File,
+        pending: &ObservedEntry,
+    ) -> Result<Self, InstallError> {
+        Self::open_descriptor(
+            layout,
+            idle,
+            JournalSlot::Completed,
+            pending,
+            WriteAuthority::Historical,
+        )
+    }
+
+    fn open_descriptor(
+        layout: &Layout,
+        idle: &File,
+        slot: JournalSlot,
+        pending: &ObservedEntry,
+        authority: WriteAuthority,
+    ) -> Result<Self, InstallError> {
         let name = CString::new(slot.leaf()).expect("constant");
         let path = layout.root().join(slot.leaf());
-        let flags = if writable {
+        let flags = if authority != WriteAuthority::ReadOnly {
             libc::O_RDWR
         } else {
             libc::O_RDONLY
@@ -297,6 +358,7 @@ impl SealFile {
             file,
             path,
             slot,
+            authority,
             identity: SealFileIdentity::from(&pending.identity),
         };
         if pending.path != Path::new(slot.leaf())
@@ -384,6 +446,7 @@ impl SealFile {
         let root = layout.root();
         let completed = JournalSlot::Completed;
         if self.slot != JournalSlot::Pending
+            || self.authority != WriteAuthority::Pending
             || self.path != root.join(PENDING)
             || before_receipt.path != Path::new(PENDING)
         {
@@ -404,6 +467,7 @@ impl SealFile {
         // Only this uninterrupted owner may write the final reserved seal.
         self.path = root.join(completed.leaf());
         self.slot = completed;
+        self.authority = WriteAuthority::MovedFinal;
         idle.sync_all().map_err(|e| InstallError::io(root, e))?;
         let root_after = legacy_retirement::root_observation(root, idle)?;
         let moved = observe_journal(root, idle, completed, false)?;
@@ -432,11 +496,17 @@ impl SealFile {
         pending: &ObservedEntry,
         idle: &File,
     ) -> Result<Vec<u8>, InstallError> {
-        let required_slot = match record.field {
-            ReservedField::FinalSeal => JournalSlot::Completed,
-            _ => JournalSlot::Pending,
+        let (required_slot, authority) = match record.field {
+            ReservedField::FinalSeal => (JournalSlot::Completed, WriteAuthority::MovedFinal),
+            ReservedField::HistoricalAuthorization => {
+                (JournalSlot::Completed, WriteAuthority::Historical)
+            }
+            _ => (JournalSlot::Pending, WriteAuthority::Pending),
         };
-        if self.slot != required_slot || record.actual != record.canonical_unsealed {
+        if self.slot != required_slot
+            || self.authority != authority
+            || record.actual != record.canonical_unsealed
+        {
             return Err(continuity_seal_changed());
         }
         let expected = record.sealed_bytes(seal)?;

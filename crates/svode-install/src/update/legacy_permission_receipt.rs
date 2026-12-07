@@ -324,10 +324,15 @@ impl Layout {
             .try_idle_installation()?
             .ok_or_else(update_in_progress)?;
         let (slot, journal) = match self.classify_installation_journal(&idle)? {
-            legacy_completion::JournalClassification::PreparedCompleted if allow_completed => (
-                JournalSlot::Completed,
-                self.read_journal_at(&idle, JournalSlot::Completed)?,
-            ),
+            legacy_completion::JournalClassification::PreparedCompleted
+            | legacy_completion::JournalClassification::PreparedHistorical
+                if allow_completed =>
+            {
+                (
+                    JournalSlot::Completed,
+                    self.read_journal_at(&idle, JournalSlot::Completed)?,
+                )
+            }
             classification => (JournalSlot::Pending, classification.pending()?),
         };
         let existing = match journal {
@@ -636,7 +641,8 @@ impl Layout {
             (JournalSlot::Pending, classification) => classification.pending(),
             (
                 JournalSlot::Completed,
-                legacy_completion::JournalClassification::PreparedCompleted,
+                legacy_completion::JournalClassification::PreparedCompleted
+                | legacy_completion::JournalClassification::PreparedHistorical,
             ) => self.read_journal_at(idle, slot),
             _ => Err(receipt_changed()),
         }
