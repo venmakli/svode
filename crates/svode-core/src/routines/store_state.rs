@@ -24,14 +24,16 @@ struct CachedRoutinePool {
 
 /// A mutable database's incarnation, not a content fingerprint. Never
 /// open or close an extra descriptor to a live SQLite file just to observe
-/// identity: on Unix that can release the process's POSIX file locks.
+/// identity on Unix: that can release the process's POSIX file locks.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(not(windows))]
 struct DatabaseIncarnation {
     device: u64,
     inode: u64,
     created: Option<std::time::SystemTime>,
 }
 
+#[cfg(not(windows))]
 impl DatabaseIncarnation {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
@@ -41,6 +43,96 @@ impl DatabaseIncarnation {
             inode: metadata.ino(),
             created: metadata.created().ok(),
         })
+    }
+}
+
+/// Windows file-incarnation evidence only, not proof that a filesystem is
+/// local or supported. Prepared execution still requires the accepting
+/// host's verified physical project lease and filesystem applicability.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DatabaseIncarnation {
+    volume: u64,
+    file_id: [u8; 16],
+    created: u64,
+}
+
+#[cfg(windows)]
+impl DatabaseIncarnation {
+    fn from_file(file: &std::fs::File) -> Result<Self, RoutineStoreError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO, FILE_TYPE_DISK, FileIdInfo,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+        };
+
+        let handle = file.as_raw_handle();
+        let mut metadata = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns a live handle and both outputs have their
+        // native layouts; the queries do not read or lock database contents.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+            return Err(unavailable_file());
+        }
+        if unsafe { GetFileInformationByHandle(handle, &mut metadata) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if metadata.dwFileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)
+            != 0
+            || metadata.nNumberOfLinks != 1
+        {
+            return Err(unavailable_file());
+        }
+        let created = (u64::from(metadata.ftCreationTime.dwHighDateTime) << 32)
+            | u64::from(metadata.ftCreationTime.dwLowDateTime);
+        let mut id = FILE_ID_INFO::default();
+        // SAFETY: the handle remains live, and FileIdInfo selects exactly
+        // the initialized FILE_ID_INFO buffer of the provided size.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if id.FileId.Identifier == [0; 16] || id.VolumeSerialNumber == 0 || created == 0 {
+            return Err(unavailable_file());
+        }
+        Ok(Self {
+            volume: id.VolumeSerialNumber,
+            file_id: id.FileId.Identifier,
+            created,
+        })
+    }
+
+    fn inspect(path: &Path) -> Result<Option<Self>, RoutineStoreError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::ERROR_FILE_NOT_FOUND,
+            Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            },
+        };
+
+        // Attribute-only access, permit SQLite readers/writers and never
+        // follow a final reparse point. Opening a directory is permitted so
+        // its actual kind can be refused, rather than mistaken for absence.
+        match std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => Self::from_file(&file).map(Some),
+            Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -59,7 +151,12 @@ fn inspect_database_file(
             Err(error) => Err(error.into()),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        verify_storage_directory(space_dir)?;
+        DatabaseIncarnation::inspect(&storage::database_path(space_dir))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = space_dir;
         Err(unavailable_file())
@@ -82,15 +179,34 @@ fn unavailable_file() -> RoutineStoreError {
     RoutineStoreError::General("Cannot verify the physical Routines database of this pool".into())
 }
 
+fn verify_storage_directory(space_dir: &Path) -> Result<(), RoutineStoreError> {
+    let metadata = std::fs::symlink_metadata(space_dir.join(".svode"))?;
+    if !metadata.is_dir() {
+        return Err(unavailable_file());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unavailable_file());
+        }
+    }
+    Ok(())
+}
+
 /// Check the actual local evidence paths before opening SQLite for a
 /// prepared admission. A missing marker is meaningful only when its
 /// pathname is absent, not a dangling link or an inaccessible location.
 fn verify_initialization_paths(space_dir: &Path) -> Result<(), RoutineStoreError> {
-    let directory = space_dir.join(".svode");
-    if !std::fs::symlink_metadata(&directory)?.is_dir() {
-        return Err(unavailable_file());
+    verify_storage_directory(space_dir)?;
+    let path = space_dir.join(".svode").join("local.json");
+    #[cfg(windows)]
+    {
+        DatabaseIncarnation::inspect(&path).map(|_| ())
     }
-    match std::fs::symlink_metadata(directory.join("local.json")) {
+    #[cfg(not(windows))]
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let valid = DatabaseIncarnation::from_metadata(&metadata).is_some();
@@ -141,7 +257,22 @@ fn reserve_initial_database(space_dir: &Path) -> Result<DatabaseIncarnation, Rou
         drop(file);
         Ok(identity)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(storage::database_path(space_dir))?;
+        let identity = DatabaseIncarnation::from_file(&file)?;
+        drop(file);
+        Ok(identity)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = space_dir;
         Err(unavailable_file())
@@ -518,11 +649,12 @@ impl RoutineStoreState {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod prepared_tests {
     use super::*;
     use std::fs;
     use std::io::ErrorKind;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, symlink};
     use std::time::Duration;
 
@@ -556,13 +688,14 @@ mod prepared_tests {
         assert!(authority::storage_was_created(root.path()).unwrap());
         assert!(!authority::recovery_required(root.path()).unwrap());
         assert!(!authority::read_key(root.path(), "root").unwrap());
-        let metadata = fs::symlink_metadata(storage::database_path(root.path())).unwrap();
-        assert_eq!(metadata.nlink(), 1);
-        assert_eq!(metadata.mode() & 0o077, 0);
-        assert!(
-            store.pools.lock().await.get(&key).unwrap().verified_file
-                == DatabaseIncarnation::from_metadata(&metadata)
-        );
+        #[cfg(unix)]
+        {
+            let metadata = fs::symlink_metadata(storage::database_path(root.path())).unwrap();
+            assert_eq!(metadata.nlink(), 1);
+            assert_eq!(metadata.mode() & 0o077, 0);
+        }
+        let observed = inspect_database_file(root.path()).unwrap().unwrap();
+        assert!(store.pools.lock().await.get(&key).unwrap().verified_file == Some(observed));
 
         let mut held = first.acquire().await.unwrap();
         let verified = tokio::time::timeout(
@@ -689,6 +822,7 @@ mod prepared_tests {
         assert!(pool.is_closed() && verified.is_closed());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn preparation_refuses_a_replaced_cached_file_and_never_closes_the_original_pool() {
         let (root, key) = fixture();
@@ -729,6 +863,203 @@ mod prepared_tests {
             .unwrap();
         store.close_key(&key).await;
         assert!(pool.is_closed() && verified.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_attribute_observation_does_not_disturb_a_live_sqlite_writer() {
+        let (root, key) = fixture();
+        let store = RoutineStoreState::new();
+        let pool = store
+            .prepare_verified_initial(&key, root.path())
+            .await
+            .unwrap();
+        let before = inspect_database_file(root.path()).unwrap().unwrap();
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO routine_owner_roots(owner_path) VALUES ('writing')")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        // Attribute queries share the database's content handles and do
+        // not acquire byte-range locks or retain a second serving owner.
+        let verified = store
+            .reopen_current_verified(&key, root.path())
+            .await
+            .unwrap();
+        assert!(require_same_incarnation(root.path(), before).is_ok());
+        assert_eq!(schema_version(&verified).await, 1);
+        writer.commit().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT owner_path FROM routine_owner_roots")
+                .fetch_one(&verified)
+                .await
+                .unwrap(),
+            "writing"
+        );
+        assert!(require_same_incarnation(root.path(), before).is_ok());
+        store.close_key(&key).await;
+        assert!(pool.is_closed() && verified.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stale_incarnation_refuses_cached_pool_without_closing_it() {
+        let (root, key) = fixture();
+        let path = storage::database_path(root.path());
+        let stale = reserve_initial_database(root.path()).unwrap();
+        // Preserve the former file to ensure the replacement really has
+        // a distinct Windows file identity (not merely different bytes).
+        fs::rename(&path, path.with_extension("retained")).unwrap();
+        let store = RoutineStoreState::new();
+        let pool = store
+            .prepare_verified_initial(&key, root.path())
+            .await
+            .unwrap();
+        let current = inspect_database_file(root.path()).unwrap().unwrap();
+        assert!(current != stale);
+        // SQLite's Win32 VFS does not grant delete sharing on ordinary
+        // connections. Test the retained stale witness policy independently
+        // of that OS protection, using the actual earlier file identity.
+        store
+            .pools
+            .lock()
+            .await
+            .get_mut(&key)
+            .unwrap()
+            .verified_file = Some(stale);
+        let mut reader = pool.acquire().await.unwrap();
+        assert!(
+            store
+                .prepare_verified_initial(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .reopen_current_verified(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert!(!pool.is_closed());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT version FROM schema_version")
+                .fetch_one(&mut *reader)
+                .await
+                .unwrap(),
+            1
+        );
+        drop(reader);
+        assert!(require_same_incarnation(root.path(), current).is_ok());
+        store
+            .pools
+            .lock()
+            .await
+            .get_mut(&key)
+            .unwrap()
+            .verified_file = Some(current);
+        assert!(
+            store
+                .reopen_current_verified(&key, root.path())
+                .await
+                .is_ok()
+        );
+        store.close_key(&key).await;
+        assert!(pool.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_refuses_database_directory_and_hard_linked_authority_marker() {
+        let (root, key) = fixture();
+        let store = RoutineStoreState::new();
+        let path = storage::database_path(root.path());
+        fs::create_dir(&path).unwrap();
+        assert!(inspect_database_file(root.path()).is_err());
+        assert!(
+            store
+                .prepare_verified_initial(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+
+        let outside = root.path().join("other-local.json");
+        fs::write(&outside, "{}").unwrap();
+        let marker = root.path().join(".svode/local.json");
+        fs::hard_link(&outside, &marker).unwrap();
+        assert!(
+            store
+                .prepare_verified_initial(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "{}");
+        assert!(!path.exists());
+        assert!(store.pools.lock().await.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires native Windows symlink creation capability for the temporary reparse fixtures"]
+    async fn windows_refuses_reparse_evidence_without_following_targets() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let (root, key) = fixture();
+        let store = RoutineStoreState::new();
+        let path = storage::database_path(root.path());
+        let outside = root.path().join("outside");
+        // A dangling link is not proven absence; a valid link is not an
+        // ordinary single-link regular file at the registered path.
+        symlink_file(&outside, &path).unwrap();
+        assert!(inspect_database_file(root.path()).is_err());
+        assert!(
+            store
+                .prepare_verified_initial(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert!(!outside.exists());
+        fs::write(&outside, "independent").unwrap();
+        assert!(inspect_database_file(root.path()).is_err());
+        assert!(
+            store
+                .prepare_verified_initial(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "independent");
+        fs::remove_file(&path).unwrap();
+
+        let marker = root.path().join(".svode/local.json");
+        symlink_file(&outside, &marker).unwrap();
+        assert!(
+            store
+                .prepare_verified_initial(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "independent");
+        assert!(!path.exists());
+        fs::remove_file(&marker).unwrap();
+
+        let outside_dir = root.path().join("other-storage");
+        fs::create_dir(&outside_dir).unwrap();
+        let local_storage = root.path().join(".svode");
+        fs::remove_dir(&local_storage).unwrap();
+        symlink_dir(&outside_dir, &local_storage).unwrap();
+        assert!(inspect_database_file(root.path()).is_err());
+        assert!(
+            store
+                .prepare_verified_initial(&key, root.path())
+                .await
+                .is_err()
+        );
+        assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+        fs::remove_dir(&local_storage).unwrap();
+        assert!(store.pools.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -790,16 +1121,19 @@ mod prepared_tests {
         }
         assert!(!authority::storage_was_created(root.path()).unwrap());
         let outside = root.path().join("outside");
-        symlink(&outside, &path).unwrap();
-        assert!(
-            store
-                .prepare_verified_initial(&key, root.path())
-                .await
-                .is_err()
-        );
-        assert_eq!(fs::read_link(&path).unwrap(), outside);
-        assert!(!outside.exists());
-        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            symlink(&outside, &path).unwrap();
+            assert!(
+                store
+                    .prepare_verified_initial(&key, root.path())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_link(&path).unwrap(), outside);
+            assert!(!outside.exists());
+            fs::remove_file(&path).unwrap();
+        }
         fs::write(&outside, "independent").unwrap();
         fs::hard_link(&outside, &path).unwrap();
         assert!(
@@ -822,28 +1156,31 @@ mod prepared_tests {
         assert_eq!(fs::read_to_string(&local).unwrap(), "{invalid");
         assert!(!path.exists());
         fs::remove_file(&local).unwrap();
-        let absent = root.path().join("absent-config");
-        symlink(&absent, &local).unwrap();
-        assert!(
-            store
-                .prepare_verified_initial(&key, root.path())
-                .await
-                .is_err()
-        );
-        assert_eq!(fs::read_link(&local).unwrap(), absent);
-        assert!(!path.exists() && !absent.exists());
-        fs::remove_file(&local).unwrap();
-        let outside_dir = root.path().join("other-storage");
-        fs::create_dir(&outside_dir).unwrap();
-        fs::remove_dir(root.path().join(".svode")).unwrap();
-        symlink(&outside_dir, root.path().join(".svode")).unwrap();
-        assert!(
-            store
-                .prepare_verified_initial(&key, root.path())
-                .await
-                .is_err()
-        );
-        assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+        #[cfg(unix)]
+        {
+            let absent = root.path().join("absent-config");
+            symlink(&absent, &local).unwrap();
+            assert!(
+                store
+                    .prepare_verified_initial(&key, root.path())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_link(&local).unwrap(), absent);
+            assert!(!path.exists() && !absent.exists());
+            fs::remove_file(&local).unwrap();
+            let outside_dir = root.path().join("other-storage");
+            fs::create_dir(&outside_dir).unwrap();
+            fs::remove_dir(root.path().join(".svode")).unwrap();
+            symlink(&outside_dir, root.path().join(".svode")).unwrap();
+            assert!(
+                store
+                    .prepare_verified_initial(&key, root.path())
+                    .await
+                    .is_err()
+            );
+            assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+        }
         assert!(store.pools.lock().await.is_empty());
     }
 
