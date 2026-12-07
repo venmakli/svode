@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 
 use svode_core::actors::resolver::ActorInvalidationPayload;
@@ -13,7 +14,8 @@ use svode_core::index::resolver::SpaceStatus;
 use svode_core::index::state::IndexRuntimeState;
 use svode_core::index::update::{IndexUpdateError, IndexUpdateState};
 use svode_core::page::PageSourceError;
-use svode_core::routines::store_state::RoutineStoreState;
+use svode_core::routines::RoutineStoreError;
+use svode_core::routines::store_state::{RoutineStoreScopeGuard, RoutineStoreState};
 use svode_core::runtime::session::SessionError;
 use svode_core::system_path;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
@@ -62,7 +64,7 @@ pub struct ProjectRuntime {
     watchers: FileWatcher,
     // A project stays served if its configuration or cache cannot be opened.
     served_roots: Mutex<HashSet<PathBuf>>,
-    claims: Mutex<HashMap<PathBuf, crate::local::ProjectLease>>,
+    claims: Arc<Mutex<HashMap<PathBuf, crate::local::ProjectLease>>>,
     lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
 }
@@ -74,9 +76,99 @@ enum IndexJob {
 
 impl Default for ProjectRuntime {
     fn default() -> Self {
-        let routines = Arc::new(RoutineStoreState::new());
+        Self::with_routine_policy(false)
+    }
+}
+
+/// A read/index-first operational store must still belong to the admitted
+/// project and its current ready Space. Observe the existing owners, never
+/// acquire a separate OS claim or keep a project alive through the store Arc.
+struct ClaimedRoutineStoreScope {
+    claims: Weak<Mutex<HashMap<PathBuf, crate::local::ProjectLease>>>,
+    index: IndexRuntimeState,
+}
+
+impl RoutineStoreScopeGuard for ClaimedRoutineStoreScope {
+    fn hold<'a>(
+        &'a self,
+        key: &'a IndexKey,
+        space_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let denied = || {
+                RoutineStoreError::General(
+                    "Routines source is not a claimed, ready standalone Project or Space".into(),
+                )
+            };
+            let claims = self.claims.upgrade().ok_or_else(denied)?;
+            let claim = claims
+                .lock()
+                .unwrap()
+                .get(key.project())
+                .cloned()
+                .ok_or_else(denied)?;
+            if !claim.is_standalone() || claim.validate(key.project()).is_err() {
+                return Err(denied());
+            }
+
+            let expected = {
+                let cache = self.index.spaces_cache.lock().await;
+                let project = cache.get(key.project()).ok_or_else(denied)?;
+                match key {
+                    IndexKey::Root(root) => root.clone(),
+                    IndexKey::Space {
+                        project: root,
+                        space_id,
+                    } => {
+                        if project.status_by_id.get(space_id) != Some(&SpaceStatus::Ready) {
+                            return Err(denied());
+                        }
+                        root.join(project.folder_by_id.get(space_id).ok_or_else(denied)?)
+                    }
+                }
+            };
+            let root = key.project().canonicalize()?;
+            let source = expected.canonicalize()?;
+            if expected != space_dir
+                || source != space_dir.canonicalize()?
+                || (matches!(key, IndexKey::Space { .. })
+                    && (source == root || !source.starts_with(&root)))
+                || !source.is_dir()
+                || claim.validate(key.project()).is_err()
+                || !claims
+                    .lock()
+                    .unwrap()
+                    .get(key.project())
+                    .is_some_and(|current| current.matches_generation(&claim.observe_generation()))
+            {
+                return Err(denied());
+            }
+            Ok(Box::new(claim) as Box<dyn Send + Sync>)
+        })
+    }
+}
+
+impl ProjectRuntime {
+    /// Prepared standalone composition only. The ordinary embedded and
+    /// remote defaults and Stage 9 request sessions remain unchanged.
+    pub fn prepared_routines() -> Self {
+        Self::with_routine_policy(true)
+    }
+
+    fn with_routine_policy(protected: bool) -> Self {
+        let index = IndexRuntimeState::default();
+        let claims = Arc::new(Mutex::default());
+        let routines = Arc::new(if protected {
+            RoutineStoreState::protected_initial_open(Arc::new(ClaimedRoutineStoreScope {
+                claims: Arc::downgrade(&claims),
+                index: index.clone(),
+            }))
+        } else {
+            RoutineStoreState::new()
+        });
         Self {
-            index: IndexRuntimeState::default(),
+            index,
             storage: Default::default(),
             apps: AppProcessState::default(),
             updates: IndexUpdateState::new(routines.clone()),
@@ -84,7 +176,7 @@ impl Default for ProjectRuntime {
             sessions: ProjectSessions::new(),
             watchers: FileWatcher::default(),
             served_roots: Mutex::default(),
-            claims: Mutex::default(),
+            claims,
             lifecycle: Mutex::default(),
             index_tasks: Mutex::default(),
         }
@@ -293,6 +385,9 @@ impl ProjectRuntime {
         host: &impl ProjectHost,
         project: &Path,
     ) -> Result<(), PageSourceError> {
+        if self.routines.is_protected() {
+            return Err(PageSourceError::Access(project.display().to_string()));
+        }
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
         self.open_project_locked(host, project).await
@@ -338,10 +433,26 @@ impl ProjectRuntime {
         })
         .await
         .map_err(crate::local::LocalError::from)??;
-        self.claims
-            .lock()
-            .unwrap()
-            .insert(project.to_path_buf(), claim);
+        {
+            let mut claims = self.claims.lock().unwrap();
+            if self.routines.is_protected() {
+                let witness = claim.observe_generation();
+                if !claim.is_standalone()
+                    || claims.iter().any(|(path, existing)| {
+                        if path == project {
+                            !existing.matches_generation(&witness)
+                        } else {
+                            existing.matches_generation(&witness)
+                        }
+                    })
+                {
+                    return Err(
+                        crate::local::LocalError::UnknownOwner(project.to_path_buf()).into(),
+                    );
+                }
+            }
+            claims.insert(project.to_path_buf(), claim);
+        }
         Ok(self.open_project_locked(host, project).await?)
     }
 
@@ -353,7 +464,10 @@ impl ProjectRuntime {
         self.stop_project_index_tasks(project).await;
         host.repair_project(project).await;
 
-        let prepared = self.index.open_project(project).await;
+        let prepared = self
+            .index
+            .open_project_with_routines(project, &self.routines)
+            .await;
         self.served_roots
             .lock()
             .unwrap()
@@ -435,7 +549,7 @@ impl ProjectRuntime {
         let closed = self.index.close_project(project).await;
         host.release_index_keys(closed.into_iter().collect()).await;
         self.sessions.close(project).await;
-        if !keep_routine_stores {
+        if !keep_routine_stores || self.routines.is_protected() {
             self.close_routine_stores(project).await;
         }
         self.claims.lock().unwrap().remove(project);
@@ -658,7 +772,10 @@ impl ProjectRuntime {
         for key in &departed {
             self.stop_index_task(key).await;
         }
-        let rebuild = self.index.apply_spaces_change(project, &change).await;
+        let rebuild = self
+            .index
+            .apply_spaces_change_with_routines(project, &change, &self.routines)
+            .await;
         self.retire_git(host, dirs).await;
         host.release_index_keys(departed).await;
         if let Err(error) = self.routines.reconcile_project(&self.index, project).await {

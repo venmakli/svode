@@ -72,9 +72,13 @@ fn initial_storage_unavailable() -> RoutineStoreError {
     )
 }
 
-pub(super) fn require_unused_storage(space_dir: &Path) -> Result<(), RoutineStoreError> {
+pub(super) fn storage_is_unused(space_dir: &Path) -> Result<bool, RoutineStoreError> {
     let routines = local::read(space_dir)?.routines.unwrap_or_default();
-    if !is_unused_storage(&routines) {
+    Ok(is_unused_storage(&routines))
+}
+
+pub(super) fn require_unused_storage(space_dir: &Path) -> Result<(), RoutineStoreError> {
+    if !storage_is_unused(space_dir)? {
         return Err(initial_storage_unavailable());
     }
     Ok(())

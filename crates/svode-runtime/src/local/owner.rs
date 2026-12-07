@@ -75,6 +75,10 @@ pub struct ProjectLease {
 pub(crate) struct ProjectLeaseWitness(Weak<Claim>);
 
 impl ProjectLease {
+    pub(crate) fn is_standalone(&self) -> bool {
+        self._claim._instance.identity.placement == Placement::Standalone
+    }
+
     pub(crate) fn observe_generation(&self) -> ProjectLeaseWitness {
         ProjectLeaseWitness(Arc::downgrade(&self._claim))
     }

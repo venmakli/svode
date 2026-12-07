@@ -6,6 +6,7 @@ use super::resolver::SpaceStatus;
 use super::resolver::{ProjectSpacesCache, child_space_name};
 use super::state::IndexRuntimeState;
 use crate::page::PageSourceError;
+use crate::routines::store_state::RoutineStoreState;
 
 /// A Space `spaces` on disk lists and the runtime does not serve yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,22 @@ impl IndexRuntimeState {
         &self,
         project: &Path,
     ) -> Result<(Vec<IndexKey>, HashSet<IndexKey>), PageSourceError> {
+        self.open_project_inner(project, None).await
+    }
+
+    pub async fn open_project_with_routines(
+        &self,
+        project: &Path,
+        routines: &RoutineStoreState,
+    ) -> Result<(Vec<IndexKey>, HashSet<IndexKey>), PageSourceError> {
+        self.open_project_inner(project, Some(routines)).await
+    }
+
+    async fn open_project_inner(
+        &self,
+        project: &Path,
+        routines: Option<&RoutineStoreState>,
+    ) -> Result<(Vec<IndexKey>, HashSet<IndexKey>), PageSourceError> {
         let cache = ProjectSpacesCache::from_project(project)?;
         let ready_ids: Vec<String> = cache
             .status_by_id
@@ -63,7 +80,26 @@ impl IndexRuntimeState {
 
         // Drop any pools previously associated with this project before we
         // overwrite the cache (re-open after reconfig, etc.).
+        let known = self.spaces_cache.lock().await.get(project).cloned();
         let closed = self.close_project(project).await;
+        if let Some(routines) = routines {
+            // A same-ID retarget is a departure of the old physical source,
+            // not permission to reuse its operational pool at a new path.
+            if let Some(known) = known {
+                for (id, old_folder) in &known.folder_by_id {
+                    if cache.status_by_id.get(id) != Some(&SpaceStatus::Ready)
+                        || cache.folder_by_id.get(id) != Some(old_folder)
+                    {
+                        routines
+                            .close_key(&IndexKey::Space {
+                                project: project.to_path_buf(),
+                                space_id: id.clone(),
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
 
         self.replace_project_cache(project, cache).await;
         self.invalidate_project_backlinks(project).await;
@@ -176,17 +212,25 @@ impl IndexRuntimeState {
             let Some(item) = cache.get(project) else {
                 return Ok(SpacesChange::default());
             };
-            item.status_by_id.clone()
+            item.clone()
         };
         let fresh = ProjectSpacesCache::from_project(project)?;
         let mut change = SpacesChange::default();
         for (id, status) in &fresh.status_by_id {
-            match known.get(id) {
+            match known.status_by_id.get(id) {
                 None => change.added.push(AddedSpace {
                     id: id.clone(),
                     folder: fresh.folder_by_id.get(id).cloned().unwrap_or_default(),
                     status: *status,
                 }),
+                Some(_) if known.folder_by_id.get(id) != fresh.folder_by_id.get(id) => {
+                    change.removed.push(id.clone());
+                    change.added.push(AddedSpace {
+                        id: id.clone(),
+                        folder: fresh.folder_by_id.get(id).cloned().unwrap_or_default(),
+                        status: *status,
+                    });
+                }
                 Some(old) if old != status => change.changed.push(ChangedSpace {
                     id: id.clone(),
                     folder: fresh.folder_by_id.get(id).cloned().unwrap_or_default(),
@@ -196,11 +240,13 @@ impl IndexRuntimeState {
                 _ => {}
             }
         }
-        change.removed = known
-            .keys()
-            .filter(|id| !fresh.status_by_id.contains_key(*id))
-            .cloned()
-            .collect();
+        change.removed.extend(
+            known
+                .status_by_id
+                .keys()
+                .filter(|id| !fresh.status_by_id.contains_key(*id))
+                .cloned(),
+        );
         change.added.sort_by(|a, b| a.id.cmp(&b.id));
         change.changed.sort_by(|a, b| a.id.cmp(&b.id));
         change.removed.sort();
@@ -217,9 +263,38 @@ impl IndexRuntimeState {
         project: &Path,
         change: &SpacesChange,
     ) -> Vec<IndexKey> {
+        self.apply_spaces_change_inner(project, change, None).await
+    }
+
+    pub async fn apply_spaces_change_with_routines(
+        &self,
+        project: &Path,
+        change: &SpacesChange,
+        routines: &RoutineStoreState,
+    ) -> Vec<IndexKey> {
+        self.apply_spaces_change_inner(project, change, Some(routines))
+            .await
+    }
+
+    async fn apply_spaces_change_inner(
+        &self,
+        project: &Path,
+        change: &SpacesChange,
+        routines: Option<&RoutineStoreState>,
+    ) -> Vec<IndexKey> {
         let mut rebuild = Vec::new();
         for id in &change.removed {
             self.on_space_removed(project, id).await;
+            // Retire the same operational key while its old ready mapping
+            // is absent, before a same-ID addition publishes its new folder.
+            if let Some(routines) = routines {
+                routines
+                    .close_key(&IndexKey::Space {
+                        project: project.to_path_buf(),
+                        space_id: id.clone(),
+                    })
+                    .await;
+            }
         }
         for space in &change.added {
             if let Some(key) = self
@@ -235,6 +310,15 @@ impl IndexRuntimeState {
                 .await
             {
                 rebuild.push(key);
+            } else if space.new != SpaceStatus::Ready {
+                if let Some(routines) = routines {
+                    routines
+                        .close_key(&IndexKey::Space {
+                            project: project.to_path_buf(),
+                            space_id: space.id.clone(),
+                        })
+                        .await;
+                }
             }
         }
         if change.moves_folders() {

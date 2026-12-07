@@ -78,17 +78,24 @@ pub async fn open_pool(
 
 pub async fn reopen_current_pool(db_path: &Path) -> Result<SqlitePool, RoutineStoreError> {
     let pool = connect(db_path, false).await?;
-    match schema_status(&pool).await? {
-        SchemaStatus::Current => {
-            add_run_columns(&pool).await?;
+    match schema_status(&pool).await {
+        Ok(SchemaStatus::Current) => {
+            if let Err(error) = add_run_columns(&pool).await {
+                pool.close().await;
+                return Err(error);
+            }
             Ok(pool)
         }
-        SchemaStatus::Uninitialized | SchemaStatus::Unsupported(_) => {
+        Ok(SchemaStatus::Uninitialized | SchemaStatus::Unsupported(_)) => {
             db::close_pool(&pool).await;
             Err(RoutineStoreError::General(format!(
                 "routines database is unavailable: {}",
                 db_path.display()
             )))
+        }
+        Err(error) => {
+            pool.close().await;
+            Err(error)
         }
     }
 }

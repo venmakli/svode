@@ -862,3 +862,354 @@ impl GitHost for QuietHost {
 
     fn publish_publication(&self, _: &Path, _: &str, _: Option<&ParentPublication>) {}
 }
+
+// The prepared composition is deliberately selected only in this isolated
+// fixture. The real OS claim and common project/index/store owners are used.
+struct PreparedProject {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    owner: crate::local::LocalOwner,
+    runtime: ProjectRuntime,
+    host: Recorded,
+}
+
+impl PreparedProject {
+    fn new(protected: bool) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let config = temp.path().join("cfg");
+        let runtime_host = crate::identity::RuntimeHost::open(&config).unwrap();
+        let owner = crate::local::LocalOwner::elect_for_test(&runtime_host).unwrap();
+        let fixture = Self {
+            _temp: temp,
+            root,
+            owner,
+            runtime: if protected {
+                ProjectRuntime::prepared_routines()
+            } else {
+                ProjectRuntime::default()
+            },
+            host: Recorded::default(),
+        };
+        fixture.configure(&[("child", "alpha"), ("missing", "absent")]);
+        fixture.child("alpha");
+        fixture
+    }
+
+    fn configure(&self, spaces: &[(&str, &str)]) {
+        let spaces = spaces
+            .iter()
+            .map(|(id, path)| serde_json::json!({ "id": id, "path": path }))
+            .collect::<Vec<_>>();
+        Self::write_config(
+            &self.root,
+            serde_json::json!({"name": "Root", "spaces": spaces}),
+        );
+    }
+
+    fn child(&self, folder: &str) {
+        Self::write_config(&self.root.join(folder), serde_json::json!({"name": folder}));
+    }
+
+    fn write_config(dir: &Path, config: serde_json::Value) {
+        std::fs::create_dir_all(dir.join(".svode")).unwrap();
+        std::fs::write(dir.join(".svode/config.json"), config.to_string()).unwrap();
+    }
+
+    fn key(&self, space: Option<&str>) -> IndexKey {
+        match space {
+            None => IndexKey::Root(self.root.clone()),
+            Some(id) => IndexKey::Space {
+                project: self.root.clone(),
+                space_id: id.into(),
+            },
+        }
+    }
+
+    async fn open(&self) {
+        let claim = self.owner.claim_project(&self.root).unwrap();
+        self.runtime
+            .open_claimed_project(&self.host, &self.root, claim)
+            .await
+            .unwrap();
+        self.runtime.await_index_tasks().await;
+    }
+
+    async fn reader_when_ready(&self, key: &IndexKey, path: &Path) -> sqlx::SqlitePool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ready = self.runtime.index().is_project_open(&self.root).await
+                    && self
+                        .runtime
+                        .index()
+                        .key_for_project_space_id(
+                            &self.root,
+                            IndexRuntimeState::space_id_for_key(key).as_deref(),
+                        )
+                        .await
+                        .is_ok()
+                    && self
+                        .runtime
+                        .index()
+                        .dir_for_key(key)
+                        .await
+                        .is_ok_and(|dir| dir == path);
+                if ready {
+                    return self
+                        .runtime
+                        .index_updates()
+                        .routines_pool(self.runtime.index(), key)
+                        .await
+                        .unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn prepared_routine_store_first_index_reader_claimed_ready_and_retarget() {
+    use svode_core::routines::{authority, storage};
+
+    let fixture = PreparedProject::new(true);
+    let root = fixture.key(None);
+    let child = fixture.key(Some("child"));
+    let alpha = fixture.root.join("alpha");
+    // Unclaimed and unready callers cannot initialize a protected owner.
+    assert!(
+        fixture
+            .runtime
+            .routines()
+            .get_or_create(&root, &fixture.root)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .runtime
+            .open_project(&fixture.host, &fixture.root)
+            .await
+            .is_err()
+    );
+    assert!(!storage::database_path(&fixture.root).exists());
+    let foreign = fixture.owner.claim_project(&alpha).unwrap();
+    assert!(
+        fixture
+            .runtime
+            .open_claimed_project(&fixture.host, &fixture.root, foreign)
+            .await
+            .is_err()
+    );
+
+    let ((), root_read, child_read) = tokio::join!(
+        fixture.open(),
+        fixture.reader_when_ready(&root, &fixture.root),
+        fixture.reader_when_ready(&child, &alpha),
+    );
+    let stores = fixture.runtime.routines();
+    let root_verified = stores
+        .reopen_current_verified(&root, &fixture.root)
+        .await
+        .unwrap();
+    let alpha_verified = stores
+        .reopen_current_verified(&child, &alpha)
+        .await
+        .unwrap();
+    assert!(!authority::read_key(&fixture.root, "root").unwrap());
+    assert!(stores.get_or_create(&child, &fixture.root).await.is_err());
+    assert!(
+        stores
+            .get_or_create(&fixture.key(Some("missing")), &fixture.root.join("absent"))
+            .await
+            .is_err()
+    );
+    assert!(
+        stores
+            .get_or_create(&fixture.key(Some("unknown")), &alpha)
+            .await
+            .is_err()
+    );
+
+    // New child: the index reader and reconciliation race for its cold open.
+    fixture.child("beta");
+    let beta = fixture.root.join("beta");
+    let added = fixture.key(Some("new"));
+    fixture.configure(&[("child", "alpha"), ("missing", "absent"), ("new", "beta")]);
+    let (change, beta_read) = tokio::join!(
+        fixture
+            .runtime
+            .reconcile_spaces(&fixture.host, &fixture.root, true),
+        fixture.reader_when_ready(&added, &beta),
+    );
+    assert_eq!(change.unwrap().added.len(), 1);
+    let beta_verified = stores.reopen_current_verified(&added, &beta).await.unwrap();
+    fixture.runtime.await_index_tasks().await;
+
+    // Same ID, different folder. Old exact source must retire BEFORE the
+    // ready mapping allows any new first reader.
+    fixture.child("gamma");
+    let gamma = fixture.root.join("gamma");
+    fixture.configure(&[("child", "gamma"), ("missing", "absent"), ("new", "beta")]);
+    let (change, gamma_read) = tokio::join!(
+        fixture
+            .runtime
+            .reconcile_spaces(&fixture.host, &fixture.root, true),
+        fixture.reader_when_ready(&child, &gamma),
+    );
+    let change = change.unwrap();
+    assert_eq!(change.removed, vec!["child"]);
+    assert_eq!(change.added[0].folder, "gamma");
+    assert!(child_read.is_closed() && alpha_verified.is_closed());
+    assert!(storage::database_path(&alpha).exists());
+    let gamma_verified = stores
+        .reopen_current_verified(&child, &gamma)
+        .await
+        .unwrap();
+    assert!(stores.get_or_create(&child, &alpha).await.is_err());
+    assert!(!root_read.is_closed() && !beta_read.is_closed());
+    // Even the legacy keep flag cannot outlive the protected actual claim.
+    fixture
+        .runtime
+        .close_project(&fixture.host, &fixture.root, true)
+        .await;
+    assert!(
+        root_read.is_closed()
+            && root_verified.is_closed()
+            && beta_read.is_closed()
+            && beta_verified.is_closed()
+            && gamma_read.is_closed()
+            && gamma_verified.is_closed()
+    );
+    assert!(stores.get_or_create(&root, &fixture.root).await.is_err());
+}
+
+#[tokio::test]
+async fn prepared_routine_store_lost_corrupt_and_embedded_refusal() {
+    use svode_core::routines::{authority, storage};
+
+    let fixture = PreparedProject::new(true);
+    let alpha = fixture.root.join("alpha");
+    let embedded_host =
+        crate::identity::RuntimeHost::open(&fixture._temp.path().join("embedded")).unwrap();
+    let embedded = crate::local::LocalOwner::embedded(&embedded_host).unwrap();
+    let claim = embedded.claim_project(&fixture.root).unwrap();
+    assert!(
+        fixture
+            .runtime
+            .open_claimed_project(&fixture.host, &fixture.root, claim)
+            .await
+            .is_err()
+    );
+    assert!(!storage::database_path(&fixture.root).exists());
+
+    authority::mark_storage_ready(&fixture.root).unwrap();
+    authority::set_key(&fixture.root, "root", true).unwrap();
+    std::fs::write(storage::database_path(&alpha), b"corrupt previous store").unwrap();
+    fixture.open().await;
+    for (key, dir) in [
+        (fixture.key(None), &fixture.root),
+        (fixture.key(Some("child")), &alpha),
+    ] {
+        let pool = fixture
+            .runtime
+            .index_updates()
+            .routines_pool(fixture.runtime.index(), &key)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT version FROM schema_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(authority::recovery_required(dir).unwrap());
+        assert!(!authority::read_key(dir, "root").unwrap());
+        assert!(
+            fixture
+                .runtime
+                .routines()
+                .prepare_verified_initial(&key, dir)
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .runtime
+                .routines()
+                .reopen_current_verified(&key, dir)
+                .await
+                .is_err()
+        );
+    }
+    fixture
+        .runtime
+        .close_project(&fixture.host, &fixture.root, false)
+        .await;
+    fixture.open().await;
+    assert!(
+        fixture
+            .runtime
+            .routines()
+            .reopen_current_verified(&fixture.key(None), &fixture.root)
+            .await
+            .is_err()
+    );
+    fixture.runtime.close_all(&fixture.host).await;
+}
+
+#[tokio::test]
+async fn prepared_routine_store_ordinary_default_retarget_parity() {
+    use svode_core::routines::storage;
+    let fixture = PreparedProject::new(false);
+    fixture.open().await;
+    let child = fixture.key(Some("child"));
+    let alpha = fixture.root.join("alpha");
+    let pool = fixture
+        .runtime
+        .index_updates()
+        .routines_pool(fixture.runtime.index(), &child)
+        .await
+        .unwrap();
+    // Ordinary first-create behavior stays unverified.
+    assert!(
+        fixture
+            .runtime
+            .routines()
+            .prepare_verified_initial(&child, &alpha)
+            .await
+            .is_err()
+    );
+    fixture.child("gamma");
+    let gamma = fixture.root.join("gamma");
+    fixture.configure(&[("child", "gamma")]);
+    fixture
+        .runtime
+        .reconcile_spaces(&fixture.host, &fixture.root, true)
+        .await
+        .unwrap();
+    fixture.runtime.await_index_tasks().await;
+    assert!(pool.is_closed());
+    assert!(storage::database_path(&alpha).exists() && storage::database_path(&gamma).exists());
+    let new = fixture
+        .runtime
+        .index_updates()
+        .routines_pool(fixture.runtime.index(), &child)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .runtime
+            .routines()
+            .prepare_verified_initial(&child, &gamma)
+            .await
+            .is_err()
+    );
+    fixture.runtime.close_all(&fixture.host).await;
+    assert!(new.is_closed());
+}
