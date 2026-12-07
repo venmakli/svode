@@ -1,13 +1,13 @@
-//! Explicit first-legacy stable namespace permission closure. Only the
+//! Explicit first-legacy stable namespace and app-config permission closure. Only the
 //! existing installation transaction can invoke this preflight; ordinary
 //! startup, installation, lookup and runtime admission never repair modes.
 
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs::{self, File, Metadata, Permissions};
+use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -463,17 +463,147 @@ fn require_observed_directory(
     no_acl(&path, file)
 }
 
+/// Exact metadata-only observation for the trusted native owner to
+/// independently match against its product config resolver and source
+/// boundary. Neither the path nor this observation is a client repair API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyAppConfigPermissionObservation {
+    pub path: PathBuf,
+    pub parent: ObservedIdentity,
+    pub directory: ObservedIdentity,
+}
+
+/// Existing installation transaction holds this descriptor pair during
+/// app-config closure. It does not take a second lock, read descendants,
+/// initialize configuration or grant operational ownership.
+pub(crate) struct LegacyAppConfigDirectory {
+    path: PathBuf,
+    parent: File,
+    directory: File,
+}
+
+impl LegacyAppConfigDirectory {
+    pub(crate) fn open(path: &Path) -> Result<Self, InstallError> {
+        // Only the exact installation-specific product config, selected
+        // by the trusted native resolver, never a dev ID or arbitrary leaf.
+        if !path.is_absolute()
+            || path.file_name().and_then(|name| name.to_str()) != Some("app.svode.desktop")
+            || path.components().any(|c| matches!(c, Component::ParentDir))
+            || fs::canonicalize(path).map_err(|e| InstallError::io(path, e))? != path
+        {
+            return Err(config_changed());
+        }
+        let parent_path = path.parent().ok_or_else(config_changed)?;
+        let parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(parent_path)
+            .map_err(|e| InstallError::io(parent_path, e))?;
+        safe_owned_parent(parent_path, &parent)?;
+        let directory = open_child(&parent, b"app.svode.desktop", path, true)?;
+        let result = Self {
+            path: path.to_owned(),
+            parent,
+            directory,
+        };
+        result.observe()?;
+        Ok(result)
+    }
+
+    pub(crate) fn observe(&self) -> Result<LegacyAppConfigPermissionObservation, InstallError> {
+        let parent_path = self.path.parent().ok_or_else(config_changed)?;
+        if fs::canonicalize(&self.path).map_err(|e| InstallError::io(&self.path, e))? != self.path {
+            return Err(config_changed());
+        }
+        let parent = safe_owned_parent(parent_path, &self.parent)?;
+        let directory = require_open(&self.path, &self.directory)?;
+        if !directory.is_dir()
+            || directory.dev() != parent.device
+            || !app_config_mode(directory.mode())
+        {
+            return Err(config_changed());
+        }
+        require_plain_mode_filesystem(&self.path, &self.directory)?;
+        no_acl(&self.path, &self.directory)?;
+        let observed = LegacyAppConfigPermissionObservation {
+            path: self.path.clone(),
+            parent,
+            directory: ObservedIdentity::from(&directory),
+        };
+        // Bind the path to both held physical descriptors again, without
+        // traversing any child in the application's data directory.
+        if safe_owned_parent(parent_path, &self.parent)? != observed.parent
+            || ObservedIdentity::from(&require_open(&self.path, &self.directory)?)
+                != observed.directory
+            || fs::canonicalize(&self.path).map_err(|e| InstallError::io(&self.path, e))?
+                != self.path
+        {
+            return Err(config_changed());
+        }
+        Ok(observed)
+    }
+
+    pub(crate) fn tighten(
+        &self,
+        before: &LegacyAppConfigPermissionObservation,
+    ) -> Result<LegacyAppConfigPermissionObservation, InstallError> {
+        if self.observe()? != *before {
+            return Err(config_changed());
+        }
+        let mode = before.directory.mode & 0o7777;
+        if mode == 0o775 {
+            // fchmod on this exact verified open directory, not on a
+            // pathname, its parent or any of its contents.
+            self.directory
+                .set_permissions(Permissions::from_mode(0o755))
+                .map_err(|e| InstallError::io(&self.path, e))?;
+        }
+        // Repeat the durability barrier if a previous interruption left
+        // a safe mode already visible. It is not an admission receipt.
+        self.directory
+            .sync_all()
+            .map_err(|e| InstallError::io(&self.path, e))?;
+        let revised = self.observe()?;
+        let mut expected = before.clone();
+        if mode == 0o775 {
+            expected.directory.mode &= !0o020;
+            expected.directory.changed = revised.directory.changed;
+        }
+        if revised != expected || revised.directory.mode & 0o022 != 0 {
+            return Err(config_changed());
+        }
+        Ok(revised)
+    }
+}
+
+fn app_config_mode(mode: u32) -> bool {
+    let mode = mode & 0o7777;
+    // The actual demonstrated legacy mode is 0775. Refuse any other
+    // writable/shared/special mode rather than broadening the repair.
+    mode == 0o775 || mode & 0o7022 == 0
+}
+
+pub(crate) fn config_changed() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_CONFIG_UNVERIFIED",
+        "The exact same-account legacy application configuration or safe parent is unknown or changed",
+    )
+}
+
 fn safe_parent(root: &Path, transaction: &File) -> Result<ObservedIdentity, InstallError> {
     if !root.is_absolute() || root.file_name().and_then(|name| name.to_str()) != Some(".svode") {
         return Err(changed());
     }
-    let parent = root.parent().ok_or_else(changed)?;
-    let info = require_open(parent, transaction)?;
+    safe_owned_parent(root.parent().ok_or_else(changed)?, transaction)
+}
+
+fn safe_owned_parent(path: &Path, file: &File) -> Result<ObservedIdentity, InstallError> {
+    let info = require_open(path, file)?;
     if !info.is_dir() || info.mode() & 0o022 != 0 {
         return Err(changed());
     }
-    require_plain_mode_filesystem(parent, transaction)?;
-    no_acl(parent, transaction)?;
+    require_plain_mode_filesystem(path, file)?;
+    no_acl(path, file)?;
     Ok(ObservedIdentity::from(&info))
 }
 

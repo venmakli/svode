@@ -56,7 +56,8 @@ pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
 pub use layout::{Layout, Runtime};
 #[cfg(unix)]
 pub use legacy_permissions::{
-    LegacyStablePermissionObservation, ObservedContent, ObservedEntry, ObservedIdentity,
+    LegacyAppConfigPermissionObservation, LegacyStablePermissionObservation, ObservedContent,
+    ObservedEntry, ObservedIdentity,
 };
 pub use legacy_transition::{
     LegacyBootBoundary, LegacyBootGeneration, LegacyBootObservation, LegacyBootPlatform,

@@ -3944,3 +3944,390 @@ fn verify_actual_released_catalog(old_launcher: &Path, old_payload: &Path) {
     assert!(!layout.root().join("pending-install.json").exists());
     assert!(!layout.root().join(".legacy-retired").exists());
 }
+
+fn legacy_app_config_fixture(retirement: &StableRetirementFixture) -> (PathBuf, PathBuf) {
+    let parent = retirement.machine.home.join("native-config-parent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = parent.join("app.svode.desktop");
+    fs::create_dir(&config).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o775)).unwrap();
+    let data = config.join("preserved-data");
+    fs::write(&data, b"exact configuration bytes").unwrap();
+    (config.canonicalize().unwrap(), data.canonicalize().unwrap())
+}
+
+fn app_config_mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+#[test]
+fn legacy_app_config_requires_exact_changed_boot_and_preserves_data_parent_and_pending() {
+    let fixture = StableRetirementFixture::new(false);
+    fixture.retire(|| Ok(())).unwrap();
+    let (config, data) = legacy_app_config_fixture(&fixture);
+    let parent = config.parent().unwrap();
+    let data_inode = fs::metadata(&data).unwrap().ino();
+    let parent_before = fs::metadata(parent).unwrap();
+    let config_inode = fs::metadata(&config).unwrap().ino();
+    let data_mode = app_config_mode(&data);
+
+    // The immutable B0 must already exist. It cannot be inferred from a
+    // retired topology receipt or newly recorded by this operation.
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| { panic!("no boot baseline") })
+            .is_err()
+    );
+    assert_eq!(app_config_mode(&config), 0o775);
+    let b0 = boot_observation(&fixture, "d");
+    assert_eq!(
+        fixture
+            .layout
+            .observe_legacy_boot_boundary(|| Ok(b0.clone()))
+            .unwrap(),
+        LegacyBootBoundary::AwaitingRestart
+    );
+    let pending_path = fixture.layout.root().join("pending-install.json");
+    let pending_before = fs::read(&pending_path).unwrap();
+    let pending_inode = fs::metadata(&pending_path).unwrap().ino();
+    let b1 = boot_observation(&fixture, "e");
+
+    for mismatch in 0..5 {
+        let mut bad = b1.clone();
+        match mismatch {
+            0 => bad = b0.clone(),
+            1 => bad.binding.legacy_source_sha256 = "f".repeat(64),
+            2 => bad.binding.host_identity_sha256 = "f".repeat(64),
+            3 => bad.binding.account_identity_sha256 = "f".repeat(64),
+            4 => bad.retired_inventory.rollback_sha256 = "f".repeat(64),
+            _ => unreachable!(),
+        }
+        assert!(
+            fixture
+                .layout
+                .normalize_legacy_app_config_after_boot(&config, |_| Ok(bad.clone()))
+                .is_err()
+        );
+        assert_eq!(app_config_mode(&config), 0o775);
+    }
+
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| {
+                Err(svode_install::InstallError::new(
+                    "NATIVE_UNKNOWN",
+                    "source continuity or live work unverified",
+                ))
+            })
+            .is_err()
+    );
+    assert_eq!(app_config_mode(&config), 0o775);
+
+    let mut seen = Vec::new();
+    fixture
+        .layout
+        .normalize_legacy_app_config_after_boot(&config, |observed| {
+            assert_eq!(observed.path, config);
+            assert_eq!(observed.directory.inode, config_inode);
+            assert_eq!(observed.parent.inode, parent_before.ino());
+            seen.push(observed.clone());
+            Ok(b1.clone())
+        })
+        .unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].directory.mode & 0o7777, 0o775);
+    assert_eq!(seen[1].directory.mode & 0o7777, 0o755);
+    assert_eq!(seen[0].parent, seen[1].parent);
+    let mut expected = seen[0].clone();
+    expected.directory.mode &= !0o020;
+    expected.directory.changed = seen[1].directory.changed;
+    assert_eq!(seen[1], expected);
+    assert_eq!(app_config_mode(&config), 0o755);
+    assert_eq!(fs::metadata(&config).unwrap().ino(), config_inode);
+    assert_eq!(app_config_mode(parent), parent_before.mode() & 0o7777);
+    assert_eq!(fs::metadata(parent).unwrap().ino(), parent_before.ino());
+    assert_eq!(fs::read(&data).unwrap(), b"exact configuration bytes");
+    assert_eq!(fs::metadata(&data).unwrap().ino(), data_inode);
+    assert_eq!(app_config_mode(&data), data_mode);
+    assert!(!config.join(".rt").exists());
+
+    let safe = fs::metadata(&config).unwrap();
+    fixture
+        .layout
+        .normalize_legacy_app_config_after_boot(&config, |_| Ok(b1.clone()))
+        .unwrap();
+    assert_eq!(app_config_mode(&config), 0o755);
+    assert_eq!(fs::metadata(&config).unwrap().ino(), config_inode);
+    assert_eq!(
+        fs::metadata(&config).unwrap().ctime_nsec(),
+        safe.ctime_nsec()
+    );
+    assert_eq!(fs::read(&pending_path).unwrap(), pending_before);
+    assert_eq!(fs::metadata(&pending_path).unwrap().ino(), pending_inode);
+    fixture.assert_retired_unpublished();
+}
+
+#[test]
+fn legacy_app_config_postcheck_failure_leaves_pending_and_retry_requires_fresh_proof() {
+    let fixture = StableRetirementFixture::new(false);
+    fixture.retire(|| Ok(())).unwrap();
+    let (config, data) = legacy_app_config_fixture(&fixture);
+    let b0 = boot_observation(&fixture, "d");
+    fixture
+        .layout
+        .observe_legacy_boot_boundary(|| Ok(b0.clone()))
+        .unwrap();
+    let b1 = boot_observation(&fixture, "e");
+    let b2 = boot_observation(&fixture, "f");
+    let pending = fixture.journal();
+    let mut observations = 0;
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| {
+                observations += 1;
+                Ok(if observations == 1 {
+                    b1.clone()
+                } else {
+                    b2.clone()
+                })
+            })
+            .is_err()
+    );
+    assert_eq!(observations, 2);
+    // The exact owned directory may already be durably restricted, but a
+    // failed fresh post-check never admits or settles anything.
+    assert_eq!(app_config_mode(&config), 0o755);
+    assert_eq!(fixture.journal(), pending);
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| Ok(b0.clone()))
+            .is_err()
+    );
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| {
+                Err(svode_install::InstallError::new(
+                    "NATIVE_UNKNOWN",
+                    "cannot reverify continuity",
+                ))
+            })
+            .is_err()
+    );
+    fixture
+        .layout
+        .normalize_legacy_app_config_after_boot(&config, |_| Ok(b1.clone()))
+        .unwrap();
+    assert_eq!(fs::read(data).unwrap(), b"exact configuration bytes");
+    assert_eq!(fixture.journal(), pending);
+    fixture.assert_retired_unpublished();
+}
+
+#[test]
+fn legacy_app_config_refuses_unsafe_modes_paths_parent_acl_and_replacement_without_chmod() {
+    let fixture = StableRetirementFixture::new(false);
+    fixture.retire(|| Ok(())).unwrap();
+    let (config, data) = legacy_app_config_fixture(&fixture);
+    let parent = config.parent().unwrap();
+    let b0 = boot_observation(&fixture, "d");
+    fixture
+        .layout
+        .observe_legacy_boot_boundary(|| Ok(b0.clone()))
+        .unwrap();
+    let b1 = boot_observation(&fixture, "e");
+    let pending = fixture.journal();
+
+    for mode in [0o777, 0o770, 0o1775] {
+        fs::set_permissions(&config, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            app_config_mode(&config),
+            mode,
+            "fixture must retain requested mode"
+        );
+        assert!(
+            fixture
+                .layout
+                .normalize_legacy_app_config_after_boot(&config, |_| {
+                    panic!("unknown/shared/special config mode reached verifier")
+                })
+                .is_err()
+        );
+        assert_eq!(app_config_mode(&config), mode);
+    }
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| {
+                panic!("unsafe parent reached verifier")
+            })
+            .is_err()
+    );
+    assert_eq!(app_config_mode(parent), 0o775);
+    assert_eq!(app_config_mode(&config), 0o775);
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let wrong_leaf = parent.join("other.config");
+    fs::create_dir(&wrong_leaf).unwrap();
+    fs::set_permissions(&wrong_leaf, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&wrong_leaf, |_| {
+                panic!("wrong product name reached verifier")
+            })
+            .is_err()
+    );
+    assert_eq!(app_config_mode(&wrong_leaf), 0o775);
+
+    let other_parent = fixture.machine.home.join("other-config-parent");
+    fs::create_dir(&other_parent).unwrap();
+    fs::set_permissions(&other_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let missing = other_parent.join("app.svode.desktop");
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&missing, |_| {
+                panic!("missing config reached verifier")
+            })
+            .is_err()
+    );
+    assert!(!missing.exists());
+    symlink(&config, &missing).unwrap();
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&missing, |_| {
+                panic!("linked config reached verifier")
+            })
+            .is_err()
+    );
+    assert!(missing.is_symlink());
+    assert_eq!(app_config_mode(&config), 0o775);
+    fs::remove_file(&missing).unwrap();
+    fs::write(&missing, b"not a configuration directory").unwrap();
+    fs::set_permissions(&missing, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&missing, |_| {
+                panic!("non-directory reached verifier")
+            })
+            .is_err()
+    );
+    assert_eq!(app_config_mode(&missing), 0o775);
+    assert_eq!(
+        fs::read(&missing).unwrap(),
+        b"not a configuration directory"
+    );
+    let parent_alias = fixture.machine.home.join("aliased-config-parent");
+    symlink(parent, &parent_alias).unwrap();
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&parent_alias.join("app.svode.desktop"), |_| {
+                panic!("linked parent reached verifier")
+            })
+            .is_err()
+    );
+    assert_eq!(app_config_mode(&config), 0o775);
+
+    // A same-account replacement during the trusted callback invalidates
+    // the exact descriptor identity, before any mode change.
+    let original = parent.join("config-original");
+    let original_inode = fs::metadata(&config).unwrap().ino();
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| {
+                fs::rename(&config, &original).unwrap();
+                fs::create_dir(&config).unwrap();
+                fs::set_permissions(&config, fs::Permissions::from_mode(0o775)).unwrap();
+                Ok(b1.clone())
+            })
+            .is_err()
+    );
+    assert_eq!(fs::metadata(&original).unwrap().ino(), original_inode);
+    assert_eq!(app_config_mode(&original), 0o775);
+    assert_eq!(app_config_mode(&config), 0o775);
+    assert_eq!(
+        fs::read(original.join(data.file_name().unwrap())).unwrap(),
+        b"exact configuration bytes"
+    );
+    assert_eq!(fixture.journal(), pending);
+    fixture.assert_retired_unpublished();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn legacy_app_config_refuses_ambiguous_acl_without_chmod() {
+    let fixture = StableRetirementFixture::new(false);
+    fixture.retire(|| Ok(())).unwrap();
+    let (config, _) = legacy_app_config_fixture(&fixture);
+    let b0 = boot_observation(&fixture, "d");
+    fixture
+        .layout
+        .observe_legacy_boot_boundary(|| Ok(b0.clone()))
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    assert!(
+        Command::new("/bin/chmod")
+            .arg("+a")
+            .arg("everyone allow list")
+            .arg(&config)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(target_os = "linux")]
+    {
+        // Native POSIX ACL on this test-owned directory only.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        // SAFETY: geteuid has no arguments; choose a different named UID.
+        let named_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        for (tag, perm, id) in [
+            (1u16, 7u16, u32::MAX),
+            (2, 4, named_uid),
+            (4, 7, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let path = std::ffi::CString::new(config.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: initialized fixture ACL bytes; only own temporary path.
+        assert_eq!(
+            unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"system.posix_acl_access".as_ptr(),
+                    acl.as_ptr().cast(),
+                    acl.len(),
+                    0,
+                )
+            },
+            0
+        );
+    }
+    let mode = app_config_mode(&config);
+    let pending = fixture.journal();
+    assert!(
+        fixture
+            .layout
+            .normalize_legacy_app_config_after_boot(&config, |_| {
+                panic!("ambiguous ACL reached verifier")
+            })
+            .is_err()
+    );
+    assert_eq!(app_config_mode(&config), mode);
+    assert_eq!(fixture.journal(), pending);
+    fixture.assert_retired_unpublished();
+}

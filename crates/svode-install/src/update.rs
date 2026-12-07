@@ -927,6 +927,92 @@ impl Layout {
         Ok(LegacyBootBoundary::AwaitingRestart)
     }
 
+    /// Close only the specific ordinary legacy config mode after the
+    /// independently verified exceptional reboot boundary. The config
+    /// path comes from the trusted native installing owner's fixed-product
+    /// config resolver, never a wire argument or development override.
+    /// The callback must independently match the resolved native path and
+    /// physical directory/parent observation, the whole supported source,
+    /// host and account, continuous retirement and absence of any known
+    /// new legacy occupant. Its report is a fresh native observation,
+    /// not a caller's saved B1 receipt or an assertion from the journal.
+    ///
+    /// This prepared step leaves the installation pending, without
+    /// admitting an owner, repairing data or opening its runtime.
+    pub fn normalize_legacy_app_config_after_boot(
+        &self,
+        config: &Path,
+        mut observe: impl FnMut(
+            &crate::LegacyAppConfigPermissionObservation,
+        ) -> Result<LegacyBootObservation, InstallError>,
+    ) -> Result<(), InstallError> {
+        use crate::legacy_permissions::{LegacyAppConfigDirectory, config_changed};
+
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        let Some(PendingJournal::Legacy(record)) = self.read_pending_journal_at(&idle)? else {
+            return Err(update_changed());
+        };
+        let transition = record.legacy_transition;
+        if transition.layout != identity {
+            return Err(legacy_layout_changed());
+        }
+        let restart_required = || {
+            InstallError::new(
+                "INSTALL_LEGACY_RESTART_REQUIRED",
+                "The legacy application configuration requires a verified changed local boot generation",
+            )
+        };
+        let baseline = transition
+            .boot_baseline
+            .as_ref()
+            .ok_or_else(restart_required)?;
+        baseline.validate_local()?;
+        let runtimes = self.legacy_runtime_parent(&idle, false)?;
+        self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
+        // B0 may be visible after an interrupted directory sync; complete
+        // the existing durability barrier before invoking the verifier.
+        idle.sync_all()
+            .map_err(|e| InstallError::io(self.root(), e))?;
+
+        let directory = LegacyAppConfigDirectory::open(config)?;
+        let before = directory.observe()?;
+        if before.path.starts_with(&identity.path) {
+            return Err(config_changed());
+        }
+
+        let mut verify = |expected: &crate::LegacyAppConfigPermissionObservation| {
+            self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
+            if directory.observe()? != *expected {
+                return Err(config_changed());
+            }
+            let current = observe(expected)?;
+            current.generation.validate_local()?;
+            transition.require_exact(&current.binding, &identity, &current.retired_inventory)?;
+            if current.generation == *baseline {
+                return Err(restart_required());
+            }
+            self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
+            if directory.observe()? != *expected {
+                return Err(config_changed());
+            }
+            Ok(current)
+        };
+        let verified = verify(&before)?;
+        let after = directory.tighten(&before)?;
+        // A post-check failure can leave the exact mode safely tightened,
+        // but must leave the original journal pending and return no proof.
+        // Retry starts with a fresh full-source/boot/continuity check.
+        if verify(&after)? != verified {
+            return Err(boot_observation_changed());
+        }
+        Ok(())
+    }
+
     fn require_legacy_boot_snapshot(
         &self,
         transaction: &File,
