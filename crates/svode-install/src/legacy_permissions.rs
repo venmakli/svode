@@ -53,7 +53,7 @@ pub struct ObservedIdentity {
 }
 
 impl ObservedIdentity {
-    fn from(metadata: &Metadata) -> Self {
+    pub(crate) fn from(metadata: &Metadata) -> Self {
         Self {
             device: metadata.dev(),
             inode: metadata.ino(),
@@ -607,7 +607,7 @@ fn safe_owned_parent(path: &Path, file: &File) -> Result<ObservedIdentity, Insta
     Ok(ObservedIdentity::from(&info))
 }
 
-fn open_child(
+pub(crate) fn open_child(
     parent: &File,
     leaf: &[u8],
     path: &Path,
@@ -634,12 +634,20 @@ fn metadata(path: &Path) -> Result<Metadata, InstallError> {
 }
 
 fn require_open(path: &Path, file: &File) -> Result<Metadata, InstallError> {
+    let opened = require_same_open(path, file)?;
+    if !observable_mode(&opened) {
+        return Err(changed());
+    }
+    Ok(opened)
+}
+
+/// Physical no-follow descriptor/readback comparison, independent of the
+/// caller's ownership policy. Existing legacy operations still impose
+/// their exact same-account policy in require_open.
+pub(crate) fn require_same_open(path: &Path, file: &File) -> Result<Metadata, InstallError> {
     let opened = file.metadata().map_err(|e| InstallError::io(path, e))?;
     let actual = metadata(path)?;
-    if !observable_mode(&actual)
-        || actual.is_symlink()
-        || ObservedIdentity::from(&opened) != ObservedIdentity::from(&actual)
-    {
+    if actual.is_symlink() || ObservedIdentity::from(&opened) != ObservedIdentity::from(&actual) {
         return Err(changed());
     }
     Ok(opened)
@@ -649,7 +657,7 @@ fn require_open(path: &Path, file: &File) -> Result<Metadata, InstallError> {
 /// is not proof of its full permission model. Limit this explicit repair
 /// to recognized local Unix filesystems; unknown semantics fail closed.
 #[cfg(target_os = "linux")]
-fn require_plain_mode_filesystem(path: &Path, file: &File) -> Result<(), InstallError> {
+pub(crate) fn require_plain_mode_filesystem(path: &Path, file: &File) -> Result<(), InstallError> {
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: valid verified file descriptor, kernel initializes statfs
     // only on a successful return.
@@ -670,7 +678,7 @@ fn require_plain_mode_filesystem(path: &Path, file: &File) -> Result<(), Install
 }
 
 #[cfg(target_os = "macos")]
-fn require_plain_mode_filesystem(path: &Path, file: &File) -> Result<(), InstallError> {
+pub(crate) fn require_plain_mode_filesystem(path: &Path, file: &File) -> Result<(), InstallError> {
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: verified descriptor; successful fstatfs initialized info.
     if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
@@ -689,12 +697,12 @@ fn require_plain_mode_filesystem(path: &Path, file: &File) -> Result<(), Install
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn require_plain_mode_filesystem(path: &Path, _: &File) -> Result<(), InstallError> {
+pub(crate) fn require_plain_mode_filesystem(path: &Path, _: &File) -> Result<(), InstallError> {
     Err(ambiguous_acl(path))
 }
 
 #[cfg(target_os = "linux")]
-fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
+pub(crate) fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
     for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
         // SAFETY: descriptor and C-string valid; zero-length query reads
         // attribute presence only, never changes ACLs.
@@ -746,7 +754,7 @@ mod macos_acl {
 }
 
 #[cfg(target_os = "macos")]
-fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
+pub(crate) fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
     // SAFETY: verified open descriptor; ACL_TYPE_EXTENDED is the native
     // read-only descriptor query for extended ACLs.
     let acl = unsafe { macos_acl::acl_get_fd_np(file.as_raw_fd(), macos_acl::ACL_TYPE_EXTENDED) };
@@ -778,7 +786,7 @@ fn require_no_macos_acl(path: &Path, acl: *mut std::ffi::c_void) -> Result<(), I
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn no_acl(path: &Path, _: &File) -> Result<(), InstallError> {
+pub(crate) fn no_acl(path: &Path, _: &File) -> Result<(), InstallError> {
     Err(ambiguous_acl(path))
 }
 

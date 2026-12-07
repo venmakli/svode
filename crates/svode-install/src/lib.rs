@@ -25,6 +25,8 @@
 //! never created: it would make the home directory a Svode project.
 
 pub mod archive;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod candidate_tree;
 #[cfg(unix)]
 pub mod diagnostic;
 mod error;
