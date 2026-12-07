@@ -2209,3 +2209,302 @@ async fn live_exact_prepared_scope_records_only_confirmed_protocol_outcome_and_r
         );
     }
 }
+
+fn recovery_inventory_admission(name: &str) -> RoutineRunAdmission {
+    let mut admission = metadata();
+    admission.owner.kind = RoutineOwnerKind::Collection;
+    admission.owner.owner_path = format!("collections/{name}");
+    admission
+}
+
+#[tokio::test]
+async fn recovery_inventory_keeps_every_admitted_blocker_but_not_released_or_legacy_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let db = pool(&path).await;
+    let def = definition();
+    let mut unbound = recovery_inventory_admission("unbound");
+    let intent = boot_scope(&unbound, "z-unbound");
+    let observed = BootPlatform::Linux
+        .observe(intent.runtime.machine_id, Uuid::new_v4())
+        .unwrap();
+    unbound.boot_witness = RoutineBootWitness::new_bound(intent, observed, physical_binding());
+    unbound.execution_scope_id = Some(Uuid::new_v4());
+    assert!(matches!(
+        admit_run(&db, run("z-unbound", &def, &unbound, None))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    // Ordinary admitted ACP and Runtime actions without a process-scope
+    // observation are still unresolved admitted work.
+    let ordinary = recovery_inventory_admission("ordinary");
+    assert!(matches!(
+        admit_run(&db, run("y-ordinary", &def, &ordinary, None))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    let mut property = recovery_inventory_admission("property");
+    property.executor = RoutineExecutionAgent::Runtime;
+    property.trigger = RoutineExecutionTrigger::Event {
+        event: CollectionEvent::FieldChanged,
+        entry_path: "collections/property/item.md".into(),
+    };
+    property.initiator = RoutineRunInitiator::Automatic {
+        participant_id: Uuid::new_v4(),
+    };
+    let mut property_def = definition();
+    property_def.trigger = RoutineTrigger::Event {
+        event: CollectionEvent::FieldChanged,
+        match_: None,
+    };
+    property_def.action = RoutineAction::UpdateProperties {
+        target: RoutineActionTarget::TriggerItem,
+        set: std::collections::BTreeMap::new(),
+    };
+    let mut property_run = run("x-property", &property_def, &property, None);
+    property_run.launch_id = None;
+    assert!(matches!(
+        admit_run(&db, property_run).await.unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    let mut normal = recovery_inventory_admission("normal");
+    seed_scoped_record(
+        &db,
+        &mut normal,
+        "a-terminal-fenced",
+        None,
+        BootPlatform::Linux,
+        true,
+    )
+    .await;
+    let mut crash = recovery_inventory_admission("crash");
+    seed_scoped_record(
+        &db,
+        &mut crash,
+        "m-crash-bound",
+        None,
+        BootPlatform::MacOs,
+        false,
+    )
+    .await;
+    let mut released = recovery_inventory_admission("released");
+    let (scope, _) = seed_scoped_record(
+        &db,
+        &mut released,
+        "b-released",
+        None,
+        BootPlatform::Linux,
+        true,
+    )
+    .await;
+    let changed = BootPlatform::Linux.observe(scope.runtime.machine_id, Uuid::new_v4());
+    assert_eq!(
+        release_admitted_scope_after_boot(
+            &db,
+            &scope,
+            &physical_binding(),
+            changed,
+            time(RELEASED),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+
+    let settled = recovery_inventory_admission("settled");
+    assert!(matches!(
+        admit_run(&db, run("c-settled-unscoped", &def, &settled, None))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    assert_eq!(
+        change_admitted_run(
+            &db,
+            "c-settled-unscoped",
+            settled.runtime,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Done,
+                reason: None,
+                detail: None,
+                refusal: None
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+
+    // Historic pre-admission rows remain readable and do not acquire new
+    // execution protection. Span the keyset page boundary as well.
+    let mut tx = db.begin().await.unwrap();
+    for index in 0..130 {
+        let id = format!("h-legacy-{index:03}");
+        sqlx::query("INSERT INTO routine_runs (routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, updated_at, launch_transport, terminal_status) VALUES (?, 'legacy', '.', 'manual', 'old', '{}', ?, 'codex', 'codex:old', ?, ?, 'acp', 'stopped')")
+            .bind(&id).bind(&id).bind(ACCEPTED).bind(ACCEPTED)
+            .execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let expected = vec![
+        record(&db, "a-terminal-fenced").await,
+        record(&db, "m-crash-bound").await,
+        record(&db, "x-property").await,
+        record(&db, "y-ordinary").await,
+        record(&db, "z-unbound").await,
+    ];
+    let closed = record(&db, "b-released").await;
+    db.close().await;
+    let reopened = pool(&path).await;
+    assert_eq!(read_recovery_blockers(&reopened).await.unwrap(), expected);
+    assert_eq!(record(&reopened, "b-released").await, closed);
+    for prior in expected {
+        assert_eq!(record(&reopened, &prior.routine_run_id).await, prior);
+    }
+}
+
+#[tokio::test]
+async fn recovery_inventory_refuses_damaged_admission_even_when_sql_blocker_looks_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("routines.db")).await;
+    let mut admitted = recovery_inventory_admission("closed");
+    let (scope, _) = seed_scoped_record(
+        &db,
+        &mut admitted,
+        "closed",
+        None,
+        BootPlatform::Linux,
+        true,
+    )
+    .await;
+    let changed = BootPlatform::Linux.observe(scope.runtime.machine_id, Uuid::new_v4());
+    assert_eq!(
+        release_admitted_scope_after_boot(
+            &db,
+            &scope,
+            &physical_binding(),
+            changed,
+            time(RELEASED),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    assert!(read_recovery_blockers(&db).await.unwrap().is_empty());
+    let exact = serde_json::to_string(&admitted).unwrap();
+    for malformed in [Some("{}"), Some("null"), None] {
+        sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'closed'")
+            .bind(malformed)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(read_recovery_blockers(&db).await.is_err());
+        sqlx::query("UPDATE routine_runs SET admission_json = ? WHERE routine_run_id = 'closed'")
+            .bind(&exact)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE routine_runs SET scope_cessation_at = 'invalid' WHERE routine_run_id = 'closed'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(read_recovery_blockers(&db).await.is_err());
+    sqlx::query("UPDATE routine_runs SET scope_cessation_at=? WHERE routine_run_id='closed'")
+        .bind(RELEASED)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // The ordinary history decoder intentionally does not reconstruct the
+    // accepted definition or fully validate an unscoped admission. A
+    // malformed closed-looking admitted row must nevertheless refuse this
+    // startup inventory rather than being silently omitted.
+    let ordinary = recovery_inventory_admission("ordinary");
+    assert!(matches!(
+        admit_run(&db, run("ordinary-closed", &definition(), &ordinary, None))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    assert_eq!(
+        change_admitted_run(
+            &db,
+            "ordinary-closed",
+            ordinary.runtime,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Done,
+                reason: None,
+                detail: None,
+                refusal: None
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    let exact = record(&db, "ordinary-closed").await;
+    assert!(read_recovery_blockers(&db).await.unwrap().is_empty());
+    let mut bad_identity = ordinary.clone();
+    bad_identity.runtime.instance_id = Uuid::nil();
+    let mut bad_owner = ordinary.clone();
+    bad_owner.owner.kind = RoutineOwnerKind::Space;
+    let mut bad_project = ordinary.clone();
+    bad_project.project_id.clear();
+    for damaged in [bad_identity, bad_owner, bad_project] {
+        sqlx::query(
+            "UPDATE routine_runs SET admission_json=? WHERE routine_run_id='ordinary-closed'",
+        )
+        .bind(serde_json::to_string(&damaged).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(read_recovery_blockers(&db).await.is_err());
+    }
+    sqlx::query("UPDATE routine_runs SET admission_json=? WHERE routine_run_id='ordinary-closed'")
+        .bind(serde_json::to_string(&ordinary).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE routine_runs SET definition_json='{}' WHERE routine_run_id='ordinary-closed'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(read_recovery_blockers(&db).await.is_err());
+    sqlx::query("UPDATE routine_runs SET definition_json=? WHERE routine_run_id='ordinary-closed'")
+        .bind(&exact.definition_json)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE routine_runs SET terminal_observed_at='invalid' WHERE routine_run_id='ordinary-closed'")
+        .execute(&db).await.unwrap();
+    assert!(read_recovery_blockers(&db).await.is_err());
+    sqlx::query(
+        "UPDATE routine_runs SET terminal_observed_at=? WHERE routine_run_id='ordinary-closed'",
+    )
+    .bind(&exact.terminal_observed_at)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(read_recovery_blockers(&db).await.unwrap().is_empty());
+
+    // SQLite's historic non-STRICT text primary key allows NULL and blob
+    // keys. They must neither be skipped nor prevent keyset progress.
+    for id in ["NULL", "x'ff'"] {
+        sqlx::query(&format!("INSERT INTO routine_runs (routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, updated_at, launch_transport, terminal_status) VALUES ({id}, 'legacy', '.', 'manual', 'old', '{{}}', 'legacy-bad-key', 'codex', 'codex:old', ?, ?, 'acp', 'stopped')"))
+            .bind(ACCEPTED).bind(ACCEPTED).execute(&db).await.unwrap();
+        assert!(read_recovery_blockers(&db).await.is_err());
+        sqlx::query("DELETE FROM routine_runs WHERE launch_id='legacy-bad-key'")
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    assert!(read_recovery_blockers(&db).await.unwrap().is_empty());
+}

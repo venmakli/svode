@@ -754,6 +754,115 @@ pub async fn read_run_by_id(
     Ok(run_by_id(&mut *pool.acquire().await?, id).await?)
 }
 
+/// One read-only snapshot of the existing admitted-run blockers in this
+/// store. The accepting host must independently verify the physical store
+/// incarnation and all prior/current sources before using this inventory.
+/// Neither an empty result nor a terminal outcome is cessation evidence.
+pub async fn read_recovery_blockers(
+    pool: &SqlitePool,
+) -> Result<Vec<RoutineRunRecord>, RoutineStoreError> {
+    // Decode the complete snapshot, not just SQL-selected blockers: malformed
+    // admission or orphaned/invalid scope evidence on a row that superficially
+    // looks closed must not disappear from the recovery preflight. Legacy
+    // history retains its existing decoder and is not a new admitted run.
+    // Use bounded keyset pages so a large settled history is not retained.
+    const PAGE: i64 = 128;
+    let mut transaction = pool.begin().await?;
+    let projection = format!(
+        "{RUN_PROJECTION}, typeof(routine_run_id) AS recovery_key_type, CASE WHEN {} THEN 1 ELSE 0 END AS recovery_blocker",
+        super::storage::ADMISSION_BLOCKER_PREDICATE
+    );
+    let first = format!("SELECT {projection} FROM routine_runs ORDER BY routine_run_id LIMIT ?");
+    let later = format!(
+        "SELECT {projection} FROM routine_runs WHERE routine_run_id > ? ORDER BY routine_run_id LIMIT ?"
+    );
+    let mut after: Option<String> = None;
+    let mut blockers = Vec::new();
+    loop {
+        let rows = match after.as_deref() {
+            Some(id) => sqlx::query(&later).bind(id).bind(PAGE),
+            None => sqlx::query(&first).bind(PAGE),
+        }
+        .fetch_all(&mut *transaction)
+        .await?;
+        let count = rows.len();
+        for row in rows {
+            // A TEXT PRIMARY KEY in a historic non-STRICT SQLite table
+            // does not reject NULL or every non-text storage class. Such
+            // a key cannot safely advance this text keyset cursor.
+            if row.try_get::<String, _>("recovery_key_type")? != "text" {
+                return Err(RoutineStoreError::General(
+                    "invalid Routine inventory key".into(),
+                ));
+            }
+            let blocked = row.try_get::<i64, _>("recovery_blocker")? != 0;
+            let record = routine_run_from_row(row)?;
+            if after
+                .as_ref()
+                .is_some_and(|previous| previous >= &record.routine_run_id)
+            {
+                return Err(RoutineStoreError::General(
+                    "invalid Routine inventory key order".into(),
+                ));
+            }
+            validate_inventory_admission(&record)?;
+            after = Some(record.routine_run_id.clone());
+            if blocked {
+                blockers.push(record);
+            }
+        }
+        if count < PAGE as usize {
+            break;
+        }
+    }
+    transaction.commit().await?;
+    Ok(blockers)
+}
+
+/// Inventory needs to trust even a closed-looking *admitted* record.
+/// Revalidate its immutable snapshot through the original admission rules;
+/// ordinary history readers and genuine pre-admission legacy rows retain
+/// their existing decoder and compatibility policy.
+fn validate_inventory_admission(record: &RoutineRunRecord) -> Result<(), RoutineStoreError> {
+    let Some(admission) = record.admission.as_ref() else {
+        return Ok(());
+    };
+    let invalid =
+        || RoutineStoreError::General("invalid durable Routine admission inventory".into());
+    let definition: RoutineDefinition =
+        serde_json::from_str(&record.definition_json).map_err(|_| invalid())?;
+    let parse_time = |time: &str| {
+        DateTime::parse_from_rfc3339(time)
+            .map(|time| time.with_timezone(&Utc))
+            .map_err(|_| invalid())
+    };
+    let accepted_at = parse_time(&record.created_at)?;
+    parse_time(&record.updated_at)?;
+    if let Some(time) = record.terminal_observed_at.as_deref() {
+        parse_time(time)?;
+    }
+    if let Some(time) = record.first_prompt_at.as_deref() {
+        parse_time(time)?;
+    }
+    let launch_id = match record.launch {
+        RoutineRunLaunch::Acp => Some(record.launch_id.as_str()),
+        // The original v1 column stores a Runtime action's own run id,
+        // while the typed admission correctly has no agent launch.
+        RoutineRunLaunch::Runtime if record.launch_id == record.routine_run_id => None,
+        _ => return Err(invalid()),
+    };
+    validate_admission(&NewAdmittedRoutineRun {
+        routine_run_id: &record.routine_run_id,
+        routine_id: &record.routine_id,
+        definition_fingerprint: &record.definition_fingerprint,
+        definition: &definition,
+        admission,
+        operation_key: record.operation_key,
+        launch_id,
+        accepted_at,
+    })
+}
+
 pub(super) async fn run_by_id(
     connection: &mut SqliteConnection,
     id: &str,
