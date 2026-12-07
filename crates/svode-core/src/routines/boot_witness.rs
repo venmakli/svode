@@ -283,6 +283,21 @@ impl RoutineBootWitness {
         Some(witness)
     }
 
+    pub(super) fn matches_execution_scope(
+        &self,
+        scope: &crate::process::execution_scope::ExecutionScopeObservation,
+    ) -> bool {
+        use crate::process::execution_scope::ExecutionScopeKind;
+        matches!(
+            (&self.boot, &scope.kind),
+            (BootSession::MacOs(_), ExecutionScopeKind::UnixBootOnly)
+                | (BootSession::Linux(_), ExecutionScopeKind::LinuxSystemd(_))
+        ) && self
+            .physical_binding
+            .as_ref()
+            .is_some_and(RoutinePhysicalBootBinding::valid)
+    }
+
     pub(super) fn matches_physical(&self, observed: &RoutinePhysicalBootBinding) -> bool {
         observed.valid() && self.physical_binding.as_ref() == Some(observed)
     }

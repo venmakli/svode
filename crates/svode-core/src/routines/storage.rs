@@ -162,7 +162,7 @@ async fn schema_status(pool: &SqlitePool) -> Result<SchemaStatus, RoutineStoreEr
 /// Nullable columns added to existing stores without bumping the version.
 /// Earlier readers ignore them. Writer activation is a separate gate: this
 /// additive schema alone cannot protect against a runtime unaware of admission.
-const RUN_COLUMNS: [&str; 8] = [
+const RUN_COLUMNS: [&str; 9] = [
     "launch_transport",
     "terminal_choice",
     "terminal_choice_detail",
@@ -171,6 +171,7 @@ const RUN_COLUMNS: [&str; 8] = [
     "operation_key",
     "first_prompt_at",
     "reason_code_json",
+    "execution_scope_json",
 ];
 
 const RUN_ADMISSION_INDEXES: [&str; 2] = [
@@ -284,7 +285,8 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             admission_json TEXT,
             operation_key TEXT,
             first_prompt_at TEXT,
-            reason_code_json TEXT
+            reason_code_json TEXT,
+            execution_scope_json TEXT
         )
         "#,
         "CREATE INDEX idx_routine_runs_owner_routine ON routine_runs(owner_path, routine_id, created_at DESC)",

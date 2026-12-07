@@ -88,6 +88,7 @@ fn schedule_request(
         },
         runtime: owner,
         boot_witness: None,
+        execution_scope_id: None,
     };
     AutomaticAdmission::new(
         repository,
@@ -145,6 +146,7 @@ fn event_request(
         },
         runtime: owner,
         boot_witness: None,
+        execution_scope_id: None,
     };
     AutomaticAdmission::new(
         repository,

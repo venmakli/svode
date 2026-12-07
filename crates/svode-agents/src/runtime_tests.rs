@@ -7100,3 +7100,77 @@ async fn launched_agents_do_not_inherit_secret_overrides() {
     );
     assert!(stdout.contains("1 passed;"), "{stdout}");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn prepared_connection_requires_binding_before_agent_exec_and_is_not_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("agent-pids");
+    let launch = AcpLaunch {
+        lists_catalog: true,
+        ..tree_agent_then(&pids, "while IFS= read -r line; do :; done")
+    };
+    let runtime = AgentRuntime::default();
+
+    let denied_plan = ExecutionScopePlan::new();
+    let denied_id = denied_plan.id();
+    let denied = runtime
+        .connect_prepared(launch.clone(), denied_plan, |observation| {
+            assert_eq!(observation.observation().id, denied_id);
+            assert!(!pids.exists());
+            std::future::ready(Err(AgentRuntimeError::Spawn {
+                message: "binding refused".into(),
+            }))
+        })
+        .await;
+    assert_eq!(
+        denied.unwrap_err(),
+        AgentRuntimeError::Spawn {
+            message: "binding refused".into()
+        }
+    );
+    assert!(!pids.exists());
+
+    let committed_plan = ExecutionScopePlan::new();
+    let committed_id = committed_plan.id();
+    let committed = runtime
+        .connect_prepared(launch.clone(), committed_plan, |observation| {
+            assert_eq!(observation.observation().id, committed_id);
+            assert!(!pids.exists());
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    let original = tree_pids(&pids).await;
+    let witness = committed.execution_scope().unwrap();
+    assert_eq!(witness.observation().id, committed_id);
+
+    let ordinary_agent = launch.agent.clone();
+    let ordinary = runtime.acquire(launch).await.unwrap();
+    assert_ne!(ordinary.connection(), committed.connection());
+    assert!(ordinary.execution_scope().is_none());
+    assert_eq!(
+        runtime.catalog_connections(),
+        vec![CatalogConnection {
+            connection: ordinary.connection(),
+            agent: ordinary_agent
+        }],
+    );
+    let independent = tree_pids(&pids).await;
+    assert_ne!(independent, original);
+    runtime
+        .close_connection(committed.connection())
+        .await
+        .unwrap();
+    assert_tree_ended(original).await;
+    assert!(ordinary.is_open());
+    assert!(
+        witness.confirmed_cessation().is_none(),
+        "group termination is not whole-scope proof"
+    );
+    runtime
+        .close_connection(ordinary.connection())
+        .await
+        .unwrap();
+    assert_tree_ended(independent).await;
+}

@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use svode_core::agent_adapters::AgentAdapterKind;
-use svode_core::process::{ProcessTree, TreeStop};
+use svode_core::process::{
+    ProcessTree, TreeStop,
+    execution_scope::{ExecutionScopePlan, ExecutionScopeWitness},
+};
 use svode_core::runtime::session_origin::PendingSessionOrigin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{broadcast, mpsc};
@@ -258,6 +261,12 @@ impl ConnectionLease {
     pub fn is_open(&self) -> bool {
         self.connection.is_open()
     }
+
+    /// A prepared execution scope belongs to only this fresh connection.
+    /// Closing the transport alone is not positive cessation evidence.
+    pub fn execution_scope(&self) -> Option<ExecutionScopeWitness> {
+        self.connection.execution_scope.clone()
+    }
 }
 
 impl Drop for ConnectionLease {
@@ -496,6 +505,7 @@ struct Connection {
     info: Mutex<Option<AgentInfo>>,
     /// The agent process with its descendants until the connection closes.
     process: tokio::sync::Mutex<Option<ProcessTree>>,
+    execution_scope: Option<ExecutionScopeWitness>,
     /// Kills that tree without the `process` lock.
     stop: Option<TreeStop>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -572,6 +582,51 @@ impl AgentRuntime {
     /// explicit lifecycle boundary for an agent the user connected.
     pub async fn connect(&self, launch: AcpLaunch) -> Result<ConnectionId, AgentRuntimeError> {
         let mut command = tokio::process::Command::new(&launch.program);
+        command.args(&launch.args);
+        Self::configure_launch(&mut command, &launch);
+        let tree = ProcessTree::spawn(&mut command).map_err(|error| AgentRuntimeError::Spawn {
+            message: error.to_string(),
+        })?;
+        self.connect_tree(launch, tree).await
+    }
+
+    /// A fresh connection for a prepared, separately admitted local
+    /// execution. Unlike catalogue/acquire it never enters a reusable
+    /// launch-plan slot. Only after the accepting host commits the exact
+    /// observed scope binding may the agent execute and receive ACP input.
+    pub async fn connect_prepared<F, Fut>(
+        &self,
+        launch: AcpLaunch,
+        plan: ExecutionScopePlan,
+        commit_binding: F,
+    ) -> Result<ConnectionLease, AgentRuntimeError>
+    where
+        F: FnOnce(ExecutionScopeWitness) -> Fut,
+        Fut: Future<Output = Result<(), AgentRuntimeError>>,
+    {
+        let mut command = plan.command(launch.program.as_os_str(), &launch.args);
+        Self::configure_launch(command.configure(), &launch);
+        let spawn_error = |error: std::io::Error| AgentRuntimeError::Spawn {
+            message: error.to_string(),
+        };
+        let prepared = command.prepare().await.map_err(spawn_error)?;
+        if let Err(error) = commit_binding(prepared.witness().clone()).await {
+            prepared.abort().await;
+            return Err(error);
+        }
+        let tree = prepared.activate().await.map_err(spawn_error)?;
+        match self.connect_tree(launch, tree).await {
+            Ok(id) => Ok(ConnectionLease::new(id, self.connection(id)?)),
+            Err(error) => {
+                if let AgentRuntimeError::Initialize { connection, .. } = &error {
+                    let _ = self.close_connection(*connection).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn configure_launch(command: &mut tokio::process::Command, launch: &AcpLaunch) {
         if let Some(environment) = &launch.environment {
             command.env_clear().envs(environment.0.iter());
         }
@@ -579,16 +634,18 @@ impl AgentRuntime {
         // of its description, set below, are its own.
         svode_core::variables::strip_secret_environment(command.as_std_mut());
         command
-            .args(&launch.args)
             .envs(&launch.env)
             .current_dir(&launch.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut tree =
-            ProcessTree::spawn(&mut command).map_err(|error| AgentRuntimeError::Spawn {
-                message: error.to_string(),
-            })?;
+    }
+
+    async fn connect_tree(
+        &self,
+        launch: AcpLaunch,
+        mut tree: ProcessTree,
+    ) -> Result<ConnectionId, AgentRuntimeError> {
         let child = tree.child();
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
@@ -631,6 +688,10 @@ impl AgentRuntime {
         let (rpc, incoming) = RpcClient::start(reader, writer);
         let root_exit = process.as_ref().map(ProcessTree::root_exit);
         let stop = process.as_ref().map(ProcessTree::stop);
+        let execution_scope = process
+            .as_ref()
+            .and_then(ProcessTree::execution_scope)
+            .cloned();
         let connection = Arc::new(Connection {
             runtime: Arc::downgrade(&self.inner),
             agent: launch.agent.clone(),
@@ -648,6 +709,7 @@ impl AgentRuntime {
             state: Mutex::new(ConnectionState::Starting),
             info: Mutex::new(None),
             process: tokio::sync::Mutex::new(process),
+            execution_scope,
             stop,
             stderr: Arc::new(Mutex::new(Vec::new())),
             sessions: Mutex::new(HashMap::new()),
@@ -926,6 +988,7 @@ impl AgentRuntime {
             .iter()
             .filter(|(_, connection)| {
                 connection.lists_catalog
+                    && connection.execution_scope.is_none()
                     && connection.is_open()
                     && !connection.taken.load(Ordering::Relaxed)
                     && connection

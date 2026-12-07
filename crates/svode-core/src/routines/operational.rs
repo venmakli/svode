@@ -557,7 +557,15 @@ pub(super) fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), 
     let valid_boot_witness = metadata.boot_witness.as_ref().is_none_or(|witness| {
         witness.matches(metadata, run.routine_id, run.routine_run_id, run.launch_id)
     });
-    if !(valid_owner && valid_identity && valid_trigger && valid_action && valid_boot_witness)
+    let valid_execution_scope = metadata.execution_scope_id.is_none_or(|id| {
+        !id.is_nil() && matches!(metadata.executor, RoutineExecutionAgent::Agent { .. })
+    });
+    if !(valid_owner
+        && valid_identity
+        && valid_trigger
+        && valid_action
+        && valid_boot_witness
+        && valid_execution_scope)
         || run.routine_id.is_empty()
         || run.routine_run_id.is_empty()
         || run.definition_fingerprint.is_empty()
@@ -821,6 +829,44 @@ pub async fn change_admitted_run(
     observed_at: DateTime<Utc>,
     change: RoutineRunChange<'_>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    change_admitted_run_inner(pool, id, writer, observed_at, change, None).await
+}
+
+/// Terminal settlement of a released scoped run requires the exact live
+/// process owner's positive cessation, not a closed connection, root PID,
+/// elapsed timeout or an empty/missing Unix cgroup. The separate boot
+/// recovery path establishes its own evidence under the physical lease.
+pub async fn settle_admitted_run_after_process_cessation(
+    pool: &SqlitePool,
+    id: &str,
+    writer: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    change: RoutineRunChange<'_>,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+    proof: &crate::process::execution_scope::ConfirmedExecutionCessation,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    if !matches!(change, RoutineRunChange::Settle { .. }) || !witness.is_same_generation(proof) {
+        return Ok(RoutineRunChangeResult::InvalidTransition);
+    }
+    change_admitted_run_inner(
+        pool,
+        id,
+        writer,
+        observed_at,
+        change,
+        Some(witness.observation()),
+    )
+    .await
+}
+
+async fn change_admitted_run_inner(
+    pool: &SqlitePool,
+    id: &str,
+    writer: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    change: RoutineRunChange<'_>,
+    scope_proof: Option<&crate::process::execution_scope::ExecutionScopeObservation>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let Some(record) = run_by_id(&mut transaction, id).await? else {
@@ -832,9 +878,115 @@ pub async fn change_admitted_run(
     if metadata.runtime != writer {
         return Ok(WrongOwner);
     }
+    if scope_proof.is_some() && record.execution_scope.as_ref() != scope_proof {
+        return Ok(InvalidTransition);
+    }
+    if record.terminal_status.is_none() && metadata.execution_scope_id.is_some() {
+        match &record.execution_scope {
+            None => {
+                // Before binding the gated agent has not executed. The
+                // existing failure-before-action/explicit stop can settle.
+                if !matches!(
+                    change,
+                    RoutineRunChange::Settle {
+                        status: RoutineRunTerminalStatus::Failed,
+                        reason: Some(
+                            RoutineRunReasonCode::LaunchRefused { .. }
+                                | RoutineRunReasonCode::DispatchFailed
+                                | RoutineRunReasonCode::DispatchBlocked { .. }
+                        ),
+                        ..
+                    } | RoutineRunChange::Settle {
+                        status: RoutineRunTerminalStatus::Stopped,
+                        reason: Some(RoutineRunReasonCode::Cancelled),
+                        ..
+                    }
+                ) {
+                    return Ok(InvalidTransition);
+                }
+            }
+            Some(_)
+                if matches!(change, RoutineRunChange::Settle { .. }) && scope_proof.is_none() =>
+            {
+                return Ok(InvalidTransition);
+            }
+            Some(_) => {}
+        }
+    }
     let result = apply_run_change(&mut transaction, &record, observed_at, change).await?;
     transaction.commit().await?;
     Ok(result)
+}
+
+impl RoutineRunRecord {
+    /// A preparation can open its gated launcher only for this exact
+    /// unbound durable intent. This is not yet action permission: the
+    /// binding transaction below must re-read it and check its journal.
+    pub fn matches_unbound_execution_scope(
+        &self,
+        scope: &RoutineBootScope,
+        expected_boot: &super::boot_witness::RoutineBootWitness,
+        scope_id: Uuid,
+    ) -> bool {
+        self.terminal_status.is_none()
+            && self.launch == RoutineRunLaunch::Acp
+            && self.routine_run_id == scope.routine_run_id
+            && self.routine_id == scope.routine_id
+            && self.launch_id == scope.launch_id
+            && self.execution_scope.is_none()
+            && self.first_prompt_at.is_none()
+            && self.source_session_id.is_none()
+            && self.admission.as_ref().is_some_and(|admission| {
+                admission.runtime == scope.runtime
+                    && admission.project_id == scope.project_id
+                    && admission.owner == scope.owner
+                    && admission.boot_witness.as_ref() == Some(expected_boot)
+                    && admission.execution_scope_id == Some(scope_id)
+            })
+    }
+}
+
+/// Bind the actual prepared OS scope once in the same operational store as
+/// its accepted run. This transaction must commit before the process owner
+/// releases the agent. A refused/cancelled/foreign/replayed binding admits
+/// nothing. The host rechecks the exact physical owner and supplies its
+/// pre-admission boot witness; the live scope witness cannot be deserialized.
+pub async fn bind_admitted_execution_scope(
+    pool: &SqlitePool,
+    scope: &RoutineBootScope,
+    expected_boot: &super::boot_witness::RoutineBootWitness,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(record) = run_by_id(&mut transaction, &scope.routine_run_id).await? else {
+        return Ok(NotFound);
+    };
+    let Some(admission) = &record.admission else {
+        return Ok(WrongOwner);
+    };
+    if admission.runtime != scope.runtime {
+        return Ok(WrongOwner);
+    }
+    if record.terminal_status.is_some() {
+        return Ok(Settled);
+    }
+    let observed = witness.observation();
+    if !record.matches_unbound_execution_scope(scope, expected_boot, observed.id)
+        || !expected_boot.matches_execution_scope(observed)
+        || !observed.valid()
+        || !witness.awaiting_activation()
+        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
+    {
+        return Ok(InvalidTransition);
+    }
+    sqlx::query("UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = ?")
+        .bind(encode_json(observed)?)
+        .bind(&record.routine_run_id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(Applied)
 }
 
 /// Settle the exact admitted local ACP run after a proven boot boundary.
@@ -1071,7 +1223,7 @@ pub async fn reconcile_agent_session(
     Ok(())
 }
 
-const RUN_PROJECTION: &str = "routine_run_id, routine_id, owner_path, launch_id, source, source_session_id, agent_session_id, created_at, terminal_status, terminal_exit_code, terminal_reason, terminal_observed_at, session_status, launch_transport, terminal_choice, terminal_choice_detail, launch_refusal, trigger_type, definition_fingerprint, definition_json, updated_at, admission_json, operation_key, first_prompt_at, reason_code_json";
+const RUN_PROJECTION: &str = "routine_run_id, routine_id, owner_path, launch_id, source, source_session_id, agent_session_id, created_at, terminal_status, terminal_exit_code, terminal_reason, terminal_observed_at, session_status, launch_transport, terminal_choice, terminal_choice_detail, launch_refusal, trigger_type, definition_fingerprint, definition_json, updated_at, admission_json, operation_key, first_prompt_at, reason_code_json, execution_scope_json";
 
 pub async fn latest_run(
     pool: &SqlitePool,
@@ -1230,6 +1382,7 @@ fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, s
         operation_key,
         first_prompt_at: row.try_get("first_prompt_at")?,
         reason_code,
+        execution_scope: decode_json(row.try_get("execution_scope_json")?)?,
     };
     if let Some(metadata) = &record.admission {
         let valid_scope = metadata.owner.owner_path == record.owner_path
@@ -1275,12 +1428,29 @@ fn routine_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RoutineRunRow, s
                 Some(&record.launch_id),
             )
         });
-        if !(valid_scope && valid_lifecycle && valid_action && valid_boot_witness) {
+        let valid_execution_scope = metadata
+            .execution_scope_id
+            .is_none_or(|id| !id.is_nil() && record.launch == RoutineRunLaunch::Acp)
+            && record.execution_scope.as_ref().is_none_or(|scope| {
+                scope.valid()
+                    && metadata.execution_scope_id == Some(scope.id)
+                    && metadata
+                        .boot_witness
+                        .as_ref()
+                        .is_some_and(|boot| boot.matches_execution_scope(scope))
+            });
+        if !(valid_scope
+            && valid_lifecycle
+            && valid_action
+            && valid_boot_witness
+            && valid_execution_scope)
+        {
             return Err(sqlx::Error::Protocol(
                 "invalid durable Routine run record".into(),
             ));
         }
-    } else if record.operation_key.is_some()
+    } else if record.execution_scope.is_some()
+        || record.operation_key.is_some()
         || record.first_prompt_at.is_some()
         || record.reason_code.is_some()
         || record.launch == RoutineRunLaunch::Runtime

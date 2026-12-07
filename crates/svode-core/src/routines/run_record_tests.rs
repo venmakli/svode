@@ -67,6 +67,7 @@ fn metadata() -> RoutineRunAdmission {
             instance_id: Uuid::new_v4(),
         },
         boot_witness: None,
+        execution_scope_id: None,
     }
 }
 
@@ -565,6 +566,7 @@ async fn original_schema_and_readers_remain_compatible_without_activating_writer
         "ALTER TABLE routine_runs DROP COLUMN operation_key",
         "ALTER TABLE routine_runs DROP COLUMN first_prompt_at",
         "ALTER TABLE routine_runs DROP COLUMN reason_code_json",
+        "ALTER TABLE routine_runs DROP COLUMN execution_scope_json",
     ] {
         sqlx::query(statement).execute(&original).await.unwrap();
     }

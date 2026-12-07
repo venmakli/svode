@@ -18,6 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use svode_core::process::execution_scope::{ExecutionScopePlan, ExecutionScopeWitness};
 use svode_core::runtime::session_origin::PendingSessionOrigin;
 
 use super::AgentSetupHost;
@@ -224,18 +225,62 @@ impl AgentSessionHost {
         cwd: &Path,
         values: &LaunchValues,
     ) -> Result<(SessionKey, ConnectionLease), LaunchRefused> {
+        self.launch_session_with(launch_id, cwd, values, self.runtime.acquire(launch))
+            .await
+    }
+
+    /// The same writer claim and session promotion as an ordinary launch,
+    /// but using the fresh prepared process owner and the host's durable
+    /// admission binding before any external program can run.
+    pub async fn launch_prepared_session<F, Fut>(
+        &self,
+        launch_id: &str,
+        launch: AcpLaunch,
+        cwd: &Path,
+        values: &LaunchValues,
+        plan: ExecutionScopePlan,
+        commit_binding: F,
+    ) -> Result<(SessionKey, ConnectionLease), LaunchRefused>
+    where
+        F: FnOnce(ExecutionScopeWitness) -> Fut,
+        Fut: Future<Output = Result<(), AgentRuntimeError>>,
+    {
+        self.launch_session_with(
+            launch_id,
+            cwd,
+            values,
+            self.runtime.connect_prepared(launch, plan, commit_binding),
+        )
+        .await
+    }
+
+    async fn launch_session_with(
+        &self,
+        launch_id: &str,
+        cwd: &Path,
+        values: &LaunchValues,
+        acquire: impl Future<Output = Result<ConnectionLease, AgentRuntimeError>>,
+    ) -> Result<(SessionKey, ConnectionLease), LaunchRefused> {
         let before_session = |error| LaunchRefused { error, left: None };
         let claim = self
             .runtime
             .writers()
             .claim_launch(launch_id, Writer::Acp)
             .map_err(|refusal| before_session(AgentRuntimeError::WriterRefused { refusal }))?;
-        let lease = self.runtime.acquire(launch).await.map_err(before_session)?;
-        let session = self
+        let lease = acquire.await.map_err(before_session)?;
+        match self
             .runtime
             .new_launch_session(lease.connection(), cwd, values, claim)
-            .await?;
-        Ok((session, lease))
+            .await
+        {
+            Ok(session) => Ok((session, lease)),
+            Err(refused) => {
+                if lease.execution_scope().is_some() {
+                    let _ = self.runtime.close_connection(lease.connection()).await;
+                }
+                Err(refused)
+            }
+        }
     }
 
     pub async fn shutdown(&self) {

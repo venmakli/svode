@@ -173,6 +173,7 @@ async fn record_run(
         },
         runtime: scope.runtime,
         boot_witness: Some(witness),
+        execution_scope_id: None,
     };
     let definition = RoutineDefinition {
         name: Some("Routine".into()),
@@ -656,4 +657,248 @@ async fn physical_recovery_rejects_a_copied_installation_even_with_the_same_logi
             .is_none()
     );
     runtime.routines().close_key(&source.index_key).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn prepared_local_execution_commits_exact_scope_before_agent_exec_and_denies_replay() {
+    use std::collections::BTreeMap;
+    use svode_agents::{AgentRuntime, host::AgentSetupHost};
+
+    let (f, host, owner, lease) = Fixture::new(true).await;
+    let scope = f.scope(&host, "scope-run");
+    let observation = boot(&host);
+    let prepared = PreparedLocalRoutineExecution::prepare_with_boot(
+        &host,
+        &owner,
+        &lease,
+        scope.clone(),
+        observation,
+    )
+    .unwrap();
+    let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
+    let runtime = ProjectRuntime::default();
+    runtime
+        .routines()
+        .get_or_create(&source.index_key, &f.space)
+        .await
+        .unwrap();
+    // Initial creation does not establish a pre-open incarnation for a
+    // cached pool. Provision this fixture before any admitted work, close
+    // its initializer, then admit through the verified existing owner.
+    runtime.routines().close_key(&source.index_key).await;
+    let pool = runtime
+        .routines()
+        .reopen_current_verified(&source.index_key, &f.space)
+        .await
+        .unwrap();
+    let mut admission = RoutineRunAdmission {
+        project_id: scope.project_id.clone(),
+        owner: scope.owner.clone(),
+        executor: RoutineExecutionAgent::Agent {
+            actor_id: "actor".into(),
+            agent: Some("scripted".into()),
+        },
+        trigger: RoutineExecutionTrigger::Manual,
+        initiator: RoutineRunInitiator::Explicit {
+            caller: host.identity().owner(),
+        },
+        runtime: scope.runtime,
+        boot_witness: None,
+        execution_scope_id: None,
+    };
+    prepared.bind_initial_admission(&mut admission).unwrap();
+    let scope_id = admission.execution_scope_id.unwrap();
+    let definition = RoutineDefinition {
+        name: Some("Routine".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Manual,
+        action: RoutineAction::RunAgent {
+            executor: "actor".into(),
+        },
+        body: "Fixture".into(),
+    };
+    assert!(matches!(
+        admit_run(
+            &pool,
+            NewAdmittedRoutineRun {
+                routine_run_id: &scope.routine_run_id,
+                routine_id: &scope.routine_id,
+                definition_fingerprint: "fixture",
+                definition: &definition,
+                admission: &admission,
+                operation_key: None,
+                launch_id: Some(&scope.launch_id),
+                accepted_at: accepted_at(),
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    assert_eq!(
+        svode_core::routines::operational::change_admitted_run(
+            &pool,
+            &scope.routine_run_id,
+            scope.runtime,
+            recovered_at(),
+            svode_core::routines::operational::RoutineRunChange::FirstPrompt,
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition,
+    );
+    let agents = AgentSessionHost::new(
+        AgentRuntime::default(),
+        AgentSetupHost::new(&f.config, f.config.clone()),
+        tokio::runtime::Handle::current(),
+    );
+    let marker = f.space.join("process-started");
+    let launch = AcpLaunch {
+        agent: "scripted".into(),
+        program: PathBuf::from("/bin/sh"),
+        // Independent actual DB reader in the executing process: if the
+        // gate were released before the scope binding commit, startup fails.
+        args: vec!["-c".into(), r#"
+value=$(/usr/bin/sqlite3 -readonly "$SVODE_DB" "SELECT json_extract(execution_scope_json, '$.id') FROM routine_runs WHERE routine_run_id = 'scope-run'")
+[ "$value" = "$SVODE_EXPECTED_SCOPE" ] || exit 71
+printf '%s' "$value" > "$SVODE_MARKER"
+while IFS= read -r line; do
+  id=${line#'{"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"scripted","version":"1"}}}\n' "$id";;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"actual-scoped-session"}}\n' "$id";;
+  esac
+done
+"#.into()],
+        environment: None,
+        env: BTreeMap::from([
+            ("SVODE_DB".into(), storage::database_path(&f.space).to_string_lossy().into_owned()),
+            ("SVODE_EXPECTED_SCOPE".into(), scope_id.to_string()),
+            ("SVODE_MARKER".into(), marker.to_string_lossy().into_owned()),
+        ]),
+        cwd: f.space.clone(),
+        acp_id_is_native: true,
+        lists_catalog: false,
+        read_only_open: false,
+        reads_during_external_turn: false,
+        writer_refusal: None,
+        session_per_connection: false,
+        keeps_loaded_sessions: false,
+        draft_session: Default::default(),
+    };
+    let replay = PreparedLocalRoutineExecution::prepare_with_boot(
+        &host,
+        &owner,
+        &lease,
+        scope.clone(),
+        observation,
+    )
+    .unwrap();
+    assert!(
+        replay
+            .start_with_reader(
+                &host,
+                &owner,
+                &lease,
+                &runtime,
+                &agents,
+                launch.clone(),
+                &LaunchValues::default(),
+                || Ok(observation),
+            )
+            .await
+            .is_err()
+    );
+    assert!(!marker.exists());
+    assert!(
+        read_run_by_id(&pool, "scope-run")
+            .await
+            .unwrap()
+            .unwrap()
+            .execution_scope
+            .is_none()
+    );
+
+    let (session, connection) = prepared
+        .start_with_reader(
+            &host,
+            &owner,
+            &lease,
+            &runtime,
+            &agents,
+            launch.clone(),
+            &LaunchValues::default(),
+            || Ok(observation),
+        )
+        .await
+        .unwrap();
+    let witness = connection.execution_scope().unwrap();
+    assert_eq!(witness.observation().id, scope_id);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), scope_id.to_string());
+    assert_eq!(session.session_id, "actual-scoped-session");
+    let bound = read_run_by_id(&pool, "scope-run").await.unwrap().unwrap();
+    assert_eq!(bound.execution_scope.as_ref(), Some(witness.observation()));
+    assert_eq!(bound.admission.as_ref(), Some(&admission));
+    assert_eq!(
+        bind_admitted_execution_scope(
+            &pool,
+            &scope,
+            admission.boot_witness.as_ref().unwrap(),
+            &witness
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    agents
+        .runtime()
+        .close_connection(connection.connection())
+        .await
+        .unwrap();
+    assert!(witness.confirmed_cessation().is_none());
+    assert_eq!(
+        svode_core::routines::operational::change_admitted_run(
+            &pool,
+            &scope.routine_run_id,
+            scope.runtime,
+            recovered_at(),
+            svode_core::routines::operational::RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Interrupted,
+                reason: Some(RoutineRunReasonCode::ConnectionLost),
+                detail: None,
+                refusal: None,
+            },
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition,
+    );
+
+    assert!(
+        read_run_by_id(&pool, "scope-run")
+            .await
+            .unwrap()
+            .unwrap()
+            .terminal_status
+            .is_none()
+    );
+
+    // Same-boot group exit remains unknown, with no automatic dispatch.
+    // The persisted witness stays exact on store reopen, independent of
+    // the ended in-memory connection.
+    runtime.routines().close_key(&source.index_key).await;
+    let reopened = runtime
+        .routines()
+        .reopen_current_verified(&source.index_key, &f.space)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_run_by_id(&reopened, "scope-run")
+            .await
+            .unwrap()
+            .unwrap(),
+        bound
+    );
 }

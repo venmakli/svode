@@ -101,6 +101,7 @@ mod run_admission {
                 instance_id: Uuid::from_u128(instance),
             },
             boot_witness: None,
+            execution_scope_id: None,
         }
     }
 

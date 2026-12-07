@@ -8,6 +8,9 @@ use std::sync::{Arc, Weak};
 
 use tokio::process::{Child, Command};
 
+pub mod execution_scope;
+use execution_scope::ExecutionScopeWitness;
+
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -18,6 +21,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 pub struct ProcessTree {
     child: Child,
     signal: Arc<TreeSignal>,
+    execution_scope: Option<ExecutionScopeWitness>,
 }
 
 /// Kills every process of one tree at once: its group, while the unreaped
@@ -81,7 +85,7 @@ impl ProcessTree {
     /// Spawns `command` as the root of a new tree, without a console window
     /// on Windows.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        Self::start(command, false)
+        Self::start(command, false, false)
     }
 
     /// [`Self::spawn`] in a new session on Unix, so that nothing of the tree
@@ -91,13 +95,14 @@ impl ProcessTree {
     /// owner (DF-370 R3). On Windows it is [`Self::spawn`], whose processes
     /// have no console either.
     pub fn spawn_without_terminal(command: &mut Command) -> io::Result<Self> {
-        Self::start(command, true)
+        Self::start(command, true, false)
     }
 
-    fn start(command: &mut Command, new_session: bool) -> io::Result<Self> {
+    fn start(command: &mut Command, new_session: bool, hold_start: bool) -> io::Result<Self> {
         command.kill_on_drop(true);
         #[cfg(unix)]
         {
+            let _ = hold_start; // Unix gates are in the prepared command.
             if new_session {
                 // SAFETY: `setsid` is async-signal-safe and touches no memory
                 // of the parent. A session leader also leads its own group.
@@ -116,7 +121,11 @@ impl ProcessTree {
             let signal = Arc::new(TreeSignal {
                 group: std::sync::Mutex::new(child.id()),
             });
-            Ok(Self { child, signal })
+            Ok(Self {
+                child,
+                signal,
+                execution_scope: None,
+            })
         }
         #[cfg(windows)]
         {
@@ -128,12 +137,15 @@ impl ProcessTree {
             let mut child = command.spawn()?;
             match job::Job::new().and_then(|job| {
                 job.assign(&child)?;
-                job::resume(&child)?;
+                if !hold_start {
+                    job::resume(&child)?;
+                }
                 Ok(job)
             }) {
                 Ok(job) => Ok(Self {
                     child,
                     signal: Arc::new(TreeSignal { job }),
+                    execution_scope: None,
                 }),
                 Err(error) => {
                     let _ = child.start_kill();
@@ -145,6 +157,10 @@ impl ProcessTree {
 
     pub fn child(&mut self) -> &mut Child {
         &mut self.child
+    }
+
+    pub fn execution_scope(&self) -> Option<&ExecutionScopeWitness> {
+        self.execution_scope.as_ref()
     }
 
     /// A handle that kills this tree without its owner.
@@ -198,6 +214,7 @@ impl ProcessTree {
             let status = self.child.try_wait()?;
             if status.is_some() {
                 self.kill_descendants();
+                self.observe_job_cessation();
             }
             Ok(status)
         }
@@ -205,9 +222,52 @@ impl ProcessTree {
 
     /// Kills every process of the tree and waits for the root.
     pub async fn kill(mut self) {
+        if let Some(scope) = &self.execution_scope {
+            scope.end_preparation();
+        }
+        self.stop_execution_scope().await;
         self.kill_descendants();
         let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        if self.child.wait().await.is_ok() {
+            self.observe_execution_cessation().await;
+        }
+    }
+
+    async fn stop_execution_scope(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = &self.execution_scope {
+            scope.stop_linux_scope().await;
+        }
+    }
+
+    async fn observe_execution_cessation(&self) {
+        #[cfg(windows)]
+        if self.execution_scope.is_some() {
+            // TerminateJobObject is asynchronous. Root exit alone cannot
+            // prove that its separately running descendants have ended.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !self.observe_job_cessation() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn observe_job_cessation(&self) -> bool {
+        let Some(scope) = &self.execution_scope else {
+            return false;
+        };
+        if self
+            .signal
+            .job
+            .active_processes()
+            .is_ok_and(|count| count == 0)
+        {
+            scope.confirm();
+            true
+        } else {
+            false
+        }
     }
 
     /// Waits for the root to exit, then kills what is left of the tree and
@@ -215,8 +275,11 @@ impl ProcessTree {
     /// whole to its owner.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.root_exit().await;
+        self.stop_execution_scope().await;
         self.kill_descendants();
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        self.observe_execution_cessation().await;
+        Ok(status)
     }
 
     /// Kills the group or Job while the root's id still names it: an
@@ -234,6 +297,9 @@ impl Drop for ProcessTree {
     /// The root ends through `kill_on_drop`, the rest of a Job when its
     /// last handle closes, the rest of a group here.
     fn drop(&mut self) {
+        if let Some(scope) = &self.execution_scope {
+            scope.end_preparation();
+        }
         #[cfg(unix)]
         self.kill_descendants();
     }
@@ -363,6 +429,29 @@ mod job {
             unsafe {
                 TerminateJobObject(self.0, 1);
             }
+        }
+
+        pub(super) fn active_processes(&self) -> io::Result<u32> {
+            use windows_sys::Win32::System::JobObjects::{
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+                QueryInformationJobObject,
+            };
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: the exact owned Job handle and the properly sized
+            // accounting-information output remain live for the query.
+            if unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.ActiveProcesses)
         }
 
         #[cfg(test)]

@@ -685,6 +685,10 @@ pub struct RoutineRunAdmission {
     pub runtime: RoutineExecutionOwner,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_witness: Option<super::boot_witness::RoutineBootWitness>,
+    /// One-shot host-generated intent, committed before an OS execution
+    /// scope can release its agent. Absence is a legacy admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scope_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -771,6 +775,10 @@ pub struct RoutineRunRecord {
     pub first_prompt_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<RoutineRunReasonCode>,
+    /// Existing operational store only; never a public caller or history
+    /// payload. Written once before the prepared process is released.
+    #[serde(skip)]
+    pub execution_scope: Option<crate::process::execution_scope::ExecutionScopeObservation>,
 }
 
 /// The host's evidence of live launches: runs whose ACP session holds its
