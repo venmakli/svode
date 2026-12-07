@@ -1,5 +1,5 @@
 //! Read-only acquisition of the independent, exact official Desktop release
-//! catalogue. Only a future first-legacy-transition guard may call this seam.
+//! catalogue. Only the prepared first-legacy-transition guard calls this seam.
 //! Ordinary startup, clean installation and post-cutover updates do not need
 //! it. No local cache, installed-source comparison or admission is done here.
 
@@ -54,6 +54,12 @@ pub struct OfficialDesktopReleaseCatalogReceipt {
 impl OfficialDesktopReleaseCatalogReceipt {
     pub fn catalog(&self) -> &VerifiedDesktopReleaseCatalog {
         &self.catalog
+    }
+}
+
+impl AsRef<VerifiedDesktopReleaseCatalog> for OfficialDesktopReleaseCatalogReceipt {
+    fn as_ref(&self) -> &VerifiedDesktopReleaseCatalog {
+        self.catalog()
     }
 }
 

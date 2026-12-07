@@ -8,6 +8,98 @@ use crate::legacy_permissions::{
 };
 use crate::legacy_retirement;
 
+// The runtime cannot choose a fresh or stored origin; this owner chooses it
+// under the actual installation transaction. The fresh type stays opaque to
+// the installer (the native caller retains official acquisition provenance).
+pub enum LegacyCatalogOrigin<'a, T> {
+    First(&'a T),
+    Stored(&'a StoredLegacyTransitionCatalog),
+}
+
+impl<T: AsRef<VerifiedDesktopReleaseCatalog>> LegacyCatalogOrigin<'_, T> {
+    pub fn catalog(&self) -> &VerifiedDesktopReleaseCatalog {
+        match self {
+            Self::First(receipt) => receipt.as_ref(),
+            Self::Stored(receipt) => receipt.catalog(),
+        }
+    }
+}
+
+/// Local observation scope, not an admission witness. All locations come
+/// from the exact supported legacy plan, never supplied by a provider.
+pub struct LegacyReceiptScope {
+    legacy_source_sha256: String,
+    inventory: LegacyRetiredInventory,
+    old_executables: Vec<PathBuf>,
+}
+
+impl LegacyReceiptScope {
+    pub fn legacy_source_sha256(&self) -> &str {
+        &self.legacy_source_sha256
+    }
+
+    pub fn inventory(&self) -> &LegacyRetiredInventory {
+        &self.inventory
+    }
+
+    pub fn old_executables(&self) -> &[PathBuf] {
+        &self.old_executables
+    }
+}
+
+/// Narrow in-process native effect seam. Each callback runs with the same
+/// installation/idle locks held; it must never reenter Layout operations.
+pub trait LegacyReceiptProvider {
+    type Acquired: AsRef<VerifiedDesktopReleaseCatalog>;
+
+    fn acquire(&mut self, scope: &LegacyReceiptScope) -> Result<Self::Acquired, InstallError>;
+
+    fn observe(
+        &mut self,
+        origin: LegacyCatalogOrigin<'_, Self::Acquired>,
+        scope: &LegacyReceiptScope,
+    ) -> Result<(LegacyTransitionBinding, CandidateTreeObservation), InstallError>;
+}
+
+/// Prepared receipt status only. No variant grants serving, rollback,
+/// reboot, cessation or permission to retire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyReceiptPreparation {
+    Normalized {
+        binding: LegacyTransitionBinding,
+        inventory: LegacyRetiredInventory,
+    },
+    LaterPending {
+        progress: LegacyTransitionProgress,
+    },
+}
+
+struct LockedReceipt {
+    transaction: File,
+    idle: File,
+    identity: LegacyLayoutIdentity,
+    existing: Option<LegacyTransition>,
+}
+
+struct ReceiptIntent<'a> {
+    binding: &'a LegacyTransitionBinding,
+    catalog: &'a VerifiedDesktopReleaseCatalog,
+}
+
+struct PermissionPreflight {
+    observed: LegacyStablePermissionObservation,
+    pending: Option<ObservedEntry>,
+    inventory: LegacyRetiredInventory,
+}
+
+fn normalizable(transition: &LegacyTransition) -> bool {
+    transition.progress == LegacyTransitionProgress::Retiring
+        && transition.candidate.is_none()
+        && transition.stable_retirement.is_none()
+        && transition.launcher_replacement.is_none()
+        && transition.boot_baseline.is_none()
+}
+
 impl Layout {
     /// Prepare only the exact supported first legacy namespace. The native
     /// owner supplies the independently acquired catalog (or the exact
@@ -53,8 +145,147 @@ impl Layout {
         >,
         verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
     ) -> Result<LegacyRetiredInventory, InstallError> {
-        parse_version(desktop.version)?;
         binding.validate()?;
+        let locked = self.lock_receipt(desktop)?;
+        if let Some(transition) = &locked.existing {
+            if !normalizable(transition) {
+                return Err(receipt_changed());
+            }
+            transition.require_exact(binding, &locked.identity, &transition.expected_retired)?;
+        }
+        let preflight = self.receipt_preflight(&locked, desktop, &verify_pins)?;
+        self.normalize_locked_receipt(
+            locked,
+            preflight,
+            ReceiptIntent { binding, catalog },
+            desktop,
+            &mut verify_source,
+            &verify_pins,
+        )
+    }
+
+    /// Select first-only acquisition or exact offline recovery and perform
+    /// the existing permission preparation. Provider invocation is inside
+    /// the one Layout lock, after read-only recognition of the old pins.
+    pub fn prepare_legacy_receipt(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+        provider: &mut impl LegacyReceiptProvider,
+    ) -> Result<LegacyReceiptPreparation, InstallError> {
+        self.prepare_legacy_receipt_with_pins(
+            desktop,
+            provider,
+            LegacyStablePermissionObservation::verify_released_predecessor,
+        )
+    }
+
+    fn prepare_legacy_receipt_with_pins<P: LegacyReceiptProvider>(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+        provider: &mut P,
+        verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
+    ) -> Result<LegacyReceiptPreparation, InstallError> {
+        let locked = self.lock_receipt(desktop)?;
+        // Stored bytes retain a distinct origin. A receipt-less journal
+        // was rejected by lock_receipt, even if an old fixture created it.
+        let stored = locked
+            .existing
+            .as_ref()
+            .map(|transition| {
+                let receipt = transition
+                    .catalog_receipt
+                    .as_ref()
+                    .ok_or_else(receipt_changed)?;
+                receipt.require_image_location(
+                    desktop.version,
+                    desktop.binaries,
+                    desktop.payload,
+                )?;
+                receipt.reopen(
+                    &transition.binding,
+                    &locked.identity,
+                    &transition.expected_retired,
+                    transition.progress,
+                )
+            })
+            .transpose()?;
+        if let Some(transition) = &locked.existing
+            && !normalizable(transition)
+        {
+            let stored = stored.as_ref().ok_or_else(receipt_changed)?;
+            let pending = self.exact_permission_journal(&locked.idle, transition, false)?;
+            let scope = self.later_receipt_scope(&locked, desktop, transition)?;
+            let (binding, tree) = provider.observe(LegacyCatalogOrigin::Stored(stored), &scope)?;
+            if binding != transition.binding
+                || self.exact_permission_journal(&locked.idle, transition, false)? != pending
+                || self.legacy_layout_identity(&locked.transaction, &locked.idle)?
+                    != locked.identity
+            {
+                return Err(receipt_changed());
+            }
+            stored.require_same_tree(&tree)?;
+            return Ok(LegacyReceiptPreparation::LaterPending {
+                progress: transition.progress,
+            });
+        }
+
+        let preflight = self.receipt_preflight(&locked, desktop, &verify_pins)?;
+        let scope = self.preflight_scope(&locked, desktop, &preflight)?;
+        self.require_receipt_preflight(&locked, desktop, &preflight)?;
+        let fresh = if stored.is_none() {
+            Some(provider.acquire(&scope)?)
+        } else {
+            None
+        };
+        // After a possibly slow acquisition, check the exact old snapshot,
+        // layout, and pending entry again. No mutation preceded the provider.
+        self.require_receipt_preflight(&locked, desktop, &preflight)?;
+        let origin = || match (&fresh, &stored) {
+            (Some(receipt), None) => LegacyCatalogOrigin::First(receipt),
+            (None, Some(receipt)) => LegacyCatalogOrigin::Stored(receipt),
+            _ => unreachable!("one selected catalog origin"),
+        };
+        // A fresh source proof gives the binding; the native provider must
+        // recompute the same binding on every subsequent observation.
+        let seed = provider.observe(origin(), &scope)?;
+        self.require_receipt_preflight(&locked, desktop, &preflight)?;
+        let binding = seed.0.clone();
+        if binding.legacy_source_sha256 != scope.legacy_source_sha256
+            || binding.candidate_content_sha256 != preflight.observed.candidate_content_sha256
+        {
+            return Err(receipt_changed());
+        }
+        let selected = origin();
+        let catalog = selected.catalog();
+        let mut seed = Some(seed);
+        let inventory = self.normalize_locked_receipt(
+            locked,
+            preflight,
+            ReceiptIntent {
+                binding: &binding,
+                catalog,
+            },
+            desktop,
+            &mut |observation| {
+                // Parent snapshots the exact stable namespace before and
+                // after each callback. A later observation can only use
+                // the already selected, immutable catalog origin.
+                if let Some(initial) = seed.take() {
+                    return Ok(initial);
+                }
+                let verified = provider.observe(origin(), &scope)?;
+                if verified.0.candidate_content_sha256 != observation.candidate_content_sha256 {
+                    return Err(receipt_changed());
+                }
+                Ok(verified)
+            },
+            &verify_pins,
+        )?;
+        Ok(LegacyReceiptPreparation::Normalized { binding, inventory })
+    }
+
+    fn lock_receipt(&self, desktop: &DesktopRuntime<'_>) -> Result<LockedReceipt, InstallError> {
+        parse_version(desktop.version)?;
         if !desktop.binaries.is_absolute() || !desktop.payload.is_absolute() {
             return Err(update_changed());
         }
@@ -68,39 +299,191 @@ impl Layout {
             Some(PendingJournal::Ordinary(_)) => return Err(update_in_progress()),
             Some(PendingJournal::Legacy(record)) => {
                 let transition = record.legacy_transition;
-                if transition.progress != LegacyTransitionProgress::Retiring
-                    || transition.catalog_receipt.is_none()
-                    || transition.candidate.is_some()
-                    || transition.stable_retirement.is_some()
-                    || transition.launcher_replacement.is_some()
-                    || transition.boot_baseline.is_some()
-                {
+                if transition.catalog_receipt.is_none() {
                     return Err(receipt_changed());
                 }
                 Some(transition)
             }
         };
-        // A receipt in a now-shared root is not an authorized bootstrap.
         let identity =
             self.legacy_layout_identity_with_root(&transaction, &idle, existing.is_none())?;
-        if let Some(transition) = &existing {
-            // Refuse changed host/account/source intent or physical layout
-            // before invoking the native re-observation callback.
-            transition.require_exact(binding, &identity, &transition.expected_retired)?;
-        }
-        let pending = existing
+        if existing
             .as_ref()
-            .map(|transition| self.exact_permission_journal(&idle, transition, false))
+            .is_some_and(|transition| transition.layout != identity)
+        {
+            return Err(receipt_changed());
+        }
+        Ok(LockedReceipt {
+            transaction,
+            idle,
+            identity,
+            existing,
+        })
+    }
+
+    fn receipt_preflight(
+        &self,
+        locked: &LockedReceipt,
+        desktop: &DesktopRuntime<'_>,
+        verify_pins: &impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
+    ) -> Result<PermissionPreflight, InstallError> {
+        let pending = locked
+            .existing
+            .as_ref()
+            .map(|transition| self.exact_permission_journal(&locked.idle, transition, false))
             .transpose()?;
-        let capture =
-            |pending: Option<&ObservedEntry>| observe(self, desktop, &transaction, &idle, pending);
-        let mut observed = capture(pending.as_ref())?;
+        let observed = observe(
+            self,
+            desktop,
+            &locked.transaction,
+            &locked.idle,
+            pending.as_ref(),
+        )?;
         verify_pins(&observed)?;
-        let inventory =
-            legacy_retirement::projected_inventory(self, desktop.binaries, existing.is_some())?;
-        if capture(pending.as_ref())? != observed {
+        let inventory = legacy_retirement::projected_inventory(
+            self,
+            desktop.binaries,
+            locked.existing.is_some(),
+        )?;
+        if locked
+            .existing
+            .as_ref()
+            .is_some_and(|transition| transition.expected_retired != inventory)
+        {
+            return Err(receipt_changed());
+        }
+        let preflight = PermissionPreflight {
+            observed,
+            pending,
+            inventory,
+        };
+        self.require_receipt_preflight(locked, desktop, &preflight)?;
+        Ok(preflight)
+    }
+
+    fn require_receipt_preflight(
+        &self,
+        locked: &LockedReceipt,
+        desktop: &DesktopRuntime<'_>,
+        preflight: &PermissionPreflight,
+    ) -> Result<(), InstallError> {
+        if self.legacy_layout_identity_with_root(
+            &locked.transaction,
+            &locked.idle,
+            locked.existing.is_none(),
+        )? != locked.identity
+            || observe(
+                self,
+                desktop,
+                &locked.transaction,
+                &locked.idle,
+                preflight.pending.as_ref(),
+            )? != preflight.observed
+        {
             return Err(changed());
         }
+        match &locked.existing {
+            Some(transition) => {
+                let pending = self.exact_permission_journal(&locked.idle, transition, false)?;
+                if preflight.pending.as_ref() != Some(&pending) {
+                    return Err(changed());
+                }
+            }
+            None if self.read_pending_journal_at(&locked.idle)?.is_some() => return Err(changed()),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn preflight_scope(
+        &self,
+        locked: &LockedReceipt,
+        desktop: &DesktopRuntime<'_>,
+        preflight: &PermissionPreflight,
+    ) -> Result<LegacyReceiptScope, InstallError> {
+        let paths = legacy_retirement::recognize_for_permission_preflight(
+            self,
+            desktop.binaries,
+            locked.existing.is_some(),
+        )?;
+        let locations =
+            legacy_retirement::known_source_paths(&locked.identity.path, &paths, None, None)?;
+        Ok(LegacyReceiptScope {
+            legacy_source_sha256: crate::legacy_catalog::source_fingerprint(&preflight.inventory)?,
+            inventory: preflight.inventory.clone(),
+            old_executables: locations,
+        })
+    }
+
+    fn later_receipt_scope(
+        &self,
+        locked: &LockedReceipt,
+        desktop: &DesktopRuntime<'_>,
+        transition: &LegacyTransition,
+    ) -> Result<LegacyReceiptScope, InstallError> {
+        let candidate = transition.candidate.as_ref().ok_or_else(receipt_changed)?;
+        let plan = if let Some(plan) = &transition.stable_retirement {
+            plan.clone()
+        } else {
+            // Staged, not retired. Re-observe only the exact old plan
+            // alongside the recorded candidate directory.
+            legacy_retirement::inspect(self, desktop.binaries, Some(&candidate.id))?
+        };
+        if legacy_retirement::inventory(&plan)? != transition.expected_retired {
+            return Err(receipt_changed());
+        }
+        let paths: Vec<_> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        Ok(LegacyReceiptScope {
+            legacy_source_sha256: crate::legacy_catalog::source_fingerprint(
+                &transition.expected_retired,
+            )?,
+            inventory: transition.expected_retired.clone(),
+            old_executables: legacy_retirement::known_source_paths(
+                &locked.identity.path,
+                &paths,
+                Some(&candidate.id),
+                transition.launcher_replacement.as_ref(),
+            )?,
+        })
+    }
+
+    fn normalize_locked_receipt(
+        &self,
+        locked: LockedReceipt,
+        preflight: PermissionPreflight,
+        intent: ReceiptIntent<'_>,
+        desktop: &DesktopRuntime<'_>,
+        verify_source: &mut impl FnMut(
+            &LegacyStablePermissionObservation,
+        ) -> Result<
+            (LegacyTransitionBinding, CandidateTreeObservation),
+            InstallError,
+        >,
+        verify_pins: &impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
+    ) -> Result<LegacyRetiredInventory, InstallError> {
+        let ReceiptIntent { binding, catalog } = intent;
+        binding.validate()?;
+        self.require_receipt_preflight(&locked, desktop, &preflight)?;
+        let LockedReceipt {
+            transaction,
+            idle,
+            identity,
+            existing,
+        } = locked;
+        let PermissionPreflight {
+            mut observed,
+            pending,
+            inventory,
+        } = preflight;
+        if let Some(transition) = &existing {
+            transition.require_exact(binding, &identity, &inventory)?;
+        }
+        let capture =
+            |pending: Option<&ObservedEntry>| observe(self, desktop, &transaction, &idle, pending);
 
         let mut fresh_receipt = |observation: &LegacyStablePermissionObservation| {
             verify_pins(observation)?;
@@ -752,12 +1135,371 @@ mod tests {
         assert_eq!(mode(&fixture.active.join("runtime.json")), 0o664);
     }
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Only the test fixture may mint this origin. Real runtime acquisition
+    // retains its own opaque official receipt; no production origin can be
+    // reconstructed from these locally provided test catalog bytes.
+    struct FixtureAcquired(VerifiedDesktopReleaseCatalog);
+    impl AsRef<VerifiedDesktopReleaseCatalog> for FixtureAcquired {
+        fn as_ref(&self) -> &VerifiedDesktopReleaseCatalog {
+            &self.0
+        }
+    }
+
+    struct FixtureProvider<'a> {
+        fixture: &'a Bootstrap,
+        acquisitions: &'a AtomicUsize,
+        recovered: &'a AtomicUsize,
+        unavailable: bool,
+        refuse_observation: bool,
+        wrong_account: bool,
+    }
+
+    impl<'a> FixtureProvider<'a> {
+        fn new(
+            fixture: &'a Bootstrap,
+            acquisitions: &'a AtomicUsize,
+            recovered: &'a AtomicUsize,
+        ) -> Self {
+            Self {
+                fixture,
+                acquisitions,
+                recovered,
+                unavailable: false,
+                refuse_observation: false,
+                wrong_account: false,
+            }
+        }
+
+        fn prepare(&mut self) -> Result<LegacyReceiptPreparation, InstallError> {
+            self.fixture.layout.prepare_legacy_receipt_with_pins(
+                &self.fixture.desktop(),
+                self,
+                test_predecessor::verify,
+            )
+        }
+    }
+
+    impl LegacyReceiptProvider for FixtureProvider<'_> {
+        type Acquired = FixtureAcquired;
+
+        fn acquire(&mut self, scope: &LegacyReceiptScope) -> Result<Self::Acquired, InstallError> {
+            self.acquisitions.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                scope
+                    .old_executables()
+                    .contains(&self.fixture.layout.root().join("bin/svode"))
+            );
+            assert!(
+                scope
+                    .old_executables()
+                    .contains(&self.fixture.active.join("bin/svode"))
+            );
+            // Deliberately give a contender time to enter the actual same
+            // Layout transaction while its first caller is still acquiring.
+            std::thread::sleep(Duration::from_millis(75));
+            if self.unavailable {
+                return Err(InstallError::new(
+                    "INSTALL_LEGACY_RECEIPT_UNVERIFIED",
+                    "fixture unavailable",
+                ));
+            }
+            let catalog = &self.fixture.candidate.catalog;
+            crate::release_catalog::verify_desktop_release_catalog(
+                catalog.original_bytes(),
+                catalog.version(),
+                catalog.target(),
+                catalog.catalog_asset(),
+                catalog.archive_asset(),
+            )
+            .map(FixtureAcquired)
+        }
+
+        fn observe(
+            &mut self,
+            origin: LegacyCatalogOrigin<'_, Self::Acquired>,
+            scope: &LegacyReceiptScope,
+        ) -> Result<(LegacyTransitionBinding, CandidateTreeObservation), InstallError> {
+            if self.refuse_observation {
+                return Err(InstallError::new(
+                    "INSTALL_LEGACY_SOURCE_UNVERIFIED",
+                    "fixture native refusal",
+                ));
+            }
+            if matches!(origin, LegacyCatalogOrigin::Stored(_)) {
+                self.recovered.fetch_add(1, Ordering::SeqCst);
+            }
+            // Real descriptor-based native full-tree comparison against the
+            // selected origin, including exact stored bytes on resume.
+            let tree = crate::candidate_tree::compare_candidate_tree(
+                origin.catalog(),
+                &self.fixture.candidate.root,
+                crate::candidate_tree::CandidateTreeOwnership::CurrentAccount,
+            )?;
+            let mut binding = self.fixture.binding.clone();
+            binding.legacy_source_sha256 = scope.legacy_source_sha256().to_owned();
+            binding.candidate_content_sha256 = self.fixture.desktop().immutable_image_sha256()?;
+            if self.wrong_account {
+                binding.account_identity_sha256 = "9".repeat(64);
+            }
+            if let LegacyCatalogOrigin::Stored(stored) = origin {
+                stored.require_same_tree(&tree)?;
+            }
+            Ok((binding, tree))
+        }
+    }
+
+    #[test]
+    fn legacy_receipt_provider_serializes_first_and_offline_waiters() {
+        if !child("legacy_receipt_provider_serializes_first_and_offline_waiters") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|threads| {
+            let call = || {
+                barrier.wait();
+                FixtureProvider::new(&fixture, &acquisitions, &recovered)
+                    .prepare()
+                    .unwrap()
+            };
+            let a = threads.spawn(call);
+            let b = threads.spawn(call);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(first, second);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+        assert!(recovered.load(Ordering::SeqCst) > 0);
+        let LegacyReceiptPreparation::Normalized { binding, inventory } = first else {
+            panic!("normalized intent");
+        };
+        fixture.exact_normalized(&inventory);
+        let before = fs::read(fixture.journal()).unwrap();
+        let inode = fs::metadata(fixture.journal()).unwrap().ino();
+        let mut restarted = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        restarted.unavailable = true;
+        assert_eq!(
+            restarted.prepare().unwrap(),
+            LegacyReceiptPreparation::Normalized { binding, inventory }
+        );
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+        assert_eq!(fs::metadata(fixture.journal()).unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn legacy_receipt_provider_failure_before_receipt_never_changes() {
+        if !child("legacy_receipt_provider_failure_before_receipt_never_changes") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        provider.unavailable = true;
+        assert!(provider.prepare().is_err());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+        assert_eq!(mode(fixture.layout.root()), 0o775);
+        assert_eq!(mode(&fixture.active.join("runtime.json")), 0o664);
+        assert!(!fixture.journal().exists());
+        provider.unavailable = false;
+        provider.refuse_observation = true;
+        assert!(provider.prepare().is_err());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 2);
+        assert_eq!(mode(fixture.layout.root()), 0o775);
+        assert_eq!(mode(&fixture.active.join("runtime.json")), 0o664);
+        assert!(!fixture.journal().exists());
+        provider.refuse_observation = false;
+        assert!(provider.prepare().is_ok());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn legacy_receipt_provider_never_fetches_for_unrecognized_or_existing_unverified_intents() {
+        if !child(
+            "legacy_receipt_provider_never_fetches_for_unrecognized_or_existing_unverified_intents",
+        ) {
+            return;
+        }
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let fixture = Bootstrap::synthetic();
+        let mut provider = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        let absent = Layout::at(fixture.layout.root().with_file_name("absent"));
+        assert!(
+            absent
+                .prepare_legacy_receipt_with_pins(
+                    &fixture.desktop(),
+                    &mut provider,
+                    test_predecessor::verify
+                )
+                .is_err()
+        );
+        fs::create_dir(absent.root()).unwrap();
+        assert!(
+            absent
+                .prepare_legacy_receipt_with_pins(
+                    &fixture.desktop(),
+                    &mut provider,
+                    test_predecessor::verify
+                )
+                .is_err()
+        );
+        // Exact complete namespace but a wrong immutable old pin.
+        fs::write(
+            fixture.layout.root().join("bin/svode"),
+            b"unknown predecessor",
+        )
+        .unwrap();
+        assert!(provider.prepare().is_err());
+        let fixture = Bootstrap::synthetic();
+        let mut provider = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        fs::write(fixture.journal(), b"{ malformed receipt").unwrap();
+        assert!(provider.prepare().is_err());
+        fs::remove_file(fixture.journal()).unwrap();
+        let ordinary = Pending {
+            candidate: "desktop-0.0.12-ab".into(),
+            previous: None,
+            standalone: None,
+            phase: Phase::Waiting,
+            confirmation: None,
+            error: None,
+        };
+        fs::write(fixture.journal(), serde_json::to_vec(&ordinary).unwrap()).unwrap();
+        assert!(provider.prepare().is_err());
+        fs::remove_file(fixture.journal()).unwrap();
+        fs::set_permissions(fixture.layout.root(), fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, inventory) = receipt_intent(&fixture.desktop());
+        fixture
+            .layout
+            .begin_legacy_transition(&fixture.binding, &inventory)
+            .unwrap();
+        assert!(provider.prepare().is_err());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn legacy_receipt_provider_stored_mismatch_never_falls_back() {
+        if !child("legacy_receipt_provider_stored_mismatch_never_falls_back") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        assert!(provider.prepare().is_ok());
+        let before = fs::read(fixture.journal()).unwrap();
+        provider.wrong_account = true;
+        assert!(provider.prepare().is_err());
+        provider.wrong_account = false;
+        provider.refuse_observation = true;
+        assert!(provider.prepare().is_err());
+        provider.refuse_observation = false;
+        // A changed physical source cannot match the old catalog and receipt.
+        fs::write(fixture.bin.join("svode-desktop"), b"changed image").unwrap();
+        assert!(provider.prepare().is_err());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+    }
+
+    #[test]
+    fn legacy_receipt_provider_identifies_later_without_normalizing_or_fetching() {
+        if !child("legacy_receipt_provider_identifies_later_without_normalizing_or_fetching") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        let LegacyReceiptPreparation::Normalized { binding, inventory } =
+            provider.prepare().unwrap()
+        else {
+            panic!("normalized intent");
+        };
+        fixture
+            .layout
+            .prepare_legacy_candidate(&binding, &inventory, &fixture.desktop())
+            .unwrap();
+        let before = fs::read(fixture.journal()).unwrap();
+        assert_eq!(
+            provider.prepare().unwrap(),
+            LegacyReceiptPreparation::LaterPending {
+                progress: LegacyTransitionProgress::Retiring
+            }
+        );
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+        // This existing fixture-only owner establishes later retirement;
+        // the new receipt provider must merely identify and reobserve it.
+        fixture
+            .layout
+            .retire_legacy_stable_namespace(&binding, &inventory, || Ok(()))
+            .unwrap();
+        let before = fs::read(fixture.journal()).unwrap();
+        assert_eq!(
+            provider.prepare().unwrap(),
+            LegacyReceiptPreparation::LaterPending {
+                progress: LegacyTransitionProgress::RetiredTopology
+            }
+        );
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+        provider.wrong_account = true;
+        assert!(provider.prepare().is_err());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     #[ignore = "requires the exact retained official legacy app or DEB root"]
     fn legacy_receipt_bootstrap_actual_released_pins() {
         if !child("legacy_receipt_bootstrap_actual_released_pins") {
             return;
         }
+        let fixture = actual_released_fixture();
+        let inventory = fixture
+            .layout
+            .normalize_legacy_stable_permissions_with_receipt(
+                &fixture.binding,
+                &fixture.desktop(),
+                &fixture.candidate.catalog,
+                |_| fixture.actual(),
+            )
+            .unwrap();
+        fixture.exact_normalized(&inventory);
+    }
+    #[test]
+    #[ignore = "requires the exact retained official legacy app or DEB root"]
+    fn legacy_receipt_provider_actual_released_pins() {
+        if !child("legacy_receipt_provider_actual_released_pins") {
+            return;
+        }
+        let fixture = actual_released_fixture();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        let result = fixture
+            .layout
+            .prepare_legacy_receipt(&fixture.desktop(), &mut provider)
+            .unwrap();
+        let LegacyReceiptPreparation::Normalized { ref inventory, .. } = result else {
+            panic!("normalized intent");
+        };
+        fixture.exact_normalized(inventory);
+        provider.unavailable = true;
+        assert_eq!(
+            fixture
+                .layout
+                .prepare_legacy_receipt(&fixture.desktop(), &mut provider)
+                .unwrap(),
+            result
+        );
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+        assert!(recovered.load(Ordering::SeqCst) > 0);
+    }
+
+    fn actual_released_fixture() -> Bootstrap {
         let (source, launcher, payload) = if cfg!(target_os = "macos") {
             (
                 "SVODE_TEST_OFFICIAL_LEGACY_MAC_APP",
@@ -791,23 +1533,13 @@ mod tests {
                 }
             }
         }
-        let fixture = Bootstrap::new(|launchers, copied| {
+        Bootstrap::new(|launchers, copied| {
             for name in crate::LAUNCHERS {
                 let path = launchers.join(name);
                 fs::copy(source.join(launcher), &path).unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
             }
             copy_tree(&source.join(payload), copied);
-        });
-        let inventory = fixture
-            .layout
-            .normalize_legacy_stable_permissions_with_receipt(
-                &fixture.binding,
-                &fixture.desktop(),
-                &fixture.candidate.catalog,
-                |_| fixture.actual(),
-            )
-            .unwrap();
-        fixture.exact_normalized(&inventory);
+        })
     }
 }

@@ -92,18 +92,24 @@ impl DesktopReleaseTarget {
                 .is_some_and(|name| BINARIES.contains(&name))
     }
 
-    pub(crate) fn binary_directory(self) -> &'static str {
+    pub fn binary_directory(self) -> &'static str {
         match self {
             Self::MacosUniversal => "Contents/MacOS",
             Self::LinuxAmd64 => "usr/bin",
         }
     }
 
-    pub(crate) fn payload_directory(self) -> &'static str {
+    pub fn payload_directory(self) -> &'static str {
         match self {
             Self::MacosUniversal => "Contents/Resources/plugins/svode",
             Self::LinuxAmd64 => "usr/lib/Svode/plugins/svode",
         }
+    }
+
+    /// Exact native executable names shared by package comparison and
+    /// the installation owner's negative known-live observation.
+    pub fn installed_binary_names(self) -> &'static [&'static str] {
+        &BINARIES
     }
 
     fn required_files(self) -> impl Iterator<Item = (String, bool)> {

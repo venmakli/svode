@@ -182,6 +182,58 @@ pub(crate) fn inventory(plan: &StableRetirement) -> Result<LegacyRetiredInventor
     })
 }
 
+/// Exact possible process-image locations from a recognized old stable
+/// plan, including its original aliases and (only for later recorded
+/// progress) the retained destinations and prepared candidate. Existence
+/// here is not a claim about whether a process has drained.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn known_source_paths(
+    root: &Path,
+    paths: &[PathBuf],
+    candidate: Option<&str>,
+    replacement: Option<&LauncherReplacement>,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let mut locations = std::collections::BTreeSet::new();
+    for path in paths {
+        let backup_name = StableRetirementEntry {
+            path: path.clone(),
+            digest: String::new(),
+        }
+        .backup_name()?;
+        for prefix in std::iter::once(root.join(path)).chain(
+            candidate
+                .is_some()
+                .then(|| root.join(BACKUP).join(backup_name)),
+        ) {
+            if path == Path::new("bin") {
+                for name in LAUNCHERS {
+                    locations.insert(prefix.join(name));
+                }
+            } else {
+                for name in ORIGINAL_BINARIES {
+                    locations.insert(prefix.join("bin").join(name));
+                }
+            }
+        }
+    }
+    if let Some(candidate) = candidate {
+        let prefix = root.join(RUNTIMES).join(candidate).join("bin");
+        for name in crate::RUNTIME_BINARIES
+            .into_iter()
+            .chain([crate::LEGACY_SERVER_BINARY])
+        {
+            locations.insert(prefix.join(name));
+        }
+    }
+    if let Some(replacement) = replacement {
+        replacement.validate()?;
+        for name in LAUNCHERS {
+            locations.insert(root.join(&replacement.stage).join(name));
+        }
+    }
+    Ok(locations.into_iter().collect())
+}
+
 /// Stage the existing verified candidate launcher as a new pair without
 /// replacing any installed path. The resulting directory identity is bound
 /// in the same journal before it can be exchanged with the stable pair.

@@ -1,9 +1,11 @@
-//! Prepared native source evidence for the first legacy transition. This
-//! module does not select/launch a runtime, fetch a catalog, edit package
-//! state, retire old paths, or authorize another writer.
+//! Prepared native source evidence and first-legacy receipt preparation.
+//! The complete source comparator is read-only; the receipt guard uses the
+//! installer transaction. Neither selects or launches a runtime, edits the
+//! native package, retires old paths, or authorizes another writer.
 
 use std::{
     ffi::OsStr,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -25,6 +27,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "installed_source/macos.rs"]
 mod platform;
+
+mod legacy_guard;
+pub use legacy_guard::prepare_native_legacy_receipt;
 
 const NATIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -71,42 +76,110 @@ struct NativeRoot {
 pub async fn observe_current_installed_candidate(
     receipt: Arc<OfficialDesktopReleaseCatalogReceipt>,
 ) -> Result<InstalledCandidateObservation, InstalledSourceError> {
-    let catalog = receipt.catalog();
-    let native = DesktopReleaseTarget::native().ok_or(InstalledSourceError::UnverifiedSource)?;
-    if catalog.target() != native || catalog.version() != svode_install::VERSION {
-        return Err(InstalledSourceError::UnverifiedPackage);
+    let executor = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        NativeInstallation::current()?.observe_catalog(&executor, receipt.catalog())
+    })
+    .await
+    .map_err(|_| InstalledSourceError::UnverifiedTree)?
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NativeInstallation {
+    current: CurrentNativeSource,
+    root: NativeRoot,
+}
+
+impl NativeInstallation {
+    fn current() -> Result<Self, InstalledSourceError> {
+        let current = current_source()?;
+        let root = platform::resolve(current.path())?;
+        Ok(Self { current, root })
     }
-    let current = current_source()?;
-    let root = platform::resolve(current.path())?;
-    platform::verify_package(&root, catalog).await?;
-    let tree = compare(receipt.clone(), root.clone()).await?;
-    platform::verify_package(&root, catalog).await?;
-    // Re-read the tree/physical source around native package verification.
-    // A same-content replacement is not the same installation source.
-    if compare(receipt, root.clone()).await? != tree
-        || platform::resolve(current.path())? != root
-        || current_source()? != current
-    {
-        return Err(InstalledSourceError::UnverifiedSource);
+
+    fn require_current(&self) -> Result<(), InstalledSourceError> {
+        if current_source()? != self.current || platform::resolve(self.current.path())? != self.root
+        {
+            return Err(InstalledSourceError::UnverifiedSource);
+        }
+        Ok(())
     }
-    Ok(InstalledCandidateObservation { tree, current })
+
+    // Called on the blocking installation owner. Fresh official and exact
+    // locally reopened stored catalog origins share this one comparator.
+    // No async executor thread hashes the tree or waits for the Layout lock.
+    fn observe_catalog(
+        &self,
+        executor: &tokio::runtime::Handle,
+        catalog: &VerifiedDesktopReleaseCatalog,
+    ) -> Result<InstalledCandidateObservation, InstalledSourceError> {
+        let native =
+            DesktopReleaseTarget::native().ok_or(InstalledSourceError::UnverifiedSource)?;
+        if catalog.target() != native || catalog.version() != svode_install::VERSION {
+            return Err(InstalledSourceError::UnverifiedPackage);
+        }
+        self.require_current()?;
+        executor.block_on(platform::verify_package(&self.root, catalog))?;
+        let compare = || {
+            compare_candidate_tree(catalog, &self.root.root, self.root.ownership)
+                .map_err(|_| InstalledSourceError::UnverifiedTree)
+        };
+        let tree = compare()?;
+        executor.block_on(platform::verify_package(&self.root, catalog))?;
+        if compare()? != tree {
+            return Err(InstalledSourceError::UnverifiedSource);
+        }
+        self.require_current()?;
+        Ok(InstalledCandidateObservation {
+            tree,
+            current: self.current.clone(),
+        })
+    }
 }
 
 fn current_source() -> Result<CurrentNativeSource, InstalledSourceError> {
     observe_current_native_source().map_err(|_| InstalledSourceError::UnverifiedSource)
 }
 
-async fn compare(
-    receipt: Arc<OfficialDesktopReleaseCatalogReceipt>,
-    root: NativeRoot,
-) -> Result<CandidateTreeObservation, InstalledSourceError> {
-    // Complete native artifacts are large; hash them off the async executor.
-    tokio::task::spawn_blocking(move || {
-        compare_candidate_tree(receipt.catalog(), &root.root, root.ownership)
-    })
-    .await
-    .map_err(|_| InstalledSourceError::UnverifiedTree)?
-    .map_err(|_| InstalledSourceError::UnverifiedTree)
+/// Both native installation resolution and account-local Layout use the
+/// actual effective account home, not HOME or a QA/config override. The
+/// current executable may run from the system Applications directory or the
+/// documented ordinary account-local Applications installation.
+fn effective_home() -> Result<PathBuf, InstalledSourceError> {
+    let error = InstalledSourceError::UnverifiedSource;
+    // SAFETY: geteuid takes no pointer arguments.
+    let uid = unsafe { libc::geteuid() };
+    let mut info = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 64 * 1024];
+    // SAFETY: writable info/result and bounded buffer for account lookup.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            info.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result != info.as_mut_ptr() {
+        return Err(error);
+    }
+    // SAFETY: getpwuid_r success with the exact returned record pointer.
+    let info = unsafe { info.assume_init() };
+    if info.pw_uid != uid || info.pw_dir.is_null() {
+        return Err(error);
+    }
+    let offset = (info.pw_dir as usize)
+        .checked_sub(buffer.as_ptr() as usize)
+        .ok_or(error)?;
+    let bytes = buffer.get(offset..).ok_or(error)?;
+    let end = bytes.iter().position(|byte| *byte == 0).ok_or(error)?;
+    let home = PathBuf::from(OsStr::from_bytes(&bytes[..end]));
+    if !home.is_absolute() || home == Path::new("/") {
+        return Err(error);
+    }
+    Ok(home)
 }
 
 fn check_binary_location(

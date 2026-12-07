@@ -36,6 +36,10 @@ use crate::{
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod legacy_permission_receipt;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use legacy_permission_receipt::{
+    LegacyCatalogOrigin, LegacyReceiptPreparation, LegacyReceiptProvider, LegacyReceiptScope,
+};
 
 pub(crate) const PENDING: &str = "pending-install.json";
 

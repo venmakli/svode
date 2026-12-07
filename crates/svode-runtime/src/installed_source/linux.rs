@@ -135,6 +135,39 @@ fn verify_owned_list<'a>(
     Ok(())
 }
 
+// No exact release catalog is needed to reject an unsupported declared
+// package before the first official acquisition. The full package-owned
+// set and complete tree are still checked after acquisition.
+pub(super) async fn verify_declared_package(
+    root: &NativeRoot,
+    version: &str,
+) -> Result<(), InstalledSourceError> {
+    if root.root != Path::new("/") || root.ownership != CandidateTreeOwnership::System {
+        return Err(InstalledSourceError::UnverifiedSource);
+    }
+    let record = authority_record()?;
+    read_installed_status(version).await?;
+    if authority_record()? != record {
+        return Err(InstalledSourceError::UnverifiedPackage);
+    }
+    Ok(())
+}
+
+async fn read_installed_status(version: &str) -> Result<Vec<u8>, InstalledSourceError> {
+    let status = query(
+        &[
+            DPKG_ROOT,
+            "--show",
+            r"--showformat=${Package}\t${Version}\t${Architecture}\t${Status}\n",
+            PACKAGE,
+        ],
+        1024,
+    )
+    .await?;
+    verify_status(&status, version)?;
+    Ok(status)
+}
+
 pub(super) async fn verify_package(
     root: &NativeRoot,
     catalog: &VerifiedDesktopReleaseCatalog,
@@ -156,18 +189,11 @@ async fn verify_installed_record<'a>(
     version: &str,
     expected: impl Iterator<Item = &'a str>,
 ) -> Result<(), InstalledSourceError> {
-    let status_args = [
-        DPKG_ROOT,
-        "--show",
-        r"--showformat=${Package}\t${Version}\t${Architecture}\t${Status}\n",
-        PACKAGE,
-    ];
     let record = authority_record()?;
-    let before = query(&status_args, 1024).await?;
-    verify_status(&before, version)?;
+    let before = read_installed_status(version).await?;
     let owned = query(&[DPKG_ROOT, "--listfiles", PACKAGE], MAX_PACKAGE_LIST_BYTES).await?;
     verify_owned_list(&owned, expected)?;
-    if query(&status_args, 1024).await? != before || authority_record()? != record {
+    if read_installed_status(version).await? != before || authority_record()? != record {
         return Err(InstalledSourceError::UnverifiedPackage);
     }
     Ok(())

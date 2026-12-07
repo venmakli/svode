@@ -148,6 +148,46 @@ pub(crate) fn verify(observed: &LegacyStablePermissionObservation) -> Result<(),
     compare(observed, &released_catalog()?)
 }
 
+/// The prior release's preserved-pin identity plus the exact projected
+/// old physical inventory. This intentionally cannot identify the former
+/// installed main binary, whose legacy link target has already changed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn source_fingerprint(
+    inventory: &crate::LegacyRetiredInventory,
+) -> Result<String, InstallError> {
+    use sha2::{Digest, Sha256};
+    inventory.validate()?;
+    let catalog = released_catalog()?;
+    // Independently retained official v0.0.11 package identities used
+    // for the compiled predecessor pins.
+    let archive = if cfg!(target_os = "macos") {
+        "7e66461010aa1c4a7fcd11e0e175dccffa38d6bd02e108973cccd416a4f45f69"
+    } else {
+        "f500ac059b087b31ded6c55d1af1b01be62446f35472f09653122fcb860dea66"
+    };
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    field(b"app.svode.legacy-preserved-source.v1");
+    field(b"0.0.11");
+    field(archive.as_bytes());
+    let launcher = catalog.launcher;
+    field(launcher.sha256.as_bytes());
+    field(&launcher.size.to_le_bytes());
+    field(&launcher.mode.to_le_bytes());
+    for pin in catalog.payload {
+        field(pin.path.as_bytes());
+        field(pin.sha256.as_bytes());
+        field(&pin.size.to_le_bytes());
+        field(&pin.mode.to_le_bytes());
+    }
+    field(inventory.topology_sha256.as_bytes());
+    field(inventory.rollback_sha256.as_bytes());
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn compare(
     observed: &LegacyStablePermissionObservation,
     catalog: &Catalog<'_>,
