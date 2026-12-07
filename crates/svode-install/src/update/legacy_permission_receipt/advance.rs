@@ -4,6 +4,8 @@
 use super::*;
 use crate::legacy_transition::StableRetirement;
 
+mod seal;
+
 #[derive(PartialEq, Eq)]
 struct StoredTopology {
     original: Option<LegacyStablePermissionObservation>,
@@ -16,6 +18,7 @@ pub(super) struct StoredSourceObservation {
     binding: LegacyTransitionBinding,
     inventory: LegacyRetiredInventory,
     topology: StoredTopology,
+    tree: CandidateTreeObservation,
     pending: ObservedEntry,
 }
 
@@ -69,40 +72,60 @@ impl Layout {
                 &mut verify,
             )?;
         }
-        self.observe_legacy_boot_boundary_locked(
+        let (boundary, transition) = self.observe_legacy_boot_boundary_locked(
             &locked.transaction,
             &locked.idle,
             transition,
+            true,
             |journal| {
-                let observed = self.require_stored_source(
+                let (observed, generation) = self.observe_stored_boot(
                     &locked,
                     desktop,
                     journal,
-                    journal,
                     provider,
+                    &mut observe_boot,
                     &verify_pins,
                 )?;
-                let generation = observe_boot()?;
-                // Keep the native boot sample between two fresh complete
-                // observations, not a previously returned preparation result.
-                if self.require_stored_source(
-                    &locked,
-                    desktop,
-                    journal,
-                    journal,
-                    provider,
-                    &verify_pins,
-                )? != observed
-                {
-                    return Err(boot_observation_changed());
-                }
                 Ok(LegacyBootObservation {
                     binding: observed.binding,
                     retired_inventory: observed.inventory,
                     generation,
                 })
             },
+        )?;
+        // No previously returned boot or source proof authorizes the seal.
+        // The final root snapshot is taken only after the atomic B0 write.
+        self.complete_or_verify_continuity(
+            &locked,
+            desktop,
+            &transition,
+            boundary,
+            provider,
+            &mut observe_boot,
+            &verify_pins,
         )
+    }
+
+    fn observe_stored_boot(
+        &self,
+        locked: &LockedReceipt,
+        desktop: &DesktopRuntime<'_>,
+        journal: &LegacyTransition,
+        provider: &mut impl LegacyReceiptProvider,
+        observe_boot: &mut impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
+        verify_pins: &impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
+    ) -> Result<(StoredSourceObservation, crate::LegacyBootGeneration), InstallError> {
+        let observed =
+            self.require_stored_source(locked, desktop, journal, journal, provider, verify_pins)?;
+        let generation = observe_boot()?;
+        generation.validate_local()?;
+        // Kernel sample is surrounded by fresh complete native observations.
+        if self.require_stored_source(locked, desktop, journal, journal, provider, verify_pins)?
+            != observed
+        {
+            return Err(boot_observation_changed());
+        }
+        Ok((observed, generation))
     }
 
     /// The journal must remain exactly the expected durable record, including
@@ -186,6 +209,7 @@ impl Layout {
             binding,
             inventory,
             topology: before,
+            tree,
             pending,
         })
     }
@@ -206,6 +230,7 @@ impl Layout {
             || topology.catalog_receipt != journal.catalog_receipt
             || topology.progress != journal.progress
             || topology.boot_baseline != journal.boot_baseline
+            || topology.continuity_seal != journal.continuity_seal
         {
             return Err(receipt_changed());
         }

@@ -20,8 +20,8 @@ use crate::layout::{self, Launchers, Layout, Runtime};
 use crate::legacy_transition::{
     LegacyBootBoundary, LegacyBootObservation, LegacyCandidate, LegacyCatalogReceipt,
     LegacyLayoutIdentity, LegacyPendingRecord, LegacyRetiredInventory, LegacyTransition,
-    LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory, boot_observation_changed,
-    receipt_changed,
+    LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory, UNSEALED_CONTINUITY,
+    boot_observation_changed, continuity_seal_changed, receipt_changed,
 };
 use crate::{
     BUNDLE_HAS_SSH_BRIDGE, DesktopRuntime, InstallError, LAUNCHER_BINARY, PendingUpdate,
@@ -1065,7 +1065,10 @@ impl Layout {
         if transition.layout != identity {
             return Err(legacy_layout_changed());
         }
-        self.observe_legacy_boot_boundary_locked(&transaction, &idle, transition, |_| observe())
+        self.observe_legacy_boot_boundary_locked(&transaction, &idle, transition, false, |_| {
+            observe()
+        })
+        .map(|(boundary, _)| boundary)
     }
 
     fn observe_legacy_boot_boundary_locked(
@@ -1073,8 +1076,18 @@ impl Layout {
         transaction: &File,
         idle: &File,
         mut transition: LegacyTransition,
+        reserve_continuity: bool,
         mut observe: impl FnMut(&LegacyTransition) -> Result<LegacyBootObservation, InstallError>,
-    ) -> Result<LegacyBootBoundary, InstallError> {
+    ) -> Result<(LegacyBootBoundary, LegacyTransition), InstallError> {
+        if (reserve_continuity
+            && (transition.catalog_receipt.is_none()
+                || (transition.boot_baseline.is_some() && transition.continuity_seal.is_none())))
+            || (!reserve_continuity && transition.continuity_seal.is_some())
+        {
+            // The explicit compatibility helper has no seal guard. It
+            // cannot interpret an actual reserved/sealed B0 as authority.
+            return Err(continuity_seal_changed());
+        }
         if let Some(baseline) = &transition.boot_baseline {
             baseline.validate_local()?;
         }
@@ -1103,13 +1116,17 @@ impl Layout {
         self.require_legacy_boot_snapshot(transaction, idle, &runtimes, &transition)?;
 
         if let Some(baseline) = &transition.boot_baseline {
-            return Ok(if *baseline == observed.generation {
+            let boundary = if *baseline == observed.generation {
                 LegacyBootBoundary::AwaitingRestart
             } else {
                 LegacyBootBoundary::ChangedGeneration
-            });
+            };
+            return Ok((boundary, transition));
         }
         transition.boot_baseline = Some(observed.generation.clone());
+        if reserve_continuity {
+            transition.continuity_seal = Some(UNSEALED_CONTINUITY.to_owned());
+        }
         transition.validate()?;
         self.write_legacy_transition(transaction, idle, transition.clone())?;
 
@@ -1121,7 +1138,7 @@ impl Layout {
             return Err(boot_observation_changed());
         }
         self.require_legacy_boot_snapshot(transaction, idle, &runtimes, &transition)?;
-        Ok(LegacyBootBoundary::AwaitingRestart)
+        Ok((LegacyBootBoundary::AwaitingRestart, transition))
     }
 
     /// Close only the specific ordinary legacy config mode after the
@@ -1155,6 +1172,11 @@ impl Layout {
             return Err(update_changed());
         };
         let transition = record.legacy_transition;
+        if transition.continuity_seal.is_some() {
+            // Actual B1 and config ownership need their own sealed native
+            // continuity guard. Keep the field-absent fixture API only.
+            return Err(continuity_seal_changed());
+        }
         if transition.layout != identity {
             return Err(legacy_layout_changed());
         }
@@ -1490,6 +1512,13 @@ impl Layout {
         let expected = transition.layout.clone();
         if self.legacy_layout_identity(transaction, idle)? != expected {
             return Err(legacy_layout_changed());
+        }
+        // Once the actual B0 owner reserved its fixed field, this root
+        // must never be changed by another atomic journal replacement.
+        // Only the narrower descriptor-bound seal completion may write it.
+        if matches!(self.read_pending_journal_at(idle)?, Some(PendingJournal::Legacy(record)) if record.legacy_transition.continuity_seal.is_some())
+        {
+            return Err(continuity_seal_changed());
         }
         // Anchor persistence to the exact leased directory, not a path
         // that a legacy process might have substituted during the write.

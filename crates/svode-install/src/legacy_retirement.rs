@@ -109,6 +109,8 @@ enum NamespacePermissions {
     Strict,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ReceiptStrict,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ReceiptContinuity,
     LegacyObservation {
         has_exact_pending: bool,
     },
@@ -119,7 +121,7 @@ impl NamespacePermissions {
         match self {
             Self::Strict => owned(metadata),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Self::ReceiptStrict => owned(metadata),
+            Self::ReceiptStrict | Self::ReceiptContinuity => owned(metadata),
             Self::LegacyObservation { .. } => crate::legacy_permissions::observable_mode(metadata),
         }
     }
@@ -685,6 +687,16 @@ pub(crate) struct ReceiptTopologyObservation {
     placements: Vec<PathBuf>,
     parents: Vec<(u64, u64, u32, u32, u32)>,
     candidate_physical: Option<String>,
+    // Separate final-boundary evidence; the retirement plan hash must keep
+    // excluding ctime so its authorized renames can still reconcile.
+    continuity_sha256: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ReceiptTopologyObservation {
+    pub(crate) fn continuity_sha256(&self) -> Option<&str> {
+        self.continuity_sha256.as_deref()
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -751,11 +763,90 @@ pub(crate) fn observe_receipted_topology(
             fingerprint_with_permissions(&path, false, NamespacePermissions::ReceiptStrict)
         })
         .transpose()?;
+    let continuity_sha256 = if retired_only {
+        Some(post_retirement_fingerprint(root, &names)?)
+    } else {
+        None
+    };
     Ok(ReceiptTopologyObservation {
         placements,
         parents,
         candidate_physical,
+        continuity_sha256,
     })
+}
+
+/// After all stable moves, only the exact guarded bin, retained rollback
+/// and unselected candidate trees may remain. Hash their full physical
+/// metadata/content including native ctime, and the root's own metadata
+/// and exact names. The pending file is deliberately not traversed here:
+/// its exact bytes and fixed physical identity are bound by the seal owner.
+/// Never scan the account home or unrelated shared package directories.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn post_retirement_fingerprint(root: &Path, names: &[&str]) -> Result<String, InstallError> {
+    let expected = [".legacy-retired", "bin", crate::update::PENDING, RUNTIMES];
+    if names.len() != expected.len() || expected.iter().any(|entry| !names.contains(entry)) {
+        return Err(changed());
+    }
+    let opened = open_directory(root)?;
+    crate::require_plain_unix_descriptor_permissions(root, &opened)?;
+    let before = metadata(root)?;
+    if !unchanged(
+        &before,
+        &opened.metadata().map_err(|e| InstallError::io(root, e))?,
+    ) {
+        return Err(changed());
+    }
+    let mut digest = Sha256::new();
+    field(&mut digest, b"app.svode.legacy.post-retirement-topology.v1");
+    field(&mut digest, root.as_os_str().as_encoded_bytes());
+    for bytes in [
+        before.dev().to_le_bytes(),
+        before.ino().to_le_bytes(),
+        before.nlink().to_le_bytes(),
+        before.size().to_le_bytes(),
+    ] {
+        field(&mut digest, &bytes);
+    }
+    for bytes in [
+        before.uid().to_le_bytes(),
+        before.gid().to_le_bytes(),
+        before.mode().to_le_bytes(),
+    ] {
+        field(&mut digest, &bytes);
+    }
+    for bytes in [
+        before.mtime().to_le_bytes(),
+        before.mtime_nsec().to_le_bytes(),
+        before.ctime().to_le_bytes(),
+        before.ctime_nsec().to_le_bytes(),
+    ] {
+        field(&mut digest, &bytes);
+    }
+    exact_children(root, names)?;
+    for name in names {
+        field(&mut digest, name.as_bytes());
+        if *name != crate::update::PENDING {
+            hash_tree(
+                &root.join(name),
+                Path::new(name),
+                &mut digest,
+                false,
+                NamespacePermissions::ReceiptContinuity,
+            )?;
+        }
+    }
+    exact_children(root, names)?;
+    require_directory(root, &opened)?;
+    crate::require_plain_unix_descriptor_permissions(root, &opened)?;
+    if !unchanged(
+        &before,
+        &opened.metadata().map_err(|e| InstallError::io(root, e))?,
+    ) || !unchanged(&before, &metadata(root)?)
+    {
+        return Err(changed());
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn inspect_runtime(
@@ -989,12 +1080,21 @@ fn hash_tree(
     field(hash, &before.mtime().to_le_bytes());
     field(hash, &before.mtime_nsec().to_le_bytes());
     field(hash, &before.nlink().to_le_bytes());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if permissions == NamespacePermissions::ReceiptContinuity {
+        field(hash, &before.size().to_le_bytes());
+        field(hash, &before.ctime().to_le_bytes());
+        field(hash, &before.ctime_nsec().to_le_bytes());
+    }
     if before.is_symlink() {
         if before.nlink() != 1 {
             return Err(changed());
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if permissions == NamespacePermissions::ReceiptStrict {
+        if matches!(
+            permissions,
+            NamespacePermissions::ReceiptStrict | NamespacePermissions::ReceiptContinuity
+        ) {
             crate::legacy_permissions::no_link_acl(path)?;
         }
         let target = fs::read_link(path).map_err(|e| InstallError::io(path, e))?;
@@ -1018,7 +1118,10 @@ fn hash_tree(
             return Err(changed());
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if permissions == NamespacePermissions::ReceiptStrict {
+        if matches!(
+            permissions,
+            NamespacePermissions::ReceiptStrict | NamespacePermissions::ReceiptContinuity
+        ) {
             crate::require_plain_unix_descriptor_permissions(path, &file)?;
         }
         if before.is_dir() {

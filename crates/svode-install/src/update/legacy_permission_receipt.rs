@@ -594,6 +594,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod continuity;
     use crate::candidate_tree::tests::{
         Fixture, receipt_desktop, receipt_fixture, receipt_intent, replace_fixture_catalog_bytes,
     };
@@ -603,8 +604,12 @@ mod tests {
     // Each fixture subprocess creates an ordinary umask0002 legacy tree;
     // never change process umask in a concurrently executing test harness.
     fn child(name: &str) -> bool {
+        child_at(module_path!(), name)
+    }
+
+    fn child_at(module: &str, name: &str) -> bool {
         const CHILD: &str = "SVODE_TEST_RECEIPT_BOOTSTRAP_CHILD";
-        let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+        let name = format!("{}::{name}", module.split_once("::").unwrap().1);
         if std::env::var(CHILD).as_deref() == Ok(&name) {
             // SAFETY: one isolated fixture subprocess.
             unsafe { libc::umask(0o002) };
@@ -1584,6 +1589,10 @@ mod tests {
         );
         assert!(saw_candidate.get() && saw_moved.get() && saw_stage.get());
         assert_retired_pending(&fixture, &original, &b0);
+        assert_ne!(
+            transition(&fixture).continuity_seal.as_deref().unwrap(),
+            UNSEALED_CONTINUITY
+        );
         let before = fs::read(fixture.journal()).unwrap();
         let pending_inode = fs::metadata(fixture.journal()).unwrap().ino();
         let calls = recovered.load(Ordering::SeqCst);
@@ -1694,6 +1703,10 @@ mod tests {
         );
         assert_eq!(transition(&fixture).candidate, staged.candidate);
         assert_retired_pending(&fixture, &original, &b0);
+        assert_ne!(
+            transition(&fixture).continuity_seal.as_deref().unwrap(),
+            UNSEALED_CONTINUITY
+        );
         assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
     }
 
@@ -1730,16 +1743,28 @@ mod tests {
         assert_eq!(result.unwrap_err().code, "FIXTURE_INTERRUPTED");
         assert_eq!(boots, 3);
         assert_retired_pending(&fixture, &original, &b0);
+        assert_eq!(
+            transition(&fixture).continuity_seal.as_deref(),
+            Some(UNSEALED_CONTINUITY)
+        );
         let before = fs::read(fixture.journal()).unwrap();
+        assert!(advance_fixture(&fixture, &mut provider, &boot_generation('b')).is_err());
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
         assert_eq!(
             advance_fixture(&fixture, &mut provider, &b0).unwrap(),
             LegacyBootBoundary::AwaitingRestart
         );
+        assert_ne!(
+            transition(&fixture).continuity_seal.as_deref().unwrap(),
+            UNSEALED_CONTINUITY
+        );
+        let sealed = fs::read(fixture.journal()).unwrap();
+        assert_ne!(sealed, before);
         assert_eq!(
             advance_fixture(&fixture, &mut provider, &boot_generation('b')).unwrap(),
             LegacyBootBoundary::ChangedGeneration
         );
-        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+        assert_eq!(fs::read(fixture.journal()).unwrap(), sealed);
         assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
     }
 
@@ -2016,6 +2041,10 @@ mod tests {
             LegacyBootBoundary::AwaitingRestart
         );
         assert_retired_pending(&fixture, &original, &b0);
+        assert_ne!(
+            transition(&fixture).continuity_seal.as_deref().unwrap(),
+            UNSEALED_CONTINUITY
+        );
         let bytes = fs::read(fixture.journal()).unwrap();
         assert_eq!(
             fixture

@@ -14,6 +14,11 @@ pub use catalog_receipt::StoredLegacyTransitionCatalog;
 #[cfg(unix)]
 pub(crate) use catalog_receipt::receipt_changed;
 
+/// Exact placeholder reserved by the actual receipt-bound B0 owner.
+#[cfg(unix)]
+pub(crate) const UNSEALED_CONTINUITY: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// Content and identity digests supplied by the trusted installation owner,
 /// not by a client request. Actual source selection and verified host/account
 /// observation belong to the native migration guard.
@@ -308,6 +313,14 @@ pub(crate) struct LegacyTransition {
         deserialize_with = "catalog_receipt::deserialize_present_receipt"
     )]
     pub catalog_receipt: Option<LegacyCatalogReceipt>,
+    // Missing preserves the older explicit prepared fixture format. Only
+    // the actual stored receipt owner reserves this field in the B0 write.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_seal"
+    )]
+    pub continuity_seal: Option<String>,
 }
 
 impl LegacyTransition {
@@ -328,6 +341,7 @@ impl LegacyTransition {
             launcher_replacement: None,
             boot_baseline: None,
             catalog_receipt: None,
+            continuity_seal: None,
         }
     }
 
@@ -372,6 +386,12 @@ impl LegacyTransition {
                 return Err(invalid());
             }
         }
+        if let Some(seal) = &self.continuity_seal {
+            validate_digest(seal)?;
+            if self.catalog_receipt.is_none() || self.boot_baseline.is_none() {
+                return Err(invalid());
+            }
+        }
         Ok(())
     }
 
@@ -401,6 +421,21 @@ impl LegacyTransition {
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyPendingRecord {
     pub legacy_transition: LegacyTransition,
+}
+
+fn deserialize_present_seal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    // Explicit null is malformed, not the compatibility missing field.
+    String::deserialize(deserializer).map(Some)
+}
+
+#[cfg(unix)]
+pub(crate) fn continuity_seal_changed() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_CONTINUITY_UNVERIFIED",
+        "The exact post-retirement continuity seal is missing, changed or unverified",
+    )
 }
 
 fn validate_digest(value: &str) -> Result<(), InstallError> {
