@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use tauri::{AppHandle, Manager};
 
-use super::dispatch::{self, EventDispatchPreflight};
+use super::dispatch;
 use super::host;
 use crate::AppError;
 use crate::git::access::{
@@ -34,6 +34,9 @@ use svode_core::routines::service::{
 use svode_core::routines::store_state::RoutineStoreState as RoutineStores;
 use svode_core::routines::{authority, service};
 use svode_core::space_config::{SpaceConfigError, Unreadable};
+use svode_runtime::routine_execution::dispatch_preflight::{
+    EventDispatchPreflight, event_dispatch_preflight, scheduled_dispatch_ready,
+};
 
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -353,8 +356,7 @@ impl SchedulerHost for AppSchedulerHost {
         owner: &ResolvedRoutineOwner,
         definition: &RoutineDefinition,
     ) -> bool {
-        dispatch::scheduled_dispatch_ready(&self.app.state::<AgentSetupHost>(), owner, definition)
-            .await
+        scheduled_dispatch_ready(&self.app.state::<AgentSetupHost>(), owner, definition).await
     }
 
     async fn event_preflight(
@@ -362,7 +364,7 @@ impl SchedulerHost for AppSchedulerHost {
         owner: &ResolvedRoutineOwner,
         event: &QueuedRoutineEvent,
     ) -> Option<EventDispatchPreflight> {
-        dispatch::event_dispatch_preflight(&self.app.state::<AgentSetupHost>(), owner, event).await
+        event_dispatch_preflight(&self.app.state::<AgentSetupHost>(), owner, event).await
     }
 
     async fn mutation_paths_ready(&self, paths: Vec<PathBuf>) -> bool {

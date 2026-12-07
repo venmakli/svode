@@ -1,13 +1,9 @@
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use svode_core::routines::model::RoutineDefinition;
 use svode_runtime::routine_execution::RoutineExecutionOperations;
 use svode_runtime::routines::host::{RoutineDefinitionHost, RoutineOwnerInput};
 use tauri::Manager;
 
-#[cfg(test)]
-use super::dispatch::{EventDispatchPreflight, event_dispatch_preflight};
 use super::{RoutineAcpLaunches, RoutineStoreState, dispatch};
 use crate::AppError;
 use crate::git::GitState;
@@ -19,10 +15,6 @@ use svode_core::routines::model::{
     ResolvedRoutineOwner, RoutineAutomaticConsent, RoutineLaunchLink, RoutineManualDispatchResult,
     RoutineOwnerInputKind,
 };
-#[cfg(test)]
-use svode_core::routines::operational::QueuedRoutineEvent;
-#[cfg(test)]
-use svode_core::routines::parser;
 use svode_core::routines::service;
 use svode_runtime::terminal::TerminalManager;
 
@@ -172,136 +164,5 @@ impl RoutineDefinitionHost for LocalRuntime<'_> {
     }
     fn emit_routine_invalidation(&self, owner: &ResolvedRoutineOwner) {
         super::emit_owner_invalidation(self.app, owner);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-    use std::fs;
-
-    use crate::space::config::write_space_config;
-    use crate::space::types::{SpaceConfig, SpaceRef};
-
-    fn space_config(name: &str, spaces: Option<Vec<SpaceRef>>) -> SpaceConfig {
-        SpaceConfig {
-            name: name.into(),
-            description: String::new(),
-            icon: "folder".into(),
-            spaces,
-            agent: None,
-            defaults: None,
-            git: None,
-            assets: None,
-            tree: None,
-            extensions: Default::default(),
-        }
-    }
-
-    use svode_core::routines::model::{CollectionEvent, RoutineAction, RoutineTrigger};
-
-    #[tokio::test]
-    async fn event_property_preflight_carries_the_exact_mutation_plan() {
-        let temp = tempfile::tempdir().unwrap();
-        let project = temp.path();
-        let collection = project.join("tasks");
-        fs::create_dir_all(&collection).unwrap();
-        write_space_config(project, &space_config("Project", None)).unwrap();
-        fs::write(
-            collection.join("schema.yaml"),
-            "columns:\n  - { name: reviewed, type: boolean }\nviews: []\n",
-        )
-        .unwrap();
-        fs::write(
-            collection.join("item.md"),
-            "---\ntitle: Item\nreviewed: false\n---\n",
-        )
-        .unwrap();
-        let owner = service::resolve_owner(
-            project,
-            project,
-            "root-id",
-            "tasks",
-            RoutineOwnerInputKind::CollectionDirectory,
-        )
-        .unwrap();
-        let definition = RoutineDefinition {
-            name: Some("Review item".into()),
-            description: None,
-            enabled: Some(true),
-            trigger: RoutineTrigger::Event {
-                event: CollectionEvent::FieldChanged,
-                match_: Some(svode_core::routines::model::EventMatch {
-                    field: "reviewed".into(),
-                    from: Some(serde_json::Value::Bool(false)),
-                    to: Some(serde_json::Value::Bool(true)),
-                }),
-            },
-            action: RoutineAction::UpdateProperties {
-                target: svode_core::routines::model::RoutineActionTarget::TriggerItem,
-                set: BTreeMap::from([("reviewed".into(), serde_json::Value::Bool(true))]),
-            },
-            body: String::new(),
-        };
-        fs::create_dir_all(owner.routines_dir()).unwrap();
-        fs::write(
-            owner.routines_dir().join("review-item.md"),
-            parser::serialize_definition(&definition, "01arz3ndektsv4rrffq69g5fav").unwrap(),
-        )
-        .unwrap();
-        let routine = parser::discover_owner(&owner).routines.remove(0);
-        let snapshot = svode_core::routines::observation::IndexedItemSnapshot {
-            repository_path: project.to_string_lossy().into_owned(),
-            collection_path: "tasks".into(),
-            item_path: "tasks/item.md".into(),
-            title: "Item".into(),
-            fields: BTreeMap::from([("reviewed".into(), serde_json::Value::Bool(false))]),
-            created: "2026-08-08T00:00:00Z".into(),
-            updated: "2026-08-08T00:00:00Z".into(),
-        };
-        let payload = svode_core::routines::observation::CollectionEventPayload {
-            repository_path: snapshot.repository_path.clone(),
-            collection_path: snapshot.collection_path.clone(),
-            item_path: snapshot.item_path.clone(),
-            event_type: CollectionEvent::FieldChanged.as_str().into(),
-            property_key: Some("reviewed".into()),
-            old_value: Some(serde_json::Value::Bool(false)),
-            new_value: Some(serde_json::Value::Bool(true)),
-            old_item: Some(snapshot.clone()),
-            new_item: Some(snapshot),
-            observed_at: "2026-08-08T00:00:01Z".into(),
-            source_kind: "watcher".into(),
-            origin: None,
-            routine_run_id: None,
-            lineage_depth: 0,
-            execution_run_id: None,
-        };
-        let event = QueuedRoutineEvent {
-            queue_key: "queue".into(),
-            event_key: "event".into(),
-            owner_path: "tasks".into(),
-            routine_id: routine.routine_id.expect("valid routine identity"),
-            definition_fingerprint: routine.execution_fingerprint,
-            payload_json: serde_json::to_string(&payload).unwrap(),
-        };
-
-        let Some(EventDispatchPreflight::UpdateProperties { mutation_paths }) =
-            event_dispatch_preflight(
-                &svode_agents::host::AgentSetupHost::new(
-                    &temp.path().join("data"),
-                    temp.path().join("config"),
-                ),
-                &owner,
-                &event,
-            )
-            .await
-        else {
-            panic!("expected update_properties preflight");
-        };
-        assert_eq!(
-            mutation_paths,
-            vec![collection.join("item.md").canonicalize().unwrap()]
-        );
     }
 }

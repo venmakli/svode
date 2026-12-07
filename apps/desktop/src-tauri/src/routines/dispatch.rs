@@ -15,15 +15,9 @@ use crate::index::IndexState;
 use crate::index::update::IndexUpdateState;
 use crate::navigation;
 use crate::project_runtime::ProjectRuntimeState;
-use svode_agents::adapters::ChatOffer;
+use svode_agents::LaunchValues;
 use svode_agents::host::AgentSetupHost;
 use svode_agents::registry::{AdapterRuntimeRegistry, ManualRoutineLaunchInput};
-use svode_agents::{AcpLaunch, AgentRuntimeError, LaunchValues, SettingRefusal, SettingValue};
-use svode_core::agent_actors::executor::{
-    ExecutorResolution, ExecutorSource, ResolvedExecutor, resolve_executor,
-};
-use svode_core::agent_actors::{AgentSettingValue, inherited_root};
-use svode_core::agent_adapters::AgentId;
 use svode_core::collections::engine::ItemFieldBatchIntent;
 use svode_core::page::fields::PageFieldUpdate;
 use svode_core::page::nonce::WriteNonceRegistry;
@@ -32,9 +26,8 @@ use svode_core::routines::dispatch::{
     RoutineDispatchRequest, RoutineDispatchSelection, select_dispatch_candidate,
 };
 use svode_core::routines::model::{
-    CollectionEvent, ResolvedRoutineOwner, RoutineAction, RoutineDefinition,
-    RoutineDispatchBlockedCode, RoutineDispatchResult, RoutineLaunchRefusal,
-    RoutineLaunchRefusalReason, RoutineOwnerKind, RoutineRunLaunch,
+    CollectionEvent, ResolvedRoutineOwner, RoutineAction, RoutineDispatchBlockedCode,
+    RoutineDispatchResult, RoutineOwnerKind, RoutineRunLaunch,
 };
 use svode_core::routines::operational::{
     self, NewRoutineRun, QueuedRoutineEvent, latest_run_record,
@@ -42,6 +35,9 @@ use svode_core::routines::operational::{
 use svode_core::routines::service;
 use svode_runtime::agent_sessions::{begin_session_origin, catalog_session_id};
 use svode_runtime::navigation::{NavigationItem, NavigationKey, NavigationRoutine};
+use svode_runtime::routine_execution::dispatch_preflight::{
+    Readiness, ReadyExecutor, executor_readiness, launch_refusal, setting_values,
+};
 use svode_runtime::terminal::TerminalManager;
 
 #[derive(Debug, Clone)]
@@ -115,57 +111,6 @@ pub(crate) async fn dispatch_event(
     .await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EventDispatchPreflight {
-    RunAgent,
-    UpdateProperties { mutation_paths: Vec<PathBuf> },
-}
-
-pub(crate) async fn event_dispatch_preflight(
-    setup: &AgentSetupHost,
-    owner: &ResolvedRoutineOwner,
-    event: &QueuedRoutineEvent,
-) -> Option<EventDispatchPreflight> {
-    let Ok(snapshot) = service::discover_owner(owner).await else {
-        return None;
-    };
-    let RoutineDispatchSelection::Ready(candidate) = select_dispatch_candidate(
-        &snapshot,
-        &RoutineDispatchRequest::Event {
-            routine_id: &event.routine_id,
-            definition_fingerprint: &event.definition_fingerprint,
-        },
-    ) else {
-        return None;
-    };
-    let definition = &candidate.definition;
-    match &definition.action {
-        RoutineAction::RunAgent { .. } => scheduled_dispatch_ready(setup, owner, definition)
-            .await
-            .then_some(EventDispatchPreflight::RunAgent),
-        RoutineAction::UpdateProperties { set, .. } => {
-            let Ok(payload) = serde_json::from_str::<
-                svode_core::routines::observation::CollectionEventPayload,
-            >(&event.payload_json) else {
-                return None;
-            };
-            if payload.event_type == CollectionEvent::ItemDeleted.as_str()
-                || payload.new_item.is_none()
-            {
-                return None;
-            }
-            svode_core::collections::engine::item_property_batch_mutation_paths_with_project(
-                &owner.space_path.to_string_lossy(),
-                Some(&owner.project_path.to_string_lossy()),
-                &payload.item_path,
-                set,
-            )
-            .ok()
-            .map(|mutation_paths| EventDispatchPreflight::UpdateProperties { mutation_paths })
-        }
-    }
-}
-
 pub(crate) async fn dispatch_scheduled(
     app: &AppHandle,
     owner: ResolvedRoutineOwner,
@@ -188,116 +133,6 @@ pub(crate) async fn dispatch_scheduled(
         &terminal_manager,
     )
     .await
-}
-
-/// Whether this device may claim an automatic launch of the Routine (Stage
-/// 11 `03`, «Готовность до claim»): its Actor resolves, the agent is known,
-/// enabled and ready here, and the participant's agent has a default agent.
-/// A device that is not ready leaves the slot or event to another device;
-/// values are checked only by the agent when the launch creates its session.
-pub(crate) async fn scheduled_dispatch_ready(
-    setup: &AgentSetupHost,
-    owner: &ResolvedRoutineOwner,
-    definition: &RoutineDefinition,
-) -> bool {
-    let RoutineAction::RunAgent { executor } = &definition.action else {
-        return false;
-    };
-    matches!(
-        executor_readiness(setup, owner, Some(executor), BTreeMap::new()).await,
-        Readiness::Ready(_)
-    )
-}
-
-/// An executor ready to launch on this device: the agent and values the
-/// resolver chose, with the agent's ACP launch plan.
-struct ReadyExecutor {
-    executor: ResolvedExecutor,
-    launch: AcpLaunch,
-}
-
-enum Readiness {
-    Ready(Box<ReadyExecutor>),
-    Blocked {
-        code: RoutineDispatchBlockedCode,
-        message: String,
-        refusal: Option<RoutineLaunchRefusal>,
-    },
-}
-
-/// Resolves the Routine's executor with the device's default agent for the
-/// participant's agent and checks the agent is ready by the rule of a new
-/// session, its launch plan carrying `env`. Starts no agent process.
-async fn executor_readiness(
-    setup: &AgentSetupHost,
-    owner: &ResolvedRoutineOwner,
-    executor: Option<&str>,
-    env: BTreeMap<String, String>,
-) -> Readiness {
-    let default_agent = setup.default_agent().unwrap_or_else(|error| {
-        tracing::warn!("the default agent of this device is unreadable: {error}");
-        None
-    });
-    let resolution = resolve_executor(
-        &owner.space_path,
-        inherited_root(&owner.project_path, &owner.space_path),
-        executor,
-        default_agent.as_ref(),
-    );
-    let executor = match resolution {
-        ExecutorResolution::Resolved(executor) => executor,
-        unresolved => {
-            let refusal = RoutineLaunchRefusal::from_resolution(&unresolved);
-            let (code, message) = match &unresolved {
-                ExecutorResolution::MissingExecutor => (
-                    RoutineDispatchBlockedCode::MissingExecutor,
-                    "routine has no Agent Actor executor".to_string(),
-                ),
-                ExecutorResolution::MissingActor { .. } => (
-                    RoutineDispatchBlockedCode::MissingActorId,
-                    "routine Agent Actor no longer exists".to_string(),
-                ),
-                ExecutorResolution::AmbiguousActor { .. } => (
-                    RoutineDispatchBlockedCode::AmbiguousActorId,
-                    "routine Agent Actor reference is ambiguous between owner catalogs".to_string(),
-                ),
-                _ => (
-                    RoutineDispatchBlockedCode::UnavailableExecutor,
-                    refusal
-                        .as_ref()
-                        .map(RoutineLaunchRefusal::message)
-                        .unwrap_or_default(),
-                ),
-            };
-            return Readiness::Blocked {
-                code,
-                message,
-                refusal,
-            };
-        }
-    };
-    let (plan, offer) = setup
-        .launch_offer(&executor.agent, &owner.space_path, env)
-        .await;
-    let not_ready = match (offer, plan) {
-        (Some(ChatOffer::Available), Ok(launch)) => {
-            return Readiness::Ready(Box::new(ReadyExecutor { executor, launch }));
-        }
-        (Some(ChatOffer::SignInRequired), _) => "the agent is not signed in".to_string(),
-        (Some(ChatOffer::Unavailable { reason }), _) | (_, Err(reason)) => reason.to_string(),
-        (None, Ok(_)) => "the agent is not offered on this device yet".to_string(),
-    };
-    let refusal = RoutineLaunchRefusal::new(
-        RoutineLaunchRefusalReason::AgentNotReady,
-        Some(executor.source),
-        Some(executor.agent.as_str().into()),
-    )
-    .with_detail(&not_ready);
-    Readiness::Blocked {
-        code: RoutineDispatchBlockedCode::UnavailableExecutor,
-        message: refusal.message(),
-        refusal: Some(refusal),
-    }
 }
 
 /// One dispatch of a Routine as a turn of its repository (Stage 11 1.E
@@ -687,51 +522,6 @@ async fn dispatch_in_turn(
     })
 }
 
-fn setting_values(values: &[AgentSettingValue]) -> Vec<SettingValue> {
-    values
-        .iter()
-        .map(|value| SettingValue {
-            setting: value.setting.clone(),
-            value: value.value.clone(),
-        })
-        .collect()
-}
-
-/// The reason of a launch the agent or its connection refused before the
-/// first prompt, fixed where the refused value was chosen.
-fn launch_refusal(
-    error: &AgentRuntimeError,
-    source: ExecutorSource,
-    agent: &AgentId,
-) -> RoutineLaunchRefusal {
-    use RoutineLaunchRefusalReason as Reason;
-    let refusal =
-        |reason| RoutineLaunchRefusal::new(reason, Some(source), Some(agent.as_str().into()));
-    match error {
-        AgentRuntimeError::SettingRefused {
-            setting,
-            value,
-            reason,
-        } => {
-            let refused = match reason {
-                SettingRefusal::NotDeclared => refusal(Reason::SettingNotDeclared),
-                SettingRefusal::ModeFromCatalog => refusal(Reason::SettingIsMode),
-                SettingRefusal::Agent { message } => {
-                    refusal(Reason::SettingRefused).with_detail(message)
-                }
-                SettingRefusal::BeforeFirstPrompt => {
-                    refusal(Reason::SettingRefused).with_detail(&reason.to_string())
-                }
-            };
-            refused.with_value(setting, value)
-        }
-        AgentRuntimeError::AuthRequired { message } => {
-            refusal(Reason::AgentNotReady).with_detail(message)
-        }
-        other => refusal(Reason::ConnectionFailed).with_detail(&other.to_string()),
-    }
-}
-
 /// One run of a Routine whose launch is decided.
 struct RunContext<'a> {
     app: &'a AppHandle,
@@ -885,155 +675,11 @@ fn new_runtime_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use svode_core::agent_actors::{ActorBinding, AgentActor};
-    use svode_core::default_agent::DefaultAgent;
-    use svode_core::routines::model::{RoutineLaunchRecovery, RoutineOwnerInputKind};
-    use svode_runtime::actors::agent_catalog::{
-        CatalogMutation, CompoundCatalogMutation, mutate_catalog_compound,
-    };
+    use svode_core::routines::model::RoutineOwnerInputKind;
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
-    }
-
-    const ACTOR: &str = "01arz3ndektsv4rrffq69g5fav";
-
-    /// A Project whose catalog has one Actor bound to the participant's
-    /// agent, with a device setup of its own.
-    fn participant_project() -> (tempfile::TempDir, ResolvedRoutineOwner, AgentSetupHost) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("project");
-        write(&root.join(".svode/config.json"), r#"{"name":"Project"}"#);
-        let root = root.canonicalize().unwrap();
-        mutate_catalog_compound(
-            &root,
-            None,
-            CompoundCatalogMutation {
-                mutation: CatalogMutation::Create(AgentActor {
-                    id: ACTOR.into(),
-                    name: "My tasks".into(),
-                    description: None,
-                    binding: ActorBinding::Participant,
-                }),
-                mode: None,
-            },
-        )
-        .unwrap();
-        let owner = service::resolve_owner(
-            &root,
-            &root,
-            "root",
-            ".",
-            RoutineOwnerInputKind::RegisteredSpace,
-        )
-        .unwrap();
-        let setup = AgentSetupHost::new(&temp.path().join("data"), temp.path().join("config"));
-        (temp, owner, setup)
-    }
-
-    fn blocked(readiness: Readiness) -> (RoutineDispatchBlockedCode, RoutineLaunchRefusal) {
-        match readiness {
-            Readiness::Blocked {
-                code,
-                refusal: Some(refusal),
-                ..
-            } => (code, refusal),
-            Readiness::Blocked { refusal: None, .. } => panic!("blocked without a refusal"),
-            Readiness::Ready(_) => panic!("the executor is ready"),
-        }
-    }
-
-    /// The participant's agent claims no automatic launch and refuses a
-    /// manual one without a default agent, and with one that cannot start
-    /// on this device; no other agent is tried (Stage 11 `03`).
-    #[tokio::test]
-    async fn the_participants_agent_without_a_ready_default_agent_is_not_ready() {
-        let (_temp, owner, setup) = participant_project();
-        let executor = format!("agent:{ACTOR}");
-        let definition = RoutineDefinition {
-            name: None,
-            description: None,
-            enabled: None,
-            trigger: svode_core::routines::model::RoutineTrigger::Manual,
-            action: RoutineAction::RunAgent {
-                executor: executor.clone(),
-            },
-            body: "Review".into(),
-        };
-
-        assert!(!scheduled_dispatch_ready(&setup, &owner, &definition).await);
-        let (code, refusal) =
-            blocked(executor_readiness(&setup, &owner, Some(&executor), BTreeMap::new()).await);
-        assert_eq!(code, RoutineDispatchBlockedCode::UnavailableExecutor);
-        assert_eq!(
-            refusal.reason,
-            RoutineLaunchRefusalReason::DefaultAgentNotSet
-        );
-        assert_eq!(refusal.recovery, RoutineLaunchRecovery::AgentSettings);
-
-        setup
-            .set_default_agent(Some(&DefaultAgent {
-                agent: AgentId::parse("custom-removed").unwrap(),
-                settings: Vec::new(),
-            }))
-            .unwrap();
-        assert!(!scheduled_dispatch_ready(&setup, &owner, &definition).await);
-        let (_, refusal) =
-            blocked(executor_readiness(&setup, &owner, Some(&executor), BTreeMap::new()).await);
-        assert_eq!(refusal.reason, RoutineLaunchRefusalReason::AgentNotReady);
-        assert_eq!(refusal.agent.as_deref(), Some("custom-removed"));
-        assert_eq!(refusal.recovery, RoutineLaunchRecovery::AgentSettings);
-    }
-
-    #[test]
-    fn a_refused_launch_names_the_value_and_where_it_is_fixed() {
-        let codex = AgentId::parse("codex").unwrap();
-        let refused = |reason| AgentRuntimeError::SettingRefused {
-            setting: "model".into(),
-            value: "gpt-5.6".into(),
-            reason,
-        };
-        let stale = launch_refusal(
-            &refused(SettingRefusal::NotDeclared),
-            ExecutorSource::Binding,
-            &codex,
-        );
-        assert_eq!(stale.reason, RoutineLaunchRefusalReason::SettingNotDeclared);
-        assert_eq!(stale.recovery, RoutineLaunchRecovery::ActorEditor);
-        assert_eq!(
-            (stale.setting.as_deref(), stale.value.as_deref()),
-            (Some("model"), Some("gpt-5.6"))
-        );
-        // The same value of the default agent is fixed in the agent settings.
-        assert_eq!(
-            launch_refusal(
-                &refused(SettingRefusal::NotDeclared),
-                ExecutorSource::DefaultAgent,
-                &codex,
-            )
-            .recovery,
-            RoutineLaunchRecovery::AgentSettings
-        );
-        assert_eq!(
-            launch_refusal(
-                &refused(SettingRefusal::ModeFromCatalog),
-                ExecutorSource::Binding,
-                &codex,
-            )
-            .reason,
-            RoutineLaunchRefusalReason::SettingIsMode
-        );
-        let failed = launch_refusal(
-            &AgentRuntimeError::Spawn {
-                message: "not found".into(),
-            },
-            ExecutorSource::Binding,
-            &codex,
-        );
-        assert_eq!(failed.reason, RoutineLaunchRefusalReason::ConnectionFailed);
-        assert_eq!(failed.recovery, RoutineLaunchRecovery::AgentSettings);
-        assert_eq!(failed.setting, None);
     }
 
     /// A launch keeps its session in the navigation state of the Project
