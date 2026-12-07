@@ -6,13 +6,16 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use svode_agents::identity::SessionKey;
+use svode_core::routines::boot_witness::RoutineBootScope;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::channel::{RequestAddress, ResolvedAddress};
 use crate::error::AppError;
 use crate::identity::ProjectAddress;
+use crate::local::ProjectLease;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
+use crate::routine_execution::boot_witness::VerifiedRoutineScopeRelease;
 use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
 
 pub mod local_automation;
@@ -139,13 +142,44 @@ struct State {
     local_automation_clients: usize,
     work_revision: u64,
     next_work_id: u64,
-    work: BTreeMap<u64, Work>,
+    work: BTreeMap<u64, WorkEntry>,
     work_projects: HashMap<u64, ProjectAddress>,
     observations: BTreeMap<u64, (ProjectAddress, Work)>,
     maintenance: BTreeMap<u64, (ProjectAddress, Work)>,
-    retiring: HashSet<ProjectAddress>,
+    retiring: HashMap<ProjectAddress, PathBuf>,
     retired: HashSet<ProjectAddress>,
     stopping: bool,
+}
+
+struct WorkEntry {
+    work: Work,
+    protection: Option<RetainedRoutineWork>,
+}
+
+impl WorkEntry {
+    fn ordinary(work: Work) -> Self {
+        Self {
+            work,
+            protection: None,
+        }
+    }
+}
+
+/// The existing work entry retains the original claim and exact prepared
+/// scope. Neither this entry nor its token can own a WorkLease back-reference.
+struct RetainedRoutineWork {
+    generation: Arc<()>,
+    claim: ProjectLease,
+    project_root: PathBuf,
+    scope: RoutineBootScope,
+    scope_id: Uuid,
+    actionable: bool,
+}
+
+impl RetainedRoutineWork {
+    fn protects_retirement(&self, path: &Path) -> bool {
+        self.project_root.starts_with(path) || self.claim.validate(path).is_ok()
+    }
 }
 
 impl State {
@@ -154,7 +188,7 @@ impl State {
             return Err(RuntimeError::RuntimeUnavailable);
         }
         if project.is_some_and(|address| {
-            self.retiring.contains(address) || self.retired.contains(address)
+            self.retiring.contains_key(address) || self.retired.contains(address)
         }) {
             return Err(RuntimeError::AddressDenied);
         }
@@ -166,11 +200,15 @@ impl State {
         !self.work.is_empty() || !self.observations.is_empty()
     }
 
-    // Only the existing interruptible agent-turn record is a candidate:
-    // readback, maintenance and operations are not managed agent work.
+    // Only a current accepted agent-turn record is a candidate: readback,
+    // maintenance, operations and terminal-only protection are not.
     fn agent_work(&self, id: u64) -> Option<(&ProjectAddress, &Work)> {
         let project = self.work_projects.get(&id)?;
-        let work = self.work.get(&id)?;
+        let entry = self.work.get(&id)?;
+        if entry.protection.as_ref().is_some_and(|p| !p.actionable) {
+            return None;
+        }
+        let work = &entry.work;
         let Work::AgentTurn {
             agent,
             session,
@@ -180,7 +218,7 @@ impl State {
             return None;
         };
         if self.stopping
-            || self.retiring.contains(project)
+            || self.retiring.contains_key(project)
             || self.retired.contains(project)
             || agent.trim().is_empty()
             || !cwd.is_absolute()
@@ -239,7 +277,7 @@ impl Lifecycle {
         if let Some(project) = project {
             state.work_projects.insert(id, project);
         }
-        state.work.insert(id, work);
+        state.work.insert(id, WorkEntry::ordinary(work));
         Ok(WorkLease {
             owner: self.clone(),
             id,
@@ -272,6 +310,63 @@ impl Lifecycle {
         self.0.state.lock().ok().is_some_and(|state| {
             state.agent_work(witness.id) == Some((&witness.project, &witness.work))
         })
+    }
+
+    /// Retain precisely the actual accepted work before releasing any
+    /// prepared process effect. The caller has already verified the host,
+    /// physical source, original claim and exact admitted row/scope intent.
+    pub(crate) fn protect_routine_work(
+        &self,
+        work: &WorkLease,
+        expected_project: &ProjectAddress,
+        expected_work: &Work,
+        claim: &ProjectLease,
+        project_root: &Path,
+        scope: &RoutineBootScope,
+        scope_id: Uuid,
+    ) -> Option<RoutineWorkProtection> {
+        if !Arc::ptr_eq(&self.0, &work.owner.0)
+            || self.0.instance_id != scope.runtime.instance_id
+            || expected_project.machine_id != scope.runtime.machine_id
+            || expected_project.project_id != scope.project_id
+            || scope_id.is_nil()
+            || claim.validate(project_root).is_err()
+        {
+            return None;
+        }
+        let mut state = self.0.state.lock().ok()?;
+        if state.agent_work(work.id) != Some((expected_project, expected_work)) {
+            return None;
+        }
+        if state
+            .retiring
+            .values()
+            .any(|retiring| project_root.starts_with(retiring) || claim.validate(retiring).is_ok())
+        {
+            return None;
+        }
+        let entry = state.work.get_mut(&work.id)?;
+        if entry.protection.is_some() {
+            return None;
+        }
+        let generation = Arc::new(());
+        let token = RoutineWorkProtection {
+            owner: Arc::downgrade(&self.0),
+            work_id: work.id,
+            generation: Arc::downgrade(&generation),
+        };
+        entry.protection = Some(RetainedRoutineWork {
+            generation,
+            claim: claim.clone(),
+            project_root: project_root.to_path_buf(),
+            scope: scope.clone(),
+            scope_id,
+            actionable: true,
+        });
+        // Confirmation must not survive a change in interruptibility,
+        // even though the visible Work inventory did not change.
+        state.work_revision += 1;
+        Some(token)
     }
 
     /// Readback and connection-scoped subscriptions stay under the project
@@ -325,7 +420,7 @@ impl Lifecycle {
     pub(crate) fn check_project(&self, address: &RequestAddress) -> Result<(), RuntimeError> {
         let state = self.0.state.lock().unwrap();
         if let RequestAddress::Project { project } | RequestAddress::Space { project, .. } = address
-            && (state.retiring.contains(project) || state.retired.contains(project))
+            && (state.retiring.contains_key(project) || state.retired.contains(project))
         {
             return Err(RuntimeError::AddressDenied);
         }
@@ -339,25 +434,30 @@ impl Lifecycle {
         project: ProjectAddress,
         path: &Path,
     ) -> Result<ProjectRetirement, AppError> {
+        let physical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut state = self.0.state.lock().unwrap();
-        if state.stopping || state.retiring.contains(&project) || state.retired.contains(&project) {
+        if state.stopping
+            || state.retiring.contains_key(&project)
+            || state.retired.contains(&project)
+        {
             return Err(AppError::PathNotAccessible(project.project_id));
         }
         let mut work: Vec<_> = state
             .work
             .iter()
-            .filter(|(id, work)| {
-                state
+            .filter(|(id, entry)| {
+                entry.protection.as_ref().is_some_and(|protection| protection.protects_retirement(&physical_path))
+                    || state
                     .work_projects
                     .get(id)
                     .map(|owner| owner == &project)
                     .unwrap_or_else(
-                        || matches!(work, Work::AgentTurn { cwd, .. } if cwd.starts_with(path)),
+                        || matches!(&entry.work, Work::AgentTurn { cwd, .. } if cwd.starts_with(path)),
                     )
             })
-            .map(|(id, work)| ActiveWork {
+            .map(|(id, entry)| ActiveWork {
                 id: *id,
-                work: work.clone(),
+                work: entry.work.clone(),
             })
             .collect();
         work.extend(
@@ -375,18 +475,18 @@ impl Lifecycle {
         if !work.is_empty() {
             return Err(AppError::ProjectLiveWork { work });
         }
-        state.retiring.insert(project.clone());
+        state.retiring.insert(project.clone(), physical_path);
         state.work_revision += 1;
         state.next_work_id += 1;
         let id = state.next_work_id;
         state.work.insert(
             id,
-            Work::Operation {
+            WorkEntry::ordinary(Work::Operation {
                 operation: "delete_project".into(),
                 address: RequestAddress::Project {
                     project: project.clone(),
                 },
-            },
+            }),
         );
         state.work_projects.insert(id, project.clone());
         Ok(ProjectRetirement {
@@ -409,9 +509,9 @@ impl Lifecycle {
             work: state
                 .work
                 .iter()
-                .map(|(id, work)| ActiveWork {
+                .map(|(id, entry)| ActiveWork {
                     id: *id,
-                    work: work.clone(),
+                    work: entry.work.clone(),
                 })
                 .collect(),
             confirmation: self.confirmation(state),
@@ -443,8 +543,7 @@ impl Lifecycle {
     /// exact work inventory as a deliberate stop.
     pub fn stop_for_update(&self, confirmation: Option<&str>) -> bool {
         self.request_stop(confirmation.map(str::to_owned))
-            .1
-            .is_some()
+            .is_ok_and(|(_, receipt)| receipt.is_some())
     }
 
     pub async fn until_shutdown(&self) {
@@ -463,31 +562,40 @@ impl Lifecycle {
             .await;
     }
 
-    fn request_stop(&self, confirmation: Option<String>) -> (StopOutcome, Option<StopReceipt>) {
+    fn request_stop(
+        &self,
+        confirmation: Option<String>,
+    ) -> Result<(StopOutcome, Option<StopReceipt>), RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.stopping {
-            return (StopOutcome::Stopping, None);
+            return Ok((StopOutcome::Stopping, None));
         }
         let refused = match confirmation {
             Some(token) => token != self.confirmation(&state),
             None => !state.work.is_empty(),
         };
         if refused {
-            return (
+            return Ok((
                 StopOutcome::NeedsConfirmation {
                     status: self.snapshot(&state),
                 },
                 None,
-            );
+            ));
+        }
+        if state.work.values().any(|entry| entry.protection.is_some()) {
+            return Err(RuntimeError::operation(
+                "routine_execution_fenced",
+                self.snapshot(&state),
+            ));
         }
 
         state.stopping = true;
-        (
+        Ok((
             StopOutcome::Stopping,
             Some(StopReceipt {
                 owner: self.clone(),
             }),
-        )
+        ))
     }
 
     pub(crate) fn bind_channel(&self) -> ChannelCapability {
@@ -520,7 +628,7 @@ impl Lifecycle {
                     }
                     let StopParameters { confirmation } =
                         decode_parameters(serde_json::Value::Object(params))?;
-                    let (reply, stop) = lifecycle.request_stop(confirmation);
+                    let (reply, stop) = lifecycle.request_stop(confirmation)?;
                     Ok(ChannelReply {
                         encoded: encode_result(reply, true).await?,
                         stop,
@@ -582,6 +690,97 @@ pub(crate) struct AgentWorkWitness {
     pub(crate) work: Work,
 }
 
+/// Non-owning handle to one retained Work generation. Neither dropping the
+/// consumer nor losing this settlement handle authorizes release by id.
+#[derive(Clone)]
+pub(crate) struct RoutineWorkProtection {
+    owner: Weak<Inner>,
+    work_id: u64,
+    generation: Weak<()>,
+}
+
+impl RoutineWorkProtection {
+    fn entry<'a>(&self, state: &'a State) -> Option<&'a RetainedRoutineWork> {
+        let protection = state.work.get(&self.work_id)?.protection.as_ref()?;
+        self.generation
+            .ptr_eq(&Arc::downgrade(&protection.generation))
+            .then_some(protection)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        claim: &ProjectLease,
+        scope: &RoutineBootScope,
+        scope_id: Uuid,
+    ) -> bool {
+        self.owner.upgrade().is_some_and(|owner| {
+            let Ok(state) = owner.state.lock() else {
+                return false;
+            };
+            !state.stopping
+                && self.entry(&state).is_some_and(|entry| {
+                    entry.scope == *scope
+                        && entry.scope_id == scope_id
+                        && entry.claim.matches_generation(&claim.observe_generation())
+                })
+        })
+    }
+
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.owner.ptr_eq(&other.owner)
+            && self.work_id == other.work_id
+            && self.generation.ptr_eq(&other.generation)
+    }
+
+    /// A retained terminal fence is no longer an actionable agent turn.
+    pub(crate) fn deactivate_producer(&self) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let mut state = owner.state.lock().unwrap();
+        if self.entry(&state).is_some() {
+            state
+                .work
+                .get_mut(&self.work_id)
+                .unwrap()
+                .protection
+                .as_mut()
+                .unwrap()
+                .actionable = false;
+        }
+    }
+
+    /// Only a readback of the exact positive release transaction, tied to
+    /// this opaque generation, can remove the retained Work and claim.
+    pub(crate) fn release_verified(&self, proof: &VerifiedRoutineScopeRelease<'_>) -> bool {
+        if !self.same_generation(proof.protection()) {
+            return false;
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let removed = {
+            let mut state = owner.state.lock().unwrap();
+            if self.entry(&state).is_none_or(|entry| {
+                entry.scope != *proof.scope() || entry.scope_id != proof.scope_id()
+            }) {
+                return false;
+            }
+            state.work_projects.remove(&self.work_id);
+            state.work_revision += 1;
+            state.work.remove(&self.work_id)
+        };
+        // The physical claim drops outside the lifecycle lock.
+        removed.is_some()
+    }
+}
+
+impl Drop for RoutineWorkProtection {
+    fn drop(&mut self) {
+        self.deactivate_producer();
+    }
+}
+
 /// Keeps admitted work under the lifecycle fence for its lifetime.
 pub struct WorkLease {
     owner: Lifecycle,
@@ -600,9 +799,18 @@ impl Drop for WorkLease {
             }
             return;
         }
-        state.work.remove(&self.id);
-        state.work_projects.remove(&self.id);
-        state.work_revision += 1;
+        if let Some(protection) = state
+            .work
+            .get_mut(&self.id)
+            .and_then(|entry| entry.protection.as_mut())
+        {
+            protection.actionable = false;
+            return;
+        }
+        if state.work.remove(&self.id).is_some() {
+            state.work_projects.remove(&self.id);
+            state.work_revision += 1;
+        }
     }
 }
 
@@ -646,18 +854,20 @@ mod tests {
     async fn confirmation_covers_exactly_the_work_list_and_closes_admission_before_reply() {
         let owner = lifecycle();
         let one = owner.admit(work()).unwrap();
-        let (StopOutcome::NeedsConfirmation { status }, None) = owner.request_stop(None) else {
+        let (StopOutcome::NeedsConfirmation { status }, None) = owner.request_stop(None).unwrap()
+        else {
             panic!("stop must show the live work");
         };
         assert_eq!(status.work.len(), 1);
         let two = owner.admit(work()).unwrap();
         assert!(!owner.stop_if_idle());
         assert!(matches!(
-            owner.request_stop(Some(status.confirmation)),
+            owner.request_stop(Some(status.confirmation)).unwrap(),
             (StopOutcome::NeedsConfirmation { .. }, None)
         ));
-        let (StopOutcome::Stopping, Some(receipt)) =
-            owner.request_stop(Some(owner.status().confirmation))
+        let (StopOutcome::Stopping, Some(receipt)) = owner
+            .request_stop(Some(owner.status().confirmation))
+            .unwrap()
         else {
             panic!("the exact inventory can be confirmed");
         };
@@ -846,7 +1056,7 @@ mod tests {
         drop(newer_observation);
         assert_eq!(owner.status(), confirmed);
         assert!(matches!(
-            owner.request_stop(Some(confirmed.confirmation)),
+            owner.request_stop(Some(confirmed.confirmation)).unwrap(),
             (StopOutcome::Stopping, Some(_))
         ));
         assert!(matches!(

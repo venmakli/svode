@@ -30,6 +30,64 @@ struct Fixture {
     child: bool,
 }
 
+struct NoEffects;
+impl crate::project_runtime::ProjectHost for NoEffects {
+    async fn repair_project(&self, _: &Path) {}
+    async fn repair_scope(&self, _: &Path, _: &Path) {}
+    async fn release_index_keys(&self, _: Vec<IndexKey>) {}
+    async fn space_unready(&self, _: IndexKey) {}
+    fn publish(&self, _: crate::signals::ProjectSignal) {}
+    fn commit_creations(&self, _: &Path) {}
+}
+
+async fn open_prepared_runtime(
+    source: &ResolvedRoutineOwner,
+    lease: &ProjectLease,
+) -> ProjectRuntime {
+    let runtime = ProjectRuntime::prepared_routines();
+    runtime
+        .open_claimed_project(&NoEffects, &source.project_path, lease.clone())
+        .await
+        .unwrap();
+    runtime.await_index_tasks().await;
+    runtime
+}
+
+fn lifecycle_for(host: &RuntimeHost) -> Lifecycle {
+    use crate::lifecycle::{
+        BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode, Supervisor,
+    };
+    Lifecycle::new(
+        host.identity().instance_id,
+        Guarantees {
+            mode: RuntimeMode::OnDemand,
+            supervisor: Supervisor::Detached,
+            last_logout: LoginSurvival::Unknown,
+            boot_start: BootStart::NotStarted,
+            condition: HostCondition::NoUserManager,
+            action: OwnerAction::ConfigureSupervisor,
+        },
+    )
+}
+
+fn accept_scope_work(
+    lifecycle: &Lifecycle,
+    host: &RuntimeHost,
+    scope: &RoutineBootScope,
+    cwd: &Path,
+) -> WorkLease {
+    lifecycle
+        .admit_in_project(
+            Work::AgentTurn {
+                agent: "scripted".into(),
+                session: None,
+                cwd: cwd.canonicalize().unwrap(),
+            },
+            Some(host.local_project_address(scope.project_id.clone())),
+        )
+        .unwrap()
+}
+
 fn write_config(path: &Path, json: &str) {
     fs::create_dir_all(path.join(".svode")).unwrap();
     fs::write(path.join(".svode/config.json"), json).unwrap();
@@ -680,13 +738,15 @@ async fn prepared_local_execution_commits_exact_scope_before_agent_exec_and_deni
     )
     .unwrap();
     let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
-    let runtime = ProjectRuntime::default();
+    let runtime = open_prepared_runtime(&source, &lease).await;
+    let lifecycle = lifecycle_for(&host);
+    let work = accept_scope_work(&lifecycle, &host, &scope, &f.space);
     // Prepare the new database's exact identity before any reader or
     // admission is published. The same pool is verified throughout the
     // actual scope binding; no provision/close/reopen workaround.
     let pool = runtime
         .routines()
-        .prepare_verified_initial(&source.index_key, &f.space)
+        .reopen_current_verified(&source.index_key, &source.space_path)
         .await
         .unwrap();
     let mut admission = RoutineRunAdmission {
@@ -804,6 +864,8 @@ done
                 &owner,
                 &lease,
                 &runtime,
+                &lifecycle,
+                &work,
                 &agents,
                 launch.clone(),
                 &LaunchValues::default(),
@@ -828,6 +890,8 @@ done
             &owner,
             &lease,
             &runtime,
+            &lifecycle,
+            &work,
             &agents,
             launch.clone(),
             &LaunchValues::default(),
@@ -894,7 +958,7 @@ done
     runtime.routines().close_key(&source.index_key).await;
     let reopened = runtime
         .routines()
-        .reopen_current_verified(&source.index_key, &f.space)
+        .reopen_current_verified(&source.index_key, &source.space_path)
         .await
         .unwrap();
     assert_eq!(
@@ -916,6 +980,8 @@ struct ScopedReceiptFixture {
     owner: LocalOwner,
     lease: ProjectLease,
     runtime: ProjectRuntime,
+    lifecycle: Lifecycle,
+    work: Option<WorkLease>,
     agents: AgentSessionHost,
     execution: StartedLocalRoutineExecution,
     scope: RoutineBootScope,
@@ -929,6 +995,10 @@ struct ScopedReceiptFixture {
 #[cfg(target_os = "macos")]
 impl ScopedReceiptFixture {
     async fn new() -> Self {
+        Self::start_fixture(false).await.unwrap()
+    }
+
+    async fn start_fixture(retire_alias_first: bool) -> Option<Self> {
         use std::collections::BTreeMap;
         use svode_agents::host::AgentSetupHost;
         let (f, host, owner, lease) = Fixture::new(true).await;
@@ -937,10 +1007,12 @@ impl ScopedReceiptFixture {
         let prepared =
             PreparedLocalRoutineExecution::prepare(&host, &owner, &lease, scope.clone()).unwrap();
         let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
-        let runtime = ProjectRuntime::default();
+        let runtime = open_prepared_runtime(&source, &lease).await;
+        let lifecycle = lifecycle_for(&host);
+        let work = accept_scope_work(&lifecycle, &host, &scope, &f.space);
         let pool = runtime
             .routines()
-            .prepare_verified_initial(&source.index_key, &f.space)
+            .reopen_current_verified(&source.index_key, &source.space_path)
             .await
             .unwrap();
         let mut admission = RoutineRunAdmission {
@@ -994,6 +1066,7 @@ impl ScopedReceiptFixture {
             tokio::runtime::Handle::current(),
         );
         let trace = f.space.join("receipt-prompts");
+        let exec_marker = f.space.join("receipt-process-started");
         let launch = AcpLaunch {
             agent: "scripted".into(),
             program: PathBuf::from("/bin/sh"),
@@ -1001,6 +1074,7 @@ impl ScopedReceiptFixture {
             // verifies linkage before the first prompt reaches it. The
             // first-prompt marker must still be absent at this point.
             args: vec!["-c".into(), r#"
+printf started > "$SVODE_EXEC_MARKER"
 while IFS= read -r line; do
   id=${line#'{"id":'}; id=${id%%,*}
   case "$line" in
@@ -1026,6 +1100,7 @@ done
             env: BTreeMap::from([
                 ("SVODE_DB".into(), storage::database_path(&f.space).to_string_lossy().into_owned()),
                 ("SVODE_TRACE".into(), trace.to_string_lossy().into_owned()),
+                ("SVODE_EXEC_MARKER".into(), exec_marker.to_string_lossy().into_owned()),
             ]),
             cwd: f.space.clone(),
             acp_id_is_native: true,
@@ -1037,25 +1112,58 @@ done
             keeps_loaded_sessions: false,
             draft_session: Default::default(),
         };
-        let execution = prepared
+        let former = lifecycle.status();
+        let retirement = if retire_alias_first {
+            let alias = f._root.path().join("retiring-alias");
+            std::os::unix::fs::symlink(&f.project, &alias).unwrap();
+            let alias_id = registry::register(&f.config, &alias).unwrap();
+            Some(
+                lifecycle
+                    .begin_project_retirement(host.local_project_address(alias_id), &alias)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let started = prepared
             .start(
                 &host,
                 &owner,
                 &lease,
                 &runtime,
+                &lifecycle,
+                &work,
                 &agents,
                 launch,
                 &LaunchValues::default(),
             )
-            .await
-            .unwrap();
+            .await;
+        if retire_alias_first {
+            assert!(started.is_err());
+            assert!(!exec_marker.exists());
+            let row = read_run_by_id(&pool, "receipt-run").await.unwrap().unwrap();
+            assert!(row.execution_scope.is_none());
+            assert!(row.source_session_id.is_none());
+            assert!(row.terminal_status.is_none());
+            assert!(row.scope_cessation_at.is_none());
+            drop(retirement);
+            drop(work);
+            assert!(!lifecycle.has_pending_work());
+            return None;
+        }
+        let execution = started.unwrap();
+        assert!(exec_marker.exists());
+        assert_eq!(lifecycle.status().work, former.work);
+        assert_ne!(lifecycle.status().confirmation, former.confirmation);
         assert_eq!(execution.session().session_id, "actual-receipt-session");
-        Self {
+        Some(Self {
             f,
             host,
             owner,
             lease,
             runtime,
+            lifecycle,
+            work: Some(work),
             agents,
             execution,
             scope,
@@ -1064,7 +1172,7 @@ done
             definition,
             pool,
             trace,
-        }
+        })
     }
 
     async fn record(&self) -> RoutineRunRecord {
@@ -1127,6 +1235,238 @@ done
             .close_connection(self.execution.connection().connection())
             .await
             .unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn assert_retained_stop_refusal(
+    lifecycle: &Lifecycle,
+    host: &RuntimeHost,
+    f: &Fixture,
+    expected: &[crate::lifecycle::ActiveWork],
+) {
+    use crate::{
+        RuntimeError,
+        channel::ResolvedAddress,
+        lifecycle::{STOP_OPERATION, StopOutcome},
+        registry::Invocation,
+    };
+    let status = lifecycle.status();
+    assert_eq!(status.work, expected);
+    assert!(!status.stopping);
+    let operation = lifecycle.bind_channel();
+    let first = (operation.dispatch)(
+        STOP_OPERATION,
+        Invocation::Channel {
+            params: Default::default(),
+            address: ResolvedAddress::Host,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(first.stop.is_none());
+    assert_eq!(
+        serde_json::from_str::<StopOutcome>(&first.encoded).unwrap(),
+        StopOutcome::NeedsConfirmation {
+            status: status.clone()
+        }
+    );
+    let confirmed = (operation.dispatch)(
+        STOP_OPERATION,
+        Invocation::Channel {
+            params: serde_json::json!({"confirmation": status.confirmation})
+                .as_object()
+                .unwrap()
+                .clone(),
+            address: ResolvedAddress::Host,
+        },
+    )
+    .await;
+    assert!(
+        matches!(confirmed, Err(RuntimeError::Operation { code, .. }) if code == "routine_execution_fenced")
+    );
+    assert!(!lifecycle.stop_for_update(Some(&status.confirmation)));
+    assert!(!lifecycle.stop_if_idle());
+    assert!(lifecycle.has_pending_work());
+    assert!(
+        matches!(lifecycle.begin_project_retirement(host.local_project_address(f.project_id.clone()), &f.project), Err(crate::error::AppError::ProjectLiveWork { work }) if work == expected)
+    );
+    // A second registration identifier/alias cannot retire the exact
+    // same physical project under the retained Work's original claim.
+    let alias = f._root.path().join("protected-alias");
+    if !alias.exists() {
+        std::os::unix::fs::symlink(&f.project, &alias).unwrap();
+    }
+    let alias_id = registry::register(&f.config, &alias).unwrap();
+    assert_ne!(alias_id, f.project_id);
+    assert!(
+        matches!(lifecycle.begin_project_retirement(host.local_project_address(alias_id.clone()), &alias), Err(crate::error::AppError::ProjectLiveWork { work }) if work == expected)
+    );
+    registry::remove(&f.config, &alias_id).unwrap();
+    assert!(!lifecycle.status().stopping);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            lifecycle.until_shutdown()
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_retained_work_rejects_existing_physical_retirement_before_process() {
+    assert!(ScopedReceiptFixture::start_fixture(true).await.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_retained_work_survives_terminal_eof_consumer_drop_and_unknown_release() {
+    for (message, terminal) in [
+        ("complete", Some(RoutineRunTerminalStatus::Done)),
+        ("loss", None),
+    ] {
+        let mut x = ScopedReceiptFixture::new().await;
+        let work = x.lifecycle.status().work;
+        assert_eq!(work.len(), 1);
+        let exact = x
+            .host
+            .observe_accepted_agent_work(&x.lifecycle, &x.owner, x.work.as_ref().unwrap(), &x.lease)
+            .unwrap();
+        assert_eq!(work[0].id, exact.work_id());
+        assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+        let scope_id = x.admission.execution_scope_id.unwrap();
+        assert!(x.execution.protected.matches(&x.lease, &x.scope, scope_id));
+        x.accept(message).await;
+        // Producer activity ends with the actual task/hold, not only when
+        // a settlement consumer decides to read its terminal receipt.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while x
+                .host
+                .validate_accepted_agent_work(&x.lifecycle, &x.owner, &x.lease, &exact)
+                .is_ok()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = x.observe().await;
+        assert_eq!(observed, terminal.map(|_| RoutineRunChangeResult::Applied));
+        let row = x.record().await;
+        assert_eq!(row.terminal_status, terminal);
+        assert!(row.has_unreleased_execution_scope());
+        assert!(
+            x.host
+                .validate_accepted_agent_work(&x.lifecycle, &x.owner, &x.lease, &exact)
+                .is_err()
+        );
+        assert_retained_stop_refusal(&x.lifecycle, &x.host, &x.f, &work).await;
+        if terminal.is_some() {
+            x.close_connection().await;
+        }
+        sqlx::query("UPDATE routine_runs SET definition_fingerprint='different-row' WHERE routine_run_id='receipt-run'").execute(&x.pool).await.unwrap();
+        assert!(
+            x.execution
+                .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await
+                .is_err()
+        );
+        sqlx::query(
+            "UPDATE routine_runs SET definition_fingerprint=? WHERE routine_run_id='receipt-run'",
+        )
+        .bind(&row.definition_fingerprint)
+        .execute(&x.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            x.execution
+                .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(x.record().await, row);
+        if let Some(ended) = row.terminal_observed_at.as_deref() {
+            // A durable marker alone is not a native positive proof for
+            // this live generation. This deliberately inconsistent fixture
+            // must still retain the Work (not a successful release).
+            sqlx::query(
+                "UPDATE routine_runs SET scope_cessation_at=? WHERE routine_run_id='receipt-run'",
+            )
+            .bind(ended)
+            .execute(&x.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                x.execution
+                    .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+                    .await
+                    .unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+            sqlx::query("UPDATE routine_runs SET scope_cessation_at=NULL WHERE routine_run_id='receipt-run'").execute(&x.pool).await.unwrap();
+            assert_eq!(x.record().await, row);
+        }
+        let other = x.f._root.path().join("other-protected");
+        fs::create_dir(&other).unwrap();
+        let other_lease = x.owner.claim_project(&other).unwrap();
+        assert!(
+            !x.execution
+                .protected
+                .matches(&other_lease, &x.scope, scope_id)
+        );
+        assert!(
+            !x.execution
+                .protected
+                .matches(&x.lease, &x.scope, Uuid::new_v4())
+        );
+        assert!(!x.execution.protected.matches(
+            &x.lease,
+            &RoutineBootScope {
+                routine_run_id: "different".into(),
+                ..x.scope.clone()
+            },
+            scope_id
+        ));
+        assert!(
+            x.execution
+                .release_after_process_cessation(&x.host, &x.owner, &other_lease, &x.runtime)
+                .await
+                .is_err()
+        );
+        let original = x.lease.observe_generation();
+        let ScopedReceiptFixture {
+            f,
+            host,
+            owner,
+            lease,
+            runtime,
+            lifecycle,
+            work: consumer,
+            execution,
+            agents,
+            ..
+        } = x;
+        drop(consumer);
+        drop(execution);
+        drop(agents);
+        drop(runtime);
+        drop(lease);
+        // The same physical claim survives even when the runtime composer and
+        // every consumer/settlement handle have released their own clones.
+        let retained = owner.claim_project(&f.project).unwrap();
+        assert!(retained.matches_generation(&original));
+        drop(retained);
+        assert_retained_stop_refusal(&lifecycle, &host, &f, &work).await;
+        let contender = LocalOwner::embedded(&RuntimeHost::open(&f.config).unwrap()).unwrap();
+        assert!(contender.claim_project(&f.project).is_err());
+        // End the isolated owner fixture, not a positive process release.
+        // The weak token cannot create an Arc cycle that outlives Lifecycle.
+        drop(lifecycle);
+        let fresh = owner.claim_project(&f.project).unwrap();
+        assert!(!fresh.matches_generation(&original));
     }
 }
 
@@ -1493,6 +1833,9 @@ async fn scoped_receipt_rejects_foreign_turn_replaced_store_and_boot_release_pre
         owner: old_owner,
         lease: old_lease,
         execution,
+        runtime: old_runtime,
+        lifecycle: old_lifecycle,
+        work: old_work,
         scope,
         original_boot,
         mut admission,
@@ -1501,6 +1844,9 @@ async fn scoped_receipt_rejects_foreign_turn_replaced_store_and_boot_release_pre
         ..
     } = x;
     drop(execution);
+    drop(old_work);
+    drop(old_runtime);
+    drop(old_lifecycle);
     drop(old_lease);
     drop(old_owner);
     let (host, owner, lease) = f.replacement(&f.project).await;
@@ -1608,6 +1954,8 @@ async fn scoped_receipt_rejects_renewed_claim_generation_even_for_same_physical_
             owner,
             lease,
             runtime,
+            lifecycle,
+            work,
             agents,
             mut execution,
             scope,
@@ -1615,8 +1963,18 @@ async fn scoped_receipt_rejects_renewed_claim_generation_even_for_same_physical_
             trace,
             ..
         } = x;
+        drop(work);
         drop(lease);
+        drop(runtime);
+        let retained = owner.claim_project(&f.project).unwrap();
+        assert!(retained.matches_generation(&execution.lease_generation));
+        assert!(lifecycle.has_pending_work());
+        drop(retained);
+        // Simulate loss of the *actual* lifecycle owner, not a live rebind.
+        // The settlement handle's weak token must not keep the claim alive.
+        drop(lifecycle);
         let renewed = owner.claim_project(&f.project).unwrap();
+        let runtime = ProjectRuntime::default();
         let (_, current) = resolve_physical_source(&host, &owner, &renewed, &scope).unwrap();
         assert_eq!(current, original);
         assert!(!renewed.matches_generation(&execution.lease_generation));

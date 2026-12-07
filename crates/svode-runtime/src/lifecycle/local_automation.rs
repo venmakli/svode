@@ -239,11 +239,11 @@ mod tests {
         let second = lifecycle.acquire_local_automation().unwrap();
         assert!(matches!(
             lifecycle.request_stop(None),
-            (StopOutcome::NeedsConfirmation { .. }, None)
+            Ok((StopOutcome::NeedsConfirmation { .. }, None))
         ));
         assert!(matches!(
             lifecycle.request_stop(Some(active.confirmation)),
-            (StopOutcome::Stopping, Some(_))
+            Ok((StopOutcome::Stopping, Some(_)))
         ));
         assert!(
             lifecycle

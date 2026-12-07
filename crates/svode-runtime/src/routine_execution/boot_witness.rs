@@ -43,6 +43,7 @@ use svode_core::{
 
 use crate::{
     identity::{ProjectAddressError, RuntimeHost},
+    lifecycle::{Lifecycle, RoutineWorkProtection, Work, WorkLease},
     local::{LocalError, LocalOwner, ProjectLease, ProjectLeaseWitness},
     project_runtime::ProjectRuntime,
 };
@@ -195,16 +196,18 @@ impl PreparedLocalRoutineExecution {
         Ok(())
     }
 
-    /// The caller owns admission, lifecycle/holds and launch resolution
-    /// (subsequent slices). This method prepares the actual single
-    /// AgentSessionHost connection of the verified local run; it is not a
-    /// dispatcher, does not send a prompt and is not routed over R2.
+    /// The caller owns initial admission and launch resolution. The actual
+    /// already accepted Work and physical lease are protected in the same
+    /// lifecycle before any scope preparation or process effect. This is
+    /// not a dispatcher and is not routed over R2.
     pub async fn start(
         self,
         host: &RuntimeHost,
         owner: &LocalOwner,
         lease: &ProjectLease,
         project_runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
         agents: &AgentSessionHost,
         launch: AcpLaunch,
         values: &LaunchValues,
@@ -214,6 +217,8 @@ impl PreparedLocalRoutineExecution {
             owner,
             lease,
             project_runtime,
+            lifecycle,
+            work,
             agents,
             launch,
             values,
@@ -228,6 +233,8 @@ impl PreparedLocalRoutineExecution {
         owner: &LocalOwner,
         lease: &ProjectLease,
         project_runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
         agents: &AgentSessionHost,
         launch: AcpLaunch,
         values: &LaunchValues,
@@ -254,6 +261,11 @@ impl PreparedLocalRoutineExecution {
                 return Err(RoutineBootRecoveryError::WrongScope);
             }
             let (source, _) = resolve_physical_source(host, owner, lease, &scope)?;
+            if !project_runtime.routines().is_protected()
+                || !project_runtime.owns_project_lease(&source.project_path, lease)
+            {
+                return Err(RoutineBootRecoveryError::WrongScope);
+            }
             Ok(source)
         };
         let source = observe().map_err(refuse)?;
@@ -285,6 +297,38 @@ impl PreparedLocalRoutineExecution {
         {
             return Err(refuse(RoutineBootRecoveryError::UnboundExecution));
         }
+        // Protect only the exact Work admitted by this accepting lifecycle,
+        // with the actual launch cwd/agent and the original physical claim.
+        // An unrelated provisional or already-linked session is not this
+        // fresh process. No new work ID/claim or process is made here.
+        let accepted = host
+            .observe_accepted_agent_work(lifecycle, owner, work, lease)
+            .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope))?;
+        if accepted.project() != &host.local_project_address(scope.project_id.clone())
+            || !matches!(accepted.work(), Work::AgentTurn { agent: a, session: None, cwd: d }
+                if a == &agent && d.canonicalize().ok().as_ref() == Some(&cwd))
+        {
+            return Err(refuse(RoutineBootRecoveryError::WrongScope));
+        }
+        host.validate_accepted_agent_work(lifecycle, owner, lease, &accepted)
+            .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope))?;
+        let protection = lifecycle
+            .protect_routine_work(
+                work,
+                accepted.project(),
+                accepted.work(),
+                lease,
+                &source.project_path,
+                &scope,
+                plan.id(),
+            )
+            .ok_or_else(|| refuse(RoutineBootRecoveryError::WrongScope))?;
+        // From this point, even a lost response, launch refusal, cancellation
+        // or dropped settlement object leaves the protection in Lifecycle.
+        let protected = &protection;
+        let admitted = &record;
+        let launch_scope_id = plan.id();
+        let accepted = &accepted;
         // Recheck physical ownership under the same lease after preparing
         // the OS scope; then make the scope binding crash-durable before
         // the common process owner can release its gate.
@@ -295,7 +339,11 @@ impl PreparedLocalRoutineExecution {
         let bind_pool = &pool;
         let bind = |witness: ExecutionScopeWitness| async move {
             let current = observe().map_err(|error| refuse(error).error)?;
-            if bind_source.index_key != current.index_key
+            if !protected.matches(lease, bind_scope, launch_scope_id)
+                || host
+                    .validate_accepted_agent_work(lifecycle, owner, lease, accepted)
+                    .is_err()
+                || bind_source.index_key != current.index_key
                 || std::fs::canonicalize(bind_cwd).ok().as_ref() != Some(bind_cwd)
                 || same_file::Handle::from_path(bind_cwd).ok().as_ref() != Some(&launch_folder)
             {
@@ -307,12 +355,25 @@ impl PreparedLocalRoutineExecution {
                 .await
                 .map_err(|error| refuse(error.into()).error)?;
             let current = observe().map_err(|error| refuse(error).error)?;
-            if bind_pool.is_closed()
+            if !protected.matches(lease, bind_scope, launch_scope_id)
+                || host
+                    .validate_accepted_agent_work(lifecycle, owner, lease, accepted)
+                    .is_err()
+                || bind_pool.is_closed()
                 || bind_source.index_key != current.index_key
                 || std::fs::canonicalize(bind_cwd).ok().as_ref() != Some(bind_cwd)
                 || same_file::Handle::from_path(bind_cwd).ok().as_ref() != Some(&launch_folder)
             {
                 return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
+            }
+            let current_record = read_run_by_id(bind_pool, &bind_scope.routine_run_id)
+                .await
+                .map_err(|err| refuse(err.into()).error)?;
+            if !current_record
+                .as_ref()
+                .is_some_and(|current| same_admitted_identity(admitted, current))
+            {
+                return Err(refuse(RoutineBootRecoveryError::UnboundExecution).error);
             }
             let result = bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness)
                 .await
@@ -329,6 +390,8 @@ impl PreparedLocalRoutineExecution {
             scope,
             boot,
             lease_generation,
+            admitted: record,
+            protected: protection,
             store: project_runtime.routines().clone(),
             key: source.index_key,
             pool,
@@ -342,12 +405,16 @@ impl PreparedLocalRoutineExecution {
 
 /// The one actual scoped connection already started for this admitted run.
 /// The existing ConnectionLease is carried forward, not reacquired. This
-/// object is not a lifecycle/Work owner and creates no dispatch authority.
+/// object holds only an opaque weak handle to its existing retained Work;
+/// it creates no additional work, claim or dispatch authority.
 pub struct StartedLocalRoutineExecution {
     scope: RoutineBootScope,
     boot: RoutineBootWitness,
-    // Weak generation only: never extend/replace the accepting claim.
+    // The existing lifecycle entry holds the actual accepting claim.
+    // These observations never keep it alive by themselves.
     lease_generation: ProjectLeaseWitness,
+    admitted: RoutineRunRecord,
+    protected: RoutineWorkProtection,
     store: Arc<RoutineStoreState>,
     key: IndexKey,
     pool: SqlitePool,
@@ -355,6 +422,52 @@ pub struct StartedLocalRoutineExecution {
     session: SessionKey,
     connection: ConnectionLease,
     turn: LocalRoutineTurn,
+}
+
+// The existing async turn task owns its ordinary hold until completion.
+// Include only a weak protection handle so producer eligibility ends even
+// when the consumer never observes the receipt (no second WorkLease).
+struct ProtectedTurnHold {
+    _hold: Option<TurnHold>,
+    _protection: RoutineWorkProtection,
+}
+
+/// Immutable accepted-row identity, independent of projection/history and
+/// the later verified execution-scope field.
+fn same_admitted_identity(initial: &RoutineRunRecord, current: &RoutineRunRecord) -> bool {
+    initial.routine_run_id == current.routine_run_id
+        && initial.routine_id == current.routine_id
+        && initial.owner_path == current.owner_path
+        && initial.launch_id == current.launch_id
+        && initial.source == current.source
+        && initial.created_at == current.created_at
+        && initial.launch == current.launch
+        && initial.trigger_type == current.trigger_type
+        && initial.definition_fingerprint == current.definition_fingerprint
+        && initial.definition_json == current.definition_json
+        && initial.admission == current.admission
+        && initial.operation_key == current.operation_key
+}
+
+/// Produced only after the exact positive release transaction and its
+/// verified readback. Lifecycle can consume this opaque generation, never
+/// a historical outcome or a public numeric Work identifier.
+pub(crate) struct VerifiedRoutineScopeRelease<'a> {
+    protection: &'a RoutineWorkProtection,
+    scope: &'a RoutineBootScope,
+    scope_id: uuid::Uuid,
+}
+
+impl VerifiedRoutineScopeRelease<'_> {
+    pub(crate) fn protection(&self) -> &RoutineWorkProtection {
+        self.protection
+    }
+    pub(crate) fn scope(&self) -> &RoutineBootScope {
+        self.scope
+    }
+    pub(crate) fn scope_id(&self) -> uuid::Uuid {
+        self.scope_id
+    }
 }
 
 enum LocalRoutineTurn {
@@ -394,7 +507,14 @@ impl StartedLocalRoutineExecution {
         if self.scope.runtime.instance_id != host.identity().instance_id
             || !lease.matches_generation(&self.lease_generation)
             || !Arc::ptr_eq(&self.store, project_runtime.routines())
+            || !self.store.is_protected()
             || self.pool.is_closed()
+            || !self
+                .admitted
+                .admission
+                .as_ref()
+                .and_then(|a| a.execution_scope_id)
+                .is_some_and(|id| self.protected.matches(lease, &self.scope, id))
         {
             return Err(RoutineBootRecoveryError::WrongScope);
         }
@@ -407,7 +527,10 @@ impl StartedLocalRoutineExecution {
             binding,
         )
         .ok_or(RoutineBootRecoveryError::WrongScope)?;
-        if source.index_key != self.key || boot != self.boot {
+        if source.index_key != self.key
+            || boot != self.boot
+            || !project_runtime.owns_project_lease(&source.project_path, lease)
+        {
             return Err(RoutineBootRecoveryError::WrongScope);
         }
         Ok(source)
@@ -436,7 +559,8 @@ impl StartedLocalRoutineExecution {
             .await?;
         self.observe_binding(host, owner, lease, project_runtime)?;
         let witness = self.scope_witness()?;
-        if record.routine_run_id != self.scope.routine_run_id
+        if !same_admitted_identity(&self.admitted, &record)
+            || record.routine_run_id != self.scope.routine_run_id
             || record.routine_id != self.scope.routine_id
             || record.launch_id != self.scope.launch_id
             || record.launch != RoutineRunLaunch::Acp
@@ -535,9 +659,13 @@ impl StartedLocalRoutineExecution {
         // Once the actual acceptance is attempted nothing here retries
         // it. The runtime task itself owns one accepted turn.
         self.turn = LocalRoutineTurn::Consumed;
+        let hold: TurnHold = Arc::new(ProtectedTurnHold {
+            _hold: hold,
+            _protection: self.protected.clone(),
+        });
         let prompt =
             self.agents
-                .prompt_scoped(&self.connection, &self.session, parts, mark, hold)?;
+                .prompt_scoped(&self.connection, &self.session, parts, mark, Some(hold))?;
         let turn_id = prompt.turn_id().to_owned();
         self.turn = LocalRoutineTurn::Accepted(prompt);
         Ok(turn_id)
@@ -574,7 +702,9 @@ impl StartedLocalRoutineExecution {
                 return Err(RoutineBootRecoveryError::TurnUnavailable);
             };
             let turn_id = prompt.turn_id().to_owned();
-            let Some(receipt) = prompt.terminal().await else {
+            let receipt = prompt.terminal().await;
+            self.protected.deactivate_producer();
+            let Some(receipt) = receipt else {
                 return Ok(None);
             };
             self.turn = LocalRoutineTurn::Received {
@@ -717,21 +847,56 @@ impl StartedLocalRoutineExecution {
         lease: &ProjectLease,
         project_runtime: &ProjectRuntime,
     ) -> Result<RoutineRunChangeResult, RoutineBootRecoveryError> {
-        self.verified_record(host, owner, lease, project_runtime)
+        let before = self
+            .verified_record(host, owner, lease, project_runtime)
             .await?;
         let witness = self.scope_witness()?;
         let Some(proof) = witness.confirmed_cessation() else {
             return Ok(RoutineRunChangeResult::InvalidTransition);
         };
-        Ok(release_admitted_scope_after_process_cessation(
+        let observed_at = Utc::now();
+        let result = release_admitted_scope_after_process_cessation(
             &self.pool,
             &self.scope.routine_run_id,
             self.scope.runtime,
-            Utc::now(),
+            observed_at,
             &witness,
             &proof,
         )
-        .await?)
+        .await?;
+        let released = match result {
+            RoutineRunChangeResult::Applied => {
+                Some(observed_at.to_rfc3339_opts(SecondsFormat::Secs, true))
+            }
+            RoutineRunChangeResult::Settled => before.scope_cessation_at.clone(),
+            _ => return Ok(result),
+        };
+        if released.is_none() {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        let after = self
+            .verified_record(host, owner, lease, project_runtime)
+            .await?;
+        let expected = RoutineRunRecord {
+            scope_cessation_at: released,
+            ..before
+        };
+        if after != expected
+            || after.has_unreleased_execution_scope()
+            || after.terminal_status.is_none()
+            || !self.scope_witness()?.is_same_generation(&proof)
+        {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+        let readback = VerifiedRoutineScopeRelease {
+            protection: &self.protected,
+            scope: &self.scope,
+            scope_id: witness.observation().id,
+        };
+        if !self.protected.release_verified(&readback) {
+            return Err(RoutineBootRecoveryError::WrongScope);
+        }
+        Ok(result)
     }
 }
 
