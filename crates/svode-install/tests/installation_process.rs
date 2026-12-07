@@ -3820,6 +3820,30 @@ fn released_catalog_verifies_actual_copied_official_mac_bytes_without_installing
     );
     assert_eq!(source.file_name().unwrap(), "Svode.app");
     assert!(source.starts_with(std::env::temp_dir()));
+    verify_actual_released_catalog(
+        &source.join("Contents/MacOS/svode-launcher"),
+        &source.join("Contents/Resources/plugins/svode"),
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires the exact retained official v0.0.11 amd64 DEB extracted into a disposable directory"]
+fn released_catalog_verifies_actual_copied_official_linux_bytes_without_installing() {
+    let source = PathBuf::from(
+        std::env::var_os("SVODE_TEST_OFFICIAL_LEGACY_LINUX_DEB_ROOT")
+            .expect("extracted official DEB"),
+    );
+    assert!(source.starts_with(std::env::temp_dir()));
+    assert_ne!(source, std::env::temp_dir());
+    verify_actual_released_catalog(
+        &source.join("usr/bin/svode-launcher"),
+        &source.join("usr/lib/Svode/plugins/svode"),
+    );
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+fn verify_actual_released_catalog(old_launcher: &Path, old_payload: &Path) {
     let machine = Machine::new();
     fs::set_permissions(&machine.home, fs::Permissions::from_mode(0o700)).unwrap();
     let layout = machine.layout();
@@ -3832,9 +3856,8 @@ fn released_catalog_verifies_actual_copied_official_mac_bytes_without_installing
     for name in ["svode", "svode-mcp", "svode-launcher", "svode-lfs"] {
         symlink(bin.join(name), active.join("bin").join(name)).unwrap();
     }
-    let old_launcher = source.join("Contents/MacOS/svode-launcher");
     for name in svode_install::LAUNCHERS {
-        fs::copy(&old_launcher, layout.launcher(name)).unwrap();
+        fs::copy(old_launcher, layout.launcher(name)).unwrap();
     }
     let record = svode_install::RuntimeRecord {
         kind: RuntimeKind::Desktop,
@@ -3862,9 +3885,8 @@ fn released_catalog_verifies_actual_copied_official_mac_bytes_without_installing
             }
         }
     }
-    let old_payload = source.join("Contents/Resources/plugins/svode");
     let copied_payload = active.join(svode_install::PAYLOAD);
-    copy_regular_tree(&old_payload, &copied_payload);
+    copy_regular_tree(old_payload, &copied_payload);
     let desktop = DesktopRuntime {
         binaries: &bin,
         payload: &payload,
