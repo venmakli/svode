@@ -1086,7 +1086,9 @@ impl Layout {
                     && (transition.continuity_seal.is_none()
                         || transition.config_target.as_ref() != config_target))))
             || (config_target.is_none()
-                && (transition.continuity_seal.is_some() || transition.config_target.is_some()))
+                && (transition.continuity_seal.is_some()
+                    || transition.config_target.is_some()
+                    || transition.selection.is_some()))
         {
             // The explicit compatibility helper has no seal/config guard,
             // and an older unbound B0 can never be retrofitted.
@@ -1514,9 +1516,27 @@ impl Layout {
         // Once the actual B0 owner reserved its fixed field, this root
         // must never be changed by another atomic journal replacement.
         // Only the narrower descriptor-bound seal completion may write it.
-        if matches!(self.read_pending_journal_at(idle)?, Some(PendingJournal::Legacy(record)) if record.legacy_transition.continuity_seal.is_some())
-        {
-            return Err(continuity_seal_changed());
+        if let Some(PendingJournal::Legacy(record)) = self.read_pending_journal_at(idle)? {
+            let previous = record.legacy_transition;
+            if previous.continuity_seal.is_some() {
+                return Err(continuity_seal_changed());
+            }
+            if previous.selection.is_some() {
+                // The only remaining atomic rewrite of a bound stage is
+                // the actual initial B0/config reservation. No old progress
+                // helper may replace even an unsealed bound stage.
+                let mut before = transition.clone();
+                before.boot_baseline = None;
+                before.config_target = None;
+                before.continuity_seal = None;
+                if before != previous
+                    || transition.boot_baseline.is_none()
+                    || transition.config_target.is_none()
+                    || transition.continuity_seal.as_deref() != Some(UNSEALED_CONTINUITY)
+                {
+                    return Err(continuity_seal_changed());
+                }
+            }
         }
         // Anchor persistence to the exact leased directory, not a path
         // that a legacy process might have substituted during the write.

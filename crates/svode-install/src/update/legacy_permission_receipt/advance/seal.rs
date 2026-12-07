@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     legacy_permissions::require_same_open,
-    legacy_transition::{UNSEALED_CONTINUITY, continuity_seal_changed},
+    legacy_transition::{UNSEALED_CONTINUITY, UNSEALED_INTENT, continuity_seal_changed},
 };
 use sha2::{Digest, Sha256};
 use std::io::{Seek, SeekFrom};
@@ -14,7 +14,7 @@ use std::os::unix::fs::FileExt;
 /// the reserved field is written. All its other native identity fields, and
 /// the complete record except that field, remain exact.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SealFileIdentity {
+pub(super) struct SealFileIdentity {
     device: u64,
     inode: u64,
     uid: u32,
@@ -25,7 +25,7 @@ struct SealFileIdentity {
 }
 
 impl SealFileIdentity {
-    fn from(identity: &crate::ObservedIdentity) -> Self {
+    pub(super) fn from(identity: &crate::ObservedIdentity) -> Self {
         Self {
             device: identity.device,
             inode: identity.inode,
@@ -37,7 +37,7 @@ impl SealFileIdentity {
         }
     }
 
-    fn fingerprint(&self, digest: &mut Sha256) {
+    pub(super) fn fingerprint(&self, digest: &mut Sha256) {
         use crate::release_catalog::fingerprint_field as field;
         for bytes in [
             self.device.to_le_bytes(),
@@ -62,37 +62,116 @@ impl SealFileIdentity {
 /// itself contain arbitrary JSON string content; a substring search would
 /// be an ambiguous write target. No re-encoding of the receipt is accepted
 /// in place of the actual complete raw record.
-struct ReservedRecord {
+/// Only the explicitly reserved fixed-width proof fields are writable.
+/// This is not a generic journal patch or byte-offset API.
+#[derive(Clone, Copy)]
+pub(super) enum ReservedField {
+    Continuity,
+    ActivationIntent,
+    SelectionSeal,
+}
+
+impl ReservedField {
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Continuity | Self::SelectionSeal => UNSEALED_CONTINUITY,
+            Self::ActivationIntent => UNSEALED_INTENT,
+        }
+    }
+
+    fn get(self, transition: &LegacyTransition) -> Result<&str, InstallError> {
+        match self {
+            Self::Continuity => transition.continuity_seal.as_deref(),
+            Self::ActivationIntent => transition
+                .selection
+                .as_ref()
+                .map(|s| s.activation_intent.as_str()),
+            Self::SelectionSeal => transition
+                .selection
+                .as_ref()
+                .map(|s| s.selection_seal.as_str()),
+        }
+        .ok_or_else(continuity_seal_changed)
+    }
+
+    pub(super) fn set(
+        self,
+        transition: &mut LegacyTransition,
+        value: String,
+    ) -> Result<(), InstallError> {
+        match self {
+            Self::Continuity => transition.continuity_seal = Some(value),
+            Self::ActivationIntent => {
+                transition
+                    .selection
+                    .as_mut()
+                    .ok_or_else(continuity_seal_changed)?
+                    .activation_intent = value
+            }
+            Self::SelectionSeal => {
+                transition
+                    .selection
+                    .as_mut()
+                    .ok_or_else(continuity_seal_changed)?
+                    .selection_seal = value
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct ReservedRecord {
     canonical_unsealed: Vec<u8>,
-    actual: Vec<u8>,
-    offset: usize,
+    pub(super) actual: Vec<u8>,
+    pub(super) digest_record: Vec<u8>,
+    pub(super) offset: usize,
+    field: ReservedField,
 }
 
 impl ReservedRecord {
-    fn new(transition: &LegacyTransition) -> Result<Self, InstallError> {
-        let seal = transition
-            .continuity_seal
-            .as_ref()
-            .ok_or_else(continuity_seal_changed)?;
+    pub(super) fn new(
+        transition: &LegacyTransition,
+        field: ReservedField,
+    ) -> Result<Self, InstallError> {
+        let seal = field.get(transition)?;
+        let placeholder = field.placeholder();
         transition.validate()?;
         let actual = canonical_record(transition)?;
         let mut probe = transition.clone();
-        probe.continuity_seal = Some(UNSEALED_CONTINUITY.to_owned());
+        field.set(&mut probe, placeholder.to_owned())?;
         let canonical_unsealed = canonical_record(&probe)?;
-        let marker = "f".repeat(UNSEALED_CONTINUITY.len());
-        probe.continuity_seal = Some(marker.clone());
-        let marked = canonical_record(&probe)?;
+        // B0 canonically excludes the declared future proof values; intent
+        // excludes selection's future value. Selection binds the actual
+        // B0 seal and intent, and excludes only its own reserved field.
+        if let Some(selection) = &mut probe.selection {
+            match field {
+                ReservedField::Continuity => {
+                    selection.activation_intent = UNSEALED_INTENT.to_owned();
+                    selection.selection_seal = UNSEALED_CONTINUITY.to_owned();
+                }
+                ReservedField::ActivationIntent => {
+                    selection.selection_seal = UNSEALED_CONTINUITY.to_owned();
+                }
+                ReservedField::SelectionSeal => {}
+            }
+        }
+        let digest_record = canonical_record(&probe)?;
+        let marker = "f".repeat(placeholder.len());
+        let mut marked_probe = transition.clone();
+        field.set(&mut marked_probe, marker.clone())?;
+        let marked = canonical_record(&marked_probe)?;
         let offset = canonical_unsealed
             .iter()
             .zip(&marked)
             .position(|(a, b)| a != b)
             .ok_or_else(continuity_seal_changed)?;
         let end = offset
-            .checked_add(UNSEALED_CONTINUITY.len())
+            .checked_add(placeholder.len())
             .ok_or_else(continuity_seal_changed)?;
         if canonical_unsealed.len() != marked.len()
             || actual.len() != marked.len()
-            || canonical_unsealed.get(offset..end) != Some(UNSEALED_CONTINUITY.as_bytes())
+            || digest_record.len() != marked.len()
+            || canonical_unsealed.get(offset..end) != Some(placeholder.as_bytes())
             || marked.get(offset..end) != Some(marker.as_bytes())
             || actual.get(offset..end) != Some(seal.as_bytes())
             || canonical_unsealed.get(..offset) != marked.get(..offset)
@@ -105,22 +184,24 @@ impl ReservedRecord {
         Ok(Self {
             canonical_unsealed,
             actual,
+            digest_record,
             offset,
+            field,
         })
     }
 
     fn sealed_bytes(&self, seal: &str) -> Result<Vec<u8>, InstallError> {
-        if seal.len() != UNSEALED_CONTINUITY.len() || seal == UNSEALED_CONTINUITY {
+        let placeholder = self.field.placeholder();
+        if seal.len() != placeholder.len() || seal == placeholder {
             return Err(continuity_seal_changed());
         }
         let mut bytes = self.canonical_unsealed.clone();
-        bytes[self.offset..self.offset + UNSEALED_CONTINUITY.len()]
-            .copy_from_slice(seal.as_bytes());
+        bytes[self.offset..self.offset + placeholder.len()].copy_from_slice(seal.as_bytes());
         Ok(bytes)
     }
 }
 
-fn canonical_record(transition: &LegacyTransition) -> Result<Vec<u8>, InstallError> {
+pub(super) fn canonical_record(transition: &LegacyTransition) -> Result<Vec<u8>, InstallError> {
     let pending = PendingJournal::Legacy(Box::new(LegacyPendingRecord {
         legacy_transition: transition.clone(),
     }));
@@ -131,14 +212,14 @@ fn canonical_record(transition: &LegacyTransition) -> Result<Vec<u8>, InstallErr
     Ok(bytes)
 }
 
-struct SealFile {
+pub(super) struct SealFile {
     file: File,
     path: PathBuf,
-    identity: SealFileIdentity,
+    pub(super) identity: SealFileIdentity,
 }
 
 impl SealFile {
-    fn open(
+    pub(super) fn open(
         layout: &Layout,
         idle: &File,
         pending: &ObservedEntry,
@@ -210,7 +291,7 @@ impl SealFile {
         Ok(before)
     }
 
-    fn require_observed(
+    pub(super) fn require_observed(
         &mut self,
         expected: &[u8],
         pending: &ObservedEntry,
@@ -228,7 +309,7 @@ impl SealFile {
     /// No write_all/retry: a short/failed write must never be completed by
     /// guessing a partially changed field. A truly untouched placeholder
     /// can only be retried by the complete same-boot owner.
-    fn complete(
+    pub(super) fn complete(
         &mut self,
         record: &ReservedRecord,
         seal: &str,
@@ -244,7 +325,7 @@ impl SealFile {
             .file
             .write_at(seal.as_bytes(), record.offset as u64)
             .map_err(|_| continuity_seal_changed())?;
-        if written != UNSEALED_CONTINUITY.len() {
+        if written != record.field.placeholder().len() {
             return Err(continuity_seal_changed());
         }
         self.file
@@ -256,7 +337,7 @@ impl SealFile {
     }
 }
 
-fn seal_digest(
+pub(super) fn seal_digest(
     record: &ReservedRecord,
     file: &SealFile,
     observed: &StoredSourceObservation,
@@ -271,7 +352,7 @@ fn seal_digest(
     field(&mut digest, b"app.svode.legacy.post-retirement-seal.v1");
     // The complete canonical record includes original catalog bytes and
     // metadata, B0, host/account, candidate and physical layout bindings.
-    field(&mut digest, &record.canonical_unsealed);
+    field(&mut digest, &record.digest_record);
     field(&mut digest, &(record.offset as u64).to_le_bytes());
     file.identity.fingerprint(&mut digest);
     field(&mut digest, continuity.as_bytes());
@@ -335,7 +416,7 @@ impl Layout {
         {
             return Err(continuity_seal_changed());
         }
-        let record = ReservedRecord::new(transition)?;
+        let record = ReservedRecord::new(transition, ReservedField::Continuity)?;
         let mut file = SealFile::open(self, &locked.idle, &before.pending, incomplete)?;
         file.require_observed(&record.actual, &before.pending)?;
         let expected = seal_digest(&record, &file, &before)?;

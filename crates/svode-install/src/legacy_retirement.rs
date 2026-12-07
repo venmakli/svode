@@ -17,6 +17,13 @@ use crate::legacy_transition::{
 };
 use crate::{InstallError, LAUNCHER_BINARY, LAUNCHERS, Layout, RuntimeKind};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod selection;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use selection::SelectionObservation;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use selection::{SelectionLocation, observe_selection, select_stage, stage_selection};
+
 const BACKUP: &str = ".legacy-retired";
 pub(crate) const ORIGINAL_BINARIES: &[&str] =
     &["svode", "svode-mcp", "svode-lfs", "svode-launcher"];
@@ -571,6 +578,7 @@ pub(crate) fn verify_locations(
         retired_only,
         NamespacePermissions::Strict,
         false,
+        false,
     )
     .map(|_| ())
 }
@@ -583,6 +591,7 @@ fn observe_locations(
     retired_only: bool,
     permissions: NamespacePermissions,
     allow_uncreated_backup: bool,
+    selected_current: bool,
 ) -> Result<Vec<PathBuf>, InstallError> {
     plan.validate()?;
     let root = layout.root();
@@ -635,7 +644,9 @@ fn observe_locations(
         }
         let source = root.join(&entry.path);
         let target = backup.join(entry.backup_name()?);
-        let present = exists(&source)?;
+        // Only the already independently observed bound candidate at
+        // current may coexist with the retained original current alias.
+        let present = !(selected_current && entry.path == Path::new(CURRENT)) && exists(&source)?;
         let moved = exists(&target)?;
         if present == moved || (retired_only && present) {
             return Err(changed());
@@ -690,10 +701,50 @@ pub(crate) struct ReceiptTopologyObservation {
     // Separate final-boundary evidence; the retirement plan hash must keep
     // excluding ctime so its authorized renames can still reconcile.
     continuity_sha256: Option<String>,
+    unchanged_subtrees_sha256: Option<String>,
+    root_metadata: Option<crate::ObservedIdentity>,
+    selection: Option<SelectionObservation>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl ReceiptTopologyObservation {
+    pub(crate) fn require_only_selection_change(
+        &self,
+        after: &Self,
+        before_location: Option<SelectionLocation>,
+        after_location: SelectionLocation,
+    ) -> Result<(), InstallError> {
+        if self.placements != after.placements
+            || self.parents != after.parents
+            || self.candidate_physical != after.candidate_physical
+            || self.unchanged_subtrees_sha256.is_none()
+            || self.unchanged_subtrees_sha256 != after.unchanged_subtrees_sha256
+            // APFS directory link counts include non-directory entries.
+            // Creating the pre-B0 stage may increase that count; moving
+            // its name between two leaves in the same root must not.
+            || before_location.is_some() && self.root_metadata.as_ref().map(|root| root.links)
+                != after.root_metadata.as_ref().map(|root| root.links)
+            || self.selection_location() != before_location
+            || after.selection_location() != Some(after_location)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selection_location(&self) -> Option<SelectionLocation> {
+        self.selection.as_ref().map(|observed| observed.location)
+    }
+
+    pub(crate) fn selection_snapshot(
+        &self,
+    ) -> Result<(&crate::ObservedIdentity, &SelectionObservation), InstallError> {
+        Ok((
+            self.root_metadata.as_ref().ok_or_else(changed)?,
+            self.selection.as_ref().ok_or_else(changed)?,
+        ))
+    }
+
     pub(crate) fn continuity_sha256(&self) -> Option<&str> {
         self.continuity_sha256.as_deref()
     }
@@ -706,8 +757,18 @@ pub(crate) fn observe_receipted_topology(
     replacement: Option<&LauncherReplacement>,
     candidate: Option<&str>,
     retired_only: bool,
+    selection: Option<&crate::legacy_transition::LegacySelectionStage>,
 ) -> Result<ReceiptTopologyObservation, InstallError> {
     let root = layout.root();
+    let selected = selection
+        .map(|stage| {
+            if !retired_only {
+                return Err(changed());
+            }
+            observe_selection(layout, stage, candidate.ok_or_else(changed)?)
+        })
+        .transpose()?;
+    let selection_location = selected.as_ref().map(|observed| observed.location);
     let placements = match (replacement, candidate) {
         (Some(replacement), Some(candidate)) => observe_locations(
             layout,
@@ -717,6 +778,7 @@ pub(crate) fn observe_receipted_topology(
             retired_only,
             NamespacePermissions::ReceiptStrict,
             true,
+            selection_location == Some(SelectionLocation::Current),
         )?,
         (None, _) if !retired_only => plan
             .entries
@@ -737,6 +799,15 @@ pub(crate) fn observe_receipted_topology(
             .and_then(|name| name.to_str())
             .ok_or_else(changed)?;
         expected_root.insert(first.to_owned());
+    }
+    let selection_leaf = match (selection, selection_location) {
+        (Some(stage), Some(SelectionLocation::Staged)) => Some(stage.leaf.as_str()),
+        (Some(_), Some(SelectionLocation::Current)) => Some(CURRENT),
+        (None, None) => None,
+        _ => return Err(changed()),
+    };
+    if let Some(leaf) = selection_leaf {
+        expected_root.insert(leaf.to_owned());
     }
     let names: Vec<_> = expected_root.iter().map(String::as_str).collect();
     exact_children(root, &names)?;
@@ -763,16 +834,26 @@ pub(crate) fn observe_receipted_topology(
             fingerprint_with_permissions(&path, false, NamespacePermissions::ReceiptStrict)
         })
         .transpose()?;
-    let continuity_sha256 = if retired_only {
-        Some(post_retirement_fingerprint(root, &names)?)
+    let (continuity_sha256, unchanged_subtrees_sha256, root_metadata) = if retired_only {
+        let (continuity, subtrees, metadata) =
+            post_retirement_fingerprint(root, &names, selection_leaf)?;
+        (Some(continuity), Some(subtrees), Some(metadata))
     } else {
-        None
+        (None, None, None)
     };
+    if let (Some(stage), Some(observation)) = (selection, selected.as_ref())
+        && observe_selection(layout, stage, candidate.ok_or_else(changed)?)? != *observation
+    {
+        return Err(changed());
+    }
     Ok(ReceiptTopologyObservation {
         placements,
         parents,
         candidate_physical,
         continuity_sha256,
+        unchanged_subtrees_sha256,
+        root_metadata,
+        selection: selected,
     })
 }
 
@@ -783,9 +864,16 @@ pub(crate) fn observe_receipted_topology(
 /// its exact bytes and fixed physical identity are bound by the seal owner.
 /// Never scan the account home or unrelated shared package directories.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn post_retirement_fingerprint(root: &Path, names: &[&str]) -> Result<String, InstallError> {
+fn post_retirement_fingerprint(
+    root: &Path,
+    names: &[&str],
+    selection_leaf: Option<&str>,
+) -> Result<(String, String, crate::ObservedIdentity), InstallError> {
     let expected = [".legacy-retired", "bin", crate::update::PENDING, RUNTIMES];
-    if names.len() != expected.len() || expected.iter().any(|entry| !names.contains(entry)) {
+    if names.len() != expected.len() + usize::from(selection_leaf.is_some())
+        || expected.iter().any(|entry| !names.contains(entry))
+        || selection_leaf.is_some_and(|leaf| !names.contains(&leaf) || expected.contains(&leaf))
+    {
         return Err(changed());
     }
     let opened = open_directory(root)?;
@@ -798,7 +886,14 @@ fn post_retirement_fingerprint(root: &Path, names: &[&str]) -> Result<String, In
         return Err(changed());
     }
     let mut digest = Sha256::new();
-    field(&mut digest, b"app.svode.legacy.post-retirement-topology.v1");
+    field(
+        &mut digest,
+        if selection_leaf.is_some() {
+            b"app.svode.legacy.post-retirement-topology.v2"
+        } else {
+            b"app.svode.legacy.post-retirement-topology.v1"
+        },
+    );
     field(&mut digest, root.as_os_str().as_encoded_bytes());
     for bytes in [
         before.dev().to_le_bytes(),
@@ -823,10 +918,15 @@ fn post_retirement_fingerprint(root: &Path, names: &[&str]) -> Result<String, In
     ] {
         field(&mut digest, &bytes);
     }
+    let mut subtrees = Sha256::new();
+    field(&mut subtrees, b"app.svode.legacy.retired-subtrees.v1");
     exact_children(root, names)?;
     for name in names {
         field(&mut digest, name.as_bytes());
-        if *name != crate::update::PENDING {
+        if *name == crate::update::PENDING {
+            continue;
+        }
+        if selection_leaf.is_none() || Some(*name) == selection_leaf {
             hash_tree(
                 &root.join(name),
                 Path::new(name),
@@ -835,6 +935,19 @@ fn post_retirement_fingerprint(root: &Path, names: &[&str]) -> Result<String, In
                 NamespacePermissions::ReceiptContinuity,
             )?;
         }
+        if Some(*name) != selection_leaf {
+            hash_tree(
+                &root.join(name),
+                Path::new(name),
+                &mut subtrees,
+                false,
+                NamespacePermissions::ReceiptContinuity,
+            )?;
+        }
+    }
+    let subtrees = format!("{:x}", subtrees.finalize());
+    if selection_leaf.is_some() {
+        field(&mut digest, subtrees.as_bytes());
     }
     exact_children(root, names)?;
     require_directory(root, &opened)?;
@@ -846,7 +959,11 @@ fn post_retirement_fingerprint(root: &Path, names: &[&str]) -> Result<String, In
     {
         return Err(changed());
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok((
+        format!("{:x}", digest.finalize()),
+        subtrees,
+        crate::ObservedIdentity::from(&before),
+    ))
 }
 
 fn inspect_runtime(

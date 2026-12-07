@@ -1,11 +1,13 @@
-//! Offline candidate/retirement/B0 preparation in the same Layout owner.
-//! A returned boot boundary is not continuity, admission or rollback proof.
+//! Offline candidate preparation, stable retirement, sealed B0 and guarded
+//! B1 selection in the same Layout owner. All progress remains pending.
 
 use super::*;
-use crate::legacy_transition::StableRetirement;
+use crate::legacy_transition::{LegacyReceiptAdvance, StableRetirement, selection_unverified};
+use legacy_retirement::SelectionLocation;
 
 mod config;
 mod seal;
+mod selection;
 use config::BoundConfigTarget;
 
 #[derive(PartialEq, Eq)]
@@ -24,18 +26,40 @@ pub(super) struct StoredSourceObservation {
     pending: ObservedEntry,
 }
 
+impl StoredSourceObservation {
+    pub(super) fn has_selected_pointer(&self) -> bool {
+        self.topology.locations.selection_location() == Some(SelectionLocation::Current)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Advancement {
+    ProtectedSelection,
+    #[cfg(test)]
+    BootAndConfigOnly,
+}
+
+impl Advancement {
+    fn includes_selection(self) -> bool {
+        match self {
+            Self::ProtectedSelection => true,
+            #[cfg(test)]
+            Self::BootAndConfigOnly => false,
+        }
+    }
+}
+
 impl Layout {
-    /// Advance only a durable exact stored receipt. The sealed changed-boot
-    /// route closes only the exact bound product config mode (or absence).
-    /// No acquisition, reboot, candidate selection or serving follows. Every
-    /// restart begins with the current on-disk intent and fresh observation.
+    /// Advance only a durable exact stored receipt. A selected candidate
+    /// remains under the pending denial and grants no serving authority.
+    /// Every retry reopens the exact intent and fresh native observation.
     pub fn advance_legacy_receipt(
         &self,
         desktop: &DesktopRuntime<'_>,
         provider: &mut impl LegacyConfigTargetProvider,
         observe_boot: impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
-    ) -> Result<LegacyBootBoundary, InstallError> {
-        self.advance_legacy_receipt_with_pins(
+    ) -> Result<LegacyReceiptAdvance, InstallError> {
+        self.advance_selected_receipt_with_pins(
             desktop,
             provider,
             observe_boot,
@@ -43,18 +67,89 @@ impl Layout {
         )
     }
 
+    pub(super) fn advance_selected_receipt_with_pins(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+        provider: &mut impl LegacyConfigTargetProvider,
+        observe_boot: impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
+        verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
+    ) -> Result<LegacyReceiptAdvance, InstallError> {
+        self.advance_receipt_inner(
+            desktop,
+            provider,
+            observe_boot,
+            verify_pins,
+            Advancement::ProtectedSelection,
+        )
+        .map(|boundary| match boundary {
+            LegacyBootBoundary::AwaitingRestart => LegacyReceiptAdvance::AwaitingRestart,
+            LegacyBootBoundary::ChangedGeneration => LegacyReceiptAdvance::PreparedSelected,
+        })
+    }
+
+    // The older isolated B0/config fixtures exercise exactly those
+    // mechanisms without selecting a candidate. There is no production
+    // fallback to their pre-selection schema.
+    #[cfg(test)]
     pub(super) fn advance_legacy_receipt_with_pins(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+        provider: &mut impl LegacyConfigTargetProvider,
+        observe_boot: impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
+        verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
+    ) -> Result<LegacyBootBoundary, InstallError> {
+        self.advance_receipt_inner(
+            desktop,
+            provider,
+            observe_boot,
+            verify_pins,
+            Advancement::BootAndConfigOnly,
+        )
+    }
+
+    fn advance_receipt_inner(
         &self,
         desktop: &DesktopRuntime<'_>,
         provider: &mut impl LegacyConfigTargetProvider,
         mut observe_boot: impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
         verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
+        advancement: Advancement,
     ) -> Result<LegacyBootBoundary, InstallError> {
         let locked = self.lock_receipt(desktop)?;
         let mut transition = locked.existing.clone().ok_or_else(receipt_changed)?;
         // Resolve and observe before any new stage/retirement, then hold
         // the exact target/ancestor descriptor through B0 and the seal.
         let config = BoundConfigTarget::open(&locked, &transition, provider)?;
+        if advancement.includes_selection() {
+            if transition.boot_baseline.is_some() && transition.selection.is_none() {
+                return Err(selection_unverified());
+            }
+            if let Some(selection) = &transition.selection {
+                let candidate = transition
+                    .candidate
+                    .as_ref()
+                    .ok_or_else(selection_unverified)?;
+                if legacy_retirement::observe_selection(self, &selection.stage, &candidate.id)?
+                    .location
+                    == SelectionLocation::Current
+                {
+                    // The exact effect alone is not continuity. A crash
+                    // after this move cannot open a new seal-writing path.
+                    self.verify_prepared_selection(
+                        &locked,
+                        desktop,
+                        &transition,
+                        &config,
+                        provider,
+                        &mut observe_boot,
+                        &verify_pins,
+                    )?;
+                    return Ok(LegacyBootBoundary::ChangedGeneration);
+                }
+            }
+        } else if transition.selection.is_some() {
+            return Err(selection_unverified());
+        }
         let mut verify = |journal: &LegacyTransition, topology: &LegacyTransition| {
             self.require_stored_source(&locked, desktop, journal, topology, provider, &verify_pins)
                 .map(|_| ())
@@ -77,6 +172,10 @@ impl Layout {
                 &mut || Ok(()),
                 &mut verify,
             )?;
+        }
+        if advancement.includes_selection() && transition.selection.is_none() {
+            transition =
+                self.bind_selection_stage(&locked, desktop, transition, provider, &verify_pins)?;
         }
         let (boundary, transition) = self.observe_legacy_boot_boundary_locked(
             &locked.transaction,
@@ -104,6 +203,18 @@ impl Layout {
         // or mode closure. Changed boot must verify the exact sealed B0
         // before/after the narrow descriptor-only configuration operation.
         if boundary == LegacyBootBoundary::ChangedGeneration {
+            if advancement.includes_selection() {
+                self.prepare_candidate_selection(
+                    &locked,
+                    desktop,
+                    transition,
+                    &config,
+                    provider,
+                    &mut observe_boot,
+                    &verify_pins,
+                )?;
+                return Ok(boundary);
+            }
             self.close_bound_config(
                 &locked,
                 desktop,
@@ -115,6 +226,13 @@ impl Layout {
             )?;
             Ok(boundary)
         } else {
+            if transition
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.activation_intent != crate::legacy_transition::UNSEALED_INTENT)
+            {
+                return Err(selection_unverified());
+            }
             self.complete_or_verify_continuity(
                 &locked,
                 desktop,
@@ -226,18 +344,31 @@ impl Layout {
             .iter()
             .map(|entry| entry.path.clone())
             .collect::<Vec<_>>();
+        let mut old_executables = legacy_retirement::known_source_paths(
+            &locked.identity.path,
+            &paths,
+            topology
+                .candidate
+                .as_ref()
+                .map(|candidate| candidate.id.as_str()),
+            topology.launcher_replacement.as_ref(),
+        )?;
+        if let Some(selection) = &topology.selection {
+            for alias in [selection.stage.leaf.as_str(), crate::layout::CURRENT] {
+                old_executables.extend(
+                    crate::RUNTIME_BINARIES
+                        .into_iter()
+                        .chain([crate::LEGACY_SERVER_BINARY])
+                        .map(|name| locked.identity.path.join(alias).join("bin").join(name)),
+                );
+            }
+            old_executables.sort();
+            old_executables.dedup();
+        }
         let scope = LegacyReceiptScope {
             legacy_source_sha256: crate::legacy_catalog::source_fingerprint(&inventory)?,
             inventory: inventory.clone(),
-            old_executables: legacy_retirement::known_source_paths(
-                &locked.identity.path,
-                &paths,
-                topology
-                    .candidate
-                    .as_ref()
-                    .map(|candidate| candidate.id.as_str()),
-                topology.launcher_replacement.as_ref(),
-            )?,
+            old_executables,
         };
         // There is no first-acquisition branch in this operation. Each call
         // opens the exact currently recorded original catalog independently.
@@ -277,6 +408,14 @@ impl Layout {
             || topology.boot_baseline != journal.boot_baseline
             || topology.continuity_seal != journal.continuity_seal
             || topology.config_target != journal.config_target
+            || topology.selection != journal.selection
+                && !(journal.selection.is_none()
+                    && journal.boot_baseline.is_none()
+                    && topology.selection.as_ref().is_some_and(|selection| {
+                        selection.activation_intent == crate::legacy_transition::UNSEALED_INTENT
+                            && selection.selection_seal
+                                == crate::legacy_transition::UNSEALED_CONTINUITY
+                    }))
         {
             return Err(receipt_changed());
         }
@@ -340,7 +479,20 @@ impl Layout {
             topology.launcher_replacement.as_ref(),
             candidate.map(|c| c.id.as_str()),
             topology.progress == LegacyTransitionProgress::RetiredTopology,
+            topology
+                .selection
+                .as_ref()
+                .map(|selection| &selection.stage),
         )?;
+        if let Some(selection) = &topology.selection {
+            if locations.selection_location() == Some(SelectionLocation::Current)
+                && selection.activation_intent == crate::legacy_transition::UNSEALED_INTENT
+                || locations.selection_location() == Some(SelectionLocation::Staged)
+                    && selection.selection_seal != crate::legacy_transition::UNSEALED_CONTINUITY
+            {
+                return Err(selection_unverified());
+            }
+        }
         Ok(StoredTopology {
             original,
             plan,

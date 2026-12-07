@@ -12,9 +12,9 @@ use svode_core::{
     },
 };
 use svode_install::{
-    DesktopRuntime, InstallError, Layout, LegacyBootBoundary, LegacyBootGeneration,
-    LegacyBootPlatform, LegacyCatalogOrigin, LegacyConfigTargetProvider, LegacyReceiptPreparation,
-    LegacyReceiptProvider, LegacyReceiptScope, LegacyTransitionBinding,
+    DesktopRuntime, InstallError, Layout, LegacyBootGeneration, LegacyBootPlatform,
+    LegacyCatalogOrigin, LegacyConfigTargetProvider, LegacyReceiptAdvance,
+    LegacyReceiptPreparation, LegacyReceiptProvider, LegacyReceiptScope, LegacyTransitionBinding,
 };
 
 /// Prepare the installed first legacy transition (or observe the exact
@@ -43,11 +43,11 @@ async fn prepare_native_legacy_receipt_with(
     .await
 }
 
-/// Progress the stored native intent to sealed B0 or the exact bound
-/// changed-boot config closure. No caller input or network-capable
+/// Progress the stored native intent to sealed B0 or the protected
+/// candidate selection after exact changed-boot config closure. No caller input or network-capable
 /// acquisition provider exists on this path. Both results remain pending
 /// and grant neither admission, rollback nor reboot authority.
-pub async fn advance_native_legacy_receipt() -> Result<LegacyBootBoundary, InstallError> {
+pub async fn advance_native_legacy_receipt() -> Result<LegacyReceiptAdvance, InstallError> {
     run_native_legacy(
         None::<fn(&tokio::runtime::Handle) -> AcquisitionResult>,
         |layout, desktop, provider| {

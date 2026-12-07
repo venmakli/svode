@@ -199,7 +199,7 @@ impl Layout {
         if let Some(transition) = &locked.existing
             && !normalizable(transition)
         {
-            self.require_stored_source(
+            let observed = self.require_stored_source(
                 &locked,
                 desktop,
                 transition,
@@ -207,6 +207,11 @@ impl Layout {
                 provider,
                 &verify_pins,
             )?;
+            // This acquisition/preflight entrypoint has no B1 observer.
+            // Selected state belongs exclusively to offline advance.
+            if observed.has_selected_pointer() {
+                return Err(crate::legacy_transition::selection_unverified());
+            }
             return Ok(LegacyReceiptPreparation::LaterPending {
                 progress: transition.progress,
             });
@@ -603,6 +608,7 @@ mod tests {
     use super::*;
     mod config_binding;
     mod continuity;
+    mod selection;
     use crate::candidate_tree::tests::{
         Fixture, receipt_desktop, receipt_fixture, receipt_intent, replace_fixture_catalog_bytes,
     };
@@ -2072,7 +2078,7 @@ mod tests {
                 .layout
                 .advance_legacy_receipt(&fixture.desktop(), &mut provider, || Ok(b0.clone()))
                 .unwrap(),
-            LegacyBootBoundary::AwaitingRestart
+            crate::LegacyReceiptAdvance::AwaitingRestart
         );
         assert_retired_pending(&fixture, &original, &b0);
         assert_ne!(
@@ -2087,9 +2093,15 @@ mod tests {
                     'b'
                 )))
                 .unwrap(),
-            LegacyBootBoundary::ChangedGeneration
+            crate::LegacyReceiptAdvance::PreparedSelected
         );
-        assert_eq!(fs::read(fixture.journal()).unwrap(), bytes);
+        assert_ne!(fs::read(fixture.journal()).unwrap(), bytes);
+        let selected = transition(&fixture);
+        let stage = selected.selection.as_ref().unwrap();
+        assert_ne!(stage.selection_seal, UNSEALED_CONTINUITY);
+        assert_eq!(selected.catalog_receipt, original.catalog_receipt);
+        assert!(fixture.layout.guard_ordinary_pending().is_err());
+        assert!(fixture.layout.guard_stable_retirement().is_err());
         assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
     }
 

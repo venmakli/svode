@@ -15,7 +15,6 @@ pub use catalog_receipt::StoredLegacyTransitionCatalog;
 pub(crate) use catalog_receipt::receipt_changed;
 
 /// Exact placeholder reserved by the actual receipt-bound B0 owner.
-#[cfg(unix)]
 pub(crate) const UNSEALED_CONTINUITY: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -118,6 +117,15 @@ pub struct LegacyBootObservation {
 pub enum LegacyBootBoundary {
     AwaitingRestart,
     ChangedGeneration,
+}
+
+/// Receipt progression leaves the legacy journal pending even when an
+/// exact protected candidate pointer has been selected. Neither result is
+/// permission to serve or to settle work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyReceiptAdvance {
+    AwaitingRestart,
+    PreparedSelected,
 }
 
 /// Recorded progress only; even RetiredTopology must be reconciled with a
@@ -377,6 +385,51 @@ impl LauncherReplacement {
     }
 }
 
+/// The exact nonselectable native symlink, bound before B0. The stable
+/// physical fingerprint excludes only rename ctime; the stage fingerprint
+/// additionally includes that ctime until the exclusive selection move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacySelectionStage {
+    pub leaf: String,
+    pub physical_sha256: String,
+    pub staged_sha256: String,
+}
+
+impl LegacySelectionStage {
+    fn validate(&self) -> Result<(), InstallError> {
+        if !self
+            .leaf
+            .strip_prefix(".legacy-selection-")
+            .is_some_and(|suffix| {
+                suffix.len() == 32
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err(invalid());
+        }
+        validate_digest(&self.physical_sha256)?;
+        validate_digest(&self.staged_sha256)
+    }
+}
+
+pub(crate) const UNSEALED_INTENT: &str = concat!(
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000"
+);
+
+/// Fields reserved in the immutable B0 schema, not an ordinary pending
+/// generation or a second installation journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacySelection {
+    pub stage: LegacySelectionStage,
+    pub activation_intent: String,
+    pub selection_seal: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyTransition {
@@ -413,6 +466,12 @@ pub(crate) struct LegacyTransition {
         deserialize_with = "deserialize_present_config_target"
     )]
     pub config_target: Option<LegacyConfigTargetBinding>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_selection"
+    )]
+    pub selection: Option<LegacySelection>,
 }
 
 impl LegacyTransition {
@@ -435,6 +494,7 @@ impl LegacyTransition {
             catalog_receipt: None,
             continuity_seal: None,
             config_target: None,
+            selection: None,
         }
     }
 
@@ -496,6 +556,34 @@ impl LegacyTransition {
                 return Err(invalid());
             }
         }
+        if let Some(selection) = &self.selection {
+            selection.stage.validate()?;
+            validate_digest(&selection.selection_seal)?;
+            if selection.activation_intent.len() != 128 || !selection.activation_intent.is_ascii() {
+                return Err(invalid());
+            }
+            let (generation, digest) = selection.activation_intent.split_at(64);
+            validate_digest(generation)?;
+            validate_digest(digest)?;
+            let has_intent = selection.activation_intent != UNSEALED_INTENT;
+            let has_seal = selection.selection_seal != UNSEALED_CONTINUITY;
+            if self.progress != LegacyTransitionProgress::RetiredTopology
+                || self.catalog_receipt.is_none()
+                || self.candidate.is_none()
+                || self.stable_retirement.is_none()
+                || self.launcher_replacement.is_none()
+                || self.boot_baseline.is_some()
+                    && (self.config_target.is_none() || self.continuity_seal.is_none())
+                || has_intent
+                    && (self.boot_baseline.is_none()
+                        || generation == UNSEALED_CONTINUITY
+                        || digest == UNSEALED_CONTINUITY
+                        || self.continuity_seal.as_deref() == Some(UNSEALED_CONTINUITY))
+                || has_seal && !has_intent
+            {
+                return Err(invalid());
+            }
+        }
         Ok(())
     }
 
@@ -534,10 +622,24 @@ fn deserialize_present_seal<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_present_selection<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LegacySelection>, D::Error> {
+    LegacySelection::deserialize(deserializer).map(Some)
+}
+
 fn deserialize_present_config_target<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<LegacyConfigTargetBinding>, D::Error> {
     LegacyConfigTargetBinding::deserialize(deserializer).map(Some)
+}
+
+#[cfg(unix)]
+pub(crate) fn selection_unverified() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_SELECTION_UNVERIFIED",
+        "Exact pending legacy candidate selection or continuity is unverified",
+    )
 }
 
 #[cfg(unix)]
