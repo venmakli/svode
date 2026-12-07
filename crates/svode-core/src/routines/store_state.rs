@@ -413,6 +413,35 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(settled)
     }
 
+    /// Resolve only the exact original pending remote ACP intent. The
+    /// returned proof is neither a live action token nor a scope release.
+    pub async fn recover_marked_remote_acp(
+        &self,
+        intent_id: uuid::Uuid,
+        expected: &super::operational::DiscoveryRunIdentity<'_>,
+        observation: super::boot_witness::LocalBootObservation,
+        repository: &crate::git::access::PreparedRoutineRepository<'_>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<Option<super::automatic_admission::PriorRemoteRecovery>, RoutineStoreError> {
+        if intent_id.is_nil() {
+            return Err(unavailable_file());
+        }
+        let verify = || {
+            self.recheck_incarnation()?;
+            recheck()
+        };
+        super::automatic_admission::remote_recovery::recover_prior_remote(
+            &self.entry.pool,
+            self.identity,
+            intent_id,
+            expected,
+            observation,
+            repository,
+            verify,
+        )
+        .await
+    }
+
     async fn recheck_property_repository(
         &self,
         repository: Option<&crate::git::access::PreparedRoutineRepository<'_>>,

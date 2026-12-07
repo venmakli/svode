@@ -324,6 +324,24 @@ impl RoutineBootWitness {
         observed.valid() && self.physical_binding.as_ref() == Some(observed)
     }
 
+    /// Validate the immutable prior boot before an ACP row exists. This
+    /// observation is not release evidence for a bound execution scope.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn matches_prior_admission_boot(
+        &self,
+        admission: &RoutineRunAdmission,
+        routine_id: &str,
+        routine_run_id: &str,
+        launch_id: Option<&str>,
+        physical: &RoutinePhysicalBootBinding,
+        observation: LocalBootObservation,
+    ) -> bool {
+        self.matches(admission, routine_id, routine_run_id, launch_id)
+            && self.matches_physical(physical)
+            && self.scope.runtime.machine_id == observation.machine_id
+            && self.boot.ended_by(observation.boot)
+    }
+
     pub(super) fn matches(
         &self,
         admission: &RoutineRunAdmission,

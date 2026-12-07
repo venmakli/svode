@@ -2215,3 +2215,6 @@ async fn startup_recovery_current_marked_work_is_not_historical_inventory() {
 
 #[path = "routine_startup_acp_recovery_tests.rs"]
 mod startup_acp_recovery;
+
+#[path = "routine_startup_remote_recovery_tests.rs"]
+mod startup_remote_recovery;

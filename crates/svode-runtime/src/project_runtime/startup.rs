@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use svode_core::git::{access::RepositoryAccessState, cli::GitCli};
 use svode_core::index::IndexKey;
 use svode_core::page::{SpaceReadiness, registered_spaces, space_reference_status};
 use svode_core::project::registry;
@@ -400,6 +401,7 @@ impl StartupGate {
         address: &ProjectAddress,
         runtime: &ProjectRuntime,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        remote: Option<(&RepositoryAccessState, &GitCli)>,
     ) -> Result<bool, RoutineDiscoveryError> {
         let _scan = self.scan.lock().await;
         // No recovery writer may obtain authority from a previously clean
@@ -408,7 +410,7 @@ impl StartupGate {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let result = self
-            .recover_acp_initial(address, runtime, observe_boot)
+            .recover_acp_initial(address, runtime, observe_boot, remote)
             .await;
         if result.is_err() {
             self.unknown();
@@ -421,6 +423,7 @@ impl StartupGate {
         address: &ProjectAddress,
         runtime: &ProjectRuntime,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        remote: Option<(&RepositoryAccessState, &GitCli)>,
     ) -> Result<bool, RoutineDiscoveryError> {
         let unverified = || RoutineDiscoveryError::Unverified;
         let registrations = self.registrations()?;
@@ -468,6 +471,7 @@ impl StartupGate {
                     &marker,
                     &anchor,
                     observe_boot,
+                    remote,
                     current_startup,
                 )
                 .await?;
@@ -592,13 +596,38 @@ impl ProjectRuntime {
                 .map_err(RoutineBootRecoveryError::from)
                 .map_err(RoutineDiscoveryError::from)
         };
-        self.recover_startup_acp_inner(address, &observe).await
+        self.recover_startup_acp_inner(address, &observe, None)
+            .await
+    }
+
+    /// Prepared startup with the host's existing Git/access owner, also
+    /// recovering exact ACP remote intents that precede a run row. The
+    /// repository is derived from the anchored registered source, not a
+    /// supplied path, claim candidate, snapshot or proof.
+    pub async fn recover_startup_acp_project_with_remote(
+        &self,
+        address: &ProjectAddress,
+        access: &RepositoryAccessState,
+        cli: &GitCli,
+    ) -> Result<bool, RoutineDiscoveryError> {
+        let gate = self
+            .startup
+            .as_ref()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let observe = || {
+            observe_local_boot_session(&gate.host)
+                .map_err(RoutineBootRecoveryError::from)
+                .map_err(RoutineDiscoveryError::from)
+        };
+        self.recover_startup_acp_inner(address, &observe, Some((access, cli)))
+            .await
     }
 
     async fn recover_startup_acp_inner(
         &self,
         address: &ProjectAddress,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        remote: Option<(&RepositoryAccessState, &GitCli)>,
     ) -> Result<bool, RoutineDiscoveryError> {
         let gate = self
             .startup
@@ -610,7 +639,7 @@ impl ProjectRuntime {
             .map_err(|_| RoutineDiscoveryError::Unverified)?;
         let root = Path::new(&root.path).canonicalize()?;
         let _project = self.lifecycle_gate(&root).lock_owned().await;
-        gate.recover_acp(address, self, observe_boot).await
+        gate.recover_acp(address, self, observe_boot, remote).await
     }
 
     #[cfg(test)]
@@ -619,7 +648,20 @@ impl ProjectRuntime {
         address: &ProjectAddress,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
     ) -> Result<bool, RoutineDiscoveryError> {
-        self.recover_startup_acp_inner(address, observe_boot).await
+        self.recover_startup_acp_inner(address, observe_boot, None)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn recover_startup_acp_remote_with_test_observation(
+        &self,
+        address: &ProjectAddress,
+        access: &RepositoryAccessState,
+        cli: &GitCli,
+        observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+    ) -> Result<bool, RoutineDiscoveryError> {
+        self.recover_startup_acp_inner(address, observe_boot, Some((access, cli)))
+            .await
     }
 
     /// Initial observation uses only the existing current physical claim and

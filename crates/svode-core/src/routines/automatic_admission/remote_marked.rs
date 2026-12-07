@@ -379,6 +379,21 @@ async fn resolved_coordination_matches(
     request: &AutomaticAdmission,
     won: bool,
 ) -> Result<bool, RoutineStoreError> {
+    resolved_coordination_state(
+        connection,
+        request,
+        won,
+        if won { "active" } else { "completed" },
+    )
+    .await
+}
+
+pub(super) async fn resolved_coordination_state(
+    connection: &mut SqliteConnection,
+    request: &AutomaticAdmission,
+    won: bool,
+    state: &str,
+) -> Result<bool, RoutineStoreError> {
     match &request.coordination {
         AutomaticCoordination::Schedule { next, .. } => Ok(operational::schedule_state_on(
             connection,
@@ -402,7 +417,7 @@ async fn resolved_coordination_matches(
             let property_key = match_.as_ref().map(|m| m.field.as_str());
             let payload = sqlx::query_scalar::<_, String>("SELECT payload_json FROM routine_event_queue WHERE queue_key=? AND event_key=? AND owner_path=? AND routine_id=? AND definition_fingerprint=? AND event_type=? AND entry_path=? AND property_key IS ? AND state=?")
                 .bind(queue_key).bind(event_key).bind(request.owner_path()).bind(request.routine_id()).bind(request.definition_fingerprint()).bind(event.as_str()).bind(entry_path)
-                .bind(property_key).bind(if won { "active" } else { "completed" }).fetch_optional(connection).await?;
+                .bind(property_key).bind(state).fetch_optional(connection).await?;
             let Some(payload) = payload else {
                 return Ok(false);
             };

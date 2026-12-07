@@ -660,6 +660,24 @@ pub(super) async fn marked_candidate_absent(
     run_id: &str,
     launch_id: Option<&str>,
 ) -> Result<bool, RoutineStoreError> {
+    marked_candidate_absent_except_pending(
+        connection, owner_path, routine_id, run_id, launch_id, None,
+    )
+    .await
+}
+
+/// Prior remote recovery has independently validated its own exact pending
+/// journal. Use the existing absence/conflict owner for all other rows,
+/// excluding only that one key before its checked recovery transaction.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn marked_candidate_absent_except_pending(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    run_id: &str,
+    launch_id: Option<&str>,
+    exact_pending_key: Option<&str>,
+) -> Result<bool, RoutineStoreError> {
     Ok(!sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE routine_run_id = ? OR launch_id = ?)",
     )
@@ -668,7 +686,12 @@ pub(super) async fn marked_candidate_absent(
     .fetch_one(&mut *connection)
     .await?
         && !super::automatic_admission::conflicts_with_marked_no_effect(
-            connection, owner_path, routine_id, run_id, launch_id,
+            connection,
+            owner_path,
+            routine_id,
+            run_id,
+            launch_id,
+            exact_pending_key,
         )
         .await?)
 }

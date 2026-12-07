@@ -13,7 +13,11 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use svode_core::git::{
     GitError,
-    access::{PreparedRoutineRepository, RepositoryAccessReason, RoutineClaimAttempt},
+    access::{
+        ACCESS_STORE_FILE, PreparedRoutineRepository, RepositoryAccessReason,
+        RepositoryAccessState, RoutineClaimAttempt,
+    },
+    cli::GitCli,
     path::{RootMode, normalize_repo_relative},
 };
 use svode_core::routines::{
@@ -1442,6 +1446,7 @@ impl LocalOwner {
         marker: &RoutineDiscoveryMarker,
         anchor: &RoutineDiscoveryCut,
         observe_boot: &(dyn Fn() -> Result<LocalBootObservation, RoutineDiscoveryError> + Sync),
+        remote: Option<(&RepositoryAccessState, &GitCli)>,
         current_startup: impl Fn() -> bool + Sync,
     ) -> Result<RoutineRunChangeResult, RoutineDiscoveryError> {
         if marker.action() != RoutineActionType::RunAgent
@@ -1473,6 +1478,57 @@ impl LocalOwner {
                             check,
                         )
                         .await?;
+                    if result == RoutineRunChangeResult::NotFound
+                        && let Some((access, cli)) = remote
+                    {
+                        // Do not infer anything from the absent run. The
+                        // original store must own an exact durable pre-row
+                        // candidate, and the actual repository/access owner
+                        // must verify the same source without a capability probe.
+                        let source = self.observe_marker_source(host, lease, runtime, marker)?;
+                        let store = host.config_dir().join(ACCESS_STORE_FILE);
+                        let snapshot = access.snapshot(cli, &source.space_path, &store).await?;
+                        let Some(repository) = PreparedRoutineRepository::observe(
+                            access,
+                            cli,
+                            &source.space_path,
+                            &store,
+                            &snapshot,
+                        )
+                        .await?
+                        else {
+                            return Ok((result, false));
+                        };
+                        if !repository
+                            .repository_path()
+                            .starts_with(&source.project_path)
+                            || !source.space_path.starts_with(repository.repository_path())
+                        {
+                            return Err(RoutineDiscoveryError::Unverified);
+                        }
+                        let Some(proof) = verified
+                            .recover_marked_remote_acp(
+                                marker.intent_id(),
+                                &exact,
+                                observation,
+                                &repository,
+                                check,
+                            )
+                            .await?
+                        else {
+                            return Ok((result, false));
+                        };
+                        if !proof.matches_marker(
+                            binding.database,
+                            binding.intent_id,
+                            &exact,
+                            observation,
+                        ) {
+                            return Err(RoutineDiscoveryError::Unverified);
+                        }
+                        check()?;
+                        return Ok((RoutineRunChangeResult::Applied, true));
+                    }
                     if matches!(
                         result,
                         RoutineRunChangeResult::Applied | RoutineRunChangeResult::Settled

@@ -498,6 +498,29 @@ impl<'a> PreparedRoutineRepository<'a> {
         })
     }
 
+    /// Read retained exact claim history without creating a candidate,
+    /// granting permission, probing write capability or retrying its CAS.
+    pub(crate) async fn observe_candidate(
+        &self,
+        expected: &RoutineClaimAttempt,
+    ) -> Result<RoutineClaimObservation, GitError> {
+        if !self.verify_current(Some(expected)).await? {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        }
+        let observation = self
+            .access
+            .observe_routine_claim(self.cli, &self.physical.root, expected)
+            .await?;
+        if !self.verify_current(Some(expected)).await? {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        }
+        Ok(observation)
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) async fn submit_candidate(
         &self,

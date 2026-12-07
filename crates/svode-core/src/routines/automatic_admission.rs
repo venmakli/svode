@@ -25,10 +25,14 @@ use super::operational::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) mod remote_marked;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) mod remote_recovery;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use remote_marked::{
     MarkedRemoteAction, MarkedRemoteLoss, MarkedRemoteObservation, MarkedRemoteSubmission,
     MarkedRemoteSubmitted,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use remote_recovery::PriorRemoteRecovery;
 
 /// The scheduler's already evaluated coordination transition. This is
 /// compared to the actual operational row under the same transaction as
@@ -350,10 +354,13 @@ pub(super) async fn conflicts_with_marked_no_effect(
     routine_id: &str,
     run_id: &str,
     launch_id: Option<&str>,
+    exact_pending_key: Option<&str>,
 ) -> Result<bool, RoutineStoreError> {
     let rows = sqlx::query(&format!(
-        "SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE routine_run_id = ? OR phase IN ('prepared', 'intent') OR (owner_path = ? AND routine_id = ? AND phase IN ('admitted', 'action_permitted') AND NOT EXISTS (SELECT 1 FROM routine_runs WHERE routine_runs.routine_run_id = routine_automatic_admissions.routine_run_id))"
+        "SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE (? IS NULL OR run_key IS NOT ?) AND (routine_run_id = ? OR phase IN ('prepared', 'intent') OR (owner_path = ? AND routine_id = ? AND phase IN ('admitted', 'action_permitted') AND NOT EXISTS (SELECT 1 FROM routine_runs WHERE routine_runs.routine_run_id = routine_automatic_admissions.routine_run_id)))"
     ))
+    .bind(exact_pending_key)
+    .bind(exact_pending_key)
     .bind(run_id)
     .bind(owner_path)
     .bind(routine_id)
@@ -983,7 +990,18 @@ pub async fn recover_unsubmitted_claim(
     candidate: &RoutineClaimAttempt,
     ended: EndedRoutineOwner,
 ) -> Result<bool, RoutineStoreError> {
+    recover_unsubmitted_claim_inner(pool, candidate, ended, None, async || Ok(())).await
+}
+
+async fn recover_unsubmitted_claim_inner(
+    pool: &SqlitePool,
+    candidate: &RoutineClaimAttempt,
+    ended: EndedRoutineOwner,
+    expected: Option<&AutomaticAdmission>,
+    recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck().await?;
     let Some(row) = journal_by_key(&mut transaction, candidate.run_key()).await? else {
         return Ok(false);
     };
@@ -996,10 +1014,31 @@ pub async fn recover_unsubmitted_claim(
     {
         return Ok(false);
     }
-    sqlx::query("DELETE FROM routine_automatic_admissions WHERE run_key = ?")
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(expected) = expected {
+        if !remote_recovery::exact_pending_before_row(&mut transaction, &row, expected, candidate)
+            .await?
+            || !coordination_is_current(&mut transaction, expected).await?
+        {
+            return Ok(false);
+        }
+    }
+    let deleted = sqlx::query("DELETE FROM routine_automatic_admissions WHERE run_key = ?")
         .bind(candidate.run_key())
         .execute(&mut *transaction)
         .await?;
+    if deleted.rows_affected() != 1 {
+        return Ok(false);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(expected) = expected {
+        if !remote_recovery::exact_unsubmitted_no_effect(&mut transaction, expected).await? {
+            return Err(invalid("exact recovered remote prepare not confirmed"));
+        }
+        recheck().await?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = expected;
     transaction.commit().await?;
     Ok(true)
 }
@@ -1032,7 +1071,7 @@ async fn resolve_remote_automatic_inner(
     resolver: RemoteClaimResolver,
     observed_at: DateTime<Utc>,
     expected: Option<&AutomaticAdmission>,
-    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+    recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
 ) -> Result<(AutomaticAdmitResult, bool, Option<AdmittedPropertyAction>), RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck().await?;
@@ -1051,6 +1090,15 @@ async fn resolve_remote_automatic_inner(
             return Err(invalid("marked remote intent already changed"));
         }
         return Ok((AutomaticAdmitResult::Consumed, false, None));
+    }
+    let recovering = matches!(resolver, RemoteClaimResolver::Recovery(_));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if recovering && let Some(expected) = expected {
+        if !remote_recovery::exact_pending_before_row(&mut transaction, &row, expected, candidate)
+            .await?
+        {
+            return Err(invalid("exact prior remote pending intent changed"));
+        }
     }
     let request = row.intent.ok_or_else(|| invalid("missing claim intent"))?;
     if expected.is_some_and(|expected| expected != &request) {
@@ -1096,12 +1144,15 @@ async fn resolve_remote_automatic_inner(
         {
             return Err(invalid("exact remote loss not confirmed"));
         }
+        if recovering && expected.is_some() {
+            recheck().await?;
+        }
         transaction.commit().await?;
         return Ok((AutomaticAdmitResult::Consumed, expected.is_some(), None));
     }
     let mut record = admit(&mut transaction, &request).await?;
     advance_coordination(&mut transaction, &request, true).await?;
-    if matches!(resolver, RemoteClaimResolver::Recovery(_)) {
+    if recovering {
         settle_before_action(&mut transaction, &record, observed_at).await?;
         record = operational::run_by_id(&mut transaction, &request.routine_run_id)
             .await?
@@ -1109,25 +1160,37 @@ async fn resolve_remote_automatic_inner(
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if expected.is_some()
-        && !remote_marked::exact_resolved_win(&mut transaction, &request, proof, &record).await?
+        && !(if recovering {
+            record.terminal_observed_at.as_deref()
+                == Some(operational::timestamp(observed_at).as_str())
+                && remote_recovery::exact_recovered_win(&mut transaction, &request, proof, &record)
+                    .await?
+        } else {
+            remote_marked::exact_resolved_win(&mut transaction, &request, proof, &record).await?
+        })
     {
         return Err(invalid("exact remote winner not confirmed"));
     }
     // Capture the exact active event payload in the actual admission
     // transaction, before handing the marked property action to its owner.
-    let property =
-        if expected.is_some() && request.admission.executor == RoutineExecutionAgent::Runtime {
-            let journal = journal_by_run(&mut transaction, &record.routine_run_id)
+    let property = if !recovering
+        && expected.is_some()
+        && request.admission.executor == RoutineExecutionAgent::Runtime
+    {
+        let journal = journal_by_run(&mut transaction, &record.routine_run_id)
+            .await?
+            .ok_or_else(|| invalid("missing marked remote property journal"))?;
+        Some(
+            property_action_on(&mut transaction, &journal, &record, owner, "admitted")
                 .await?
-                .ok_or_else(|| invalid("missing marked remote property journal"))?;
-            Some(
-                property_action_on(&mut transaction, &journal, &record, owner, "admitted")
-                    .await?
-                    .ok_or_else(|| invalid("invalid marked remote property admission"))?,
-            )
-        } else {
-            None
-        };
+                .ok_or_else(|| invalid("invalid marked remote property admission"))?,
+        )
+    } else {
+        None
+    };
+    if recovering && expected.is_some() {
+        recheck().await?;
+    }
     transaction.commit().await?;
     Ok((
         AutomaticAdmitResult::Admitted(Box::new(record)),
@@ -2063,6 +2126,9 @@ pub async fn recover_automatic_before_action(
     Ok(AutomaticRecoveryResult::FailedBeforeAction)
 }
 
+const BEFORE_ACTION_FAILURE_DETAIL: &str =
+    "execution owner ended before admitting the automatic action";
+
 async fn settle_before_action(
     connection: &mut SqliteConnection,
     record: &RoutineRunRecord,
@@ -2075,7 +2141,7 @@ async fn settle_before_action(
         RoutineRunChange::Settle {
             status: RoutineRunTerminalStatus::Failed,
             reason: Some(RoutineRunReasonCode::DispatchFailed),
-            detail: Some("execution owner ended before admitting the automatic action"),
+            detail: Some(BEFORE_ACTION_FAILURE_DETAIL),
             refusal: None,
         },
         false,
