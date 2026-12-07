@@ -14,6 +14,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{DesktopRuntime, InstallError, Layout, LegacyRetiredInventory};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod config_target;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use config_target::{LegacyAppConfigTarget, LegacyAppConfigTargetObservation};
+
 /// Exact read-only observation given to the trusted native installation
 /// owner. It is not a public caller-provided migration receipt or an
 /// assertion about package provenance, process cessation, or admission.
@@ -638,6 +643,22 @@ impl LegacyAppConfigDirectory {
         }
         Ok(revised)
     }
+}
+
+/// One owner for the descriptor-only closure and exact pre/post verifier
+/// result. Native receipt-bound and older prepared fixtures use the same
+/// mode operation, neither grants operational ownership.
+pub(crate) fn close_verified_app_config<T: PartialEq>(
+    directory: &LegacyAppConfigDirectory,
+    mut verify: impl FnMut(&LegacyAppConfigPermissionObservation) -> Result<T, InstallError>,
+) -> Result<(), InstallError> {
+    let before = directory.observe()?;
+    let verified = verify(&before)?;
+    let after = directory.tighten(&before)?;
+    if verify(&after)? != verified {
+        return Err(crate::legacy_transition::boot_observation_changed());
+    }
+    Ok(())
 }
 
 fn app_config_mode(mode: u32) -> bool {

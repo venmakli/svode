@@ -78,7 +78,8 @@ pub use ownership::{
 pub use update::{InstallStatus, RuntimeLease, ServingBundle};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use update::{
-    LegacyCatalogOrigin, LegacyReceiptPreparation, LegacyReceiptProvider, LegacyReceiptScope,
+    LegacyCatalogOrigin, LegacyConfigTargetProvider, LegacyReceiptPreparation,
+    LegacyReceiptProvider, LegacyReceiptScope,
 };
 
 /// The existing native descriptor permission check, also usable by an

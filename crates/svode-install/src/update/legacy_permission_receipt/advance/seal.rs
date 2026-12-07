@@ -297,10 +297,11 @@ impl Layout {
         desktop: &DesktopRuntime<'_>,
         transition: &LegacyTransition,
         boundary: LegacyBootBoundary,
-        provider: &mut impl LegacyReceiptProvider,
+        config: &BoundConfigTarget,
+        provider: &mut impl LegacyConfigTargetProvider,
         observe_boot: &mut impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
         verify_pins: &impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
-    ) -> Result<LegacyBootBoundary, InstallError> {
+    ) -> Result<(LegacyBootBoundary, crate::LegacyBootGeneration), InstallError> {
         let recorded = transition
             .continuity_seal
             .as_ref()
@@ -315,6 +316,7 @@ impl Layout {
                 locked,
                 desktop,
                 journal,
+                config,
                 provider,
                 observe_boot,
                 verify_pins,
@@ -322,7 +324,7 @@ impl Layout {
         };
         // Root metadata is sampled after the final atomic B0 journal write
         // and directory sync. No previous returned observation is reused.
-        let (before, generation) = fresh(transition)?;
+        let (before, generation, before_config) = fresh(transition)?;
         let observed_boundary = if &generation == baseline {
             LegacyBootBoundary::AwaitingRestart
         } else {
@@ -339,8 +341,9 @@ impl Layout {
         let expected = seal_digest(&record, &file, &before)?;
         // Keep the exact native source/known-live/topology and boot stable
         // while opening and comparing the actual final pending descriptor.
-        let (current, current_generation) = fresh(transition)?;
-        if current != before || current_generation != generation {
+        let (current, current_generation, current_config) = fresh(transition)?;
+        if current != before || current_generation != generation || current_config != before_config
+        {
             return Err(continuity_seal_changed());
         }
         if !incomplete {
@@ -348,7 +351,7 @@ impl Layout {
                 return Err(continuity_seal_changed());
             }
             file.require_observed(&record.actual, &before.pending)?;
-            return Ok(observed_boundary);
+            return Ok((observed_boundary, generation));
         }
         let bytes = file.complete(&record, &expected, &before.pending, &locked.idle)?;
         let mut sealed = transition.clone();
@@ -356,11 +359,12 @@ impl Layout {
         if canonical_record(&sealed)? != bytes {
             return Err(continuity_seal_changed());
         }
-        let (after, after_generation) = fresh(&sealed)?;
+        let (after, after_generation, after_config) = fresh(&sealed)?;
         // The file's own timestamps/content necessarily changed, but all
         // exact native topology/source/boot fields and physical file
         // identity must be identical. Re-read the complete post-write bytes.
         if generation != after_generation
+            || before_config != after_config
             || before.binding != after.binding
             || before.inventory != after.inventory
             || before.topology != after.topology
@@ -371,6 +375,6 @@ impl Layout {
             return Err(continuity_seal_changed());
         }
         file.require_observed(&bytes, &after.pending)?;
-        Ok(LegacyBootBoundary::AwaitingRestart)
+        Ok((LegacyBootBoundary::AwaitingRestart, generation))
     }
 }

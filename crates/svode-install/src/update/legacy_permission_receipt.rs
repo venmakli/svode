@@ -64,6 +64,13 @@ pub trait LegacyReceiptProvider {
     ) -> Result<(LegacyTransitionBinding, CandidateTreeObservation), InstallError>;
 }
 
+/// Additional native effect of the actual B0/B1 owner. Resolve the fixed
+/// installed product config of the same verified native account afresh;
+/// never obtain a path from a client request or the saved binding.
+pub trait LegacyConfigTargetProvider: LegacyReceiptProvider {
+    fn resolve_config_target(&mut self) -> Result<PathBuf, InstallError>;
+}
+
 /// Prepared receipt status only. No variant grants serving, rollback,
 /// reboot, cessation or permission to retire.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -594,6 +601,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod config_binding;
     mod continuity;
     use crate::candidate_tree::tests::{
         Fixture, receipt_desktop, receipt_fixture, receipt_intent, replace_fixture_catalog_bytes,
@@ -1122,6 +1130,8 @@ mod tests {
         unavailable: bool,
         refuse_observation: bool,
         wrong_account: bool,
+        wrong_host: bool,
+        config_path: PathBuf,
     }
 
     impl<'a> FixtureProvider<'a> {
@@ -1137,6 +1147,13 @@ mod tests {
                 unavailable: false,
                 refuse_observation: false,
                 wrong_account: false,
+                wrong_host: false,
+                config_path: fixture
+                    .layout
+                    .root()
+                    .parent()
+                    .unwrap()
+                    .join("app.svode.desktop"),
             }
         }
 
@@ -1146,6 +1163,12 @@ mod tests {
                 self,
                 test_predecessor::verify,
             )
+        }
+    }
+
+    impl LegacyConfigTargetProvider for FixtureProvider<'_> {
+        fn resolve_config_target(&mut self) -> Result<PathBuf, InstallError> {
+            Ok(self.config_path.clone())
         }
     }
 
@@ -1210,6 +1233,9 @@ mod tests {
             binding.candidate_content_sha256 = self.fixture.desktop().immutable_image_sha256()?;
             if self.wrong_account {
                 binding.account_identity_sha256 = "9".repeat(64);
+            }
+            if self.wrong_host {
+                binding.host_identity_sha256 = "8".repeat(64);
             }
             if let LegacyCatalogOrigin::Stored(stored) = origin {
                 stored.require_same_tree(&tree)?;
@@ -1463,7 +1489,15 @@ mod tests {
         }
     }
 
-    fn advance_fixture<P: LegacyReceiptProvider>(
+    impl<F: FnMut(&LegacyReceiptScope) -> Result<(), InstallError>> LegacyConfigTargetProvider
+        for OfflineFixture<'_, F>
+    {
+        fn resolve_config_target(&mut self) -> Result<PathBuf, InstallError> {
+            self.provider.resolve_config_target()
+        }
+    }
+
+    fn advance_fixture<P: LegacyConfigTargetProvider>(
         fixture: &Bootstrap,
         provider: &mut P,
         generation: &crate::LegacyBootGeneration,

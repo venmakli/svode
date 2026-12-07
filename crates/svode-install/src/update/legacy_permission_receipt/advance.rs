@@ -4,7 +4,9 @@
 use super::*;
 use crate::legacy_transition::StableRetirement;
 
+mod config;
 mod seal;
+use config::BoundConfigTarget;
 
 #[derive(PartialEq, Eq)]
 struct StoredTopology {
@@ -23,13 +25,14 @@ pub(super) struct StoredSourceObservation {
 }
 
 impl Layout {
-    /// Advance only a durable exact stored receipt. No acquisition, reboot,
-    /// app configuration repair, candidate selection or serving follows from
-    /// this operation. Every restart begins with the current on-disk intent.
+    /// Advance only a durable exact stored receipt. The sealed changed-boot
+    /// route closes only the exact bound product config mode (or absence).
+    /// No acquisition, reboot, candidate selection or serving follows. Every
+    /// restart begins with the current on-disk intent and fresh observation.
     pub fn advance_legacy_receipt(
         &self,
         desktop: &DesktopRuntime<'_>,
-        provider: &mut impl LegacyReceiptProvider,
+        provider: &mut impl LegacyConfigTargetProvider,
         observe_boot: impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
     ) -> Result<LegacyBootBoundary, InstallError> {
         self.advance_legacy_receipt_with_pins(
@@ -43,12 +46,15 @@ impl Layout {
     pub(super) fn advance_legacy_receipt_with_pins(
         &self,
         desktop: &DesktopRuntime<'_>,
-        provider: &mut impl LegacyReceiptProvider,
+        provider: &mut impl LegacyConfigTargetProvider,
         mut observe_boot: impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
         verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
     ) -> Result<LegacyBootBoundary, InstallError> {
         let locked = self.lock_receipt(desktop)?;
         let mut transition = locked.existing.clone().ok_or_else(receipt_changed)?;
+        // Resolve and observe before any new stage/retirement, then hold
+        // the exact target/ancestor descriptor through B0 and the seal.
+        let config = BoundConfigTarget::open(&locked, &transition, provider)?;
         let mut verify = |journal: &LegacyTransition, topology: &LegacyTransition| {
             self.require_stored_source(&locked, desktop, journal, topology, provider, &verify_pins)
                 .map(|_| ())
@@ -76,12 +82,13 @@ impl Layout {
             &locked.transaction,
             &locked.idle,
             transition,
-            true,
+            Some(config.binding()),
             |journal| {
-                let (observed, generation) = self.observe_stored_boot(
+                let (observed, generation, _) = self.observe_stored_boot(
                     &locked,
                     desktop,
                     journal,
+                    &config,
                     provider,
                     &mut observe_boot,
                     &verify_pins,
@@ -93,17 +100,33 @@ impl Layout {
                 })
             },
         )?;
-        // No previously returned boot or source proof authorizes the seal.
-        // The final root snapshot is taken only after the atomic B0 write.
-        self.complete_or_verify_continuity(
-            &locked,
-            desktop,
-            &transition,
-            boundary,
-            provider,
-            &mut observe_boot,
-            &verify_pins,
-        )
+        // No previously returned boot or source proof authorizes the seal
+        // or mode closure. Changed boot must verify the exact sealed B0
+        // before/after the narrow descriptor-only configuration operation.
+        if boundary == LegacyBootBoundary::ChangedGeneration {
+            self.close_bound_config(
+                &locked,
+                desktop,
+                &transition,
+                &config,
+                provider,
+                &mut observe_boot,
+                &verify_pins,
+            )?;
+            Ok(boundary)
+        } else {
+            self.complete_or_verify_continuity(
+                &locked,
+                desktop,
+                &transition,
+                boundary,
+                &config,
+                provider,
+                &mut observe_boot,
+                &verify_pins,
+            )
+            .map(|(boundary, _)| boundary)
+        }
     }
 
     fn observe_stored_boot(
@@ -111,10 +134,24 @@ impl Layout {
         locked: &LockedReceipt,
         desktop: &DesktopRuntime<'_>,
         journal: &LegacyTransition,
-        provider: &mut impl LegacyReceiptProvider,
+        config: &BoundConfigTarget,
+        provider: &mut impl LegacyConfigTargetProvider,
         observe_boot: &mut impl FnMut() -> Result<crate::LegacyBootGeneration, InstallError>,
         verify_pins: &impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
-    ) -> Result<(StoredSourceObservation, crate::LegacyBootGeneration), InstallError> {
+    ) -> Result<
+        (
+            StoredSourceObservation,
+            crate::LegacyBootGeneration,
+            crate::legacy_permissions::LegacyAppConfigTargetObservation,
+        ),
+        InstallError,
+    > {
+        if journal.boot_baseline.is_some()
+            && journal.config_target.as_ref() != Some(config.binding())
+        {
+            return Err(crate::legacy_permissions::config_changed());
+        }
+        let config_before = config.observe(provider, journal.boot_baseline.is_some())?;
         let observed =
             self.require_stored_source(locked, desktop, journal, journal, provider, verify_pins)?;
         let generation = observe_boot()?;
@@ -125,7 +162,15 @@ impl Layout {
         {
             return Err(boot_observation_changed());
         }
-        Ok((observed, generation))
+        let changed_boot = journal
+            .boot_baseline
+            .as_ref()
+            .is_some_and(|baseline| baseline != &generation);
+        let config_after = config.observe(provider, changed_boot)?;
+        if config_after != config_before {
+            return Err(crate::legacy_permissions::config_changed());
+        }
+        Ok((observed, generation, config_after))
     }
 
     /// The journal must remain exactly the expected durable record, including
@@ -231,6 +276,7 @@ impl Layout {
             || topology.progress != journal.progress
             || topology.boot_baseline != journal.boot_baseline
             || topology.continuity_seal != journal.continuity_seal
+            || topology.config_target != journal.config_target
         {
             return Err(receipt_changed());
         }

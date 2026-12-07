@@ -2,7 +2,7 @@
 //! installation journal. Neither topology nor a boot baseline establishes
 //! cessation or grants permission to serve.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +145,92 @@ pub(crate) struct LegacyLayoutIdentity {
     pub path: PathBuf,
     pub directory: PhysicalDirectory,
     pub transaction_parent: PhysicalDirectory,
+}
+
+/// Physical native directory and exact mode only. Configuration contents,
+/// child names and directory data timestamps are not a B0/B1 binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConfigDirectoryBinding {
+    pub physical: PhysicalDirectory,
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "presence", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum LegacyConfigPresence {
+    Present {
+        parent: ConfigDirectoryBinding,
+        directory: ConfigDirectoryBinding,
+    },
+    Absent {
+        ancestor: PathBuf,
+        directory: ConfigDirectoryBinding,
+        missing: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacyConfigTargetBinding {
+    pub path: PathBuf,
+    pub target: LegacyConfigPresence,
+}
+
+impl LegacyConfigTargetBinding {
+    pub(crate) fn validate(&self) -> Result<(), InstallError> {
+        fn absolute(path: &Path) -> bool {
+            path.is_absolute()
+                && path
+                    .components()
+                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+                && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+        }
+        fn safe(directory: &ConfigDirectoryBinding) -> bool {
+            directory.mode <= 0o7777 && directory.mode & 0o7022 == 0
+        }
+        if !absolute(&self.path)
+            || self.path.file_name().and_then(|leaf| leaf.to_str()) != Some("app.svode.desktop")
+        {
+            return Err(invalid());
+        }
+        match &self.target {
+            LegacyConfigPresence::Present { parent, directory } => {
+                if !safe(parent)
+                    || !(directory.mode == 0o775 || safe(directory))
+                    || parent.physical.device != directory.physical.device
+                    || parent.physical.uid != directory.physical.uid
+                    || parent.physical.gid != directory.physical.gid
+                {
+                    return Err(invalid());
+                }
+            }
+            LegacyConfigPresence::Absent {
+                ancestor,
+                directory,
+                missing,
+            } => {
+                if !absolute(ancestor) || !safe(directory) || missing.is_empty() {
+                    return Err(invalid());
+                }
+                let mut reconstructed = ancestor.clone();
+                for part in missing {
+                    let mut components = part.components();
+                    let Some(Component::Normal(name)) = components.next() else {
+                        return Err(invalid());
+                    };
+                    if part.as_os_str() != name || components.next().is_some() {
+                        return Err(invalid());
+                    }
+                    reconstructed.push(part);
+                }
+                if reconstructed != self.path {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The exact unpublished generation and source description bound to the
@@ -321,6 +407,12 @@ pub(crate) struct LegacyTransition {
         deserialize_with = "deserialize_present_seal"
     )]
     pub continuity_seal: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_config_target"
+    )]
+    pub config_target: Option<LegacyConfigTargetBinding>,
 }
 
 impl LegacyTransition {
@@ -342,6 +434,7 @@ impl LegacyTransition {
             boot_baseline: None,
             catalog_receipt: None,
             continuity_seal: None,
+            config_target: None,
         }
     }
 
@@ -392,6 +485,17 @@ impl LegacyTransition {
                 return Err(invalid());
             }
         }
+        if let Some(config) = &self.config_target {
+            config.validate()?;
+            if self.catalog_receipt.is_none()
+                || self.boot_baseline.is_none()
+                || self.continuity_seal.is_none()
+                || config.path.starts_with(&self.layout.path)
+                || self.layout.path.starts_with(&config.path)
+            {
+                return Err(invalid());
+            }
+        }
         Ok(())
     }
 
@@ -428,6 +532,12 @@ fn deserialize_present_seal<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<String>, D::Error> {
     // Explicit null is malformed, not the compatibility missing field.
     String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_config_target<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LegacyConfigTargetBinding>, D::Error> {
+    LegacyConfigTargetBinding::deserialize(deserializer).map(Some)
 }
 
 #[cfg(unix)]

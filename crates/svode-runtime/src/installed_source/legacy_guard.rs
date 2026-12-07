@@ -13,8 +13,8 @@ use svode_core::{
 };
 use svode_install::{
     DesktopRuntime, InstallError, Layout, LegacyBootBoundary, LegacyBootGeneration,
-    LegacyBootPlatform, LegacyCatalogOrigin, LegacyReceiptPreparation, LegacyReceiptProvider,
-    LegacyReceiptScope, LegacyTransitionBinding,
+    LegacyBootPlatform, LegacyCatalogOrigin, LegacyConfigTargetProvider, LegacyReceiptPreparation,
+    LegacyReceiptProvider, LegacyReceiptScope, LegacyTransitionBinding,
 };
 
 /// Prepare the installed first legacy transition (or observe the exact
@@ -43,9 +43,10 @@ async fn prepare_native_legacy_receipt_with(
     .await
 }
 
-/// Progress the exact already stored native intent to its boot boundary.
-/// No caller input or network-capable acquisition provider exists on this
-/// path, and neither boot result permits runtime admission or reboot.
+/// Progress the stored native intent to sealed B0 or the exact bound
+/// changed-boot config closure. No caller input or network-capable
+/// acquisition provider exists on this path. Both results remain pending
+/// and grant neither admission, rollback nor reboot authority.
 pub async fn advance_native_legacy_receipt() -> Result<LegacyBootBoundary, InstallError> {
     run_native_legacy(
         None::<fn(&tokio::runtime::Handle) -> AcquisitionResult>,
@@ -75,6 +76,9 @@ where
         let installation = NativeInstallation::current().map_err(source_error)?;
         let home = effective_home().map_err(source_error)?;
         let account = read_account()?;
+        // A development/ambiguous account invocation must never repair
+        // the real installed product or influence the initial transition.
+        svode_core::runtime::device::installed_config_dir(&home).ok_or_else(config_error)?;
         let target = DesktopReleaseTarget::native().ok_or_else(unverified_source)?;
         let binaries = installation.root.root.join(target.binary_directory());
         let payload = installation.root.root.join(target.payload_directory());
@@ -126,11 +130,19 @@ struct NativeProvider<'a, F> {
 }
 
 impl<F> NativeProvider<'_, F> {
-    fn context(&self, scope: &LegacyReceiptScope) -> Result<(), InstallError> {
+    fn require_current_account(&self) -> Result<(), InstallError> {
         self.installation.require_current().map_err(source_error)?;
         if effective_home().map_err(source_error)? != self.home || read_account()? != self.account {
             return Err(unverified_source());
         }
+        if svode_core::runtime::device::installed_config_dir(&self.home).is_none() {
+            return Err(config_error());
+        }
+        Ok(())
+    }
+
+    fn context(&self, scope: &LegacyReceiptScope) -> Result<(), InstallError> {
+        self.require_current_account()?;
         let target = DesktopReleaseTarget::native().ok_or_else(unverified_source)?;
         let known: Vec<_> = scope
             .old_executables()
@@ -146,11 +158,22 @@ impl<F> NativeProvider<'_, F> {
         observe_known_live_sources(self.installation.current.path(), &known).map_err(|error| {
             InstallError::new("INSTALL_LEGACY_SOURCE_UNVERIFIED", error.to_string())
         })?;
-        self.installation.require_current().map_err(source_error)?;
-        if read_account()? != self.account || effective_home().map_err(source_error)? != self.home {
-            return Err(unverified_source());
+        self.require_current_account()
+    }
+}
+
+impl<F: FnOnce(&tokio::runtime::Handle) -> AcquisitionResult> LegacyConfigTargetProvider
+    for NativeProvider<'_, F>
+{
+    fn resolve_config_target(&mut self) -> Result<PathBuf, InstallError> {
+        self.require_current_account()?;
+        let path = svode_core::runtime::device::installed_config_dir(&self.home)
+            .ok_or_else(config_error)?;
+        self.require_current_account()?;
+        if svode_core::runtime::device::installed_config_dir(&self.home).as_ref() != Some(&path) {
+            return Err(config_error());
         }
-        Ok(())
+        Ok(path)
     }
 }
 
@@ -223,6 +246,13 @@ fn read_account() -> Result<NativeHostAccountDigests, InstallError> {
 
 fn source_error(error: InstalledSourceError) -> InstallError {
     InstallError::new("INSTALL_LEGACY_SOURCE_UNVERIFIED", error.to_string())
+}
+
+fn config_error() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_CONFIG_UNVERIFIED",
+        "The fixed installed product configuration is unavailable or selected by an ambiguous invocation",
+    )
 }
 
 fn unverified_source() -> InstallError {

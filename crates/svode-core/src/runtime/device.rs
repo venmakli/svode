@@ -49,6 +49,54 @@ pub fn config_dir() -> Option<PathBuf> {
     installation_dir(dirs::config_dir()?)
 }
 
+/// Resolve the fixed installed product for the independently verified
+/// native effective account. The supplied home is that account's native
+/// passwd path; a different invocation HOME or dev/QA identifier refuses. Linux retains
+/// the ordinary absolute XDG config-base semantics of the OS resolver.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn installed_config_dir(native_home: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    #[cfg(target_os = "macos")]
+    let xdg: Option<std::ffi::OsString> = None;
+    let identifier = std::env::var_os(PRODUCT_IDENTIFIER_ENV);
+    let ambient_home = std::env::var_os("HOME");
+    installed_config_dir_for_account(
+        native_home,
+        xdg.as_deref(),
+        identifier.as_deref(),
+        ambient_home.as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn installed_config_dir_for_account(
+    native_home: &Path,
+    xdg: Option<&std::ffi::OsStr>,
+    identifier: Option<&std::ffi::OsStr>,
+    ambient_home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if !native_home.is_absolute()
+        || native_home == Path::new("/")
+        || identifier
+            .is_some_and(|id| !id.is_empty() && id != std::ffi::OsStr::new(PRODUCT_IDENTIFIER))
+        || ambient_home.is_some_and(|home| !home.is_empty() && Path::new(home) != native_home)
+    {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let base = {
+        let _ = xdg;
+        native_home.join("Library/Application Support")
+    };
+    #[cfg(target_os = "linux")]
+    let base = xdg
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| native_home.join(".config"));
+    config_dir_in(&base, None)
+}
+
 /// Create missing installation config directories privately on Unix, regardless
 /// of a permissive umask. Existing directories are never changed; the local
 /// runtime still checks their ownership and permissions before admission.
@@ -137,6 +185,69 @@ mod tests {
         for escaping in ["..", ".", "../other", "a/b", "/abs"] {
             assert_eq!(config_dir_in(base, Some(escaping)), None, "{escaping}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn installed_product_config_uses_verified_account_and_standard_config_base() {
+        use std::ffi::OsStr;
+        let home = Path::new("/verified/account");
+        #[cfg(target_os = "macos")]
+        let ordinary = home.join("Library/Application Support/app.svode.desktop");
+        #[cfg(target_os = "linux")]
+        let ordinary = home.join(".config/app.svode.desktop");
+        for invalid in [None, Some(OsStr::new("")), Some(OsStr::new("relative"))] {
+            assert_eq!(
+                installed_config_dir_for_account(home, invalid, None, None),
+                Some(ordinary.clone())
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            installed_config_dir_for_account(
+                home,
+                Some(OsStr::new("/owned/xdg")),
+                Some(OsStr::new(PRODUCT_IDENTIFIER)),
+                Some(home.as_os_str())
+            ),
+            Some(PathBuf::from("/owned/xdg/app.svode.desktop"))
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            installed_config_dir_for_account(
+                home,
+                Some(OsStr::new("/owned/xdg")),
+                Some(OsStr::new(PRODUCT_IDENTIFIER)),
+                Some(home.as_os_str())
+            ),
+            Some(ordinary)
+        );
+        assert!(
+            installed_config_dir_for_account(
+                home,
+                None,
+                Some(OsStr::new("app.svode.desktop.dev")),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            installed_config_dir_for_account(
+                home,
+                None,
+                Some(OsStr::new("svode-fixture-other")),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            installed_config_dir_for_account(home, None, None, Some(OsStr::new("/other/home")))
+                .is_none()
+        );
+        assert!(
+            installed_config_dir_for_account(Path::new("relative"), None, None, None).is_none()
+        );
+        assert!(installed_config_dir_for_account(Path::new("/"), None, None, None).is_none());
     }
 
     #[cfg(unix)]

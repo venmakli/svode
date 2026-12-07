@@ -19,9 +19,9 @@ use crate::host_inspection::{
 use crate::layout::{self, Launchers, Layout, Runtime};
 use crate::legacy_transition::{
     LegacyBootBoundary, LegacyBootObservation, LegacyCandidate, LegacyCatalogReceipt,
-    LegacyLayoutIdentity, LegacyPendingRecord, LegacyRetiredInventory, LegacyTransition,
-    LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory, UNSEALED_CONTINUITY,
-    boot_observation_changed, continuity_seal_changed, receipt_changed,
+    LegacyConfigTargetBinding, LegacyLayoutIdentity, LegacyPendingRecord, LegacyRetiredInventory,
+    LegacyTransition, LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory,
+    UNSEALED_CONTINUITY, boot_observation_changed, continuity_seal_changed, receipt_changed,
 };
 use crate::{
     BUNDLE_HAS_SSH_BRIDGE, DesktopRuntime, InstallError, LAUNCHER_BINARY, PendingUpdate,
@@ -38,7 +38,8 @@ use crate::{
 mod legacy_permission_receipt;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use legacy_permission_receipt::{
-    LegacyCatalogOrigin, LegacyReceiptPreparation, LegacyReceiptProvider, LegacyReceiptScope,
+    LegacyCatalogOrigin, LegacyConfigTargetProvider, LegacyReceiptPreparation,
+    LegacyReceiptProvider, LegacyReceiptScope,
 };
 
 pub(crate) const PENDING: &str = "pending-install.json";
@@ -1065,7 +1066,7 @@ impl Layout {
         if transition.layout != identity {
             return Err(legacy_layout_changed());
         }
-        self.observe_legacy_boot_boundary_locked(&transaction, &idle, transition, false, |_| {
+        self.observe_legacy_boot_boundary_locked(&transaction, &idle, transition, None, |_| {
             observe()
         })
         .map(|(boundary, _)| boundary)
@@ -1076,16 +1077,19 @@ impl Layout {
         transaction: &File,
         idle: &File,
         mut transition: LegacyTransition,
-        reserve_continuity: bool,
+        config_target: Option<&LegacyConfigTargetBinding>,
         mut observe: impl FnMut(&LegacyTransition) -> Result<LegacyBootObservation, InstallError>,
     ) -> Result<(LegacyBootBoundary, LegacyTransition), InstallError> {
-        if (reserve_continuity
+        if (config_target.is_some()
             && (transition.catalog_receipt.is_none()
-                || (transition.boot_baseline.is_some() && transition.continuity_seal.is_none())))
-            || (!reserve_continuity && transition.continuity_seal.is_some())
+                || (transition.boot_baseline.is_some()
+                    && (transition.continuity_seal.is_none()
+                        || transition.config_target.as_ref() != config_target))))
+            || (config_target.is_none()
+                && (transition.continuity_seal.is_some() || transition.config_target.is_some()))
         {
-            // The explicit compatibility helper has no seal guard. It
-            // cannot interpret an actual reserved/sealed B0 as authority.
+            // The explicit compatibility helper has no seal/config guard,
+            // and an older unbound B0 can never be retrofitted.
             return Err(continuity_seal_changed());
         }
         if let Some(baseline) = &transition.boot_baseline {
@@ -1124,7 +1128,8 @@ impl Layout {
             return Ok((boundary, transition));
         }
         transition.boot_baseline = Some(observed.generation.clone());
-        if reserve_continuity {
+        if let Some(config) = config_target {
+            transition.config_target = Some(config.clone());
             transition.continuity_seal = Some(UNSEALED_CONTINUITY.to_owned());
         }
         transition.validate()?;
@@ -1160,7 +1165,9 @@ impl Layout {
             &crate::LegacyAppConfigPermissionObservation,
         ) -> Result<LegacyBootObservation, InstallError>,
     ) -> Result<(), InstallError> {
-        use crate::legacy_permissions::{LegacyAppConfigDirectory, config_changed};
+        use crate::legacy_permissions::{
+            LegacyAppConfigDirectory, close_verified_app_config, config_changed,
+        };
 
         let transaction = self.installation_lock()?;
         self.check_not_project()?;
@@ -1199,12 +1206,11 @@ impl Layout {
             .map_err(|e| InstallError::io(self.root(), e))?;
 
         let directory = LegacyAppConfigDirectory::open(config)?;
-        let before = directory.observe()?;
-        if before.path.starts_with(&identity.path) {
+        if config.starts_with(&identity.path) {
             return Err(config_changed());
         }
 
-        let mut verify = |expected: &crate::LegacyAppConfigPermissionObservation| {
+        let verify = |expected: &crate::LegacyAppConfigPermissionObservation| {
             self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
             if directory.observe()? != *expected {
                 return Err(config_changed());
@@ -1221,15 +1227,7 @@ impl Layout {
             }
             Ok(current)
         };
-        let verified = verify(&before)?;
-        let after = directory.tighten(&before)?;
-        // A post-check failure can leave the exact mode safely tightened,
-        // but must leave the original journal pending and return no proof.
-        // Retry starts with a fresh full-source/boot/continuity check.
-        if verify(&after)? != verified {
-            return Err(boot_observation_changed());
-        }
-        Ok(())
+        close_verified_app_config(&directory, verify)
     }
 
     fn require_legacy_boot_snapshot(
