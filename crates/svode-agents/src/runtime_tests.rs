@@ -7174,3 +7174,332 @@ async fn prepared_connection_requires_binding_before_agent_exec_and_is_not_reuse
         .unwrap();
     assert_tree_ended(independent).await;
 }
+
+/// Real stdio ACP peer behind the existing macOS prepared execution gate.
+/// The peer records each prompt it actually receives; all requests and
+/// replies stay in the fixture, with no provider or external service.
+#[cfg(target_os = "macos")]
+async fn scoped_fixture(
+    runtime: &AgentRuntime,
+    dir: &Path,
+    session_id: &str,
+) -> (ConnectionLease, SessionKey, PathBuf) {
+    let trace = dir.join(format!("{session_id}.prompts"));
+    let mut launch = sh_agent(&[
+        ("SVODE_SCOPE_SESSION", session_id),
+        ("SVODE_SCOPE_TRACE", trace.to_str().unwrap()),
+    ]);
+    launch.cwd = dir.to_owned();
+    launch.args[1] = r#"pending=''
+while IFS= read -r line; do
+  id=${line#'{"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$SVODE_SCOPE_SESSION";;
+    *'"method":"session/prompt"'*)
+      printf 'prompt\n' >> "$SVODE_SCOPE_TRACE"
+      case "$line" in
+        *'"text":"hold"'*) pending="$id";;
+        *'"text":"loss"'*) exit 0;;
+        *'"text":"max-tokens"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens"}}\n' "$id";;
+        *'"text":"max-turns"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_turn_requests"}}\n' "$id";;
+        *'"text":"refusal"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal"}}\n' "$id";;
+        *'"text":"typed-error"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"jetbrains":{"air":{"sessionFailure":{"severity":"error","title":"typed failure"}}}}}}\n' "$id";;
+        *'"text":"remote-error"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture error"}}\n' "$id";;
+        *'"text":"unknown-outcome"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"unknown"}}\n' "$id";;
+        *'"text":"malformed-outcome"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
+        *'"text":"malformed-error"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{}}\n' "$id";;
+        *'"text":"missing-envelope"'*) printf '{"id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+        *'"text":"ambiguous-envelope"'*) printf '{"jsonrpc":"2.0","id":%s,"result":null,"error":{"code":-32603,"message":"ambiguous"}}\n' "$id";;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+      esac;;
+    *'"method":"session/cancel"'*)
+      if [ -n "$pending" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$pending"
+        pending=''
+      fi;;
+  esac
+done"#.into();
+    let claim = runtime
+        .writers()
+        .claim_launch(session_id, Writer::Acp)
+        .unwrap();
+    let plan = ExecutionScopePlan::new();
+    let id = plan.id();
+    let lease = runtime
+        .connect_prepared(launch, plan, |witness| {
+            assert_eq!(witness.observation().id, id);
+            assert!(witness.awaiting_activation());
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    let key = runtime
+        .new_launch_session(lease.connection(), dir, &LaunchValues::default(), claim)
+        .await
+        .unwrap();
+    assert_eq!(key.session_id, session_id);
+    (lease, key, trace)
+}
+
+#[cfg(target_os = "macos")]
+async fn scoped_terminal(prompt: ScopedPrompt) -> Option<ScopedTerminalReceipt> {
+    tokio::time::timeout(Duration::from_secs(5), prompt.terminal())
+        .await
+        .expect("scoped prompt task finishes")
+}
+
+#[cfg(target_os = "macos")]
+fn received_prompts(trace: &Path) -> usize {
+    std::fs::read_to_string(trace).map_or(0, |text| text.lines().count())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_prompt_receipts_require_actual_definitive_current_turn_and_exact_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::default();
+    let (lease, key, trace) = scoped_fixture(&runtime, dir.path(), "first").await;
+    let (other, other_key, other_trace) = scoped_fixture(&runtime, dir.path(), "other").await;
+    let scope_id = lease.execution_scope().unwrap().observation().id;
+    let ordinary = runtime.acquire(sh_agent(&[])).await.unwrap();
+    assert!(ordinary.execution_scope().is_none());
+    let ordinary_key = runtime
+        .new_session(ordinary.connection(), dir.path(), &[])
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .prompt_scoped(
+                &ordinary,
+                &ordinary_key,
+                &[PromptPart::text("unbound")],
+                None,
+                None
+            )
+            .is_err()
+    );
+    assert!(
+        runtime
+            .subscribe(&ordinary_key)
+            .unwrap()
+            .snapshot
+            .turn
+            .turn_id
+            .is_none()
+    );
+    runtime
+        .close_connection(ordinary.connection())
+        .await
+        .unwrap();
+    let observer = observed(&runtime);
+    assert!(
+        runtime
+            .prompt_scoped(&other, &key, &[PromptPart::text("wrong")], None, None)
+            .is_err()
+    );
+    assert!(
+        runtime
+            .prompt_scoped(&lease, &other_key, &[PromptPart::text("wrong")], None, None)
+            .is_err()
+    );
+    assert_eq!(
+        (received_prompts(&trace), received_prompts(&other_trace)),
+        (0, 0)
+    );
+
+    let cases = [
+        ("end", StopReason::EndTurn, true),
+        ("max-tokens", StopReason::MaxTokens, true),
+        ("max-turns", StopReason::MaxTurnRequests, true),
+        ("refusal", StopReason::Refusal, true),
+        ("typed-error", StopReason::Error, true),
+        ("remote-error", StopReason::Error, true),
+        ("unknown-outcome", StopReason::Error, false),
+        ("malformed-outcome", StopReason::Error, false),
+        ("malformed-error", StopReason::Error, false),
+        ("missing-envelope", StopReason::EndTurn, false),
+        ("ambiguous-envelope", StopReason::Error, false),
+    ];
+    for (index, (text, outcome, definitive)) in cases.into_iter().enumerate() {
+        observer.release.add_permits(1);
+        let accepted = runtime
+            .prompt_scoped(&lease, &key, &[PromptPart::text(text)], None, None)
+            .unwrap();
+        let turn = accepted.turn_id().to_owned();
+        let receipt = scoped_terminal(accepted).await;
+        assert_eq!(receipt.is_some(), definitive, "{text}");
+        if let Some(receipt) = receipt {
+            assert_eq!(receipt.outcome(), outcome);
+            assert_eq!(receipt.origin(), ScopedTerminalOrigin::ProtocolResponse);
+            assert_eq!(receipt.scope().observation().id, scope_id);
+            assert!(receipt.scope().confirmed_cessation().is_none());
+            assert_eq!(receipt.session(), &key);
+            assert_eq!(receipt.turn_id(), turn);
+            assert!(receipt.is_for(&runtime, &lease, &key, &turn));
+            assert!(!receipt.is_for(&runtime, &other, &key, &turn));
+            assert!(!receipt.is_for(&runtime, &lease, &other_key, &turn));
+            assert!(!receipt.is_for(&runtime, &lease, &key, "different-turn"));
+            assert!(!receipt.is_for(&AgentRuntime::default(), &lease, &key, &turn));
+        }
+        let subscription = runtime.subscribe(&key).unwrap();
+        assert_eq!(
+            subscription.snapshot.turn.last_outcome,
+            Some(outcome),
+            "{text}"
+        );
+        assert_eq!(
+            subscription.snapshot.turn.turn_id.as_deref(),
+            Some(turn.as_str())
+        );
+        assert_eq!(observer.events().len(), (index + 1) * 2);
+        assert_eq!(
+            received_prompts(&trace),
+            index + 1,
+            "one accepted prompt is one dispatch"
+        );
+    }
+
+    // No scoped receipt for ordinary prompts or historical projection:
+    // the normal API still uses its own same task with no receipt handle.
+    observer.release.add_permits(1);
+    let mut subscription = runtime.subscribe(&key).unwrap();
+    let turn = runtime
+        .prompt(&key, &[PromptPart::text("ordinary")])
+        .unwrap();
+    follow(&mut subscription, |snapshot| {
+        idle(snapshot) && snapshot.turn.turn_id.as_deref() == Some(turn.as_str())
+    })
+    .await;
+    observer.until(24).await;
+    assert_eq!(received_prompts(&trace), 12);
+    assert_eq!(received_prompts(&other_trace), 0);
+    runtime.close_connection(lease.connection()).await.unwrap();
+    runtime.close_connection(other.connection()).await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_prompt_cancel_and_connection_loss_do_not_confuse_outcome_or_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::default();
+    let (lease, key, trace) = scoped_fixture(&runtime, dir.path(), "cancel").await;
+    let observer = observed(&runtime);
+    let hold = Arc::new(());
+    let accepted = runtime
+        .prompt_scoped(
+            &lease,
+            &key,
+            &[PromptPart::text("never-sent")],
+            None,
+            Some(hold.clone()),
+        )
+        .unwrap();
+    let before_send = accepted.turn_id().to_owned();
+    observer.until(1).await;
+    runtime.cancel(&key).unwrap();
+    observer.release.add_permits(1);
+    let receipt = scoped_terminal(accepted).await.unwrap();
+    assert_eq!(receipt.outcome(), StopReason::Cancelled);
+    assert_eq!(receipt.turn_id(), before_send);
+    assert_eq!(
+        receipt.origin(),
+        ScopedTerminalOrigin::CancelledBeforePrompt
+    );
+    assert_eq!(
+        Arc::strong_count(&hold),
+        2,
+        "existing observer retains the hold"
+    );
+    assert_eq!(received_prompts(&trace), 0);
+
+    // Actual prompt is in flight, and only the peer's correlated
+    // definitive cancelled response confirms it.
+    observer.release.add_permits(1);
+    let accepted = runtime
+        .prompt_scoped(&lease, &key, &[PromptPart::text("hold")], None, None)
+        .unwrap();
+    let in_flight = accepted.turn_id().to_owned();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received_prompts(&trace) != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    runtime.cancel(&key).unwrap();
+    let receipt2 = scoped_terminal(accepted).await.unwrap();
+    assert_eq!(receipt2.outcome(), StopReason::Cancelled);
+    assert_eq!(receipt2.origin(), ScopedTerminalOrigin::ProtocolResponse);
+    assert!(receipt2.is_for(&runtime, &lease, &key, &in_flight));
+    assert!(!receipt.is_for(&runtime, &lease, &key, &in_flight));
+    assert!(receipt2.scope().confirmed_cessation().is_none());
+
+    // Abandoning the delivery is not another execution or lost projection.
+    let abandoned = runtime
+        .prompt_scoped(&lease, &key, &[PromptPart::text("abandoned")], None, None)
+        .unwrap();
+    let abandoned_turn = abandoned.turn_id().to_owned();
+    drop(abandoned);
+    let mut subscription = runtime.subscribe(&key).unwrap();
+    observer.release.add_permits(1);
+    follow(&mut subscription, |snapshot| {
+        idle(snapshot) && snapshot.turn.turn_id.as_deref() == Some(abandoned_turn.as_str())
+    })
+    .await;
+    observer.until(6).await;
+    assert_eq!(received_prompts(&trace), 2);
+
+    let accepted = runtime
+        .prompt_scoped(&lease, &key, &[PromptPart::text("loss")], None, None)
+        .unwrap();
+    observer.release.add_permits(1);
+    assert!(scoped_terminal(accepted).await.is_none());
+    assert_eq!(received_prompts(&trace), 3);
+    assert_eq!(
+        runtime.subscribe(&key).unwrap().snapshot.turn.last_outcome,
+        Some(StopReason::Interrupted)
+    );
+
+    // An accepted turn retired before the provider prompt is sent cannot
+    // later confirm an ordinary result, even if a session key is retained.
+    let first_dir = dir.path().join("retired-first");
+    let second_dir = dir.path().join("retired-second");
+    std::fs::create_dir(&first_dir).unwrap();
+    std::fs::create_dir(&second_dir).unwrap();
+    let (retired, key, trace) = scoped_fixture(&runtime, &first_dir, "retired").await;
+    let accepted = runtime
+        .prompt_scoped(&retired, &key, &[PromptPart::text("retired")], None, None)
+        .unwrap();
+    observer.until(9).await;
+    runtime
+        .close_connection(retired.connection())
+        .await
+        .unwrap();
+    let (replacement, new_key, new_trace) = scoped_fixture(&runtime, &second_dir, "retired").await;
+    assert_eq!(new_key, key);
+    let next = runtime
+        .prompt_scoped(
+            &replacement,
+            &new_key,
+            &[PromptPart::text("replacement")],
+            None,
+            None,
+        )
+        .unwrap();
+    let next_turn = next.turn_id().to_owned();
+    observer.until(10).await;
+    observer.release.add_permits(2);
+    assert!(scoped_terminal(accepted).await.is_none());
+    let new_receipt = scoped_terminal(next).await.unwrap();
+    assert!(new_receipt.is_for(&runtime, &replacement, &key, &next_turn));
+    assert!(!new_receipt.is_for(&runtime, &retired, &key, &next_turn));
+    assert_eq!(new_receipt.outcome(), StopReason::EndTurn);
+    assert_eq!(received_prompts(&trace), 0);
+    assert_eq!(received_prompts(&new_trace), 1);
+    assert_eq!(observer.events().len(), 12);
+    runtime
+        .close_connection(replacement.connection())
+        .await
+        .unwrap();
+}

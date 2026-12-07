@@ -286,9 +286,9 @@ impl Projection {
         turn_id: &str,
         reason: StopReason,
         error: Option<TurnError>,
-    ) {
+    ) -> bool {
         if !self.turn_active() || self.snapshot.turn.turn_id.as_deref() != Some(turn_id) {
-            return;
+            return false;
         }
         if let Some(pending) = self.snapshot.pending.clone() {
             self.resolve_pending(&pending.id, Self::pending_outcome(reason), None);
@@ -328,13 +328,16 @@ impl Projection {
             has_detail: false,
         });
         self.set_turn(Some(turn_id.to_string()), TurnPhase::None, Some(reason));
+        true
     }
 
     /// The connection is gone: the active turn ends `interrupted` and an open
     /// request expires.
     pub(crate) fn interrupt(&mut self) {
         match self.current_turn() {
-            Some(turn_id) => self.finish_turn(&turn_id, StopReason::Interrupted, None),
+            Some(turn_id) => {
+                self.finish_turn(&turn_id, StopReason::Interrupted, None);
+            }
             None => {
                 if let Some(pending) = self.snapshot.pending.clone() {
                     self.resolve_pending(&pending.id, InteractionState::Expired, None);

@@ -20,7 +20,7 @@ use svode_core::process::{
 };
 use svode_core::runtime::session_origin::PendingSessionOrigin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::acp::normalize::{self, Normalized};
@@ -385,6 +385,96 @@ pub struct SessionWriterWitness {
     session: Weak<Session>,
     connection: Weak<Connection>,
     claim: WriterClaimWitness,
+}
+
+/// An accepted scoped prompt, not another owner of its task. The task
+/// continues normally if the host abandons this one-shot receipt.
+pub struct ScopedPrompt {
+    turn_id: String,
+    terminal: oneshot::Receiver<ScopedTerminalReceipt>,
+}
+
+impl ScopedPrompt {
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// None means the task did not confirm a definitive ordinary result.
+    pub async fn terminal(self) -> Option<ScopedTerminalReceipt> {
+        self.terminal.await.ok()
+    }
+}
+
+/// Where this definitive result came from. An accepted turn cancelled
+/// during the existing before-prompt observer must not imply a sent prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopedTerminalOrigin {
+    ProtocolResponse,
+    CancelledBeforePrompt,
+}
+
+/// Non-persistable evidence of one ordinary terminal outcome applied by
+/// the prompt task of this exact scoped connection/session/turn. This is
+/// not caller authority, a process-cessation proof or permission to end
+/// a durable run. The host must compare it against the admitted work.
+pub struct ScopedTerminalReceipt {
+    binding: SessionWriterWitness,
+    scope: ExecutionScopeWitness,
+    turn_id: String,
+    outcome: StopReason,
+    origin: ScopedTerminalOrigin,
+}
+
+impl ScopedTerminalReceipt {
+    pub fn scope(&self) -> &ExecutionScopeWitness {
+        &self.scope
+    }
+
+    pub fn outcome(&self) -> StopReason {
+        self.outcome
+    }
+
+    pub fn origin(&self) -> ScopedTerminalOrigin {
+        self.origin
+    }
+
+    pub fn session(&self) -> &SessionKey {
+        &self.binding.key
+    }
+
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// Match the original accepted work, without interpreting later
+    /// connection/session state as proof for another turn or admission.
+    pub fn is_for(
+        &self,
+        runtime: &AgentRuntime,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        turn_id: &str,
+    ) -> bool {
+        self.binding.runtime.ptr_eq(&Arc::downgrade(&runtime.inner))
+            && self
+                .binding
+                .connection
+                .ptr_eq(&Arc::downgrade(&lease.connection))
+            && self.binding.connection_id == lease.id
+            && &self.binding.key == key
+            && self.turn_id == turn_id
+    }
+}
+
+struct ScopedPromptRequest<'a> {
+    lease: &'a ConnectionLease,
+    terminal: oneshot::Sender<ScopedTerminalReceipt>,
+}
+
+struct ScopedPromptBinding {
+    writer: SessionWriterWitness,
+    scope: ExecutionScopeWitness,
+    terminal: oneshot::Sender<ScopedTerminalReceipt>,
 }
 
 /// Weak proof of one exact live projection and its observed file reference.
@@ -872,22 +962,7 @@ impl AgentRuntime {
         key: &SessionKey,
     ) -> Option<SessionWriterWitness> {
         self.with_session_writer(id, key, |session, connection, claim| {
-            let claim = claim.witness();
-            if !self.inner.writers.is_current_witness(
-                &claim,
-                &WriterTarget::Session(key.clone()),
-                Writer::Acp,
-            ) {
-                return None;
-            }
-            Some(SessionWriterWitness {
-                runtime: Arc::downgrade(&self.inner),
-                key: key.clone(),
-                connection_id: id,
-                session: Arc::downgrade(session),
-                connection: Arc::downgrade(connection),
-                claim,
-            })
+            self.session_writer_witness(id, key, session, connection, claim)
         })
     }
 
@@ -907,27 +982,74 @@ impl AgentRuntime {
             return false;
         }
         self.with_session_writer(id, key, |session, connection, claim| {
-            Some(
-                witness.session.ptr_eq(&Arc::downgrade(session))
-                    && witness.connection.ptr_eq(&Arc::downgrade(connection))
-                    && witness.claim.same_claim_generation(&claim.witness())
-                    && self.inner.writers.is_current_witness(
-                        &witness.claim,
-                        &WriterTarget::Session(key.clone()),
-                        Writer::Acp,
-                    ),
-            )
+            Some(self.matches_session_writer(witness, session, connection, claim))
         })
         .unwrap_or(false)
     }
 
-    /// Inspect the existing owners under their locks, without an await or
-    /// the projection lock. The connection map precedes connection state
-    /// and routes; the session writer precedes its registry (as on drop).
+    fn session_writer_witness(
+        &self,
+        id: ConnectionId,
+        key: &SessionKey,
+        session: &Arc<Session>,
+        connection: &Arc<Connection>,
+        claim: &WriterClaim,
+    ) -> Option<SessionWriterWitness> {
+        let claim = claim.witness();
+        if !self.inner.writers.is_current_witness(
+            &claim,
+            &WriterTarget::Session(key.clone()),
+            Writer::Acp,
+        ) {
+            return None;
+        }
+        Some(SessionWriterWitness {
+            runtime: Arc::downgrade(&self.inner),
+            key: key.clone(),
+            connection_id: id,
+            session: Arc::downgrade(session),
+            connection: Arc::downgrade(connection),
+            claim,
+        })
+    }
+
+    fn matches_session_writer(
+        &self,
+        witness: &SessionWriterWitness,
+        session: &Arc<Session>,
+        connection: &Arc<Connection>,
+        claim: &WriterClaim,
+    ) -> bool {
+        witness.runtime.ptr_eq(&Arc::downgrade(&self.inner))
+            && witness.session.ptr_eq(&Arc::downgrade(session))
+            && witness.connection.ptr_eq(&Arc::downgrade(connection))
+            && witness.claim.same_claim_generation(&claim.witness())
+            && self.inner.writers.is_current_witness(
+                &witness.claim,
+                &WriterTarget::Session(witness.key.clone()),
+                Writer::Acp,
+            )
+    }
+
+    /// Inspect the existing owners under their locks, without an await.
+    /// The connection map precedes connection state and routes; the
+    /// session writer precedes its registry (as on drop). A caller needing
+    /// the projection must acquire it before this inspection, as Session::end
+    /// does; the callback must not acquire the projection lock.
     fn with_session_writer<T>(
         &self,
         id: ConnectionId,
         key: &SessionKey,
+        inspect: impl FnOnce(&Arc<Session>, &Arc<Connection>, &WriterClaim) -> Option<T>,
+    ) -> Option<T> {
+        self.with_session_claim(id, key, true, inspect)
+    }
+
+    fn with_session_claim<T>(
+        &self,
+        id: ConnectionId,
+        key: &SessionKey,
+        require_prompted: bool,
         inspect: impl FnOnce(&Arc<Session>, &Arc<Connection>, &WriterClaim) -> Option<T>,
     ) -> Option<T> {
         let connections = self.inner.connections.lock().ok()?;
@@ -936,8 +1058,9 @@ impl AgentRuntime {
         let session = sessions.get(key)?;
         if !Arc::ptr_eq(&session.connection, connection)
             || session.key() != *key
-            || !session.listed.load(Ordering::Acquire)
-            || session.unprompted.load(Ordering::Acquire)
+            || (require_prompted
+                && (!session.listed.load(Ordering::Acquire)
+                    || session.unprompted.load(Ordering::Acquire)))
         {
             return None;
         }
@@ -2138,6 +2261,34 @@ impl AgentRuntime {
         )
     }
 
+    /// The same prompt task, narrowed to a host's actual prepared
+    /// connection lease. No catalogue/read-only/unbound writer can opt in.
+    /// A new launch's canonical writer can accept its first prompt here.
+    pub fn prompt_scoped(
+        &self,
+        lease: &ConnectionLease,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+    ) -> Result<ScopedPrompt, AgentRuntimeError> {
+        let (terminal, receiver) = oneshot::channel();
+        let turn_id = self.prompt_inner(
+            key,
+            parts,
+            mark,
+            None,
+            hold,
+            svode_core::git::version_context::VersionWork::current(),
+            None,
+            Some(ScopedPromptRequest { lease, terminal }),
+        )?;
+        Ok(ScopedPrompt {
+            turn_id,
+            terminal: receiver,
+        })
+    }
+
     pub(crate) fn prompt_admitted(
         &self,
         key: &SessionKey,
@@ -2147,6 +2298,29 @@ impl AgentRuntime {
         hold: Option<TurnHold>,
         version_work: Option<svode_core::git::version_context::VersionWork>,
         admission: Option<&dyn prompt::PromptAdmission>,
+    ) -> Result<String, AgentRuntimeError> {
+        self.prompt_inner(
+            key,
+            parts,
+            mark,
+            origin,
+            hold,
+            version_work,
+            admission,
+            None,
+        )
+    }
+
+    fn prompt_inner(
+        &self,
+        key: &SessionKey,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        origin: Option<&PendingSessionOrigin>,
+        hold: Option<TurnHold>,
+        version_work: Option<svode_core::git::version_context::VersionWork>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+        scoped: Option<ScopedPromptRequest<'_>>,
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
@@ -2163,19 +2337,60 @@ impl AgentRuntime {
         let blocks = prompt::blocks(parts, images)?;
         let (text, segments) = prompt::message(parts);
         let turn_id = ulid::Ulid::new().to_string().to_ascii_lowercase();
-        {
+        let scoped = {
             let mut projection = session.projection.lock().unwrap();
             if projection.turn_active() {
                 return Err(AgentRuntimeError::TurnActive);
             }
-            if let Some(origin) = origin {
-                record_origin(key, origin)?;
+            if let Some(scoped) = scoped {
+                // Use the existing owner locks for the canonical fresh
+                // launch's actual claim and begin its turn while they agree.
+                // Session::end takes projection before writer as well.
+                Some(
+                    self.with_session_claim(
+                        scoped.lease.id,
+                        key,
+                        false,
+                        |current, connection, claim| {
+                            if !Arc::ptr_eq(current, &session)
+                                || !Arc::ptr_eq(connection, &scoped.lease.connection)
+                            {
+                                return None;
+                            }
+                            let scope = connection.execution_scope.clone()?;
+                            if scope.awaiting_activation() {
+                                return None;
+                            }
+                            let writer = self.session_writer_witness(
+                                scoped.lease.id,
+                                key,
+                                current,
+                                connection,
+                                claim,
+                            )?;
+                            connection.rpc.while_open(|| {
+                                projection.begin_turn(&turn_id, &text, segments);
+                                ScopedPromptBinding {
+                                    writer,
+                                    scope,
+                                    terminal: scoped.terminal,
+                                }
+                            })
+                        },
+                    )
+                    .ok_or(AgentRuntimeError::WriterRequired)?,
+                )
+            } else {
+                if let Some(origin) = origin {
+                    record_origin(key, origin)?;
+                }
+                if let Some(admission) = admission {
+                    admission.claim(key, &turn_id)?;
+                }
+                projection.begin_turn(&turn_id, &text, segments);
+                None
             }
-            if let Some(admission) = admission {
-                admission.claim(key, &turn_id)?;
-            }
-            projection.begin_turn(&turn_id, &text, segments);
-        }
+        };
         session.first_prompt.lock().unwrap().get_or_insert(text);
         if session.unprompted.swap(false, Ordering::Relaxed)
             && session.connection.draft_session.deletes()
@@ -2207,38 +2422,96 @@ impl AgentRuntime {
                 observer.began(&boundary, version_work).await;
             }
             let cancelled = session.projection.lock().unwrap().cancel_requested();
-            let (reason, error) = if cancelled {
-                (StopReason::Cancelled, None)
+            let (reason, mut error, definitive) = if cancelled {
+                (StopReason::Cancelled, None, true)
             } else {
-                match session
+                let (response, definitive) = session
                     .connection
-                    .call(acp::SESSION_PROMPT, request, None)
-                    .await
-                {
+                    .call_observed(acp::SESSION_PROMPT, request, None)
+                    .await;
+                match response {
                     Ok(response) => match normalize::prompt_outcome(response) {
-                        Ok(outcome) => outcome,
+                        Ok((reason, error)) => (reason, error, definitive),
                         Err(message) => {
                             session.connection.set_state(ConnectionState::Degraded);
-                            (StopReason::Error, Some(message.into()))
+                            (StopReason::Error, Some(message.into()), false)
                         }
                     },
-                    Err(AgentRuntimeError::ConnectionClosed) => (StopReason::Interrupted, None),
-                    Err(error) => (StopReason::Error, Some(error.to_string().into())),
+                    Err(AgentRuntimeError::ConnectionClosed) => {
+                        (StopReason::Interrupted, None, false)
+                    }
+                    Err(error) => (
+                        StopReason::Error,
+                        Some(error.to_string().into()),
+                        definitive,
+                    ),
                 }
             };
             // Updates the agent sent before its answer belong to this turn;
             // apply all of them before the turn ends.
-            session.connection.rpc.barrier().await;
-            let mut interactions = session.interactions.lock().unwrap();
-            interactions.close(Projection::pending_outcome(reason));
-            session
-                .projection
-                .lock()
-                .unwrap()
-                .finish_turn(&turn, reason, error);
-            drop(interactions);
+            let barrier = session.connection.rpc.barrier().await;
+            let confirmed = {
+                let mut interactions = session.interactions.lock().unwrap();
+                let mut projection = session.projection.lock().unwrap();
+                let mut applied = false;
+                let confirmed = if definitive && barrier {
+                    scoped
+                        .as_ref()
+                        .filter(|binding| !binding.terminal.is_closed())
+                        .and_then(|binding| {
+                            let witness = &binding.writer;
+                            let runtime = AgentRuntime {
+                                inner: witness.runtime.upgrade()?,
+                            };
+                            runtime.with_session_writer(
+                                witness.connection_id,
+                                &witness.key,
+                                |current, connection, claim| {
+                                    if !Arc::ptr_eq(current, &session)
+                                        || !runtime.matches_session_writer(
+                                            witness, current, connection, claim,
+                                        )
+                                    {
+                                        return None;
+                                    }
+                                    // Keep the current turn, writer, route and
+                                    // peer observation exact through application.
+                                    connection.rpc.while_open(|| {
+                                        applied = true;
+                                        interactions.close(Projection::pending_outcome(reason));
+                                        projection.finish_turn(&turn, reason, error.take())
+                                    })
+                                },
+                            )
+                        })
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !applied {
+                    interactions.close(Projection::pending_outcome(reason));
+                    projection.finish_turn(&turn, reason, error);
+                }
+                confirmed
+            };
             if let Some(inner) = session.connection.runtime.upgrade() {
                 inner.catalog.changed(&session.connection.agent);
+            }
+            // Preserve the ordinary task's end-of-turn effects/hold order.
+            drop(_hold);
+            drop(_ended);
+            if confirmed && let Some(binding) = scoped {
+                let _ = binding.terminal.send(ScopedTerminalReceipt {
+                    binding: binding.writer,
+                    scope: binding.scope,
+                    turn_id: turn,
+                    outcome: reason,
+                    origin: if cancelled {
+                        ScopedTerminalOrigin::CancelledBeforePrompt
+                    } else {
+                        ScopedTerminalOrigin::ProtocolResponse
+                    },
+                });
             }
         });
         Ok(turn_id)
@@ -2836,7 +3109,17 @@ impl Connection {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, AgentRuntimeError> {
-        match self.rpc.request(method, params, timeout).await {
+        self.call_observed(method, params, timeout).await.0
+    }
+
+    async fn call_observed(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> (Result<Value, AgentRuntimeError>, bool) {
+        let reply = self.rpc.request(method, params, timeout).await;
+        let result = match reply.result {
             Ok(value) => {
                 self.set_state(ConnectionState::Ready);
                 Ok(value)
@@ -2870,7 +3153,8 @@ impl Connection {
                 self.terminate().await;
                 Err(AgentRuntimeError::ConnectionClosed)
             }
-        }
+        };
+        (result, reply.definitive)
     }
 
     fn is_open(&self) -> bool {

@@ -47,7 +47,24 @@ pub(crate) enum Incoming {
     Barrier(oneshot::Sender<()>),
 }
 
-type Waiters = Mutex<Option<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+/// The ordinary RPC result plus whether its wire envelope is a definitive
+/// JSON-RPC response. Malformed envelopes keep their existing presentation
+/// behavior but cannot certify a scoped terminal outcome.
+pub(crate) struct RpcReply {
+    pub(crate) result: Result<Value, RpcError>,
+    pub(crate) definitive: bool,
+}
+
+impl RpcReply {
+    fn unknown(error: RpcError) -> Self {
+        Self {
+            result: Err(error),
+            definitive: false,
+        }
+    }
+}
+
+type Waiters = Mutex<Option<HashMap<u64, oneshot::Sender<RpcReply>>>>;
 
 pub(crate) struct RpcClient {
     outgoing: mpsc::UnboundedSender<String>,
@@ -129,45 +146,50 @@ impl RpcClient {
         method: &str,
         params: Value,
         timeout: Option<Duration>,
-    ) -> Result<Value, RpcError> {
+    ) -> RpcReply {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         match self.waiters.lock().unwrap().as_mut() {
             Some(waiters) => waiters.insert(id, sender),
-            None => return Err(RpcError::Closed),
+            None => return RpcReply::unknown(RpcError::Closed),
         };
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.outgoing.send(line.to_string()).is_err() {
             self.forget(id);
-            return Err(RpcError::Closed);
+            return RpcReply::unknown(RpcError::Closed);
         }
         let response = match timeout {
             Some(timeout) => match tokio::time::timeout(timeout, receiver).await {
                 Ok(response) => response,
                 Err(_) => {
                     self.forget(id);
-                    return Err(RpcError::Timeout);
+                    return RpcReply::unknown(RpcError::Timeout);
                 }
             },
             None => receiver.await,
         };
-        response.unwrap_or(Err(RpcError::Closed))
+        response.unwrap_or_else(|_| RpcReply::unknown(RpcError::Closed))
     }
 
     /// Waits until the consumer of incoming messages has handled every
     /// message that arrived before this call. A response is routed as soon
     /// as it is read, while the notifications before it may still wait in
     /// the incoming channel.
-    pub(crate) async fn barrier(&self) {
+    pub(crate) async fn barrier(&self) -> bool {
         let Some(incoming) = self.incoming.upgrade() else {
-            return;
+            return false;
         };
         let (done, handled) = oneshot::channel();
         let sent = incoming.send(Incoming::Barrier(done)).is_ok();
         drop(incoming);
-        if sent {
-            let _ = handled.await;
-        }
+        sent && handled.await.is_ok()
+    }
+
+    /// Inspect while the RPC peer has no observed closure. Do not call RPC
+    /// from the callback; the waiter-state lock belongs to this observation.
+    pub(crate) fn while_open<T>(&self, inspect: impl FnOnce() -> T) -> Option<T> {
+        let waiters = self.waiters.lock().ok()?;
+        (waiters.is_some() && !self.outgoing.is_closed()).then(inspect)
     }
 
     pub(crate) fn notify(&self, method: &str, params: Value) {
@@ -224,7 +246,7 @@ impl RpcClient {
 fn fail_pending(waiters: &Waiters) {
     let pending = waiters.lock().unwrap().take();
     for (_, waiter) in pending.into_iter().flatten() {
-        let _ = waiter.send(Err(RpcError::Closed));
+        let _ = waiter.send(RpcReply::unknown(RpcError::Closed));
     }
 }
 
@@ -232,10 +254,19 @@ fn fail_pending(waiters: &Waiters) {
 struct Message {
     #[serde(default)]
     id: Value,
+    jsonrpc: Option<Value>,
     method: Option<String>,
     params: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "present_value")]
     result: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
     error: Option<Value>,
+}
+
+// Preserve the distinction between absent and present null for strict
+// response evidence, without changing the ordinary lenient error mapping.
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 fn route(message: Message, waiters: &Waiters, incoming: &mpsc::UnboundedSender<Incoming>) {
@@ -266,7 +297,16 @@ fn route(message: Message, waiters: &Waiters, incoming: &mpsc::UnboundedSender<I
             let Some(waiter) = waiter else {
                 return;
             };
-            let result = match message.error {
+            let definitive = message.jsonrpc.as_ref().and_then(Value::as_str) == Some("2.0")
+                && match (&message.result, &message.error) {
+                    (Some(_), None) => true,
+                    (None, Some(error)) => {
+                        error.get("code").and_then(Value::as_i64).is_some()
+                            && error.get("message").and_then(Value::as_str).is_some()
+                    }
+                    _ => false,
+                };
+            let result = match message.error.filter(|error| !error.is_null()) {
                 Some(error) => Err(RpcError::Remote {
                     code: error
                         .get("code")
@@ -281,7 +321,7 @@ fn route(message: Message, waiters: &Waiters, incoming: &mpsc::UnboundedSender<I
                 }),
                 None => Ok(message.result.unwrap_or(Value::Null)),
             };
-            let _ = waiter.send(result);
+            let _ = waiter.send(RpcReply { result, definitive });
         }
         (None, None) => {}
     }
@@ -338,7 +378,7 @@ mod tests {
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
             .await
             .unwrap();
-        request.await.unwrap().unwrap();
+        assert!(request.await.unwrap().result.is_ok());
 
         // A slow consumer has not handled the notifications yet.
         let handled = Arc::new(AtomicUsize::new(0));
