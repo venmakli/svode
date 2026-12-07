@@ -22,6 +22,14 @@ use super::operational::{
     RoutineScheduleState,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) mod remote_marked;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use remote_marked::{
+    MarkedRemoteAction, MarkedRemoteLoss, MarkedRemoteObservation, MarkedRemoteSubmission,
+    MarkedRemoteSubmitted,
+};
+
 /// The scheduler's already evaluated coordination transition. This is
 /// compared to the actual operational row under the same transaction as
 /// admission; evaluating cron, authorization and action readiness stays
@@ -142,7 +150,7 @@ impl AutomaticAdmission {
         }
     }
 
-    pub(super) fn run(&self) -> Result<NewAdmittedRoutineRun<'_>, RoutineStoreError> {
+    pub fn run(&self) -> Result<NewAdmittedRoutineRun<'_>, RoutineStoreError> {
         Ok(NewAdmittedRoutineRun {
             routine_run_id: &self.routine_run_id,
             routine_id: &self.routine_id,
@@ -630,7 +638,7 @@ pub(super) async fn admit_marked_local_automatic(
             ),
         )
         .await?
-        && marked_local_nonadmission_is_known(&mut transaction, request, &result).await?;
+        && marked_nonadmission_is_known(&mut transaction, request, &result, false).await?;
     // Capture the *actual* committed event snapshot, not a later row read
     // that could substitute another payload between admission and execution.
     let property = if let AutomaticAdmitResult::Admitted(record) = &result
@@ -662,10 +670,11 @@ pub(super) async fn admit_marked_local_automatic(
 /// local lease consumed by the existing claim algorithm. Foreign/unknown
 /// journal or blocking row keeps the candidate fenced.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn marked_local_nonadmission_is_known(
+async fn marked_nonadmission_is_known(
     connection: &mut SqliteConnection,
     request: &AutomaticAdmission,
     result: &AutomaticAdmitResult,
+    allow_remote: bool,
 ) -> Result<bool, RoutineStoreError> {
     let same_source = |record: &RoutineRunRecord| {
         record.admission.as_ref().is_some_and(|admission| {
@@ -688,7 +697,7 @@ async fn marked_local_nonadmission_is_known(
                 .admission
                 .as_ref()
                 .is_some_and(|a| a.trigger == request.admission.trigger)
-            && known_previous_local_run(connection, &row, &record).await?);
+            && known_previous_automatic_run(connection, &row, &record, allow_remote).await?);
     }
     match result {
         AutomaticAdmitResult::Admitted(_) => Ok(false),
@@ -724,7 +733,7 @@ async fn marked_local_nonadmission_is_known(
                         | RoutineExecutionTrigger::Event { .. },
                     ),
                     Some(row),
-                ) => known_previous_local_run(connection, &row, &record).await,
+                ) => known_previous_automatic_run(connection, &row, &record, allow_remote).await,
                 _ => Ok(false),
             }
         }
@@ -733,30 +742,48 @@ async fn marked_local_nonadmission_is_known(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn known_previous_local_run(
+async fn known_previous_automatic_run(
     connection: &mut SqliteConnection,
     row: &JournalRow,
     record: &RoutineRunRecord,
+    allow_remote: bool,
 ) -> Result<bool, RoutineStoreError> {
     operational::validate_inventory_admission(record)?;
     row.verify_run(record)?;
-    if row.attempt.is_some() || row.intent.is_some() {
+    if row.intent.is_some() {
         return Ok(false);
     }
-    let lease = sqlx::query_as::<_, (String, String, String)>(
+    if let Some(attempt) = &row.attempt {
+        if !allow_remote
+            || !remote_marked::recorded_winner_matches(
+                connection,
+                &row.owner_path,
+                &row.routine_id,
+                &row.run_key,
+                attempt.definition_hash(),
+                attempt.claimed_by(),
+                attempt.claimed_at(),
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+    } else {
+        let lease = sqlx::query_as::<_, (String, String, String)>(
         "SELECT routine_id, leased_at, expires_at FROM routine_automatic_leases WHERE run_key = ?",
     )
     .bind(&row.run_key)
     .fetch_optional(&mut *connection)
     .await?;
-    let Some((routine_id, leased_at, expires_at)) = lease else {
-        return Ok(false);
-    };
-    if routine_id != record.routine_id
-        || leased_at != record.created_at
-        || date(&expires_at)? < date(&leased_at)?
-    {
-        return Ok(false);
+        let Some((routine_id, leased_at, expires_at)) = lease else {
+            return Ok(false);
+        };
+        if routine_id != record.routine_id
+            || leased_at != record.created_at
+            || date(&expires_at)? < date(&leased_at)?
+        {
+            return Ok(false);
+        }
     }
     if row.event_queue_key.is_some() {
         let expected = match record.terminal_status {
@@ -793,7 +820,17 @@ pub async fn prepare_remote_automatic(
     request.validate()?;
     request.verify_attempt(attempt)?;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(row) = journal_by_key(&mut transaction, request.run_key()).await? {
+    let result = prepare_remote_on(&mut transaction, request, attempt).await?;
+    transaction.commit().await?;
+    Ok(result)
+}
+
+async fn prepare_remote_on(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    request: &AutomaticAdmission,
+    attempt: &RoutineClaimAttempt,
+) -> Result<PrepareRemoteResult, RoutineStoreError> {
+    if let Some(row) = journal_by_key(transaction, request.run_key()).await? {
         verify_scope(&row, request)?;
         return Ok(if row.intent.is_some() {
             PrepareRemoteResult::Pending
@@ -801,17 +838,16 @@ pub async fn prepare_remote_automatic(
             PrepareRemoteResult::Consumed
         });
     }
-    if blocked(&mut transaction, request).await? {
+    if blocked(transaction, request).await? {
         return Ok(PrepareRemoteResult::Blocked);
     }
-    if !coordination_is_current(&mut transaction, request).await? {
+    if !coordination_is_current(transaction, request).await? {
         return Ok(PrepareRemoteResult::Stale);
     }
     sqlx::query(
         "INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, attempt_json, intent_json, event_queue_key, phase) VALUES (?, ?, ?, ?, ?, ?, 'prepared')",
     ).bind(request.run_key()).bind(request.owner_path()).bind(&request.routine_id)
-        .bind(encode(attempt)?).bind(encode(request)?).bind(request.queue_key()).execute(&mut *transaction).await?;
-    transaction.commit().await?;
+        .bind(encode(attempt)?).bind(encode(request)?).bind(request.queue_key()).execute(&mut **transaction).await?;
     Ok(PrepareRemoteResult::Prepared)
 }
 
@@ -855,7 +891,18 @@ pub async fn permit_remote_cas(
     candidate: &RoutineClaimAttempt,
     owner: RoutineExecutionOwner,
 ) -> Result<Option<RoutineClaimPermit>, RoutineStoreError> {
+    permit_remote_cas_inner(pool, candidate, owner, None, async || Ok(())).await
+}
+
+async fn permit_remote_cas_inner(
+    pool: &SqlitePool,
+    candidate: &RoutineClaimAttempt,
+    owner: RoutineExecutionOwner,
+    expected: Option<&AutomaticAdmission>,
+    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<Option<RoutineClaimPermit>, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck().await?;
     let Some(row) = journal_by_key(&mut transaction, candidate.run_key()).await? else {
         return Ok(None);
     };
@@ -869,6 +916,9 @@ pub async fn permit_remote_cas(
         return Ok(None);
     }
     let request = row.intent.as_ref().unwrap();
+    if expected.is_some_and(|expected| request != expected) {
+        return Ok(None);
+    }
     // A prepared v1 intent may predate recognition of a terminal scope
     // fence. Re-read the same blocker before granting external CAS; its
     // persisted intent does not itself establish cessation.
@@ -879,10 +929,22 @@ pub async fn permit_remote_cas(
     {
         return Ok(None);
     }
-    sqlx::query("UPDATE routine_automatic_admissions SET phase = 'intent' WHERE run_key = ?")
-        .bind(candidate.run_key())
-        .execute(&mut *transaction)
-        .await?;
+    let updated = sqlx::query("UPDATE routine_automatic_admissions SET phase = 'intent' WHERE run_key = ? AND phase = 'prepared'")
+        .bind(candidate.run_key()).execute(&mut *transaction).await?;
+    if updated.rows_affected() != 1 {
+        return Ok(None);
+    }
+    if expected.is_some()
+        && !journal_by_key(&mut transaction, candidate.run_key())
+            .await?
+            .is_some_and(|row| {
+                row.phase == "intent"
+                    && row.attempt.as_ref() == Some(candidate)
+                    && row.intent.as_ref() == expected
+            })
+    {
+        return Err(invalid("remote permit transition not confirmed"));
+    }
     transaction.commit().await?;
     Ok(Some(RoutineClaimPermit::new(candidate.clone())))
 }
@@ -940,7 +1002,22 @@ pub async fn resolve_remote_automatic(
     resolver: RemoteClaimResolver,
     observed_at: DateTime<Utc>,
 ) -> Result<AutomaticAdmitResult, RoutineStoreError> {
+    let (result, _) =
+        resolve_remote_automatic_inner(pool, proof, resolver, observed_at, None, async || Ok(()))
+            .await?;
+    Ok(result)
+}
+
+async fn resolve_remote_automatic_inner(
+    pool: &SqlitePool,
+    proof: &RoutineClaimProof,
+    resolver: RemoteClaimResolver,
+    observed_at: DateTime<Utc>,
+    expected: Option<&AutomaticAdmission>,
+    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(AutomaticAdmitResult, bool), RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck().await?;
     let candidate = proof.candidate();
     let Some(row) = journal_by_key(&mut transaction, candidate.run_key()).await? else {
         return Err(invalid("claim evidence has no durable intent"));
@@ -952,9 +1029,15 @@ pub async fn resolve_remote_automatic(
         return Err(invalid("claim evidence precedes CAS permission"));
     }
     if row.phase != "intent" {
-        return Ok(AutomaticAdmitResult::Consumed);
+        if expected.is_some() {
+            return Err(invalid("marked remote intent already changed"));
+        }
+        return Ok((AutomaticAdmitResult::Consumed, false));
     }
     let request = row.intent.ok_or_else(|| invalid("missing claim intent"))?;
+    if expected.is_some_and(|expected| expected != &request) {
+        return Err(invalid("marked remote intent changed"));
+    }
     let owner = match resolver {
         RemoteClaimResolver::AdmittingOwner(owner) => owner,
         RemoteClaimResolver::Recovery(ended) => ended.owner,
@@ -980,14 +1063,23 @@ pub async fn resolve_remote_automatic(
     )
     .await?;
     let won = proof.won();
-    sqlx::query("UPDATE routine_automatic_admissions SET intent_json = NULL, routine_run_id = ?, phase = ? WHERE run_key = ?")
+    let changed = sqlx::query("UPDATE routine_automatic_admissions SET intent_json = NULL, routine_run_id = ?, phase = ? WHERE run_key = ? AND phase = 'intent'")
         .bind(won.then_some(request.routine_run_id.as_str()))
         .bind(if won { "admitted" } else { "lost" })
         .bind(request.run_key()).execute(&mut *transaction).await?;
+    if changed.rows_affected() != 1 {
+        return Err(invalid("remote resolution transition not confirmed"));
+    }
     if !won {
         advance_coordination(&mut transaction, &request, false).await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if expected.is_some()
+            && !remote_marked::exact_resolved_loss(&mut transaction, &request, proof).await?
+        {
+            return Err(invalid("exact remote loss not confirmed"));
+        }
         transaction.commit().await?;
-        return Ok(AutomaticAdmitResult::Consumed);
+        return Ok((AutomaticAdmitResult::Consumed, expected.is_some()));
     }
     let mut record = admit(&mut transaction, &request).await?;
     advance_coordination(&mut transaction, &request, true).await?;
@@ -997,8 +1089,14 @@ pub async fn resolve_remote_automatic(
             .await?
             .ok_or_else(|| invalid("settled automatic run missing"))?;
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if expected.is_some()
+        && !remote_marked::exact_resolved_win(&mut transaction, &request, proof, &record).await?
+    {
+        return Err(invalid("exact remote winner not confirmed"));
+    }
     transaction.commit().await?;
-    Ok(AutomaticAdmitResult::Admitted(Box::new(record)))
+    Ok((AutomaticAdmitResult::Admitted(Box::new(record)), false))
 }
 
 /// Mark the last safe boundary before starting either an ACP process/prompt
@@ -1009,7 +1107,7 @@ pub async fn permit_automatic_action(
     run_id: &str,
     owner: RoutineExecutionOwner,
 ) -> Result<bool, RoutineStoreError> {
-    permit_automatic_action_inner(pool, run_id, owner, None, None, || Ok(())).await
+    permit_automatic_action_inner(pool, run_id, owner, None, None, async || Ok(())).await
 }
 
 /// Immutable handoff from this actual marked local admission. Used in
@@ -1021,6 +1119,31 @@ pub(super) struct ExpectedLocalAutomatic<'a> {
     pub record: &'a RoutineRunRecord,
 }
 
+fn exact_expected_record(
+    request: &AutomaticAdmission,
+    expected: &RoutineRunRecord,
+    row: &JournalRow,
+    record: &RoutineRunRecord,
+) -> Result<bool, RoutineStoreError> {
+    let run = request.run()?;
+    if row.run_key != request.run_key
+        || row.intent.is_some()
+        || row.event_queue_key.as_deref() != request.queue_key()
+        || record != expected
+        || record.routine_run_id != run.routine_run_id
+        || record.routine_id != run.routine_id
+        || record.launch_id != run.launch_id.unwrap_or(run.routine_run_id)
+        || record.definition_fingerprint != run.definition_fingerprint
+        || record.definition_json != encode(run.definition)?
+        || record.admission.as_ref() != Some(run.admission)
+        || record.created_at != operational::timestamp(run.accepted_at)
+    {
+        return Ok(false);
+    }
+    row.verify_run(record)?;
+    Ok(true)
+}
+
 impl ExpectedLocalAutomatic<'_> {
     async fn matches(
         &self,
@@ -1029,23 +1152,11 @@ impl ExpectedLocalAutomatic<'_> {
         record: &RoutineRunRecord,
     ) -> Result<bool, RoutineStoreError> {
         validate_local_request(self.request, self.expires_at)?;
-        let run = self.request.run()?;
-        if row.run_key != self.request.run_key
-            || row.attempt.is_some()
-            || row.intent.is_some()
-            || row.event_queue_key.as_deref() != self.request.queue_key()
-            || record != self.record
-            || record.routine_run_id != run.routine_run_id
-            || record.routine_id != run.routine_id
-            || record.launch_id != run.launch_id.unwrap_or(run.routine_run_id)
-            || record.definition_fingerprint != run.definition_fingerprint
-            || record.definition_json != encode(run.definition)?
-            || record.admission.as_ref() != Some(run.admission)
-            || record.created_at != operational::timestamp(run.accepted_at)
+        if row.attempt.is_some() || !exact_expected_record(self.request, self.record, row, record)?
         {
             return Ok(false);
         }
-        row.verify_run(record)?;
+        let run = self.request.run()?;
         let expires_at = operational::timestamp(self.expires_at);
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM routine_automatic_leases WHERE run_key = ? AND routine_id = ? AND leased_at = ? AND expires_at = ?)",
@@ -1056,6 +1167,27 @@ impl ExpectedLocalAutomatic<'_> {
         .bind(expires_at)
         .fetch_one(connection)
         .await?)
+    }
+}
+
+pub(super) enum ExpectedMarkedAutomatic<'a> {
+    Local(ExpectedLocalAutomatic<'a>),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Remote(remote_marked::ExpectedRemoteAutomatic<'a>),
+}
+
+impl ExpectedMarkedAutomatic<'_> {
+    async fn matches(
+        &self,
+        connection: &mut SqliteConnection,
+        row: &JournalRow,
+        record: &RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
+        match self {
+            Self::Local(expected) => expected.matches(connection, row, record).await,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Remote(expected) => expected.matches(connection, row, record).await,
+        }
     }
 }
 
@@ -1077,8 +1209,8 @@ pub(super) async fn permit_marked_local_automatic_action(
         &expected.record.routine_run_id,
         expected.request.admission.runtime,
         None,
-        Some(&expected),
-        recheck,
+        Some(ExpectedMarkedAutomatic::Local(expected)),
+        async || recheck(),
     )
     .await
 }
@@ -1096,16 +1228,27 @@ pub(super) async fn exact_marked_local_action_permitted(
     Ok(row.phase == "action_permitted" && expected.matches(connection, &row, record).await?)
 }
 
+pub(super) async fn exact_marked_action_permitted(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+    expected: &ExpectedMarkedAutomatic<'_>,
+) -> Result<bool, RoutineStoreError> {
+    let Some(row) = journal_by_run(connection, &record.routine_run_id).await? else {
+        return Ok(false);
+    };
+    Ok(row.phase == "action_permitted" && expected.matches(connection, &row, record).await?)
+}
+
 async fn permit_automatic_action_inner(
     pool: &SqlitePool,
     run_id: &str,
     owner: RoutineExecutionOwner,
     property: Option<&AdmittedPropertyAction>,
-    local: Option<&ExpectedLocalAutomatic<'_>>,
-    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    expected: Option<ExpectedMarkedAutomatic<'_>>,
+    recheck: impl AsyncFnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    recheck()?;
+    recheck().await?;
     let Some(row) = journal_by_run(&mut transaction, run_id).await? else {
         return Ok(false);
     };
@@ -1136,7 +1279,7 @@ async fn permit_automatic_action_inner(
     {
         return Ok(false);
     }
-    if let Some(expected) = local
+    if let Some(expected) = &expected
         && !expected.matches(&mut transaction, &row, &record).await?
     {
         return Ok(false);
@@ -1145,6 +1288,14 @@ async fn permit_automatic_action_inner(
         .bind(run_id).execute(&mut *transaction).await?;
     if updated.rows_affected() != 1 {
         return Ok(false);
+    }
+    if let Some(expected) = &expected {
+        let confirmed = operational::run_by_id(&mut transaction, run_id)
+            .await?
+            .ok_or_else(|| invalid("marked action row disappeared"))?;
+        if !exact_marked_action_permitted(&mut transaction, &confirmed, expected).await? {
+            return Err(invalid("marked action permission not confirmed"));
+        }
     }
     transaction.commit().await?;
     Ok(true)
@@ -1464,7 +1615,7 @@ pub async fn permit_admitted_property_action(
         owner,
         Some(&expected),
         None,
-        || Ok(()),
+        async || Ok(()),
     )
     .await?;
     Ok(permitted.then_some(PermittedPropertyAction(expected, None)))
@@ -1482,8 +1633,8 @@ pub(super) async fn permit_marked_property_action(
         &action.record.routine_run_id,
         identity.request.admission.runtime,
         Some(&action),
-        Some(&identity.expect(&action)),
-        recheck,
+        Some(ExpectedMarkedAutomatic::Local(identity.expect(&action))),
+        async || recheck(),
     )
     .await?;
     Ok(permitted.then_some(PermittedPropertyAction(action, Some(Box::new(identity)))))

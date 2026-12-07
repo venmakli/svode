@@ -2206,12 +2206,12 @@ async fn marked_local_property_captures_actual_event_before_separate_permission(
             "property",
             request.admission.runtime,
             Some(&action),
-            Some(&ExpectedLocalAutomatic {
+            Some(ExpectedMarkedAutomatic::Local(ExpectedLocalAutomatic {
                 request: &request,
                 expires_at: expires,
-                record: &record
-            }),
-            || Ok(())
+                record: &record,
+            })),
+            async || Ok(())
         )
         .await
         .unwrap()
@@ -2225,4 +2225,335 @@ async fn marked_local_property_captures_actual_event_before_separate_permission(
         .unwrap(),
         "admitted"
     );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn marked_remote_core_exact_preparation_permit_resolution_and_remote_loss() {
+    let remote = Remote::new(false).await;
+    let repo_id = remote.repo_id().await;
+    let first = pool(&remote.db_path("marked-first.db")).await;
+    let second = pool(&remote.db_path("marked-second.db")).await;
+    seed_schedule(&first).await;
+    seed_schedule(&second).await;
+    let a = prepared_schedule(&repo_id, "first", runtime());
+    let b = prepared_schedule(&repo_id, "second", runtime());
+    let candidate = |first: bool, request: &AutomaticAdmission| {
+        let (state, dir, store, snapshot) = if first {
+            (
+                &remote.first_state,
+                &remote.first,
+                &remote.first_store,
+                &remote.first_access,
+            )
+        } else {
+            (
+                &remote.second_state,
+                &remote.second,
+                &remote.second_store,
+                &remote.second_access,
+            )
+        };
+        let (routine, key, fingerprint) = (
+            request.routine_id().to_owned(),
+            request.run_key().to_owned(),
+            request.definition_fingerprint().to_owned(),
+        );
+        let cli = &remote.cli;
+        async move {
+            state
+                .prepare_routine_claim(
+                    cli,
+                    dir,
+                    store,
+                    snapshot,
+                    &routine,
+                    &key,
+                    &fingerprint,
+                    date(CLAIM).unwrap().timestamp(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let ca = candidate(true, &a).await;
+    let cb = candidate(false, &b).await;
+    assert!(
+        remote_marked::prepare_marked_remote(&first, &a, &ca, async || Err(invalid(
+            "changed host"
+        )))
+        .await
+        .is_err()
+    );
+    assert!(pending_remote_claims(&first).await.unwrap().is_empty());
+    assert!(matches!(
+        remote_marked::prepare_marked_remote(&first, &a, &ca, async || Ok(()))
+            .await
+            .unwrap(),
+        (PrepareRemoteResult::Prepared, false)
+    ));
+    assert!(matches!(
+        remote_marked::prepare_marked_remote(&first, &a, &ca, async || Ok(()))
+            .await
+            .unwrap(),
+        (PrepareRemoteResult::Pending, false)
+    ));
+    assert!(
+        permit_remote_cas_inner(&first, &ca, a.admission.runtime, Some(&b), async || Ok(()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        permit_remote_cas_inner(&first, &ca, a.admission.runtime, Some(&a), async || Err(
+            invalid("host changed at CAS permit")
+        ))
+        .await
+        .is_err()
+    );
+    let permit =
+        permit_remote_cas_inner(&first, &ca, a.admission.runtime, Some(&a), async || Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        permit_remote_cas_inner(&first, &ca, a.admission.runtime, Some(&a), async || Ok(()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let won = proof(remote.claim(permit, true).await);
+    assert!(won.won());
+    assert!(
+        resolve_remote_automatic_inner(
+            &first,
+            &won,
+            RemoteClaimResolver::AdmittingOwner(a.admission.runtime),
+            date(CLAIM).unwrap(),
+            Some(&b),
+            async || Ok(())
+        )
+        .await
+        .is_err()
+    );
+    let (AutomaticAdmitResult::Admitted(record), false) = resolve_remote_automatic_inner(
+        &first,
+        &won,
+        RemoteClaimResolver::AdmittingOwner(a.admission.runtime),
+        date(CLAIM).unwrap(),
+        Some(&a),
+        async || Ok(()),
+    )
+    .await
+    .unwrap() else {
+        panic!("exact win")
+    };
+    let exact = || {
+        ExpectedMarkedAutomatic::Remote(remote_marked::ExpectedRemoteAutomatic {
+            request: &a,
+            proof: &won,
+            record: &record,
+        })
+    };
+    sqlx::query("UPDATE routine_remote_claims SET claimed_by='changed'")
+        .execute(&first)
+        .await
+        .unwrap();
+    assert!(
+        !permit_automatic_action_inner(
+            &first,
+            "first",
+            a.admission.runtime,
+            None,
+            Some(exact()),
+            async || Ok(())
+        )
+        .await
+        .unwrap()
+    );
+    sqlx::query("UPDATE routine_remote_claims SET claimed_by=?")
+        .bind(won.claimed_by())
+        .execute(&first)
+        .await
+        .unwrap();
+    assert!(
+        permit_automatic_action_inner(
+            &first,
+            "first",
+            a.admission.runtime,
+            None,
+            Some(exact()),
+            async || Ok(())
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !permit_automatic_action_inner(
+            &first,
+            "first",
+            a.admission.runtime,
+            None,
+            Some(exact()),
+            async || Ok(())
+        )
+        .await
+        .unwrap()
+    );
+
+    assert!(matches!(
+        remote_marked::prepare_marked_remote(&second, &b, &cb, async || Ok(()))
+            .await
+            .unwrap(),
+        (PrepareRemoteResult::Prepared, false)
+    ));
+    let permit =
+        permit_remote_cas_inner(&second, &cb, b.admission.runtime, Some(&b), async || Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+    let lost = proof(remote.claim(permit, false).await);
+    assert!(!lost.won());
+    assert_eq!(lost.claimed_by(), won.claimed_by());
+    assert!(matches!(
+        resolve_remote_automatic_inner(
+            &second,
+            &lost,
+            RemoteClaimResolver::AdmittingOwner(b.admission.runtime),
+            date(CLAIM).unwrap(),
+            Some(&b),
+            async || Ok(())
+        )
+        .await
+        .unwrap(),
+        (AutomaticAdmitResult::Consumed, true)
+    ));
+    assert_eq!(run_count(&second).await, 0);
+    assert_eq!(current_schedule(&second).await, schedule_state(CLAIM, NEXT));
+    assert!(
+        resolve_remote_automatic_inner(
+            &second,
+            &lost,
+            RemoteClaimResolver::AdmittingOwner(b.admission.runtime),
+            date(CLAIM).unwrap(),
+            Some(&b),
+            async || Ok(())
+        )
+        .await
+        .is_err()
+    );
+    let retry = prepared_schedule(&repo_id, "later", b.admission.runtime);
+    let retry_candidate = candidate(false, &retry).await;
+    assert!(matches!(
+        remote_marked::prepare_marked_remote(&second, &retry, &retry_candidate, async || Ok(()))
+            .await
+            .unwrap(),
+        (PrepareRemoteResult::Consumed, false)
+    ));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn marked_remote_core_submission_requires_original_repository_witness() {
+    use super::super::store_state::{
+        MarkedRemotePrepareStoreResult, RoutineStoreScopeGuard, RoutineStoreState,
+    };
+    use crate::git::access::PreparedRoutineRepository;
+    use crate::index::IndexKey;
+    use std::{future::Future, pin::Pin, sync::Arc};
+    struct Scope;
+    impl RoutineStoreScopeGuard for Scope {
+        fn hold<'a>(
+            &'a self,
+            key: &'a IndexKey,
+            space: &'a Path,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Box<dyn Send + Sync>, RoutineStoreError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                if key.project() != space {
+                    return Err(invalid("wrong scope"));
+                }
+                Ok(Box::new(()) as Box<dyn Send + Sync>)
+            })
+        }
+    }
+    let remote = Remote::new(true).await; // both clones share the same installation id
+    let original = PreparedRoutineRepository::observe(
+        &remote.first_state,
+        &remote.cli,
+        &remote.first,
+        &remote.first_store,
+        &remote.first_access,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let foreign = PreparedRoutineRepository::observe(
+        &remote.second_state,
+        &remote.cli,
+        &remote.second,
+        &remote.second_store,
+        &remote.second_access,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(original.repository_id(), foreign.repository_id());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".svode")).unwrap();
+    let key = IndexKey::Root(root.path().to_path_buf());
+    let store = RoutineStoreState::protected_initial_open(Arc::new(Scope));
+    let db = store
+        .prepare_verified_initial(&key, root.path())
+        .await
+        .unwrap();
+    seed_schedule(&db).await;
+    let request = prepared_schedule(original.repository_id(), "candidate", runtime());
+    let candidate = original
+        .prepare_candidate(
+            request.routine_id(),
+            request.run_key(),
+            request.definition_fingerprint(),
+            date(CLAIM).unwrap().timestamp(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let verified = store
+        .hold_verified_discovery_store(&key, root.path())
+        .await
+        .unwrap();
+    let MarkedRemotePrepareStoreResult::Submit(submit) = verified
+        .prepare_marked_remote(
+            Uuid::new_v4(),
+            &request,
+            &candidate,
+            &original,
+            async || Ok(()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("committed permit")
+    };
+    assert!(matches!(
+        submit.submit(&foreign).await.unwrap(),
+        MarkedRemoteObservation::Unresolved(_)
+    ));
+    assert_eq!(
+        pending_remote_claims(&db).await.unwrap()[0].may_have_submitted,
+        true
+    );
+    assert!(
+        git(
+            &remote.cli,
+            &remote.bare,
+            &["for-each-ref", "refs/svode/routines/"]
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(run_count(&db).await, 0);
 }

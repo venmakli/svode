@@ -11,10 +11,17 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use svode_core::git::path::{RootMode, normalize_repo_relative};
+use svode_core::git::{
+    access::{PreparedRoutineRepository, RoutineClaimAttempt},
+    path::{RootMode, normalize_repo_relative},
+};
 use svode_core::routines::{
     RoutineStoreError,
-    automatic_admission::{MarkedAdmittedPropertyAction, PermittedPropertyAction},
+    automatic_admission::{
+        AutomaticAdmission, MarkedAdmittedPropertyAction, MarkedRemoteAction,
+        MarkedRemoteSubmission, MarkedRemoteSubmitted, PermittedPropertyAction,
+        PrepareRemoteResult,
+    },
     boot_witness::RoutinePhysicalBootBinding,
     model::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
@@ -24,8 +31,8 @@ use svode_core::routines::{
         DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult, validate_admission,
     },
     store_state::{
-        DatabaseIncarnation, MarkedRoutineAdmission, MarkedRoutineAdmitResult,
-        VerifiedDiscoveryStore,
+        DatabaseIncarnation, MarkedRemotePrepareStoreResult, MarkedRemoteResolveStoreResult,
+        MarkedRoutineAdmission, MarkedRoutineAdmitResult, VerifiedDiscoveryStore,
     },
 };
 use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
@@ -534,6 +541,16 @@ fn names_in(directory: &File) -> Result<BTreeSet<CString>, RoutineDiscoveryError
     Ok(result)
 }
 
+pub(crate) enum MarkedRemotePrepareResult {
+    Submit(Box<MarkedRemoteSubmission>),
+    Refused(PrepareRemoteResult),
+}
+
+pub(crate) enum MarkedRemoteResolution {
+    Admitted(Box<MarkedRemoteAction>),
+    Lost,
+}
+
 pub(crate) enum MarkedPropertySettlement<'a> {
     BeforeAction {
         action: Box<MarkedAdmittedPropertyAction>,
@@ -902,17 +919,7 @@ impl LocalOwner {
     ) -> Result<(MarkedRoutineAdmitResult, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
         let run = request.run()?;
-        if binding.runtime.instance_id != host.identity().instance_id
-            || binding.project_id != run.admission.project_id
-            || binding.routine_id != run.routine_id
-            || binding.routine_run_id != run.routine_run_id
-            || binding.owner != run.admission.owner
-            || binding.runtime != run.admission.runtime
-            || binding.action != run.definition.action.kind()
-            || binding.execution_scope_id != run.admission.execution_scope_id
-        {
-            return Err(RoutineDiscoveryError::Unverified);
-        }
+        self.verify_marked_admission_binding(host, marker, &run)?;
         self.with_current_marked_store(
             host,
             lease,
@@ -932,6 +939,153 @@ impl LocalOwner {
                     false
                 };
                 Ok((result, clear))
+            },
+        )
+        .await
+    }
+
+    fn verify_marked_admission_binding(
+        &self,
+        host: &RuntimeHost,
+        marker: &RoutineDiscoveryMarker,
+        run: &NewAdmittedRoutineRun<'_>,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        if binding.runtime.instance_id != host.identity().instance_id
+            || binding.project_id != run.admission.project_id
+            || binding.routine_id != run.routine_id
+            || binding.routine_run_id != run.routine_run_id
+            || binding.owner != run.admission.owner
+            || binding.runtime != run.admission.runtime
+            || binding.action != run.definition.action.kind()
+            || binding.execution_scope_id != run.admission.execution_scope_id
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_marked_remote_routine(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        request: &AutomaticAdmission,
+        candidate: &RoutineClaimAttempt,
+        repository: &PreparedRoutineRepository<'_>,
+        current_work: impl Fn() -> bool + Sync,
+    ) -> Result<(MarkedRemotePrepareResult, bool), RoutineDiscoveryError> {
+        self.verify_marked_admission_binding(host, marker, &request.run()?)?;
+        let binding = &marker.0.binding;
+        self.with_current_marked_store(
+            host,
+            lease,
+            runtime,
+            marker,
+            current_work,
+            async |verified, check| {
+                let current = async || {
+                    check()?;
+                    if !repository
+                        .verify_current(Some(candidate))
+                        .await
+                        .map_err(|_| {
+                            RoutineStoreError::General("remote repository evidence changed".into())
+                        })?
+                    {
+                        return Err(RoutineStoreError::General(
+                            "remote repository evidence changed".into(),
+                        ));
+                    }
+                    check()
+                };
+                let result = verified
+                    .prepare_marked_remote(
+                        binding.intent_id,
+                        request,
+                        candidate,
+                        repository,
+                        &current,
+                    )
+                    .await?;
+                let (result, clear) = match result {
+                    MarkedRemotePrepareStoreResult::Submit(submission) => {
+                        (MarkedRemotePrepareResult::Submit(submission), false)
+                    }
+                    MarkedRemotePrepareStoreResult::Refused { result, no_effect } => {
+                        let clear = if let Some(proof) = no_effect {
+                            if !proof.matches(
+                                binding.database,
+                                binding.intent_id,
+                                request,
+                                candidate,
+                            ) {
+                                return Err(RoutineDiscoveryError::Unverified);
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        (MarkedRemotePrepareResult::Refused(result), clear)
+                    }
+                };
+                Ok((result, clear))
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_marked_remote_routine(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        submitted: MarkedRemoteSubmitted,
+        repository: &PreparedRoutineRepository<'_>,
+        current_work: impl Fn() -> bool + Sync,
+    ) -> Result<(MarkedRemoteResolution, bool), RoutineDiscoveryError> {
+        self.verify_marked_admission_binding(host, marker, &submitted.request().run()?)?;
+        let request = submitted.request().clone();
+        let candidate = submitted.candidate().clone();
+        let binding = &marker.0.binding;
+        self.with_current_marked_store(
+            host,
+            lease,
+            runtime,
+            marker,
+            current_work,
+            async |verified, check| {
+                let current = async || {
+                    check()?;
+                    if !repository
+                        .verify_current(Some(&candidate))
+                        .await
+                        .map_err(|_| {
+                            RoutineStoreError::General("remote repository evidence changed".into())
+                        })?
+                    {
+                        return Err(RoutineStoreError::General(
+                            "remote repository evidence changed".into(),
+                        ));
+                    }
+                    check()
+                };
+                let result = verified
+                    .resolve_marked_remote(binding.intent_id, submitted, repository, &current)
+                    .await?;
+                Ok(match result {
+                    MarkedRemoteResolveStoreResult::Admitted(action) => {
+                        (MarkedRemoteResolution::Admitted(action), false)
+                    }
+                    MarkedRemoteResolveStoreResult::Lost(proof) => {
+                        if !proof.matches_marker(binding.database, binding.intent_id, &request) {
+                            return Err(RoutineDiscoveryError::Unverified);
+                        }
+                        (MarkedRemoteResolution::Lost, true)
+                    }
+                })
             },
         )
         .await

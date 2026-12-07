@@ -4,13 +4,28 @@
 use super::*;
 use crate::{
     identity::AcceptedHostWorkWitness,
-    local::{RoutineDiscoveryError, RoutineDiscoveryIntent, RoutineDiscoveryMarker},
+    local::{
+        MarkedRemotePrepareResult, MarkedRemoteResolution, RoutineDiscoveryError,
+        RoutineDiscoveryIntent, RoutineDiscoveryMarker,
+    },
 };
 use svode_core::routines::{
-    automatic_admission::{AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination},
+    automatic_admission::{
+        AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination, MarkedRemoteAction,
+        MarkedRemoteObservation, PrepareRemoteResult,
+    },
     model::{RoutineExecutionTrigger, RoutineRunInitiator},
     operational::{NewAdmittedRoutineRun, RoutineRunAdmitResult, validate_admission},
     store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult},
+};
+
+use svode_core::git::{
+    GitError,
+    access::{
+        ACCESS_STORE_FILE, PreparedRoutineRepository, RepositoryAccessReason,
+        RepositoryAccessSnapshot, RepositoryAccessState,
+    },
+    cli::GitCli,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -21,12 +36,14 @@ pub enum PreparedRoutineAdmissionError {
     Discovery(#[from] RoutineDiscoveryError),
     #[error(transparent)]
     Store(#[from] RoutineStoreError),
+    #[error(transparent)]
+    Git(#[from] GitError),
 }
 
 /// This is an internal prepared admission result, not a new product
 /// outcome. A refusal still carries the existing core result.
 pub enum PreparedManualAdmissionResult {
-    Admitted(Box<AdmittedPreparedRoutineExecution>),
+    Admitted(Box<AdmittedPreparedRoutineExecution<'static>>),
     Refused {
         result: Box<RoutineRunAdmitResult>,
         never_started_cleared: bool,
@@ -35,9 +52,26 @@ pub enum PreparedManualAdmissionResult {
 
 /// Automatic outcomes keep the existing local claim/coordination result.
 pub enum PreparedAutomaticAdmissionResult {
-    Admitted(Box<AdmittedPreparedRoutineExecution>),
+    Admitted(Box<AdmittedPreparedRoutineExecution<'static>>),
     Refused {
         result: AutomaticAdmitResult,
+        never_started_cleared: bool,
+    },
+}
+
+/// Remote preparation/refusal is distinct from a conclusive direct lost
+/// CAS. Only the latter has an actual resolved-loss clearance receipt.
+#[derive(Debug)]
+pub enum PreparedRemoteRefusal {
+    Prepare(PrepareRemoteResult),
+    ResolvedLoss,
+    Unresolved(RepositoryAccessReason),
+}
+
+pub enum PreparedRemoteAdmissionResult<'a> {
+    Admitted(Box<AdmittedPreparedRoutineExecution<'a>>),
+    Refused {
+        result: PreparedRemoteRefusal,
         never_started_cleared: bool,
     },
 }
@@ -45,37 +79,76 @@ pub enum PreparedAutomaticAdmissionResult {
 enum PreparedAdmissionKind<'a> {
     Manual,
     LocalAutomatic {
-        repository_id: &'a str,
+        repository_id: String,
         coordination: AutomaticCoordination,
         expires_at: DateTime<Utc>,
     },
+    RemoteAutomatic {
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        snapshot: Box<RepositoryAccessSnapshot>,
+        coordination: AutomaticCoordination,
+    },
 }
 
-enum PreparedMarkedResult {
-    Admitted(Box<AdmittedPreparedRoutineExecution>),
+enum PreparedMarkedResult<'a> {
+    Admitted(Box<AdmittedPreparedRoutineExecution<'a>>),
     Refused {
-        result: Box<MarkedRoutineAdmitResult>,
+        result: PreparedRefusal,
         never_started_cleared: bool,
     },
 }
 
-/// Only the actual committed Admitted result constructs this one-shot
-/// handoff to the existing scoped start. It cannot be replayed from a row.
-pub struct AdmittedPreparedRoutineExecution {
-    prepared: PreparedLocalRoutineExecution,
-    start: MarkedStart,
+enum PreparedRefusal {
+    Ordinary(Box<MarkedRoutineAdmitResult>),
+    Remote(PreparedRemoteRefusal),
 }
 
-pub(super) struct MarkedStart {
+enum AdmissionPlan<'a> {
+    Manual,
+    Local(Box<(AutomaticAdmission, DateTime<Utc>)>),
+    Remote {
+        request: Box<AutomaticAdmission>,
+        repository: Box<PreparedRoutineRepository<'a>>,
+    },
+}
+
+pub(super) enum MarkedAutomaticStart<'a> {
+    Local(Box<(AutomaticAdmission, DateTime<Utc>)>),
+    Remote {
+        action: Box<MarkedRemoteAction>,
+        repository: Box<PreparedRoutineRepository<'a>>,
+    },
+}
+
+impl MarkedAutomaticStart<'_> {
+    pub(super) async fn verify_repository(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Remote { action, repository } => {
+                action.verify_repository(repository).await.unwrap_or(false)
+            }
+        }
+    }
+}
+
+/// Only the actual committed Admitted result constructs this one-shot
+/// handoff to the existing scoped start. It cannot be replayed from a row.
+pub struct AdmittedPreparedRoutineExecution<'a> {
+    prepared: PreparedLocalRoutineExecution,
+    start: MarkedStart<'a>,
+}
+
+pub(super) struct MarkedStart<'a> {
     pub(super) marker: RoutineDiscoveryMarker,
     pub(super) accepted: AcceptedHostWorkWitness,
     pub(super) protection: RoutineWorkProtection,
     pub(super) record: RoutineRunRecord,
     store: Arc<RoutineStoreState>,
-    pub(super) automatic: Option<(AutomaticAdmission, DateTime<Utc>)>,
+    pub(super) automatic: Option<MarkedAutomaticStart<'a>>,
 }
 
-impl MarkedStart {
+impl MarkedStart<'_> {
     pub(super) async fn verify_marker(
         &self,
         host: &RuntimeHost,
@@ -88,11 +161,19 @@ impl MarkedStart {
         }
         owner
             .verify_routine_discovery(host, lease, runtime, &self.marker)
+            .await?;
+        if let Some(automatic) = &self.automatic
+            && !automatic.verify_repository().await
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        owner
+            .verify_routine_discovery(host, lease, runtime, &self.marker)
             .await
     }
 }
 
-impl AdmittedPreparedRoutineExecution {
+impl AdmittedPreparedRoutineExecution<'_> {
     pub fn record(&self) -> &RoutineRunRecord {
         &self.start.record
     }
@@ -182,6 +263,9 @@ impl PreparedLocalRoutineExecution {
                 result,
                 never_started_cleared,
             } => {
+                let PreparedRefusal::Ordinary(result) = result else {
+                    return Err(RoutineBootRecoveryError::WrongScope.into());
+                };
                 let MarkedRoutineAdmitResult::Manual(result) = *result else {
                     return Err(RoutineBootRecoveryError::WrongScope.into());
                 };
@@ -219,7 +303,7 @@ impl PreparedLocalRoutineExecution {
                 work,
                 run,
                 PreparedAdmissionKind::LocalAutomatic {
-                    repository_id,
+                    repository_id: repository_id.to_owned(),
                     coordination,
                     expires_at,
                 },
@@ -233,6 +317,9 @@ impl PreparedLocalRoutineExecution {
                 result,
                 never_started_cleared,
             } => {
+                let PreparedRefusal::Ordinary(result) = result else {
+                    return Err(RoutineBootRecoveryError::WrongScope.into());
+                };
                 let MarkedRoutineAdmitResult::LocalAutomatic(result) = *result else {
                     return Err(RoutineBootRecoveryError::WrongScope.into());
                 };
@@ -244,7 +331,10 @@ impl PreparedLocalRoutineExecution {
         }
     }
 
-    async fn admit_marked(
+    /// Actual prepared remote ACP admission of the same accepted Work and
+    /// physical registered source. Borrow the existing access/Git owner
+    /// through the original one-shot scoped launch; no callback submits CAS.
+    pub async fn admit_remote_automatic<'a>(
         self,
         host: &RuntimeHost,
         owner: &LocalOwner,
@@ -253,8 +343,54 @@ impl PreparedLocalRoutineExecution {
         lifecycle: &Lifecycle,
         work: &WorkLease,
         run: NewAdmittedRoutineRun<'_>,
-        kind: PreparedAdmissionKind<'_>,
-    ) -> Result<PreparedMarkedResult, PreparedRoutineAdmissionError> {
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        snapshot: &RepositoryAccessSnapshot,
+        coordination: AutomaticCoordination,
+    ) -> Result<PreparedRemoteAdmissionResult<'a>, PreparedRoutineAdmissionError> {
+        match self
+            .admit_marked(
+                host,
+                owner,
+                lease,
+                runtime,
+                lifecycle,
+                work,
+                run,
+                PreparedAdmissionKind::RemoteAutomatic {
+                    access,
+                    cli,
+                    snapshot: Box::new(snapshot.clone()),
+                    coordination,
+                },
+            )
+            .await?
+        {
+            PreparedMarkedResult::Admitted(execution) => {
+                Ok(PreparedRemoteAdmissionResult::Admitted(execution))
+            }
+            PreparedMarkedResult::Refused {
+                result: PreparedRefusal::Remote(result),
+                never_started_cleared,
+            } => Ok(PreparedRemoteAdmissionResult::Refused {
+                result,
+                never_started_cleared,
+            }),
+            _ => Err(RoutineBootRecoveryError::WrongScope.into()),
+        }
+    }
+
+    async fn admit_marked<'a>(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        kind: PreparedAdmissionKind<'a>,
+    ) -> Result<PreparedMarkedResult<'a>, PreparedRoutineAdmissionError> {
         let wrong = || RoutineBootRecoveryError::WrongScope;
         let valid_trigger = match &kind {
             PreparedAdmissionKind::Manual => {
@@ -264,7 +400,8 @@ impl PreparedLocalRoutineExecution {
                         RoutineRunInitiator::Explicit { .. }
                     )
             }
-            PreparedAdmissionKind::LocalAutomatic { .. } => {
+            PreparedAdmissionKind::LocalAutomatic { .. }
+            | PreparedAdmissionKind::RemoteAutomatic { .. } => {
                 matches!(
                     run.admission.trigger,
                     RoutineExecutionTrigger::Schedule { .. }
@@ -296,30 +433,6 @@ impl PreparedLocalRoutineExecution {
             return Err(wrong().into());
         };
 
-        let automatic = match kind {
-            PreparedAdmissionKind::Manual => None,
-            PreparedAdmissionKind::LocalAutomatic {
-                repository_id,
-                coordination,
-                expires_at,
-            } => {
-                if expires_at < run.accepted_at {
-                    return Err(wrong().into());
-                }
-                Some((
-                    AutomaticAdmission::new(repository_id, coordination, run.clone())?,
-                    expires_at,
-                ))
-            }
-        };
-        let request = if let Some((request, expires_at)) = &automatic {
-            MarkedRoutineAdmission::LocalAutomatic {
-                request,
-                expires_at: *expires_at,
-            }
-        } else {
-            MarkedRoutineAdmission::Manual(run.clone())
-        };
         let observe = || {
             recheck_prepared_source(
                 host,
@@ -333,6 +446,51 @@ impl PreparedLocalRoutineExecution {
             )
         };
         let source = observe()?;
+        let plan = match kind {
+            PreparedAdmissionKind::Manual => AdmissionPlan::Manual,
+            PreparedAdmissionKind::LocalAutomatic {
+                repository_id,
+                coordination,
+                expires_at,
+            } => {
+                if expires_at < run.accepted_at {
+                    return Err(wrong().into());
+                }
+                AdmissionPlan::Local(Box::new((
+                    AutomaticAdmission::new(&repository_id, coordination, run.clone())?,
+                    expires_at,
+                )))
+            }
+            PreparedAdmissionKind::RemoteAutomatic {
+                access,
+                cli,
+                snapshot,
+                coordination,
+            } => {
+                let repository = PreparedRoutineRepository::observe(
+                    access,
+                    cli,
+                    &source.space_path,
+                    &host.config_dir().join(ACCESS_STORE_FILE),
+                    &snapshot,
+                )
+                .await?
+                .ok_or_else(wrong)?;
+                if !repository
+                    .repository_path()
+                    .starts_with(&source.project_path)
+                    || !source.space_path.starts_with(repository.repository_path())
+                {
+                    return Err(wrong().into());
+                }
+                let request =
+                    AutomaticAdmission::new(repository.repository_id(), coordination, run.clone())?;
+                AdmissionPlan::Remote {
+                    request: Box::new(request),
+                    repository: Box::new(repository),
+                }
+            }
+        };
         let accepted = host
             .observe_accepted_agent_work(lifecycle, owner, work, lease)
             .map_err(|_| wrong())?;
@@ -401,18 +559,152 @@ impl PreparedLocalRoutineExecution {
             return Err(wrong().into());
         }
 
-        let (result, cleared) = owner
-            .admit_marked_routine(host, lease, runtime, &marker, &request, is_current)
-            .await?;
-        let admitted = match result {
-            MarkedRoutineAdmitResult::Manual(result) => match *result {
-                RoutineRunAdmitResult::Admitted(record) => Ok(record),
-                refused => Err(MarkedRoutineAdmitResult::Manual(Box::new(refused))),
-            },
-            MarkedRoutineAdmitResult::LocalAutomatic(AutomaticAdmitResult::Admitted(record)) => {
-                Ok(*record)
+        // Only this exact prepared attempt can produce a live action
+        // handoff. Remote uses the same Work, marker owner and protection;
+        // the existing CAS executes outside SQLite under those retained holds.
+        let (admitted, cleared, automatic) = match plan {
+            AdmissionPlan::Manual => {
+                let (result, cleared) = owner
+                    .admit_marked_routine(
+                        host,
+                        lease,
+                        runtime,
+                        &marker,
+                        &MarkedRoutineAdmission::Manual(run.clone()),
+                        is_current,
+                    )
+                    .await?;
+                let admitted = match result {
+                    MarkedRoutineAdmitResult::Manual(result) => match *result {
+                        RoutineRunAdmitResult::Admitted(record) => Ok(record),
+                        refused => Err(PreparedRefusal::Ordinary(Box::new(
+                            MarkedRoutineAdmitResult::Manual(Box::new(refused)),
+                        ))),
+                    },
+                    _ => return Err(wrong().into()),
+                };
+                (admitted, cleared, None)
             }
-            refused => Err(refused),
+            AdmissionPlan::Local(automatic) => {
+                let (result, cleared) = owner
+                    .admit_marked_routine(
+                        host,
+                        lease,
+                        runtime,
+                        &marker,
+                        &MarkedRoutineAdmission::LocalAutomatic {
+                            request: &automatic.0,
+                            expires_at: automatic.1,
+                        },
+                        is_current,
+                    )
+                    .await?;
+                let admitted = match result {
+                    MarkedRoutineAdmitResult::LocalAutomatic(AutomaticAdmitResult::Admitted(
+                        record,
+                    )) => Ok(*record),
+                    refused => Err(PreparedRefusal::Ordinary(Box::new(refused))),
+                };
+                (
+                    admitted,
+                    cleared,
+                    Some(MarkedAutomaticStart::Local(automatic)),
+                )
+            }
+            AdmissionPlan::Remote {
+                request,
+                repository,
+            } => {
+                let candidate = repository
+                    .prepare_candidate(
+                        request.routine_id(),
+                        request.run_key(),
+                        request.definition_fingerprint(),
+                        run.accepted_at.timestamp(),
+                    )
+                    .await?
+                    .ok_or_else(wrong)?;
+                let verify_current = async || -> Result<(), PreparedRoutineAdmissionError> {
+                    if !is_current() || !repository.verify_current(Some(&candidate)).await? {
+                        return Err(wrong().into());
+                    }
+                    owner
+                        .verify_routine_discovery(host, lease, runtime, &marker)
+                        .await?;
+                    if !is_current() {
+                        return Err(wrong().into());
+                    }
+                    Ok(())
+                };
+                verify_current().await?;
+                let (prepared, cleared) = owner
+                    .prepare_marked_remote_routine(
+                        host,
+                        lease,
+                        runtime,
+                        &marker,
+                        &request,
+                        &candidate,
+                        &repository,
+                        is_current,
+                    )
+                    .await?;
+                match prepared {
+                    MarkedRemotePrepareResult::Refused(result) => (
+                        Err(PreparedRefusal::Remote(PreparedRemoteRefusal::Prepare(
+                            result,
+                        ))),
+                        cleared,
+                        None,
+                    ),
+                    MarkedRemotePrepareResult::Submit(submission) => {
+                        if cleared {
+                            return Err(wrong().into());
+                        }
+                        verify_current().await?;
+                        // This consumes the only actual committed CAS permit.
+                        let observation = submission.submit(&repository).await?;
+                        verify_current().await?;
+                        match observation {
+                            MarkedRemoteObservation::Unresolved(reason) => (
+                                Err(PreparedRefusal::Remote(PreparedRemoteRefusal::Unresolved(
+                                    reason,
+                                ))),
+                                false,
+                                None,
+                            ),
+                            MarkedRemoteObservation::Conclusive(proof) => {
+                                let (resolved, cleared) = owner
+                                    .resolve_marked_remote_routine(
+                                        host,
+                                        lease,
+                                        runtime,
+                                        &marker,
+                                        *proof,
+                                        &repository,
+                                        is_current,
+                                    )
+                                    .await?;
+                                match resolved {
+                                    MarkedRemoteResolution::Lost if cleared => (
+                                        Err(PreparedRefusal::Remote(
+                                            PreparedRemoteRefusal::ResolvedLoss,
+                                        )),
+                                        true,
+                                        None,
+                                    ),
+                                    MarkedRemoteResolution::Admitted(action) if !cleared => (
+                                        Ok(action.record().clone()),
+                                        false,
+                                        Some(MarkedAutomaticStart::Remote { action, repository }),
+                                    ),
+                                    _ => return Err(wrong().into()),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         };
         match admitted {
             Ok(record) => {
@@ -452,7 +744,7 @@ impl PreparedLocalRoutineExecution {
                     }
                 }
                 Ok(PreparedMarkedResult::Refused {
-                    result: Box::new(refused),
+                    result: refused,
                     never_started_cleared: cleared,
                 })
             }

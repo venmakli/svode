@@ -143,6 +143,11 @@ impl RoutineClaimAttempt {
         self.payload.claimed_at
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn claimed_by(&self) -> &str {
+        &self.payload.claimed_by
+    }
+
     pub fn attempt_id(&self) -> Option<uuid::Uuid> {
         self.payload.attempt_id
     }
@@ -312,6 +317,215 @@ impl Clock for SystemClock {
 /// evidence paths are not reported here: their hosts deliver those results.
 pub trait RepositoryAccessObserver: Send + Sync {
     fn publication_changed(&self, repository_id: &str);
+}
+
+/// The actual accepted local repository/source and current access
+/// generation for one prepared Routine. It borrows the existing Git/access
+/// owner and never probes the remote or supplies a new mutation authority.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct PreparedRoutineRepository<'a> {
+    access: &'a RepositoryAccessState,
+    cli: &'a GitCli,
+    space: PathBuf,
+    store: PathBuf,
+    snapshot: RepositoryAccessSnapshot,
+    repository_id: String,
+    installation_id: String,
+    witness_id: uuid::Uuid,
+    physical: PhysicalRoutineRepository,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(PartialEq, Eq)]
+struct PhysicalRoutineRepository {
+    root: PathBuf,
+    root_identity: same_file::Handle,
+    git_dir: same_file::Handle,
+    common_dir: same_file::Handle,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PhysicalRoutineRepository {
+    async fn observe(cli: &GitCli, space: &Path) -> Result<Self, GitError> {
+        let root = resolve_repository(cli, space).await?;
+        let dirs = cli
+            .exec(
+                &root,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--absolute-git-dir",
+                    "--git-common-dir",
+                ],
+            )
+            .await?;
+        if dirs.exit_code != 0 {
+            return Err(GitError::General(
+                "cannot verify actual Routine repository directories".into(),
+            ));
+        }
+        let mut paths = dirs.stdout.lines();
+        let lookup = |path: Option<&str>| -> Result<same_file::Handle, GitError> {
+            let path = Path::new(path.ok_or_else(|| {
+                GitError::General("missing actual Routine repository directory".into())
+            })?);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(GitError::General(
+                    "invalid actual Routine repository directory".into(),
+                ));
+            }
+            Ok(same_file::Handle::from_path(path)?)
+        };
+        let git_dir = lookup(paths.next())?;
+        let common_dir = lookup(paths.next())?;
+        if paths.next().is_some() {
+            return Err(GitError::General(
+                "ambiguous actual Routine repository directories".into(),
+            ));
+        }
+        let root_identity = same_file::Handle::from_path(&root)?;
+        Ok(Self {
+            root,
+            root_identity,
+            git_dir,
+            common_dir,
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl<'a> PreparedRoutineRepository<'a> {
+    pub async fn observe(
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        space: &Path,
+        store: &Path,
+        snapshot: &RepositoryAccessSnapshot,
+    ) -> Result<Option<Self>, GitError> {
+        let physical = PhysicalRoutineRepository::observe(cli, space).await?;
+        let installation_id = access.read_store(store)?.installation_id;
+        if installation_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(repository_id) = access
+            .verify_prepared_routine_repository(cli, &physical.root, store, snapshot, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let candidate = Self {
+            access,
+            cli,
+            space: space.to_path_buf(),
+            store: store.to_path_buf(),
+            snapshot: snapshot.clone(),
+            repository_id,
+            installation_id,
+            witness_id: uuid::Uuid::new_v4(),
+            physical,
+        };
+        Ok(if candidate.verify_current(None).await? {
+            Some(candidate)
+        } else {
+            None
+        })
+    }
+
+    pub(crate) fn witness_id(&self) -> uuid::Uuid {
+        self.witness_id
+    }
+    pub fn repository_id(&self) -> &str {
+        &self.repository_id
+    }
+    pub fn repository_path(&self) -> &Path {
+        &self.physical.root
+    }
+
+    pub async fn verify_current(
+        &self,
+        candidate: Option<&RoutineClaimAttempt>,
+    ) -> Result<bool, GitError> {
+        if PhysicalRoutineRepository::observe(self.cli, &self.space).await? != self.physical
+            || self.access.read_store(&self.store)?.installation_id != self.installation_id
+        {
+            return Ok(false);
+        }
+        let id = self
+            .access
+            .verify_prepared_routine_repository(
+                self.cli,
+                &self.physical.root,
+                &self.store,
+                &self.snapshot,
+                candidate,
+            )
+            .await?;
+        Ok(id.as_deref() == Some(&self.repository_id)
+            && PhysicalRoutineRepository::observe(self.cli, &self.space).await? == self.physical
+            && self.access.read_store(&self.store)?.installation_id == self.installation_id)
+    }
+
+    pub async fn prepare_candidate(
+        &self,
+        routine_id: &str,
+        run_key: &str,
+        definition_hash: &str,
+        claimed_at: i64,
+    ) -> Result<Option<RoutineClaimAttempt>, GitError> {
+        if !self.verify_current(None).await? {
+            return Ok(None);
+        }
+        let Some(candidate) = self
+            .access
+            .prepare_routine_claim(
+                self.cli,
+                &self.physical.root,
+                &self.store,
+                &self.snapshot,
+                routine_id,
+                run_key,
+                definition_hash,
+                claimed_at,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(if self.verify_current(Some(&candidate)).await? {
+            Some(candidate)
+        } else {
+            None
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn submit_candidate(
+        &self,
+        permit: RoutineClaimPermit,
+        expected: &RoutineClaimAttempt,
+    ) -> Result<RoutineClaimObservation, GitError> {
+        if &permit.attempt != expected || !self.verify_current(Some(expected)).await? {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        }
+        let observation = self
+            .access
+            .claim_routine_attempt(
+                self.cli,
+                &self.physical.root,
+                &self.store,
+                &self.snapshot,
+                permit,
+            )
+            .await?;
+        if !self.verify_current(Some(expected)).await? {
+            return Ok(RoutineClaimObservation::Unresolved(
+                RepositoryAccessReason::RemoteChanged,
+            ));
+        }
+        Ok(observation)
+    }
 }
 
 pub struct RepositoryAccessState {
@@ -780,6 +994,46 @@ impl RepositoryAccessState {
             attempt_id: None,
         };
         claim_remote_routine(cli, &repository, &remote, routine_id, &payload).await
+    }
+
+    /// Re-read the exact accepted access generation and configured remote
+    /// from the existing passive access owner. No network capability probe
+    /// and no new snapshot/identity inferred from the caller's values.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn verify_prepared_routine_repository(
+        &self,
+        cli: &GitCli,
+        repository: &Path,
+        store_path: &Path,
+        expected: &RepositoryAccessSnapshot,
+        candidate: Option<&RoutineClaimAttempt>,
+    ) -> Result<Option<String>, GitError> {
+        if expected.status != RepositoryAccessStatus::Writable {
+            return Ok(None);
+        }
+        let stored = self.read_store(store_path)?;
+        if stored.installation_id.is_empty()
+            || candidate.is_some_and(|candidate| candidate.claimed_by() != stored.installation_id)
+        {
+            return Ok(None);
+        }
+        let current = self.snapshot(cli, repository, store_path).await?;
+        if &current != expected {
+            return Ok(None);
+        }
+        let id = self
+            .routine_repository_id(cli, repository, &current)
+            .await?;
+        let resolved = resolve_repository(cli, repository).await?;
+        let observed = self.cached(&resolved)?;
+        let after = self.read_store(store_path)?;
+        if after.installation_id != stored.installation_id {
+            return Ok(None);
+        }
+        Ok(id.filter(|id| {
+            observed.is_some_and(|row| &row.snapshot == expected)
+                && candidate.is_none_or(|candidate| candidate.repository_id() == id)
+        }))
     }
 
     /// Prepare candidate identity without writing the remote. This uses the

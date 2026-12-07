@@ -147,13 +147,14 @@ pub(crate) use marked_admission::VerifiedNeverStartedRoutine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use marked_admission::{
     AdmittedPreparedRoutineExecution, PreparedAutomaticAdmissionResult,
-    PreparedManualAdmissionResult, PreparedRoutineAdmissionError,
+    PreparedManualAdmissionResult, PreparedRemoteAdmissionResult, PreparedRemoteRefusal,
+    PreparedRoutineAdmissionError,
 };
 
-enum PreparedStart {
-    Legacy,
+enum PreparedStart<'a> {
+    Legacy(std::marker::PhantomData<&'a ()>),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Marked(Box<marked_admission::MarkedStart>),
+    Marked(Box<marked_admission::MarkedStart<'a>>),
 }
 
 /// Re-observe the same accepting owner, original physical source and
@@ -294,7 +295,7 @@ impl PreparedLocalRoutineExecution {
             launch,
             values,
             read_boot,
-            PreparedStart::Legacy,
+            PreparedStart::Legacy(std::marker::PhantomData),
         )
         .await
     }
@@ -311,7 +312,7 @@ impl PreparedLocalRoutineExecution {
         launch: AcpLaunch,
         values: &LaunchValues,
         read_boot: impl Fn() -> Result<LocalBootObservation, BootSessionReadError>,
-        start: PreparedStart,
+        start: PreparedStart<'_>,
     ) -> Result<StartedLocalRoutineExecution, LaunchRefused> {
         let refuse = |error: RoutineBootRecoveryError| LaunchRefused {
             error: AgentRuntimeError::Spawn {
@@ -391,9 +392,9 @@ impl PreparedLocalRoutineExecution {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let mut retained_marker = None;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let mut local_automatic = None;
+        let mut marked_automatic = None;
         let (accepted, protection) = match start {
-            PreparedStart::Legacy => {
+            PreparedStart::Legacy(_) => {
                 let protection = lifecycle
                     .protect_routine_work(
                         work,
@@ -428,7 +429,7 @@ impl PreparedLocalRoutineExecution {
                     ..
                 } = *marked;
                 retained_marker = Some(marker);
-                local_automatic = automatic;
+                marked_automatic = automatic;
                 (accepted, protection)
             }
         };
@@ -449,7 +450,7 @@ impl PreparedLocalRoutineExecution {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let marker = retained_marker.as_ref();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let local_automatic = local_automatic.as_ref();
+        let marked_automatic = marked_automatic.as_ref();
         let bind = |witness: ExecutionScopeWitness| async move {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(marker) = marker {
@@ -503,13 +504,31 @@ impl PreparedLocalRoutineExecution {
                     .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let result = if let Some((request, expiry)) = local_automatic {
-                svode_core::routines::operational::bind_marked_local_automatic_execution_scope(
-                    bind_pool, bind_scope, bind_boot, &witness, request, *expiry, admitted,
-                )
-                .await
-            } else {
-                bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness).await
+            let result = match marked_automatic {
+                Some(marked_admission::MarkedAutomaticStart::Local(local)) => {
+                    svode_core::routines::operational::bind_marked_local_automatic_execution_scope(
+                        bind_pool, bind_scope, bind_boot, &witness, &local.0, local.1, admitted,
+                    )
+                    .await
+                }
+                Some(marked_admission::MarkedAutomaticStart::Remote { action, repository }) => {
+                    if !action.verify_repository(repository).await.unwrap_or(false) {
+                        return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
+                    }
+                    if let Some(marker) = marker {
+                        owner
+                            .verify_routine_discovery(host, lease, project_runtime, marker)
+                            .await
+                            .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
+                    }
+                    svode_core::routines::operational::bind_marked_remote_automatic_execution_scope(
+                        bind_pool, bind_scope, bind_boot, &witness, action,
+                    )
+                    .await
+                }
+                None => {
+                    bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness).await
+                }
             };
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let result =
@@ -523,6 +542,11 @@ impl PreparedLocalRoutineExecution {
             // after commit, before allowing the agent to activate.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(marker) = marker {
+                if let Some(automatic) = marked_automatic
+                    && !automatic.verify_repository().await
+                {
+                    return Err(refuse(RoutineBootRecoveryError::WrongScope).error);
+                }
                 owner
                     .verify_routine_discovery(host, lease, project_runtime, marker)
                     .await

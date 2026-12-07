@@ -1439,13 +1439,27 @@ pub async fn bind_marked_local_automatic_execution_scope(
         scope,
         expected_boot,
         witness,
-        Some(super::automatic_admission::ExpectedLocalAutomatic {
-            request,
-            expires_at,
-            record: admitted,
-        }),
+        Some(super::automatic_admission::ExpectedMarkedAutomatic::Local(
+            super::automatic_admission::ExpectedLocalAutomatic {
+                request,
+                expires_at,
+                record: admitted,
+            },
+        )),
     )
     .await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub async fn bind_marked_remote_automatic_execution_scope(
+    pool: &SqlitePool,
+    scope: &RoutineBootScope,
+    expected_boot: &super::boot_witness::RoutineBootWitness,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+    action: &super::automatic_admission::MarkedRemoteAction,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    bind_admitted_execution_scope_inner(pool, scope, expected_boot, witness, Some(action.expect()))
+        .await
 }
 
 async fn bind_admitted_execution_scope_inner(
@@ -1453,7 +1467,7 @@ async fn bind_admitted_execution_scope_inner(
     scope: &RoutineBootScope,
     expected_boot: &super::boot_witness::RoutineBootWitness,
     witness: &crate::process::execution_scope::ExecutionScopeWitness,
-    local: Option<super::automatic_admission::ExpectedLocalAutomatic<'_>>,
+    expected_automatic: Option<super::automatic_admission::ExpectedMarkedAutomatic<'_>>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1478,8 +1492,8 @@ async fn bind_admitted_execution_scope_inner(
     {
         return Ok(InvalidTransition);
     }
-    if let Some(expected) = local
-        && !super::automatic_admission::exact_marked_local_action_permitted(
+    if let Some(expected) = expected_automatic
+        && !super::automatic_admission::exact_marked_action_permitted(
             &mut transaction,
             &record,
             &expected,

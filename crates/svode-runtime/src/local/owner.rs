@@ -16,7 +16,9 @@ use super::{CONNECT_TIMEOUT, LocalError, OwnerIdentity, Placement, RETRY_INTERVA
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod routine_discovery;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use routine_discovery::MarkedPropertySettlement;
+pub(crate) use routine_discovery::{
+    MarkedPropertySettlement, MarkedRemotePrepareResult, MarkedRemoteResolution,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use routine_discovery::{
     RoutineDiscoveryDiagnostics, RoutineDiscoveryError, RoutineDiscoveryIntent,

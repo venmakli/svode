@@ -171,6 +171,91 @@ impl VerifiedDiscoveryStore<'_> {
         Ok((result, no_effect.then_some(proof)))
     }
 
+    /// New exact marked remote preparation and its own existing one-use
+    /// CAS permit, each under an independently rechecked SQLite writer.
+    pub async fn prepare_marked_remote(
+        &self,
+        intent_id: uuid::Uuid,
+        request: &super::automatic_admission::AutomaticAdmission,
+        attempt: &crate::git::access::RoutineClaimAttempt,
+        repository: &crate::git::access::PreparedRoutineRepository<'_>,
+        recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+    ) -> Result<MarkedRemotePrepareStoreResult, RoutineStoreError> {
+        use super::automatic_admission::{
+            MarkedRemoteSubmission, PrepareRemoteResult, remote_marked::prepare_marked_remote,
+        };
+        if intent_id.is_nil() {
+            return Err(unavailable_file());
+        }
+        let check = async || {
+            self.recheck_incarnation()?;
+            recheck().await?;
+            self.recheck_incarnation()
+        };
+        check().await?;
+        let (result, no_effect) =
+            prepare_marked_remote(&self.entry.pool, request, attempt, &check).await?;
+        if matches!(result, PrepareRemoteResult::Prepared) {
+            // No stored-row replay: only this positively committed new
+            // preparation may enter the separate actual permit transition.
+            check().await?;
+            let submission = MarkedRemoteSubmission::permit_new_prepared(
+                &self.entry.pool,
+                request,
+                attempt,
+                self.identity,
+                intent_id,
+                repository,
+                &check,
+            )
+            .await?
+            .ok_or_else(unavailable_file)?;
+            check().await?;
+            return Ok(MarkedRemotePrepareStoreResult::Submit(Box::new(submission)));
+        }
+        check().await?;
+        Ok(MarkedRemotePrepareStoreResult::Refused {
+            result,
+            no_effect: no_effect.then(|| {
+                Box::new(MarkedRemoteNoEffect {
+                    database: self.identity,
+                    intent_id,
+                    request: request.clone(),
+                    attempt: attempt.clone(),
+                })
+            }),
+        })
+    }
+
+    pub async fn resolve_marked_remote(
+        &self,
+        intent_id: uuid::Uuid,
+        submitted: super::automatic_admission::MarkedRemoteSubmitted,
+        repository: &crate::git::access::PreparedRoutineRepository<'_>,
+        recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
+    ) -> Result<MarkedRemoteResolveStoreResult, RoutineStoreError> {
+        use super::automatic_admission::remote_marked::MarkedRemoteResolved;
+        if !submitted.matches_marker(self.identity, intent_id)
+            || !submitted.matches_repository(repository)
+        {
+            return Err(unavailable_file());
+        }
+        let check = async || {
+            self.recheck_incarnation()?;
+            recheck().await?;
+            self.recheck_incarnation()
+        };
+        check().await?;
+        let resolved = submitted.resolve(&self.entry.pool, &check).await?;
+        check().await?;
+        Ok(match resolved {
+            MarkedRemoteResolved::Admitted(action) => {
+                MarkedRemoteResolveStoreResult::Admitted(action)
+            }
+            MarkedRemoteResolved::Lost(proof) => MarkedRemoteResolveStoreResult::Lost(proof),
+        })
+    }
+
     /// The same marker-bound verified store and the actual admitted
     /// handoff are both mandatory for the existing property writer gate.
     pub async fn permit_marked_property_action(
@@ -261,6 +346,45 @@ impl VerifiedDiscoveryStore<'_> {
         self.recheck_incarnation()?;
         Ok(settled)
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub enum MarkedRemotePrepareStoreResult {
+    Submit(Box<super::automatic_admission::MarkedRemoteSubmission>),
+    Refused {
+        result: super::automatic_admission::PrepareRemoteResult,
+        no_effect: Option<Box<MarkedRemoteNoEffect>>,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct MarkedRemoteNoEffect {
+    database: DatabaseIncarnation,
+    intent_id: uuid::Uuid,
+    request: super::automatic_admission::AutomaticAdmission,
+    attempt: crate::git::access::RoutineClaimAttempt,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl MarkedRemoteNoEffect {
+    pub fn matches(
+        self,
+        database: DatabaseIncarnation,
+        intent_id: uuid::Uuid,
+        request: &super::automatic_admission::AutomaticAdmission,
+        attempt: &crate::git::access::RoutineClaimAttempt,
+    ) -> bool {
+        self.database == database
+            && self.intent_id == intent_id
+            && &self.request == request
+            && &self.attempt == attempt
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub enum MarkedRemoteResolveStoreResult {
+    Admitted(Box<super::automatic_admission::MarkedRemoteAction>),
+    Lost(Box<super::automatic_admission::MarkedRemoteLoss>),
 }
 
 /// One actual prepared admission request. The automatic branch retains

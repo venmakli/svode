@@ -1544,3 +1544,689 @@ async fn discovery_continuity_native_anchor_loss_during_sql_writer_wait_never_ad
     assert_eq!(diagnostic.observed_intent_ids.unwrap().len(), 1);
     assert!(!x.f.config.join("routine-discovery-integrity-v1").exists());
 }
+
+// The actual remote marked path uses two independent local installations
+// and real clones of a disposable bare repository. No external URL,
+// credential or provider participates in these native fixtures.
+use std::path::Path;
+use svode_core::git::{
+    access::{
+        ACCESS_STORE_FILE, RepositoryAccessSnapshot, RepositoryAccessState, RoutineClaimObservation,
+    },
+    cli::GitCli,
+};
+
+async fn fixture_git(cli: &GitCli, path: &Path, args: &[&str]) -> String {
+    let result = cli.exec(path, args).await.unwrap();
+    assert_eq!(result.exit_code, 0, "{args:?}: {}", result.stderr);
+    result.stdout.trim().to_owned()
+}
+
+struct RemoteAdmissionFixture {
+    _bare_root: tempfile::TempDir,
+    bare: PathBuf,
+    cli: GitCli,
+    first: AdmissionFixture,
+    second: AdmissionFixture,
+    first_access: RepositoryAccessState,
+    second_access: RepositoryAccessState,
+    first_snapshot: RepositoryAccessSnapshot,
+    second_snapshot: RepositoryAccessSnapshot,
+    event: bool,
+}
+
+impl RemoteAdmissionFixture {
+    async fn new(event: bool) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("remote.git");
+        fs::create_dir(&bare).unwrap();
+        let cli = GitCli::detect().unwrap();
+        fixture_git(&cli, &bare, &["init", "--bare"]).await;
+        let first = AdmissionFixture::new_with_event_collection(event).await;
+        let second = AdmissionFixture::new_with_event_collection(event).await;
+        for (index, fixture) in [&first, &second].into_iter().enumerate() {
+            let clone = root.path().join(format!("clone-{index}"));
+            fixture_git(
+                &cli,
+                root.path(),
+                &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+            )
+            .await;
+            // Use the actual clone's Git directory in the already accepted
+            // isolated registered Space (same physical ProjectLease/DB).
+            fs::rename(clone.join(".git"), fixture.f.space.join(".git")).unwrap();
+            fixture.seed_automatic(event).await;
+        }
+        let first_access = RepositoryAccessState::new();
+        let second_access = RepositoryAccessState::new();
+        let first_snapshot = first_access
+            .verify_requested(
+                &cli,
+                &first.f.space,
+                &first.f.config.join(ACCESS_STORE_FILE),
+                false,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let second_snapshot = second_access
+            .verify_requested(
+                &cli,
+                &second.f.space,
+                &second.f.config.join(ACCESS_STORE_FILE),
+                false,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        Self {
+            _bare_root: root,
+            bare,
+            cli,
+            first,
+            second,
+            first_access,
+            second_access,
+            first_snapshot,
+            second_snapshot,
+            event,
+        }
+    }
+
+    async fn claims(&self) -> String {
+        fixture_git(
+            &self.cli,
+            &self.bare,
+            &[
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                "refs/svode/routines/",
+            ],
+        )
+        .await
+    }
+
+    fn hook(&self, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = self.bare.join("hooks/pre-receive");
+        fs::write(&hook, format!("#!/bin/sh\nset -eu\nwhile read old new ref; do\n case \"$ref\" in refs/svode/routines/*)\n{body}\n;; esac\ndone\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    async fn admit<'a>(
+        &'a self,
+        first: bool,
+        scope: &RoutineBootScope,
+        work: &WorkLease,
+    ) -> Result<PreparedRemoteAdmissionResult<'a>, PreparedRoutineAdmissionError> {
+        let (fixture, access, snapshot) = if first {
+            (&self.first, &self.first_access, &self.first_snapshot)
+        } else {
+            (&self.second, &self.second_access, &self.second_snapshot)
+        };
+        fixture
+            .remote_admit(scope, work, access, &self.cli, snapshot, self.event)
+            .await
+    }
+}
+
+impl AdmissionFixture {
+    async fn remote_admit<'a>(
+        &self,
+        scope: &RoutineBootScope,
+        work: &WorkLease,
+        access: &'a RepositoryAccessState,
+        cli: &'a GitCli,
+        snapshot: &RepositoryAccessSnapshot,
+        event: bool,
+    ) -> Result<PreparedRemoteAdmissionResult<'a>, PreparedRoutineAdmissionError> {
+        let definition = self.automatic_definition(event);
+        let admission = self.automatic_metadata(scope, event);
+        self.prepared(scope.clone())
+            .admit_remote_automatic(
+                &self.host,
+                &self.owner,
+                &self.lease,
+                &self.runtime,
+                &self.lifecycle,
+                work,
+                NewAdmittedRoutineRun {
+                    routine_run_id: &scope.routine_run_id,
+                    routine_id: &scope.routine_id,
+                    definition_fingerprint: "fp",
+                    definition: &definition,
+                    admission: &admission,
+                    operation_key: None,
+                    launch_id: Some(&scope.launch_id),
+                    accepted_at: accepted_at(),
+                },
+                access,
+                cli,
+                snapshot,
+                Self::automatic_coordination(event),
+            )
+            .await
+    }
+
+    fn launch_remote_checked(&self, id: &str, scope_id: Uuid, marker: Uuid) -> AcpLaunch {
+        let mut launch = self.launch(id, scope_id, marker);
+        launch.env.get_mut("CHECK_SQL").unwrap().push_str(" AND EXISTS(SELECT 1 FROM routine_automatic_admissions a JOIN routine_remote_claims c USING(run_key) WHERE a.routine_run_id=r.routine_run_id AND a.phase='action_permitted' AND a.attempt_json IS NOT NULL AND a.intent_json IS NULL AND c.routine_id=r.routine_id AND (a.event_queue_key IS NULL OR EXISTS(SELECT 1 FROM routine_event_queue q WHERE q.queue_key=a.event_queue_key AND q.state='active' AND json_extract(q.payload_json,'$.executionRunId')=r.routine_run_id)))");
+        launch
+    }
+
+    async fn remote_phase(&self) -> String {
+        sqlx::query_scalar("SELECT phase FROM routine_automatic_admissions")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn assert_remote_admitted(&self, run_id: &str, event: bool) {
+        assert_eq!(self.remote_phase().await, "action_permitted");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_remote_claims")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(read_run_by_id(&self.pool, run_id).await.unwrap().is_some());
+        self.assert_automatic_coordination(event, true, run_id)
+            .await;
+        assert_eq!(self.marker_ids(), vec![run_id]);
+    }
+
+    async fn assert_remote_unresolved(&self, id: &str, event: bool, phase: &str) {
+        assert_eq!(self.remote_phase().await, phase);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_remote_claims")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(read_run_by_id(&self.pool, id).await.unwrap().is_none());
+        if event {
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM routine_event_queue WHERE queue_key='queue'"
+                )
+                .fetch_one(&self.pool)
+                .await
+                .unwrap(),
+                "pending"
+            );
+        } else {
+            assert_eq!(
+                schedule_state(&self.pool, ".", "routine").await.unwrap(),
+                Some(automatic_schedule_state(AUTO_BEFORE, AUTO_DUE))
+            );
+        }
+        assert!(self.lifecycle.has_pending_work());
+        assert_eq!(self.marker_ids(), vec![id]);
+    }
+}
+
+async fn run_remote_actual_scope(event: bool) {
+    let remote = RemoteAdmissionFixture::new(event).await;
+    let x = &remote.first;
+    let id = if event {
+        "remote-event"
+    } else {
+        "remote-schedule"
+    };
+    let scope = x.automatic_scope(id, event);
+    let work = x.work(&scope);
+    let original = x.lifecycle.status();
+    // The local bare receiving hook verifies the *actual committed intent*
+    // and marker before accepting any real service-ref push.
+    let trace = remote.bare.join("claim-trace");
+    remote.hook(&format!(r#"
+        test -f '{config}/routine-discovery-integrity-v1'
+        set -- '{config}/.rt'/routine-discovery-v1-*
+        test "$#" -eq 1
+        test -f "$1"
+        if [ -x /usr/bin/sqlite3 ]; then
+            intent=$(/usr/bin/sqlite3 -readonly '{db}' "SELECT count(*) FROM routine_automatic_admissions WHERE phase='intent' AND intent_json IS NOT NULL AND attempt_json IS NOT NULL AND routine_run_id IS NULL")
+            runs=$(/usr/bin/sqlite3 -readonly '{db}' 'SELECT count(*) FROM routine_runs')
+        else
+            intent=$(/usr/bin/python3 -c 'import sqlite3,sys; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True);print(c.execute("SELECT count(*) FROM routine_automatic_admissions WHERE phase=? AND intent_json IS NOT NULL AND attempt_json IS NOT NULL AND routine_run_id IS NULL",("intent",)).fetchone()[0])' '{db}')
+            runs=$(/usr/bin/python3 -c 'import sqlite3,sys; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True);print(c.execute("SELECT count(*) FROM routine_runs").fetchone()[0])' '{db}')
+        fi
+        test "$intent" = 1
+        test "$runs" = 0
+        printf submitted > '{trace}'
+    "#, config=x.f.config.display(), db=storage::database_path(&x.f.space).display(), trace=trace.display()));
+    let PreparedRemoteAdmissionResult::Admitted(admitted) =
+        remote.admit(true, &scope, &work).await.unwrap()
+    else {
+        panic!("actual remote winner required")
+    };
+    assert_eq!(fs::read_to_string(trace).unwrap(), "submitted");
+    assert!(!remote.claims().await.is_empty());
+    x.assert_remote_admitted(id, event).await;
+    assert_eq!(x.lifecycle.status().work, original.work);
+    assert_ne!(x.lifecycle.status().confirmation, original.confirmation);
+    let marker = x
+        .owner
+        .routine_discovery_inventory(&x.host)
+        .unwrap()
+        .remove(0);
+    let scope_id = admitted
+        .record()
+        .admission
+        .as_ref()
+        .unwrap()
+        .execution_scope_id
+        .unwrap();
+    let agents = x.agents();
+    let mut started = admitted
+        .start(
+            &x.host,
+            &x.owner,
+            &x.lease,
+            &x.runtime,
+            &x.lifecycle,
+            &work,
+            &agents,
+            x.launch_remote_checked(id, scope_id, marker.intent_id()),
+            &LaunchValues::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(x.f.space.join(format!("{id}.exec"))).unwrap(),
+        scope_id.to_string()
+    );
+    started
+        .accept_prompt(
+            &x.host,
+            &x.owner,
+            &x.lease,
+            &x.runtime,
+            &[PromptPart::text("fixture")],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started
+            .observe_terminal(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap(),
+        Some(RoutineRunChangeResult::Applied)
+    );
+    let record = read_run_by_id(&x.pool, id).await.unwrap().unwrap();
+    assert_eq!(record.terminal_status, Some(RoutineRunTerminalStatus::Done));
+    assert!(record.scope_cessation_at.is_none());
+    assert_eq!(x.marker_ids(), vec![id]);
+    assert!(
+        !x.lifecycle
+            .stop_for_update(Some(&x.lifecycle.status().confirmation))
+    );
+    agents
+        .runtime()
+        .close_connection(started.connection().connection())
+        .await
+        .unwrap();
+    drop(started);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn remote_admission_native_schedule_winner_marker_intent_permit_and_scope() {
+    run_remote_actual_scope(false).await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn remote_admission_native_event_winner_marker_intent_permit_and_scope() {
+    run_remote_actual_scope(true).await;
+}
+
+#[tokio::test]
+async fn remote_admission_native_competing_real_clones_exact_winner_loss_and_no_replay() {
+    let remote = RemoteAdmissionFixture::new(true).await;
+    let a = &remote.first;
+    let b = &remote.second;
+    let sa = a.automatic_scope("first", true);
+    let sb = b.automatic_scope("second", true);
+    let wa = a.work(&sa);
+    let wb = b.work(&sb);
+    let (first, second) = tokio::join!(remote.admit(true, &sa, &wa), remote.admit(false, &sb, &wb));
+    let (winner, winner_first, win_id, loser, loser_first, lose_id) =
+        match (first.unwrap(), second.unwrap()) {
+            (
+                PreparedRemoteAdmissionResult::Admitted(admitted),
+                PreparedRemoteAdmissionResult::Refused {
+                    result: PreparedRemoteRefusal::ResolvedLoss,
+                    never_started_cleared: true,
+                },
+            ) => {
+                drop(admitted);
+                (a, true, "first", b, false, "second")
+            }
+            (
+                PreparedRemoteAdmissionResult::Refused {
+                    result: PreparedRemoteRefusal::ResolvedLoss,
+                    never_started_cleared: true,
+                },
+                PreparedRemoteAdmissionResult::Admitted(admitted),
+            ) => {
+                drop(admitted);
+                (b, false, "second", a, true, "first")
+            }
+            _ => panic!("exactly one actual winner and one actual conclusive loss"),
+        };
+    winner.assert_remote_admitted(win_id, true).await;
+    assert_eq!(loser.remote_phase().await, "lost");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+            .fetch_one(&loser.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(sqlx::query_as::<_,(String,Option<String>)>("SELECT state,json_extract(payload_json,'$.executionRunId') FROM routine_event_queue WHERE queue_key='queue'").fetch_one(&loser.pool).await.unwrap(),("completed".into(),None));
+    assert!(loser.marker_ids().is_empty());
+    assert!(!loser.lifecycle.has_pending_work());
+    let refs = remote.claims().await;
+    assert_eq!(refs.lines().count(), 1);
+    let next = winner.automatic_scope("winner-duplicate", true);
+    let work = winner.work(&next);
+    assert!(matches!(
+        remote.admit(winner_first, &next, &work).await.unwrap(),
+        PreparedRemoteAdmissionResult::Refused {
+            result: PreparedRemoteRefusal::Prepare(PrepareRemoteResult::Consumed),
+            never_started_cleared: true
+        }
+    ));
+    assert_eq!(winner.marker_ids(), vec![win_id]);
+    let next = loser.automatic_scope("loss-retry", true);
+    let work = loser.work(&next);
+    // A historical lost journal lacks exact prior run identity; it is not
+    // the direct committed losing proof from this new distinct candidate.
+    assert!(matches!(
+        remote.admit(loser_first, &next, &work).await.unwrap(),
+        PreparedRemoteAdmissionResult::Refused {
+            result: PreparedRemoteRefusal::Prepare(PrepareRemoteResult::Consumed),
+            never_started_cleared: false
+        }
+    ));
+    assert_eq!(loser.marker_ids(), vec!["loss-retry"]);
+    assert_eq!(remote.claims().await, refs);
+    assert!(
+        read_run_by_id(&loser.pool, lose_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(wa);
+    drop(wb);
+    drop(work);
+    assert!(winner.lifecycle.has_pending_work());
+    assert!(loser.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn remote_admission_native_prepared_permit_sql_unknown_and_pending_never_submit() {
+    let remote = RemoteAdmissionFixture::new(false).await;
+    let x = &remote.first;
+    sqlx::query("CREATE TRIGGER refuse_cas BEFORE UPDATE OF phase ON routine_automatic_admissions WHEN NEW.phase='intent' BEGIN SELECT RAISE(ABORT,'fixture lost permit'); END").execute(&x.pool).await.unwrap();
+    let s = x.automatic_scope("permit-lost", false);
+    let w = x.work(&s);
+    assert!(remote.admit(true, &s, &w).await.is_err());
+    x.assert_remote_unresolved("permit-lost", false, "prepared")
+        .await;
+    assert!(remote.claims().await.is_empty());
+    sqlx::query("DROP TRIGGER refuse_cas")
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    let next = x.automatic_scope("later", false);
+    let work = x.work(&next);
+    assert!(matches!(
+        remote.admit(true, &next, &work).await.unwrap(),
+        PreparedRemoteAdmissionResult::Refused {
+            result: PreparedRemoteRefusal::Prepare(PrepareRemoteResult::Pending),
+            never_started_cleared: false
+        }
+    ));
+    assert_eq!(x.remote_phase().await, "prepared");
+    assert!(remote.claims().await.is_empty());
+    drop(w);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn remote_admission_native_post_remote_winner_sql_loss_retains_intent_no_replay() {
+    let remote = RemoteAdmissionFixture::new(false).await;
+    let x = &remote.first;
+    sqlx::query("CREATE TRIGGER refuse_resolution BEFORE UPDATE OF phase ON routine_automatic_admissions WHEN NEW.phase='admitted' BEGIN SELECT RAISE(ABORT,'fixture lost resolution'); END").execute(&x.pool).await.unwrap();
+    let s = x.automatic_scope("remote-committed", false);
+    let w = x.work(&s);
+    assert!(remote.admit(true, &s, &w).await.is_err());
+    x.assert_remote_unresolved("remote-committed", false, "intent")
+        .await;
+    let refs = remote.claims().await;
+    assert_eq!(refs.lines().count(), 1);
+    let pending = svode_core::routines::automatic_admission::pending_remote_claims(&x.pool)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(pending.may_have_submitted);
+    let observed = remote
+        .first_access
+        .observe_routine_claim(&remote.cli, &x.f.space, &pending.candidate)
+        .await
+        .unwrap();
+    assert!(matches!(observed,RoutineClaimObservation::Proven(proof) if proof.won()));
+    sqlx::query("DROP TRIGGER refuse_resolution")
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    let next = x.automatic_scope("no-replay", false);
+    let work = x.work(&next);
+    assert!(matches!(
+        remote.admit(true, &next, &work).await.unwrap(),
+        PreparedRemoteAdmissionResult::Refused {
+            result: PreparedRemoteRefusal::Prepare(PrepareRemoteResult::Pending),
+            never_started_cleared: false
+        }
+    ));
+    assert_eq!(remote.claims().await, refs);
+    assert_eq!(x.remote_phase().await, "intent");
+    drop(w);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn remote_admission_native_remote_rejection_unknown_and_retarget_retains_without_skip() {
+    let remote = RemoteAdmissionFixture::new(true).await;
+    let x = &remote.first;
+    remote.hook("exit 1");
+    let s = x.automatic_scope("rejected", true);
+    let w = x.work(&s);
+    let result = remote.admit(true, &s, &w).await;
+    assert!(
+        result.is_err()
+            || matches!(
+                result.unwrap(),
+                PreparedRemoteAdmissionResult::Refused {
+                    result: PreparedRemoteRefusal::Unresolved(_),
+                    never_started_cleared: false
+                }
+            )
+    );
+    x.assert_remote_unresolved("rejected", true, "intent").await;
+    assert!(remote.claims().await.is_empty());
+    let remote = RemoteAdmissionFixture::new(false).await;
+    let x = &remote.first;
+    let other = remote._bare_root.path().join("other.git");
+    fs::create_dir(&other).unwrap();
+    fixture_git(&remote.cli, &other, &["init", "--bare"]).await;
+    // A real service-ref receiving hook changes only the isolated local
+    // clone's configured origin while the original CAS is awaited.
+    remote.hook(&format!(
+        "git --git-dir='{}' config remote.origin.url '{}'",
+        x.f.space.join(".git").display(),
+        other.display()
+    ));
+    let s = x.automatic_scope("retarget", false);
+    let w = x.work(&s);
+    assert!(remote.admit(true, &s, &w).await.is_err());
+    x.assert_remote_unresolved("retarget", false, "intent")
+        .await;
+    assert!(!remote.claims().await.is_empty());
+    assert!(
+        fixture_git(
+            &remote.cli,
+            &other,
+            &["for-each-ref", "refs/svode/routines/"]
+        )
+        .await
+        .is_empty()
+    );
+    drop(w);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn remote_admission_native_wrong_snapshot_stale_and_action_permit_failure() {
+    let remote = RemoteAdmissionFixture::new(false).await;
+    let x = &remote.first;
+    let s = x.automatic_scope("foreign-access", false);
+    let w = x.work(&s);
+    assert!(
+        x.remote_admit(
+            &s,
+            &w,
+            &remote.first_access,
+            &remote.cli,
+            &remote.second_snapshot,
+            false
+        )
+        .await
+        .is_err()
+    );
+    assert!(x.marker_ids().is_empty());
+    drop(w);
+    sqlx::query("DELETE FROM routine_schedule_state")
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    let s = x.automatic_scope("stale", false);
+    let w = x.work(&s);
+    assert!(matches!(
+        remote.admit(true, &s, &w).await.unwrap(),
+        PreparedRemoteAdmissionResult::Refused {
+            result: PreparedRemoteRefusal::Prepare(PrepareRemoteResult::Stale),
+            never_started_cleared: true
+        }
+    ));
+    assert!(x.marker_ids().is_empty());
+    assert!(!x.lifecycle.has_pending_work());
+    assert!(remote.claims().await.is_empty());
+    drop(w);
+    x.seed_automatic(false).await;
+    sqlx::query("CREATE TRIGGER refuse_action BEFORE UPDATE OF phase ON routine_automatic_admissions WHEN NEW.phase='action_permitted' BEGIN SELECT RAISE(ABORT,'fixture lost action permit'); END").execute(&x.pool).await.unwrap();
+    let s = x.automatic_scope("action-fail", false);
+    let w = x.work(&s);
+    assert!(remote.admit(true, &s, &w).await.is_err());
+    assert_eq!(x.remote_phase().await, "admitted");
+    assert!(
+        read_run_by_id(&x.pool, "action-fail")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(x.marker_ids(), vec!["action-fail"]);
+    let refs = remote.claims().await;
+    assert!(!refs.is_empty());
+    let next = x.automatic_scope("duplicate", false);
+    let work = x.work(&next);
+    assert!(matches!(
+        remote.admit(true, &next, &work).await.unwrap(),
+        PreparedRemoteAdmissionResult::Refused {
+            result: PreparedRemoteRefusal::Prepare(PrepareRemoteResult::Consumed),
+            never_started_cleared: true
+        }
+    ));
+    assert_eq!(x.marker_ids(), vec!["action-fail"]);
+    assert_eq!(remote.claims().await, refs);
+    drop(w);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn remote_admission_native_changed_durable_winner_refuses_scoped_effect() {
+    let remote = RemoteAdmissionFixture::new(false).await;
+    let x = &remote.first;
+    let s = x.automatic_scope("tampered-winner", false);
+    let w = x.work(&s);
+    let PreparedRemoteAdmissionResult::Admitted(admitted) =
+        remote.admit(true, &s, &w).await.unwrap()
+    else {
+        panic!("winner")
+    };
+    let marker = x
+        .owner
+        .routine_discovery_inventory(&x.host)
+        .unwrap()
+        .remove(0);
+    let scope_id = admitted
+        .record()
+        .admission
+        .as_ref()
+        .unwrap()
+        .execution_scope_id
+        .unwrap();
+    sqlx::query("UPDATE routine_remote_claims SET claimed_by='other'")
+        .execute(&x.pool)
+        .await
+        .unwrap();
+    let agents = x.agents();
+    assert!(
+        admitted
+            .start(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &x.lifecycle,
+                &w,
+                &agents,
+                x.launch_remote_checked("tampered-winner", scope_id, marker.intent_id()),
+                &LaunchValues::default()
+            )
+            .await
+            .is_err()
+    );
+    assert!(!x.f.space.join("tampered-winner.entered").exists());
+    assert_eq!(x.marker_ids(), vec!["tampered-winner"]);
+    drop(w);
+    assert!(x.lifecycle.has_pending_work());
+}
