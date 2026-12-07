@@ -556,7 +556,16 @@ fn no_link_acl(path: &Path) -> Result<(), InstallError> {
         // lgetxattr does not follow the final symlink.
         let result =
             unsafe { libc::lgetxattr(path_name.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
-        if result >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENODATA) {
+        // Ordinary Linux symlinks have no effective POSIX access or
+        // default ACL of their own. On the verified local filesystem
+        // their ACL xattr query can therefore report EOPNOTSUPP rather
+        // than ENODATA. The link is never chmod'ed or followed.
+        if result >= 0
+            || !matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENODATA | libc::EOPNOTSUPP)
+            )
+        {
             return Err(ambiguous_acl(path));
         }
     }
