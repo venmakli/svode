@@ -88,6 +88,72 @@ pub fn observe_known_live_sources(
     }
 }
 
+/// A sampled, same-account native process generation and relationship.
+/// Non-persistable; PID equality or an embedded process name is not evidence.
+/// The accepting host must derive PIDs from its own native handles.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeProcessObservation(native::ProcessObservation);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl NativeProcessObservation {
+    pub fn pid(&self) -> libc::pid_t {
+        self.0.generation.pid
+    }
+
+    pub fn process_group(&self) -> libc::pid_t {
+        self.0.group
+    }
+
+    /// An exact repeat of the native process, including its relationship.
+    pub fn is_current(&self) -> bool {
+        observe_same_account_process(self.pid()).as_ref() == Some(self)
+    }
+
+    pub fn is_direct_child_of(&self, parent: &Self) -> bool {
+        native::direct_parent(&self.0, &parent.0)
+            && parent.is_current()
+            && self.is_current()
+            && parent.is_current()
+    }
+
+    /// Re-observe a bounded chain of native parent relations, ending at the
+    /// exact previously observed ancestor (or the same process). Unknown,
+    /// reparented, dead, different-account and reused generations refuse.
+    /// This is sampled evidence, not a process-scope drain or tool authority.
+    pub fn has_current_ancestor(&self, ancestor: &Self) -> bool {
+        native::recheck_ancestry(self, ancestor)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn observe_same_account_process(pid: libc::pid_t) -> Option<NativeProcessObservation> {
+    native::observe_same_account_process(pid)
+}
+
+/// Exact canonical, regular native executable source selected by the
+/// trusted host before launch. Scripts/wrappers are not equivalent to the
+/// actual loaded executable; no source is inferred from process names.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeExecutableSource {
+    path: PathBuf,
+    identity: native::FileIdentity,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl NativeExecutableSource {
+    pub fn observe(path: &Path) -> Option<Self> {
+        native::observe_executable_source(path)
+    }
+
+    /// Recheck the same live generation and its actual native image against
+    /// the originally observed source, not just a pathname on disk.
+    pub fn matches_loaded(&self, process: &NativeProcessObservation) -> bool {
+        native::matches_loaded(self, process)
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "native_sources/unix.rs"]
 mod native;

@@ -83,7 +83,10 @@ pub(super) fn account_pids(account: libc::uid_t) -> Option<AccountPids> {
     Some(AccountPids { pids, uncertain })
 }
 
-fn stat_generation(bytes: &[u8], pid: libc::pid_t) -> Option<(u64, bool)> {
+fn stat_generation(
+    bytes: &[u8],
+    pid: libc::pid_t,
+) -> Option<(u64, bool, libc::pid_t, libc::pid_t)> {
     let end = bytes.iter().rposition(|b| *b == b')')?;
     let start = bytes.iter().position(|b| *b == b'(')?;
     if start >= end
@@ -100,15 +103,18 @@ fn stat_generation(bytes: &[u8], pid: libc::pid_t) -> Option<(u64, bool)> {
         .split(|byte| byte.is_ascii_whitespace())
         .filter(|field| !field.is_empty());
     let state = fields.next()?;
-    // fields after comm begin at 3 (state), starttime is field 22.
-    let ticks: u64 = std::str::from_utf8(fields.nth(18)?).ok()?.parse().ok()?;
+    // Fields after comm begin at 3 (state), ppid/pgrp at 4/5,
+    // starttime is field 22. Parse the relationship from the same read.
+    let parent = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let group = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let ticks: u64 = std::str::from_utf8(fields.nth(16)?).ok()?.parse().ok()?;
     if ticks == 0 || state.len() != 1 {
         return None;
     }
-    Some((ticks, matches!(state[0], b'Z' | b'X' | b'x')))
+    Some((ticks, matches!(state[0], b'Z' | b'X' | b'x'), parent, group))
 }
 
-pub(super) fn generation(pid: libc::pid_t) -> Presence<Generation> {
+pub(super) fn process(pid: libc::pid_t) -> Presence<ProcessObservation> {
     let account = match uid(pid) {
         Presence::Present(uid) => uid,
         Presence::Gone => return Presence::Gone,
@@ -123,18 +129,30 @@ pub(super) fn generation(pid: libc::pid_t) -> Presence<Generation> {
             };
         }
     };
-    let Some((ticks, dead)) = stat_generation(&bytes, pid) else {
+    let Some((ticks, dead, parent, group)) = stat_generation(&bytes, pid) else {
         return Presence::Unknown;
     };
     match uid(pid) {
-        Presence::Present(after) if account == after => Presence::Present(Generation {
-            pid,
-            uid: account,
-            start: (ticks, 0),
-            dead,
+        Presence::Present(after) if account == after => Presence::Present(ProcessObservation {
+            generation: Generation {
+                pid,
+                uid: account,
+                start: (ticks, 0),
+                dead,
+            },
+            parent,
+            group,
         }),
         Presence::Gone => Presence::Gone,
         _ => Presence::Unknown,
+    }
+}
+
+pub(super) fn generation(pid: libc::pid_t) -> Presence<Generation> {
+    match process(pid) {
+        Presence::Present(process) => Presence::Present(process.generation),
+        Presence::Gone => Presence::Gone,
+        Presence::Unknown => Presence::Unknown,
     }
 }
 
@@ -197,12 +215,20 @@ mod tests {
     fn exact_generation_parser_ignores_spaces_and_parentheses_in_comm() {
         let mut fields = vec!["0"; 20];
         fields[0] = "S";
+        fields[1] = "8";
+        fields[2] = "9";
         fields[19] = "1234";
         let line = format!("42 (name (a) with spaces) {}", fields.join(" "));
-        assert_eq!(stat_generation(line.as_bytes(), 42), Some((1234, false)));
+        assert_eq!(
+            stat_generation(line.as_bytes(), 42),
+            Some((1234, false, 8, 9))
+        );
         fields[0] = "Z";
         let dead = format!("42 (name) {}", fields.join(" "));
-        assert_eq!(stat_generation(dead.as_bytes(), 42), Some((1234, true)));
+        assert_eq!(
+            stat_generation(dead.as_bytes(), 42),
+            Some((1234, true, 8, 9))
+        );
         assert!(stat_generation(line.as_bytes(), 43).is_none());
         assert!(stat_generation(b"42 (name) S 0", 42).is_none());
     }

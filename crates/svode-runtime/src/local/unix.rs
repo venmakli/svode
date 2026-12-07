@@ -15,6 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::Connection;
 use crate::identity::RuntimeHost;
+use svode_core::process::native_sources::{NativeProcessObservation, observe_same_account_process};
 
 use super::owner::{self, LockedFile};
 use super::{
@@ -147,6 +148,43 @@ fn require_peer(stream: &UnixStream, uid: u32) -> Result<(), LocalError> {
     Ok(())
 }
 
+/// Read the actual kernel peer PID, not a PID supplied by the client's
+/// protocol, environment or args. An effective delegated PID is not the
+/// exact originating peer on macOS.
+fn native_peer_pid(stream: &UnixStream, uid: u32) -> Option<libc::pid_t> {
+    let credentials = stream.peer_cred().ok()?;
+    if credentials.uid() != uid {
+        return None;
+    }
+    let pid = credentials.pid().filter(|pid| *pid > 0)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut actual: libc::pid_t = 0;
+        let mut len = std::mem::size_of_val(&actual) as libc::socklen_t;
+        // SAFETY: actual accepted stream, writable native pid_t/length.
+        let status = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut actual as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        if status != 0 || len as usize != std::mem::size_of_val(&actual) || actual != pid {
+            return None;
+        }
+    }
+    Some(pid)
+}
+
+fn observe_native_peer(stream: &UnixStream, uid: u32) -> Option<NativeProcessObservation> {
+    let pid = native_peer_pid(stream, uid)?;
+    let observation = observe_same_account_process(pid)?;
+    (native_peer_pid(stream, uid) == Some(pid) && observation.is_current()).then_some(observation)
+}
+
 /// The result of an explicit attempt to start the installation's separate runtime.
 pub enum LocalStart {
     Serve(Box<LocalListener>),
@@ -275,6 +313,7 @@ impl LocalListener {
         let channel = LeasedStream {
             stream,
             _lease: self.owner.clone(),
+            native_peer: None,
         };
         Ok((channel, self.host.embedded_connection()))
     }
@@ -286,6 +325,19 @@ pub type LocalChannel = LeasedStream<LocalOwner>;
 pub struct LeasedStream<L> {
     stream: UnixStream,
     _lease: L,
+    // Immutable accept-time observation; never refresh it from a saved PID
+    // after the actual connecting process has left or changed generation.
+    native_peer: Option<(u32, NativeProcessObservation)>,
+}
+
+impl<L> LeasedStream<L> {
+    pub(super) fn native_peer(&self) -> Option<&NativeProcessObservation> {
+        let (uid, observation) = self.native_peer.as_ref()?;
+        (native_peer_pid(&self.stream, *uid) == Some(observation.pid())
+            && observation.is_current()
+            && native_peer_pid(&self.stream, *uid) == Some(observation.pid()))
+        .then_some(observation)
+    }
 }
 
 impl<L: Unpin> AsyncRead for LeasedStream<L> {
@@ -367,9 +419,11 @@ impl AgentListener {
 
     pub(super) async fn accept(&mut self) -> Result<AgentStream, LocalError> {
         let stream = accept_owner(&self.listener, self.uid).await?;
+        let native_peer = observe_native_peer(&stream, self.uid).map(|peer| (self.uid, peer));
         Ok(LeasedStream {
             stream,
             _lease: self.lease.clone(),
+            native_peer,
         })
     }
 }

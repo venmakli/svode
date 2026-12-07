@@ -42,7 +42,7 @@ pub(super) fn account_pids(uid: libc::uid_t) -> Option<AccountPids> {
     None
 }
 
-pub(super) fn generation(pid: libc::pid_t) -> Presence<Generation> {
+pub(super) fn process(pid: libc::pid_t) -> Presence<ProcessObservation> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: typed writable buffer; libproc initializes it on a full result.
@@ -69,12 +69,30 @@ pub(super) fn generation(pid: libc::pid_t) -> Presence<Generation> {
     {
         return Presence::Unknown;
     }
-    Presence::Present(Generation {
-        pid,
-        uid: info.pbi_uid,
-        start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
-        dead: info.pbi_status == libc::SZOMB,
+    let Ok(parent) = libc::pid_t::try_from(info.pbi_ppid) else {
+        return Presence::Unknown;
+    };
+    let Ok(group) = libc::pid_t::try_from(info.pbi_pgid) else {
+        return Presence::Unknown;
+    };
+    Presence::Present(ProcessObservation {
+        generation: Generation {
+            pid,
+            uid: info.pbi_uid,
+            start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            dead: info.pbi_status == libc::SZOMB,
+        },
+        parent,
+        group,
     })
+}
+
+pub(super) fn generation(pid: libc::pid_t) -> Presence<Generation> {
+    match process(pid) {
+        Presence::Present(process) => Presence::Present(process.generation),
+        Presence::Gone => Presence::Gone,
+        Presence::Unknown => Presence::Unknown,
+    }
 }
 
 pub(super) fn loaded_path(pid: libc::pid_t) -> Presence<LoadedPath> {

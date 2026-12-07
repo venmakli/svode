@@ -179,3 +179,41 @@ fn native_source_observer_distinguishes_same_path_generations_and_keeps_children
     ));
     assert!(unrelated.still_live());
 }
+
+#[test]
+#[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
+fn native_process_ancestry_and_direct_image_reject_later_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let code = root.join("child.c");
+    std::fs::write(
+        &code,
+        b"#include <stdio.h>\nint main(void) { if (fputc(GEN, stdout) == EOF || fflush(stdout) != 0) return 1; while (fgetc(stdin) != EOF) {} return 0; }\n",
+    ).unwrap();
+    let executable = root.join("direct");
+    make_fixture(&code, &executable, b'A');
+    let expected = observe_executable_source(&executable).unwrap();
+    let wrong = observe_executable_source(&code).unwrap();
+    // SAFETY: observe the actual test process and its owned child handle.
+    let parent_pid = unsafe { libc::getpid() };
+    let parent = observe_same_account_process(parent_pid).unwrap();
+    assert!(observe_same_account_process(-1).is_none());
+    let child = FixtureChild::spawn(&executable, b'A');
+    let first = observe_same_account_process(child.pid()).unwrap();
+    assert!(first.is_direct_child_of(&parent));
+    assert!(first.has_current_ancestor(&parent));
+    assert!(first.has_current_ancestor(&first));
+    assert!(!parent.has_current_ancestor(&first));
+    assert!(expected.matches_loaded(&first));
+    assert!(!wrong.matches_loaded(&first));
+    drop(child);
+    assert!(!first.is_current());
+    assert!(!expected.matches_loaded(&first));
+
+    let other = FixtureChild::spawn(&executable, b'A');
+    let later = observe_same_account_process(other.pid()).unwrap();
+    assert!(later.is_direct_child_of(&parent));
+    assert!(expected.matches_loaded(&later));
+    assert!(!later.has_current_ancestor(&first));
+    assert!(!first.has_current_ancestor(&parent));
+}

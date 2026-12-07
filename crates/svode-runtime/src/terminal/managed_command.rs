@@ -1,9 +1,13 @@
 //! Prepared evidence from the actual generated resume-command admission.
-//! This observes one shell write, not the lifetime of the command child.
+//! Native initial command/peer evidence is separate from the shell write.
 
 use super::*;
 use std::sync::Weak;
 use svode_agents::writer::WriterClaimWitness;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "managed_command_native.rs"]
+mod native;
 
 /// Facts of the generated command and the terminal that admitted it. The
 /// physical project/Work and active command child must be proved separately.
@@ -55,6 +59,10 @@ struct CommandGeneration {
 pub(super) struct GeneratedResume {
     generation: Arc<CommandGeneration>,
     observed: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_shell_program: Option<PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_capture: Option<native::NativeInitialCommand>,
 }
 
 impl GeneratedResume {
@@ -100,11 +108,34 @@ impl GeneratedResume {
                 failed: AtomicBool::new(false),
             }),
             observed: false,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            native_shell_program: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            native_capture: None,
         })
     }
 
     pub(super) fn is_pending(&self) -> bool {
         !self.observed
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn set_native_shell_program(&mut self, program: &str) {
+        self.native_shell_program = Some(PathBuf::from(program));
+    }
+
+    /// Later ordinary input does not revoke the shell-write observation,
+    /// nor the exact already captured child. It can only prevent a pending
+    /// native observation from binding a later command.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn cancel_pending_native_capture(&mut self) {
+        if self
+            .native_capture
+            .as_ref()
+            .is_some_and(native::NativeInitialCommand::is_pending)
+        {
+            self.native_capture = None;
+        }
     }
 }
 
@@ -259,6 +290,18 @@ impl TerminalManager {
                 {
                     return Err(refused());
                 }
+                // The original PTY has never admitted other input or a view.
+                // Snapshot the native shell and exact selected image before
+                // the single generated queue write. Missing evidence leaves
+                // the older shell-write witness intact but cannot bind a peer.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(shell) = prepared.native_shell_program.as_deref() {
+                    prepared.native_capture = native::NativeInitialCommand::begin(
+                        process,
+                        shell,
+                        Path::new(&prepared.generation.facts.program),
+                    );
+                }
                 prepared.observed = true;
                 let generation = Arc::downgrade(&prepared.generation);
                 observe(ManagedTerminalCommandWitness {
@@ -298,10 +341,18 @@ impl TerminalManager {
         let result = written
             .recv()
             .unwrap_or_else(|_| Err(session_not_found(&id)));
-        if result.is_err()
-            && let Some(generation) = generation.and_then(|weak| weak.upgrade())
-        {
-            generation.failed.store(true, Ordering::Release);
+        if result.is_err() {
+            if let Some(generation) = generation.and_then(|weak| weak.upgrade()) {
+                generation.failed.store(true, Ordering::Release);
+            }
+        } else {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(generation) = generation {
+                self.capture_initial_native(&ManagedTerminalCommandWitness {
+                    pty_id: id,
+                    generation,
+                });
+            }
         }
         result
     }
@@ -310,31 +361,40 @@ impl TerminalManager {
     /// current observation says nothing about descendants or how long the
     /// native command remains active inside a surviving shell.
     pub fn is_current_managed_command(&self, witness: &ManagedTerminalCommandWitness) -> bool {
+        self.with_current_managed_command(witness, |_, _| ())
+            .is_some()
+    }
+
+    fn with_current_managed_command<T>(
+        &self,
+        witness: &ManagedTerminalCommandWitness,
+        check: impl FnOnce(&mut TerminalProcess, &PanelEntry) -> T,
+    ) -> Option<T> {
         let Ok(mut sessions) = self.sessions.lock() else {
-            return false;
+            return None;
         };
         let Some(process) = sessions.get_mut(&witness.pty_id) else {
-            return false;
+            return None;
         };
         let Some(prepared) = process.generated_resume.as_ref() else {
-            return false;
+            return None;
         };
         if !prepared.observed
             || !witness
                 .generation
                 .ptr_eq(&Arc::downgrade(&prepared.generation))
         {
-            return false;
+            return None;
         }
         let generation = prepared.generation.clone();
         let Ok(surfaces) = self.agent_surfaces.lock() else {
-            return false;
+            return None;
         };
         let Ok(panels) = self.panels.lock() else {
-            return false;
+            return None;
         };
         let Ok(claims) = self.writer_claims.lock() else {
-            return false;
+            return None;
         };
         let current = !generation.failed.load(Ordering::Acquire)
             && generation.matches_owner(process, panels.get(&witness.pty_id))
@@ -342,8 +402,9 @@ impl TerminalManager {
             && generation.matches_writer(&self.writers, claims.get(&witness.pty_id));
         if !current {
             process.generated_resume = None;
+            return None;
         }
-        current
+        Some(check(process, panels.get(&witness.pty_id)?))
     }
 }
 

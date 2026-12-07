@@ -11,7 +11,7 @@ use std::fs;
 struct Fixture {
     _temp: tempfile::TempDir,
     manager: TerminalManager,
-    host: RuntimeHost,
+    host: Arc<RuntimeHost>,
     owner: LocalOwner,
     lifecycle: Lifecycle,
     project: TerminalProject,
@@ -20,7 +20,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::with_temp(tempfile::tempdir().unwrap())
+    }
+
+    fn with_temp(temp: tempfile::TempDir) -> Self {
         let config = temp.path().join("config");
         let root = temp.path().join("project");
         let space = root.join("Space");
@@ -34,7 +37,7 @@ impl Fixture {
         fs::create_dir_all(space.join(".svode")).unwrap();
         fs::write(space.join(".svode/config.json"), r#"{"name":"Space"}"#).unwrap();
         fs::create_dir(&cwd).unwrap();
-        let host = RuntimeHost::open(&config).unwrap();
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
         svode_core::project::registry::add(&config, "project", root.to_str().unwrap()).unwrap();
         let project = TerminalProject::resolve(
             &config,
@@ -562,3 +565,7 @@ fn generated_command_native_revokes_refusal_failed_delivery_and_settlement() {
     assert!(!fixture.manager.is_current_managed_command(&witness));
     assert!(witness.facts().is_none());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "managed_command_native_tests.rs"]
+mod native;

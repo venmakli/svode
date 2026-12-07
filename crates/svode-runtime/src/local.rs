@@ -143,6 +143,19 @@ pub struct AcceptedAgent {
 }
 
 impl AcceptedAgent {
+    /// Prepared local native evidence from this actual accept, not tool
+    /// admission or caller identity. Ordinary projection is unchanged.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn native_peer(
+        &self,
+        instance_id: Uuid,
+    ) -> Option<&svode_core::process::native_sources::NativeProcessObservation> {
+        if instance_id != self.host.identity().instance_id {
+            return None;
+        }
+        self.stream.native_peer()
+    }
+
     /// Admit the unmanaged owner on the existing byte-channel dispatcher.
     /// No tools are bound/published until the complete bridge migration; the
     /// empty Agent projection denies UI operations even with a Desktop hello.

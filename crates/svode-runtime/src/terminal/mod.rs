@@ -865,6 +865,11 @@ impl TerminalManager {
             rows: size.rows,
         };
 
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let generated_resume = generated_resume.map(|mut prepared| {
+            prepared.set_native_shell_program(&shell.program);
+            prepared
+        });
         let process = TerminalProcess {
             session: session.clone(),
             mcp_project_path,
@@ -1150,6 +1155,12 @@ impl TerminalManager {
                 .is_some_and(GeneratedResume::is_pending)
         {
             process.generated_resume = None;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if !data.is_empty()
+            && let Some(prepared) = process.generated_resume.as_mut()
+        {
+            prepared.cancel_pending_native_capture();
         }
         process.input.send(pty_id, data, fence, Box::new(done))
     }

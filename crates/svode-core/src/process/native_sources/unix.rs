@@ -18,6 +18,15 @@ pub(super) struct Generation {
     pub dead: bool,
 }
 
+/// Parent and group are included in the same native generation read, but
+/// do not change the existing installed-source observation vocabulary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ProcessObservation {
+    pub generation: Generation,
+    pub parent: libc::pid_t,
+    pub group: libc::pid_t,
+}
+
 pub(super) enum Presence<T> {
     Present(T),
     Gone,
@@ -177,6 +186,94 @@ fn verify_current(
         } if FileIdentity::read(path).as_ref() == Some(identity) => Ok(generation),
         _ => Err(NativeSourceProcessError::CurrentImageUnverified),
     }
+}
+
+pub(super) fn observe_same_account_process(pid: libc::pid_t) -> Option<NativeProcessObservation> {
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: actual effective uid of the observing process.
+    let uid = unsafe { libc::geteuid() };
+    let Presence::Present(observed) = platform::process(pid) else {
+        return None;
+    };
+    if observed.generation.uid != uid
+        || observed.generation.dead
+        || observed.group <= 0
+        || observed.parent <= 0
+    {
+        return None;
+    }
+    match platform::process(pid) {
+        Presence::Present(current) if current == observed => {
+            Some(NativeProcessObservation(observed))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn direct_parent(child: &ProcessObservation, parent: &ProcessObservation) -> bool {
+    child.parent == parent.generation.pid
+        && child.generation.pid != parent.generation.pid
+        && child.generation.uid == parent.generation.uid
+        && child.generation.start >= parent.generation.start
+}
+
+pub(super) fn recheck_ancestry(
+    peer: &NativeProcessObservation,
+    ancestor: &NativeProcessObservation,
+) -> bool {
+    const MAX_ANCESTORS: usize = 64;
+    let mut chain = vec![peer.clone()];
+    let mut seen = HashSet::from([peer.pid()]);
+    for _ in 0..MAX_ANCESTORS {
+        let current = chain.last().expect("nonempty chain");
+        if current.pid() == ancestor.pid() {
+            // Verify every relationship again: an arbitrary later PID, a
+            // retired source, or a reparented member is not the same chain.
+            return current == ancestor
+                && chain.iter().rev().all(NativeProcessObservation::is_current)
+                && chain.iter().all(NativeProcessObservation::is_current);
+        }
+        let parent_pid = current.0.parent;
+        if !seen.insert(parent_pid) {
+            return false;
+        }
+        let Some(parent) = observe_same_account_process(parent_pid) else {
+            return false;
+        };
+        if !direct_parent(&current.0, &parent.0) {
+            return false;
+        }
+        chain.push(parent);
+    }
+    false
+}
+
+pub(super) fn observe_executable_source(path: &Path) -> Option<NativeExecutableSource> {
+    if !safe_source_path(path) {
+        return None;
+    }
+    let identity = FileIdentity::read(path)?;
+    Some(NativeExecutableSource {
+        path: path.to_owned(),
+        identity,
+    })
+}
+
+pub(super) fn matches_loaded(
+    source: &NativeExecutableSource,
+    process: &NativeProcessObservation,
+) -> bool {
+    process.is_current()
+        && verify_current(
+            process.pid(),
+            process.0.generation.uid,
+            &source.path,
+            &source.identity,
+        )
+        .is_ok_and(|generation| generation == process.0.generation)
+        && process.is_current()
 }
 
 pub(super) fn observe_current_source() -> Result<CurrentNativeSource, NativeSourceProcessError> {
