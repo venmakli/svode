@@ -5309,6 +5309,7 @@ dependencies = [
  "sha2 0.10.9",
  "svode-testkit",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -5371,6 +5372,7 @@ dependencies = [
  "svode-agents",
  "svode-connect",
  "svode-core",
+ "svode-install",
  "svode-testkit",
  "svode-tools",
  "sysinfo",

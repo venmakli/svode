@@ -43,6 +43,7 @@ mod legacy_transition;
 #[cfg(unix)]
 mod ownership;
 pub mod portable_inspection;
+pub mod release_catalog;
 #[cfg(unix)]
 pub mod shell_path;
 #[cfg(unix)]

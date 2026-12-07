@@ -25,6 +25,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 svode-agents = { path = "../svode-agents" }
 svode-connect = { path = "../svode-connect" }
 svode-core = { path = "../svode-core" }
+svode-install = { path = "../svode-install" }
 svode-tools = { path = "../svode-tools" }
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 tempfile = "3"
