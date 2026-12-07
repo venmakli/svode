@@ -4,7 +4,7 @@
 //! native package against the validated entries.
 
 use crate::InstallError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, collections::HashMap};
 use unicode_normalization::is_nfc;
@@ -15,6 +15,7 @@ pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) const LINUX_PRIVATE: &str = "usr/lib/Svode";
 
 const BINARIES: [&str; 7] = [
     "svode-desktop",
@@ -37,7 +38,7 @@ const PAYLOAD_FILES: [&str; 9] = [
     "skills/svode/references/workflows.md",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DesktopReleaseTarget {
     #[serde(rename = "macos-universal")]
     MacosUniversal,
@@ -91,32 +92,34 @@ impl DesktopReleaseTarget {
                 .is_some_and(|name| BINARIES.contains(&name))
     }
 
-    fn binary_directory(self) -> &'static str {
+    pub(crate) fn binary_directory(self) -> &'static str {
         match self {
             Self::MacosUniversal => "Contents/MacOS",
             Self::LinuxAmd64 => "usr/bin",
         }
     }
 
+    pub(crate) fn payload_directory(self) -> &'static str {
+        match self {
+            Self::MacosUniversal => "Contents/Resources/plugins/svode",
+            Self::LinuxAmd64 => "usr/lib/Svode/plugins/svode",
+        }
+    }
+
     fn required_files(self) -> impl Iterator<Item = (String, bool)> {
         let bin = self.binary_directory();
-        let (payload, platform) = match self {
-            Self::MacosUniversal => (
-                "Contents/Resources/plugins/svode",
-                [
-                    "Contents/Info.plist",
-                    "Contents/Resources/icon.icns",
-                    "Contents/_CodeSignature/CodeResources",
-                ],
-            ),
-            Self::LinuxAmd64 => (
-                "usr/lib/Svode/plugins/svode",
-                [
-                    "usr/share/applications/Svode.desktop",
-                    "usr/lib/Svode/speech/libggml.so.0",
-                    "usr/lib/Svode/speech/libtranscribe.so.0.3",
-                ],
-            ),
+        let payload = self.payload_directory();
+        let platform = match self {
+            Self::MacosUniversal => [
+                "Contents/Info.plist",
+                "Contents/Resources/icon.icns",
+                "Contents/_CodeSignature/CodeResources",
+            ],
+            Self::LinuxAmd64 => [
+                "usr/share/applications/Svode.desktop",
+                "usr/lib/Svode/speech/libggml.so.0",
+                "usr/lib/Svode/speech/libtranscribe.so.0.3",
+            ],
         };
         BINARIES
             .into_iter()
@@ -132,7 +135,7 @@ impl DesktopReleaseTarget {
 
 /// Independently observed release-asset identity; the parser validates all
 /// fields and compares rather than treating this input as an installed proof.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseAssetIdentity {
     pub name: String,
@@ -212,6 +215,45 @@ impl VerifiedDesktopReleaseCatalog {
     pub fn original_bytes(&self) -> &[u8] {
         &self.original_bytes
     }
+
+    // The catalog describes the deterministic content of the full tree.
+    // Only an actual comparison can supply the distinct physical-source digest.
+    pub(crate) fn content_fingerprint(&self) -> String {
+        let mut digest = Sha256::new();
+        fingerprint_field(&mut digest, b"svode-candidate-tree-content-v1");
+        fingerprint_field(&mut digest, self.target.as_str().as_bytes());
+        for entry in &self.entries {
+            fingerprint_field(&mut digest, entry.path.as_bytes());
+            match &entry.kind {
+                CatalogEntryKind::Directory => {
+                    digest.update([1]);
+                    // Shared directory modes are independent observed
+                    // anchors, not claimed modes of Linux archive entries.
+                    if self.target == DesktopReleaseTarget::MacosUniversal
+                        || entry.path == LINUX_PRIVATE
+                        || entry
+                            .path
+                            .strip_prefix(LINUX_PRIVATE)
+                            .is_some_and(|suffix| suffix.starts_with('/'))
+                    {
+                        digest.update(entry.mode.to_le_bytes());
+                    }
+                }
+                CatalogEntryKind::File { size, sha256 } => {
+                    digest.update([2]);
+                    digest.update(entry.mode.to_le_bytes());
+                    digest.update(size.to_le_bytes());
+                    fingerprint_field(&mut digest, sha256.as_bytes());
+                }
+            }
+        }
+        format!("{:x}", digest.finalize())
+    }
+}
+
+pub(crate) fn fingerprint_field(hash: &mut Sha256, value: &[u8]) {
+    hash.update((value.len() as u64).to_le_bytes());
+    hash.update(value);
 }
 
 #[derive(Deserialize)]

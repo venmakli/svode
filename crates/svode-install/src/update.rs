@@ -13,18 +13,25 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::host_inspection::{
-    HostInstallation, InspectionSource, Pending, PendingJournal, Phase, RuntimeEvidence,
-    inspect_installation, reserve_update, update_in_progress,
+    HostInstallation, InspectionSource, MAX_PENDING_JOURNAL_BYTES, Pending, PendingJournal, Phase,
+    RuntimeEvidence, inspect_installation, reserve_update, update_in_progress,
 };
 use crate::layout::{self, Launchers, Layout, Runtime};
 use crate::legacy_transition::{
-    LegacyBootBoundary, LegacyBootObservation, LegacyCandidate, LegacyLayoutIdentity,
-    LegacyPendingRecord, LegacyRetiredInventory, LegacyTransition, LegacyTransitionBinding,
-    LegacyTransitionProgress, PhysicalDirectory, boot_observation_changed,
+    LegacyBootBoundary, LegacyBootObservation, LegacyCandidate, LegacyCatalogReceipt,
+    LegacyLayoutIdentity, LegacyPendingRecord, LegacyRetiredInventory, LegacyTransition,
+    LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory, boot_observation_changed,
+    receipt_changed,
 };
 use crate::{
     BUNDLE_HAS_SSH_BRIDGE, DesktopRuntime, InstallError, LAUNCHER_BINARY, PendingUpdate,
     RuntimeKind, RuntimeRecord,
+};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::{
+    StoredLegacyTransitionCatalog, candidate_tree::CandidateTreeObservation,
+    release_catalog::VerifiedDesktopReleaseCatalog,
 };
 
 const PENDING: &str = "pending-install.json";
@@ -525,6 +532,107 @@ impl Layout {
         binding: &LegacyTransitionBinding,
         expected_retired: &LegacyRetiredInventory,
     ) -> Result<LegacyTransitionProgress, InstallError> {
+        self.begin_legacy_transition_with(binding, expected_retired, |_| Ok(None))
+    }
+
+    /// Persist the exact verified catalog and full-tree observation in the
+    /// first legacy-transition journal, before any destructive changes. The
+    /// supplied catalog must come from the trusted native guard's official
+    /// acquisition and recent complete source proof; the installer has no
+    /// network caller, publisher authority or permission to admit work.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn begin_legacy_transition_with_receipt(
+        &self,
+        binding: &LegacyTransitionBinding,
+        expected_retired: &LegacyRetiredInventory,
+        desktop: &DesktopRuntime<'_>,
+        catalog: &VerifiedDesktopReleaseCatalog,
+        observed: &CandidateTreeObservation,
+    ) -> Result<LegacyTransitionProgress, InstallError> {
+        self.begin_legacy_transition_with(binding, expected_retired, |identity| {
+            LegacyCatalogReceipt::new(
+                binding,
+                identity,
+                expected_retired,
+                desktop,
+                catalog,
+                observed,
+            )
+            .map(Some)
+        })
+    }
+
+    /// Read-only recovery for an exact pending transition. A missing receipt
+    /// in an existing journal is not a reason to fetch again, and a decoded
+    /// receipt is not installed-source or publisher authorization. The
+    /// native guard must freshly recompare the returned catalog and then
+    /// require the same receipt under the transition lock.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn load_legacy_transition_receipt(
+        &self,
+        binding: &LegacyTransitionBinding,
+        expected_retired: &LegacyRetiredInventory,
+    ) -> Result<Option<StoredLegacyTransitionCatalog>, InstallError> {
+        self.read_legacy_transition_receipt(Some((binding, expected_retired)))
+    }
+
+    /// Recover the recorded intent of a pending receipt-bearing transition
+    /// after its former live paths may already have been retired. This
+    /// validates the local record and held physical layout only; recorded
+    /// progress and identities must not be treated as fresh observations.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn inspect_legacy_transition_receipt(
+        &self,
+    ) -> Result<Option<StoredLegacyTransitionCatalog>, InstallError> {
+        self.read_legacy_transition_receipt(None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn read_legacy_transition_receipt(
+        &self,
+        expected: Option<(&LegacyTransitionBinding, &LegacyRetiredInventory)>,
+    ) -> Result<Option<StoredLegacyTransitionCatalog>, InstallError> {
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        if let Some((binding, inventory)) = expected {
+            binding.validate()?;
+            inventory.validate()?;
+        }
+        let result = match self.read_pending_journal_at(&idle)? {
+            None => None,
+            Some(PendingJournal::Ordinary(_)) => return Err(update_in_progress()),
+            Some(PendingJournal::Legacy(record)) => {
+                let transition = record.legacy_transition;
+                let (binding, inventory) =
+                    expected.unwrap_or((&transition.binding, &transition.expected_retired));
+                transition.require_exact(binding, &identity, inventory)?;
+                Some(
+                    transition
+                        .catalog_receipt
+                        .as_ref()
+                        .ok_or_else(receipt_changed)?
+                        .reopen(binding, &identity, inventory, transition.progress)?,
+                )
+            }
+        };
+        if self.legacy_layout_identity(&transaction, &idle)? != identity {
+            return Err(legacy_layout_changed());
+        }
+        Ok(result)
+    }
+
+    fn begin_legacy_transition_with(
+        &self,
+        binding: &LegacyTransitionBinding,
+        expected_retired: &LegacyRetiredInventory,
+        receive: impl FnOnce(
+            &LegacyLayoutIdentity,
+        ) -> Result<Option<LegacyCatalogReceipt>, InstallError>,
+    ) -> Result<LegacyTransitionProgress, InstallError> {
         let transaction = self.installation_lock()?;
         self.check_not_project()?;
         let idle = self
@@ -534,11 +642,22 @@ impl Layout {
         binding.validate()?;
         expected_retired.validate()?;
         let transition = match self.read_pending_journal_at(&idle)? {
-            None => LegacyTransition::new(binding.clone(), identity, expected_retired.clone()),
+            None => {
+                let receipt = receive(&identity)?;
+                let mut transition =
+                    LegacyTransition::new(binding.clone(), identity, expected_retired.clone());
+                transition.catalog_receipt = receipt;
+                transition
+            }
             Some(PendingJournal::Ordinary(_)) => return Err(update_in_progress()),
             Some(PendingJournal::Legacy(record)) => {
                 let transition = record.legacy_transition;
                 transition.require_exact(binding, &identity, expected_retired)?;
+                // Existing receipt-less preparations cannot be promoted
+                // into this path, and no receipt may be replaced or dropped.
+                if transition.catalog_receipt != receive(&identity)? {
+                    return Err(receipt_changed());
+                }
                 transition
             }
         };
@@ -579,6 +698,9 @@ impl Layout {
         parse_version(desktop.version)?;
         if !desktop.binaries.is_absolute() || !desktop.payload.is_absolute() {
             return Err(update_changed());
+        }
+        if let Some(receipt) = &transition.catalog_receipt {
+            receipt.require_image_location(desktop.version, desktop.binaries, desktop.payload)?;
         }
         if let Some(candidate) = &transition.candidate
             && (candidate.version != desktop.version
@@ -1263,18 +1385,27 @@ impl Layout {
         idle: &File,
         transition: LegacyTransition,
     ) -> Result<(), InstallError> {
+        transition.validate()?;
         let expected = transition.layout.clone();
         if self.legacy_layout_identity(transaction, idle)? != expected {
             return Err(legacy_layout_changed());
         }
         // Anchor persistence to the exact leased directory, not a path
         // that a legacy process might have substituted during the write.
-        self.write_pending_journal_at(
-            idle,
-            &PendingJournal::Legacy(Box::new(LegacyPendingRecord {
-                legacy_transition: transition,
-            })),
-        )?;
+        let require_readback = transition.catalog_receipt.is_some();
+        let pending = PendingJournal::Legacy(Box::new(LegacyPendingRecord {
+            legacy_transition: transition,
+        }));
+        self.write_pending_journal_at(idle, &pending)?;
+        if require_readback {
+            // Success requires reading the actual renamed record, not just
+            // a completed fsync of the caller's in-process value.
+            match (&pending, self.read_pending_journal_at(idle)?) {
+                (PendingJournal::Legacy(original), Some(PendingJournal::Legacy(actual)))
+                    if original.legacy_transition == actual.legacy_transition => {}
+                _ => return Err(receipt_changed()),
+            }
+        }
         if self.legacy_layout_identity(transaction, idle)? != expected {
             return Err(legacy_layout_changed());
         }
@@ -1331,11 +1462,13 @@ impl Layout {
         let before = file
             .metadata()
             .map_err(|error| InstallError::io(&path, error))?;
-        if !before.is_file() {
+        if !before.is_file() || before.len() > MAX_PENDING_JOURNAL_BYTES as u64 {
             return Err(invalid_pending());
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        (&mut file)
+            .take(MAX_PENDING_JOURNAL_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|error| InstallError::io(&path, error))?;
         let journal = PendingJournal::decode(&bytes)?;
         if let PendingJournal::Legacy(_) = &journal {
@@ -1393,6 +1526,9 @@ impl Layout {
         let temporary_name = CString::new(temporary_name).expect("generated name");
         let bytes = serde_json::to_vec(pending)
             .map_err(|error| InstallError::new("INSTALL_UPDATE_INVALID", error.to_string()))?;
+        if bytes.len() > MAX_PENDING_JOURNAL_BYTES {
+            return Err(invalid_pending());
+        }
         let mut file = open_at(
             directory,
             &temporary_name,
@@ -2081,6 +2217,35 @@ mod tests {
             );
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn legacy_catalog_receipt_journal_write_bound_preserves_existing_ordinary_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::at(tmp.path().join(".svode"));
+        fs::create_dir(layout.root()).unwrap();
+        let path = layout.root().join(PENDING);
+        let _transaction = layout.installation_lock().unwrap();
+        let pending = Pending {
+            candidate: "standalone-next".into(),
+            previous: None,
+            standalone: None,
+            phase: Phase::Waiting,
+            confirmation: None,
+            error: None,
+        };
+        layout.write_pending(&pending).unwrap();
+        let first = fs::read(&path).unwrap();
+        assert_eq!(first, serde_json::to_vec(&pending).unwrap());
+        // The maximum journal bound applies at the shared writer too,
+        // before it can create a temporary file or replace committed data.
+        let overlong = Pending {
+            error: Some("x".repeat(MAX_PENDING_JOURNAL_BYTES)),
+            ..pending
+        };
+        assert!(layout.write_pending(&overlong).is_err());
+        assert_eq!(fs::read(&path).unwrap(), first);
+        assert_eq!(fs::read_dir(layout.root()).unwrap().count(), 1);
     }
 
     #[test]

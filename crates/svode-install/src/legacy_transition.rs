@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::InstallError;
 
+mod catalog_receipt;
+pub(crate) use catalog_receipt::LegacyCatalogReceipt;
+pub use catalog_receipt::StoredLegacyTransitionCatalog;
+#[cfg(unix)]
+pub(crate) use catalog_receipt::receipt_changed;
+
 /// Content and identity digests supplied by the trusted installation owner,
 /// not by a client request. Actual source selection and verified host/account
 /// observation belong to the native migration guard.
@@ -296,6 +302,12 @@ pub(crate) struct LegacyTransition {
     pub launcher_replacement: Option<LauncherReplacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_baseline: Option<LegacyBootGeneration>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "catalog_receipt::deserialize_present_receipt"
+    )]
+    pub catalog_receipt: Option<LegacyCatalogReceipt>,
 }
 
 impl LegacyTransition {
@@ -315,6 +327,7 @@ impl LegacyTransition {
             stable_retirement: None,
             launcher_replacement: None,
             boot_baseline: None,
+            catalog_receipt: None,
         }
     }
 
@@ -324,8 +337,18 @@ impl LegacyTransition {
         }
         self.binding.validate()?;
         self.expected_retired.validate()?;
+        if let Some(receipt) = &self.catalog_receipt {
+            receipt.validate(&self.binding, &self.layout, &self.expected_retired)?;
+        }
         if let Some(candidate) = &self.candidate {
             candidate.validate()?;
+            if let Some(receipt) = &self.catalog_receipt {
+                receipt.require_image_location(
+                    &candidate.version,
+                    &candidate.binaries,
+                    &candidate.payload,
+                )?;
+            }
         }
         if let Some(retirement) = &self.stable_retirement {
             retirement.validate()?;

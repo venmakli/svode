@@ -227,8 +227,20 @@ pub(crate) enum PendingJournal {
     Legacy(Box<crate::legacy_transition::LegacyPendingRecord>),
 }
 
+// The exact validated catalog is stored as a JSON string, which can at
+// most double its valid UTF-8 JSON bytes through escaping. Leave a small
+// separate overhead for the original journal and the receipt metadata.
+pub(crate) const MAX_PENDING_JOURNAL_BYTES: usize =
+    2 * crate::release_catalog::MAX_CATALOG_BYTES + 64 * 1024;
+
 impl PendingJournal {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, InstallError> {
+        if bytes.len() > MAX_PENDING_JOURNAL_BYTES {
+            return Err(crate::InstallError::new(
+                "INSTALL_UPDATE_INVALID",
+                "The pending installation journal is too large",
+            ));
+        }
         fn invalid(error: serde_json::Error) -> InstallError {
             InstallError::new("INSTALL_UPDATE_INVALID", error.to_string())
         }
@@ -237,7 +249,12 @@ impl PendingJournal {
             // Parse the original bytes again, so duplicate fields and mixed
             // ordinary/legacy envelopes are rejected, never downgraded.
             let record: crate::legacy_transition::LegacyPendingRecord =
-                serde_json::from_slice(bytes).map_err(invalid)?;
+                serde_json::from_slice(bytes).map_err(|_| {
+                    crate::InstallError::new(
+                        "INSTALL_UPDATE_INVALID",
+                        "The legacy transition journal is malformed or unrecognized",
+                    )
+                })?;
             record.legacy_transition.validate()?;
             Ok(Self::Legacy(Box::new(record)))
         } else {

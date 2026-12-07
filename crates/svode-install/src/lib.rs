@@ -65,6 +65,7 @@ pub use legacy_permissions::{
 pub use legacy_transition::{
     LegacyBootBoundary, LegacyBootGeneration, LegacyBootObservation, LegacyBootPlatform,
     LegacyRetiredInventory, LegacyTransitionBinding, LegacyTransitionProgress,
+    StoredLegacyTransitionCatalog,
 };
 #[cfg(unix)]
 pub use ownership::{

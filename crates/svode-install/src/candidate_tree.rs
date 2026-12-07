@@ -22,11 +22,11 @@ use crate::{
     InstallError, ObservedIdentity,
     legacy_permissions::{no_acl, open_child, require_plain_mode_filesystem, require_same_open},
     release_catalog::{
-        CatalogEntry, CatalogEntryKind, DesktopReleaseTarget, VerifiedDesktopReleaseCatalog,
+        CatalogEntry, CatalogEntryKind, DesktopReleaseTarget, LINUX_PRIVATE,
+        VerifiedDesktopReleaseCatalog, fingerprint_field as field,
     },
 };
 
-const LINUX_PRIVATE: &str = "usr/lib/Svode";
 const MAX_DIRECTORY_DEPTH: usize = 128;
 
 /// The trusted native installation owner selects the supported ownership
@@ -592,39 +592,6 @@ fn require_exact_children(file: &File, children: &[&CatalogEntry]) -> Result<(),
     Ok(())
 }
 
-fn field(hash: &mut Sha256, value: &[u8]) {
-    hash.update((value.len() as u64).to_le_bytes());
-    hash.update(value);
-}
-
-fn content_fingerprint(catalog: &VerifiedDesktopReleaseCatalog) -> String {
-    let mut digest = Sha256::new();
-    field(&mut digest, b"svode-candidate-tree-content-v1");
-    field(&mut digest, catalog.target().as_str().as_bytes());
-    // Every catalog entry was actually compared. Shared directory modes
-    // are independent observed source anchors, not claimed archive modes.
-    for entry in catalog.entries() {
-        field(&mut digest, entry.path.as_bytes());
-        match &entry.kind {
-            CatalogEntryKind::Directory => {
-                digest.update([1]);
-                if catalog.target() == DesktopReleaseTarget::MacosUniversal
-                    || Path::new(&entry.path).starts_with(LINUX_PRIVATE)
-                {
-                    digest.update(entry.mode.to_le_bytes());
-                }
-            }
-            CatalogEntryKind::File { size, sha256 } => {
-                digest.update([2]);
-                digest.update(entry.mode.to_le_bytes());
-                digest.update(size.to_le_bytes());
-                field(&mut digest, sha256.as_bytes());
-            }
-        }
-    }
-    format!("{:x}", digest.finalize())
-}
-
 fn compare_with_readback(
     catalog: &VerifiedDesktopReleaseCatalog,
     root: &Path,
@@ -649,7 +616,7 @@ fn compare_with_readback(
     let Some(EntryIdentity::Owned(main_executable)) = before.get(Path::new(main)) else {
         return Err(unverified());
     };
-    let content_sha256 = content_fingerprint(catalog);
+    let content_sha256 = catalog.content_fingerprint();
     let mut source = Sha256::new();
     field(&mut source, b"svode-candidate-tree-source-v1");
     field(&mut source, catalog.catalog_asset().sha256.as_bytes());
@@ -840,6 +807,542 @@ mod tests {
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn receipt_fixture() -> Fixture {
+        Fixture::new(DesktopReleaseTarget::native().expect("native receipt target"))
+    }
+
+    fn receipt_desktop(fixture: &Fixture) -> (PathBuf, PathBuf) {
+        (
+            fixture
+                .root
+                .join(fixture.catalog.target().binary_directory()),
+            fixture
+                .root
+                .join(fixture.catalog.target().payload_directory()),
+        )
+    }
+
+    fn receipt_layout() -> (tempfile::TempDir, crate::Layout) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::Layout::at(tmp.path().join(".svode"));
+        fs::create_dir(layout.root()).unwrap();
+        (tmp, layout)
+    }
+
+    fn receipt_intent(
+        desktop: &crate::DesktopRuntime<'_>,
+    ) -> (
+        crate::LegacyTransitionBinding,
+        crate::LegacyRetiredInventory,
+    ) {
+        (
+            crate::LegacyTransitionBinding {
+                legacy_source_sha256: "a".repeat(64),
+                candidate_content_sha256: desktop.immutable_image_sha256().unwrap(),
+                host_identity_sha256: "b".repeat(64),
+                account_identity_sha256: "c".repeat(64),
+            },
+            crate::LegacyRetiredInventory {
+                topology_sha256: "d".repeat(64),
+                rollback_sha256: "e".repeat(64),
+            },
+        )
+    }
+
+    fn replace_fixture_catalog_bytes(fixture: &mut Fixture, bytes: &[u8]) {
+        fixture.catalog = verify_desktop_release_catalog(
+            bytes,
+            fixture.catalog.version(),
+            fixture.catalog.target(),
+            &ReleaseAssetIdentity {
+                name: fixture.catalog.catalog_asset().name.clone(),
+                size: bytes.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            },
+            fixture.catalog.archive_asset(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_catalog_receipt_reopens_original_asset_and_requires_exact_reobservation() {
+        let mut fixture = receipt_fixture();
+        let mut noncanonical = b" \n\t".to_vec();
+        noncanonical.extend(fixture.catalog.original_bytes());
+        noncanonical.extend(b"\r\n ");
+        replace_fixture_catalog_bytes(&mut fixture, &noncanonical);
+        let observed = fixture.compare().unwrap();
+        let (binaries, payload) = receipt_desktop(&fixture);
+        let desktop = crate::DesktopRuntime {
+            version: fixture.catalog.version(),
+            binaries: &binaries,
+            payload: &payload,
+        };
+        let (binding, inventory) = receipt_intent(&desktop);
+        let (_tmp, layout) = receipt_layout();
+        assert!(
+            layout
+                .load_legacy_transition_receipt(&binding, &inventory)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            layout
+                .begin_legacy_transition_with_receipt(
+                    &binding,
+                    &inventory,
+                    &desktop,
+                    &fixture.catalog,
+                    &observed,
+                )
+                .unwrap(),
+            crate::LegacyTransitionProgress::Retiring,
+        );
+        let journal = layout.root().join("pending-install.json");
+        let first = fs::read(&journal).unwrap();
+        // A complete but unrenamed staged journal from an interrupted
+        // attempt is never a second committed receipt.
+        let orphan = layout.root().join(".pending-install.json.interrupted");
+        fs::write(&orphan, &first).unwrap();
+        let reopened = crate::Layout::at(layout.root().to_owned());
+        let receipt = reopened
+            .load_legacy_transition_receipt(&binding, &inventory)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.catalog().original_bytes(), noncanonical);
+        assert_eq!(
+            receipt.catalog().catalog_asset(),
+            fixture.catalog.catalog_asset()
+        );
+        assert_eq!(
+            receipt.catalog().archive_asset(),
+            fixture.catalog.archive_asset()
+        );
+        assert_eq!(receipt.catalog().version(), fixture.catalog.version());
+        assert_eq!(receipt.catalog().target(), fixture.catalog.target());
+        assert_eq!(
+            receipt.catalog().build_commit(),
+            fixture.catalog.build_commit()
+        );
+        assert_eq!(receipt.source_root(), fixture.root);
+        receipt
+            .require_same_tree(&fixture.compare().unwrap())
+            .unwrap();
+        assert!(
+            reopened
+                .begin_legacy_transition(&binding, &inventory)
+                .is_err()
+        );
+        reopened
+            .begin_legacy_transition_with_receipt(
+                &binding,
+                &inventory,
+                &desktop,
+                receipt.catalog(),
+                &fixture.compare().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&journal).unwrap(), first);
+        assert_eq!(fs::read(&orphan).unwrap(), first);
+        // The receipt is neither an immutable runtime generation nor
+        // permission to publish it.
+        assert!(!layout.root().join("current").exists());
+        assert!(!layout.root().join("bin").exists());
+        assert!(!layout.root().join("runtimes").exists());
+    }
+
+    #[test]
+    fn legacy_catalog_receipt_restart_inspects_recorded_intent_after_retired_progress() {
+        let fixture = receipt_fixture();
+        let observed = fixture.compare().unwrap();
+        let (binaries, payload) = receipt_desktop(&fixture);
+        let desktop = crate::DesktopRuntime {
+            version: fixture.catalog.version(),
+            binaries: &binaries,
+            payload: &payload,
+        };
+        let (binding, inventory) = receipt_intent(&desktop);
+        let (_tmp, layout) = receipt_layout();
+        assert!(
+            layout
+                .inspect_legacy_transition_receipt()
+                .unwrap()
+                .is_none()
+        );
+        layout
+            .begin_legacy_transition_with_receipt(
+                &binding,
+                &inventory,
+                &desktop,
+                &fixture.catalog,
+                &observed,
+            )
+            .unwrap();
+        let initial = layout.inspect_legacy_transition_receipt().unwrap().unwrap();
+        assert_eq!(initial.recorded_binding(), &binding);
+        assert_eq!(initial.recorded_inventory(), &inventory);
+        assert_eq!(
+            initial.recorded_progress(),
+            crate::LegacyTransitionProgress::Retiring
+        );
+
+        // Record only prepared fixture progress, not actual retirement or
+        // cessation. The reopen operation must not need a caller to supply
+        // observations of old live paths that may already be gone.
+        layout
+            .record_legacy_retired_topology(&binding, &inventory)
+            .unwrap();
+        let path = layout.root().join("pending-install.json");
+        let bytes = fs::read(&path).unwrap();
+        let reopened = crate::Layout::at(layout.root().to_owned());
+        let recorded = reopened
+            .inspect_legacy_transition_receipt()
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.recorded_binding(), &binding);
+        assert_eq!(recorded.recorded_inventory(), &inventory);
+        assert_eq!(
+            recorded.recorded_progress(),
+            crate::LegacyTransitionProgress::RetiredTopology
+        );
+        recorded
+            .require_same_tree(&fixture.compare().unwrap())
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // Even when no expected intent is provided, a changed recorded
+        // binding cannot replace the exact receipt-bearing transition.
+        let mut changed: Value = serde_json::from_slice(&bytes).unwrap();
+        changed["legacy_transition"]["binding"]["legacy_source_sha256"] = "f".repeat(64).into();
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(reopened.inspect_legacy_transition_receipt().is_err());
+    }
+
+    #[test]
+    fn legacy_catalog_receipt_cannot_promote_unbound_journal_or_accept_wrong_intent() {
+        let fixture = receipt_fixture();
+        let observed = fixture.compare().unwrap();
+        let (binaries, payload) = receipt_desktop(&fixture);
+        let desktop = crate::DesktopRuntime {
+            version: fixture.catalog.version(),
+            binaries: &binaries,
+            payload: &payload,
+        };
+        let (binding, inventory) = receipt_intent(&desktop);
+        let (_tmp, layout) = receipt_layout();
+        let journal = layout.root().join("pending-install.json");
+        let wrong_image = crate::LegacyTransitionBinding {
+            candidate_content_sha256: "f".repeat(64),
+            ..binding.clone()
+        };
+        let wrong_location = crate::DesktopRuntime {
+            binaries: &payload,
+            ..desktop.clone()
+        };
+        let wrong_version = crate::DesktopRuntime {
+            version: "0.0.99",
+            ..desktop.clone()
+        };
+        for (intent, image) in [
+            (&wrong_image, &desktop),
+            (&binding, &wrong_location),
+            (&binding, &wrong_version),
+        ] {
+            assert!(
+                layout
+                    .begin_legacy_transition_with_receipt(
+                        intent,
+                        &inventory,
+                        image,
+                        &fixture.catalog,
+                        &observed,
+                    )
+                    .is_err()
+            );
+            assert!(!journal.exists());
+        }
+        layout
+            .begin_legacy_transition(&binding, &inventory)
+            .unwrap();
+        let old = fs::read(&journal).unwrap();
+        assert!(layout.inspect_legacy_transition_receipt().is_err());
+        assert!(
+            layout
+                .load_legacy_transition_receipt(&binding, &inventory)
+                .is_err()
+        );
+        assert!(
+            layout
+                .begin_legacy_transition_with_receipt(
+                    &binding,
+                    &inventory,
+                    &desktop,
+                    &fixture.catalog,
+                    &observed,
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&journal).unwrap(), old);
+    }
+
+    #[test]
+    fn legacy_catalog_receipt_binds_layout_source_tree_and_unpublished_image() {
+        let fixture = receipt_fixture();
+        let observed = fixture.compare().unwrap();
+        let (binaries, payload) = receipt_desktop(&fixture);
+        let desktop = crate::DesktopRuntime {
+            version: fixture.catalog.version(),
+            binaries: &binaries,
+            payload: &payload,
+        };
+        let (binding, inventory) = receipt_intent(&desktop);
+        let (_tmp, layout) = receipt_layout();
+        layout
+            .begin_legacy_transition_with_receipt(
+                &binding,
+                &inventory,
+                &desktop,
+                &fixture.catalog,
+                &observed,
+            )
+            .unwrap();
+        let journal = layout.root().join("pending-install.json");
+        let first = fs::read(&journal).unwrap();
+        for changed in [
+            crate::LegacyTransitionBinding {
+                legacy_source_sha256: "f".repeat(64),
+                ..binding.clone()
+            },
+            crate::LegacyTransitionBinding {
+                host_identity_sha256: "f".repeat(64),
+                ..binding.clone()
+            },
+            crate::LegacyTransitionBinding {
+                account_identity_sha256: "f".repeat(64),
+                ..binding.clone()
+            },
+        ] {
+            assert!(
+                layout
+                    .load_legacy_transition_receipt(&changed, &inventory)
+                    .is_err()
+            );
+        }
+        let changed_inventory = crate::LegacyRetiredInventory {
+            rollback_sha256: "f".repeat(64),
+            ..inventory.clone()
+        };
+        assert!(
+            layout
+                .load_legacy_transition_receipt(&binding, &changed_inventory)
+                .is_err()
+        );
+
+        // Same catalog and image content at a different physical root never
+        // substitute for the originally observed source.
+        let other = receipt_fixture();
+        let (other_binaries, other_payload) = receipt_desktop(&other);
+        let other_desktop = crate::DesktopRuntime {
+            version: other.catalog.version(),
+            binaries: &other_binaries,
+            payload: &other_payload,
+        };
+        assert_eq!(
+            fixture.catalog.original_bytes(),
+            other.catalog.original_bytes()
+        );
+        assert_eq!(
+            desktop.immutable_image_sha256().unwrap(),
+            other_desktop.immutable_image_sha256().unwrap()
+        );
+        let receipt = layout
+            .load_legacy_transition_receipt(&binding, &inventory)
+            .unwrap()
+            .unwrap();
+        let other_tree = other.compare().unwrap();
+        assert!(receipt.require_same_tree(&other_tree).is_err());
+        assert!(
+            layout
+                .begin_legacy_transition_with_receipt(
+                    &binding,
+                    &inventory,
+                    &other_desktop,
+                    &other.catalog,
+                    &other_tree,
+                )
+                .is_err()
+        );
+        assert!(
+            layout
+                .prepare_legacy_candidate(&binding, &inventory, &other_desktop)
+                .is_err()
+        );
+        assert_eq!(fs::read(&journal).unwrap(), first);
+
+        // A receipt copied into a different layout is not that layout's
+        // transition. Its immutable checksum includes physical layout identity.
+        let (_foreign_tmp, foreign) = receipt_layout();
+        fs::copy(&journal, foreign.root().join("pending-install.json")).unwrap();
+        assert!(
+            foreign
+                .load_legacy_transition_receipt(&binding, &inventory)
+                .is_err()
+        );
+        assert_eq!(fs::read(&journal).unwrap(), first);
+
+        // The existing preparation may stage the exact approved image and
+        // preserves the receipt in the same journal without publishing.
+        layout
+            .prepare_legacy_candidate(&binding, &inventory, &desktop)
+            .unwrap();
+        let staged = layout
+            .load_legacy_transition_receipt(&binding, &inventory)
+            .unwrap()
+            .unwrap();
+        staged
+            .require_same_tree(&fixture.compare().unwrap())
+            .unwrap();
+        let before: Value = serde_json::from_slice(&first).unwrap();
+        let after: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(
+            before["legacy_transition"]["catalog_receipt"],
+            after["legacy_transition"]["catalog_receipt"],
+        );
+        assert!(!layout.root().join("current").exists());
+    }
+
+    #[test]
+    fn legacy_catalog_receipt_refuses_corrupt_null_unknown_and_changed_records_without_rewriting() {
+        let fixture = receipt_fixture();
+        let observed = fixture.compare().unwrap();
+        let (binaries, payload) = receipt_desktop(&fixture);
+        let desktop = crate::DesktopRuntime {
+            version: fixture.catalog.version(),
+            binaries: &binaries,
+            payload: &payload,
+        };
+        let (binding, inventory) = receipt_intent(&desktop);
+        let (_tmp, layout) = receipt_layout();
+        layout
+            .begin_legacy_transition_with_receipt(
+                &binding,
+                &inventory,
+                &desktop,
+                &fixture.catalog,
+                &observed,
+            )
+            .unwrap();
+        let journal = layout.root().join("pending-install.json");
+        let first = fs::read(&journal).unwrap();
+        let original: Value = serde_json::from_slice(&first).unwrap();
+        let mut edits = vec![];
+        for field in ["tree_content_sha256", "tree_source_sha256"] {
+            let mut changed = original.clone();
+            changed["legacy_transition"]["catalog_receipt"]["data"][field] = "f".repeat(64).into();
+            edits.push(changed);
+        }
+        for field in ["archive_asset", "catalog_asset"] {
+            let mut changed = original.clone();
+            changed["legacy_transition"]["catalog_receipt"]["data"][field]["sha256"] =
+                "f".repeat(64).into();
+            edits.push(changed);
+        }
+        let mut changed = original.clone();
+        changed["legacy_transition"]["catalog_receipt"]["data"]["catalog_utf8"] = "{}".into();
+        edits.push(changed);
+        let mut changed = original.clone();
+        changed["legacy_transition"]["catalog_receipt"]["data"]["build_commit"] =
+            "f".repeat(40).into();
+        edits.push(changed);
+        let mut changed = original.clone();
+        changed["legacy_transition"]["catalog_receipt"]["extra"] = true.into();
+        edits.push(changed);
+        let mut changed = original.clone();
+        changed["legacy_transition"]["catalog_receipt"] = Value::Null;
+        edits.push(changed);
+        let mut changed = original.clone();
+        changed["legacy_transition"]["binding"]["account_identity_sha256"] = "f".repeat(64).into();
+        edits.push(changed);
+        for value in edits {
+            let changed = serde_json::to_vec(&value).unwrap();
+            fs::write(&journal, &changed).unwrap();
+            assert!(
+                layout
+                    .load_legacy_transition_receipt(&binding, &inventory)
+                    .is_err()
+            );
+            assert!(
+                layout
+                    .begin_legacy_transition_with_receipt(
+                        &binding,
+                        &inventory,
+                        &desktop,
+                        &fixture.catalog,
+                        &observed,
+                    )
+                    .is_err()
+            );
+            assert_eq!(fs::read(&journal).unwrap(), changed);
+        }
+        fs::write(&journal, &first).unwrap();
+        assert!(
+            layout
+                .load_legacy_transition_receipt(&binding, &inventory)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn legacy_catalog_receipt_accepts_bounded_lossless_maximum_size_and_rejects_overlong_journal() {
+        let mut fixture = receipt_fixture();
+        let mut bytes = fixture.catalog.original_bytes().to_vec();
+        bytes.resize(crate::release_catalog::MAX_CATALOG_BYTES, b'\n');
+        replace_fixture_catalog_bytes(&mut fixture, &bytes);
+        let observed = fixture.compare().unwrap();
+        let (binaries, payload) = receipt_desktop(&fixture);
+        let desktop = crate::DesktopRuntime {
+            version: fixture.catalog.version(),
+            binaries: &binaries,
+            payload: &payload,
+        };
+        let (binding, inventory) = receipt_intent(&desktop);
+        let (_tmp, layout) = receipt_layout();
+        layout
+            .begin_legacy_transition_with_receipt(
+                &binding,
+                &inventory,
+                &desktop,
+                &fixture.catalog,
+                &observed,
+            )
+            .unwrap();
+        let receipt = layout
+            .load_legacy_transition_receipt(&binding, &inventory)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.catalog().original_bytes(), bytes);
+        let path = layout.root().join("pending-install.json");
+        let overlong = vec![b' '; crate::host_inspection::MAX_PENDING_JOURNAL_BYTES + 1];
+        fs::write(&path, &overlong).unwrap();
+        assert!(
+            layout
+                .load_legacy_transition_receipt(&binding, &inventory)
+                .is_err()
+        );
+        assert!(
+            layout
+                .begin_legacy_transition_with_receipt(
+                    &binding,
+                    &inventory,
+                    &desktop,
+                    &fixture.catalog,
+                    &observed,
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), overlong);
     }
 
     #[test]
