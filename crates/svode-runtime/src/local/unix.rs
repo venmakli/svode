@@ -48,6 +48,17 @@ impl StateDir {
         &self.path
     }
 
+    pub(super) fn physical_folder(&self) -> Result<Folder, LocalError> {
+        Folder::read(self.directory())
+    }
+
+    pub(super) fn matches_lock(&self, name: &str, held: &File) -> Result<bool, LocalError> {
+        let current = self.lock_file(name, false)?;
+        let held = held.metadata()?;
+        let current = current.metadata()?;
+        Ok((held.dev(), held.ino()) == (current.dev(), current.ino()))
+    }
+
     fn inspect_config(config: &Path) -> Result<Self, LocalError> {
         // SAFETY: geteuid takes no parameters and cannot fail.
         let uid = unsafe { libc::geteuid() };

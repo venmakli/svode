@@ -60,10 +60,7 @@ struct Instance {
     _election: Option<LockedFile>,
     dir: StateDir,
     identity: OwnerIdentity,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    installation_folder: Folder,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    ownership_folder: Folder,
+    physical_folders: Option<(Folder, Folder)>,
     projects: Mutex<HashMap<Folder, Weak<Claim>>>,
 }
 
@@ -109,10 +106,15 @@ impl LocalOwner {
         // Publish and inspect instance evidence under the same transaction.
         // A temporary lock acquired by an observer is not a live owner.
         let _transaction = ownership_transaction(&dir)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let installation_folder = Folder::read(host.config_dir())?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let ownership_folder = Folder::read(dir.directory())?;
+        let physical_folders = || -> Result<_, LocalError> {
+            Ok((Folder::read(host.config_dir())?, dir.physical_folder()?))
+        };
+        #[cfg(unix)]
+        let physical_folders = Some(physical_folders()?);
+        // A configured Windows volume may not expose FileIdInfo. Preserve
+        // ordinary ownership; only the prepared physical observation refuses.
+        #[cfg(windows)]
+        let physical_folders = physical_folders().ok();
         let instance_id = host.identity().instance_id;
         let liveness = dir.lock_file(&instance_file(instance_id), true)?;
         if !try_exclusive(&liveness)? {
@@ -124,10 +126,7 @@ impl LocalOwner {
                 placement,
                 instance_id,
             },
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            installation_folder,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            ownership_folder,
+            physical_folders,
             projects: Mutex::default(),
             _liveness: LockedFile::new(liveness),
             _election: election,
@@ -159,7 +158,13 @@ impl LocalOwner {
     /// standalone owner and project lease. Replacing an ownership directory
     /// or any of the held lock files does not carry the former lease to the
     /// replacement. No claim is taken or reconstructed here.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "Prepared Windows observation; no boot or managed caller authority yet"
+        )
+    )]
     pub(crate) fn physical_project_keys(
         &self,
         host: &RuntimeHost,
@@ -167,14 +172,6 @@ impl LocalOwner {
         project: &Path,
         space: &Path,
     ) -> Result<[String; 4], LocalError> {
-        use std::os::unix::fs::MetadataExt;
-
-        fn same_lock(held: &File, current: &File) -> Result<bool, LocalError> {
-            let held = held.metadata()?;
-            let current = current.metadata()?;
-            Ok((held.dev(), held.ino()) == (current.dev(), current.ino()))
-        }
-
         let unknown = || LocalError::UnknownOwner(project.to_path_buf());
         if self.identity().placement != Placement::Standalone
             || self.identity().instance_id != host.identity().instance_id
@@ -185,21 +182,20 @@ impl LocalOwner {
         lease.validate(project)?;
         let dir = StateDir::existing(host.config_dir())?;
         let installation = Folder::read(host.config_dir())?;
-        let ownership = Folder::read(dir.directory())?;
-        if installation != self.0.installation_folder
-            || ownership != self.0.ownership_folder
-            || Folder::read(self.0.dir.directory())? != ownership
+        let ownership = dir.physical_folder()?;
+        if self.0.physical_folders != Some((installation, ownership))
+            || self.0.dir.physical_folder()? != ownership
         {
             return Err(unknown());
         }
         let election = self.0._election.as_ref().ok_or_else(unknown)?;
         let project_key = lease._claim.folder.lock_name();
-        if !same_lock(election, &dir.lock_file("d", false)?)?
-            || !same_lock(
+        if !dir.matches_lock("d", election)?
+            || !dir.matches_lock(
+                &instance_file(self.identity().instance_id),
                 &self.0._liveness,
-                &dir.lock_file(&instance_file(self.identity().instance_id), false)?,
             )?
-            || !same_lock(&lease._claim._file, &dir.lock_file(&project_key, false)?)?
+            || !dir.matches_lock(&project_key, &lease._claim._file)?
         {
             return Err(unknown());
         }
@@ -442,6 +438,187 @@ pub(super) fn try_elect(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn physical_observation_retains_the_current_owner_and_project_claim() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let host = RuntimeHost::open(&config).unwrap();
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        let observer_host = RuntimeHost::open(&config).unwrap();
+        let observer = LocalOwner::embedded(&observer_host).unwrap();
+        let foreign_host = RuntimeHost::open(&root.path().join("other-config")).unwrap();
+        let foreign_owner = LocalOwner::elect_for_test(&foreign_host).unwrap();
+
+        let project = root.path().join("project");
+        let space = project.join("space");
+        fs::create_dir_all(&space).unwrap();
+        let lease = owner.claim_project(&project).unwrap();
+        let keys = owner
+            .physical_project_keys(&host, &lease, &project, &space)
+            .unwrap();
+        assert_eq!(
+            keys,
+            [
+                Folder::read(&config).unwrap().lock_name(),
+                Folder::read(&config.join(".rt")).unwrap().lock_name(),
+                Folder::read(&project).unwrap().lock_name(),
+                Folder::read(&space).unwrap().lock_name(),
+            ]
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                owner
+                    .physical_project_keys(&host, &lease, &project.join("."), &space.join("."))
+                    .unwrap(),
+                keys,
+            );
+            assert!(
+                observer
+                    .instance_alive(owner.identity().instance_id)
+                    .unwrap()
+            );
+            assert!(matches!(
+                observer.claim_project(&project),
+                Err(LocalError::ProjectOwned(identity)) if identity == owner.identity()
+            ));
+            let election = owner.0.dir.lock_file("d", false).unwrap();
+            assert!(!try_exclusive(&election).unwrap());
+        }
+
+        // The same folder need not belong to the same actual owner: a
+        // different installation's lease cannot supply this instance's proof.
+        let foreign_lease = foreign_owner.claim_project(&project).unwrap();
+        assert!(
+            owner
+                .physical_project_keys(&host, &foreign_lease, &project, &space)
+                .is_err()
+        );
+        assert!(
+            owner
+                .physical_project_keys(&foreign_host, &lease, &project, &space)
+                .is_err()
+        );
+        assert!(
+            owner
+                .physical_project_keys(&observer_host, &lease, &project, &space)
+                .is_err()
+        );
+
+        let other = root.path().join("other-project");
+        fs::create_dir(&other).unwrap();
+        let embedded_lease = observer.claim_project(&other).unwrap();
+        assert!(
+            observer
+                .physical_project_keys(&observer_host, &embedded_lease, &other, &other)
+                .is_err()
+        );
+        assert!(
+            owner
+                .physical_project_keys(&host, &lease, &other, &other)
+                .is_err()
+        );
+        assert!(
+            owner
+                .physical_project_keys(&host, &lease, &project, &project.join("missing"))
+                .is_err()
+        );
+
+        // A project claim binds the original folder, not a new folder at
+        // its textual address. Restore the original to check alias parity.
+        let parked = root.path().join("parked");
+        fs::rename(&project, &parked).unwrap();
+        fs::create_dir_all(&space).unwrap();
+        assert!(
+            owner
+                .physical_project_keys(&host, &lease, &project, &space)
+                .is_err()
+        );
+        fs::remove_dir_all(&project).unwrap();
+        fs::rename(&parked, &project).unwrap();
+        assert_eq!(
+            owner
+                .physical_project_keys(&host, &lease, &project, &space)
+                .unwrap(),
+            keys
+        );
+
+        // A different current Space has a different physical binding, for
+        // the eventual caller to compare with its immutable source evidence.
+        let parked_space = project.join("parked-space");
+        fs::rename(&space, &parked_space).unwrap();
+        fs::create_dir(&space).unwrap();
+        let other_space = owner
+            .physical_project_keys(&host, &lease, &project, &space)
+            .unwrap();
+        assert_eq!(other_space[..3], keys[..3]);
+        assert_ne!(other_space[3], keys[3]);
+
+        drop(lease);
+        assert!(observer.claim_project(&project).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_observation_refuses_unavailable_lock_identity_and_retains_private_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let host = RuntimeHost::open(&config).unwrap();
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let lease = owner.claim_project(&project).unwrap();
+        let keys = owner
+            .physical_project_keys(&host, &lease, &project, &project)
+            .unwrap();
+        let project_key = &keys[2];
+        let dir = StateDir::existing(&config).unwrap();
+        // Existing private lock objects can be compared while their byte
+        // ranges remain locked; a distinct private file has a distinct ID.
+        assert!(dir.matches_lock(project_key, &lease._claim._file).unwrap());
+        assert!(!dir.matches_lock("d", &lease._claim._file).unwrap());
+        assert!(
+            dir.matches_lock("no-such-lock", &lease._claim._file)
+                .is_err()
+        );
+        assert!(!dir.directory().join("no-such-lock").exists());
+
+        // On Windows these handles exclude delete sharing; the supported
+        // operation cannot rename a currently held file/private directory.
+        assert!(
+            fs::rename(
+                dir.directory().join(project_key),
+                dir.directory().join("parked")
+            )
+            .is_err()
+        );
+        assert!(fs::rename(dir.directory(), config.join(".rt-parked")).is_err());
+
+        // Reopening a private lock must verify the metadata path before
+        // comparing IDs, even when the file has never held a claim.
+        drop(dir.lock_file("unclaimed", true).unwrap());
+        fs::hard_link(
+            dir.directory().join("unclaimed"),
+            dir.directory().join("alias"),
+        )
+        .unwrap();
+        assert!(matches!(
+            dir.matches_lock("unclaimed", &lease._claim._file),
+            Err(LocalError::UnsafePath(_))
+        ));
+        assert_eq!(
+            owner
+                .physical_project_keys(&host, &lease, &project, &project)
+                .unwrap(),
+            keys
+        );
+
+        let inspector = dir.lock_file(project_key, false).unwrap();
+        assert!(!try_exclusive(&inspector).unwrap());
+        drop(lease);
+        assert!(try_exclusive(&inspector).unwrap());
+        inspector.unlock().unwrap();
+    }
 
     #[test]
     fn duplicate_instance_cannot_publish_over_a_live_instance() {

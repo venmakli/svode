@@ -25,7 +25,7 @@ use windows_sys::Win32::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_ALWAYS,
-        OPEN_EXISTING,
+        OPEN_EXISTING, READ_CONTROL,
     },
     System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
 };
@@ -167,6 +167,31 @@ impl StateDir {
         &self.path
     }
 
+    pub(in crate::local) fn physical_folder(&self) -> Result<Folder, LocalError> {
+        // The retained handle identifies the actual private directory, not
+        // whatever might later be at the canonicalized path.
+        verify(&self._directory, &self.path, &self.owner, true)?;
+        Folder::from_handle(&self._directory, &self.path)
+    }
+
+    pub(in crate::local) fn matches_lock(
+        &self,
+        name: &str,
+        held: &File,
+    ) -> Result<bool, LocalError> {
+        let path = self.path.join(name);
+        // Attribute and security-descriptor reads do not access bytes of the
+        // locked range. Reopen existing only, preserving the same ACL and
+        // no-follow/single-link checks used by the actual ownership locks.
+        let current = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)?;
+        verify(&current, &path, &self.owner, false)?;
+        Ok(file_identity(held, &path)? == file_identity(&current, &path)?)
+    }
+
     fn from_existing_path(path: PathBuf, owner: String) -> Result<Self, LocalError> {
         let directory = OpenOptions::new()
             .read(true)
@@ -220,6 +245,27 @@ impl StateDir {
     }
 }
 
+/// The native volume and file identity of a live handle.
+fn file_identity(file: &File, path: &Path) -> Result<(u64, u128), LocalError> {
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: valid live file handle and correctly sized output.
+    checked(unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    })?;
+    if info.FileId.Identifier == [0; 16] {
+        return Err(LocalError::UnknownOwner(path.to_owned()));
+    }
+    Ok((
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
 /// The volume and persistent directory file ID, not its textual path.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::local) struct Folder {
@@ -236,26 +282,15 @@ impl Folder {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(project)?;
-        if metadata(&file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        Self::from_handle(&file, project)
+    }
+
+    fn from_handle(file: &File, project: &Path) -> Result<Self, LocalError> {
+        if metadata(file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(LocalError::UnknownOwner(project.to_owned()));
         }
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: valid live directory handle and correctly sized output.
-        checked(unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        })?;
-        if info.FileId.Identifier == [0; 16] {
-            return Err(LocalError::UnknownOwner(project.to_owned()));
-        }
-        Ok(Self {
-            volume: info.VolumeSerialNumber,
-            file_id: u128::from_le_bytes(info.FileId.Identifier),
-        })
+        let (volume, file_id) = file_identity(file, project)?;
+        Ok(Self { volume, file_id })
     }
 
     pub(in crate::local) fn lock_name(self) -> String {
