@@ -29,6 +29,11 @@ use crate::project_sessions::{ProjectSessions, RequestSession};
 use crate::signals::{ActorSignal, ProjectSignal, Signal};
 use crate::watcher::FileWatcher;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod startup;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use startup::StartupGate;
+
 const REINDEX_PARALLELISM: usize = 4;
 
 /// Effects supplied by the host until watcher, Git and storage delivery move
@@ -67,6 +72,8 @@ pub struct ProjectRuntime {
     claims: Arc<Mutex<HashMap<PathBuf, crate::local::ProjectLease>>>,
     lifecycle: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     index_tasks: Mutex<HashMap<IndexKey, JoinHandle<()>>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    startup: Option<Arc<StartupGate>>,
 }
 
 /// The existing terminal hold, retaining the same physical ProjectLease.
@@ -107,7 +114,7 @@ enum IndexJob {
 
 impl Default for ProjectRuntime {
     fn default() -> Self {
-        Self::with_routine_policy(false)
+        Self::with_routine_policy(false, false)
     }
 }
 
@@ -184,17 +191,22 @@ impl ProjectRuntime {
     /// Prepared standalone composition only. The ordinary embedded and
     /// remote defaults and Stage 9 request sessions remain unchanged.
     pub fn prepared_routines() -> Self {
-        Self::with_routine_policy(true)
+        Self::with_routine_policy(true, false)
     }
 
-    fn with_routine_policy(protected: bool) -> Self {
+    fn with_routine_policy(protected: bool, startup_existing: bool) -> Self {
         let index = IndexRuntimeState::default();
         let claims = Arc::new(Mutex::default());
         let routines = Arc::new(if protected {
-            RoutineStoreState::protected_initial_open(Arc::new(ClaimedRoutineStoreScope {
+            let scope = Arc::new(ClaimedRoutineStoreScope {
                 claims: Arc::downgrade(&claims),
                 index: index.clone(),
-            }))
+            });
+            if startup_existing {
+                RoutineStoreState::protected_startup_recovery(scope)
+            } else {
+                RoutineStoreState::protected_initial_open(scope)
+            }
         } else {
             RoutineStoreState::new()
         });
@@ -210,6 +222,8 @@ impl ProjectRuntime {
             claims,
             lifecycle: Mutex::default(),
             index_tasks: Mutex::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            startup: None,
         }
     }
 }
@@ -231,6 +245,14 @@ impl Drop for PreparationClaim<'_> {
 }
 
 impl ProjectRuntime {
+    fn startup_allows_path(&self, _path: &Path) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(gate) = &self.startup {
+            return gate.allows_path(_path);
+        }
+        true
+    }
+
     pub fn index(&self) -> &IndexRuntimeState {
         &self.index
     }
@@ -261,7 +283,8 @@ impl ProjectRuntime {
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let project = self.app_project_key(project);
         let guard = self.lifecycle_gate(&project).lock_owned().await;
-        self.index.is_project_open(&project).await.then_some(guard)
+        (self.startup_allows_path(&project) && self.index.is_project_open(&project).await)
+            .then_some(guard)
     }
 
     pub async fn app_project_open(&self, project: &Path) -> bool {
@@ -282,6 +305,9 @@ impl ProjectRuntime {
         let project = self.app_project_key(project);
         let gate = self.lifecycle_gate(&project);
         let _lifecycle = gate.lock().await;
+        if !self.startup_allows_path(&project) {
+            return Err(crate::apps::process::app_project_not_open());
+        }
         let open_hold = if self.index.is_project_open(&project).await && open_owner() {
             let hold = AppProjectHold {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -433,6 +459,9 @@ impl ProjectRuntime {
         claim: crate::local::ProjectLease,
     ) -> Result<PreparationClaim<'_>, crate::error::AppError> {
         let path = project.canonicalize()?;
+        if !self.startup_allows_path(&path) {
+            return Err(crate::local::LocalError::UnknownOwner(path).into());
+        }
         claim.validate(&path)?;
         let mut claims = self.claims.lock().unwrap();
         let inserted = if let Some(existing) = claims.get(&path) {
@@ -464,6 +493,14 @@ impl ProjectRuntime {
         })
         .await
         .map_err(crate::local::LocalError::from)??;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self
+            .startup
+            .as_ref()
+            .is_some_and(|gate| !gate.owns_claim(project, &claim))
+        {
+            return Err(crate::local::LocalError::UnknownOwner(project.to_path_buf()).into());
+        }
         {
             let mut claims = self.claims.lock().unwrap();
             if self.routines.is_protected() {
@@ -493,7 +530,9 @@ impl ProjectRuntime {
         project: &Path,
     ) -> Result<(), PageSourceError> {
         self.stop_project_index_tasks(project).await;
-        host.repair_project(project).await;
+        if self.startup_allows_path(project) {
+            host.repair_project(project).await;
+        }
 
         let prepared = self
             .index
@@ -525,7 +564,9 @@ impl ProjectRuntime {
         for key in keys {
             self.spawn_index_task(host, key, IndexJob::Reconcile(semaphore.clone()));
         }
-        host.commit_creations(project);
+        if self.startup_allows_path(project) {
+            host.commit_creations(project);
+        }
         Ok(())
     }
 
@@ -563,7 +604,7 @@ impl ProjectRuntime {
     ) {
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
-        if !should_close() {
+        if !should_close() || !self.startup_allows_path(project) {
             return;
         }
         host.retire_web_sources(project);
@@ -583,10 +624,15 @@ impl ProjectRuntime {
         if !keep_routine_stores || self.routines.is_protected() {
             self.close_routine_stores(project).await;
         }
-        self.claims.lock().unwrap().remove(project);
+        if self.startup_allows_path(project) {
+            self.claims.lock().unwrap().remove(project);
+        }
     }
 
     pub async fn close_routine_stores(&self, project: &Path) {
+        if !self.startup_allows_path(project) {
+            return;
+        }
         self.routines.close_project(project).await;
         if let Ok(canonical) = std::fs::canonicalize(project)
             && canonical != project
@@ -613,6 +659,14 @@ impl ProjectRuntime {
     /// Called once the host has stopped accepting work and its scheduler has
     /// released its stores. Include caches opened without a served project.
     pub async fn close_all(&self, host: &impl ProjectHost) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self
+            .startup
+            .as_ref()
+            .is_some_and(|gate| !gate.allows_shutdown())
+        {
+            return;
+        }
         self.apps.kill_all();
         self.watchers.clear();
         let mut projects = self.served_roots.lock().unwrap().clone();
@@ -627,6 +681,9 @@ impl ProjectRuntime {
 
     /// Retain precisely the project chosen for a terminal, not overlapping Projects.
     pub fn hold_project(&self, project: &Path) -> Option<RetainedTerminalProject> {
+        if !self.startup_allows_path(project) {
+            return None;
+        }
         let claims = self.claims.lock().unwrap();
         let claim = claims.get(project)?;
         claim.validate(project).ok()?;
@@ -652,6 +709,19 @@ impl ProjectRuntime {
         let canonical_repository = repository.canonicalize().ok();
         let overlaps =
             |left: &Path, right: &Path| left.starts_with(right) || right.starts_with(left);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.startup.is_some()
+            && claims.keys().any(|root| {
+                let matched = overlaps(root, repository)
+                    || canonical_repository.as_ref().is_some_and(|repository| {
+                        root.canonicalize()
+                            .is_ok_and(|root| overlaps(&root, repository))
+                    });
+                matched && !self.startup_allows_path(root)
+            })
+        {
+            return None;
+        }
         let holds: Vec<_> = claims
             .into_iter()
             .filter_map(|(root, claim)| {
@@ -697,13 +767,15 @@ impl ProjectRuntime {
     /// independently claimed repository does not authorize its physical parent.
     pub fn claimed_project_for_path(&self, path: &Path) -> Option<PathBuf> {
         let path = path.canonicalize().ok()?;
-        self.claims
+        let root = self
+            .claims
             .lock()
             .unwrap()
             .iter()
             .filter(|(root, claim)| path.starts_with(root) && claim.validate(root).is_ok())
             .max_by_key(|(root, _)| root.components().count())
-            .map(|(root, _)| root.clone())
+            .map(|(root, _)| root.clone())?;
+        self.startup_allows_path(&root).then_some(root)
     }
 
     pub fn project_for_path(&self, path: &Path) -> Option<PathBuf> {
@@ -797,7 +869,9 @@ impl ProjectRuntime {
         let gate = self.lifecycle_gate(project);
         let _lifecycle = gate.lock().await;
         self.stop_project_index_tasks(project).await;
-        host.repair_project(project).await;
+        if self.startup_allows_path(project) {
+            host.repair_project(project).await;
+        }
         self.reconcile_spaces_locked(host, project, true).await?;
         Ok(())
     }
@@ -814,8 +888,10 @@ impl ProjectRuntime {
             return Ok(change);
         }
         let ready = change_ready_dirs(project, &change);
-        for dir in &ready {
-            host.repair_scope(project, dir).await;
+        if self.startup_allows_path(project) {
+            for dir in &ready {
+                host.repair_scope(project, dir).await;
+            }
         }
         let departed = change_departed_keys(project, &change);
         let mut dirs = self.observed_dirs(departed.clone()).await;
@@ -850,7 +926,7 @@ impl ProjectRuntime {
         for signal in space_events(project, &change) {
             host.publish(signal);
         }
-        if external && !change.added.is_empty() {
+        if external && !change.added.is_empty() && self.startup_allows_path(project) {
             host.commit_creations(project);
         }
         Ok(change)
@@ -930,6 +1006,9 @@ impl ProjectRuntime {
     }
 
     fn spawn_index_task(&self, host: &impl ProjectHost, key: IndexKey, job: IndexJob) {
+        if !self.startup_allows_path(key.project()) {
+            return;
+        }
         let Ok(work) = host.admit_index_work(key.project()) else {
             return;
         };

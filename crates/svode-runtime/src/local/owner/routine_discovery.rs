@@ -101,7 +101,17 @@ impl RoutineDiscoveryIntent {
 
 /// Discovery evidence returned only by the accepting owner's verified
 /// namespace. Its original source may no longer be registered or accessible.
+#[derive(PartialEq, Eq)]
 pub struct RoutineDiscoveryMarker(MarkerRecord);
+
+/// Non-persistable observation of the exact installation anchor and set.
+pub(crate) struct RoutineDiscoveryCut(AnchorObservation);
+
+impl RoutineDiscoveryCut {
+    pub(crate) fn same_incarnation(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
+        self.0.same_incarnation(&other.0)
+    }
+}
 
 impl RoutineDiscoveryMarker {
     pub fn intent_id(&self) -> Uuid {
@@ -1541,6 +1551,13 @@ impl LocalOwner {
         &self,
         host: &RuntimeHost,
     ) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
+        Ok(self.read_discovery_cut(host)?.markers)
+    }
+
+    fn read_discovery_cut(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<continuity::VerifiedInventory, RoutineDiscoveryError> {
         let transaction = self.discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
         let inventory = namespace.verify_continuity()?;
@@ -1550,7 +1567,59 @@ impl LocalOwner {
             &namespace,
             &inventory.anchor,
         )?;
+        Ok(inventory)
+    }
+
+    /// Observe the actual complete anchored cut before any store read. The
+    /// same original anchor descriptor remains held across the async read;
+    /// no ownership transaction or additional SQLite descriptor is held.
+    pub(crate) fn begin_routine_discovery_cut(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<RoutineDiscoveryCut, RoutineDiscoveryError> {
+        Ok(RoutineDiscoveryCut(self.read_discovery_cut(host)?.anchor))
+    }
+
+    /// Recheck current complete continuity, without waiting under the
+    /// Lifecycle lock when an ordinary marked writer holds the transaction.
+    /// Current-owner marker changes may advance this same anchor incarnation.
+    pub(crate) fn try_reobserve_routine_discovery_cut(
+        &self,
+        host: &RuntimeHost,
+        before: &RoutineDiscoveryCut,
+    ) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
+        let transaction = self.try_discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let inventory = namespace.verify_continuity()?;
+        before.0.same_incarnation(&inventory.anchor)?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
         Ok(inventory.markers)
+    }
+
+    /// Recheck the exact original anchor/marker set and keep its existing
+    /// transaction through synchronous startup publication.
+    pub(crate) fn finish_routine_discovery_cut<T>(
+        &self,
+        host: &RuntimeHost,
+        before: &RoutineDiscoveryCut,
+        observe: impl FnOnce(Vec<RoutineDiscoveryMarker>) -> Result<T, RoutineDiscoveryError>,
+    ) -> Result<T, RoutineDiscoveryError> {
+        let transaction = self.discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let inventory = namespace.verify_continuity()?;
+        before.0.same_as(&inventory.anchor)?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
+        observe(inventory.markers)
     }
 }
 

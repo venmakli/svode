@@ -155,6 +155,12 @@ impl RoutinePhysicalBootBinding {
         self.valid() && self.installation == installation && self.ownership == ownership
     }
 
+    /// Compare a previously validated installation marker with the existing
+    /// physical project claim, regardless of its current registration ID.
+    pub fn matches_project_key(&self, project: &str) -> bool {
+        self.valid() && self.project == project
+    }
+
     fn valid(&self) -> bool {
         // Folder::lock_name supplies p-<device>-<file id>. Bound both
         // components, reject noncanonical numbers and the empty identity.

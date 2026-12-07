@@ -297,6 +297,8 @@ struct Inner {
     state: Mutex<State>,
     shutdown: watch::Sender<bool>,
     observations_drained: watch::Sender<bool>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    startup: Option<Arc<crate::project_runtime::StartupGate>>,
 }
 
 impl Lifecycle {
@@ -307,7 +309,30 @@ impl Lifecycle {
             state: Mutex::default(),
             shutdown: watch::Sender::new(false),
             observations_drained: watch::Sender::new(true),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            startup: None,
         }))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn with_startup_gate(
+        instance_id: Uuid,
+        guarantees: Guarantees,
+        startup: Arc<crate::project_runtime::StartupGate>,
+    ) -> Self {
+        let mut owner = Self::new(instance_id, guarantees);
+        Arc::get_mut(&mut owner.0)
+            .expect("new lifecycle owner")
+            .startup = Some(startup);
+        owner
+    }
+
+    fn startup_blocks_shutdown(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(startup) = &self.0.startup {
+            return !startup.allows_shutdown();
+        }
+        false
     }
 
     pub fn admit(&self, work: Work) -> Result<WorkLease, RuntimeError> {
@@ -327,6 +352,18 @@ impl Lifecycle {
         project: Option<ProjectAddress>,
     ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self
+            .0
+            .startup
+            .as_ref()
+            .is_some_and(|gate| !gate.allows_work(&work, project.as_ref()))
+        {
+            return Err(RuntimeError::operation(
+                "routine_startup_recovery_fenced",
+                (),
+            ));
+        }
         let id = state.admit(project.as_ref())?;
         state.work_revision += 1;
         if let Some(project) = project {
@@ -630,6 +667,18 @@ impl Lifecycle {
         operation: &str,
     ) -> Result<WorkLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self
+            .0
+            .startup
+            .as_ref()
+            .is_some_and(|gate| !gate.allows_project(&project))
+        {
+            return Err(RuntimeError::operation(
+                "routine_startup_recovery_fenced",
+                (),
+            ));
+        }
         let id = state.admit(Some(&project))?;
         let work = Work::Operation {
             operation: operation.to_owned(),
@@ -663,6 +712,15 @@ impl Lifecycle {
     ) -> Result<ProjectRetirement, AppError> {
         let physical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut state = self.0.state.lock().unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self
+            .0
+            .startup
+            .as_ref()
+            .is_some_and(|gate| !gate.allows_project(&project) || !gate.allows_path(&physical_path))
+        {
+            return Err(AppError::PathNotAccessible(project.project_id));
+        }
         if state.stopping
             || state.retiring.contains_key(&project)
             || state.retired.contains(&project)
@@ -752,13 +810,13 @@ impl Lifecycle {
     /// Reaping project resources after the last client leaves must also
     /// account for in-flight readback that outlived its channel.
     pub fn has_pending_work(&self) -> bool {
-        self.0.state.lock().unwrap().has_pending_work()
+        self.0.state.lock().unwrap().has_pending_work() || self.startup_blocks_shutdown()
     }
 
     /// Used by idle retirement and by a host draining an idle runtime.
     pub fn stop_if_idle(&self) -> bool {
         let mut state = self.0.state.lock().unwrap();
-        if state.stopping || state.has_pending_work() {
+        if state.stopping || state.has_pending_work() || self.startup_blocks_shutdown() {
             return false;
         }
         state.stopping = true;
@@ -780,7 +838,13 @@ impl Lifecycle {
     /// Channel readback keeps its admission beyond the waiting connection.
     /// Drain it before tearing down project resources, after closing admission.
     pub async fn drain_observations(&self) {
-        self.0.state.lock().unwrap().stopping = true;
+        {
+            let mut state = self.0.state.lock().unwrap();
+            if self.startup_blocks_shutdown() {
+                return;
+            }
+            state.stopping = true;
+        }
         let _ = self
             .0
             .observations_drained
@@ -807,6 +871,12 @@ impl Lifecycle {
                     status: self.snapshot(&state),
                 },
                 None,
+            ));
+        }
+        if self.startup_blocks_shutdown() {
+            return Err(RuntimeError::operation(
+                "routine_startup_recovery_fenced",
+                self.snapshot(&state),
             ));
         }
         if state.work.values().any(|entry| entry.protection.is_some()) {

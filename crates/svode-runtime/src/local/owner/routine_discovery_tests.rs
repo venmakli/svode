@@ -5,6 +5,7 @@ use sqlx::SqlitePool;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use svode_core::{
     index::IndexKey,
     process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation},
@@ -1405,4 +1406,748 @@ async fn discovery_continuity_native_interrupted_create_and_clear_never_adopt_or
     assert!(!diagnostic.continuity_verified);
     assert_eq!(diagnostic.observed_intent_ids, Some(vec![]));
     assert_eq!(fs::read(&anchor).unwrap(), before);
+}
+
+struct StartupFixture {
+    _root: tempfile::TempDir,
+    host: Arc<RuntimeHost>,
+    owner: LocalOwner,
+    project: PathBuf,
+    address: crate::identity::ProjectAddress,
+    runtime: ProjectRuntime,
+    lifecycle: crate::lifecycle::Lifecycle,
+}
+
+impl StartupFixture {
+    async fn restart(f: Fixture, project_id: String) -> Self {
+        Self::restart_with(f, project_id, || {}).await
+    }
+
+    async fn restart_with(f: Fixture, project_id: String, after_close: impl FnOnce()) -> Self {
+        use crate::lifecycle::*;
+        let Fixture {
+            root,
+            config,
+            project,
+            host,
+            owner,
+            lease,
+            runtime,
+            ..
+        } = f;
+        runtime.close_all(&NoEffects).await;
+        drop(runtime);
+        drop(lease);
+        drop(owner);
+        drop(host);
+        after_close();
+        let host = Arc::new(RuntimeHost::open(&config).unwrap());
+        let owner = LocalOwner::elect_for_test(&host).unwrap();
+        let address = host.local_project_address(project_id);
+        let (runtime, lifecycle) = ProjectRuntime::prepared_startup_recovery(
+            host.clone(),
+            owner.clone(),
+            Guarantees {
+                mode: RuntimeMode::OnDemand,
+                supervisor: Supervisor::Detached,
+                last_logout: LoginSurvival::Unknown,
+                boot_start: BootStart::NotStarted,
+                condition: HostCondition::NoUserManager,
+                action: OwnerAction::ConfigureSupervisor,
+            },
+        )
+        .unwrap();
+        let lease = owner.claim_project(&project).unwrap();
+        runtime
+            .open_claimed_project(&NoEffects, &project, lease)
+            .await
+            .unwrap();
+        Self {
+            _root: root,
+            host,
+            owner,
+            project,
+            address,
+            runtime,
+            lifecycle,
+        }
+    }
+
+    fn operation(&self, name: &str) -> crate::lifecycle::Work {
+        crate::lifecycle::Work::Operation {
+            operation: name.into(),
+            address: crate::channel::RequestAddress::Project {
+                project: self.address.clone(),
+            },
+        }
+    }
+
+    async fn assert_fenced(&self) {
+        use crate::lifecycle::Work;
+        let status = self.lifecycle.status();
+        assert!(status.work.is_empty()); // historical protection is not fake Work
+        for operation in ["routine", "git", "terminal"] {
+            assert!(self.lifecycle.admit(self.operation(operation)).is_err());
+        }
+        assert!(
+            self.lifecycle
+                .admit_in_project(
+                    Work::AgentTurn {
+                        agent: "fixture".into(),
+                        session: None,
+                        cwd: self.project.clone(),
+                    },
+                    Some(self.address.clone())
+                )
+                .is_err()
+        );
+        assert!(
+            self.lifecycle
+                .admit_project_maintenance(self.address.clone(), "background_sync")
+                .is_err()
+        );
+        assert!(
+            self.lifecycle
+                .admit_project_observation(
+                    "read".into(),
+                    crate::channel::RequestAddress::Project {
+                        project: self.address.clone()
+                    }
+                )
+                .is_ok()
+        );
+        assert!(self.lifecycle.has_pending_work());
+        assert!(!self.lifecycle.stop_if_idle());
+        assert!(!self.lifecycle.stop_for_update(Some(&status.confirmation)));
+        let capability = self.lifecycle.bind_channel();
+        let stop = (capability.dispatch)(
+            crate::lifecycle::STOP_OPERATION,
+            crate::registry::Invocation::Channel {
+                address: crate::channel::ResolvedAddress::Host,
+                params: serde_json::json!({"confirmation": status.confirmation})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(stop, Err(crate::RuntimeError::Operation { code, .. }) if code == "routine_startup_recovery_fenced")
+        );
+
+        assert!(
+            self.lifecycle
+                .begin_project_retirement(self.address.clone(), &self.project)
+                .is_err()
+        );
+        assert!(self.runtime.hold_project(&self.project).is_none());
+        assert!(self.runtime.hold_repository(&self.project).is_none());
+        self.runtime
+            .close_project(&NoEffects, &self.project, false)
+            .await;
+        self.runtime.close_all(&NoEffects).await;
+        assert!(self.runtime.owns_project(&self.project));
+        let other_host = RuntimeHost::open(self.host.config_dir()).unwrap();
+        let embedded = LocalOwner::embedded(&other_host).unwrap();
+        assert!(matches!(
+            embedded.claim_project(&self.project),
+            Err(LocalError::ProjectOwned(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_clean_exact_claim_allows_prepared_admission() {
+    let f = Fixture::new().await;
+    // The existing non-startup protected composition retains the same
+    // ordinary repository hold, without a startup preflight.
+    assert!(f.runtime.hold_repository(&f.project).is_some());
+    let id = f.project_id.clone();
+    let startup = StartupFixture::restart(f, id).await;
+    startup.assert_fenced().await;
+    let unknown = startup.project.with_file_name("unregistered");
+    fs::create_dir_all(unknown.join(".svode")).unwrap();
+    fs::write(unknown.join(".svode/config.json"), r#"{"name":"Unknown"}"#).unwrap();
+    let unrelated_claim = startup.owner.claim_project(&unknown).unwrap();
+    assert!(
+        startup
+            .runtime
+            .open_claimed_project(&NoEffects, &unknown, unrelated_claim)
+            .await
+            .is_err()
+    );
+    assert!(!startup.runtime.owns_project(&unknown));
+    assert!(
+        startup
+            .runtime
+            .observe_startup_project(&startup.address)
+            .await
+            .unwrap()
+    );
+    let operation = startup
+        .lifecycle
+        .admit(startup.operation("terminal"))
+        .unwrap();
+    assert_eq!(startup.lifecycle.status().work.len(), 1);
+    assert!(startup.runtime.hold_project(&startup.project).is_some());
+    assert!(startup.runtime.hold_repository(&startup.project).is_some());
+    drop(operation);
+    assert!(!startup.lifecycle.has_pending_work());
+    assert!(startup.lifecycle.stop_if_idle());
+    startup.runtime.close_all(&NoEffects).await;
+    assert!(!startup.runtime.owns_project(&startup.project));
+}
+
+#[tokio::test]
+async fn startup_recovery_prior_normal_outcome_keeps_fence() {
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, _, _) = admit_marker_acp(&f, &intent, "startup-terminal", true).await;
+    let marker_path = f.path(&intent);
+    let bytes = fs::read(&marker_path).unwrap();
+    let startup = StartupFixture::restart(f, id).await;
+    assert!(
+        !startup
+            .runtime
+            .observe_startup_project(&startup.address)
+            .await
+            .unwrap()
+    );
+    startup.assert_fenced().await;
+    assert_eq!(fs::read(marker_path).unwrap(), bytes);
+    let pool = startup
+        .runtime
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(startup.project.clone()), &startup.project)
+        .await
+        .unwrap();
+    assert_eq!(
+        svode_core::routines::operational::read_recovery_blockers(&pool)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        startup
+            .owner
+            .routine_discovery_inventory(&startup.host)
+            .unwrap()[0]
+            .intent_id(),
+        marker.intent_id()
+    );
+}
+
+#[tokio::test]
+async fn startup_recovery_removed_retargeted_and_reregistered_physical_sources_stay_fenced() {
+    for mode in ["removed-space", "retargeted-space", "new-registration"] {
+        let f = Fixture::new().await;
+        let intent = RoutineDiscoveryIntent::generate();
+        let admission = f.admission(true, false);
+        let marker = f.prepare(&intent, "old-child", &admission).await.unwrap();
+        let marker_path = f.path(&intent);
+        let bytes = fs::read(&marker_path).unwrap();
+        // Leave old DB untouched. Some current registrations no longer
+        // resolve the original marker, and a new ID can address the same root.
+        let id = match mode {
+            "removed-space" => {
+                fs::write(
+                    f.project.join(".svode/config.json"),
+                    r#"{"name":"Project"}"#,
+                )
+                .unwrap();
+                f.project_id.clone()
+            }
+            "retargeted-space" => {
+                fs::create_dir_all(f.project.join("replacement/.svode")).unwrap();
+                fs::write(
+                    f.project.join("replacement/.svode/config.json"),
+                    r#"{"name":"Replacement"}"#,
+                )
+                .unwrap();
+                fs::write(
+                    f.project.join(".svode/config.json"),
+                    r#"{"name":"Project","spaces":[{"id":"child","path":"replacement"}]}"#,
+                )
+                .unwrap();
+                f.project_id.clone()
+            }
+            _ => {
+                registry::remove(&f.config, &f.project_id).unwrap();
+                let id = Uuid::new_v4().to_string();
+                registry::add(&f.config, &id, f.project.to_str().unwrap()).unwrap();
+                id
+            }
+        };
+        let startup = StartupFixture::restart(f, id).await;
+        assert!(
+            !startup
+                .runtime
+                .observe_startup_project(&startup.address)
+                .await
+                .unwrap_or(false)
+        );
+        startup.assert_fenced().await;
+        assert_eq!(fs::read(marker_path).unwrap(), bytes);
+        assert_eq!(
+            startup
+                .owner
+                .routine_discovery_inventory(&startup.host)
+                .unwrap()[0]
+                .intent_id(),
+            marker.intent_id()
+        );
+        assert!(database_path(&startup.project.join("child")).is_file());
+        if mode == "retargeted-space" {
+            assert!(!database_path(&startup.project.join("replacement")).exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_missing_or_corrupt_anchor_store_is_not_empty() {
+    for mode in ["anchor", "missing-child-db", "corrupt-child-db"] {
+        let f = Fixture::new().await;
+        let id = f.project_id.clone();
+        let config = f.config.clone();
+        let project = f.project.clone();
+        // Close the old owner first, then mutate only the owned fixture.
+        let startup = StartupFixture::restart_with(f, id, || match mode {
+            "anchor" => fs::remove_file(integrity_anchor(&config)).unwrap(),
+            "missing-child-db" => fs::remove_file(database_path(&project.join("child"))).unwrap(),
+            _ => fs::write(database_path(&project.join("child")), b"not sqlite").unwrap(),
+        })
+        .await;
+        assert!(
+            startup
+                .runtime
+                .observe_startup_project(&startup.address)
+                .await
+                .is_err()
+        );
+        startup.assert_fenced().await;
+        if mode == "missing-child-db" {
+            assert!(!database_path(&project.join("child")).exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_unmarked_run_and_pending_remote_intent_are_read_as_blockers() {
+    use svode_core::routines::automatic_admission::{
+        PrepareRemoteResult, pending_remote_claims, permit_remote_cas, prepare_remote_automatic,
+    };
+    for mode in ["admitted", "prepared", "submitted-intent"] {
+        let f = Fixture::new().await;
+        let id = f.project_id.clone();
+        let pool = f.root_pool().await;
+        if mode == "admitted" {
+            let admission = f.admission(false, true);
+            let definition = RoutineDefinition {
+                name: None,
+                description: None,
+                enabled: Some(true),
+                trigger: RoutineTrigger::Manual,
+                action: RoutineAction::RunAgent {
+                    executor: "actor".into(),
+                },
+                body: "Fixture".into(),
+            };
+            let result = admit_run(
+                &pool,
+                NewAdmittedRoutineRun {
+                    routine_run_id: "prior-unmarked",
+                    routine_id: "routine",
+                    definition_fingerprint: "fixture",
+                    definition: &definition,
+                    admission: &admission,
+                    operation_key: None,
+                    launch_id: Some("prior-unmarked-launch"),
+                    accepted_at: fixture_time(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, RoutineRunAdmitResult::Admitted(_)));
+        } else {
+            let mut admission = f.admission(false, false);
+            admission.owner.kind = RoutineOwnerKind::Collection;
+            admission.owner.owner_path = "tasks".into();
+            admission.trigger = RoutineExecutionTrigger::Event {
+                event: CollectionEvent::ItemCreated,
+                entry_path: "tasks/Item.md".into(),
+            };
+            let definition = RoutineDefinition {
+                name: None,
+                description: None,
+                enabled: Some(true),
+                trigger: RoutineTrigger::Event {
+                    event: CollectionEvent::ItemCreated,
+                    match_: None,
+                },
+                action: RoutineAction::UpdateProperties {
+                    target: RoutineActionTarget::TriggerItem,
+                    set: std::collections::BTreeMap::from([(
+                        "status".into(),
+                        serde_json::json!("Done"),
+                    )]),
+                },
+                body: String::new(),
+            };
+            let fingerprint = execution_fingerprint(&definition);
+            // Actual valid recorded event and core remote preparation. No
+            // remote service or action is contacted in this startup fixture.
+            let item = IndexedItemSnapshot {
+                repository_path: f.project.to_string_lossy().into_owned(),
+                collection_path: "tasks".into(),
+                item_path: "tasks/Item.md".into(),
+                title: "Item".into(),
+                fields: Default::default(),
+                created: fixture_time().to_rfc3339(),
+                updated: fixture_time().to_rfc3339(),
+            };
+            let payload = CollectionEventPayload {
+                repository_path: item.repository_path.clone(),
+                collection_path: item.collection_path.clone(),
+                item_path: item.item_path.clone(),
+                event_type: CollectionEvent::ItemCreated.as_str().into(),
+                property_key: None,
+                old_value: None,
+                new_value: None,
+                old_item: None,
+                new_item: Some(item),
+                observed_at: fixture_time().to_rfc3339(),
+                source_kind: "managed".into(),
+                origin: Some("managed".into()),
+                routine_run_id: None,
+                lineage_depth: 0,
+                execution_run_id: None,
+            };
+            sqlx::query("INSERT INTO routine_event_queue (queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,payload_json,observed_at,state) VALUES ('prior','prior','tasks','routine',?,?,'tasks/Item.md',?,?,'pending')")
+                .bind(&fingerprint).bind(CollectionEvent::ItemCreated.as_str())
+                .bind(serde_json::to_string(&payload).unwrap()).bind(fixture_time().to_rfc3339()).execute(&pool).await.unwrap();
+            let request = AutomaticAdmission::new(
+                "fixture-repo",
+                AutomaticCoordination::Event {
+                    queue_key: "prior".into(),
+                    event_key: "prior".into(),
+                },
+                NewAdmittedRoutineRun {
+                    routine_run_id: "prior-run",
+                    routine_id: "routine",
+                    definition_fingerprint: &fingerprint,
+                    definition: &definition,
+                    admission: &admission,
+                    operation_key: None,
+                    launch_id: None,
+                    accepted_at: fixture_time(),
+                },
+            )
+            .unwrap();
+            let attempt: RoutineClaimAttempt = serde_json::from_value(serde_json::json!({
+                "repository_id": request.repository_id(), "routine_id": request.routine_id(),
+                "payload": {
+                    "run_key": request.run_key(), "definition_hash": request.definition_fingerprint(),
+                    "claimed_by": "fixture-owner", "claimed_at": fixture_time().timestamp(),
+                    "attempt_id": Uuid::new_v4()
+                },
+            })).unwrap();
+            assert!(matches!(
+                prepare_remote_automatic(&pool, &request, &attempt)
+                    .await
+                    .unwrap(),
+                PrepareRemoteResult::Prepared
+            ));
+            if mode == "submitted-intent" {
+                assert!(
+                    permit_remote_cas(&pool, &attempt, admission.runtime)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            assert_eq!(
+                pending_remote_claims(&pool).await.unwrap()[0].may_have_submitted,
+                mode == "submitted-intent"
+            );
+        }
+        drop(pool);
+        assert!(f.inventory().unwrap().is_empty());
+        let startup = StartupFixture::restart(f, id).await;
+        assert!(
+            !startup
+                .runtime
+                .observe_startup_project(&startup.address)
+                .await
+                .unwrap()
+        );
+        startup.assert_fenced().await;
+        assert!(
+            startup
+                .owner
+                .routine_discovery_inventory(&startup.host)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_partial_scan_space_retarget_refuses_publication() {
+    let f = Fixture::new().await;
+    let id = f.project_id.clone();
+    let startup = StartupFixture::restart(f, id).await;
+    let key = IndexKey::Space {
+        project: startup.project.clone(),
+        space_id: "child".into(),
+    };
+    let child = startup.project.join("child");
+    let guard = startup
+        .runtime
+        .routines()
+        .hold_verified_discovery_store(&key, &child)
+        .await
+        .unwrap();
+    let mut observation = Box::pin(startup.runtime.observe_startup_project(&startup.address));
+    // The real per-store guard keeps the initial read suspended before the
+    // cut. Change only the fixture registration while that read is pending.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut observation)
+            .await
+            .is_err()
+    );
+    fs::write(
+        startup.project.join(".svode/config.json"),
+        r#"{"name":"Project"}"#,
+    )
+    .unwrap();
+    drop(guard);
+    assert!(observation.await.is_err());
+    startup.assert_fenced().await;
+}
+
+#[tokio::test]
+async fn startup_recovery_logical_retarget_and_known_unrelated_orphan() {
+    for retarget_id in [true, false] {
+        let mut f = Fixture::new().await;
+        let original = f.project.clone();
+        let intent = RoutineDiscoveryIntent::generate();
+        let marker = f
+            .prepare(&intent, "prior", &f.admission(false, true))
+            .await
+            .unwrap();
+        let marker_path = f.path(&intent);
+        let bytes = fs::read(&marker_path).unwrap();
+
+        // A distinct current registered project with an actual existing,
+        // verified clean DB. Do not reopen the old root from marker hashes.
+        let replacement = original.with_file_name("replacement-project");
+        fs::create_dir_all(replacement.join(".svode")).unwrap();
+        fs::write(
+            replacement.join(".svode/config.json"),
+            r#"{"name":"Replacement"}"#,
+        )
+        .unwrap();
+        let replacement_id = registry::register(&f.config, &replacement).unwrap();
+        let lease = f.owner.claim_project(&replacement).unwrap();
+        f.runtime
+            .open_claimed_project(&NoEffects, &replacement, lease)
+            .await
+            .unwrap();
+        f.runtime.await_index_tasks().await;
+        f.runtime
+            .routines()
+            .prepare_verified_initial(&IndexKey::Root(replacement.clone()), &replacement)
+            .await
+            .unwrap();
+        registry::remove(&f.config, &f.project_id).unwrap();
+        let id = if retarget_id {
+            registry::remove(&f.config, &replacement_id).unwrap();
+            registry::add(&f.config, &f.project_id, replacement.to_str().unwrap()).unwrap();
+            f.project_id.clone()
+        } else {
+            replacement_id
+        };
+        f.project = replacement;
+        let startup = StartupFixture::restart(f, id).await;
+        let clean = startup
+            .runtime
+            .observe_startup_project(&startup.address)
+            .await
+            .unwrap();
+        assert_eq!(clean, !retarget_id);
+        if retarget_id {
+            startup.assert_fenced().await;
+        } else {
+            let current = startup.lifecycle.admit(startup.operation("git")).unwrap();
+            drop(current);
+            assert!(!startup.lifecycle.stop_if_idle());
+            assert!(
+                !startup
+                    .lifecycle
+                    .stop_for_update(Some(&startup.lifecycle.status().confirmation))
+            );
+        }
+        assert_eq!(fs::read(marker_path).unwrap(), bytes);
+        assert_eq!(
+            startup
+                .owner
+                .routine_discovery_inventory(&startup.host)
+                .unwrap()[0]
+                .intent_id(),
+            marker.intent_id()
+        );
+        assert!(database_path(&original).is_file());
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_changed_store_or_anchor_after_clean_cut_cannot_authorize_work_or_release()
+{
+    for loss in ["store", "anchor"] {
+        let f = Fixture::new().await;
+        let id = f.project_id.clone();
+        let startup = StartupFixture::restart(f, id).await;
+        assert!(
+            startup
+                .runtime
+                .observe_startup_project(&startup.address)
+                .await
+                .unwrap()
+        );
+        if loss == "store" {
+            fs::remove_file(database_path(&startup.project.join("child"))).unwrap();
+        } else {
+            fs::remove_file(integrity_anchor(startup.host.config_dir())).unwrap();
+        }
+        startup.assert_fenced().await;
+        assert!(
+            startup
+                .runtime
+                .observe_startup_project(&startup.address)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_current_marked_work_is_not_historical_inventory() {
+    use crate::lifecycle::Work;
+    let f = Fixture::new().await;
+    let mut admission = f.admission(false, true);
+    let id = f.project_id.clone();
+    let startup = StartupFixture::restart(f, id).await;
+    assert!(
+        startup
+            .runtime
+            .observe_startup_project(&startup.address)
+            .await
+            .unwrap()
+    );
+    admission.runtime.instance_id = startup.host.identity().instance_id;
+    admission.initiator = RoutineRunInitiator::Explicit {
+        caller: startup.host.identity().owner(),
+    };
+    let lease = startup.owner.claim_project(&startup.project).unwrap();
+    let scope = RoutineBootScope {
+        project_id: admission.project_id.clone(),
+        owner: admission.owner.clone(),
+        runtime: admission.runtime,
+        routine_id: "routine".into(),
+        routine_run_id: "current".into(),
+        launch_id: "current-launch".into(),
+    };
+    let (_, physical) = resolve_registered_routine_source(
+        &startup.host,
+        &startup.owner,
+        &lease,
+        &scope.project_id,
+        scope.runtime.machine_id,
+        &scope.owner,
+    )
+    .unwrap();
+    admission.boot_witness = RoutineBootWitness::new_bound(
+        scope.clone(),
+        fixture_boot(scope.runtime.machine_id),
+        physical,
+    );
+    let definition = RoutineDefinition {
+        name: Some("Routine".into()),
+        description: None,
+        enabled: Some(true),
+        trigger: RoutineTrigger::Manual,
+        action: RoutineAction::RunAgent {
+            executor: "actor".into(),
+        },
+        body: "Fixture".into(),
+    };
+    let new_run = || NewAdmittedRoutineRun {
+        routine_run_id: "current",
+        routine_id: "routine",
+        definition_fingerprint: "fixture",
+        definition: &definition,
+        admission: &admission,
+        operation_key: None,
+        launch_id: Some(&scope.launch_id),
+        accepted_at: fixture_time(),
+    };
+    // The actual current owner's one Work/claim, retained before its marker,
+    // is not misclassified as prior startup evidence on the next admission.
+    let work = Work::AgentTurn {
+        agent: "scripted".into(),
+        session: None,
+        cwd: startup.project.clone(),
+    };
+    let accepted = startup
+        .lifecycle
+        .admit_in_project(work.clone(), Some(startup.address.clone()))
+        .unwrap();
+    let protection = startup
+        .lifecycle
+        .protect_routine_work(
+            &accepted,
+            &startup.address,
+            &work,
+            &lease,
+            &startup.project,
+            &scope,
+            admission.execution_scope_id.unwrap(),
+        )
+        .unwrap();
+    let intent = RoutineDiscoveryIntent::generate();
+    let marker = startup
+        .owner
+        .prepare_routine_discovery(&startup.host, &lease, &startup.runtime, &intent, &new_run())
+        .await
+        .unwrap();
+    let pool = startup
+        .runtime
+        .routines()
+        .reopen_current_verified(&IndexKey::Root(startup.project.clone()), &startup.project)
+        .await
+        .unwrap();
+    assert!(matches!(
+        admit_run(&pool, new_run()).await.unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    drop(accepted);
+    drop(protection);
+    let ordinary = startup.lifecycle.admit(startup.operation("git")).unwrap();
+    drop(ordinary);
+    assert_eq!(startup.lifecycle.status().work.len(), 1);
+    assert!(
+        !startup
+            .lifecycle
+            .stop_for_update(Some(&startup.lifecycle.status().confirmation))
+    );
+    assert_eq!(
+        startup
+            .owner
+            .routine_discovery_inventory(&startup.host)
+            .unwrap()[0]
+            .intent_id(),
+        marker.intent_id()
+    );
 }

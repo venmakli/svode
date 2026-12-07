@@ -169,7 +169,20 @@ pub(super) struct AnchorObservation {
 }
 
 impl AnchorObservation {
-    fn same_as(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
+    pub(super) fn same_incarnation(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
+        // The anchor content is allowed to advance through exact current
+        // marker writes, but replacement or loss is not a continuation.
+        if self.record.file != other.record.file
+            || self.record.binding != other.record.binding
+            || MarkerFile::inspect(&self.file.metadata()?, self.record.binding.uid)?
+                != self.record.file
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
+    }
+
+    pub(super) fn same_as(&self, other: &Self) -> Result<(), RoutineDiscoveryError> {
         if self.record != other.record
             || !same_snapshot(&self.snapshot, &self.file.metadata()?)
             || !same_snapshot(&self.snapshot, &other.snapshot)

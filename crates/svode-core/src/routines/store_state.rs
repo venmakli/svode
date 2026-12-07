@@ -27,6 +27,7 @@ pub struct RoutineStoreState {
     open_locks: Mutex<HashMap<IndexKey, Arc<Mutex<()>>>>,
     // Immutable owner policy, chosen before any index/reader gets the Arc.
     protected_scope: Option<Arc<dyn RoutineStoreScopeGuard>>,
+    startup_existing_only: bool,
 }
 
 #[derive(Clone)]
@@ -71,6 +72,16 @@ impl VerifiedDiscoveryStore<'_> {
             ReopenPolicy::VerifiedCurrent,
         )?;
         Ok(())
+    }
+
+    /// Read both existing recovery inventories under this same verified
+    /// cache/source hold. An invalid inventory is not an empty one.
+    pub async fn has_recovery_blockers(&self) -> Result<bool, RoutineStoreError> {
+        self.recheck_incarnation()?;
+        let runs = super::operational::read_recovery_blockers(&self.entry.pool).await?;
+        let pending = super::automatic_admission::pending_remote_claims(&self.entry.pool).await?;
+        self.recheck_incarnation()?;
+        Ok(!runs.is_empty() || !pending.is_empty())
     }
 
     /// Admit once through the existing manual or local-automatic transaction
@@ -525,6 +536,18 @@ pub struct DatabaseIncarnation {
 
 #[cfg(not(windows))]
 impl DatabaseIncarnation {
+    /// Reobserve the exact existing source without opening a competing SQLite
+    /// descriptor or creating/recovering storage. This is not a row or
+    /// settlement proof; it only preserves a prepared startup cut's source.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn matches_existing_recovery_store(&self, space_dir: &Path) -> bool {
+        self.is_complete_for_discovery()
+            && verify_storage_directory(space_dir).is_ok()
+            && authority::storage_was_created(space_dir).is_ok_and(|ready| ready)
+            && authority::recovery_required(space_dir).is_ok_and(|required| !required)
+            && observe_database_file(space_dir) == Some(*self)
+    }
+
     /// Durable discovery needs creation identity as well as the live cache's
     /// device and inode. Missing native creation evidence cannot distinguish
     /// a reused inode after an owner restart.
@@ -869,6 +892,15 @@ impl RoutineStoreState {
         }
     }
 
+    /// Startup inspection must never turn a missing or unverified old store
+    /// into a new empty operational database, even through an ordinary reader.
+    pub fn protected_startup_recovery(scope: Arc<dyn RoutineStoreScopeGuard>) -> Self {
+        Self {
+            startup_existing_only: true,
+            ..Self::protected_initial_open(scope)
+        }
+    }
+
     pub fn is_protected(&self) -> bool {
         self.protected_scope.is_some()
     }
@@ -1158,6 +1190,15 @@ impl RoutineStoreState {
         authority::storage_was_created(space_dir)?;
         if before.is_none() {
             require_absent_sidecars(space_dir)?;
+        }
+        if self.startup_existing_only {
+            if before.is_none()
+                || !authority::storage_was_created(space_dir)?
+                || authority::recovery_required(space_dir)?
+            {
+                return Err(unavailable_file());
+            }
+            return Self::open_current(space_dir, ReopenPolicy::VerifiedCurrent, false).await;
         }
         let allow_create = matches!(
             policy,
