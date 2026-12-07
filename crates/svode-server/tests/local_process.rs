@@ -23,7 +23,7 @@ use svode_runtime::channel::{
     ChannelClient, ChannelError, ClientClass, ClientHello, Generations, PositionedItem,
     PositionedStream, Rejection, RequestAddress, SUPPORTED_GENERATIONS, SignalNotification,
 };
-use svode_runtime::framing::{Frame, read_frame, write_frame};
+use svode_runtime::framing::{Frame, FrameError, read_frame, write_frame};
 use svode_runtime::identity::{ProjectAddress, RuntimeHost};
 use svode_runtime::lifecycle::{
     BootStart, Guarantees, HostCondition, LifecycleStatus, LoginSurvival, OwnerAction, RuntimeMode,
@@ -3871,7 +3871,7 @@ async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() 
     let first_instance = first.hello().instance_id;
     drop(first);
     wait_for_installation(&layout, &previous.record.version, true).await;
-    let first = connect(&installation, &mut process).await;
+    let first = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(first.hello().instance_id, first_instance);
     assert_eq!(first.hello().machine.id, host.identity().machine.id);
     assert_eq!(process.id(), pid);
@@ -3904,7 +3904,7 @@ async fn real_legacy_archive_restarts_into_the_renamed_server_after_live_work() 
     drop(first);
     fs::write(&release, []).unwrap();
     wait_for_installation(&layout, &pending.candidate.version, false).await;
-    let second = connect(&installation, &mut process).await;
+    let second = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(second.hello().instance_id, old_instance);
     assert_eq!(second.hello().machine.id, host.identity().machine.id);
     assert_eq!(process.id(), pid);
@@ -4080,7 +4080,7 @@ async fn exercise_installation_update() {
     drop(first);
     fs::write(&release, []).unwrap();
     wait_for_installation(&layout, "1.1.0", false).await;
-    let second = connect(&installation, &mut process).await;
+    let second = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(second.hello().instance_id, old_instance);
     assert_eq!(process.id(), Some(pid));
     assert_eq!(second.hello().machine.id, host.identity().machine.id);
@@ -4093,7 +4093,7 @@ async fn exercise_installation_update() {
         StandaloneInstall::Pending { .. }
     ));
     wait_for_installation(&layout, "1.1.0", true).await;
-    let recovered = connect(&installation, &mut process).await;
+    let recovered = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(recovered.hello().instance_id, current);
     assert_eq!(process.id(), Some(pid));
 
@@ -4144,7 +4144,7 @@ async fn exercise_installation_update() {
         .unwrap();
     assert!(confirmed.status.success(), "{confirmed:?}");
     wait_for_installation(&layout, "1.3.0", false).await;
-    let updated = connect(&installation, &mut process).await;
+    let updated = connect_after_replacement(&installation, &mut process).await;
     assert_ne!(updated.hello().instance_id, recovered.hello().instance_id);
     assert_eq!(process.id(), Some(pid));
     assert!(!release.exists());
@@ -4223,6 +4223,21 @@ async fn call(
 }
 
 async fn connect(installation: &Installation, process: &mut Child) -> ChannelClient {
+    connect_inner(installation, process, false).await
+}
+
+async fn connect_after_replacement(
+    installation: &Installation,
+    process: &mut Child,
+) -> ChannelClient {
+    connect_inner(installation, process, true).await
+}
+
+async fn connect_inner(
+    installation: &Installation,
+    process: &mut Child,
+    expected_replacement: bool,
+) -> ChannelClient {
     timeout(Duration::from_secs(12), async {
         loop {
             assert!(
@@ -4245,6 +4260,13 @@ async fn connect(installation: &Installation, process: &mut Child) -> ChannelCli
                 {
                     Ok(Ok(client)) => return client,
                     Ok(Err(ChannelError::Closed)) | Err(_) => {}
+                    Ok(Err(ChannelError::Frame(FrameError::Io(error))))
+                        if expected_replacement
+                            && error.kind() == std::io::ErrorKind::ConnectionReset =>
+                    {
+                        // The old listener may reset a queued handshake during exec.
+                        // Retry only this fresh handshake after a witnessed replacement.
+                    }
                     Ok(Err(error)) => panic!("runtime handshake failed: {error}"),
                 }
             }
