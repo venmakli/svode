@@ -567,6 +567,7 @@ async fn original_schema_and_readers_remain_compatible_without_activating_writer
         "ALTER TABLE routine_runs DROP COLUMN first_prompt_at",
         "ALTER TABLE routine_runs DROP COLUMN reason_code_json",
         "ALTER TABLE routine_runs DROP COLUMN execution_scope_json",
+        "ALTER TABLE routine_runs DROP COLUMN scope_cessation_at",
     ] {
         sqlx::query(statement).execute(&original).await.unwrap();
     }
@@ -1550,4 +1551,661 @@ async fn boot_recovery_and_late_writer_can_settle_the_run_only_once() {
         RoutineRunChangeResult::InvalidTransition
     );
     assert_eq!(record(&a, "race").await, terminal);
+}
+
+// A previous prepared writer could persist a bound scope and a terminal
+// outcome before the independent release column existed. This fixture uses
+// that historical SQL shape; the new writer must not invent release proof.
+async fn seed_scoped_record(
+    pool: &SqlitePool,
+    admission: &mut RoutineRunAdmission,
+    id: &str,
+    key: Option<Uuid>,
+    platform: BootPlatform,
+    terminal: bool,
+) -> (RoutineBootScope, LocalBootObservation) {
+    use crate::process::execution_scope::{ExecutionScopeKind, ExecutionScopeObservation};
+    let scope = boot_scope(admission, id);
+    let prior = platform
+        .observe(scope.runtime.machine_id, Uuid::new_v4())
+        .unwrap();
+    admission.boot_witness =
+        RoutineBootWitness::new_bound(scope.clone(), prior, physical_binding());
+    let scope_id = Uuid::new_v4();
+    admission.execution_scope_id = Some(scope_id);
+    let kind = match platform {
+        BootPlatform::MacOs => ExecutionScopeKind::UnixBootOnly,
+        BootPlatform::Linux => {
+            let unit = format!("svode-execution-{}.scope", scope_id.simple());
+            serde_json::from_value(serde_json::json!({
+                "kind": "linux_systemd",
+                "unit": unit,
+                "invocation": Uuid::new_v4().simple().to_string(),
+                "controlGroup": format!("/user.scope/{unit}"),
+            }))
+            .unwrap()
+        }
+    };
+    let observation = ExecutionScopeObservation { id: scope_id, kind };
+    assert!(observation.valid());
+    assert!(matches!(
+        admit_run(pool, run(id, &definition(), admission, key))
+            .await
+            .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    sqlx::query("UPDATE routine_runs SET execution_scope_json = ? WHERE routine_run_id = ?")
+        .bind(serde_json::to_string(&observation).unwrap())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    if terminal {
+        sqlx::query("UPDATE routine_runs SET terminal_status = 'done', terminal_reason = 'original protocol result', terminal_observed_at = ?, updated_at = ?, session_status = NULL WHERE routine_run_id = ?")
+            .bind(ENDED).bind(ENDED).bind(id).execute(pool).await.unwrap();
+    }
+    (scope, prior)
+}
+
+const RELEASED: &str = "2026-12-05T12:00:03Z";
+
+#[tokio::test]
+async fn old_scoped_terminal_row_is_fenced_across_schema_upgrade_and_release_preserves_history() {
+    for platform in BootPlatform::ALL {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let a = pool(&path).await;
+        let mut admission = metadata();
+        let key = Some(Uuid::new_v4());
+        let (scope, prior) =
+            seed_scoped_record(&a, &mut admission, "old", key, platform, true).await;
+        // Reconstruct the actual pre-fence v1 schema/index.
+        for statement in [
+            "DROP INDEX idx_routine_runs_unsettled",
+            "ALTER TABLE routine_runs DROP COLUMN scope_cessation_at",
+            "CREATE UNIQUE INDEX idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE admission_json IS NOT NULL AND terminal_status IS NULL",
+        ] {
+            sqlx::query(statement).execute(&a).await.unwrap();
+        }
+        a.close().await;
+        let a = pool(&path).await;
+        let terminal = record(&a, "old").await;
+        assert!(terminal.has_unreleased_execution_scope());
+        assert!(terminal.blocks_relaunch(&RoutineLiveEvidence::default()));
+        assert!(!terminal.to_ref(&RoutineLiveEvidence::default()).active);
+        assert_eq!(
+            terminal.historical_outcome(&RoutineLiveEvidence::default()),
+            Some(RoutineRunTerminalStatus::Done)
+        );
+        assert_eq!(
+            terminal.terminal_reason.as_deref(),
+            Some("original protocol result")
+        );
+        assert!(terminal.scope_cessation_at.is_none());
+        assert_eq!(
+            admit_run(&a, run("retry", &definition(), &admission, key))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Existing(terminal.clone())
+        );
+        let mut next = admission.clone();
+        next.boot_witness = None;
+        next.execution_scope_id = None;
+        assert_eq!(
+            admit_run(&a, run("new", &definition(), &next, None))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Fenced(terminal.clone())
+        );
+
+        // Independent connections cannot bypass the same DB invariant.
+        let raw_duplicate = "INSERT INTO routine_runs (routine_run_id, routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, launch_id, source, agent_session_id, created_at, updated_at, launch_transport, admission_json, session_status) SELECT 'raw', routine_id, owner_path, trigger_type, definition_fingerprint, definition_json, 'raw', source, agent_session_id, created_at, updated_at, launch_transport, admission_json, 'running' FROM routine_runs WHERE routine_run_id = 'old'";
+        let b = pool(&path).await;
+        assert!(sqlx::query(raw_duplicate).execute(&b).await.is_err());
+        // A malformed non-null release timestamp is still a blocking row,
+        // and its durable reader refuses it instead of inventing proof.
+        sqlx::query("UPDATE routine_runs SET scope_cessation_at = 'not-a-time' WHERE routine_run_id = 'old'")
+            .execute(&b).await.unwrap();
+        assert!(read_run_by_id(&b, "old").await.is_err());
+        assert!(
+            admit_run(&b, run("new", &definition(), &next, None))
+                .await
+                .is_err()
+        );
+        sqlx::query(
+            "UPDATE routine_runs SET scope_cessation_at = NULL WHERE routine_run_id = 'old'",
+        )
+        .execute(&b)
+        .await
+        .unwrap();
+
+        let changed = platform.observe(scope.runtime.machine_id, Uuid::new_v4());
+        let other_machine = platform.observe(Uuid::new_v4(), Uuid::new_v4());
+        let foreign_kernel = platform
+            .other()
+            .observe(scope.runtime.machine_id, Uuid::new_v4());
+        for observation in [None, Some(prior), other_machine, foreign_kernel] {
+            assert_eq!(
+                release_admitted_scope_after_boot(
+                    &a,
+                    &scope,
+                    &physical_binding(),
+                    observation,
+                    time(RELEASED)
+                )
+                .await
+                .unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+        }
+        let wrong_physical = RoutinePhysicalBootBinding::new(
+            "p-1-9".into(),
+            "p-1-2".into(),
+            "p-1-3".into(),
+            "p-1-4".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            release_admitted_scope_after_boot(&a, &scope, &wrong_physical, changed, time(RELEASED))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        let wrong_scope = RoutineBootScope {
+            launch_id: "other".into(),
+            ..scope.clone()
+        };
+        assert_eq!(
+            release_admitted_scope_after_boot(
+                &a,
+                &wrong_scope,
+                &physical_binding(),
+                changed,
+                time(RELEASED)
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        let foreign_owner = RoutineBootScope {
+            runtime: RoutineExecutionOwner {
+                instance_id: Uuid::new_v4(),
+                ..scope.runtime
+            },
+            ..scope.clone()
+        };
+        assert_eq!(
+            release_admitted_scope_after_boot(
+                &a,
+                &foreign_owner,
+                &physical_binding(),
+                changed,
+                time(RELEASED)
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::WrongOwner
+        );
+        assert_eq!(
+            release_admitted_scope_after_boot(
+                &a,
+                &scope,
+                &physical_binding(),
+                changed,
+                time(LATER)
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(
+            recover_admitted_run_after_boot(
+                &a,
+                &scope,
+                &physical_binding(),
+                changed,
+                time(RELEASED)
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(record(&a, "old").await, terminal);
+        let physical = physical_binding();
+        // Settlement/release remains one writer even with independent owner
+        // observations and an admission attempting to race the release.
+        let (first, second) = tokio::join!(
+            release_admitted_scope_after_boot(&a, &scope, &physical, changed, time(RELEASED)),
+            release_admitted_scope_after_boot(&b, &scope, &physical, changed, time(RELEASED))
+        );
+        assert!(matches!(
+            (first.unwrap(), second.unwrap()),
+            (
+                RoutineRunChangeResult::Applied,
+                RoutineRunChangeResult::Settled
+            ) | (
+                RoutineRunChangeResult::Settled,
+                RoutineRunChangeResult::Applied
+            )
+        ));
+        let released = RoutineRunRecord {
+            scope_cessation_at: Some(RELEASED.into()),
+            ..terminal
+        };
+        assert_eq!(record(&b, "old").await, released);
+        assert!(!released.blocks_relaunch(&RoutineLiveEvidence::default()));
+        assert!(
+            serde_json::to_value(&released)
+                .unwrap()
+                .get("scopeCessationAt")
+                .is_none()
+        );
+        assert!(matches!(
+            admit_run(&b, run("new", &definition(), &next, None))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Admitted(_)
+        ));
+        assert_eq!(
+            admit_run(&b, run("retry", &definition(), &admission, key))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Existing(released.clone())
+        );
+        assert_eq!(
+            release_admitted_scope_after_boot(&b, &scope, &physical, changed, time(RELEASED))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::Settled
+        );
+        assert_eq!(record(&b, "old").await, released);
+    }
+}
+
+#[tokio::test]
+async fn unsettled_bound_boot_recovery_settles_and_releases_atomically_before_new_admission() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let a = pool(&path).await;
+    let b = pool(&path).await;
+    let mut admission = metadata();
+    let (scope, prior) =
+        seed_scoped_record(&a, &mut admission, "lost", None, BootPlatform::MacOs, false).await;
+    let original = record(&a, "lost").await;
+    let physical = physical_binding();
+    assert_eq!(
+        release_admitted_scope_after_boot(&a, &scope, &physical, Some(prior), time(ENDED))
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        recover_admitted_run_after_boot(&a, &scope, &physical, Some(prior), time(ENDED))
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    // Release alone cannot choose a terminal outcome for an unsettled
+    // run, even with genuine changed-boot evidence.
+    let changed = LocalBootObservation::from_macos_read(scope.runtime.machine_id, Uuid::new_v4());
+    assert_eq!(
+        release_admitted_scope_after_boot(&a, &scope, &physical, changed, time(ENDED))
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(record(&b, "lost").await, original);
+    let mut next = admission.clone();
+    next.boot_witness = None;
+    next.execution_scope_id = None;
+    let next_definition = definition();
+    let (recovered, attempt) = tokio::join!(
+        recover_admitted_run_after_boot(&a, &scope, &physical, changed, time(ENDED)),
+        admit_run(&b, run("next", &next_definition, &next, None)),
+    );
+    assert_eq!(recovered.unwrap(), RoutineRunChangeResult::Applied);
+    let recovered = record(&b, "lost").await;
+    assert_eq!(
+        recovered.terminal_status,
+        Some(RoutineRunTerminalStatus::Interrupted)
+    );
+    assert_eq!(recovered.reason_code, Some(RoutineRunReasonCode::OwnerLost));
+    assert_eq!(recovered.scope_cessation_at.as_deref(), Some(ENDED));
+    assert!(!recovered.blocks_relaunch(&RoutineLiveEvidence::default()));
+    match attempt.unwrap() {
+        RoutineRunAdmitResult::Admitted(_) => {}
+        RoutineRunAdmitResult::Unsettled(blocker) => {
+            assert_eq!(blocker, original);
+            assert!(matches!(
+                admit_run(&b, run("next", &definition(), &next, None))
+                    .await
+                    .unwrap(),
+                RoutineRunAdmitResult::Admitted(_)
+            ));
+        }
+        other => panic!("unexpected admission after recovery: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invalid_release_metadata_without_bound_terminal_outcome_is_not_readable() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("routines.db")).await;
+    admit_run(&db, run("legacy-unbound", &definition(), &metadata(), None))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE routine_runs SET scope_cessation_at = ? WHERE routine_run_id = 'legacy-unbound'",
+    )
+    .bind(RELEASED)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(read_run_by_id(&db, "legacy-unbound").await.is_err());
+    let db = pool(&temp.path().join("scoped.db")).await;
+    let mut admission = metadata();
+    seed_scoped_record(
+        &db,
+        &mut admission,
+        "unsettled",
+        None,
+        BootPlatform::MacOs,
+        false,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE routine_runs SET scope_cessation_at = ? WHERE routine_run_id = 'unsettled'",
+    )
+    .bind(RELEASED)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(read_run_by_id(&db, "unsettled").await.is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn live_exact_prepared_scope_records_only_confirmed_protocol_outcome_and_retains_fence() {
+    use crate::process::execution_scope::ExecutionScopePlan;
+    use std::ffi::OsStr;
+    for (outcome, status, reason) in [
+        (
+            RoutineProtocolOutcome::Completed,
+            RoutineRunTerminalStatus::Done,
+            None,
+        ),
+        (
+            RoutineProtocolOutcome::Cancelled,
+            RoutineRunTerminalStatus::Stopped,
+            Some(RoutineRunReasonCode::Cancelled),
+        ),
+        (
+            RoutineProtocolOutcome::CancelledBeforePrompt,
+            RoutineRunTerminalStatus::Stopped,
+            Some(RoutineRunReasonCode::Cancelled),
+        ),
+        (
+            RoutineProtocolOutcome::TerminalAgentError,
+            RoutineRunTerminalStatus::Failed,
+            Some(RoutineRunReasonCode::AgentError),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = pool(&temp.path().join("routines.db")).await;
+        let mut admission = metadata();
+        let scope = boot_scope(&admission, "live");
+        let prior = LocalBootObservation::from_macos_read(scope.runtime.machine_id, Uuid::new_v4())
+            .unwrap();
+        let boot = RoutineBootWitness::new_bound(scope.clone(), prior, physical_binding()).unwrap();
+        let plan = ExecutionScopePlan::new();
+        admission.boot_witness = Some(boot.clone());
+        admission.execution_scope_id = Some(plan.id());
+        let key = Some(Uuid::new_v4());
+        admit_run(&db, run("live", &definition(), &admission, key))
+            .await
+            .unwrap();
+        let prepared = plan
+            .command(
+                OsStr::new("/bin/sh"),
+                &["-c".into(), "read -r input".into()],
+            )
+            .prepare()
+            .await
+            .unwrap();
+        let witness = prepared.witness().clone();
+        assert_eq!(
+            bind_admitted_execution_scope(&db, &scope, &boot, &witness)
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        assert_eq!(
+            record_admitted_run_protocol_outcome(
+                &db,
+                "live",
+                admission.runtime,
+                time(ENDED),
+                outcome,
+                "native",
+                "codex:native",
+                None,
+                &witness
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        let tree = prepared.activate().await.unwrap();
+        let link = RoutineRunChange::LinkSession {
+            source_session_id: "native",
+            agent_session_id: "codex:native",
+        };
+        assert_eq!(
+            change_admitted_run(&db, "live", admission.runtime, time(LATER), link)
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let pre_send = outcome == RoutineProtocolOutcome::CancelledBeforePrompt;
+        assert_eq!(
+            record_admitted_run_protocol_outcome(
+                &db,
+                "live",
+                admission.runtime,
+                time(ENDED),
+                RoutineProtocolOutcome::Cancelled,
+                "native",
+                "codex:native",
+                None,
+                &witness
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        if !pre_send {
+            assert_eq!(
+                change_admitted_run(
+                    &db,
+                    "live",
+                    admission.runtime,
+                    time(LATER),
+                    RoutineRunChange::FirstPrompt,
+                )
+                .await
+                .unwrap(),
+                RoutineRunChangeResult::Applied
+            );
+            assert_eq!(
+                record_admitted_run_protocol_outcome(
+                    &db,
+                    "live",
+                    admission.runtime,
+                    time(ENDED),
+                    RoutineProtocolOutcome::CancelledBeforePrompt,
+                    "native",
+                    "codex:native",
+                    None,
+                    &witness,
+                )
+                .await
+                .unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+        }
+        let other = ExecutionScopePlan::new()
+            .command(
+                OsStr::new("/bin/sh"),
+                &["-c".into(), "read -r input".into()],
+            )
+            .prepare()
+            .await
+            .unwrap();
+        let before = record(&db, "live").await;
+        assert_eq!(
+            record_admitted_run_protocol_outcome(
+                &db,
+                "live",
+                admission.runtime,
+                time(ENDED),
+                outcome,
+                "native",
+                "codex:native",
+                None,
+                other.witness()
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        other.abort().await;
+        let foreign = RoutineExecutionOwner {
+            instance_id: Uuid::new_v4(),
+            ..admission.runtime
+        };
+        assert_eq!(
+            record_admitted_run_protocol_outcome(
+                &db,
+                "live",
+                foreign,
+                time(ENDED),
+                outcome,
+                "native",
+                "codex:native",
+                None,
+                &witness
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::WrongOwner
+        );
+        assert_eq!(
+            record_admitted_run_protocol_outcome(
+                &db,
+                "live",
+                admission.runtime,
+                time(ENDED),
+                outcome,
+                "other",
+                "codex:native",
+                None,
+                &witness
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(
+            change_admitted_run(
+                &db,
+                "live",
+                admission.runtime,
+                time(ENDED),
+                RoutineRunChange::Settle {
+                    status,
+                    reason: reason.clone(),
+                    detail: None,
+                    refusal: None
+                }
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(record(&db, "live").await, before);
+        // The fixture supplies the trusted host's protocol result; it does
+        // not prove real ACP terminal events (the next runtime slice owns
+        // that integration). The actual process-generation witness is real.
+        assert_eq!(
+            record_admitted_run_protocol_outcome(
+                &db,
+                "live",
+                admission.runtime,
+                time(ENDED),
+                outcome,
+                "native",
+                "codex:native",
+                Some("confirmed"),
+                &witness
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        let terminal = record(&db, "live").await;
+        assert_eq!(terminal.terminal_status, Some(status));
+        assert_eq!(terminal.reason_code, reason);
+        assert_eq!(terminal.first_prompt_at.is_none(), pre_send);
+        assert!(terminal.has_unreleased_execution_scope());
+        assert_eq!(terminal.terminal_reason.as_deref(), Some("confirmed"));
+        assert_eq!(
+            record_admitted_run_protocol_outcome(
+                &db,
+                "live",
+                admission.runtime,
+                time(RELEASED),
+                RoutineProtocolOutcome::Completed,
+                "native",
+                "codex:native",
+                Some("late"),
+                &witness
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Settled
+        );
+        assert_eq!(record(&db, "live").await, terminal);
+        tree.kill().await;
+        assert!(witness.confirmed_cessation().is_none());
+        let mut next = admission.clone();
+        next.boot_witness = None;
+        next.execution_scope_id = None;
+        assert_eq!(
+            admit_run(&db, run("retry", &definition(), &next, None))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Fenced(terminal.clone())
+        );
+        let changed =
+            LocalBootObservation::from_macos_read(scope.runtime.machine_id, Uuid::new_v4());
+        assert_eq!(
+            release_admitted_scope_after_boot(
+                &db,
+                &scope,
+                &physical_binding(),
+                changed,
+                time(RELEASED)
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        assert_eq!(
+            record(&db, "live").await,
+            RoutineRunRecord {
+                scope_cessation_at: Some(RELEASED.into()),
+                ..terminal
+            }
+        );
+    }
 }

@@ -438,7 +438,7 @@ async fn blocked(
 ) -> Result<bool, RoutineStoreError> {
     Ok(
         has_pending_intent(connection, request.owner_path(), &request.routine_id).await?
-            || operational::unsettled_run(connection, request.owner_path(), &request.routine_id)
+            || operational::blocking_run(connection, request.owner_path(), &request.routine_id)
                 .await?
                 .is_some(),
     )
@@ -605,7 +605,14 @@ pub async fn permit_remote_cas(
         return Ok(None);
     }
     let request = row.intent.as_ref().unwrap();
-    if !coordination_is_current(&mut transaction, request).await? {
+    // A prepared v1 intent may predate recognition of a terminal scope
+    // fence. Re-read the same blocker before granting external CAS; its
+    // persisted intent does not itself establish cessation.
+    if operational::blocking_run(&mut transaction, request.owner_path(), &request.routine_id)
+        .await?
+        .is_some()
+        || !coordination_is_current(&mut transaction, request).await?
+    {
         return Ok(None);
     }
     sqlx::query("UPDATE routine_automatic_admissions SET phase = 'intent' WHERE run_key = ?")
@@ -825,6 +832,7 @@ async fn settle_before_action(
             detail: Some("execution owner ended before admitting the automatic action"),
             refusal: None,
         },
+        false,
     )
     .await?;
     if result != RoutineRunChangeResult::Applied {
@@ -860,11 +868,19 @@ pub(super) async fn recovery_action_permitted(
             if row.phase != "action_permitted" {
                 return Ok(false);
             }
+            // A verified normal terminal outcome completes the queue
+            // transition even while its execution scope remains fenced.
+            // The later release must still read its exact permitted journal.
+            let expected_event_state = match record.terminal_status {
+                None => "active",
+                Some(RoutineRunTerminalStatus::Done) => "completed",
+                Some(_) => "failed",
+            };
             if row.event_queue_key.is_some()
                 && admitted_event_state(connection, &row, &record.routine_run_id)
                     .await?
                     .as_deref()
-                    != Some("active")
+                    != Some(expected_event_state)
             {
                 return Err(invalid("automatic run lost its admitted event"));
             }

@@ -168,7 +168,7 @@ async fn schema_status(pool: &SqlitePool) -> Result<SchemaStatus, RoutineStoreEr
 /// Nullable columns added to existing stores without bumping the version.
 /// Earlier readers ignore them. Writer activation is a separate gate: this
 /// additive schema alone cannot protect against a runtime unaware of admission.
-const RUN_COLUMNS: [&str; 9] = [
+const RUN_COLUMNS: [&str; 10] = [
     "launch_transport",
     "terminal_choice",
     "terminal_choice_detail",
@@ -178,12 +178,30 @@ const RUN_COLUMNS: [&str; 9] = [
     "first_prompt_at",
     "reason_code_json",
     "execution_scope_json",
+    "scope_cessation_at",
 ];
 
-const RUN_ADMISSION_INDEXES: [&str; 2] = [
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_operation_key ON routine_runs(owner_path, routine_id, operation_key) WHERE operation_key IS NOT NULL",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE admission_json IS NOT NULL AND terminal_status IS NULL",
-];
+// A structurally invalid release timestamp is not evidence either. The
+// row decoder additionally validates the typed admission and scope binding.
+pub(super) const ADMISSION_BLOCKER_PREDICATE: &str = "admission_json IS NOT NULL AND (terminal_status IS NULL OR (execution_scope_json IS NOT NULL AND (
+    scope_cessation_at IS NULL
+    OR scope_cessation_at IS NOT strftime('%Y-%m-%dT%H:%M:%SZ', scope_cessation_at)
+    OR terminal_status NOT IN ('done', 'failed', 'stopped', 'interrupted', 'needs_input')
+    OR terminal_observed_at IS NULL
+    OR terminal_observed_at IS NOT strftime('%Y-%m-%dT%H:%M:%SZ', terminal_observed_at)
+    OR updated_at IS NOT strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    OR scope_cessation_at < terminal_observed_at
+    OR scope_cessation_at < updated_at
+)))";
+
+fn run_admission_indexes() -> [String; 2] {
+    [
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_operation_key ON routine_runs(owner_path, routine_id, operation_key) WHERE operation_key IS NOT NULL".into(),
+        // Retain the historical index name for older readers of v1 stores,
+        // but enforce one blocking row over both lifecycle facts.
+        format!("CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_runs_unsettled ON routine_runs(owner_path, routine_id) WHERE {ADMISSION_BLOCKER_PREDICATE}"),
+    ]
+}
 
 // The automatic admission journal is local operational evidence, not a
 // new coordination ref or another definition/queue store. A remote intent
@@ -224,10 +242,19 @@ async fn add_run_columns(pool: &SqlitePool) -> Result<(), RoutineStoreError> {
             .await?;
         }
     }
-    for statement in RUN_ADMISSION_INDEXES
-        .into_iter()
-        .chain(AUTOMATIC_ADMISSION_DDL)
-    {
+    if !present.iter().any(|name| name == "scope_cessation_at") {
+        // The old partial index excluded terminal scoped rows. Replace it
+        // in the same transaction as the new column. If historical rows
+        // violate the stronger invariant, opening fails without dropping
+        // the former index or manufacturing cessation evidence.
+        sqlx::query("DROP INDEX IF EXISTS idx_routine_runs_unsettled")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    for statement in run_admission_indexes() {
+        sqlx::query(&statement).execute(&mut *transaction).await?;
+    }
+    for statement in AUTOMATIC_ADMISSION_DDL {
         sqlx::query(statement).execute(&mut *transaction).await?;
     }
     transaction.commit().await?;
@@ -292,7 +319,8 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
             operation_key TEXT,
             first_prompt_at TEXT,
             reason_code_json TEXT,
-            execution_scope_json TEXT
+            execution_scope_json TEXT,
+            scope_cessation_at TEXT
         )
         "#,
         "CREATE INDEX idx_routine_runs_owner_routine ON routine_runs(owner_path, routine_id, created_at DESC)",
@@ -348,10 +376,10 @@ pub async fn initialize_schema(pool: &SqlitePool) -> Result<(), RoutineStoreErro
     for statement in ddl {
         sqlx::query(statement).execute(pool).await?;
     }
-    for statement in RUN_ADMISSION_INDEXES
-        .into_iter()
-        .chain(AUTOMATIC_ADMISSION_DDL)
-    {
+    for statement in run_admission_indexes() {
+        sqlx::query(&statement).execute(pool).await?;
+    }
+    for statement in AUTOMATIC_ADMISSION_DDL {
         sqlx::query(statement).execute(pool).await?;
     }
     sqlx::query("INSERT INTO schema_version (version) VALUES (?)")

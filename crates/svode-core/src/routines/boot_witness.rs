@@ -341,11 +341,23 @@ impl RoutineRunRecord {
         verified_scope: &RoutineBootScope,
         observation: Option<LocalBootObservation>,
     ) -> Option<RoutineBootCessation> {
+        if self.terminal_status.is_some() {
+            return None;
+        }
+        self.boot_cessation(verified_scope, observation)
+    }
+
+    /// The same exact prior-boot boundary, for the separate release of
+    /// a terminal scope. The caller also verifies physical binding.
+    pub(super) fn boot_cessation(
+        &self,
+        verified_scope: &RoutineBootScope,
+        observation: Option<LocalBootObservation>,
+    ) -> Option<RoutineBootCessation> {
         let admission = self.admission.as_ref()?;
         let witness = admission.boot_witness.as_ref()?;
         let observation = observation?;
-        if self.terminal_status.is_some()
-            || self.launch != RoutineRunLaunch::Acp
+        if self.launch != RoutineRunLaunch::Acp
             || self.owner_path != admission.owner.owner_path
             || !witness.matches(
                 admission,

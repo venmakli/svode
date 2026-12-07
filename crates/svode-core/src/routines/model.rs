@@ -779,6 +779,10 @@ pub struct RoutineRunRecord {
     /// payload. Written once before the prepared process is released.
     #[serde(skip)]
     pub execution_scope: Option<crate::process::execution_scope::ExecutionScopeObservation>,
+    /// Independent, local evidence that the exact bound scope ceased.
+    /// Not derived from the outcome and never serialized into history.
+    #[serde(skip)]
+    pub scope_cessation_at: Option<String>,
 }
 
 /// The host's evidence of live launches: runs whose ACP session holds its
@@ -804,11 +808,17 @@ impl RoutineRunRecord {
         }
     }
 
+    /// A bound scope without positive cessation retains the execution
+    /// fence, regardless of whether its normal protocol outcome is known.
+    pub fn has_unreleased_execution_scope(&self) -> bool {
+        self.execution_scope.is_some() && self.scope_cessation_at.is_none()
+    }
+
     pub fn blocks_relaunch(&self, live: &RoutineLiveEvidence) -> bool {
         if self.admission.is_some() {
-            // Only settlement can unblock a durably admitted run. Absence of
-            // an in-memory writer cannot prove the action has stopped.
-            return self.terminal_status.is_none();
+            // A terminal outcome does not prove that a bound scope ceased.
+            // Absence of an in-memory writer is not cessation evidence.
+            return self.terminal_status.is_none() || self.has_unreleased_execution_scope();
         }
         match self.session_status.as_deref() {
             Some("done" | "failed" | "stopped") => false,
