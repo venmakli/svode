@@ -29,6 +29,19 @@ impl AcceptedHostWorkWitness {
         &self.work.work
     }
 
+    /// The actual prompt admission may check only the existing in-process
+    /// generations while holding its own writer/projection locks. Physical
+    /// source observation is performed separately, outside those locks.
+    pub(crate) fn is_current_work(&self, lifecycle: &Lifecycle, claim: &ProjectLease) -> bool {
+        lifecycle.matches_agent_work(&self.work) && claim.matches_generation(&self.claim)
+    }
+
+    /// The actual producer's working directory must have the same physical
+    /// generation observed at Work admission, not just a matching spelling.
+    pub(crate) fn matches_workdir(&self, cwd: &Path) -> bool {
+        LocalOwner::physical_directory_key(cwd).is_ok_and(|current| current == self.source.cwd)
+    }
+
     pub fn project(&self) -> &ProjectAddress {
         &self.work.project
     }
@@ -86,8 +99,7 @@ impl RuntimeHost {
         claim: &ProjectLease,
         witness: &AcceptedHostWorkWitness,
     ) -> Result<(), RuntimeError> {
-        if !lifecycle.matches_agent_work(&witness.work) || !claim.matches_generation(&witness.claim)
-        {
+        if !witness.is_current_work(lifecycle, claim) {
             return Err(RuntimeError::AddressDenied);
         }
         let source = self.observe_work_source(owner, claim, &witness.work)?;

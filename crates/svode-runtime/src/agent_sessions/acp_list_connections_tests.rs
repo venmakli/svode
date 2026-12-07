@@ -1861,3 +1861,530 @@ async fn a_session_a_managed_terminal_drives_is_left_to_it() {
         }
     ));
 }
+
+// The prepared canonical producer uses the actual common RuntimeHost,
+// native LocalOwner claim, Lifecycle Work and AgentSessionHost. This
+// placement supplies only the existing turn effects and no transport.
+mod canonical_managed {
+    use super::*;
+    use crate::RuntimeError;
+    use crate::agent_sessions::operations_host::{
+        AcceptedCanonicalTurn, AgentHost, prompt_canonical_managed,
+    };
+    use crate::agent_sessions::{AgentSessionCatalog, CatalogTerminals, catalog::AgentSession};
+    use crate::error::AppError;
+    use crate::identity::{ProjectAddress, RuntimeHost};
+    use crate::lifecycle::{
+        BootStart, Guarantees, HostCondition, Lifecycle, LoginSurvival, OwnerAction, RuntimeMode,
+        Supervisor, Work, WorkLease,
+    };
+    use crate::local::{LocalOwner, ProjectLease};
+    use crate::stream::Stream;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use svode_agents::activity::TurnPhase;
+    use svode_agents::host::{AgentSetupHost, sessions::AgentClientId};
+    use svode_agents::prompt::PromptAdmission;
+    use svode_agents::turns::{TurnBoundary, TurnFuture, TurnHold, TurnMark, TurnObserver};
+    use svode_core::git::version_context::VersionWork;
+
+    struct Host {
+        identity: RuntimeHost,
+        sessions: Arc<AgentSessionHost>,
+        prepared: AtomicUsize,
+    }
+
+    impl AgentHost for Host {
+        fn identity_host(&self) -> &RuntimeHost {
+            &self.identity
+        }
+        fn sessions(&self) -> &Arc<AgentSessionHost> {
+            &self.sessions
+        }
+        fn setup(&self) -> &AgentSetupHost {
+            unreachable!()
+        }
+        fn session_catalog(&self) -> AgentSessionCatalog {
+            unreachable!()
+        }
+        fn catalog_terminals(&self) -> Option<Arc<dyn CatalogTerminals>> {
+            unreachable!()
+        }
+        fn agent_client(&self) -> AgentClientId {
+            unreachable!()
+        }
+        fn activity_stream(&self) -> Option<Stream> {
+            unreachable!()
+        }
+        async fn claim_turn(
+            &self,
+            _: &Path,
+            _: Option<&Path>,
+            _: &str,
+            _: Option<&SessionKey>,
+        ) -> Result<Option<TurnHold>, AppError> {
+            panic!("prepared canonical prompt must consume the existing Work, never admit another")
+        }
+        async fn prepare_turn(&self, _: &Path, _: Option<TurnMark>) -> Result<(), AppError> {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn repair_catalog_scope(&self, _: &Path) {
+            unreachable!()
+        }
+        fn observe_session_rows(&self, _: &[AgentSession]) {
+            unreachable!()
+        }
+        async fn begin_terminal_resume(&self, _: &Path, _: &str, _: &str) -> Result<(), AppError> {
+            unreachable!()
+        }
+        fn terminal_resume_command_delivered(&self, _: &str) {
+            unreachable!()
+        }
+        fn end_terminal_resume(&self, _: &str) {
+            unreachable!()
+        }
+        async fn session_project(
+            &self,
+            _: &Path,
+            _: Option<&Path>,
+        ) -> Result<Option<PathBuf>, AppError> {
+            unreachable!()
+        }
+        async fn authorize_session(&self, _: &SessionKey, _: Option<&str>) -> Result<(), AppError> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Default)]
+    struct Observer {
+        started: Mutex<Vec<TurnBoundary>>,
+        ended: Mutex<Vec<(TurnBoundary, Option<TurnHold>)>>,
+    }
+
+    impl TurnObserver for Observer {
+        fn began(&self, turn: &TurnBoundary, _: Option<VersionWork>) -> TurnFuture {
+            self.started.lock().unwrap().push(turn.clone());
+            Box::pin(async {})
+        }
+        fn ended(&self, _: &TurnBoundary) {
+            panic!("ordinary end observer must receive the Work hold")
+        }
+        fn ended_holding(&self, turn: &TurnBoundary, hold: Option<TurnHold>) {
+            self.ended.lock().unwrap().push((turn.clone(), hold));
+        }
+    }
+
+    struct Custody<'a> {
+        host: &'a Host,
+        accepted: Mutex<Vec<(SessionKey, String)>>,
+    }
+
+    impl PromptAdmission for Custody<'_> {
+        fn claim(&self, session: &SessionKey, turn: &str) -> Result<(), AgentRuntimeError> {
+            assert!(self.host.prepared.load(Ordering::SeqCst) > 0);
+            self.accepted
+                .lock()
+                .unwrap()
+                .push((session.clone(), turn.to_owned()));
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        cwd: PathBuf,
+        log: PathBuf,
+        gate: PathBuf,
+        host: Host,
+        owner: LocalOwner,
+        claim: ProjectLease,
+        lifecycle: Lifecycle,
+        address: ProjectAddress,
+        key: SessionKey,
+        observer: Arc<Observer>,
+    }
+
+    fn write_config(path: &Path, config: &str) {
+        std::fs::create_dir_all(path.join(".svode")).unwrap();
+        std::fs::write(path.join(".svode/config.json"), config).unwrap();
+    }
+
+    const PROJECT: &str = r#"{"name":"Root","spaces":[{"id":"child","path":"Space"}]}"#;
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("project");
+            write_config(&root, PROJECT);
+            let root = root.canonicalize().unwrap();
+            let cwd = root.join("Space");
+            write_config(&cwd, r#"{"name":"Child"}"#);
+            write_config(&root.join("Other"), r#"{"name":"Other"}"#);
+
+            let identity = RuntimeHost::open(&temp.path().join("cfg")).unwrap();
+            let project =
+                svode_core::project::registry::register(identity.config_dir(), &root).unwrap();
+            let address = identity.local_project_address(project);
+            let owner = LocalOwner::elect_for_test(&identity).unwrap();
+            let claim = owner.claim_project(&root).unwrap();
+            let lifecycle = Lifecycle::new(
+                identity.identity().instance_id,
+                Guarantees {
+                    mode: RuntimeMode::OnDemand,
+                    supervisor: Supervisor::Foreground,
+                    last_logout: LoginSurvival::Unknown,
+                    boot_start: BootStart::NotStarted,
+                    condition: HostCondition::ForegroundProcess,
+                    action: OwnerAction::ConnectExplicitly,
+                },
+            );
+            let runtime = AgentRuntime::default();
+            let observer = Arc::new(Observer::default());
+            runtime.observe_turns(observer.clone());
+            let log = temp.path().join("calls");
+            let gate = temp.path().join("reply");
+            let mut launch = history_agent("codex", true, &log);
+            // Actual subprocess, paused after exactly one provider delivery
+            // per prompt so the live producer can be observed while running.
+            const SCRIPT: &str = r#"n=0
+while IFS= read -r line; do
+  id=${line#'{"id":'}; id=${id%%,*}
+  method=${line#*'"method":"'}; method=${method%%'"'*}
+  printf '%s\n' "$method" >> "$SVODE_CALLS"
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}},"agentInfo":{"name":"scripted","version":"1.0.0"}}}\n' "$id";;
+    *'"method":"session/load"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
+    *'"method":"session/prompt"'*) n=$((n + 1)); while [ ! -f "$SVODE_GATE.$n" ]; do sleep 0.01; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+    *'"method":"session/close"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
+  esac
+done"#;
+            launch.args = vec!["-c".into(), SCRIPT.into()];
+            launch
+                .env
+                .insert("SVODE_GATE".into(), gate.to_string_lossy().into_owned());
+            launch.cwd = cwd.clone();
+            let (sessions, _) = super::owner(&runtime, vec![("codex", Ok(launch))]);
+            Self {
+                _temp: temp,
+                root,
+                cwd,
+                log,
+                gate,
+                host: Host {
+                    identity,
+                    sessions,
+                    prepared: AtomicUsize::new(0),
+                },
+                owner,
+                claim,
+                lifecycle,
+                address,
+                key: SessionKey::from_acp("codex", "h1", true),
+                observer,
+            }
+        }
+
+        fn runtime(&self) -> &AgentRuntime {
+            self.host.sessions.runtime()
+        }
+
+        async fn open(&self, intent: OpenIntent) {
+            assert_eq!(
+                self.host
+                    .sessions
+                    .open_session(
+                        "codex",
+                        &self.key,
+                        &self.cwd,
+                        ExternalLiveness::Unknown,
+                        false,
+                        intent,
+                        &[],
+                        None
+                    )
+                    .await
+                    .unwrap(),
+                opened(&self.key)
+            );
+        }
+
+        fn work(&self, session: Option<SessionKey>, cwd: &Path) -> WorkLease {
+            self.lifecycle
+                .admit_in_project(
+                    Work::AgentTurn {
+                        agent: "codex".into(),
+                        session,
+                        cwd: cwd.to_owned(),
+                    },
+                    Some(self.address.clone()),
+                )
+                .unwrap()
+        }
+
+        async fn prompt(
+            &self,
+            work: WorkLease,
+            claim: ProjectLease,
+            custody: Option<&dyn PromptAdmission>,
+        ) -> Result<AcceptedCanonicalTurn, RuntimeError> {
+            prompt_canonical_managed(
+                &self.host,
+                &self.lifecycle,
+                &self.owner,
+                work,
+                claim,
+                &[PromptPart::text("Continue")],
+                Some(TurnMark::AgentCommits),
+                custody,
+            )
+            .await
+        }
+
+        fn validate(&self, witness: &AcceptedCanonicalTurn) -> Result<(), RuntimeError> {
+            witness.validate(
+                &self.host.identity,
+                &self.lifecycle,
+                &self.owner,
+                &self.claim,
+                self.runtime(),
+            )
+        }
+
+        fn prompt_count(&self) -> usize {
+            calls(&self.log)
+                .iter()
+                .filter(|call| *call == "session/prompt")
+                .count()
+        }
+
+        fn reply(&self, n: usize) {
+            std::fs::write(format!("{}.{n}", self.gate.display()), b"reply").unwrap();
+        }
+
+        async fn until(&self, condition: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        async fn terminal(&self, witness: &AcceptedCanonicalTurn, n: usize) {
+            self.reply(n);
+            self.until(|| {
+                self.runtime().watch(&self.key).is_ok_and(|sub| {
+                    sub.snapshot.turn.phase == TurnPhase::None
+                        && sub.snapshot.turn.turn_id.as_deref() == Some(witness.turn_id())
+                }) && self.observer.ended.lock().unwrap().len() == n
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_managed_native_claimed_continuation_revokes_exact_turn_even_with_git_hold() {
+        let fixture = Fixture::new();
+        let custody = Custody {
+            host: &fixture.host,
+            accepted: Mutex::default(),
+        };
+        fixture.open(OpenIntent::Confirmed).await;
+        assert_eq!(fixture.prompt_count(), 0);
+        let first = fixture
+            .prompt(
+                fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                Some(&custody),
+            )
+            .await
+            .unwrap();
+        fixture.until(|| fixture.prompt_count() == 1).await;
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        assert_eq!(fixture.lifecycle.status().work[0].id, first.work_id());
+        assert_eq!(first.work().space_id(), Some("child"));
+        assert_eq!(
+            custody.accepted.lock().unwrap().as_slice(),
+            &[(fixture.key.clone(), first.turn_id().to_owned())]
+        );
+        let started = fixture.observer.started.lock().unwrap().clone();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].turn_id, first.turn_id());
+        assert_eq!(started[0].mark, Some(TurnMark::AgentCommits));
+        assert!(fixture.validate(&first).is_ok());
+        let foreign_runtime = AgentRuntime::default();
+        assert!(
+            first
+                .validate(
+                    &fixture.host.identity,
+                    &fixture.lifecycle,
+                    &fixture.owner,
+                    &fixture.claim,
+                    &foreign_runtime
+                )
+                .is_err()
+        );
+        // Exact physical source changes while the provider still runs.
+        write_config(
+            &fixture.root,
+            r#"{"name":"Root","spaces":[{"id":"child","path":"Other"}]}"#,
+        );
+        assert!(fixture.validate(&first).is_err());
+        fixture.terminal(&first, 1).await;
+        // Existing Git observer retains the same original Work. Terminal
+        // projection revokes immediately, not only after that hold drops.
+        assert!(fixture.observer.ended.lock().unwrap()[0].1.is_some());
+        assert_eq!(fixture.lifecycle.status().work.len(), 1);
+        write_config(&fixture.root, PROJECT);
+        assert!(fixture.validate(&first).is_err());
+        fixture.observer.ended.lock().unwrap()[0].1.take();
+        assert!(fixture.lifecycle.status().work.is_empty());
+
+        let second = fixture
+            .prompt(
+                fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        fixture.until(|| fixture.prompt_count() == 2).await;
+        assert_ne!(first.turn_id(), second.turn_id());
+        assert_ne!(first.work_id(), second.work_id());
+        assert!(fixture.validate(&second).is_ok());
+        assert!(fixture.validate(&first).is_err());
+        // Actual Lifecycle Stop/Update invalidates current producer before
+        // projection termination, without adding or ending work by itself.
+        let confirmation = fixture.lifecycle.status().confirmation;
+        assert!(fixture.lifecycle.stop_for_update(Some(&confirmation)));
+        assert!(fixture.validate(&second).is_err());
+        fixture.terminal(&second, 2).await;
+        fixture.observer.ended.lock().unwrap()[1].1.take();
+        assert!(fixture.lifecycle.status().work.is_empty());
+        fixture.runtime().shutdown().await;
+        assert_eq!(fixture.prompt_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn canonical_managed_native_refuses_readonly_provisional_wrong_and_retired_sources() {
+        let fixture = Fixture::new();
+        let refused = |result: Result<AcceptedCanonicalTurn, RuntimeError>| {
+            assert!(result.is_err());
+        };
+        fixture.open(OpenIntent::Read).await;
+        refused(
+            fixture
+                .prompt(
+                    fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(fixture.prompt_count(), 0);
+        fixture.open(OpenIntent::Confirmed).await;
+        refused(
+            fixture
+                .prompt(
+                    fixture.work(None, &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                )
+                .await,
+        );
+        refused(
+            fixture
+                .prompt(
+                    fixture.work(
+                        Some(SessionKey::from_acp("codex", "not-open", true)),
+                        &fixture.cwd,
+                    ),
+                    fixture.claim.clone(),
+                    None,
+                )
+                .await,
+        );
+        refused(
+            fixture
+                .prompt(
+                    fixture.work(Some(fixture.key.clone()), &fixture.root.join("Other")),
+                    fixture.claim.clone(),
+                    None,
+                )
+                .await,
+        );
+        let foreign_claim = fixture
+            .owner
+            .claim_project(&fixture.root.join("Other"))
+            .unwrap();
+        refused(
+            fixture
+                .prompt(
+                    fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                    foreign_claim,
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(fixture.prompt_count(), 0);
+        assert_eq!(fixture.host.prepared.load(Ordering::SeqCst), 0);
+        assert!(fixture.lifecycle.status().work.is_empty());
+        fixture
+            .runtime()
+            .release_session(&fixture.key)
+            .await
+            .unwrap();
+        refused(
+            fixture
+                .prompt(
+                    fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                    fixture.claim.clone(),
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(fixture.prompt_count(), 0);
+        assert!(fixture.lifecycle.status().work.is_empty());
+        fixture.runtime().shutdown().await;
+    }
+    #[tokio::test]
+    async fn canonical_managed_native_stop_during_custody_cannot_start_a_provider_task() {
+        struct StopDuringCustody<'a>(&'a Lifecycle);
+        impl PromptAdmission for StopDuringCustody<'_> {
+            fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+                let confirmation = self.0.status().confirmation;
+                assert!(self.0.stop_for_update(Some(&confirmation)));
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new();
+        fixture.open(OpenIntent::Confirmed).await;
+        let result = fixture
+            .prompt(
+                fixture.work(Some(fixture.key.clone()), &fixture.cwd),
+                fixture.claim.clone(),
+                Some(&StopDuringCustody(&fixture.lifecycle)),
+            )
+            .await;
+        assert!(matches!(result, Err(RuntimeError::AddressDenied)));
+        assert!(fixture.lifecycle.status().stopping);
+        assert!(fixture.lifecycle.status().work.is_empty());
+        assert!(fixture.observer.started.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture
+                .runtime()
+                .watch(&fixture.key)
+                .unwrap()
+                .snapshot
+                .turn
+                .phase,
+            TurnPhase::None
+        );
+        fixture.runtime().shutdown().await;
+        assert_eq!(fixture.prompt_count(), 0);
+    }
+}

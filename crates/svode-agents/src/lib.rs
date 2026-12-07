@@ -31,6 +31,6 @@ pub use runtime::{
     AcpLaunch, AgentCapabilities, AgentCheck, AgentInfo, AgentRuntime, ConnectionId,
     ConnectionLease, ConnectionStatus, ExistingSessionDirectory, LaunchEnvironment, LaunchRefused,
     LaunchValues, Retention, RuntimeConfig, ScopedPrompt, ScopedTerminalOrigin,
-    ScopedTerminalReceipt, SessionFileProof, SessionSubscription, SessionWriterWitness,
-    SettingValue,
+    ScopedTerminalReceipt, SessionFileProof, SessionSubscription, SessionTurnWitness,
+    SessionWriterWitness, SettingValue,
 };

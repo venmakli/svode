@@ -242,6 +242,11 @@ impl Projection {
         self.snapshot.turn.phase != TurnPhase::None
     }
 
+    /// Match the actual live turn, not a replay or the last terminal ID.
+    pub(crate) fn is_active_turn(&self, turn: &str) -> bool {
+        self.turn_active() && self.snapshot.turn.turn_id.as_deref() == Some(turn)
+    }
+
     /// Starts a turn with the user's prompt, its text and its segments;
     /// `None` while a turn is active.
     pub(crate) fn begin_turn(

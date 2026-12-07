@@ -7503,3 +7503,200 @@ async fn scoped_prompt_cancel_and_connection_loss_do_not_confuse_outcome_or_fenc
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn canonical_managed_turn_is_only_the_fresh_prompt_and_never_replays() {
+    use std::sync::Mutex;
+
+    struct Custody(Mutex<Option<(SessionKey, String)>>);
+    impl crate::prompt::PromptAdmission for Custody {
+        fn claim(&self, key: &SessionKey, turn: &str) -> Result<(), AgentRuntimeError> {
+            *self.0.lock().unwrap() = Some((key.clone(), turn.to_owned()));
+            Ok(())
+        }
+    }
+
+    let runtime = AgentRuntime::default();
+    let (id, key, mut agent) = session(&runtime).await;
+    // A freshly created draft, even with its writer, is not a continuation.
+    assert!(runtime.observe_canonical_session_writer(&key).is_none());
+    confirm_session_writer(&runtime, id, &key, &mut agent).await;
+    let writer = runtime.observe_canonical_session_writer(&key).unwrap();
+    let foreign = AgentRuntime::default();
+    let (foreign_id, foreign_key, mut foreign_agent) = session(&foreign).await;
+    assert_eq!(foreign_key, key);
+    confirm_session_writer(&foreign, foreign_id, &foreign_key, &mut foreign_agent).await;
+    assert!(
+        foreign
+            .prompt_canonical_observed(
+                &writer,
+                &[PromptPart::text("foreign")],
+                None,
+                None,
+                None,
+                || true,
+                |_| panic!("foreign producer accepted"),
+            )
+            .is_err()
+    );
+
+    foreign_agent.silent().await;
+    let custody = Custody(Mutex::new(None));
+    let mut accepted = None;
+    let mut updates = runtime.watch(&key).unwrap();
+    let turn = runtime
+        .prompt_canonical_observed(
+            &writer,
+            &[PromptPart::text("managed")],
+            None,
+            None,
+            Some(&custody),
+            || true,
+            |witness| {
+                // The ordinary custody claim precedes the producer callback.
+                assert_eq!(
+                    custody.0.lock().unwrap().as_ref().unwrap(),
+                    &(key.clone(), witness.turn_id().to_owned())
+                );
+                accepted = Some(witness);
+            },
+        )
+        .unwrap();
+    let first = accepted.unwrap();
+    assert_eq!(first.turn_id(), &turn);
+    assert_eq!(first.session(), &key);
+    assert!(runtime.is_current_session_turn(&first));
+    assert!(!foreign.is_current_session_turn(&first));
+    let prompt = agent.expect("session/prompt").await;
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "managed");
+    assert_eq!(
+        runtime.prompt_canonical_observed(
+            &writer,
+            &[PromptPart::text("duplicate")],
+            None,
+            None,
+            None,
+            || true,
+            |_| panic!("second active turn accepted"),
+        ),
+        Err(AgentRuntimeError::TurnActive)
+    );
+    agent.silent().await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    follow(&mut updates, |snapshot| {
+        idle(snapshot) && snapshot.turn.turn_id.as_deref() == Some(turn.as_str())
+    })
+    .await;
+    assert!(!runtime.is_current_session_turn(&first));
+    assert!(runtime.is_current_session_writer(&writer, id, &key));
+
+    // A later ordinary/neutral prompt has no way to revive the managed
+    // observation, even with the same still-current session and writer.
+    let later = runtime
+        .prompt(&key, &[PromptPart::text("ordinary")])
+        .unwrap();
+    let request = agent.expect("session/prompt").await;
+    assert!(!runtime.is_current_session_turn(&first));
+    agent
+        .reply(&request, json!({"stopReason":"end_turn"}))
+        .await;
+    follow(&mut updates, |snapshot| {
+        idle(snapshot) && snapshot.turn.turn_id.as_deref() == Some(later.as_str())
+    })
+    .await;
+
+    let mut accepted = None;
+    runtime
+        .prompt_canonical_observed(
+            &writer,
+            &[PromptPart::text("interrupt")],
+            None,
+            None,
+            None,
+            || true,
+            |witness| accepted = Some(witness),
+        )
+        .unwrap();
+    let interrupted = accepted.unwrap();
+    let _ = agent.expect("session/prompt").await;
+    assert!(runtime.is_current_session_turn(&interrupted));
+    assert!(!runtime.is_current_session_turn(&first));
+    drop(agent);
+    follow(&mut updates, |snapshot| {
+        snapshot.writer == WriterState::None
+    })
+    .await;
+    assert!(!runtime.is_current_session_turn(&interrupted));
+    assert!(runtime.observe_canonical_session_writer(&key).is_none());
+
+    // The identical session key reattached on a new connection cannot
+    // acquire a fresh turn from the retired writer evidence.
+    let (new_id, mut new_agent) = attached_with(&runtime, &reading(None));
+    let (opened, ()) = tokio::join!(
+        runtime.open_session(
+            new_id,
+            &key,
+            Path::new("/project"),
+            ExternalLiveness::Free,
+            UnknownLiveness::NotConfirmed,
+            &[]
+        ),
+        async {
+            new_agent.initialize(json!({"loadSession":true})).await;
+            let load = new_agent.expect("session/load").await;
+            new_agent.reply(&load, json!({})).await;
+        },
+    );
+    opened.unwrap();
+    assert!(runtime.observe_canonical_session_writer(&key).is_some());
+    assert_eq!(
+        runtime.prompt_canonical_observed(
+            &writer,
+            &[PromptPart::text("stale")],
+            None,
+            None,
+            None,
+            || true,
+            |_| panic!("retired writer accepted"),
+        ),
+        Err(AgentRuntimeError::WriterRequired)
+    );
+    assert!(!runtime.is_current_session_turn(&first));
+    assert!(!runtime.is_current_session_turn(&interrupted));
+    new_agent.silent().await;
+    runtime.shutdown().await;
+    foreign.shutdown().await;
+}
+
+#[tokio::test]
+async fn canonical_managed_turn_refused_custody_has_no_callback_or_provider_prompt() {
+    struct Refuse;
+    impl crate::prompt::PromptAdmission for Refuse {
+        fn claim(&self, _: &SessionKey, _: &str) -> Result<(), AgentRuntimeError> {
+            Err(AgentRuntimeError::SessionOrigin {
+                message: "refused".into(),
+            })
+        }
+    }
+    let runtime = AgentRuntime::default();
+    let (id, key, mut agent) = session(&runtime).await;
+    confirm_session_writer(&runtime, id, &key, &mut agent).await;
+    let writer = runtime.observe_canonical_session_writer(&key).unwrap();
+    let before = runtime.watch(&key).unwrap().snapshot.turn.turn_id;
+    assert!(matches!(
+        runtime.prompt_canonical_observed(
+            &writer,
+            &[PromptPart::text("refused")],
+            None,
+            None,
+            Some(&Refuse),
+            || true,
+            |_| panic!("custody-refused producer accepted"),
+        ),
+        Err(AgentRuntimeError::SessionOrigin { .. })
+    ));
+    let after = runtime.watch(&key).unwrap().snapshot.turn;
+    assert_eq!(after.turn_id, before);
+    assert_eq!(after.phase, TurnPhase::None);
+    agent.silent().await;
+}

@@ -385,6 +385,40 @@ pub struct SessionWriterWitness {
     session: Weak<Session>,
     connection: Weak<Connection>,
     claim: WriterClaimWitness,
+    cwd: PathBuf,
+}
+
+impl SessionWriterWitness {
+    pub fn session(&self) -> &SessionKey {
+        &self.key
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.cwd
+    }
+}
+
+/// A weak observation produced only by the actual canonical prompt owner
+/// at fresh turn admission. The projection, not a catalogue row or the
+/// session's last turn ID, determines whether it remains current. It does
+/// not hold the runtime, writer, connection or a separate turn task.
+pub struct SessionTurnWitness {
+    writer: SessionWriterWitness,
+    turn_id: String,
+}
+
+impl SessionTurnWitness {
+    pub fn session(&self) -> &SessionKey {
+        self.writer.session()
+    }
+
+    pub fn workdir(&self) -> &Path {
+        self.writer.workdir()
+    }
+
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
 }
 
 /// An accepted scoped prompt, not another owner of its task. The task
@@ -469,6 +503,12 @@ impl ScopedTerminalReceipt {
 struct ScopedPromptRequest<'a> {
     lease: &'a ConnectionLease,
     terminal: oneshot::Sender<ScopedTerminalReceipt>,
+}
+
+struct CanonicalPromptRequest<'a> {
+    writer: &'a SessionWriterWitness,
+    current: Box<dyn Fn() -> bool + 'a>,
+    accepted: Box<dyn FnOnce(SessionTurnWitness) + 'a>,
 }
 
 struct ScopedPromptBinding {
@@ -966,6 +1006,76 @@ impl AgentRuntime {
         })
     }
 
+    /// Find the current ordinary canonical ACP writer through the actual
+    /// session route, not a connection ID supplied by a caller. A prepared
+    /// execution-scope connection has its own Routine producer.
+    pub fn observe_canonical_session_writer(
+        &self,
+        key: &SessionKey,
+    ) -> Option<SessionWriterWitness> {
+        let observed = self.session(key).ok()?;
+        let id = *self
+            .inner
+            .connections
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(_, connection)| Arc::ptr_eq(connection, &observed.connection))?
+            .0;
+        self.with_session_writer(id, key, |session, connection, claim| {
+            if !Arc::ptr_eq(&observed, session) || connection.execution_scope.is_some() {
+                return None;
+            }
+            let witness = self.session_writer_witness(id, key, session, connection, claim)?;
+            connection.rpc.while_open(|| witness)
+        })
+    }
+
+    /// Re-read the exact live turn and writer generation together. A
+    /// historical turn ID, including the last terminal projection or a
+    /// replay, can never become current merely because the session resumes.
+    pub fn is_current_session_turn(&self, witness: &SessionTurnWitness) -> bool {
+        let writer = &witness.writer;
+        if !writer.runtime.ptr_eq(&Arc::downgrade(&self.inner)) {
+            return false;
+        }
+        let Some(observed) = writer.session.upgrade() else {
+            return false;
+        };
+        let Ok(projection) = observed.projection.lock() else {
+            return false;
+        };
+        if !projection.is_active_turn(&witness.turn_id) {
+            return false;
+        }
+        self.with_current_canonical_writer(writer, &observed, || true)
+            .unwrap_or(false)
+    }
+
+    /// Inspect the same exact canonical route under the existing writer
+    /// and peer locks. If a projection is needed, its lock comes first.
+    /// Only short in-process observations run in this callback.
+    fn with_current_canonical_writer<T>(
+        &self,
+        writer: &SessionWriterWitness,
+        observed: &Arc<Session>,
+        inspect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.with_session_writer(
+            writer.connection_id,
+            &writer.key,
+            |session, connection, claim| {
+                if !Arc::ptr_eq(observed, session)
+                    || connection.execution_scope.is_some()
+                    || !self.matches_session_writer(writer, session, connection, claim)
+                {
+                    return None;
+                }
+                connection.rpc.while_open(inspect)
+            },
+        )
+    }
+
     /// Rechecks the exact binding in this runtime, including the actual
     /// objects and writer generation. This is a point-in-time observation,
     /// not an admission fence or authorization for a later operation.
@@ -1010,6 +1120,7 @@ impl AgentRuntime {
             session: Arc::downgrade(session),
             connection: Arc::downgrade(connection),
             claim,
+            cwd: session.cwd.clone(),
         })
     }
 
@@ -2282,11 +2393,46 @@ impl AgentRuntime {
             svode_core::git::version_context::VersionWork::current(),
             None,
             Some(ScopedPromptRequest { lease, terminal }),
+            None,
         )?;
         Ok(ScopedPrompt {
             turn_id,
             terminal: receiver,
         })
+    }
+
+    /// Prepared canonical continuation of an already observed actual
+    /// writer. The host binds the fresh turn to its accepted Work in the
+    /// synchronous callback at prompt admission, before the one ordinary
+    /// provider task can start. The current-work predicate is a short
+    /// in-process observation only, without filesystem work. Neither
+    /// callback may re-enter the runtime or wait for asynchronous work.
+    /// No new task/hold/credential is issued.
+    pub fn prompt_canonical_observed(
+        &self,
+        writer: &SessionWriterWitness,
+        parts: &[PromptPart],
+        mark: Option<TurnMark>,
+        hold: Option<TurnHold>,
+        admission: Option<&dyn prompt::PromptAdmission>,
+        current: impl Fn() -> bool,
+        accepted: impl FnOnce(SessionTurnWitness),
+    ) -> Result<String, AgentRuntimeError> {
+        self.prompt_inner(
+            &writer.key,
+            parts,
+            mark,
+            None,
+            hold,
+            svode_core::git::version_context::VersionWork::current(),
+            admission,
+            None,
+            Some(CanonicalPromptRequest {
+                writer,
+                current: Box::new(current),
+                accepted: Box::new(accepted),
+            }),
+        )
     }
 
     pub(crate) fn prompt_admitted(
@@ -2308,6 +2454,7 @@ impl AgentRuntime {
             version_work,
             admission,
             None,
+            None,
         )
     }
 
@@ -2321,6 +2468,7 @@ impl AgentRuntime {
         version_work: Option<svode_core::git::version_context::VersionWork>,
         admission: Option<&dyn prompt::PromptAdmission>,
         scoped: Option<ScopedPromptRequest<'_>>,
+        canonical: Option<CanonicalPromptRequest<'_>>,
     ) -> Result<String, AgentRuntimeError> {
         let session = self.session(key)?;
         session.connection.require_open()?;
@@ -2380,6 +2528,37 @@ impl AgentRuntime {
                     )
                     .ok_or(AgentRuntimeError::WriterRequired)?,
                 )
+            } else if let Some(canonical) = canonical {
+                let writer = canonical.writer;
+                let check_work = || {
+                    if (canonical.current)() {
+                        Ok(())
+                    } else {
+                        Err(AgentRuntimeError::SessionOrigin {
+                            message: "The accepted host Work is no longer current".into(),
+                        })
+                    }
+                };
+                // Custody keeps its existing synchronous projection-only
+                // lock boundary. No filesystem effect runs under the
+                // additional route/writer/RPC locks. If the exact Work or
+                // writer retired during custody, refuse without dispatch.
+                if let Some(admission) = admission {
+                    self.with_current_canonical_writer(writer, &session, &check_work)
+                        .ok_or(AgentRuntimeError::WriterRequired)??;
+                    admission.claim(key, &turn_id)?;
+                }
+                self.with_current_canonical_writer(writer, &session, || {
+                    check_work()?;
+                    projection.begin_turn(&turn_id, &text, segments);
+                    (canonical.accepted)(SessionTurnWitness {
+                        writer: writer.clone(),
+                        turn_id: turn_id.clone(),
+                    });
+                    Ok::<_, AgentRuntimeError>(())
+                })
+                .ok_or(AgentRuntimeError::WriterRequired)??;
+                None
             } else {
                 if let Some(origin) = origin {
                     record_origin(key, origin)?;

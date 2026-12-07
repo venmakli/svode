@@ -1,6 +1,7 @@
 //! Shared connections, activity and catalogue calls. The placement supplies
 //! its own client's holds and any observations from managed terminals.
 
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,12 +15,14 @@ use svode_agents::identity::SessionKey;
 use svode_agents::interaction::{AnswerOutcome, InteractionAnswer};
 use svode_agents::prompt::{PromptAdmission, PromptPart};
 use svode_agents::turns::{TurnHold, TurnMark};
-use svode_agents::{AgentCheck, SettingValue};
+use svode_agents::{AgentCheck, AgentRuntime, SessionTurnWitness, SettingValue};
 use svode_core::agent_adapters::AgentId;
 
 use crate::RuntimeError;
 use crate::error::AppError;
-use crate::identity::RuntimeHost;
+use crate::identity::{AcceptedHostWorkWitness, RuntimeHost};
+use crate::lifecycle::{Lifecycle, Work, WorkLease};
+use crate::local::{LocalOwner, ProjectLease};
 use crate::stream::Stream;
 
 use super::catalog::{AgentSession, AgentSessionsHotStatusResult, AgentSessionsListResult};
@@ -99,6 +102,154 @@ pub(crate) async fn prompt_resolved(
     Ok(state
         .runtime()
         .prompt_holding_admitted(session, prompt, mark, claim, admission)?)
+}
+
+/// Weak in-process provenance of one actual accepted canonical ACP turn.
+/// The sole task retains the original Work and physical project claim in
+/// the ordinary TurnHold instead. This is not a caller/transport credential
+/// or permission to act on an addressed Space.
+pub struct AcceptedCanonicalTurn {
+    work: AcceptedHostWorkWitness,
+    turn: SessionTurnWitness,
+}
+
+impl AcceptedCanonicalTurn {
+    pub fn session(&self) -> &SessionKey {
+        self.turn.session()
+    }
+
+    pub fn turn_id(&self) -> &str {
+        self.turn.turn_id()
+    }
+
+    pub fn work_id(&self) -> u64 {
+        self.work.work_id()
+    }
+
+    pub fn work(&self) -> &AcceptedHostWorkWitness {
+        &self.work
+    }
+
+    /// Re-observe the accepted physical work and actual writer/turn each
+    /// time. The physical checks are done outside AgentRuntime's locks.
+    /// Neither the previous turn ID nor the currently open session alone
+    /// can revive this observation after the original work or turn ended.
+    pub fn validate(
+        &self,
+        host: &RuntimeHost,
+        lifecycle: &Lifecycle,
+        owner: &LocalOwner,
+        claim: &ProjectLease,
+        runtime: &AgentRuntime,
+    ) -> Result<(), RuntimeError> {
+        host.validate_accepted_agent_work(lifecycle, owner, claim, &self.work)?;
+        if !matches_canonical_work(&self.work, self.turn.session(), self.turn.workdir())
+            || !runtime.is_current_session_turn(&self.turn)
+        {
+            return Err(RuntimeError::AddressDenied);
+        }
+        Ok(())
+    }
+}
+
+fn matches_canonical_work(
+    witness: &AcceptedHostWorkWitness,
+    session: &SessionKey,
+    cwd: &Path,
+) -> bool {
+    let Work::AgentTurn {
+        agent,
+        session: Some(accepted),
+        ..
+    } = witness.work()
+    else {
+        return false;
+    };
+    if agent != &session.agent || accepted != session {
+        return false;
+    }
+    // Work/source evidence includes the physical directory generation.
+    // Accept an equivalent actual path spelling, never another directory.
+    witness.matches_workdir(cwd)
+}
+
+/// Prepared canonical continuation: the accepting host supplies the actual
+/// already-admitted, non-clone WorkLease and original ProjectLease it would
+/// retain for this turn. Transfer them to the existing single task/observer
+/// hold, never admit another Work or reconstruct one from a catalogue.
+/// Deliberately not used by the existing transport or ordinary callers.
+pub async fn prompt_canonical_managed(
+    host: &impl AgentHost,
+    lifecycle: &Lifecycle,
+    owner: &LocalOwner,
+    work: WorkLease,
+    claim: ProjectLease,
+    prompt: &[PromptPart],
+    mark: Option<TurnMark>,
+    admission: Option<&dyn PromptAdmission>,
+) -> Result<AcceptedCanonicalTurn, RuntimeError> {
+    let identity = host.identity_host();
+    let runtime = host.sessions().runtime();
+    let observed = identity.observe_accepted_agent_work(lifecycle, owner, &work, &claim)?;
+    let Work::AgentTurn {
+        session: Some(key), ..
+    } = observed.work()
+    else {
+        return Err(RuntimeError::AddressDenied);
+    };
+    let writer = runtime
+        .observe_canonical_session_writer(key)
+        .ok_or(RuntimeError::AddressDenied)?;
+    if !matches_canonical_work(&observed, writer.session(), writer.workdir()) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    host.prepare_turn(writer.workdir(), mark).await?;
+    // Git preparation can await; the accepting host and actual source
+    // must still agree before entering the prompt owner. The owner in turn
+    // confirms the same writer generation, not a later route for this key.
+    identity.validate_accepted_agent_work(lifecycle, owner, &claim, &observed)?;
+    if !matches_canonical_work(&observed, writer.session(), writer.workdir()) {
+        return Err(RuntimeError::AddressDenied);
+    }
+    let hold = Arc::new((claim, work));
+    let observed = RefCell::new(Some(observed));
+    let retired = Cell::new(false);
+    let mut accepted = None;
+    runtime
+        .prompt_canonical_observed(
+            &writer,
+            prompt,
+            mark,
+            Some(hold.clone()),
+            admission,
+            || {
+                // Source was checked before entering the prompt owner.
+                // Recheck the exact in-process generations at actual
+                // admission, including after prompt/custody preparation.
+                let current = observed
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|work| work.is_current_work(lifecycle, &hold.0));
+                retired.set(!current);
+                current
+            },
+            |turn| {
+                // This callback runs inside actual prompt admission before
+                // spawning the task. Only the two weak observations escape.
+                accepted = observed
+                    .borrow_mut()
+                    .take()
+                    .map(|work| AcceptedCanonicalTurn { work, turn });
+            },
+        )
+        .map_err(|error| {
+            if retired.get() {
+                RuntimeError::AddressDenied
+            } else {
+                AppError::from(error).into()
+            }
+        })?;
+    accepted.ok_or(RuntimeError::OperationOutcomeUnknown)
 }
 
 #[allow(clippy::too_many_arguments)]
