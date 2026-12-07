@@ -780,7 +780,7 @@ pub(crate) fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
 }
 
 #[cfg(target_os = "linux")]
-fn no_link_acl(path: &Path) -> Result<(), InstallError> {
+pub(crate) fn no_link_acl(path: &Path) -> Result<(), InstallError> {
     let path_name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| changed())?;
     for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
         // SAFETY: the fixed attribute and path strings are valid;
@@ -826,7 +826,7 @@ pub(crate) fn no_acl(path: &Path, file: &File) -> Result<(), InstallError> {
 }
 
 #[cfg(target_os = "macos")]
-fn no_link_acl(path: &Path) -> Result<(), InstallError> {
+pub(crate) fn no_link_acl(path: &Path) -> Result<(), InstallError> {
     let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| changed())?;
     // SAFETY: valid C-string, native query does not follow the symlink.
     let acl = unsafe { macos_acl::acl_get_link_np(name.as_ptr(), macos_acl::ACL_TYPE_EXTENDED) };
@@ -855,7 +855,7 @@ pub(crate) fn no_acl(path: &Path, _: &File) -> Result<(), InstallError> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn no_link_acl(path: &Path) -> Result<(), InstallError> {
+pub(crate) fn no_link_acl(path: &Path) -> Result<(), InstallError> {
     Err(ambiguous_acl(path))
 }
 

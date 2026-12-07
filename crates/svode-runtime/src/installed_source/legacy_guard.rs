@@ -1,15 +1,20 @@
-//! The prepared first-only acquisition owner. No startup authority, live
-//! fetch outside the legacy Layout transaction, retirement or publication.
+//! Prepared first-only acquisition and offline stored-receipt progression.
+//! No startup authority, live fetch outside the first Layout transaction,
+//! reboot or publication.
 
 use super::*;
 use crate::release_catalog::acquire_current_desktop_release_catalog;
 use svode_core::{
     process::native_sources::observe_known_live_sources,
-    runtime::identity::native_observation::{NativeHostAccountDigests, read_native_host_account},
+    runtime::identity::native_observation::{
+        NativeBootPlatform, NativeHostAccountDigests, read_native_boot_session,
+        read_native_host_account,
+    },
 };
 use svode_install::{
-    DesktopRuntime, InstallError, Layout, LegacyCatalogOrigin, LegacyReceiptPreparation,
-    LegacyReceiptProvider, LegacyReceiptScope, LegacyTransitionBinding,
+    DesktopRuntime, InstallError, Layout, LegacyBootBoundary, LegacyBootGeneration,
+    LegacyBootPlatform, LegacyCatalogOrigin, LegacyReceiptPreparation, LegacyReceiptProvider,
+    LegacyReceiptScope, LegacyTransitionBinding,
 };
 
 /// Prepare the installed first legacy transition (or observe the exact
@@ -32,6 +37,39 @@ type AcquisitionResult = Result<OfficialDesktopReleaseCatalogReceipt, InstallErr
 async fn prepare_native_legacy_receipt_with(
     acquire: impl FnOnce(&tokio::runtime::Handle) -> AcquisitionResult + Send + 'static,
 ) -> Result<LegacyReceiptPreparation, InstallError> {
+    run_native_legacy(Some(acquire), |layout, desktop, provider| {
+        layout.prepare_legacy_receipt(desktop, provider)
+    })
+    .await
+}
+
+/// Progress the exact already stored native intent to its boot boundary.
+/// No caller input or network-capable acquisition provider exists on this
+/// path, and neither boot result permits runtime admission or reboot.
+pub async fn advance_native_legacy_receipt() -> Result<LegacyBootBoundary, InstallError> {
+    run_native_legacy(
+        None::<fn(&tokio::runtime::Handle) -> AcquisitionResult>,
+        |layout, desktop, provider| {
+            layout.advance_legacy_receipt(desktop, provider, observe_boot_generation)
+        },
+    )
+    .await
+}
+
+async fn run_native_legacy<R, F>(
+    acquisition: Option<F>,
+    run: impl for<'a> FnOnce(
+        &Layout,
+        &DesktopRuntime<'a>,
+        &mut NativeProvider<'a, F>,
+    ) -> Result<R, InstallError>
+    + Send
+    + 'static,
+) -> Result<R, InstallError>
+where
+    R: Send + 'static,
+    F: FnOnce(&tokio::runtime::Handle) -> AcquisitionResult + Send + 'static,
+{
     let executor = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let installation = NativeInstallation::current().map_err(source_error)?;
@@ -52,12 +90,30 @@ async fn prepare_native_legacy_receipt_with(
             home,
             account,
             desktop: desktop.clone(),
-            acquisition: Some(acquire),
+            acquisition,
         };
-        layout.prepare_legacy_receipt(&desktop, &mut provider)
+        run(&layout, &desktop, &mut provider)
     })
     .await
     .map_err(|_| unverified_source())?
+}
+
+fn observe_boot_generation() -> Result<LegacyBootGeneration, InstallError> {
+    let observed = read_native_boot_session()
+        .map_err(|_| {
+            InstallError::new(
+                "INSTALL_LEGACY_BOOT_OBSERVATION_CHANGED",
+                "Native kernel boot session is unavailable",
+            )
+        })?
+        .digest();
+    Ok(LegacyBootGeneration {
+        platform: match observed.platform {
+            NativeBootPlatform::Macos => LegacyBootPlatform::Macos,
+            NativeBootPlatform::Linux => LegacyBootPlatform::Linux,
+        },
+        generation_sha256: observed.generation_sha256,
+    })
 }
 
 struct NativeProvider<'a, F> {
@@ -177,6 +233,32 @@ fn unverified_source() -> InstallError {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn legacy_guard_offline_advance_refuses_development_source() {
+        assert_eq!(
+            advance_native_legacy_receipt().await.unwrap_err().code,
+            "INSTALL_LEGACY_SOURCE_UNVERIFIED"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires native access to the read-only host kernel boot identity"]
+    fn legacy_guard_maps_native_kernel_generation_without_record() {
+        let first = observe_boot_generation().unwrap();
+        let second = observe_boot_generation().unwrap();
+        assert_eq!(first, second);
+        let actual = read_native_boot_session().unwrap().digest();
+        assert_eq!(first.generation_sha256, actual.generation_sha256);
+        assert_eq!(
+            first.platform,
+            if cfg!(target_os = "macos") {
+                LegacyBootPlatform::Macos
+            } else {
+                LegacyBootPlatform::Linux
+            }
+        );
+    }
 
     // Actual loaded native test binary does not occupy a supported direct
     // installed package path. The private fake network provider must never

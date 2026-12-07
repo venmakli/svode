@@ -695,8 +695,30 @@ impl Layout {
         let Some(PendingJournal::Legacy(pending)) = self.read_pending_journal_at(&idle)? else {
             return Err(update_changed());
         };
-        let mut transition = pending.legacy_transition;
+        let transition = pending.legacy_transition;
         transition.require_exact(binding, &identity, expected_retired)?;
+        self.prepare_legacy_candidate_locked(
+            &transaction,
+            &idle,
+            transition,
+            desktop,
+            |_, _| Ok(()),
+        )
+        .map(|(runtime, _)| runtime)
+    }
+
+    // The guarded path additionally checks the durable journal and actual
+    // source around each stage, including the exact local proposed topology
+    // before recording it. The old explicit preparation API has no proof.
+    fn prepare_legacy_candidate_locked(
+        &self,
+        transaction: &File,
+        idle: &File,
+        transition: LegacyTransition,
+        desktop: &DesktopRuntime<'_>,
+        mut verify: impl FnMut(&LegacyTransition, &LegacyTransition) -> Result<(), InstallError>,
+    ) -> Result<(Runtime, LegacyTransition), InstallError> {
+        let identity = &transition.layout;
         if transition.progress != LegacyTransitionProgress::Retiring
             || transition.stable_retirement.is_some()
         {
@@ -717,7 +739,8 @@ impl Layout {
             return Err(update_changed());
         }
 
-        let expected = &binding.candidate_content_sha256;
+        verify(&transition, &transition)?;
+        let expected = &transition.binding.candidate_content_sha256;
         layout::check_source(desktop.binaries, desktop.payload)?;
         if desktop.immutable_image_sha256()? != *expected {
             return Err(legacy_candidate_changed());
@@ -729,10 +752,10 @@ impl Layout {
             ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
         };
 
-        if self.legacy_layout_identity(&transaction, &idle)? != identity {
+        if self.legacy_layout_identity(transaction, idle)? != *identity {
             return Err(legacy_layout_changed());
         }
-        let runtimes = self.legacy_runtime_parent(&idle, transition.candidate.is_none())?;
+        let runtimes = self.legacy_runtime_parent(idle, transition.candidate.is_none())?;
         let dir = match &transition.candidate {
             Some(candidate) => self.runtime_dir(&candidate.id),
             None => {
@@ -768,20 +791,23 @@ impl Layout {
         }
         self.require_unselected_candidate(&runtime.dir)?;
         self.require_legacy_runtime_parent(&runtimes)?;
-        transition.candidate = Some(LegacyCandidate {
+        let mut proposed = transition.clone();
+        proposed.candidate = Some(LegacyCandidate {
             id: runtime_id(&runtime)?.to_owned(),
             version: desktop.version.to_owned(),
             binaries: desktop.binaries.to_owned(),
             payload: desktop.payload.to_owned(),
         });
-        transition.validate()?;
+        proposed.validate()?;
+        verify(&transition, &proposed)?;
         // Sync candidate files and containing directories before binding
         // the generation in the exact same persistent transaction record.
         // A crash before the rename leaves only an unreachable generation.
-        self.write_legacy_transition(&transaction, &idle, transition)?;
+        self.write_legacy_transition(transaction, idle, proposed.clone())?;
+        verify(&proposed, &proposed)?;
         self.require_legacy_runtime_parent(&runtimes)?;
         self.require_unselected_candidate(&runtime.dir)?;
-        Ok(runtime)
+        Ok((runtime, proposed))
     }
 
     /// Prepare the known legacy stable namespace for strict retirement.
@@ -900,10 +926,29 @@ impl Layout {
         let Some(PendingJournal::Legacy(record)) = self.read_pending_journal_at(&idle)? else {
             return Err(update_changed());
         };
-        let mut transition = record.legacy_transition;
+        let transition = record.legacy_transition;
         transition.require_exact(binding, &identity, expected)?;
+        self.retire_legacy_stable_namespace_locked(
+            &transaction,
+            &idle,
+            transition,
+            &mut verify_source,
+            |_, _| Ok(()),
+        )
+        .map(|_| ())
+    }
+
+    fn retire_legacy_stable_namespace_locked(
+        &self,
+        transaction: &File,
+        idle: &File,
+        mut transition: LegacyTransition,
+        verify_source: &mut impl FnMut() -> Result<(), InstallError>,
+        mut verify: impl FnMut(&LegacyTransition, &LegacyTransition) -> Result<(), InstallError>,
+    ) -> Result<LegacyTransition, InstallError> {
         verify_source()?;
-        let runtimes = self.legacy_runtime_parent(&idle, false)?;
+        verify(&transition, &transition)?;
+        let runtimes = self.legacy_runtime_parent(idle, false)?;
         self.verify_retirement_candidate(&transition, true)?;
         self.require_legacy_runtime_parent(&runtimes)?;
         let candidate = transition
@@ -917,31 +962,34 @@ impl Layout {
             }
             let plan =
                 crate::legacy_retirement::inspect(self, &candidate.binaries, Some(&candidate.id))?;
-            if crate::legacy_retirement::inventory(&plan)? != *expected {
+            if crate::legacy_retirement::inventory(&plan)? != transition.expected_retired {
                 return Err(update_changed());
             }
             // A complete unbound staging directory can remain after a
             // crash, but it is not at a selected or stable path. Never
             // adopt it: only a newly created directory bound in the same
             // record is eligible for exchange.
-            let replacement =
-                crate::legacy_retirement::stage_launchers(self, &idle, &candidate.id)?;
+            let replacement = crate::legacy_retirement::stage_launchers(self, idle, &candidate.id)?;
             self.require_legacy_runtime_parent(&runtimes)?;
             self.verify_retirement_candidate(&transition, true)?;
             crate::legacy_retirement::verify_candidate_launcher(self, &candidate.id, &replacement)?;
             self.require_legacy_runtime_parent(&runtimes)?;
-            transition.stable_retirement = Some(plan);
-            transition.launcher_replacement = Some(replacement);
-            transition.validate()?;
+            let mut proposed = transition.clone();
+            proposed.stable_retirement = Some(plan);
+            proposed.launcher_replacement = Some(replacement);
+            proposed.validate()?;
+            verify(&transition, &proposed)?;
             // Persist exact rollback/retirement identities before moving a
             // single accepted legacy path.
-            self.write_legacy_transition(&transaction, &idle, transition.clone())?;
+            self.write_legacy_transition(transaction, idle, proposed.clone())?;
+            transition = proposed;
+            verify(&transition, &transition)?;
         }
         let plan = transition
             .stable_retirement
             .as_ref()
             .ok_or_else(update_changed)?;
-        if crate::legacy_retirement::inventory(plan)? != *expected {
+        if crate::legacy_retirement::inventory(plan)? != transition.expected_retired {
             return Err(update_changed());
         }
         // Prepared journals from an older retirement mechanism did not
@@ -963,11 +1011,14 @@ impl Layout {
         } else {
             crate::legacy_retirement::retire(
                 self,
-                &idle,
+                idle,
                 plan,
                 replacement,
                 &candidate.id,
-                &mut verify_source,
+                &mut || {
+                    verify_source()?;
+                    verify(&transition, &transition)
+                },
             )?;
         }
         // The staged and still-installed candidate must remain exact.
@@ -975,10 +1026,13 @@ impl Layout {
         self.verify_retirement_candidate(&transition, true)?;
         crate::legacy_retirement::verify_candidate_launcher(self, &candidate.id, replacement)?;
         verify_source()?;
+        verify(&transition, &transition)?;
         crate::legacy_retirement::verify_locations(self, plan, replacement, &candidate.id, true)?;
         self.require_legacy_runtime_parent(&runtimes)?;
         transition.progress = LegacyTransitionProgress::RetiredTopology;
-        self.write_legacy_transition(&transaction, &idle, transition)
+        self.write_legacy_transition(transaction, idle, transition.clone())?;
+        verify(&transition, &transition)?;
+        Ok(transition)
     }
 
     /// Record the immutable local boot baseline only after the actual stable
@@ -1007,20 +1061,34 @@ impl Layout {
         let Some(PendingJournal::Legacy(record)) = self.read_pending_journal_at(&idle)? else {
             return Err(update_changed());
         };
-        let mut transition = record.legacy_transition;
+        let transition = record.legacy_transition;
         if transition.layout != identity {
             return Err(legacy_layout_changed());
         }
+        self.observe_legacy_boot_boundary_locked(&transaction, &idle, transition, |_| observe())
+    }
+
+    fn observe_legacy_boot_boundary_locked(
+        &self,
+        transaction: &File,
+        idle: &File,
+        mut transition: LegacyTransition,
+        mut observe: impl FnMut(&LegacyTransition) -> Result<LegacyBootObservation, InstallError>,
+    ) -> Result<LegacyBootBoundary, InstallError> {
         if let Some(baseline) = &transition.boot_baseline {
             baseline.validate_local()?;
         }
-        let runtimes = self.legacy_runtime_parent(&idle, false)?;
-        self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
-        let observed = observe()?;
+        let runtimes = self.legacy_runtime_parent(idle, false)?;
+        self.require_legacy_boot_snapshot(transaction, idle, &runtimes, &transition)?;
+        let observed = observe(&transition)?;
         observed.generation.validate_local()?;
-        transition.require_exact(&observed.binding, &identity, &observed.retired_inventory)?;
+        transition.require_exact(
+            &observed.binding,
+            &transition.layout,
+            &observed.retired_inventory,
+        )?;
 
-        self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
+        self.require_legacy_boot_snapshot(transaction, idle, &runtimes, &transition)?;
         // A retry may be reading a baseline after a failed directory sync.
         // Do not replace it; complete the directory barrier, then re-observe.
         if transition.boot_baseline.is_some() {
@@ -1029,10 +1097,10 @@ impl Layout {
         }
         // The complete trusted observation, not just the boot identity, must
         // still match before the first write or any comparison to the baseline.
-        if observe()? != observed {
+        if observe(&transition)? != observed {
             return Err(boot_observation_changed());
         }
-        self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
+        self.require_legacy_boot_snapshot(transaction, idle, &runtimes, &transition)?;
 
         if let Some(baseline) = &transition.boot_baseline {
             return Ok(if *baseline == observed.generation {
@@ -1043,16 +1111,16 @@ impl Layout {
         }
         transition.boot_baseline = Some(observed.generation.clone());
         transition.validate()?;
-        self.write_legacy_transition(&transaction, &idle, transition.clone())?;
+        self.write_legacy_transition(transaction, idle, transition.clone())?;
 
-        self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
+        self.require_legacy_boot_snapshot(transaction, idle, &runtimes, &transition)?;
         // A failure after the durable write may leave B0 in the journal,
         // but must not return evidence or grant permission. On retry the
         // baseline is immutable and all live observations are required again.
-        if observe()? != observed {
+        if observe(&transition)? != observed {
             return Err(boot_observation_changed());
         }
-        self.require_legacy_boot_snapshot(&transaction, &idle, &runtimes, &transition)?;
+        self.require_legacy_boot_snapshot(transaction, idle, &runtimes, &transition)?;
         Ok(LegacyBootBoundary::AwaitingRestart)
     }
 

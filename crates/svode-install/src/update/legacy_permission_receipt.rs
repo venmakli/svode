@@ -1,5 +1,7 @@
-//! The receipt-bearing pre-retirement permission transaction. No runtime
-//! selection, old path retirement, app-config repair or admission here.
+//! The receipt-bearing legacy preparation transaction. No runtime selection,
+//! app-config repair or admission.
+
+mod advance;
 
 use super::*;
 use crate::legacy_permissions::{
@@ -26,7 +28,8 @@ impl<T: AsRef<VerifiedDesktopReleaseCatalog>> LegacyCatalogOrigin<'_, T> {
 }
 
 /// Local observation scope, not an admission witness. All locations come
-/// from the exact supported legacy plan, never supplied by a provider.
+/// from the exact supported legacy plan and its own staged/recorded paths,
+/// never supplied by a provider.
 pub struct LegacyReceiptScope {
     legacy_source_sha256: String,
     inventory: LegacyRetiredInventory,
@@ -186,6 +189,21 @@ impl Layout {
         verify_pins: impl Fn(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
     ) -> Result<LegacyReceiptPreparation, InstallError> {
         let locked = self.lock_receipt(desktop)?;
+        if let Some(transition) = &locked.existing
+            && !normalizable(transition)
+        {
+            self.require_stored_source(
+                &locked,
+                desktop,
+                transition,
+                transition,
+                provider,
+                &verify_pins,
+            )?;
+            return Ok(LegacyReceiptPreparation::LaterPending {
+                progress: transition.progress,
+            });
+        }
         // Stored bytes retain a distinct origin. A receipt-less journal
         // was rejected by lock_receipt, even if an old fixture created it.
         let stored = locked
@@ -209,25 +227,6 @@ impl Layout {
                 )
             })
             .transpose()?;
-        if let Some(transition) = &locked.existing
-            && !normalizable(transition)
-        {
-            let stored = stored.as_ref().ok_or_else(receipt_changed)?;
-            let pending = self.exact_permission_journal(&locked.idle, transition, false)?;
-            let scope = self.later_receipt_scope(&locked, desktop, transition)?;
-            let (binding, tree) = provider.observe(LegacyCatalogOrigin::Stored(stored), &scope)?;
-            if binding != transition.binding
-                || self.exact_permission_journal(&locked.idle, transition, false)? != pending
-                || self.legacy_layout_identity(&locked.transaction, &locked.idle)?
-                    != locked.identity
-            {
-                return Err(receipt_changed());
-            }
-            stored.require_same_tree(&tree)?;
-            return Ok(LegacyReceiptPreparation::LaterPending {
-                progress: transition.progress,
-            });
-        }
 
         let preflight = self.receipt_preflight(&locked, desktop, &verify_pins)?;
         let scope = self.preflight_scope(&locked, desktop, &preflight)?;
@@ -412,42 +411,6 @@ impl Layout {
             legacy_source_sha256: crate::legacy_catalog::source_fingerprint(&preflight.inventory)?,
             inventory: preflight.inventory.clone(),
             old_executables: locations,
-        })
-    }
-
-    fn later_receipt_scope(
-        &self,
-        locked: &LockedReceipt,
-        desktop: &DesktopRuntime<'_>,
-        transition: &LegacyTransition,
-    ) -> Result<LegacyReceiptScope, InstallError> {
-        let candidate = transition.candidate.as_ref().ok_or_else(receipt_changed)?;
-        let plan = if let Some(plan) = &transition.stable_retirement {
-            plan.clone()
-        } else {
-            // Staged, not retired. Re-observe only the exact old plan
-            // alongside the recorded candidate directory.
-            legacy_retirement::inspect(self, desktop.binaries, Some(&candidate.id))?
-        };
-        if legacy_retirement::inventory(&plan)? != transition.expected_retired {
-            return Err(receipt_changed());
-        }
-        let paths: Vec<_> = plan
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect();
-        Ok(LegacyReceiptScope {
-            legacy_source_sha256: crate::legacy_catalog::source_fingerprint(
-                &transition.expected_retired,
-            )?,
-            inventory: transition.expected_retired.clone(),
-            old_executables: legacy_retirement::known_source_paths(
-                &locked.identity.path,
-                &paths,
-                Some(&candidate.id),
-                transition.launcher_replacement.as_ref(),
-            )?,
         })
     }
 
@@ -1448,6 +1411,622 @@ mod tests {
         assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
         provider.wrong_account = true;
         assert!(provider.prepare().is_err());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+
+    // Observe the exact current journal only inside the fixture's already
+    // leased transaction or between invocations. No fixture reenters Layout.
+    fn transition(fixture: &Bootstrap) -> LegacyTransition {
+        let pending: LegacyPendingRecord =
+            serde_json::from_slice(&fs::read(fixture.journal()).unwrap()).unwrap();
+        pending.legacy_transition
+    }
+
+    fn boot_generation(value: char) -> crate::LegacyBootGeneration {
+        crate::LegacyBootGeneration {
+            platform: if cfg!(target_os = "macos") {
+                crate::LegacyBootPlatform::Macos
+            } else {
+                crate::LegacyBootPlatform::Linux
+            },
+            generation_sha256: value.to_string().repeat(64),
+        }
+    }
+
+    struct OfflineFixture<'a, F> {
+        provider: FixtureProvider<'a>,
+        before: F,
+    }
+
+    impl<F: FnMut(&LegacyReceiptScope) -> Result<(), InstallError>> LegacyReceiptProvider
+        for OfflineFixture<'_, F>
+    {
+        type Acquired = FixtureAcquired;
+
+        fn acquire(&mut self, _: &LegacyReceiptScope) -> Result<Self::Acquired, InstallError> {
+            panic!("offline retirement must never acquire")
+        }
+
+        fn observe(
+            &mut self,
+            origin: LegacyCatalogOrigin<'_, Self::Acquired>,
+            scope: &LegacyReceiptScope,
+        ) -> Result<(LegacyTransitionBinding, CandidateTreeObservation), InstallError> {
+            assert!(matches!(&origin, LegacyCatalogOrigin::Stored(_)));
+            (self.before)(scope)?;
+            self.provider.observe(origin, scope)
+        }
+    }
+
+    fn advance_fixture<P: LegacyReceiptProvider>(
+        fixture: &Bootstrap,
+        provider: &mut P,
+        generation: &crate::LegacyBootGeneration,
+    ) -> Result<LegacyBootBoundary, InstallError> {
+        Layout::at(fixture.layout.root().to_owned()).advance_legacy_receipt_with_pins(
+            &fixture.desktop(),
+            provider,
+            || Ok(generation.clone()),
+            test_predecessor::verify,
+        )
+    }
+
+    fn interrupted() -> InstallError {
+        InstallError::new("FIXTURE_INTERRUPTED", "No fresh source observation")
+    }
+
+    fn assert_retired_pending(
+        fixture: &Bootstrap,
+        original: &LegacyTransition,
+        b0: &crate::LegacyBootGeneration,
+    ) {
+        let now = transition(fixture);
+        assert_eq!(now.catalog_receipt, original.catalog_receipt);
+        assert_eq!(now.binding, original.binding);
+        assert_eq!(now.expected_retired, original.expected_retired);
+        assert_eq!(now.progress, LegacyTransitionProgress::RetiredTopology);
+        assert_eq!(now.boot_baseline.as_ref(), Some(b0));
+        assert!(!fixture.layout.root().join("current").exists());
+        assert!(!fixture.layout.root().join("standalone").exists());
+        assert!(!fixture.active.exists());
+        let candidate = now.candidate.as_ref().unwrap();
+        assert!(fixture.layout.runtime_dir(&candidate.id).is_dir());
+        assert!(
+            fixture
+                .layout
+                .root()
+                .join(".legacy-retired/runtime-desktop-0.0.11-abc")
+                .is_dir()
+        );
+        for name in crate::LAUNCHERS {
+            assert_eq!(
+                fs::read(fixture.layout.root().join("bin").join(name)).unwrap(),
+                fs::read(fixture.bin.join(crate::LAUNCHER_BINARY)).unwrap()
+            );
+        }
+        assert!(fixture.layout.guard_ordinary_pending().is_err());
+        assert!(fixture.layout.guard_stable_retirement().is_err());
+        assert!(fixture.journal().is_file());
+    }
+
+    #[test]
+    fn legacy_receipt_advance_exact_stage_retire_boot_and_offline_reopens() {
+        if !child("legacy_receipt_advance_exact_stage_retire_boot_and_offline_reopens") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        initial.prepare().unwrap();
+        let original = transition(&fixture);
+        let b0 = boot_generation('a');
+        let saw_candidate = std::cell::Cell::new(false);
+        let saw_moved = std::cell::Cell::new(false);
+        let saw_stage = std::cell::Cell::new(false);
+        let mut provider =
+            OfflineFixture {
+                provider: initial,
+                before: |scope: &LegacyReceiptScope| {
+                    let record = transition(&fixture);
+                    assert_eq!(record.catalog_receipt, original.catalog_receipt);
+                    assert!(
+                        scope
+                            .old_executables()
+                            .contains(&fixture.layout.root().join("bin/svode"))
+                    );
+                    assert!(
+                        scope
+                            .old_executables()
+                            .contains(&fixture.active.join("bin/svode"))
+                    );
+                    if let Some(candidate) = &record.candidate {
+                        assert!(
+                            scope.old_executables().contains(
+                                &fixture
+                                    .layout
+                                    .runtime_dir(&candidate.id)
+                                    .join("bin/svode-server")
+                            )
+                        );
+                        saw_candidate.set(true);
+                    }
+                    if fixture
+                        .layout
+                        .root()
+                        .join(".legacy-retired/runtime-desktop-0.0.11-abc")
+                        .is_dir()
+                    {
+                        assert!(
+                            scope.old_executables().contains(
+                                &fixture
+                                    .layout
+                                    .root()
+                                    .join(".legacy-retired/runtime-desktop-0.0.11-abc/bin/svode")
+                            )
+                        );
+                        saw_moved.set(true);
+                    }
+                    if let Some(replacement) = &record.launcher_replacement {
+                        assert!(scope.old_executables().contains(
+                            &fixture.layout.root().join(&replacement.stage).join("svode")
+                        ));
+                        saw_stage.set(true);
+                    }
+                    Ok(())
+                },
+            };
+        let data = fixture._home.path().join("unrelated");
+        fs::write(&data, b"untouched data").unwrap();
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0).unwrap(),
+            LegacyBootBoundary::AwaitingRestart
+        );
+        assert!(saw_candidate.get() && saw_moved.get() && saw_stage.get());
+        assert_retired_pending(&fixture, &original, &b0);
+        let before = fs::read(fixture.journal()).unwrap();
+        let pending_inode = fs::metadata(fixture.journal()).unwrap().ino();
+        let calls = recovered.load(Ordering::SeqCst);
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0).unwrap(),
+            LegacyBootBoundary::AwaitingRestart
+        );
+        assert!(recovered.load(Ordering::SeqCst) > calls);
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &boot_generation('b')).unwrap(),
+            LegacyBootBoundary::ChangedGeneration
+        );
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+        assert_eq!(
+            fs::metadata(fixture.journal()).unwrap().ino(),
+            pending_inode
+        );
+        assert_eq!(fs::read(data).unwrap(), b"untouched data");
+        assert_retired_pending(&fixture, &original, &b0);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn legacy_receipt_advance_retries_bound_stage_and_partial_retirement() {
+        if !child("legacy_receipt_advance_retries_bound_stage_and_partial_retirement") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        initial.prepare().unwrap();
+        let original = transition(&fixture);
+        let b0 = boot_generation('a');
+        let stop = std::cell::Cell::new(0);
+        let mut provider = OfflineFixture {
+            provider: initial,
+            before: |_: &LegacyReceiptScope| {
+                let now = transition(&fixture);
+                assert_eq!(now.catalog_receipt, original.catalog_receipt);
+                let moved = fixture
+                    .layout
+                    .root()
+                    .join(".legacy-retired/runtime-desktop-0.0.11-abc")
+                    .exists();
+                let exchanged = now
+                    .launcher_replacement
+                    .as_ref()
+                    .is_some_and(|replacement| {
+                        fixture.layout.root().join(&replacement.stage).exists()
+                            && fs::read(fixture.layout.root().join("bin/svode")).unwrap()
+                                == fs::read(fixture.bin.join(crate::LAUNCHER_BINARY)).unwrap()
+                    });
+                if (stop.get() == 0 && now.candidate.is_some())
+                    || (stop.get() == 1 && moved)
+                    || (stop.get() == 2 && exchanged)
+                {
+                    return Err(interrupted());
+                }
+                Ok(())
+            },
+        };
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0)
+                .unwrap_err()
+                .code,
+            "FIXTURE_INTERRUPTED"
+        );
+        let staged = transition(&fixture);
+        assert!(staged.candidate.is_some() && staged.stable_retirement.is_none());
+        assert!(fixture.layout.root().join("current").is_symlink());
+        assert!(fixture.active.is_dir());
+        stop.set(1);
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0)
+                .unwrap_err()
+                .code,
+            "FIXTURE_INTERRUPTED"
+        );
+        let partial = transition(&fixture);
+        assert_eq!(partial.candidate, staged.candidate);
+        assert!(partial.stable_retirement.is_some() && partial.boot_baseline.is_none());
+        assert!(!fixture.active.exists());
+        assert!(
+            fixture
+                .layout
+                .root()
+                .join(".legacy-retired/runtime-desktop-0.0.11-abc")
+                .is_dir()
+        );
+        assert!(fixture.layout.root().join("current").is_symlink());
+        stop.set(2);
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0)
+                .unwrap_err()
+                .code,
+            "FIXTURE_INTERRUPTED"
+        );
+        let exchange = transition(&fixture);
+        let replacement = exchange.launcher_replacement.as_ref().unwrap();
+        assert_eq!(exchange, partial);
+        assert!(fixture.layout.root().join(&replacement.stage).is_dir());
+        assert!(!fixture.layout.root().join(".legacy-retired/bin").exists());
+        stop.set(3);
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0).unwrap(),
+            LegacyBootBoundary::AwaitingRestart
+        );
+        assert_eq!(transition(&fixture).candidate, staged.candidate);
+        assert_retired_pending(&fixture, &original, &b0);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn legacy_receipt_advance_boot_post_write_failure_keeps_original_b0() {
+        if !child("legacy_receipt_advance_boot_post_write_failure_keeps_original_b0") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        initial.prepare().unwrap();
+        let original = transition(&fixture);
+        let b0 = boot_generation('a');
+        let mut provider = OfflineFixture {
+            provider: initial,
+            before: |_: &LegacyReceiptScope| Ok(()),
+        };
+        let mut boots = 0;
+        let result = fixture.layout.advance_legacy_receipt_with_pins(
+            &fixture.desktop(),
+            &mut provider,
+            || {
+                boots += 1;
+                if boots == 3 {
+                    Err(interrupted())
+                } else {
+                    Ok(b0.clone())
+                }
+            },
+            test_predecessor::verify,
+        );
+        assert_eq!(result.unwrap_err().code, "FIXTURE_INTERRUPTED");
+        assert_eq!(boots, 3);
+        assert_retired_pending(&fixture, &original, &b0);
+        let before = fs::read(fixture.journal()).unwrap();
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0).unwrap(),
+            LegacyBootBoundary::AwaitingRestart
+        );
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &boot_generation('b')).unwrap(),
+            LegacyBootBoundary::ChangedGeneration
+        );
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn legacy_receipt_advance_refuses_replacement_around_boot_read() {
+        if !child("legacy_receipt_advance_refuses_replacement_around_boot_read") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        initial.prepare().unwrap();
+        let original = transition(&fixture);
+        let b0 = boot_generation('a');
+        let mut provider = OfflineFixture {
+            provider: initial,
+            before: |_: &LegacyReceiptScope| Ok(()),
+        };
+        let result = fixture.layout.advance_legacy_receipt_with_pins(
+            &fixture.desktop(),
+            &mut provider,
+            || {
+                let record = transition(&fixture);
+                assert_eq!(record.progress, LegacyTransitionProgress::RetiredTopology);
+                assert!(record.boot_baseline.is_none());
+                let candidate = fixture.layout.runtime_dir(&record.candidate.unwrap().id);
+                let original_dir = fixture._home.path().join("old-candidate-root");
+                fs::rename(&candidate, &original_dir).unwrap();
+                fs::create_dir(&candidate).unwrap();
+                fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+                for entry in fs::read_dir(original_dir).unwrap() {
+                    let entry = entry.unwrap();
+                    fs::rename(entry.path(), candidate.join(entry.file_name())).unwrap();
+                }
+                // The image bytes and record remain exactly the same but the
+                // candidate directory's physical identity changed in the sample.
+                Ok(b0.clone())
+            },
+            test_predecessor::verify,
+        );
+        assert_eq!(
+            result.unwrap_err().code,
+            "INSTALL_LEGACY_BOOT_OBSERVATION_CHANGED"
+        );
+        let now = transition(&fixture);
+        assert_eq!(now.catalog_receipt, original.catalog_receipt);
+        assert!(now.boot_baseline.is_none());
+        assert!(!fixture.layout.root().join("current").exists());
+        assert!(fixture.layout.guard_ordinary_pending().is_err());
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn legacy_receipt_advance_never_adopts_unbound_candidate() {
+        if !child("legacy_receipt_advance_never_adopts_unbound_candidate") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        initial.prepare().unwrap();
+        let original = transition(&fixture);
+        let b0 = boot_generation('a');
+        let calls = std::cell::Cell::new(0);
+        let mut provider = OfflineFixture {
+            provider: initial,
+            before: |_: &LegacyReceiptScope| {
+                calls.set(calls.get() + 1);
+                if fs::read_dir(fixture.layout.root().join("runtimes"))
+                    .unwrap()
+                    .count()
+                    > 1
+                {
+                    assert!(transition(&fixture).candidate.is_none());
+                    return Err(interrupted());
+                }
+                Ok(())
+            },
+        };
+        assert_eq!(
+            advance_fixture(&fixture, &mut provider, &b0)
+                .unwrap_err()
+                .code,
+            "FIXTURE_INTERRUPTED"
+        );
+        assert_eq!(transition(&fixture), original);
+        assert!(fixture.layout.root().join("current").is_symlink() && fixture.active.is_dir());
+        let before = calls.get();
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        assert_eq!(calls.get(), before);
+        assert_eq!(transition(&fixture), original);
+        assert_eq!(
+            fs::read_dir(fixture.layout.root().join("runtimes"))
+                .unwrap()
+                .count(),
+            2
+        );
+        assert!(!fixture.layout.root().join(".legacy-retired").exists());
+    }
+
+    #[test]
+    fn legacy_receipt_advance_refuses_unverified_intents_and_next_effect() {
+        if !child("legacy_receipt_advance_refuses_unverified_intents_and_next_effect") {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        let b0 = boot_generation('a');
+        let calls = std::cell::Cell::new(0);
+        let mut provider = OfflineFixture {
+            provider: FixtureProvider::new(&fixture, &acquisitions, &recovered),
+            before: |_: &LegacyReceiptScope| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        };
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        fs::write(fixture.journal(), b"{ malformed").unwrap();
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        let ordinary = Pending {
+            candidate: "desktop-0.0.12-ab".into(),
+            previous: None,
+            standalone: None,
+            phase: Phase::Waiting,
+            confirmation: None,
+            error: None,
+        };
+        fs::write(fixture.journal(), serde_json::to_vec(&ordinary).unwrap()).unwrap();
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        fs::remove_file(fixture.journal()).unwrap();
+        fs::set_permissions(fixture.layout.root(), fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, inventory) = receipt_intent(&fixture.desktop());
+        fixture
+            .layout
+            .begin_legacy_transition(&fixture.binding, &inventory)
+            .unwrap();
+        let unreceipted = fs::read(fixture.journal()).unwrap();
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        assert_eq!(fs::read(fixture.journal()).unwrap(), unreceipted);
+        fs::remove_file(fixture.journal()).unwrap();
+        fs::set_permissions(fixture.layout.root(), fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(calls.get(), 0);
+        initial.prepare().unwrap();
+        let original = transition(&fixture);
+        let before = fs::read(fixture.journal()).unwrap();
+        provider.provider.wrong_account = true;
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        provider.provider.wrong_account = false;
+        provider.provider.refuse_observation = true;
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        provider.provider.refuse_observation = false;
+        // Unknown root entry, loosened old mode and changed source all fail
+        // before candidate staging, without any permission repair.
+        let unknown = fixture.layout.root().join("unrecognized");
+        fs::write(&unknown, b"untouched").unwrap();
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        fs::remove_file(&unknown).unwrap();
+        fs::set_permissions(
+            fixture.active.join("runtime.json"),
+            fs::Permissions::from_mode(0o664),
+        )
+        .unwrap();
+        let count = calls.get();
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        assert_eq!(calls.get(), count);
+        assert_eq!(mode(&fixture.active.join("runtime.json")), 0o664);
+        fs::set_permissions(
+            fixture.active.join("runtime.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::write(fixture.bin.join("svode-desktop"), b"changed source").unwrap();
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        assert_eq!(fs::read(fixture.journal()).unwrap(), before);
+        assert_eq!(transition(&fixture), original);
+        assert!(fixture.active.is_dir() && fixture.layout.root().join("current").is_symlink());
+        assert_eq!(
+            fs::read_dir(fixture.layout.root().join("runtimes"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn legacy_receipt_advance_refuses_journal_or_topology_replacement_during_observation() {
+        if !child(
+            "legacy_receipt_advance_refuses_journal_or_topology_replacement_during_observation",
+        ) {
+            return;
+        }
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        initial.prepare().unwrap();
+        let original = transition(&fixture);
+        let b0 = boot_generation('a');
+        let mut provider = OfflineFixture {
+            provider: initial,
+            before: |_: &LegacyReceiptScope| {
+                // Byte-identical replacement is not the same held pending entry.
+                let replacement = fixture._home.path().join("replacement-journal");
+                fs::copy(fixture.journal(), &replacement).unwrap();
+                fs::rename(replacement, fixture.journal()).unwrap();
+                Ok(())
+            },
+        };
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        assert_eq!(transition(&fixture), original);
+        assert!(fixture.active.is_dir());
+        let initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        let changed = std::cell::Cell::new(false);
+        let mut provider = OfflineFixture {
+            provider: initial,
+            before: |_: &LegacyReceiptScope| {
+                let now = transition(&fixture);
+                if let Some(candidate) = &now.candidate
+                    && !changed.get()
+                {
+                    // A content-identical source receipt does not authorize a
+                    // replaced immutable staged runtime.
+                    fs::write(
+                        fixture.layout.runtime_dir(&candidate.id).join("bin/svode"),
+                        b"tampered",
+                    )
+                    .unwrap();
+                    changed.set(true);
+                }
+                Ok(())
+            },
+        };
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        assert!(changed.get());
+        let now = transition(&fixture);
+        assert_eq!(now.catalog_receipt, original.catalog_receipt);
+        assert!(now.candidate.is_some() && now.stable_retirement.is_none());
+        assert!(fixture.active.is_dir());
+        assert!(fixture.layout.root().join("current").is_symlink());
+        assert!(advance_fixture(&fixture, &mut provider, &b0).is_err());
+        assert_eq!(transition(&fixture), now);
+    }
+
+    #[test]
+    #[ignore = "requires the exact retained official legacy app or DEB root"]
+    fn legacy_receipt_advance_actual_released_pins() {
+        if !child("legacy_receipt_advance_actual_released_pins") {
+            return;
+        }
+        let fixture = actual_released_fixture();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut initial = FixtureProvider::new(&fixture, &acquisitions, &recovered);
+        fixture
+            .layout
+            .prepare_legacy_receipt(&fixture.desktop(), &mut initial)
+            .unwrap();
+        let original = transition(&fixture);
+        let b0 = boot_generation('a');
+        let mut provider = OfflineFixture {
+            provider: initial,
+            before: |_: &LegacyReceiptScope| Ok(()),
+        };
+        assert_eq!(
+            fixture
+                .layout
+                .advance_legacy_receipt(&fixture.desktop(), &mut provider, || Ok(b0.clone()))
+                .unwrap(),
+            LegacyBootBoundary::AwaitingRestart
+        );
+        assert_retired_pending(&fixture, &original, &b0);
+        let bytes = fs::read(fixture.journal()).unwrap();
+        assert_eq!(
+            fixture
+                .layout
+                .advance_legacy_receipt(&fixture.desktop(), &mut provider, || Ok(boot_generation(
+                    'b'
+                )))
+                .unwrap(),
+            LegacyBootBoundary::ChangedGeneration
+        );
+        assert_eq!(fs::read(fixture.journal()).unwrap(), bytes);
         assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
     }
 

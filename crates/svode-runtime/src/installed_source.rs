@@ -1,7 +1,7 @@
 //! Prepared native source evidence and first-legacy receipt preparation.
 //! The complete source comparator is read-only; the receipt guard uses the
 //! installer transaction. Neither selects or launches a runtime, edits the
-//! native package, retires old paths, or authorizes another writer.
+//! native package, or authorizes another writer.
 
 use std::{
     ffi::OsStr,
@@ -29,7 +29,7 @@ mod platform;
 mod platform;
 
 mod legacy_guard;
-pub use legacy_guard::prepare_native_legacy_receipt;
+pub use legacy_guard::{advance_native_legacy_receipt, prepare_native_legacy_receipt};
 
 const NATIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 

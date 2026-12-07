@@ -55,6 +55,21 @@ fn inspect_with_permissions(
     Ok(result)
 }
 
+/// Read-only exact strict old plan for the stored native receipt guard.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn inspect_receipted(
+    layout: &Layout,
+    binaries: &Path,
+    candidate: Option<&str>,
+) -> Result<StableRetirement, InstallError> {
+    inspect_with_permissions(
+        layout,
+        binaries,
+        candidate,
+        NamespacePermissions::ReceiptStrict,
+    )
+}
+
 /// The same structural legacy recognition used by strict retirement, but
 /// with a conservative observation-only permission policy. This path never
 /// grants ownership or admits a retirement; an optional pending entry
@@ -92,13 +107,19 @@ pub(crate) fn projected_inventory(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NamespacePermissions {
     Strict,
-    LegacyObservation { has_exact_pending: bool },
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ReceiptStrict,
+    LegacyObservation {
+        has_exact_pending: bool,
+    },
 }
 
 impl NamespacePermissions {
     fn accepts(self, metadata: &Metadata) -> bool {
         match self {
             Self::Strict => owned(metadata),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::ReceiptStrict => owned(metadata),
             Self::LegacyObservation { .. } => crate::legacy_permissions::observable_mode(metadata),
         }
     }
@@ -540,12 +561,42 @@ pub(crate) fn verify_locations(
     candidate: &str,
     retired_only: bool,
 ) -> Result<(), InstallError> {
+    observe_locations(
+        layout,
+        plan,
+        replacement,
+        candidate,
+        retired_only,
+        NamespacePermissions::Strict,
+        false,
+    )
+    .map(|_| ())
+}
+
+fn observe_locations(
+    layout: &Layout,
+    plan: &StableRetirement,
+    replacement: &LauncherReplacement,
+    candidate: &str,
+    retired_only: bool,
+    permissions: NamespacePermissions,
+    allow_uncreated_backup: bool,
+) -> Result<Vec<PathBuf>, InstallError> {
     plan.validate()?;
     let root = layout.root();
     let backup = root.join(BACKUP);
-    let _directory = open_directory(&backup)?;
-    if metadata(&backup)?.mode() & 0o077 != 0 {
+    let has_backup = exists(&backup)?;
+    if has_backup {
+        let _directory = open_directory(&backup)?;
+        if metadata(&backup)?.mode() & 0o077 != 0 {
+            return Err(changed());
+        }
+    } else if retired_only || !allow_uncreated_backup {
         return Err(changed());
+    }
+    let mut placements = Vec::new();
+    if has_backup {
+        placements.push(PathBuf::from(BACKUP));
     }
     let mut runtime_names = vec![candidate.to_owned()];
     let mut backup_names = Vec::new();
@@ -555,6 +606,26 @@ pub(crate) fn verify_locations(
             if retired_only && placement != LauncherPlacement::Retired {
                 return Err(changed());
             }
+            let old = match placement {
+                LauncherPlacement::Prepared => root.join("bin"),
+                LauncherPlacement::Exchanged => root.join(&replacement.stage),
+                LauncherPlacement::Retired => root.join(BACKUP).join("bin"),
+            };
+            let new = if placement == LauncherPlacement::Prepared {
+                root.join(&replacement.stage)
+            } else {
+                root.join("bin")
+            };
+            if fingerprint_with_permissions(&old, false, permissions)? != entry.digest
+                || fingerprint_with_permissions(&new, false, permissions)?
+                    != replacement.directory_sha256
+            {
+                return Err(changed());
+            }
+            // Preserve the identity of which side currently occupies each
+            // directory, not merely which directory names exist.
+            placements.push(old.strip_prefix(root).map_err(|_| changed())?.to_owned());
+            placements.push(new.strip_prefix(root).map_err(|_| changed())?.to_owned());
             if placement == LauncherPlacement::Retired {
                 backup_names.push(entry.backup_name()?);
             }
@@ -568,9 +639,10 @@ pub(crate) fn verify_locations(
             return Err(changed());
         }
         let actual = if present { &source } else { &target };
-        if fingerprint(actual, false)? != entry.digest {
+        if fingerprint_with_permissions(actual, false, permissions)? != entry.digest {
             return Err(changed());
         }
+        placements.push(actual.strip_prefix(root).map_err(|_| changed())?.to_owned());
         if present && entry.path.starts_with(RUNTIMES) {
             runtime_names.push(
                 entry
@@ -593,9 +665,97 @@ pub(crate) fn verify_locations(
         absent(&root.join(STANDALONE))?;
     }
     let names = backup_names.iter().map(String::as_str).collect::<Vec<_>>();
-    exact_children(&backup, &names)?;
+    if has_backup {
+        exact_children(&backup, &names)?;
+    } else if !names.is_empty() {
+        return Err(changed());
+    }
     let names = runtime_names.iter().map(String::as_str).collect::<Vec<_>>();
-    exact_children(&root.join(RUNTIMES), &names)
+    exact_children(&root.join(RUNTIMES), &names)?;
+    Ok(placements)
+}
+
+/// Exact allowed receipted topology at a single observation. An uncreated
+/// rollback directory is legal only before the first retirement move.
+/// Comparing snapshots around the native callback also refuses movement
+/// between two otherwise valid partial placements.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReceiptTopologyObservation {
+    placements: Vec<PathBuf>,
+    parents: Vec<(u64, u64, u32, u32, u32)>,
+    candidate_physical: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn observe_receipted_topology(
+    layout: &Layout,
+    plan: &StableRetirement,
+    replacement: Option<&LauncherReplacement>,
+    candidate: Option<&str>,
+    retired_only: bool,
+) -> Result<ReceiptTopologyObservation, InstallError> {
+    let root = layout.root();
+    let placements = match (replacement, candidate) {
+        (Some(replacement), Some(candidate)) => observe_locations(
+            layout,
+            plan,
+            replacement,
+            candidate,
+            retired_only,
+            NamespacePermissions::ReceiptStrict,
+            true,
+        )?,
+        (None, _) if !retired_only => plan
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect(),
+        _ => return Err(changed()),
+    };
+    let mut expected_root = std::collections::BTreeSet::from([
+        RUNTIMES.to_owned(),
+        "bin".to_owned(),
+        crate::update::PENDING.to_owned(),
+    ]);
+    for placement in &placements {
+        let first = placement
+            .iter()
+            .next()
+            .and_then(|name| name.to_str())
+            .ok_or_else(changed)?;
+        expected_root.insert(first.to_owned());
+    }
+    let names: Vec<_> = expected_root.iter().map(String::as_str).collect();
+    exact_children(root, &names)?;
+    let mut parents = Vec::new();
+    for path in [root.to_owned(), root.join(RUNTIMES)]
+        .into_iter()
+        .chain(expected_root.contains(BACKUP).then(|| root.join(BACKUP)))
+    {
+        let opened = open_directory(&path)?;
+        crate::require_plain_unix_descriptor_permissions(&path, &opened)?;
+        let meta = opened.metadata().map_err(|e| InstallError::io(&path, e))?;
+        if meta.dev() != metadata(root)?.dev() {
+            return Err(changed());
+        }
+        require_directory(&path, &opened)?;
+        parents.push(identity(&meta));
+    }
+    let candidate_physical = candidate
+        .map(|id| {
+            let path = layout.runtime_dir(id);
+            if metadata(&path)?.dev() != metadata(root)?.dev() {
+                return Err(changed());
+            }
+            fingerprint_with_permissions(&path, false, NamespacePermissions::ReceiptStrict)
+        })
+        .transpose()?;
+    Ok(ReceiptTopologyObservation {
+        placements,
+        parents,
+        candidate_physical,
+    })
 }
 
 fn inspect_runtime(
@@ -833,6 +993,10 @@ fn hash_tree(
         if before.nlink() != 1 {
             return Err(changed());
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if permissions == NamespacePermissions::ReceiptStrict {
+            crate::legacy_permissions::no_link_acl(path)?;
+        }
         let target = fs::read_link(path).map_err(|e| InstallError::io(path, e))?;
         field(hash, target.as_os_str().as_encoded_bytes());
     } else {
@@ -852,6 +1016,10 @@ fn hash_tree(
             &file.metadata().map_err(|e| InstallError::io(path, e))?,
         ) {
             return Err(changed());
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if permissions == NamespacePermissions::ReceiptStrict {
+            crate::require_plain_unix_descriptor_permissions(path, &file)?;
         }
         if before.is_dir() {
             let mut children = fs::read_dir(path)
