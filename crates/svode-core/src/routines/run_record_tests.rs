@@ -580,6 +580,19 @@ async fn original_schema_and_readers_remain_compatible_without_activating_writer
     );
     let pending = record(&a, "old-pending").await;
     assert!(pending.admission.is_none());
+    let scope = boot_scope(&metadata(), "old-pending");
+    assert_eq!(
+        recover_admitted_run_after_boot(
+            &a,
+            &scope,
+            LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()),
+            time(ENDED),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::WrongOwner
+    );
+    assert_eq!(record(&a, "old-pending").await, pending);
     assert_eq!(pending.trigger_type, "manual");
     assert!(pending.terminal_status.is_none());
     assert_eq!(
@@ -1034,6 +1047,13 @@ async fn old_admission_without_boot_metadata_cannot_gain_witness_on_replay_case(
             .prior_boot_cessation(&scope, Some(current))
             .is_none()
     );
+    assert_eq!(
+        recover_admitted_run_after_boot(&a, &scope, Some(current), time(ENDED))
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(record(&a, "accepted").await, original);
     assert!(
         record(&a, "accepted")
             .await
@@ -1139,6 +1159,25 @@ async fn invalid_boot_witness_is_rejected_at_admission_and_durable_readback_case
             .await
             .unwrap();
         assert!(read_run_by_id(&a, "accepted").await.is_err());
+        assert!(
+            recover_admitted_run_after_boot(
+                &a,
+                &boot_scope(&admission, "accepted"),
+                Some(observe(machine, Uuid::new_v4())),
+                time(ENDED),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT admission_json FROM routine_runs WHERE routine_run_id = 'accepted'"
+            )
+            .fetch_one(&a)
+            .await
+            .unwrap(),
+            damaged.to_string()
+        );
         let mut legacy_compatible = admission.clone();
         legacy_compatible.boot_witness = None;
         assert!(
@@ -1199,4 +1238,245 @@ async fn boot_witness_never_attaches_to_runtime_only_action_case(platform: BootP
         admit_run(&a, request).await.unwrap(),
         RoutineRunAdmitResult::Admitted(_)
     ));
+}
+
+#[tokio::test]
+async fn boot_recovery_validates_exact_admission_and_settles_once_after_reopen() {
+    for platform in BootPlatform::ALL {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routines.db");
+        let a = pool(&path).await;
+        let mut admission = metadata();
+        let scope = boot_scope(&admission, "accepted");
+        let boot = Uuid::new_v4();
+        let next_boot = Uuid::new_v4();
+        let machine = scope.runtime.machine_id;
+        let observation = platform.observe(machine, boot);
+        let changed = platform.observe(machine, next_boot);
+        admission.boot_witness = RoutineBootWitness::new(scope.clone(), observation.unwrap());
+        let key = Some(Uuid::new_v4());
+        let def = definition();
+        admit_run(&a, run("accepted", &def, &admission, key))
+            .await
+            .unwrap();
+        assert_eq!(
+            change_admitted_run(
+                &a,
+                "accepted",
+                admission.runtime,
+                time(LATER),
+                RoutineRunChange::FirstPrompt,
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        assert_eq!(
+            change_admitted_run(
+                &a,
+                "accepted",
+                admission.runtime,
+                time(LATER),
+                RoutineRunChange::LinkSession {
+                    source_session_id: "real",
+                    agent_session_id: "codex:real",
+                },
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        a.close().await;
+        let b = pool(&path).await;
+        let accepted = record(&b, "accepted").await;
+        assert!(accepted.blocks_relaunch(&RoutineLiveEvidence::default()));
+
+        for unproven in [
+            None,
+            observation,
+            platform.observe(Uuid::new_v4(), next_boot),
+            platform.other().observe(machine, next_boot),
+        ] {
+            assert_eq!(
+                recover_admitted_run_after_boot(&b, &scope, unproven, time(ENDED))
+                    .await
+                    .unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+        }
+        for wrong in [
+            RoutineBootScope {
+                project_id: "other".into(),
+                ..scope.clone()
+            },
+            RoutineBootScope {
+                owner: RoutineOwnerDescriptor {
+                    space_id: "other".into(),
+                    ..scope.owner.clone()
+                },
+                ..scope.clone()
+            },
+            RoutineBootScope {
+                routine_id: "other".into(),
+                ..scope.clone()
+            },
+            RoutineBootScope {
+                launch_id: "other".into(),
+                ..scope.clone()
+            },
+        ] {
+            assert_eq!(
+                recover_admitted_run_after_boot(&b, &wrong, changed, time(ENDED))
+                    .await
+                    .unwrap(),
+                RoutineRunChangeResult::InvalidTransition
+            );
+        }
+        let replacement = RoutineBootScope {
+            runtime: RoutineExecutionOwner {
+                instance_id: Uuid::new_v4(),
+                ..scope.runtime
+            },
+            ..scope.clone()
+        };
+        assert_eq!(
+            recover_admitted_run_after_boot(&b, &replacement, changed, time(ENDED))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::WrongOwner
+        );
+        let other = RoutineBootScope {
+            routine_run_id: "other".into(),
+            ..scope.clone()
+        };
+        assert_eq!(
+            recover_admitted_run_after_boot(&b, &other, changed, time(ENDED))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::NotFound
+        );
+        // A reboot proof does not override ordinary monotonic write times.
+        assert_eq!(
+            recover_admitted_run_after_boot(&b, &scope, changed, time(ACCEPTED))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(record(&b, "accepted").await, accepted);
+        assert_eq!(
+            admit_run(&b, run("other", &def, &admission, key))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Existing(accepted.clone())
+        );
+
+        assert_eq!(
+            recover_admitted_run_after_boot(&b, &scope, changed, time(ENDED))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::Applied
+        );
+        b.close().await;
+        let c = pool(&path).await;
+        let terminal = record(&c, "accepted").await;
+        let expected = RoutineRunRecord {
+            terminal_status: Some(RoutineRunTerminalStatus::Interrupted),
+            reason_code: Some(RoutineRunReasonCode::OwnerLost),
+            terminal_observed_at: Some(ENDED.into()),
+            session_status: None,
+            updated_at: ENDED.into(),
+            ..accepted
+        };
+        assert_eq!(terminal, expected);
+        assert!(!terminal.blocks_relaunch(&RoutineLiveEvidence::default()));
+        assert_eq!(
+            recover_admitted_run_after_boot(&c, &scope, changed, time(ENDED))
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(
+            change_admitted_run(
+                &c,
+                "accepted",
+                admission.runtime,
+                time(ENDED),
+                RoutineRunChange::Settle {
+                    status: RoutineRunTerminalStatus::Done,
+                    reason: None,
+                    detail: None,
+                    refusal: None
+                },
+            )
+            .await
+            .unwrap(),
+            RoutineRunChangeResult::Settled
+        );
+        assert_eq!(
+            admit_run(&c, run("other", &def, &admission, key))
+                .await
+                .unwrap(),
+            RoutineRunAdmitResult::Existing(terminal.clone())
+        );
+        assert_eq!(record(&c, "accepted").await, terminal);
+        assert!(read_run_by_id(&c, "other").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn boot_recovery_and_late_writer_can_settle_the_run_only_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let a = pool(&path).await;
+    let b = pool(&path).await;
+    let mut admission = metadata();
+    let scope = boot_scope(&admission, "race");
+    let observation =
+        LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4());
+    admission.boot_witness = RoutineBootWitness::new(scope.clone(), observation.unwrap());
+    let changed = LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4());
+    admit_run(&a, run("race", &definition(), &admission, None))
+        .await
+        .unwrap();
+    let (recovery, late_writer) = tokio::join!(
+        recover_admitted_run_after_boot(&a, &scope, changed, time(ENDED)),
+        change_admitted_run(
+            &b,
+            "race",
+            admission.runtime,
+            time(ENDED),
+            RoutineRunChange::Settle {
+                status: RoutineRunTerminalStatus::Done,
+                reason: None,
+                detail: None,
+                refusal: None,
+            }
+        )
+    );
+    let terminal = record(&b, "race").await;
+    match (recovery.unwrap(), late_writer.unwrap()) {
+        (RoutineRunChangeResult::Applied, RoutineRunChangeResult::Settled) => {
+            assert_eq!(
+                terminal.terminal_status,
+                Some(RoutineRunTerminalStatus::Interrupted)
+            );
+            assert_eq!(terminal.reason_code, Some(RoutineRunReasonCode::OwnerLost));
+        }
+        (RoutineRunChangeResult::InvalidTransition, RoutineRunChangeResult::Applied) => {
+            assert_eq!(
+                terminal.terminal_status,
+                Some(RoutineRunTerminalStatus::Done)
+            );
+            assert!(terminal.reason_code.is_none());
+        }
+        other => panic!("unexpected settlement race: {other:?}"),
+    }
+    assert_eq!(record(&a, "race").await, terminal);
+    assert_eq!(
+        recover_admitted_run_after_boot(&a, &scope, changed, time(ENDED))
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(record(&a, "race").await, terminal);
 }

@@ -1203,3 +1203,286 @@ async fn legacy_remote_winner_with_identical_installation_and_time_is_not_our_at
     assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
     assert!(pending_remote_claims(&db).await.unwrap().is_empty());
 }
+
+fn attach_boot_witness(
+    request: &mut AutomaticAdmission,
+) -> (RoutineBootScope, LocalBootObservation) {
+    let scope = RoutineBootScope {
+        project_id: request.admission.project_id.clone(),
+        owner: request.admission.owner.clone(),
+        runtime: request.admission.runtime,
+        routine_id: request.routine_id.clone(),
+        routine_run_id: request.routine_run_id.clone(),
+        launch_id: request.launch_id.clone().unwrap(),
+    };
+    let boot =
+        LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()).unwrap();
+    request.admission.boot_witness = Some(RoutineBootWitness::new(scope.clone(), boot).unwrap());
+    let changed =
+        LocalBootObservation::from_linux_read(scope.runtime.machine_id, Uuid::new_v4()).unwrap();
+    (scope, changed)
+}
+
+#[tokio::test]
+async fn boot_recovery_keeps_automatic_pre_action_failure_and_requires_its_journal() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = pool(&temp.path().join("pre-action.db")).await;
+    let owner = runtime();
+    let mut request = schedule_request("repo", "scheduled", owner);
+    let (scope, changed) = attach_boot_witness(&mut request);
+    seed_schedule(&db).await;
+    let AutomaticAdmitResult::Admitted(admitted) =
+        admit_local_automatic(&db, &request, date(NEXT).unwrap())
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    // Positive boot evidence cannot turn a failure before action into an
+    // interrupted execution. Nothing in this path grants action permission.
+    assert_eq!(
+        operational::recover_admitted_run_after_boot(
+            &db,
+            &scope,
+            Some(changed),
+            date(LATER).unwrap(),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        operational::read_run_by_id(&db, "scheduled").await.unwrap(),
+        Some(*admitted)
+    );
+    assert_eq!(
+        recover_automatic_before_action(
+            &db,
+            "scheduled",
+            EndedRoutineOwner { owner },
+            date(LATER).unwrap(),
+        )
+        .await
+        .unwrap(),
+        AutomaticRecoveryResult::FailedBeforeAction
+    );
+    let failed = operational::read_run_by_id(&db, "scheduled")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        failed.terminal_status,
+        Some(RoutineRunTerminalStatus::Failed)
+    );
+    assert_eq!(
+        failed.reason_code,
+        Some(RoutineRunReasonCode::DispatchFailed)
+    );
+    assert_eq!(
+        operational::recover_admitted_run_after_boot(
+            &db,
+            &scope,
+            Some(changed),
+            date(NEXT).unwrap(),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        operational::read_run_by_id(&db, "scheduled").await.unwrap(),
+        Some(failed)
+    );
+    assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
+    assert_eq!(run_count(&db).await, 1);
+    assert_eq!(local_claim_count(&db).await, 1);
+
+    // A row by itself, without a corresponding automatic journal, cannot
+    // be recovered as an execution whose action had permission. The normal
+    // compatibility read path doesn't reconstruct the missing evidence.
+    let missing = pool(&temp.path().join("missing-journal.db")).await;
+    let RoutineRunAdmitResult::Admitted(record) =
+        operational::admit_run(&missing, request.run().unwrap())
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        operational::recover_admitted_run_after_boot(
+            &missing,
+            &scope,
+            Some(changed),
+            date(LATER).unwrap(),
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    assert_eq!(
+        operational::read_run_by_id(&missing, "scheduled")
+            .await
+            .unwrap(),
+        Some(record)
+    );
+}
+
+#[tokio::test]
+async fn boot_recovery_settles_permitted_automatic_event_atomically_and_never_replays() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("routines.db");
+    let db = pool(&path).await;
+    let owner = runtime();
+    let mut request = event_request("repo", "agent", owner);
+    request.definition.action = RoutineAction::RunAgent {
+        executor: "actor".into(),
+    };
+    request.admission.executor = RoutineExecutionAgent::Agent {
+        actor_id: "actor".into(),
+        agent: Some("codex".into()),
+    };
+    request.launch_id = Some("agent".into());
+    let (scope, changed) = attach_boot_witness(&mut request);
+    seed_event(&db).await;
+    let AutomaticAdmitResult::Admitted(admitted) =
+        admit_local_automatic(&db, &request, date(NEXT).unwrap())
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    let admitted = *admitted;
+    assert!(permit_automatic_action(&db, "agent", owner).await.unwrap());
+    db.close().await;
+    let db = pool(&path).await;
+    assert_eq!(
+        event_state(&db).await,
+        ("active".into(), Some("agent".into()))
+    );
+    assert_eq!(
+        recover_automatic_before_action(
+            &db,
+            "agent",
+            EndedRoutineOwner { owner },
+            date(LATER).unwrap(),
+        )
+        .await
+        .unwrap(),
+        AutomaticRecoveryResult::RequiresExecutionEvidence
+    );
+    // The exact permission must still refer to the run's active event.
+    sqlx::query("UPDATE routine_event_queue SET state='completed' WHERE queue_key='queue'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        operational::recover_admitted_run_after_boot(
+            &db,
+            &scope,
+            Some(changed),
+            date(LATER).unwrap()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        operational::read_run_by_id(&db, "agent").await.unwrap(),
+        Some(admitted.clone())
+    );
+    sqlx::query("UPDATE routine_event_queue SET state='active' WHERE queue_key='queue'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // Failure while settling the active event rolls back the interrupted
+    // run too. A successful fresh recovery finishes both rows once.
+    sqlx::query("CREATE TRIGGER fail_recovery BEFORE UPDATE OF state ON routine_event_queue WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT, 'fixture crash boundary'); END")
+        .execute(&db).await.unwrap();
+    assert!(
+        operational::recover_admitted_run_after_boot(
+            &db,
+            &scope,
+            Some(changed),
+            date(LATER).unwrap(),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        operational::read_run_by_id(&db, "agent").await.unwrap(),
+        Some(admitted.clone())
+    );
+    assert_eq!(
+        event_state(&db).await,
+        ("active".into(), Some("agent".into()))
+    );
+    sqlx::query("DROP TRIGGER fail_recovery")
+        .execute(&db)
+        .await
+        .unwrap();
+    let other = pool(&path).await;
+    let (one, two) = tokio::join!(
+        operational::recover_admitted_run_after_boot(
+            &db,
+            &scope,
+            Some(changed),
+            date(LATER).unwrap()
+        ),
+        operational::recover_admitted_run_after_boot(
+            &other,
+            &scope,
+            Some(changed),
+            date(LATER).unwrap()
+        )
+    );
+    assert!(matches!(
+        (one.unwrap(), two.unwrap()),
+        (
+            RoutineRunChangeResult::Applied,
+            RoutineRunChangeResult::InvalidTransition
+        ) | (
+            RoutineRunChangeResult::InvalidTransition,
+            RoutineRunChangeResult::Applied
+        )
+    ));
+    let terminal = RoutineRunRecord {
+        terminal_status: Some(RoutineRunTerminalStatus::Interrupted),
+        reason_code: Some(RoutineRunReasonCode::OwnerLost),
+        terminal_observed_at: Some(LATER.into()),
+        updated_at: LATER.into(),
+        session_status: None,
+        ..admitted
+    };
+    assert_eq!(
+        operational::read_run_by_id(&other, "agent").await.unwrap(),
+        Some(terminal)
+    );
+    assert_eq!(
+        event_state(&other).await,
+        ("failed".into(), Some("agent".into()))
+    );
+    assert_eq!(
+        recover_automatic_before_action(
+            &other,
+            "agent",
+            EndedRoutineOwner { owner },
+            date(NEXT).unwrap()
+        )
+        .await
+        .unwrap(),
+        AutomaticRecoveryResult::AlreadySettled
+    );
+    assert!(
+        !permit_automatic_action(&other, "agent", owner)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        admit_local_automatic(&other, &request, date(NEXT).unwrap())
+            .await
+            .unwrap(),
+        AutomaticAdmitResult::Consumed
+    );
+    assert_eq!(run_count(&other).await, 1);
+    assert_eq!(local_claim_count(&other).await, 1);
+}

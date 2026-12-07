@@ -3,6 +3,7 @@ use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use super::RoutineStoreError;
+use super::boot_witness::{LocalBootObservation, RoutineBootScope};
 use super::model::{
     RoutineAction, RoutineCatalogSnapshot, RoutineDefinition, RoutineExecutionAgent,
     RoutineExecutionOwner, RoutineExecutionTrigger, RoutineLaunchRefusal, RoutineOwnerDescriptor,
@@ -753,8 +754,8 @@ pub(super) async fn run_by_id(
 }
 
 /// The durable lifecycle writes carry the identity of the original execution
-/// owner. A new runtime may not impersonate it. The recovery proof and its
-/// specialised settlement path belong to the later recovery slice.
+/// owner. A new runtime may not impersonate it; boot recovery uses a
+/// separate proof-checked settlement path.
 pub enum RoutineRunChange<'a> {
     State(RoutineRunLiveState),
     FirstPrompt,
@@ -832,6 +833,57 @@ pub async fn change_admitted_run(
         return Ok(WrongOwner);
     }
     let result = apply_run_change(&mut transaction, &record, observed_at, change).await?;
+    transaction.commit().await?;
+    Ok(result)
+}
+
+/// Settle the exact admitted local ACP run after a proven boot boundary.
+/// The accepting host must independently establish the old owner's end and
+/// the exact physical project and installation under its project lease
+/// before supplying the verified scope and trusted local boot observation.
+/// Neither this API nor a boot ID establishes that host-side authority.
+///
+/// Re-read the immutable boot witness and action permission in the same
+/// write transaction as the settlement. The original owner is never
+/// impersonated; a refused or already settled run is not changed, and no
+/// work or dispatch permission is created.
+pub async fn recover_admitted_run_after_boot(
+    pool: &SqlitePool,
+    verified_scope: &RoutineBootScope,
+    observation: Option<LocalBootObservation>,
+    observed_at: DateTime<Utc>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    use RoutineRunChangeResult::*;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(record) = run_by_id(&mut transaction, &verified_scope.routine_run_id).await? else {
+        return Ok(NotFound);
+    };
+    if record
+        .admission
+        .as_ref()
+        .is_none_or(|metadata| metadata.runtime != verified_scope.runtime)
+    {
+        return Ok(WrongOwner);
+    }
+    if record
+        .prior_boot_cessation(verified_scope, observation)
+        .is_none()
+        || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
+    {
+        return Ok(InvalidTransition);
+    }
+    let result = apply_run_change(
+        &mut transaction,
+        &record,
+        observed_at,
+        RoutineRunChange::Settle {
+            status: RoutineRunTerminalStatus::Interrupted,
+            reason: Some(RoutineRunReasonCode::OwnerLost),
+            detail: None,
+            refusal: None,
+        },
+    )
+    .await?;
     transaction.commit().await?;
     Ok(result)
 }

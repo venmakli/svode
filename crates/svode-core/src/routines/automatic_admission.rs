@@ -835,6 +835,45 @@ async fn settle_before_action(
     Ok(())
 }
 
+/// Recovery of potentially started work must not treat an absent automatic
+/// journal as action permission. An admitted automatic run without permission
+/// keeps the separate failure-before-action recovery path.
+pub(super) async fn recovery_action_permitted(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+) -> Result<bool, RoutineStoreError> {
+    let Some(metadata) = record.admission.as_ref() else {
+        return Ok(false);
+    };
+    match (
+        &metadata.trigger,
+        &metadata.initiator,
+        journal_by_run(connection, &record.routine_run_id).await?,
+    ) {
+        (RoutineExecutionTrigger::Manual, RoutineRunInitiator::Explicit { .. }, None) => Ok(true),
+        (
+            RoutineExecutionTrigger::Schedule { .. } | RoutineExecutionTrigger::Event { .. },
+            RoutineRunInitiator::Automatic { .. },
+            Some(row),
+        ) => {
+            row.verify_run(record)?;
+            if row.phase != "action_permitted" {
+                return Ok(false);
+            }
+            if row.event_queue_key.is_some()
+                && admitted_event_state(connection, &row, &record.routine_run_id)
+                    .await?
+                    .as_deref()
+                    != Some("active")
+            {
+                return Err(invalid("automatic run lost its admitted event"));
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(super) async fn allows_run_change(
     connection: &mut SqliteConnection,
     record: &RoutineRunRecord,
