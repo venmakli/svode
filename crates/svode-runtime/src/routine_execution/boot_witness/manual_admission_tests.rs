@@ -2,8 +2,16 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use svode_core::routines::{
+    automatic_admission::{
+        AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination, PrepareRemoteResult,
+        prepare_remote_automatic,
+    },
+    model::{CollectionEvent, MissedRuns, RoutineTimeBasis},
+    operational::{RoutineScheduleState, schedule_state, write_schedule_state},
+};
 
-struct ManualFixture {
+struct AdmissionFixture {
     f: Fixture,
     host: Arc<RuntimeHost>,
     owner: LocalOwner,
@@ -14,10 +22,21 @@ struct ManualFixture {
     definition: RoutineDefinition,
 }
 
-impl ManualFixture {
+impl AdmissionFixture {
     async fn new() -> Self {
+        Self::new_with_event_collection(false).await
+    }
+
+    async fn new_with_event_collection(event: bool) -> Self {
         let (f, host, owner, lease) = Fixture::new(true).await;
-        let scope = f.scope(&host, "initial");
+        let mut scope = f.scope(&host, "initial");
+        if event {
+            let tasks = f.space.join("tasks");
+            fs::create_dir(&tasks).unwrap();
+            fs::write(tasks.join("schema.yaml"), "name: Tasks\n").unwrap();
+            scope.owner.kind = RoutineOwnerKind::Collection;
+            scope.owner.owner_path = "tasks".into();
+        }
         let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
         let runtime = open_prepared_runtime(&source, &lease).await;
         let lifecycle = lifecycle_for(&host);
@@ -83,7 +102,7 @@ impl ManualFixture {
         work: &WorkLease,
         operation_key: Option<Uuid>,
         fingerprint: &str,
-    ) -> Result<PreparedManualAdmissionResult, PreparedManualAdmissionError> {
+    ) -> Result<PreparedManualAdmissionResult, PreparedRoutineAdmissionError> {
         let admission = self.admission(scope);
         self.prepared(scope.clone())
             .admit_manual(
@@ -125,6 +144,28 @@ impl ManualFixture {
     }
 
     fn launch(&self, run_id: &str, scope_id: Uuid, intent: Uuid) -> AcpLaunch {
+        self.launch_checked(run_id, scope_id, intent, false)
+    }
+
+    fn launch_checked(
+        &self,
+        run_id: &str,
+        scope_id: Uuid,
+        intent: Uuid,
+        automatic: bool,
+    ) -> AcpLaunch {
+        // Fixture-only IDs are hardcoded alphanumeric/hyphen strings.
+        assert!(
+            run_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        );
+        let mut check = format!(
+            "SELECT json_extract(r.execution_scope_json, '$.id') FROM routine_runs r WHERE r.routine_run_id = '{run_id}'"
+        );
+        if automatic {
+            check.push_str(" AND EXISTS(SELECT 1 FROM routine_automatic_admissions a JOIN routine_automatic_leases l USING(run_key) WHERE a.routine_run_id = r.routine_run_id AND a.phase = 'action_permitted' AND a.attempt_json IS NULL AND l.routine_id = r.routine_id AND (a.event_queue_key IS NULL OR EXISTS(SELECT 1 FROM routine_event_queue q WHERE q.queue_key = a.event_queue_key AND q.state = 'active' AND json_extract(q.payload_json,'$.executionRunId') = r.routine_run_id)))");
+        }
         AcpLaunch {
             agent: "scripted".into(),
             program: PathBuf::from("/bin/sh"),
@@ -135,9 +176,9 @@ impl ManualFixture {
 printf entered > "$ENTERED"
 test -f "$DISCOVERY" || exit 71
 if [ -x /usr/bin/sqlite3 ]; then
-  actual=$(/usr/bin/sqlite3 -readonly "$DB" "SELECT json_extract(execution_scope_json, '$.id') FROM routine_runs WHERE routine_run_id = 'manual-real'")
+  actual=$(/usr/bin/sqlite3 -readonly "$DB" "$CHECK_SQL")
 else
-  actual=$(/usr/bin/python3 -c 'import pathlib, sqlite3, sys; db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True); print(db.execute("SELECT json_extract(execution_scope_json, ?) FROM routine_runs WHERE routine_run_id = ?", ("$.id", "manual-real")).fetchone()[0])' "$DB")
+  actual=$(/usr/bin/python3 -c 'import pathlib, sqlite3, sys; db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True); print(db.execute(sys.argv[2]).fetchone()[0])' "$DB" "$CHECK_SQL")
 fi
 [ "$actual" = "$SCOPE" ] || exit 72
 printf '%s' "$actual" > "$TRACE"
@@ -153,6 +194,7 @@ done
             environment: None,
             env: BTreeMap::from([
                 ("DB".into(), storage::database_path(&self.f.space).to_string_lossy().into_owned()),
+                ("CHECK_SQL".into(), check),
                 ("SCOPE".into(), scope_id.to_string()),
                 ("TRACE".into(), self.f.space.join(format!("{run_id}.exec")).to_string_lossy().into_owned()),
                 ("ENTERED".into(), self.f.space.join(format!("{run_id}.entered")).to_string_lossy().into_owned()),
@@ -177,7 +219,7 @@ done
     ignore = "requires an ordinary native Linux account and live systemd user manager"
 )]
 async fn manual_admission_native_commits_marker_before_row_and_reuses_exact_scope_at_exec() {
-    let x = ManualFixture::new().await;
+    let x = AdmissionFixture::new().await;
     let scope = x.scope("manual-real");
     let work = x.work(&scope);
     let former = x.lifecycle.status();
@@ -253,7 +295,7 @@ async fn manual_admission_native_commits_marker_before_row_and_reuses_exact_scop
         .unwrap();
     assert_eq!(started.session().session_id, "actual-manual-session");
     assert_eq!(
-        started.manual_discovery_marker().unwrap().intent_id(),
+        started.discovery_marker().unwrap().intent_id(),
         markers[0].intent_id()
     );
     assert_eq!(
@@ -329,7 +371,7 @@ async fn manual_admission_native_commits_marker_before_row_and_reuses_exact_scop
 
 #[tokio::test]
 async fn manual_admission_native_definite_refusals_clear_only_the_new_never_started_intent() {
-    let x = ManualFixture::new().await;
+    let x = AdmissionFixture::new().await;
     let first_scope = x.scope("original");
     let first_work = x.work(&first_scope);
     let operation = Uuid::new_v4();
@@ -395,7 +437,7 @@ async fn manual_admission_native_definite_refusals_clear_only_the_new_never_star
 
 #[tokio::test]
 async fn manual_admission_native_sql_error_keeps_marker_and_exact_protection() {
-    let x = ManualFixture::new().await;
+    let x = AdmissionFixture::new().await;
     sqlx::query("CREATE TRIGGER fixture_unknown BEFORE INSERT ON routine_runs BEGIN SELECT RAISE(ABORT, 'fixture'); END")
         .execute(&x.pool).await.unwrap();
     let scope = x.scope("unknown");
@@ -412,7 +454,7 @@ async fn manual_admission_native_sql_error_keeps_marker_and_exact_protection() {
 
 #[tokio::test]
 async fn manual_admission_native_wrong_work_and_retarget_refuse_without_execution() {
-    let x = ManualFixture::new().await;
+    let x = AdmissionFixture::new().await;
     let scope = x.scope("wrong-work");
     let work = x
         .lifecycle
@@ -484,7 +526,7 @@ async fn manual_admission_native_wrong_work_and_retarget_refuse_without_executio
 
 #[tokio::test]
 async fn manual_admission_native_wrong_run_and_claim_never_create_a_marker() {
-    let x = ManualFixture::new().await;
+    let x = AdmissionFixture::new().await;
     let scope = x.scope("wrong-request");
     let work = x.work(&scope);
     let admission = x.admission(&scope);
@@ -512,7 +554,7 @@ async fn manual_admission_native_wrong_run_and_claim_never_create_a_marker() {
             .await
             .is_err()
     );
-    let other = ManualFixture::new().await;
+    let other = AdmissionFixture::new().await;
     assert!(
         x.prepared(scope.clone())
             .admit_manual(
@@ -544,7 +586,7 @@ async fn manual_admission_native_wrong_run_and_claim_never_create_a_marker() {
 
 #[tokio::test]
 async fn manual_admission_native_replaced_marker_refuses_scoped_start() {
-    let x = ManualFixture::new().await;
+    let x = AdmissionFixture::new().await;
     let scope = x.scope("replace-discovery");
     let work = x.work(&scope);
     let PreparedManualAdmissionResult::Admitted(admitted) =
@@ -617,7 +659,7 @@ async fn manual_admission_native_replaced_marker_refuses_scoped_start() {
 
 #[tokio::test]
 async fn manual_admission_native_retarget_during_write_wait_refuses_before_admission() {
-    let x = ManualFixture::new().await;
+    let x = AdmissionFixture::new().await;
     let scope = x.scope("writer-wait");
     let work = x.work(&scope);
     let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
@@ -673,6 +715,709 @@ async fn manual_admission_native_retarget_during_write_wait_refuses_before_admis
             .is_none()
     );
     assert_eq!(x.marker_ids(), vec!["writer-wait"]);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+const AUTO_BEFORE: &str = "2026-12-05T11:30:00Z";
+const AUTO_DUE: &str = "2026-12-05T11:59:00Z";
+const AUTO_CLAIM: &str = "2026-12-05T12:00:00Z";
+const AUTO_NEXT: &str = "2026-12-05T13:00:00Z";
+
+fn automatic_schedule_state(checkpoint: &str, next: &str) -> RoutineScheduleState {
+    RoutineScheduleState {
+        definition_fingerprint: "fp".into(),
+        checkpoint_at: checkpoint.into(),
+        next_run_at: next.into(),
+    }
+}
+
+impl AdmissionFixture {
+    fn automatic_scope(&self, id: &str, event: bool) -> RoutineBootScope {
+        let mut scope = self.scope(id);
+        if event {
+            scope.owner.kind = RoutineOwnerKind::Collection;
+            scope.owner.owner_path = "tasks".into();
+        }
+        scope
+    }
+
+    fn automatic_definition(&self, event: bool) -> RoutineDefinition {
+        RoutineDefinition {
+            trigger: if event {
+                RoutineTrigger::Event {
+                    event: CollectionEvent::ItemCreated,
+                    match_: None,
+                }
+            } else {
+                RoutineTrigger::Schedule {
+                    cron: "0 * * * *".into(),
+                    time_basis: RoutineTimeBasis::Fixed {
+                        timezone: "UTC".into(),
+                    },
+                    missed_runs: MissedRuns::RunOnce,
+                }
+            },
+            ..self.definition.clone()
+        }
+    }
+
+    fn automatic_metadata(&self, scope: &RoutineBootScope, event: bool) -> RoutineRunAdmission {
+        RoutineRunAdmission {
+            trigger: if event {
+                RoutineExecutionTrigger::Event {
+                    event: CollectionEvent::ItemCreated,
+                    entry_path: "tasks/Item.md".into(),
+                }
+            } else {
+                RoutineExecutionTrigger::Schedule {
+                    nominal_civil_time: "2026-12-05T11:59".into(),
+                    due_at: AUTO_DUE.into(),
+                }
+            },
+            initiator: RoutineRunInitiator::Automatic {
+                participant_id: self.host.identity().owner().participant_id,
+            },
+            ..self.admission(scope)
+        }
+    }
+
+    fn automatic_coordination(event: bool) -> AutomaticCoordination {
+        if event {
+            AutomaticCoordination::Event {
+                queue_key: "queue".into(),
+                event_key: "event".into(),
+            }
+        } else {
+            AutomaticCoordination::Schedule {
+                expected: automatic_schedule_state(AUTO_BEFORE, AUTO_DUE),
+                next: automatic_schedule_state(AUTO_CLAIM, AUTO_NEXT),
+            }
+        }
+    }
+
+    async fn seed_automatic(&self, event: bool) {
+        if event {
+            let payload = serde_json::json!({
+                "repositoryPath": self.f.project.to_string_lossy(), "collectionPath": "tasks",
+                "entryPath": "tasks/Item.md", "eventType": "collection.entry_created",
+                "observedAt": AUTO_BEFORE, "sourceKind": "managed", "lineageDepth": 0
+            });
+            sqlx::query("INSERT INTO routine_event_queue (queue_key,event_key,owner_path,routine_id,definition_fingerprint,event_type,entry_path,payload_json,observed_at,state) VALUES ('queue','event','tasks','routine','fp','collection.entry_created','tasks/Item.md',?,?,'pending')")
+                .bind(payload.to_string()).bind(AUTO_BEFORE).execute(&self.pool).await.unwrap();
+        } else {
+            write_schedule_state(&self.pool, ".", "routine", "fp", AUTO_BEFORE, AUTO_DUE)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn automatic_admit(
+        &self,
+        scope: &RoutineBootScope,
+        work: &WorkLease,
+        repository: &str,
+        event: bool,
+    ) -> Result<PreparedAutomaticAdmissionResult, PreparedRoutineAdmissionError> {
+        let definition = self.automatic_definition(event);
+        let admission = self.automatic_metadata(scope, event);
+        self.prepared(scope.clone())
+            .admit_local_automatic(
+                &self.host,
+                &self.owner,
+                &self.lease,
+                &self.runtime,
+                &self.lifecycle,
+                work,
+                NewAdmittedRoutineRun {
+                    routine_run_id: &scope.routine_run_id,
+                    routine_id: &scope.routine_id,
+                    definition_fingerprint: "fp",
+                    definition: &definition,
+                    admission: &admission,
+                    operation_key: None,
+                    launch_id: Some(&scope.launch_id),
+                    accepted_at: accepted_at(),
+                },
+                repository,
+                Self::automatic_coordination(event),
+                AUTO_NEXT.parse().unwrap(),
+            )
+            .await
+    }
+
+    async fn assert_automatic_coordination(&self, event: bool, active: bool, run: &str) {
+        if event {
+            let (state, execution): (String, Option<String>) = sqlx::query_as(
+                "SELECT state, json_extract(payload_json, '$.executionRunId') FROM routine_event_queue WHERE queue_key='queue'",
+            ).fetch_one(&self.pool).await.unwrap();
+            assert_eq!(state, if active { "active" } else { "completed" });
+            assert_eq!(execution.as_deref(), Some(run));
+        } else {
+            assert_eq!(
+                schedule_state(&self.pool, ".", "routine").await.unwrap(),
+                Some(automatic_schedule_state(AUTO_CLAIM, AUTO_NEXT))
+            );
+        }
+    }
+}
+
+async fn run_prepared_local_automatic_native(event: bool) {
+    let x = AdmissionFixture::new_with_event_collection(event).await;
+    x.seed_automatic(event).await;
+    let id = if event {
+        "event-actual"
+    } else {
+        "schedule-actual"
+    };
+    let scope = x.automatic_scope(id, event);
+    let work = x.work(&scope);
+    let before = x.lifecycle.status();
+    let mut writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let admit = x.automatic_admit(&scope, &work, "repo", event);
+    let before_commit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                if fs::read_dir(x.f.config.join(".rt")).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("routine-discovery-v1-")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(x.lifecycle.status().work, before.work);
+        assert_ne!(x.lifecycle.status().confirmation, before.confirmation);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+                .fetch_one(&mut *writer)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+                .fetch_one(&mut *writer)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_admissions")
+                .fetch_one(&mut *writer)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(!x.f.space.join(format!("{id}.entered")).exists());
+        writer.rollback().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(admit, before_commit);
+    let PreparedAutomaticAdmissionResult::Admitted(admitted) = result.unwrap() else {
+        panic!("actual automatic run not admitted");
+    };
+    let record = admitted.record().clone();
+    let scope_id = record
+        .admission
+        .as_ref()
+        .unwrap()
+        .execution_scope_id
+        .unwrap();
+    let marker = x
+        .owner
+        .routine_discovery_inventory(&x.host)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(marker.routine_run_id(), id);
+    assert_eq!(marker.execution_scope_id(), Some(scope_id));
+    assert_eq!(read_run_by_id(&x.pool, id).await.unwrap(), Some(record));
+    // An actual committed permission (not just the row/checkpoint) must
+    // precede any physical process effect.
+    let phase: String =
+        sqlx::query_scalar("SELECT phase FROM routine_automatic_admissions WHERE routine_run_id=?")
+            .bind(id)
+            .fetch_one(&x.pool)
+            .await
+            .unwrap();
+    assert_eq!(phase, "action_permitted");
+    x.assert_automatic_coordination(event, true, id).await;
+    let retained = x.lifecycle.status();
+    let agents = x.agents();
+    let mut started = admitted
+        .start(
+            &x.host,
+            &x.owner,
+            &x.lease,
+            &x.runtime,
+            &x.lifecycle,
+            &work,
+            &agents,
+            x.launch_checked(id, scope_id, marker.intent_id(), true),
+            &LaunchValues::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started.discovery_marker().unwrap().intent_id(),
+        marker.intent_id()
+    );
+    assert_eq!(
+        started
+            .connection()
+            .execution_scope()
+            .unwrap()
+            .observation()
+            .id,
+        scope_id
+    );
+    assert_eq!(
+        fs::read_to_string(x.f.space.join(format!("{id}.exec"))).unwrap(),
+        scope_id.to_string()
+    );
+    assert_eq!(x.lifecycle.status(), retained);
+    started
+        .accept_prompt(
+            &x.host,
+            &x.owner,
+            &x.lease,
+            &x.runtime,
+            &[PromptPart::text("fixture")],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started
+            .observe_terminal(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap(),
+        Some(RoutineRunChangeResult::Applied)
+    );
+    let terminal = read_run_by_id(&x.pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        terminal.terminal_status,
+        Some(RoutineRunTerminalStatus::Done)
+    );
+    assert!(terminal.scope_cessation_at.is_none());
+    x.assert_automatic_coordination(event, false, id).await;
+
+    let prior = x.lifecycle.status().work;
+    for (repo, expected) in [
+        ("repo", AutomaticAdmitResult::Consumed),
+        ("another-repo", AutomaticAdmitResult::Blocked),
+    ] {
+        let next = x.automatic_scope(
+            if repo == "repo" {
+                "duplicate"
+            } else {
+                "blocked"
+            },
+            event,
+        );
+        let next_work = x.work(&next);
+        let PreparedAutomaticAdmissionResult::Refused {
+            result,
+            never_started_cleared: true,
+        } = x
+            .automatic_admit(&next, &next_work, repo, event)
+            .await
+            .unwrap()
+        else {
+            panic!("distinct definite nonadmission must clear only its own marker/Work")
+        };
+        assert_eq!(result, expected);
+        assert!(
+            read_run_by_id(&x.pool, &next.routine_run_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(next_work);
+        assert_eq!(x.lifecycle.status().work, prior);
+        assert_eq!(x.marker_ids(), vec![id]);
+    }
+    assert_eq!(read_run_by_id(&x.pool, id).await.unwrap(), Some(terminal));
+    agents
+        .runtime()
+        .close_connection(started.connection().connection())
+        .await
+        .unwrap();
+    drop(started);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn automatic_admission_native_schedule_marker_claim_permit_and_scope() {
+    run_prepared_local_automatic_native(false).await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn automatic_admission_native_event_marker_claim_permit_and_scope() {
+    run_prepared_local_automatic_native(true).await;
+}
+
+#[tokio::test]
+async fn automatic_admission_native_stale_legacy_consumed_and_same_id_hold() {
+    let x = AdmissionFixture::new().await;
+    let stale = x.automatic_scope("stale", false);
+    let stale_work = x.work(&stale);
+    let PreparedAutomaticAdmissionResult::Refused {
+        result: AutomaticAdmitResult::Stale,
+        never_started_cleared: true,
+    } = x
+        .automatic_admit(&stale, &stale_work, "repo", false)
+        .await
+        .unwrap()
+    else {
+        panic!("definite stale must clear")
+    };
+    drop(stale_work);
+    assert!(x.marker_ids().is_empty());
+    assert!(!x.lifecycle.has_pending_work());
+    x.seed_automatic(false).await;
+    let scope = x.automatic_scope("original-auto", false);
+    let work = x.work(&scope);
+    let PreparedAutomaticAdmissionResult::Admitted(admitted) = x
+        .automatic_admit(&scope, &work, "repo", false)
+        .await
+        .unwrap()
+    else {
+        panic!("admit original")
+    };
+    let record = admitted.record().clone();
+    let duplicate = x.work(&scope);
+    let PreparedAutomaticAdmissionResult::Refused {
+        result: AutomaticAdmitResult::Consumed,
+        never_started_cleared: false,
+    } = x
+        .automatic_admit(&scope, &duplicate, "repo", false)
+        .await
+        .unwrap()
+    else {
+        panic!("same ID cannot establish no-effect")
+    };
+    drop(duplicate);
+    assert_eq!(x.marker_ids(), vec!["original-auto", "original-auto"]);
+    assert_eq!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap(),
+        Some(record)
+    );
+    drop(admitted);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn automatic_admission_native_pending_intent_and_sql_error_keep_marker() {
+    use svode_core::git::access::RoutineClaimAttempt;
+    let x = AdmissionFixture::new().await;
+    x.seed_automatic(false).await;
+    let pending_scope = x.automatic_scope("pending", false);
+    let definition = x.automatic_definition(false);
+    let admission = x.automatic_metadata(&pending_scope, false);
+    let request = AutomaticAdmission::new(
+        "pending-repo",
+        AdmissionFixture::automatic_coordination(false),
+        NewAdmittedRoutineRun {
+            routine_run_id: &pending_scope.routine_run_id,
+            routine_id: &pending_scope.routine_id,
+            definition_fingerprint: "fp",
+            definition: &definition,
+            admission: &admission,
+            operation_key: None,
+            launch_id: Some(&pending_scope.launch_id),
+            accepted_at: accepted_at(),
+        },
+    )
+    .unwrap();
+    // Model an already persisted remote candidate in the isolated DB. The
+    // ordinary preparation transaction must record it; no remote is contacted.
+    let attempt: RoutineClaimAttempt = serde_json::from_value(serde_json::json!({
+        "repository_id": request.repository_id(),
+        "routine_id": request.routine_id(),
+        "payload": {
+            "run_key": request.run_key(),
+            "definition_hash": request.definition_fingerprint(),
+            "claimed_by": "fixture",
+            "claimed_at": accepted_at().timestamp(),
+            "attempt_id": Uuid::new_v4(),
+        },
+    }))
+    .unwrap();
+    assert!(matches!(
+        prepare_remote_automatic(&x.pool, &request, &attempt)
+            .await
+            .unwrap(),
+        PrepareRemoteResult::Prepared
+    ));
+    let blocked = x.automatic_scope("pending-blocked", false);
+    let work = x.work(&blocked);
+    let PreparedAutomaticAdmissionResult::Refused {
+        result: AutomaticAdmitResult::Blocked,
+        never_started_cleared: false,
+    } = x
+        .automatic_admit(&blocked, &work, "repo", false)
+        .await
+        .unwrap()
+    else {
+        panic!("pending intent must retain")
+    };
+    drop(work);
+    assert_eq!(x.marker_ids(), vec!["pending-blocked"]);
+    assert!(x.lifecycle.has_pending_work());
+    assert!(
+        read_run_by_id(&x.pool, &blocked.routine_run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let x = AdmissionFixture::new().await;
+    x.seed_automatic(false).await;
+    sqlx::query("CREATE TRIGGER refuse_auto BEFORE INSERT ON routine_automatic_admissions BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        .execute(&x.pool).await.unwrap();
+    let scope = x.automatic_scope("sql-error", false);
+    let work = x.work(&scope);
+    assert!(
+        x.automatic_admit(&scope, &work, "repo", false)
+            .await
+            .is_err()
+    );
+    assert!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+            .fetch_one(&x.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        schedule_state(&x.pool, ".", "routine").await.unwrap(),
+        Some(automatic_schedule_state(AUTO_BEFORE, AUTO_DUE))
+    );
+    assert_eq!(x.marker_ids(), vec!["sql-error"]);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
+async fn automatic_admission_native_changed_permission_refuses_before_effect() {
+    let x = AdmissionFixture::new().await;
+    x.seed_automatic(false).await;
+    let scope = x.automatic_scope("changed-permit", false);
+    let work = x.work(&scope);
+    let PreparedAutomaticAdmissionResult::Admitted(admitted) = x
+        .automatic_admit(&scope, &work, "repo", false)
+        .await
+        .unwrap()
+    else {
+        panic!("actual admission")
+    };
+    let scope_id = admitted
+        .record()
+        .admission
+        .as_ref()
+        .unwrap()
+        .execution_scope_id
+        .unwrap();
+    let marker = x
+        .owner
+        .routine_discovery_inventory(&x.host)
+        .unwrap()
+        .pop()
+        .unwrap();
+    sqlx::query(
+        "UPDATE routine_automatic_admissions SET run_key = 'wrong-key' WHERE routine_run_id = ?",
+    )
+    .bind(&scope.routine_run_id)
+    .execute(&x.pool)
+    .await
+    .unwrap();
+    let agents = x.agents();
+    assert!(
+        admitted
+            .start(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &x.lifecycle,
+                &work,
+                &agents,
+                x.launch_checked(&scope.routine_run_id, scope_id, marker.intent_id(), true),
+                &LaunchValues::default()
+            )
+            .await
+            .is_err()
+    );
+    assert!(!x.f.space.join("changed-permit.entered").exists());
+    assert_eq!(x.marker_ids(), vec!["changed-permit"]);
+    assert!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .execution_scope
+            .is_none()
+    );
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn automatic_admission_native_retarget_during_local_claim_wait_before_row() {
+    let x = AdmissionFixture::new().await;
+    x.seed_automatic(false).await;
+    let scope = x.automatic_scope("retarget-auto", false);
+    let work = x.work(&scope);
+    let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let accept = x.automatic_admit(&scope, &work, "repo", false);
+    let retarget = async {
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(x.f.config.join(".rt/p"))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let marker = fs::read_dir(x.f.config.join(".rt")).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("routine-discovery-v1-")
+                });
+                if marker && matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    if matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                        break;
+                    }
+                    probe.unlock().unwrap();
+                } else if marker {
+                    probe.unlock().unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        write_config(&x.f.project, r#"{"name":"Project","spaces":[]}"#);
+        writer.rollback().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(accept, retarget);
+    assert!(result.is_err());
+    assert!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+            .fetch_one(&x.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(x.marker_ids(), vec!["retarget-auto"]);
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn automatic_admission_native_lost_action_permission_after_admitted_keeps_original_fence() {
+    let x = AdmissionFixture::new().await;
+    x.seed_automatic(false).await;
+    // The existing local-claim transaction commits, but the existing
+    // separate one-use action permission cannot positively commit.
+    sqlx::query("CREATE TRIGGER refuse_action_permit BEFORE UPDATE OF phase ON routine_automatic_admissions WHEN NEW.phase = 'action_permitted' BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        .execute(&x.pool).await.unwrap();
+    let scope = x.automatic_scope("lost-permit", false);
+    let work = x.work(&scope);
+    assert!(
+        x.automatic_admit(&scope, &work, "repo", false)
+            .await
+            .is_err()
+    );
+    let record = read_run_by_id(&x.pool, &scope.routine_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.execution_scope.is_none());
+    assert!(record.terminal_status.is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id = 'lost-permit'"
+        )
+        .fetch_one(&x.pool)
+        .await
+        .unwrap(),
+        "admitted"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+            .fetch_one(&x.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        schedule_state(&x.pool, ".", "routine").await.unwrap(),
+        Some(automatic_schedule_state(AUTO_CLAIM, AUTO_NEXT))
+    );
+    assert_eq!(x.marker_ids(), vec!["lost-permit"]);
+    assert!(!x.f.space.join("lost-permit.entered").exists());
+
+    // A distinct repeat can return the existing consumed result without
+    // retrying permission or clearing the original potentially-live work.
+    let next = x.automatic_scope("repeat-permit", false);
+    let next_work = x.work(&next);
+    let PreparedAutomaticAdmissionResult::Refused {
+        result: AutomaticAdmitResult::Consumed,
+        never_started_cleared: true,
+    } = x
+        .automatic_admit(&next, &next_work, "repo", false)
+        .await
+        .unwrap()
+    else {
+        panic!("no re-permit/re-dispatch")
+    };
+    drop(next_work);
+    assert_eq!(x.marker_ids(), vec!["lost-permit"]);
+    assert_eq!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap(),
+        Some(record)
+    );
     drop(work);
     assert!(x.lifecycle.has_pending_work());
 }

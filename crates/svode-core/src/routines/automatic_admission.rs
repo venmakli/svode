@@ -142,7 +142,7 @@ impl AutomaticAdmission {
         }
     }
 
-    fn run(&self) -> Result<NewAdmittedRoutineRun<'_>, RoutineStoreError> {
+    pub(super) fn run(&self) -> Result<NewAdmittedRoutineRun<'_>, RoutineStoreError> {
         Ok(NewAdmittedRoutineRun {
             routine_run_id: &self.routine_run_id,
             routine_id: &self.routine_id,
@@ -333,24 +333,29 @@ pub(super) async fn has_pending_intent(
 }
 
 /// The same journal must not contain an automatic claim/intent belonging
-/// to a proposed manual run. Even a pending CAS has no committed run row
+/// to a proposed marked run. Even a pending CAS has no committed run row
 /// yet, so absence from routine_runs alone is not sufficient evidence.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) async fn conflicts_with_manual_no_effect(
+pub(super) async fn conflicts_with_marked_no_effect(
     connection: &mut SqliteConnection,
     owner_path: &str,
     routine_id: &str,
     run_id: &str,
+    launch_id: Option<&str>,
 ) -> Result<bool, RoutineStoreError> {
     let rows = sqlx::query(&format!(
-        "SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE routine_run_id = ? OR phase IN ('prepared', 'intent')"
+        "SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE routine_run_id = ? OR phase IN ('prepared', 'intent') OR (owner_path = ? AND routine_id = ? AND phase IN ('admitted', 'action_permitted') AND NOT EXISTS (SELECT 1 FROM routine_runs WHERE routine_runs.routine_run_id = routine_automatic_admissions.routine_run_id))"
     ))
     .bind(run_id)
+    .bind(owner_path)
+    .bind(routine_id)
     .fetch_all(connection)
     .await?;
     for row in rows {
         let row = journal_row(row)?;
-        if row.run_id.as_deref() == Some(run_id) {
+        // Same candidate, or a same-scope admitted/permit journal whose
+        // referenced run is missing: neither proves a distinct known run.
+        if row.run_id.is_some() {
             return Ok(true);
         }
         let intent = row
@@ -359,6 +364,7 @@ pub(super) async fn conflicts_with_manual_no_effect(
             .ok_or_else(|| invalid("missing automatic intent"))?;
         if (row.owner_path == owner_path && row.routine_id == routine_id)
             || intent.routine_run_id == run_id
+            || launch_id.is_some_and(|id| intent.launch_id.as_deref() == Some(id))
         {
             return Ok(true);
         }
@@ -504,12 +510,30 @@ pub async fn admit_local_automatic(
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
 ) -> Result<AutomaticAdmitResult, RoutineStoreError> {
+    validate_local_request(request, expires_at)?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = admit_local_automatic_on(&mut transaction, request, expires_at).await?;
+    transaction.commit().await?;
+    Ok(result)
+}
+
+fn validate_local_request(
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+) -> Result<(), RoutineStoreError> {
     request.validate()?;
     if expires_at < date(&request.accepted_at)? {
         return Err(invalid("invalid automatic lease expiry"));
     }
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(row) = journal_by_key(&mut transaction, request.run_key()).await? {
+    Ok(())
+}
+
+async fn admit_local_automatic_on(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+) -> Result<AutomaticAdmitResult, RoutineStoreError> {
+    if let Some(row) = journal_by_key(transaction, request.run_key()).await? {
         verify_scope(&row, request)?;
         return Ok(if row.intent.is_some() {
             AutomaticAdmitResult::Blocked
@@ -517,14 +541,14 @@ pub async fn admit_local_automatic(
             AutomaticAdmitResult::Consumed
         });
     }
-    if blocked(&mut transaction, request).await? {
+    if blocked(transaction, request).await? {
         return Ok(AutomaticAdmitResult::Blocked);
     }
-    if !coordination_is_current(&mut transaction, request).await? {
+    if !coordination_is_current(transaction, request).await? {
         return Ok(AutomaticAdmitResult::Stale);
     }
     let claimed = operational::claim_local_run_on(
-        &mut transaction,
+        transaction,
         request.run_key(),
         &request.routine_id,
         &request.accepted_at,
@@ -532,18 +556,179 @@ pub async fn admit_local_automatic(
     )
     .await?;
     if !claimed {
-        advance_coordination(&mut transaction, request, false).await?;
-        transaction.commit().await?;
+        advance_coordination(transaction, request, false).await?;
         return Ok(AutomaticAdmitResult::Consumed);
     }
-    let record = admit(&mut transaction, request).await?;
+    let record = admit(transaction, request).await?;
     sqlx::query(
         "INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, routine_run_id, event_queue_key, phase) VALUES (?, ?, ?, ?, ?, 'admitted')",
     ).bind(request.run_key()).bind(request.owner_path()).bind(&request.routine_id)
-        .bind(&request.routine_run_id).bind(request.queue_key()).execute(&mut *transaction).await?;
-    advance_coordination(&mut transaction, request, true).await?;
-    transaction.commit().await?;
+        .bind(&request.routine_run_id).bind(request.queue_key()).execute(&mut **transaction).await?;
+    advance_coordination(transaction, request, true).await?;
     Ok(AutomaticAdmitResult::Admitted(Box::new(record)))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn validate_marked_local_request(
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+) -> Result<(), RoutineStoreError> {
+    validate_local_request(request, expires_at)?;
+    if !matches!(
+        &request.admission.executor,
+        RoutineExecutionAgent::Agent { agent: Some(_), .. }
+    ) || request.admission.boot_witness.is_none()
+        || request.admission.execution_scope_id.is_none()
+    {
+        return Err(invalid("invalid prepared local ACP admission"));
+    }
+    Ok(())
+}
+
+/// The same local claim/coordination/admission transaction, with the
+/// verified host recheck after acquiring SQLite's writer. A distinct
+/// definite non-admission may clear only its own marker.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn admit_marked_local_automatic(
+    pool: &SqlitePool,
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(AutomaticAdmitResult, bool), RoutineStoreError> {
+    validate_marked_local_request(request, expires_at)?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck()?;
+    let result = admit_local_automatic_on(&mut transaction, request, expires_at).await?;
+    let no_effect = !matches!(&result, AutomaticAdmitResult::Admitted(_))
+        && operational::marked_candidate_absent(
+            &mut transaction,
+            request.owner_path(),
+            request.routine_id(),
+            &request.routine_run_id,
+            request.launch_id.as_deref(),
+        )
+        .await?
+        && marked_local_nonadmission_is_known(&mut transaction, request, &result).await?;
+    transaction.commit().await?;
+    Ok((result, no_effect))
+}
+
+/// A consumed key cannot be cleared merely because no new run appeared:
+/// read the actual journal and its associated old row, or the exact legacy
+/// local lease consumed by the existing claim algorithm. Foreign/unknown
+/// journal or blocking row keeps the candidate fenced.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn marked_local_nonadmission_is_known(
+    connection: &mut SqliteConnection,
+    request: &AutomaticAdmission,
+    result: &AutomaticAdmitResult,
+) -> Result<bool, RoutineStoreError> {
+    let same_source = |record: &RoutineRunRecord| {
+        record.admission.as_ref().is_some_and(|admission| {
+            admission.project_id == request.admission.project_id
+                && admission.owner == request.admission.owner
+                && admission.runtime == request.admission.runtime
+        })
+    };
+    if let Some(row) = journal_by_key(connection, request.run_key()).await? {
+        verify_scope(&row, request)?;
+        let Some(run_id) = row.run_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(record) = operational::run_by_id(connection, run_id).await? else {
+            return Ok(false);
+        };
+        return Ok(same_source(&record)
+            && row.event_queue_key.as_deref() == request.queue_key()
+            && record
+                .admission
+                .as_ref()
+                .is_some_and(|a| a.trigger == request.admission.trigger)
+            && known_previous_local_run(connection, &row, &record).await?);
+    }
+    match result {
+        AutomaticAdmitResult::Admitted(_) => Ok(false),
+        AutomaticAdmitResult::Consumed => {
+            let lease = sqlx::query_as::<_, (String, String, String)>(
+                "SELECT routine_id, leased_at, expires_at FROM routine_automatic_leases WHERE run_key = ?",
+            )
+            .bind(request.run_key())
+            .fetch_optional(connection)
+            .await?;
+            let Some((routine_id, leased_at, expires_at)) = lease else {
+                return Ok(false);
+            };
+            Ok(routine_id == request.routine_id() && date(&expires_at)? >= date(&leased_at)?)
+        }
+        AutomaticAdmitResult::Blocked => {
+            let Some(record) =
+                operational::blocking_run(connection, request.owner_path(), request.routine_id())
+                    .await?
+            else {
+                return Ok(false);
+            };
+            if !same_source(&record) {
+                return Ok(false);
+            }
+            operational::validate_inventory_admission(&record)?;
+            let journal = journal_by_run(connection, &record.routine_run_id).await?;
+            match (record.admission.as_ref().map(|a| &a.trigger), journal) {
+                (Some(RoutineExecutionTrigger::Manual), None) => Ok(true),
+                (
+                    Some(
+                        RoutineExecutionTrigger::Schedule { .. }
+                        | RoutineExecutionTrigger::Event { .. },
+                    ),
+                    Some(row),
+                ) => known_previous_local_run(connection, &row, &record).await,
+                _ => Ok(false),
+            }
+        }
+        AutomaticAdmitResult::Stale => Ok(true),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn known_previous_local_run(
+    connection: &mut SqliteConnection,
+    row: &JournalRow,
+    record: &RoutineRunRecord,
+) -> Result<bool, RoutineStoreError> {
+    operational::validate_inventory_admission(record)?;
+    row.verify_run(record)?;
+    if row.attempt.is_some() || row.intent.is_some() {
+        return Ok(false);
+    }
+    let lease = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT routine_id, leased_at, expires_at FROM routine_automatic_leases WHERE run_key = ?",
+    )
+    .bind(&row.run_key)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some((routine_id, leased_at, expires_at)) = lease else {
+        return Ok(false);
+    };
+    if routine_id != record.routine_id
+        || leased_at != record.created_at
+        || date(&expires_at)? < date(&leased_at)?
+    {
+        return Ok(false);
+    }
+    if row.event_queue_key.is_some() {
+        let expected = match record.terminal_status {
+            None => "active",
+            Some(RoutineRunTerminalStatus::Done) => "completed",
+            Some(_) => "failed",
+        };
+        if admitted_event_state(connection, row, &record.routine_run_id)
+            .await?
+            .as_deref()
+            != Some(expected)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Debug)]
@@ -780,7 +965,85 @@ pub async fn permit_automatic_action(
     run_id: &str,
     owner: RoutineExecutionOwner,
 ) -> Result<bool, RoutineStoreError> {
-    permit_automatic_action_inner(pool, run_id, owner, None).await
+    permit_automatic_action_inner(pool, run_id, owner, None, None, || Ok(())).await
+}
+
+/// Immutable handoff from this actual marked local admission. Used in
+/// the existing permit and scope-binding transactions, not as a second
+/// journal or reusable action token.
+pub(super) struct ExpectedLocalAutomatic<'a> {
+    pub request: &'a AutomaticAdmission,
+    pub expires_at: DateTime<Utc>,
+    pub record: &'a RoutineRunRecord,
+}
+
+impl ExpectedLocalAutomatic<'_> {
+    async fn matches(
+        &self,
+        connection: &mut SqliteConnection,
+        row: &JournalRow,
+        record: &RoutineRunRecord,
+    ) -> Result<bool, RoutineStoreError> {
+        validate_local_request(self.request, self.expires_at)?;
+        let run = self.request.run()?;
+        if row.run_key != self.request.run_key
+            || row.attempt.is_some()
+            || row.intent.is_some()
+            || row.event_queue_key.as_deref() != self.request.queue_key()
+            || record != self.record
+            || record.routine_run_id != run.routine_run_id
+            || record.routine_id != run.routine_id
+            || Some(record.launch_id.as_str()) != run.launch_id
+            || record.definition_fingerprint != run.definition_fingerprint
+            || record.definition_json != encode(run.definition)?
+            || record.admission.as_ref() != Some(run.admission)
+            || record.created_at != operational::timestamp(run.accepted_at)
+        {
+            return Ok(false);
+        }
+        row.verify_run(record)?;
+        let expires_at = operational::timestamp(self.expires_at);
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM routine_automatic_leases WHERE run_key = ? AND routine_id = ? AND leased_at = ? AND expires_at = ?)",
+        )
+        .bind(self.request.run_key())
+        .bind(run.routine_id)
+        .bind(&self.request.accepted_at)
+        .bind(expires_at)
+        .fetch_one(connection)
+        .await?)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn permit_marked_local_automatic_action(
+    pool: &SqlitePool,
+    expected: ExpectedLocalAutomatic<'_>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<bool, RoutineStoreError> {
+    validate_marked_local_request(expected.request, expected.expires_at)?;
+    permit_automatic_action_inner(
+        pool,
+        &expected.record.routine_run_id,
+        expected.request.admission.runtime,
+        None,
+        Some(&expected),
+        recheck,
+    )
+    .await
+}
+
+/// Read exact local permission again in the same actual scope binding
+/// transaction. A different journal/key/row cannot inherit the effect.
+pub(super) async fn exact_marked_local_action_permitted(
+    connection: &mut SqliteConnection,
+    record: &RoutineRunRecord,
+    expected: &ExpectedLocalAutomatic<'_>,
+) -> Result<bool, RoutineStoreError> {
+    let Some(row) = journal_by_run(connection, &record.routine_run_id).await? else {
+        return Ok(false);
+    };
+    Ok(row.phase == "action_permitted" && expected.matches(connection, &row, record).await?)
 }
 
 async fn permit_automatic_action_inner(
@@ -788,8 +1051,11 @@ async fn permit_automatic_action_inner(
     run_id: &str,
     owner: RoutineExecutionOwner,
     property: Option<&AdmittedPropertyAction>,
+    local: Option<&ExpectedLocalAutomatic<'_>>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<bool, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck()?;
     let Some(row) = journal_by_run(&mut transaction, run_id).await? else {
         return Ok(false);
     };
@@ -820,8 +1086,16 @@ async fn permit_automatic_action_inner(
     {
         return Ok(false);
     }
-    sqlx::query("UPDATE routine_automatic_admissions SET phase = 'action_permitted' WHERE routine_run_id = ?")
+    if let Some(expected) = local
+        && !expected.matches(&mut transaction, &row, &record).await?
+    {
+        return Ok(false);
+    }
+    let updated = sqlx::query("UPDATE routine_automatic_admissions SET phase = 'action_permitted' WHERE routine_run_id = ? AND phase = 'admitted'")
         .bind(run_id).execute(&mut *transaction).await?;
+    if updated.rows_affected() != 1 {
+        return Ok(false);
+    }
     transaction.commit().await?;
     Ok(true)
 }
@@ -1069,6 +1343,8 @@ pub async fn permit_admitted_property_action(
         &expected.record.routine_run_id,
         owner,
         Some(&expected),
+        None,
+        || Ok(()),
     )
     .await?;
     Ok(permitted.then_some(PermittedPropertyAction(expected)))

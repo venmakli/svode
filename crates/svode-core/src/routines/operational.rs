@@ -629,22 +629,40 @@ pub(super) async fn admit_marked_manual(
     recheck()?;
     let result = admit_run_in_transaction(&mut transaction, run).await?;
     let no_effect = !matches!(&result, RoutineRunAdmitResult::Admitted(_))
-        && !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE routine_run_id = ? OR launch_id = ?)",
-        )
-        .bind(run_id)
-        .bind(launch_id)
-        .fetch_one(&mut *transaction)
-        .await?
-        && !super::automatic_admission::conflicts_with_manual_no_effect(
+        && marked_candidate_absent(
             &mut transaction,
             &admission.owner.owner_path,
             routine_id,
             run_id,
+            launch_id,
         )
         .await?;
     transaction.commit().await?;
     Ok((result, no_effect))
+}
+
+/// Exact candidate absence in the actual concluded marked admission
+/// transaction. Neither an absent run nor an absent marker suffices alone:
+/// a prepared/CAS intent in the existing automatic journal also blocks.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn marked_candidate_absent(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    run_id: &str,
+    launch_id: Option<&str>,
+) -> Result<bool, RoutineStoreError> {
+    Ok(!sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE routine_run_id = ? OR launch_id = ?)",
+    )
+    .bind(run_id)
+    .bind(launch_id)
+    .fetch_one(&mut *connection)
+    .await?
+        && !super::automatic_admission::conflicts_with_marked_no_effect(
+            connection, owner_path, routine_id, run_id, launch_id,
+        )
+        .await?)
 }
 
 /// The caller may combine this admission with its local claim/checkpoint or
@@ -968,7 +986,9 @@ pub(super) async fn read_exact_discovery_settlement(
 /// Revalidate its immutable snapshot through the original admission rules;
 /// ordinary history readers and genuine pre-admission legacy rows retain
 /// their existing decoder and compatibility policy.
-fn validate_inventory_admission(record: &RoutineRunRecord) -> Result<(), RoutineStoreError> {
+pub(super) fn validate_inventory_admission(
+    record: &RoutineRunRecord,
+) -> Result<(), RoutineStoreError> {
     let Some(admission) = record.admission.as_ref() else {
         return Ok(());
     };
@@ -1398,6 +1418,43 @@ pub async fn bind_admitted_execution_scope(
     expected_boot: &super::boot_witness::RoutineBootWitness,
     witness: &crate::process::execution_scope::ExecutionScopeWitness,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    bind_admitted_execution_scope_inner(pool, scope, expected_boot, witness, None).await
+}
+
+/// The exact committed marked local automatic handoff must still own
+/// the one-use automatic permission when the actual process scope is
+/// crash-durably bound. Ordinary manual/legacy binding shares this owner.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub async fn bind_marked_local_automatic_execution_scope(
+    pool: &SqlitePool,
+    scope: &RoutineBootScope,
+    expected_boot: &super::boot_witness::RoutineBootWitness,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+    request: &super::automatic_admission::AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+    admitted: &RoutineRunRecord,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    bind_admitted_execution_scope_inner(
+        pool,
+        scope,
+        expected_boot,
+        witness,
+        Some(super::automatic_admission::ExpectedLocalAutomatic {
+            request,
+            expires_at,
+            record: admitted,
+        }),
+    )
+    .await
+}
+
+async fn bind_admitted_execution_scope_inner(
+    pool: &SqlitePool,
+    scope: &RoutineBootScope,
+    expected_boot: &super::boot_witness::RoutineBootWitness,
+    witness: &crate::process::execution_scope::ExecutionScopeWitness,
+    local: Option<super::automatic_admission::ExpectedLocalAutomatic<'_>>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     use RoutineRunChangeResult::*;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let Some(record) = run_by_id(&mut transaction, &scope.routine_run_id).await? else {
@@ -1418,6 +1475,16 @@ pub async fn bind_admitted_execution_scope(
         || !observed.valid()
         || !witness.awaiting_activation()
         || !super::automatic_admission::recovery_action_permitted(&mut transaction, &record).await?
+    {
+        return Ok(InvalidTransition);
+    }
+    if let Some(expected) = local
+        && !super::automatic_admission::exact_marked_local_action_permitted(
+            &mut transaction,
+            &record,
+            &expected,
+        )
+        .await?
     {
         return Ok(InvalidTransition);
     }

@@ -1,4 +1,4 @@
-//! Prepared explicit manual admission before any launch effect. The
+//! Prepared marked manual/automatic admission before any launch effect. The
 //! original Work's protection covers both the marker and the row commit.
 
 use super::*;
@@ -7,12 +7,14 @@ use crate::{
     local::{RoutineDiscoveryError, RoutineDiscoveryIntent, RoutineDiscoveryMarker},
 };
 use svode_core::routines::{
+    automatic_admission::{AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination},
     model::{RoutineExecutionTrigger, RoutineRunInitiator},
     operational::{NewAdmittedRoutineRun, RoutineRunAdmitResult, validate_admission},
+    store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult},
 };
 
 #[derive(Debug, thiserror::Error)]
-pub enum PreparedManualAdmissionError {
+pub enum PreparedRoutineAdmissionError {
     #[error(transparent)]
     Source(#[from] RoutineBootRecoveryError),
     #[error(transparent)]
@@ -24,29 +26,56 @@ pub enum PreparedManualAdmissionError {
 /// This is an internal prepared admission result, not a new product
 /// outcome. A refusal still carries the existing core result.
 pub enum PreparedManualAdmissionResult {
-    Admitted(Box<AdmittedManualRoutineExecution>),
+    Admitted(Box<AdmittedPreparedRoutineExecution>),
     Refused {
         result: Box<RoutineRunAdmitResult>,
         never_started_cleared: bool,
     },
 }
 
-/// Only the actual committed Admitted result constructs this one-shot
-/// handoff to the existing scoped start. It cannot be replayed from a row.
-pub struct AdmittedManualRoutineExecution {
-    prepared: PreparedLocalRoutineExecution,
-    start: ManualStart,
+/// Automatic outcomes keep the existing local claim/coordination result.
+pub enum PreparedAutomaticAdmissionResult {
+    Admitted(Box<AdmittedPreparedRoutineExecution>),
+    Refused {
+        result: AutomaticAdmitResult,
+        never_started_cleared: bool,
+    },
 }
 
-pub(super) struct ManualStart {
+enum PreparedAdmissionKind<'a> {
+    Manual,
+    LocalAutomatic {
+        repository_id: &'a str,
+        coordination: AutomaticCoordination,
+        expires_at: DateTime<Utc>,
+    },
+}
+
+enum PreparedMarkedResult {
+    Admitted(Box<AdmittedPreparedRoutineExecution>),
+    Refused {
+        result: Box<MarkedRoutineAdmitResult>,
+        never_started_cleared: bool,
+    },
+}
+
+/// Only the actual committed Admitted result constructs this one-shot
+/// handoff to the existing scoped start. It cannot be replayed from a row.
+pub struct AdmittedPreparedRoutineExecution {
+    prepared: PreparedLocalRoutineExecution,
+    start: MarkedStart,
+}
+
+pub(super) struct MarkedStart {
     pub(super) marker: RoutineDiscoveryMarker,
     pub(super) accepted: AcceptedHostWorkWitness,
     pub(super) protection: RoutineWorkProtection,
     pub(super) record: RoutineRunRecord,
     store: Arc<RoutineStoreState>,
+    pub(super) automatic: Option<(AutomaticAdmission, DateTime<Utc>)>,
 }
 
-impl ManualStart {
+impl MarkedStart {
     pub(super) async fn verify_marker(
         &self,
         host: &RuntimeHost,
@@ -63,7 +92,7 @@ impl ManualStart {
     }
 }
 
-impl AdmittedManualRoutineExecution {
+impl AdmittedPreparedRoutineExecution {
     pub fn record(&self) -> &RoutineRunRecord {
         &self.start.record
     }
@@ -92,7 +121,7 @@ impl AdmittedManualRoutineExecution {
                 launch,
                 values,
                 || observe_local_boot_session(host),
-                PreparedStart::Manual(Box::new(self.start)),
+                PreparedStart::Marked(Box::new(self.start)),
             )
             .await
     }
@@ -132,16 +161,124 @@ impl PreparedLocalRoutineExecution {
         lifecycle: &Lifecycle,
         work: &WorkLease,
         run: NewAdmittedRoutineRun<'_>,
-    ) -> Result<PreparedManualAdmissionResult, PreparedManualAdmissionError> {
+    ) -> Result<PreparedManualAdmissionResult, PreparedRoutineAdmissionError> {
+        match self
+            .admit_marked(
+                host,
+                owner,
+                lease,
+                runtime,
+                lifecycle,
+                work,
+                run,
+                PreparedAdmissionKind::Manual,
+            )
+            .await?
+        {
+            PreparedMarkedResult::Admitted(execution) => {
+                Ok(PreparedManualAdmissionResult::Admitted(execution))
+            }
+            PreparedMarkedResult::Refused {
+                result,
+                never_started_cleared,
+            } => {
+                let MarkedRoutineAdmitResult::Manual(result) = *result else {
+                    return Err(RoutineBootRecoveryError::WrongScope.into());
+                };
+                Ok(PreparedManualAdmissionResult::Refused {
+                    result,
+                    never_started_cleared,
+                })
+            }
+        }
+    }
+
+    /// Consume an exact already-resolved local automatic schedule/event
+    /// run_agent intent. The immutable automatic request is constructed
+    /// only after the original boot witness and scope are attached.
+    pub async fn admit_local_automatic(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        repository_id: &str,
+        coordination: AutomaticCoordination,
+        expires_at: DateTime<Utc>,
+    ) -> Result<PreparedAutomaticAdmissionResult, PreparedRoutineAdmissionError> {
+        match self
+            .admit_marked(
+                host,
+                owner,
+                lease,
+                runtime,
+                lifecycle,
+                work,
+                run,
+                PreparedAdmissionKind::LocalAutomatic {
+                    repository_id,
+                    coordination,
+                    expires_at,
+                },
+            )
+            .await?
+        {
+            PreparedMarkedResult::Admitted(execution) => {
+                Ok(PreparedAutomaticAdmissionResult::Admitted(execution))
+            }
+            PreparedMarkedResult::Refused {
+                result,
+                never_started_cleared,
+            } => {
+                let MarkedRoutineAdmitResult::LocalAutomatic(result) = *result else {
+                    return Err(RoutineBootRecoveryError::WrongScope.into());
+                };
+                Ok(PreparedAutomaticAdmissionResult::Refused {
+                    result,
+                    never_started_cleared,
+                })
+            }
+        }
+    }
+
+    async fn admit_marked(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        lifecycle: &Lifecycle,
+        work: &WorkLease,
+        run: NewAdmittedRoutineRun<'_>,
+        kind: PreparedAdmissionKind<'_>,
+    ) -> Result<PreparedMarkedResult, PreparedRoutineAdmissionError> {
         let wrong = || RoutineBootRecoveryError::WrongScope;
+        let valid_trigger = match &kind {
+            PreparedAdmissionKind::Manual => {
+                matches!(run.admission.trigger, RoutineExecutionTrigger::Manual)
+                    && matches!(
+                        run.admission.initiator,
+                        RoutineRunInitiator::Explicit { .. }
+                    )
+            }
+            PreparedAdmissionKind::LocalAutomatic { .. } => {
+                matches!(
+                    run.admission.trigger,
+                    RoutineExecutionTrigger::Schedule { .. }
+                        | RoutineExecutionTrigger::Event { .. }
+                ) && matches!(
+                    run.admission.initiator,
+                    RoutineRunInitiator::Automatic { .. }
+                )
+            }
+        };
         if run.routine_run_id != self.scope.routine_run_id
             || run.routine_id != self.scope.routine_id
             || run.launch_id != Some(self.scope.launch_id.as_str())
-            || !matches!(run.admission.trigger, RoutineExecutionTrigger::Manual)
-            || !matches!(
-                run.admission.initiator,
-                RoutineRunInitiator::Explicit { .. }
-            )
+            || !valid_trigger
         {
             return Err(wrong().into());
         }
@@ -159,6 +296,30 @@ impl PreparedLocalRoutineExecution {
             return Err(wrong().into());
         };
 
+        let automatic = match kind {
+            PreparedAdmissionKind::Manual => None,
+            PreparedAdmissionKind::LocalAutomatic {
+                repository_id,
+                coordination,
+                expires_at,
+            } => {
+                if expires_at < run.accepted_at {
+                    return Err(wrong().into());
+                }
+                Some((
+                    AutomaticAdmission::new(repository_id, coordination, run.clone())?,
+                    expires_at,
+                ))
+            }
+        };
+        let request = if let Some((request, expires_at)) = &automatic {
+            MarkedRoutineAdmission::LocalAutomatic {
+                request,
+                expires_at: *expires_at,
+            }
+        } else {
+            MarkedRoutineAdmission::Manual(run.clone())
+        };
         let observe = || {
             recheck_prepared_source(
                 host,
@@ -241,10 +402,20 @@ impl PreparedLocalRoutineExecution {
         }
 
         let (result, cleared) = owner
-            .admit_marked_routine_manual(host, lease, runtime, &marker, run, is_current)
+            .admit_marked_routine(host, lease, runtime, &marker, &request, is_current)
             .await?;
-        match result {
-            RoutineRunAdmitResult::Admitted(record) => {
+        let admitted = match result {
+            MarkedRoutineAdmitResult::Manual(result) => match *result {
+                RoutineRunAdmitResult::Admitted(record) => Ok(record),
+                refused => Err(MarkedRoutineAdmitResult::Manual(Box::new(refused))),
+            },
+            MarkedRoutineAdmitResult::LocalAutomatic(AutomaticAdmitResult::Admitted(record)) => {
+                Ok(*record)
+            }
+            refused => Err(refused),
+        };
+        match admitted {
+            Ok(record) => {
                 if cleared
                     || !is_current()
                     || !record.matches_unbound_execution_scope(
@@ -255,20 +426,21 @@ impl PreparedLocalRoutineExecution {
                 {
                     return Err(wrong().into());
                 }
-                Ok(PreparedManualAdmissionResult::Admitted(Box::new(
-                    AdmittedManualRoutineExecution {
+                Ok(PreparedMarkedResult::Admitted(Box::new(
+                    AdmittedPreparedRoutineExecution {
                         prepared: self,
-                        start: ManualStart {
+                        start: MarkedStart {
                             marker,
                             accepted,
                             protection,
                             record,
                             store: runtime.routines().clone(),
+                            automatic,
                         },
                     },
                 )))
             }
-            refused => {
+            Err(refused) => {
                 if cleared {
                     let proof = VerifiedNeverStartedRoutine {
                         protection: &protection,
@@ -279,7 +451,7 @@ impl PreparedLocalRoutineExecution {
                         return Err(wrong().into());
                     }
                 }
-                Ok(PreparedManualAdmissionResult::Refused {
+                Ok(PreparedMarkedResult::Refused {
                     result: Box::new(refused),
                     never_started_cleared: cleared,
                 })

@@ -141,18 +141,19 @@ fn prepare_with_observation(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod manual_admission;
+mod marked_admission;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use manual_admission::VerifiedNeverStartedRoutine;
+pub(crate) use marked_admission::VerifiedNeverStartedRoutine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use manual_admission::{
-    AdmittedManualRoutineExecution, PreparedManualAdmissionError, PreparedManualAdmissionResult,
+pub use marked_admission::{
+    AdmittedPreparedRoutineExecution, PreparedAutomaticAdmissionResult,
+    PreparedManualAdmissionResult, PreparedRoutineAdmissionError,
 };
 
 enum PreparedStart {
     Legacy,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Manual(Box<manual_admission::ManualStart>),
+    Marked(Box<marked_admission::MarkedStart>),
 }
 
 /// Re-observe the same accepting owner, original physical source and
@@ -350,8 +351,8 @@ impl PreparedLocalRoutineExecution {
             .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope))?;
         let agent = launch.agent.clone();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let PreparedStart::Manual(manual) = &start {
-            manual
+        if let PreparedStart::Marked(marked) = &start {
+            marked
                 .verify_marker(host, owner, lease, project_runtime)
                 .await
                 .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope))?;
@@ -388,7 +389,9 @@ impl PreparedLocalRoutineExecution {
         host.validate_accepted_agent_work(lifecycle, owner, lease, &accepted)
             .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope))?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let mut manual_marker = None;
+        let mut retained_marker = None;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut local_automatic = None;
         let (accepted, protection) = match start {
             PreparedStart::Legacy => {
                 let protection = lifecycle
@@ -405,24 +408,27 @@ impl PreparedLocalRoutineExecution {
                 (accepted, protection)
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            PreparedStart::Manual(manual) => {
-                if manual.accepted.work_id() != accepted.work_id()
-                    || manual.accepted.work() != accepted.work()
-                    || !same_admitted_identity(&manual.record, &record)
-                    || !manual.protection.matches(lease, &scope, plan.id())
+            PreparedStart::Marked(marked) => {
+                if marked.accepted.work_id() != accepted.work_id()
+                    || marked.accepted.work() != accepted.work()
+                    || !same_admitted_identity(&marked.record, &record)
+                    || (marked.automatic.is_some() && marked.record != record)
+                    || !marked.protection.matches(lease, &scope, plan.id())
                     || host
-                        .validate_accepted_agent_work(lifecycle, owner, lease, &manual.accepted)
+                        .validate_accepted_agent_work(lifecycle, owner, lease, &marked.accepted)
                         .is_err()
                 {
                     return Err(refuse(RoutineBootRecoveryError::WrongScope));
                 }
-                let manual_admission::ManualStart {
+                let marked_admission::MarkedStart {
                     marker,
                     accepted,
                     protection,
+                    automatic,
                     ..
-                } = *manual;
-                manual_marker = Some(marker);
+                } = *marked;
+                retained_marker = Some(marker);
+                local_automatic = automatic;
                 (accepted, protection)
             }
         };
@@ -441,7 +447,9 @@ impl PreparedLocalRoutineExecution {
         let bind_source = &source;
         let bind_pool = &pool;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let marker = manual_marker.as_ref();
+        let marker = retained_marker.as_ref();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let local_automatic = local_automatic.as_ref();
         let bind = |witness: ExecutionScopeWitness| async move {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(marker) = marker {
@@ -494,13 +502,23 @@ impl PreparedLocalRoutineExecution {
                     .await
                     .map_err(|_| refuse(RoutineBootRecoveryError::WrongScope).error)?;
             }
-            let result = bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness)
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let result = if let Some((request, expiry)) = local_automatic {
+                svode_core::routines::operational::bind_marked_local_automatic_execution_scope(
+                    bind_pool, bind_scope, bind_boot, &witness, request, *expiry, admitted,
+                )
                 .await
-                .map_err(|error| refuse(error.into()).error)?;
+            } else {
+                bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness).await
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let result =
+                bind_admitted_execution_scope(bind_pool, bind_scope, bind_boot, &witness).await;
+            let result = result.map_err(|error| refuse(error.into()).error)?;
             if result != RoutineRunChangeResult::Applied {
                 return Err(refuse(RoutineBootRecoveryError::UnboundExecution).error);
             }
-            // Binding may also have waited for SQLite. The actual manual
+            // Binding may also have waited for SQLite. The actual marked
             // process gate must still observe the same marker/store/Work
             // after commit, before allowing the agent to activate.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -534,7 +552,7 @@ impl PreparedLocalRoutineExecution {
             accepted,
             protected: protection,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            manual_discovery: manual_marker,
+            discovery_marker: retained_marker,
             store: project_runtime.routines().clone(),
             key: source.index_key,
             pool,
@@ -560,7 +578,7 @@ pub struct StartedLocalRoutineExecution {
     accepted: AcceptedHostWorkWitness,
     protected: RoutineWorkProtection,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    manual_discovery: Option<crate::local::RoutineDiscoveryMarker>,
+    discovery_marker: Option<crate::local::RoutineDiscoveryMarker>,
     store: Arc<RoutineStoreState>,
     key: IndexKey,
     pool: SqlitePool,
@@ -694,12 +712,12 @@ enum LocalRoutineTurn {
 }
 
 impl StartedLocalRoutineExecution {
-    /// The durable marker of a prepared manual admission is carried forward
+    /// The durable marker of a prepared admission is carried forward
     /// for the existing exact positive clearance owner. It conveys no scope
     /// release authority, even after the turn has settled.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn manual_discovery_marker(&self) -> Option<&crate::local::RoutineDiscoveryMarker> {
-        self.manual_discovery.as_ref()
+    pub fn discovery_marker(&self) -> Option<&crate::local::RoutineDiscoveryMarker> {
+        self.discovery_marker.as_ref()
     }
 
     pub fn session(&self) -> &SessionKey {

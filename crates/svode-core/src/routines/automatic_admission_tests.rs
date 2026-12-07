@@ -1896,3 +1896,227 @@ async fn manual_no_effect_rechecks_own_automatic_intent_inside_definite_nonadmis
             .unwrap();
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn prepared_schedule(
+    repository: &str,
+    run_id: &str,
+    owner: RoutineExecutionOwner,
+) -> AutomaticAdmission {
+    let request = schedule_request(repository, run_id, owner);
+    let mut admission = request.admission.clone();
+    let scope = RoutineBootScope {
+        project_id: admission.project_id.clone(),
+        owner: admission.owner.clone(),
+        runtime: owner,
+        routine_id: request.routine_id.clone(),
+        routine_run_id: run_id.into(),
+        launch_id: run_id.into(),
+    };
+    #[cfg(target_os = "macos")]
+    let boot = LocalBootObservation::from_macos_read(owner.machine_id, Uuid::new_v4()).unwrap();
+    #[cfg(target_os = "linux")]
+    let boot = LocalBootObservation::from_linux_read(owner.machine_id, Uuid::new_v4()).unwrap();
+    admission.boot_witness =
+        Some(RoutineBootWitness::new_bound(scope, boot, physical_binding()).unwrap());
+    admission.execution_scope_id = Some(Uuid::new_v4());
+    AutomaticAdmission::new(
+        repository,
+        request.coordination.clone(),
+        NewAdmittedRoutineRun {
+            admission: &admission,
+            ..request.run().unwrap()
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
+    let root = tempfile::tempdir().unwrap();
+    let db = pool(&root.path().join("automatic.db")).await;
+    seed_schedule(&db).await;
+    let execution = runtime();
+    let request = prepared_schedule("repo", "original", execution);
+    let expiration = date(NEXT).unwrap();
+
+    assert!(
+        admit_marked_local_automatic(&db, &request, expiration, || Err(invalid(
+            "host changed after BEGIN"
+        )))
+        .await
+        .is_err()
+    );
+    assert_eq!(run_count(&db).await, 0);
+    assert_eq!(local_claim_count(&db).await, 0);
+    assert_eq!(current_schedule(&db).await, schedule_state(BEFORE, DUE));
+
+    let (AutomaticAdmitResult::Admitted(record), false) =
+        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("exact admission")
+    };
+    assert_eq!(local_claim_count(&db).await, 1);
+    assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
+    let expect = || ExpectedLocalAutomatic {
+        request: &request,
+        expires_at: expiration,
+        record: &record,
+    };
+    assert!(
+        permit_marked_local_automatic_action(&db, expect(), || Err(invalid(
+            "host changed at action barrier"
+        )))
+        .await
+        .is_err()
+    );
+    // A prior local record or claim is not a fresh permission. The
+    // exact journal (not merely its run ID) must still be present.
+    sqlx::query("UPDATE routine_automatic_admissions SET run_key = 'different'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        !permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE routine_automatic_admissions SET run_key = ?")
+        .bind(request.run_key())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER ignore_action_permission BEFORE UPDATE ON routine_automatic_admissions BEGIN SELECT RAISE(IGNORE); END")
+        .execute(&db).await.unwrap();
+    assert!(
+        !permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+            .await
+            .unwrap()
+    );
+    sqlx::query("DROP TRIGGER ignore_action_permission")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !permit_marked_local_automatic_action(&db, expect(), || Ok(()))
+            .await
+            .unwrap()
+    );
+
+    let replay = prepared_schedule("repo", "distinct", execution);
+    assert_eq!(
+        admit_marked_local_automatic(&db, &replay, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Consumed, true)
+    );
+    assert_eq!(
+        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Consumed, false)
+    );
+    let other_key = prepared_schedule("different-repo", "blocked", execution);
+    assert_eq!(
+        admit_marked_local_automatic(&db, &other_key, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Blocked, true)
+    );
+    let foreign = prepared_schedule(
+        "different-repo",
+        "foreign",
+        RoutineExecutionOwner {
+            machine_id: execution.machine_id,
+            instance_id: Uuid::new_v4(),
+        },
+    );
+    assert_eq!(
+        admit_marked_local_automatic(&db, &foreign, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Blocked, false)
+    );
+    assert_eq!(run_count(&db).await, 1);
+    assert_eq!(local_claim_count(&db).await, 1);
+    assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn marked_automatic_local_stale_legacy_consumed_and_pending_intent() {
+    let root = tempfile::tempdir().unwrap();
+    let db = pool(&root.path().join("automatic.db")).await;
+    let owner = runtime();
+    let request = prepared_schedule("repo", "candidate", owner);
+    let expiration = date(NEXT).unwrap();
+    assert_eq!(
+        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Stale, true)
+    );
+    // An orphaned permit in this scope cannot prove a distinct known run
+    // even when the ordinary coordination outcome is Stale.
+    sqlx::query("INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, routine_run_id, phase) VALUES ('orphan', ?, ?, 'other-run', 'action_permitted')")
+        .bind(request.owner_path()).bind(request.routine_id()).execute(&db).await.unwrap();
+    assert_eq!(
+        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Stale, false)
+    );
+    sqlx::query("DELETE FROM routine_automatic_admissions WHERE run_key = 'orphan'")
+        .execute(&db)
+        .await
+        .unwrap();
+    seed_schedule(&db).await;
+
+    let pending = prepared_schedule("pending", "pending-run", owner);
+    let attempt = RoutineClaimAttempt::new(
+        pending.repository_id.clone(),
+        pending.routine_id.clone(),
+        pending.run_key.clone(),
+        pending.definition_fingerprint.clone(),
+        "fixture-owner".into(),
+        date(CLAIM).unwrap().timestamp(),
+    );
+    assert!(matches!(
+        prepare_remote_automatic(&db, &pending, &attempt)
+            .await
+            .unwrap(),
+        PrepareRemoteResult::Prepared
+    ));
+    // Existing persisted remote preparation, not a CAS or external action.
+    assert_eq!(
+        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Blocked, false)
+    );
+    assert_eq!(run_count(&db).await, 0);
+    assert_eq!(current_schedule(&db).await, schedule_state(BEFORE, DUE));
+
+    // Independent fixture for the existing legacy local consumed-key path.
+    let db = pool(&root.path().join("legacy.db")).await;
+    seed_schedule(&db).await;
+    sqlx::query("INSERT INTO routine_automatic_leases (run_key,routine_id,leased_at,expires_at) VALUES (?, ?, ?, ?)")
+        .bind(request.run_key()).bind(request.routine_id()).bind(CLAIM).bind(NEXT)
+        .execute(&db).await.unwrap();
+    assert_eq!(
+        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+            .await
+            .unwrap(),
+        (AutomaticAdmitResult::Consumed, true)
+    );
+    assert_eq!(run_count(&db).await, 0);
+    assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
+}

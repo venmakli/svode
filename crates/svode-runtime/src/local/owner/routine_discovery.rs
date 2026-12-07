@@ -19,10 +19,8 @@ use svode_core::routines::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
         RoutineOwnerKind,
     },
-    operational::{
-        DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunAdmitResult, validate_admission,
-    },
-    store_state::DatabaseIncarnation,
+    operational::{DiscoveryRunIdentity, NewAdmittedRoutineRun, validate_admission},
+    store_state::{DatabaseIncarnation, MarkedRoutineAdmission, MarkedRoutineAdmitResult},
 };
 use svode_core::runtime::identity::RuntimeIdentity;
 use uuid::Uuid;
@@ -738,7 +736,7 @@ impl LocalOwner {
     }
 
     /// Check the still-current, original marker/DB/claim before the same
-    /// already admitted manual execution can pass its scoped launch gate.
+    /// already admitted marked execution can pass its scoped launch gate.
     pub(crate) async fn verify_routine_discovery(
         &self,
         host: &RuntimeHost,
@@ -773,20 +771,21 @@ impl LocalOwner {
         Ok(())
     }
 
-    /// Exactly one explicit admission attempt with a durably observed
+    /// Exactly one prepared admission attempt with a durably observed
     /// marker. Only its own definite non-admission proof from this same
     /// verified store/transaction can clear this marker here. No generic
     /// deletion or absent-row recovery API is provided.
-    pub(crate) async fn admit_marked_routine_manual(
+    pub(crate) async fn admit_marked_routine(
         &self,
         host: &RuntimeHost,
         lease: &ProjectLease,
         runtime: &ProjectRuntime,
         marker: &RoutineDiscoveryMarker,
-        run: NewAdmittedRoutineRun<'_>,
+        request: &MarkedRoutineAdmission<'_>,
         current_work: impl Fn() -> bool,
-    ) -> Result<(RoutineRunAdmitResult, bool), RoutineDiscoveryError> {
+    ) -> Result<(MarkedRoutineAdmitResult, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
+        let run = request.run()?;
         if binding.runtime.instance_id != host.identity().instance_id
             || binding.project_id != run.admission.project_id
             || binding.routine_id != run.routine_id
@@ -831,7 +830,7 @@ impl LocalOwner {
         }
         let snapshot = observed.metadata()?;
         let (result, no_effect) = verified
-            .admit_marked_manual(binding.intent_id, run.clone(), || {
+            .admit_marked_routine(binding.intent_id, request, || {
                 let check = || -> Result<(), RoutineDiscoveryError> {
                     self.recheck_discovery_namespace(host, &transaction, &namespace)?;
                     recheck()?;
@@ -843,7 +842,7 @@ impl LocalOwner {
                 };
                 check().map_err(|_| {
                     RoutineStoreError::General(
-                        "prepared manual admission evidence changed before the write".into(),
+                        "prepared marked admission evidence changed before the write".into(),
                     )
                 })
             })
@@ -851,7 +850,7 @@ impl LocalOwner {
         self.recheck_discovery_namespace(host, &transaction, &namespace)?;
         recheck()?;
         if let Some(proof) = no_effect {
-            if !proof.matches(binding.database, binding.intent_id, &run) {
+            if !proof.matches(binding.database, binding.intent_id, request) {
                 return Err(RoutineDiscoveryError::Unverified);
             }
             namespace.unlink_observed(&name, &current, &observed, &snapshot)?;

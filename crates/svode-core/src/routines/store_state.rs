@@ -73,26 +73,24 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(())
     }
 
-    /// Admit once through the existing core transaction while retaining
-    /// this store's verified incarnation. The optional non-admission proof
-    /// is bound to the host's exact durable marker and intended run.
-    pub async fn admit_marked_manual(
+    /// Admit once through the existing manual or local-automatic transaction
+    /// while retaining the same verified physical store. Only an actual
+    /// committed local automatic admission may also commit its exact
+    /// one-use action permission; failures return no handoff.
+    pub async fn admit_marked_routine(
         &self,
         intent_id: uuid::Uuid,
-        run: super::operational::NewAdmittedRoutineRun<'_>,
-        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
-    ) -> Result<
-        (
-            super::operational::RoutineRunAdmitResult,
-            Option<ManualAdmissionNoEffect>,
-        ),
-        RoutineStoreError,
-    > {
+        request: &MarkedRoutineAdmission<'_>,
+        recheck: impl Fn() -> Result<(), RoutineStoreError>,
+    ) -> Result<(MarkedRoutineAdmitResult, Option<MarkedAdmissionNoEffect>), RoutineStoreError>
+    {
+        use super::{automatic_admission, operational};
         if intent_id.is_nil() {
             return Err(unavailable_file());
         }
+        let run = request.run()?;
         self.recheck_incarnation()?;
-        let proof = ManualAdmissionNoEffect {
+        let proof = MarkedAdmissionNoEffect {
             database: self.identity,
             intent_id,
             run_id: run.routine_run_id.to_owned(),
@@ -101,13 +99,56 @@ impl VerifiedDiscoveryStore<'_> {
             operation_key: run.operation_key,
             launch_id: run.launch_id.map(str::to_owned),
             admission: run.admission.clone(),
+            automatic: request
+                .automatic()
+                .map(|(request, expiry)| (request.clone(), expiry)),
         };
-        let (result, no_effect) =
-            super::operational::admit_marked_manual(&self.entry.pool, run, || {
-                self.recheck_incarnation()?;
-                recheck()
-            })
-            .await?;
+        let check = || {
+            self.recheck_incarnation()?;
+            recheck()
+        };
+        let (result, no_effect) = match request {
+            MarkedRoutineAdmission::Manual(_) => {
+                let (result, no_effect) =
+                    operational::admit_marked_manual(&self.entry.pool, run, &check).await?;
+                (
+                    MarkedRoutineAdmitResult::Manual(Box::new(result)),
+                    no_effect,
+                )
+            }
+            MarkedRoutineAdmission::LocalAutomatic {
+                request,
+                expires_at,
+            } => {
+                let (result, no_effect) = automatic_admission::admit_marked_local_automatic(
+                    &self.entry.pool,
+                    request,
+                    *expires_at,
+                    &check,
+                )
+                .await?;
+                if let automatic_admission::AutomaticAdmitResult::Admitted(record) = &result {
+                    // The admission transaction has committed. The existing
+                    // separate automatic action-permission transaction must
+                    // positively commit too, under the same marker/Work.
+                    check()?;
+                    if !automatic_admission::permit_marked_local_automatic_action(
+                        &self.entry.pool,
+                        automatic_admission::ExpectedLocalAutomatic {
+                            request,
+                            expires_at: *expires_at,
+                            record,
+                        },
+                        &check,
+                    )
+                    .await?
+                    {
+                        return Err(unavailable_file());
+                    }
+                }
+                (MarkedRoutineAdmitResult::LocalAutomatic(result), no_effect)
+            }
+        };
         self.recheck_incarnation()?;
         Ok((result, no_effect.then_some(proof)))
     }
@@ -124,11 +165,54 @@ impl VerifiedDiscoveryStore<'_> {
     }
 }
 
+/// One actual prepared admission request. The automatic branch retains
+/// the existing immutable coordination request rather than substituting
+/// a manual key or computing a second claim identity.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub enum MarkedRoutineAdmission<'a> {
+    Manual(super::operational::NewAdmittedRoutineRun<'a>),
+    LocalAutomatic {
+        request: &'a super::automatic_admission::AutomaticAdmission,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl MarkedRoutineAdmission<'_> {
+    pub fn run(&self) -> Result<super::operational::NewAdmittedRoutineRun<'_>, RoutineStoreError> {
+        match self {
+            Self::Manual(run) => Ok(run.clone()),
+            Self::LocalAutomatic { request, .. } => request.run(),
+        }
+    }
+
+    fn automatic(
+        &self,
+    ) -> Option<(
+        &super::automatic_admission::AutomaticAdmission,
+        chrono::DateTime<chrono::Utc>,
+    )> {
+        match self {
+            Self::Manual(_) => None,
+            Self::LocalAutomatic {
+                request,
+                expires_at,
+            } => Some((request, *expires_at)),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub enum MarkedRoutineAdmitResult {
+    Manual(Box<super::operational::RoutineRunAdmitResult>),
+    LocalAutomatic(super::automatic_admission::AutomaticAdmitResult),
+}
+
 /// Opaque observation produced only by the definite non-admission branch
-/// of the existing manual transaction in the exact verified database.
+/// of an actual concluded transaction in the exact verified database.
 /// A later absent-row read cannot construct this observation.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub struct ManualAdmissionNoEffect {
+pub struct MarkedAdmissionNoEffect {
     database: DatabaseIncarnation,
     intent_id: uuid::Uuid,
     run_id: String,
@@ -137,16 +221,23 @@ pub struct ManualAdmissionNoEffect {
     operation_key: Option<uuid::Uuid>,
     launch_id: Option<String>,
     admission: super::model::RoutineRunAdmission,
+    automatic: Option<(
+        super::automatic_admission::AutomaticAdmission,
+        chrono::DateTime<chrono::Utc>,
+    )>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-impl ManualAdmissionNoEffect {
+impl MarkedAdmissionNoEffect {
     pub fn matches(
         self,
         database: DatabaseIncarnation,
         intent_id: uuid::Uuid,
-        run: &super::operational::NewAdmittedRoutineRun<'_>,
+        request: &MarkedRoutineAdmission<'_>,
     ) -> bool {
+        let Ok(run) = request.run() else {
+            return false;
+        };
         self.database == database
             && self.intent_id == intent_id
             && self.run_id == run.routine_run_id
@@ -155,6 +246,11 @@ impl ManualAdmissionNoEffect {
             && self.operation_key == run.operation_key
             && self.launch_id.as_deref() == run.launch_id
             && &self.admission == run.admission
+            && self
+                .automatic
+                .as_ref()
+                .map(|(request, expiry)| (request, *expiry))
+                == request.automatic()
     }
 }
 
