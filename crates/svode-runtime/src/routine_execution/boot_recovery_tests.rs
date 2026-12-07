@@ -822,7 +822,7 @@ done
             .is_none()
     );
 
-    let (session, connection) = prepared
+    let started = prepared
         .start_with_reader(
             &host,
             &owner,
@@ -835,6 +835,8 @@ done
         )
         .await
         .unwrap();
+    let session = started.session();
+    let connection = started.connection();
     let witness = connection.execution_scope().unwrap();
     assert_eq!(witness.observation().id, scope_id);
     assert_eq!(fs::read_to_string(&marker).unwrap(), scope_id.to_string());
@@ -902,4 +904,849 @@ done
             .unwrap(),
         bound
     );
+}
+
+// These fixtures use the actual native prepared gate, actual common host
+// lease and verified SQLite owner, and a scripted ACP peer. Only the later
+// changed-boot observation is synthetic; no reboot or provider is invoked.
+#[cfg(target_os = "macos")]
+struct ScopedReceiptFixture {
+    f: Fixture,
+    host: Arc<RuntimeHost>,
+    owner: LocalOwner,
+    lease: ProjectLease,
+    runtime: ProjectRuntime,
+    agents: AgentSessionHost,
+    execution: StartedLocalRoutineExecution,
+    scope: RoutineBootScope,
+    original_boot: LocalBootObservation,
+    admission: RoutineRunAdmission,
+    definition: RoutineDefinition,
+    pool: SqlitePool,
+    trace: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl ScopedReceiptFixture {
+    async fn new() -> Self {
+        use std::collections::BTreeMap;
+        use svode_agents::host::AgentSetupHost;
+        let (f, host, owner, lease) = Fixture::new(true).await;
+        let scope = f.scope(&host, "receipt-run");
+        let original_boot = observe_local_boot_session(&host).unwrap();
+        let prepared =
+            PreparedLocalRoutineExecution::prepare(&host, &owner, &lease, scope.clone()).unwrap();
+        let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
+        let runtime = ProjectRuntime::default();
+        let pool = runtime
+            .routines()
+            .prepare_verified_initial(&source.index_key, &f.space)
+            .await
+            .unwrap();
+        let mut admission = RoutineRunAdmission {
+            project_id: scope.project_id.clone(),
+            owner: scope.owner.clone(),
+            executor: RoutineExecutionAgent::Agent {
+                actor_id: "actor".into(),
+                agent: Some("scripted".into()),
+            },
+            trigger: RoutineExecutionTrigger::Manual,
+            initiator: RoutineRunInitiator::Explicit {
+                caller: host.identity().owner(),
+            },
+            runtime: scope.runtime,
+            boot_witness: None,
+            execution_scope_id: None,
+        };
+        prepared.bind_initial_admission(&mut admission).unwrap();
+        let definition = RoutineDefinition {
+            name: Some("Receipt fixture".into()),
+            description: None,
+            enabled: Some(true),
+            trigger: RoutineTrigger::Manual,
+            action: RoutineAction::RunAgent {
+                executor: "actor".into(),
+            },
+            body: "Fixture".into(),
+        };
+        assert!(matches!(
+            admit_run(
+                &pool,
+                NewAdmittedRoutineRun {
+                    routine_run_id: &scope.routine_run_id,
+                    routine_id: &scope.routine_id,
+                    definition_fingerprint: "fixture",
+                    definition: &definition,
+                    admission: &admission,
+                    operation_key: None,
+                    launch_id: Some(&scope.launch_id),
+                    accepted_at: accepted_at(),
+                }
+            )
+            .await
+            .unwrap(),
+            RoutineRunAdmitResult::Admitted(_)
+        ));
+
+        let agents = AgentSessionHost::new(
+            AgentRuntime::default(),
+            AgentSetupHost::new(&f.config, f.config.clone()),
+            tokio::runtime::Handle::current(),
+        );
+        let trace = f.space.join("receipt-prompts");
+        let launch = AcpLaunch {
+            agent: "scripted".into(),
+            program: PathBuf::from("/bin/sh"),
+            // An independent native SQLite reader in the actual peer
+            // verifies linkage before the first prompt reaches it. The
+            // first-prompt marker must still be absent at this point.
+            args: vec!["-c".into(), r#"
+while IFS= read -r line; do
+  id=${line#'{"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"scripted","version":"1"}}}\n' "$id";;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"actual-receipt-session"}}\n' "$id";;
+    *'"method":"session/prompt"'*)
+      value=$(/usr/bin/sqlite3 -readonly "$SVODE_DB" "SELECT source_session_id || '|' || agent_session_id || '|' || (first_prompt_at IS NULL) FROM routine_runs WHERE routine_run_id = 'receipt-run'")
+      [ "$value" = 'actual-receipt-session|scripted:actual-receipt-session|1' ] || exit 72
+      printf '%s\n' "$value" >> "$SVODE_TRACE"
+      case "$line" in
+        *'"text":"max-tokens"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens"}}\n' "$id";;
+        *'"text":"max-turns"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_turn_requests"}}\n' "$id";;
+        *'"text":"refusal"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal"}}\n' "$id";;
+        *'"text":"error"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture error"}}\n' "$id";;
+        *'"text":"cancelled"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id";;
+        *'"text":"loss"'*) exit 0;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+      esac;;
+  esac
+done
+"#.into()],
+            environment: None,
+            env: BTreeMap::from([
+                ("SVODE_DB".into(), storage::database_path(&f.space).to_string_lossy().into_owned()),
+                ("SVODE_TRACE".into(), trace.to_string_lossy().into_owned()),
+            ]),
+            cwd: f.space.clone(),
+            acp_id_is_native: true,
+            lists_catalog: false,
+            read_only_open: false,
+            reads_during_external_turn: false,
+            writer_refusal: None,
+            session_per_connection: false,
+            keeps_loaded_sessions: false,
+            draft_session: Default::default(),
+        };
+        let execution = prepared
+            .start(
+                &host,
+                &owner,
+                &lease,
+                &runtime,
+                &agents,
+                launch,
+                &LaunchValues::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.session().session_id, "actual-receipt-session");
+        Self {
+            f,
+            host,
+            owner,
+            lease,
+            runtime,
+            agents,
+            execution,
+            scope,
+            original_boot,
+            admission,
+            definition,
+            pool,
+            trace,
+        }
+    }
+
+    async fn record(&self) -> RoutineRunRecord {
+        read_run_by_id(&self.pool, "receipt-run")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn accept(&mut self, text: &str) -> String {
+        self.execution
+            .accept_prompt(
+                &self.host,
+                &self.owner,
+                &self.lease,
+                &self.runtime,
+                &[PromptPart::text(text)],
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn observe(&mut self) -> Option<RoutineRunChangeResult> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.execution
+                .observe_terminal(&self.host, &self.owner, &self.lease, &self.runtime),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn next_admit(&self) -> RoutineRunAdmitResult {
+        let mut next = self.admission.clone();
+        next.boot_witness = None;
+        next.execution_scope_id = None;
+        admit_run(
+            &self.pool,
+            NewAdmittedRoutineRun {
+                routine_run_id: "next",
+                routine_id: &self.scope.routine_id,
+                definition_fingerprint: "fixture",
+                definition: &self.definition,
+                admission: &next,
+                operation_key: None,
+                launch_id: Some("next"),
+                accepted_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn close_connection(&self) {
+        self.agents
+            .runtime()
+            .close_connection(self.execution.connection().connection())
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fence() {
+    for (text, status, reason, detail) in [
+        (
+            "complete",
+            RoutineRunTerminalStatus::Done,
+            None,
+            "ACP turn ended: end_turn",
+        ),
+        (
+            "max-tokens",
+            RoutineRunTerminalStatus::Done,
+            None,
+            "ACP turn ended: max_tokens",
+        ),
+        (
+            "max-turns",
+            RoutineRunTerminalStatus::Done,
+            None,
+            "ACP turn ended: max_turn_requests",
+        ),
+        (
+            "refusal",
+            RoutineRunTerminalStatus::Done,
+            None,
+            "ACP turn ended: refusal",
+        ),
+        (
+            "error",
+            RoutineRunTerminalStatus::Failed,
+            Some(RoutineRunReasonCode::AgentError),
+            "ACP turn ended: error",
+        ),
+        (
+            "cancelled",
+            RoutineRunTerminalStatus::Stopped,
+            Some(RoutineRunReasonCode::Cancelled),
+            "ACP turn ended: cancelled",
+        ),
+    ] {
+        let mut x = ScopedReceiptFixture::new().await;
+        assert!(x.record().await.source_session_id.is_none());
+        assert!(!x.trace.exists());
+        let other_runtime = ProjectRuntime::default();
+        assert!(matches!(
+            x.execution
+                .accept_prompt(
+                    &x.host,
+                    &x.owner,
+                    &x.lease,
+                    &other_runtime,
+                    &[PromptPart::text("wrong")],
+                    None,
+                    None
+                )
+                .await,
+            Err(RoutineBootRecoveryError::WrongScope)
+        ));
+        // Same actual physical owner, but the wrong held project lease.
+        let other = x.f._root.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let wrong_lease = x.owner.claim_project(&other).unwrap();
+        assert!(
+            x.execution
+                .accept_prompt(
+                    &x.host,
+                    &x.owner,
+                    &wrong_lease,
+                    &x.runtime,
+                    &[PromptPart::text("wrong")],
+                    None,
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(x.record().await.source_session_id.is_none());
+        assert!(!x.trace.exists());
+
+        let turn = x.accept(text).await;
+        assert!(!turn.is_empty());
+        // A wrong store cannot consume/settle even an actual pending receipt.
+        assert!(matches!(
+            x.execution
+                .observe_terminal(&x.host, &x.owner, &x.lease, &other_runtime)
+                .await,
+            Err(RoutineBootRecoveryError::WrongScope)
+        ));
+        assert!(x.record().await.first_prompt_at.is_none());
+        assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+        let terminal = x.record().await;
+        assert_eq!(terminal.terminal_status, Some(status), "{text}");
+        assert_eq!(terminal.reason_code, reason);
+        assert_eq!(terminal.terminal_reason.as_deref(), Some(detail));
+        assert_eq!(
+            terminal.source_session_id.as_deref(),
+            Some("actual-receipt-session")
+        );
+        assert_eq!(terminal.agent_session_id, "scripted:actual-receipt-session");
+        assert_eq!(terminal.first_prompt_at, terminal.terminal_observed_at);
+        assert!(terminal.first_prompt_at.is_some());
+        assert!(terminal.has_unreleased_execution_scope());
+        assert_eq!(
+            fs::read_to_string(&x.trace).unwrap(),
+            "actual-receipt-session|scripted:actual-receipt-session|1\n"
+        );
+        assert_eq!(
+            x.next_admit().await,
+            RoutineRunAdmitResult::Fenced(terminal.clone())
+        );
+        assert!(matches!(
+            x.execution
+                .accept_prompt(
+                    &x.host,
+                    &x.owner,
+                    &x.lease,
+                    &x.runtime,
+                    &[PromptPart::text("repeat")],
+                    None,
+                    None
+                )
+                .await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
+        assert!(matches!(
+            x.execution
+                .observe_terminal(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
+        x.close_connection().await;
+        // The actual root/connection ending does not prove all
+        // detached descendants have ceased on macOS.
+        assert_eq!(
+            x.execution
+                .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await
+                .unwrap(),
+            RoutineRunChangeResult::InvalidTransition
+        );
+        assert_eq!(x.record().await, terminal);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_receipt_presend_cancel_does_not_invent_prompt_and_loss_does_not_invent_outcome() {
+    use svode_agents::turns::{TurnBoundary, TurnFuture, TurnObserver};
+    use svode_core::git::version_context::VersionWork;
+    use tokio::sync::Semaphore;
+
+    struct Gate {
+        entered: Arc<Semaphore>,
+        release: Arc<Semaphore>,
+    }
+    impl TurnObserver for Gate {
+        fn began(&self, _turn: &TurnBoundary, _work: Option<VersionWork>) -> TurnFuture {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.add_permits(1);
+                release.acquire().await.unwrap().forget();
+            })
+        }
+        fn ended(&self, _turn: &TurnBoundary) {}
+    }
+
+    let mut x = ScopedReceiptFixture::new().await;
+    let gate = Arc::new(Gate {
+        entered: Arc::new(Semaphore::new(0)),
+        release: Arc::new(Semaphore::new(0)),
+    });
+    x.agents.runtime().observe_turns(gate.clone());
+    x.accept("never-sent").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    x.agents.runtime().cancel(x.execution.session()).unwrap();
+    gate.release.add_permits(1);
+    assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+    let stopped = x.record().await;
+    assert_eq!(
+        stopped.terminal_status,
+        Some(RoutineRunTerminalStatus::Stopped)
+    );
+    assert_eq!(stopped.reason_code, Some(RoutineRunReasonCode::Cancelled));
+    assert!(stopped.first_prompt_at.is_none());
+    assert!(stopped.has_unreleased_execution_scope());
+    assert!(!x.trace.exists());
+    assert_eq!(x.next_admit().await, RoutineRunAdmitResult::Fenced(stopped));
+    x.close_connection().await;
+
+    let mut x = ScopedReceiptFixture::new().await;
+    x.accept("loss").await;
+    assert_eq!(x.observe().await, None);
+    let unknown = x.record().await;
+    assert!(unknown.terminal_status.is_none());
+    assert!(
+        unknown.first_prompt_at.is_none(),
+        "no confirmed protocol response"
+    );
+    assert!(unknown.has_unreleased_execution_scope());
+    assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
+    assert_eq!(
+        x.next_admit().await,
+        RoutineRunAdmitResult::Unsettled(unknown)
+    );
+    assert_eq!(
+        x.execution
+            .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_receipt_rejects_foreign_turn_replaced_store_and_boot_release_preserves_history() {
+    let mut x = ScopedReceiptFixture::new().await;
+    let path = storage::database_path(&x.f.space);
+    let parked = path.with_extension("parked");
+    fs::rename(&path, &parked).unwrap();
+    fs::copy(&parked, &path).unwrap();
+    // The actual cached pool is bound to the parked incarnation. It
+    // cannot be adopted as the new file and no prompt is accepted.
+    assert!(
+        x.execution
+            .accept_prompt(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &[PromptPart::text("wrong")],
+                None,
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(!x.trace.exists());
+    fs::rename(&parked, &path).unwrap();
+    assert!(x.record().await.source_session_id.is_none());
+
+    let turn = x.accept("complete").await;
+    // Exercise the private receipt validation with a real receipt from
+    // the accepted prompt, but a wrong turn. No public method can supply
+    // a turn or receipt in place of the retained one.
+    let LocalRoutineTurn::Accepted(prompt) =
+        std::mem::replace(&mut x.execution.turn, LocalRoutineTurn::Consumed)
+    else {
+        panic!()
+    };
+    let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), prompt.terminal())
+        .await
+        .unwrap()
+        .unwrap();
+    let before = x.record().await;
+    let observation = Utc::now();
+    assert!(matches!(
+        x.execution
+            .record_terminal_receipt(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                "wrong-turn",
+                observation,
+                &receipt
+            )
+            .await,
+        Err(RoutineBootRecoveryError::WrongScope)
+    ));
+    assert_eq!(x.record().await, before);
+    assert_eq!(
+        x.execution
+            .record_terminal_receipt(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &turn,
+                observation,
+                &receipt
+            )
+            .await
+            .unwrap(),
+        Some(RoutineRunChangeResult::Applied)
+    );
+    assert_eq!(
+        x.execution
+            .record_terminal_receipt(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &turn,
+                observation,
+                &receipt
+            )
+            .await
+            .unwrap(),
+        Some(RoutineRunChangeResult::Settled)
+    );
+    assert_eq!(
+        x.execution
+            .record_terminal_receipt(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &turn,
+                observation + chrono::Duration::seconds(1),
+                &receipt
+            )
+            .await
+            .unwrap(),
+        Some(RoutineRunChangeResult::InvalidTransition)
+    );
+    let terminal = x.record().await;
+    assert_eq!(
+        terminal.terminal_status,
+        Some(RoutineRunTerminalStatus::Done)
+    );
+    assert!(terminal.has_unreleased_execution_scope());
+    let changed = boot(&x.host);
+    assert!(matches!(
+        recover_with_observation(
+            &x.host,
+            &x.owner,
+            &x.lease,
+            &x.runtime,
+            &x.scope,
+            changed,
+            Utc::now()
+        )
+        .await,
+        Err(RoutineBootRecoveryError::OldOwnerLive)
+    ));
+    x.close_connection().await;
+    let (source, _) = resolve_physical_source(&x.host, &x.owner, &x.lease, &x.scope).unwrap();
+    x.runtime.routines().close_key(&source.index_key).await;
+    // A closed/reopened pool is not the live execution's original pool.
+    x.runtime
+        .routines()
+        .reopen_current_verified(&source.index_key, &source.space_path)
+        .await
+        .unwrap();
+    assert!(matches!(
+        x.execution
+            .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
+            .await,
+        Err(RoutineBootRecoveryError::WrongScope)
+    ));
+    x.runtime.routines().close_key(&source.index_key).await;
+    let ScopedReceiptFixture {
+        f,
+        owner: old_owner,
+        lease: old_lease,
+        execution,
+        scope,
+        original_boot,
+        mut admission,
+        definition,
+        trace,
+        ..
+    } = x;
+    drop(execution);
+    drop(old_lease);
+    drop(old_owner);
+    let (host, owner, lease) = f.replacement(&f.project).await;
+    let runtime = ProjectRuntime::default();
+    assert_eq!(observe_local_boot_session(&host).unwrap(), original_boot);
+    assert_eq!(
+        recover_with_observation(
+            &host,
+            &owner,
+            &lease,
+            &runtime,
+            &scope,
+            original_boot,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    let wrong_scope = RoutineBootScope {
+        launch_id: "wrong-launch".into(),
+        ..scope.clone()
+    };
+    assert_eq!(
+        recover_with_observation(
+            &host,
+            &owner,
+            &lease,
+            &runtime,
+            &wrong_scope,
+            changed,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        RoutineRunChangeResult::InvalidTransition
+    );
+    let release_at = Utc::now();
+    assert_eq!(
+        recover_with_observation(&host, &owner, &lease, &runtime, &scope, changed, release_at)
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::Applied
+    );
+    let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
+    let pool = runtime
+        .routines()
+        .reopen_current_verified(&source.index_key, &source.space_path)
+        .await
+        .unwrap();
+    let released = read_run_by_id(&pool, "receipt-run").await.unwrap().unwrap();
+    assert_eq!(
+        released,
+        RoutineRunRecord {
+            scope_cessation_at: Some(release_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            ..terminal
+        }
+    );
+    assert!(!released.has_unreleased_execution_scope());
+    assert_eq!(
+        recover_with_observation(&host, &owner, &lease, &runtime, &scope, changed, release_at)
+            .await
+            .unwrap(),
+        RoutineRunChangeResult::Settled
+    );
+    admission.runtime.instance_id = host.identity().instance_id;
+    admission.boot_witness = None;
+    admission.execution_scope_id = None;
+    assert!(matches!(
+        admit_run(
+            &pool,
+            NewAdmittedRoutineRun {
+                routine_run_id: "next",
+                routine_id: &scope.routine_id,
+                definition_fingerprint: "fixture",
+                definition: &definition,
+                admission: &admission,
+                operation_key: None,
+                launch_id: Some("next"),
+                accepted_at: Utc::now(),
+            }
+        )
+        .await
+        .unwrap(),
+        RoutineRunAdmitResult::Admitted(_)
+    ));
+    assert_eq!(fs::read_to_string(trace).unwrap().lines().count(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_receipt_rejects_renewed_claim_generation_even_for_same_physical_source() {
+    // Same physical installation, project, Space and runtime instance
+    // are not authority to adopt a fresh lease generation.
+    for already_accepted in [false, true] {
+        let mut x = ScopedReceiptFixture::new().await;
+        if already_accepted {
+            x.accept("complete").await;
+        }
+        let (_, original) = resolve_physical_source(&x.host, &x.owner, &x.lease, &x.scope).unwrap();
+        let before = x.record().await;
+        let ScopedReceiptFixture {
+            f,
+            host,
+            owner,
+            lease,
+            runtime,
+            agents,
+            mut execution,
+            scope,
+            pool,
+            trace,
+            ..
+        } = x;
+        drop(lease);
+        let renewed = owner.claim_project(&f.project).unwrap();
+        let (_, current) = resolve_physical_source(&host, &owner, &renewed, &scope).unwrap();
+        assert_eq!(current, original);
+        assert!(!renewed.matches_generation(&execution.lease_generation));
+        if already_accepted {
+            // The actual peer can complete its accepted turn, but the
+            // new claim generation cannot record that former work.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !trace.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                execution
+                    .observe_terminal(&host, &owner, &renewed, &runtime)
+                    .await,
+                Err(RoutineBootRecoveryError::WrongScope)
+            ));
+        } else {
+            assert!(matches!(
+                execution
+                    .accept_prompt(
+                        &host,
+                        &owner,
+                        &renewed,
+                        &runtime,
+                        &[PromptPart::text("wrong")],
+                        None,
+                        None
+                    )
+                    .await,
+                Err(RoutineBootRecoveryError::WrongScope)
+            ));
+            assert!(!trace.exists());
+        }
+        assert_eq!(
+            read_run_by_id(&pool, "receipt-run").await.unwrap().unwrap(),
+            before
+        );
+        agents
+            .runtime()
+            .close_connection(execution.connection().connection())
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn scoped_receipt_retains_actual_result_for_explicit_settlement_retry_without_second_prompt()
+{
+    for conflicting in [false, true] {
+        let mut x = ScopedReceiptFixture::new().await;
+        x.accept("complete").await;
+        sqlx::query("CREATE TRIGGER fixture_terminal_failure BEFORE UPDATE OF terminal_status ON routine_runs WHEN NEW.routine_run_id = 'receipt-run' AND NEW.terminal_status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture terminal write failed'); END")
+            .execute(&x.pool).await.unwrap();
+        assert!(matches!(
+            x.execution
+                .observe_terminal(&x.host, &x.owner, &x.lease, &x.runtime)
+                .await,
+            Err(RoutineBootRecoveryError::Store(_))
+        ));
+        assert!(matches!(
+            x.execution.turn,
+            LocalRoutineTurn::Received { .. }
+        ));
+        let observed = x.record().await;
+        assert!(observed.terminal_status.is_none());
+        assert!(
+            observed.first_prompt_at.is_some(),
+            "actual receipt confirmed the prompt"
+        );
+        assert!(observed.has_unreleased_execution_scope());
+        assert_eq!(
+            x.next_admit().await,
+            RoutineRunAdmitResult::Unsettled(observed.clone())
+        );
+        assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
+        sqlx::query("DROP TRIGGER fixture_terminal_failure")
+            .execute(&x.pool)
+            .await
+            .unwrap();
+        if conflicting {
+            // An inconsistent terminal row is a negative persisted fixture,
+            // not evidence obtained from the actual receipt.
+            let time = observed.first_prompt_at.as_deref().unwrap();
+            sqlx::query("UPDATE routine_runs SET terminal_status = 'stopped', reason_code_json = ?, terminal_reason = 'conflicting', terminal_observed_at = ?, updated_at = ?, session_status = NULL WHERE routine_run_id = 'receipt-run'")
+                .bind(serde_json::to_string(&RoutineRunReasonCode::Cancelled).unwrap()).bind(time).bind(time).execute(&x.pool).await.unwrap();
+            let conflict = x.record().await;
+            assert_eq!(
+                x.observe().await,
+                Some(RoutineRunChangeResult::InvalidTransition)
+            );
+            assert_eq!(x.record().await, conflict);
+            assert!(matches!(
+                x.execution.turn,
+                LocalRoutineTurn::Received { .. }
+            ));
+        } else {
+            assert_eq!(x.observe().await, Some(RoutineRunChangeResult::Applied));
+            let terminal = x.record().await;
+            assert_eq!(
+                terminal.terminal_status,
+                Some(RoutineRunTerminalStatus::Done)
+            );
+            assert_eq!(terminal.first_prompt_at, observed.first_prompt_at);
+            assert_eq!(terminal.terminal_observed_at, observed.first_prompt_at);
+            assert!(terminal.has_unreleased_execution_scope());
+            assert!(matches!(x.execution.turn, LocalRoutineTurn::Consumed));
+            assert_eq!(
+                x.next_admit().await,
+                RoutineRunAdmitResult::Fenced(terminal)
+            );
+        }
+        assert_eq!(fs::read_to_string(&x.trace).unwrap().lines().count(), 1);
+        assert!(matches!(
+            x.execution
+                .accept_prompt(
+                    &x.host,
+                    &x.owner,
+                    &x.lease,
+                    &x.runtime,
+                    &[PromptPart::text("retry")],
+                    None,
+                    None
+                )
+                .await,
+            Err(RoutineBootRecoveryError::TurnUnavailable)
+        ));
+        x.close_connection().await;
+    }
 }
