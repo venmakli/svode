@@ -1,5 +1,6 @@
 //! Identity of an installation's machine, personal owner and local device.
 
+pub mod native_observation;
 mod platform;
 
 use std::collections::BTreeMap;
