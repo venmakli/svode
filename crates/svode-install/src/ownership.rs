@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::InstallError;
-use crate::layout::{self, Launchers, Layout, Runtime};
+use crate::layout::{self, Launchers, Layout, Runtime, RuntimeDirectoryMode};
 use crate::{BUNDLE_HAS_SSH_BRIDGE, LAUNCHER_BINARY, PAYLOAD, RuntimeKind, RuntimeRecord};
 
 /// The runtime of a running desktop app.
@@ -16,6 +16,15 @@ pub struct DesktopRuntime<'a> {
     /// The plugin payload shipped in the bundle.
     pub payload: &'a Path,
     pub version: &'a str,
+}
+
+impl DesktopRuntime<'_> {
+    /// The shared immutable image fingerprint for a trusted installation
+    /// intent. This does not recognize an installed legacy source or grant
+    /// any permission to stage, retire, or serve.
+    pub fn immutable_image_sha256(&self) -> Result<String, InstallError> {
+        crate::image::digest(self.binaries, self.payload)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +68,7 @@ fn desktop_ownership(
     let _transaction = layout.installation_lock()?;
     let image = if immutable {
         prepared_previous(layout)?;
-        Some(crate::image::digest(desktop.binaries, desktop.payload)?)
+        Some(desktop.immutable_image_sha256()?)
     } else {
         None
     };
@@ -96,13 +105,30 @@ fn desktop_ownership(
         return Ok(Ownership::Unchanged);
     }
     layout.require_newer(desktop.version, RuntimeKind::Desktop)?;
-    let runtime = layout.create_runtime(&record, image.as_deref(), |dir| {
-        if let Some(expected) = &image {
-            crate::image::fill(dir, desktop.binaries, desktop.payload, expected)
-        } else {
-            layout::fill_runtime(dir, desktop.binaries, desktop.payload, true)
-        }
-    })?;
+    let runtime = layout.create_runtime(
+        &record,
+        image.as_deref(),
+        RuntimeDirectoryMode::Ordinary,
+        |dir| {
+            if let Some(expected) = &image {
+                crate::image::fill(
+                    dir,
+                    desktop.binaries,
+                    desktop.payload,
+                    expected,
+                    RuntimeDirectoryMode::Ordinary,
+                )
+            } else {
+                layout::fill_runtime(
+                    dir,
+                    desktop.binaries,
+                    desktop.payload,
+                    true,
+                    RuntimeDirectoryMode::Ordinary,
+                )
+            }
+        },
+    )?;
     if layout.stage_update(&runtime)? {
         Ok(Ownership::Taken {
             previous: previous.map(|runtime| runtime.record),
@@ -215,8 +241,14 @@ fn install_archive(
         ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
     };
     let create = || {
-        layout.create_runtime(&record, None, |dir| {
-            layout::fill_runtime(dir, &binaries, &payload, false)
+        layout.create_runtime(&record, None, RuntimeDirectoryMode::Ordinary, |dir| {
+            layout::fill_runtime(
+                dir,
+                &binaries,
+                &payload,
+                false,
+                RuntimeDirectoryMode::Ordinary,
+            )
         })
     };
 

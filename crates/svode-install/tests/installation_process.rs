@@ -1479,6 +1479,508 @@ fn replace_package_at_same_path(bin: &Path, new_bin: &Path) {
     fs::remove_dir_all(retired).unwrap();
 }
 
+/// Existing selections and copied metadata must remain exactly as they
+/// were before legacy preparation, including the linked Desktop binaries.
+#[derive(Debug, PartialEq, Eq)]
+struct LegacySelection {
+    selections: [PathBuf; 2],
+    records: [Vec<u8>; 2],
+    linked_binaries: Vec<PathBuf>,
+    images: [Vec<Vec<u8>>; 2],
+    payloads: [Vec<u8>; 2],
+    launchers: Vec<Vec<u8>>,
+}
+
+fn legacy_selection(layout: &Layout) -> LegacySelection {
+    let current = layout.active().unwrap();
+    let standby = layout.standalone().unwrap();
+    let read = |path: &Path, name: &str| fs::read(path.join(name)).unwrap();
+    LegacySelection {
+        selections: ["current", "standalone"]
+            .map(|name| fs::read_link(layout.root().join(name)).unwrap()),
+        records: [&current, &standby].map(|runtime| read(&runtime.dir, "runtime.json")),
+        linked_binaries: svode_install::RUNTIME_BINARIES
+            .map(|name| fs::read_link(current.binary(name)).unwrap())
+            .to_vec(),
+        images: [&current, &standby].map(|runtime| companion_bytes(&runtime.dir.join("bin"))),
+        payloads: [&current, &standby].map(|runtime| {
+            read(
+                &runtime.dir.join(svode_install::PAYLOAD),
+                "skills/svode/SKILL.md",
+            )
+        }),
+        launchers: svode_install::LAUNCHERS
+            .map(|name| fs::read(layout.launcher(name)).unwrap())
+            .to_vec(),
+    }
+}
+
+struct LegacyCandidateFixture {
+    machine: Machine,
+    layout: Layout,
+    bin: PathBuf,
+    payload: PathBuf,
+    binding: LegacyTransitionBinding,
+    inventory: LegacyRetiredInventory,
+    rollback: PathBuf,
+    old: LegacySelection,
+}
+
+impl LegacyCandidateFixture {
+    fn new() -> Self {
+        let machine = Machine::new();
+        let layout = machine.layout();
+        install_standalone(&layout, &machine.archive("standby"), "0.0.8").unwrap();
+        let (old_bin, old_payload) = machine.desktop("legacy");
+        take_desktop(&machine, &old_bin, &old_payload);
+        assert!(layout.active().unwrap().binary("svode").is_symlink());
+        let old = legacy_selection(&layout);
+        let (bin, payload) = machine.desktop("candidate");
+        let binding = LegacyTransitionBinding {
+            legacy_source_sha256: "a".repeat(64),
+            candidate_content_sha256: DesktopRuntime {
+                binaries: &bin,
+                payload: &payload,
+                version: "0.0.8",
+            }
+            .immutable_image_sha256()
+            .unwrap(),
+            host_identity_sha256: "c".repeat(64),
+            account_identity_sha256: "d".repeat(64),
+        };
+        let rollback = machine.home.join("kept-legacy-rollback");
+        fs::write(&rollback, "kept legacy rollback bytes").unwrap();
+        let inventory = LegacyRetiredInventory {
+            topology_sha256: "e".repeat(64),
+            rollback_sha256: {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(fs::read(&rollback).unwrap()))
+            },
+        };
+        Self {
+            machine,
+            layout,
+            bin,
+            payload,
+            binding,
+            inventory,
+            rollback,
+            old,
+        }
+    }
+
+    fn desktop(&self) -> DesktopRuntime<'_> {
+        DesktopRuntime {
+            binaries: &self.bin,
+            payload: &self.payload,
+            version: "0.0.8",
+        }
+    }
+
+    fn begin(&self) {
+        assert_eq!(
+            self.layout
+                .begin_legacy_transition(&self.binding, &self.inventory)
+                .unwrap(),
+            LegacyTransitionProgress::Retiring
+        );
+    }
+
+    fn stage(&self) -> Result<svode_install::Runtime, svode_install::InstallError> {
+        self.layout
+            .prepare_legacy_candidate(&self.binding, &self.inventory, &self.desktop())
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.layout.root().join("pending-install.json")
+    }
+
+    fn assert_unpublished(&self) {
+        assert_eq!(legacy_selection(&self.layout), self.old);
+        assert_eq!(
+            fs::read(&self.rollback).unwrap(),
+            b"kept legacy rollback bytes"
+        );
+        assert_eq!(self.machine.svode(), "svode legacy --version\n");
+    }
+}
+
+#[test]
+fn legacy_candidate_binds_a_complete_unpublished_generation_and_repeats_exactly() {
+    let fixture = LegacyCandidateFixture::new();
+    fixture.begin();
+    let count = runtime_dirs(&fixture.layout);
+    let candidate = fixture.stage().unwrap();
+    assert_image(&candidate, &companion_bytes(&fixture.bin), "candidate");
+    assert_eq!(runtime_dirs(&fixture.layout), count + 1);
+    fixture.assert_unpublished();
+    let raw = fs::read(fixture.journal()).unwrap();
+    let journal: Value = serde_json::from_slice(&raw).unwrap();
+    let binding = &journal["legacy_transition"]["candidate"];
+    assert_eq!(
+        binding["id"],
+        candidate.dir.file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(binding["binaries"], fixture.bin.to_str().unwrap());
+    assert_eq!(binding["payload"], fixture.payload.to_str().unwrap());
+    assert_eq!(binding["version"], "0.0.8");
+    assert_eq!(journal["legacy_transition"]["progress"], "retiring");
+    // The original start/resume path must preserve the staged binding.
+    fixture.begin();
+    assert_eq!(fs::read(fixture.journal()).unwrap(), raw);
+    let reopened = Layout::at(fixture.layout.root().to_owned());
+    let repeated = reopened
+        .prepare_legacy_candidate(&fixture.binding, &fixture.inventory, &fixture.desktop())
+        .unwrap();
+    assert_eq!(repeated.dir, candidate.dir);
+    assert_eq!(fs::read(fixture.journal()).unwrap(), raw);
+    assert_eq!(runtime_dirs(&fixture.layout), count + 1);
+    // The legacy record still cannot make either candidate or old runtime a
+    // newly admitted serving installation or ordinary pending update.
+    assert_eq!(
+        reopened
+            .serving_bundle(&candidate.server_binary().canonicalize().unwrap(), None)
+            .err()
+            .unwrap()
+            .code,
+        "INSTALL_LEGACY_TRANSITION_PENDING"
+    );
+    assert!(reopened.apply_idle_update().is_err());
+    assert_eq!(
+        fixture.machine.inspect_host(),
+        fixture.machine.inspect_portable()
+    );
+    fixture.assert_unpublished();
+
+    // Synthetic progress still preserves the candidate binding, but a
+    // recorded topology cannot be used to start another preparation.
+    reopened
+        .record_legacy_retired_topology(&fixture.binding, &fixture.inventory)
+        .unwrap();
+    let retired = fs::read(fixture.journal()).unwrap();
+    let retired_record: Value = serde_json::from_slice(&retired).unwrap();
+    assert_eq!(
+        retired_record["legacy_transition"]["candidate"],
+        journal["legacy_transition"]["candidate"]
+    );
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read(fixture.journal()).unwrap(), retired);
+    assert_eq!(runtime_dirs(&fixture.layout), count + 1);
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn legacy_candidate_does_not_adopt_a_complete_orphan_after_unbound_interruption() {
+    let fixture = LegacyCandidateFixture::new();
+    fixture.begin();
+    let unbound = fs::read(fixture.journal()).unwrap();
+    let first = fixture.stage().unwrap();
+    let count = runtime_dirs(&fixture.layout);
+    // Model an interruption after the complete generation exists but before
+    // the new pending record is renamed. Only the original intent survived.
+    fs::write(fixture.journal(), unbound).unwrap();
+    let second = fixture.stage().unwrap();
+    assert_ne!(first.dir, second.dir);
+    assert_image(&first, &companion_bytes(&fixture.bin), "candidate");
+    assert_image(&second, &companion_bytes(&fixture.bin), "candidate");
+    assert_eq!(runtime_dirs(&fixture.layout), count + 1);
+    let journal: Value = serde_json::from_slice(&fs::read(fixture.journal()).unwrap()).unwrap();
+    assert_eq!(
+        journal["legacy_transition"]["candidate"]["id"],
+        second.dir.file_name().unwrap().to_str().unwrap()
+    );
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn legacy_candidate_refuses_missing_unknown_conflicting_or_retired_intents() {
+    let fixture = LegacyCandidateFixture::new();
+    let count = runtime_dirs(&fixture.layout);
+    assert!(fixture.stage().is_err());
+    assert!(!fixture.journal().exists());
+    // A real ordinary pending Desktop takeover is distinct from legacy
+    // intent even when it is now idle.
+    let executable = fixture
+        .layout
+        .active_server_binary()
+        .canonicalize()
+        .unwrap();
+    let ServingBundle::Installed(lease) = fixture.layout.serving_bundle(&executable, None).unwrap()
+    else {
+        panic!("expected current fixture lease");
+    };
+    assert!(matches!(
+        take_desktop_ownership(&fixture.layout, &fixture.desktop()).unwrap(),
+        Ownership::Pending { .. }
+    ));
+    drop(lease);
+    let ordinary = fs::read(fixture.journal()).unwrap();
+    let pending_count = runtime_dirs(&fixture.layout);
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read(fixture.journal()).unwrap(), ordinary);
+    assert_eq!(runtime_dirs(&fixture.layout), pending_count);
+    fixture.assert_unpublished();
+
+    let fixture = LegacyCandidateFixture::new();
+    fixture.begin();
+    let initial = fs::read(fixture.journal()).unwrap();
+    let mut wrong = fixture.binding.clone();
+    wrong.legacy_source_sha256 = "f".repeat(64);
+    assert!(
+        fixture
+            .layout
+            .prepare_legacy_candidate(&wrong, &fixture.inventory, &fixture.desktop())
+            .is_err()
+    );
+    let mut changed_inventory = fixture.inventory.clone();
+    changed_inventory.rollback_sha256 = "0".repeat(64);
+    assert!(
+        fixture
+            .layout
+            .prepare_legacy_candidate(&fixture.binding, &changed_inventory, &fixture.desktop())
+            .is_err()
+    );
+    assert_eq!(fs::read(fixture.journal()).unwrap(), initial);
+    assert_eq!(runtime_dirs(&fixture.layout), count);
+
+    // Old prepared journal progress is not candidate or activation proof.
+    fixture
+        .layout
+        .record_legacy_retired_topology(&fixture.binding, &fixture.inventory)
+        .unwrap();
+    let retired = fs::read(fixture.journal()).unwrap();
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read(fixture.journal()).unwrap(), retired);
+    assert_eq!(runtime_dirs(&fixture.layout), count);
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn legacy_candidate_refuses_source_changes_and_never_rebinds_a_changed_image() {
+    let fixture = LegacyCandidateFixture::new();
+    fixture.begin();
+    let initial = fs::read(fixture.journal()).unwrap();
+    let count = runtime_dirs(&fixture.layout);
+    let source = fixture.bin.join("svode-mcp");
+    let bytes = fs::read(&source).unwrap();
+    fs::remove_file(&source).unwrap();
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read(fixture.journal()).unwrap(), initial);
+    assert_eq!(runtime_dirs(&fixture.layout), count);
+    svode_testkit::write_executable(&source, b"changed source bytes").unwrap();
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read(fixture.journal()).unwrap(), initial);
+    assert_eq!(runtime_dirs(&fixture.layout), count);
+    svode_testkit::write_executable(&source, &bytes).unwrap();
+    let staged = fixture.stage().unwrap();
+    let bound = fs::read(fixture.journal()).unwrap();
+    let (other_bin, other_payload) = fixture.machine.desktop("other");
+    for name in svode_install::RUNTIME_BINARIES {
+        fs::copy(fixture.bin.join(name), other_bin.join(name)).unwrap();
+    }
+    for name in [".claude-plugin/plugin.json", "skills/svode/SKILL.md"] {
+        fs::copy(fixture.payload.join(name), other_payload.join(name)).unwrap();
+    }
+    let identical_elsewhere = DesktopRuntime {
+        binaries: &other_bin,
+        payload: &other_payload,
+        version: "0.0.8",
+    };
+    assert_eq!(
+        identical_elsewhere.immutable_image_sha256().unwrap(),
+        fixture.binding.candidate_content_sha256
+    );
+    for changed in [
+        identical_elsewhere,
+        DesktopRuntime {
+            version: "0.1.0",
+            ..fixture.desktop()
+        },
+        DesktopRuntime {
+            payload: &other_payload,
+            ..fixture.desktop()
+        },
+    ] {
+        assert!(
+            fixture
+                .layout
+                .prepare_legacy_candidate(&fixture.binding, &fixture.inventory, &changed)
+                .is_err()
+        );
+    }
+    svode_testkit::write_executable(&source, b"same version changed bytes").unwrap();
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read(fixture.journal()).unwrap(), bound);
+    assert_eq!(runtime_dirs(&fixture.layout), count + 1);
+    assert!(staged.dir.exists());
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn legacy_candidate_refuses_tampered_missing_or_reselected_generations() {
+    let fixture = LegacyCandidateFixture::new();
+    fixture.begin();
+    let candidate = fixture.stage().unwrap();
+    let bound = fs::read(fixture.journal()).unwrap();
+    let count = runtime_dirs(&fixture.layout);
+    // Shape, image bytes, version/origin record and alias must all remain
+    // exact; a damaged candidate cannot silently be repaired by staging a
+    // different generation while the same journal names it.
+    let binary = candidate.binary("svode");
+    let bytes = fs::read(&binary).unwrap();
+    svode_testkit::write_executable(&binary, b"tampered bytes").unwrap();
+    assert!(fixture.stage().is_err());
+    svode_testkit::write_executable(&binary, bytes).unwrap();
+    let record = candidate.dir.join("runtime.json");
+    let bytes = fs::read(&record).unwrap();
+    let mut changed: Value = serde_json::from_slice(&bytes).unwrap();
+    changed["extra"] = "tampered metadata".into();
+    fs::write(&record, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(fixture.stage().is_err());
+    fs::write(&record, bytes).unwrap();
+    let extra = candidate.dir.join("bin/extra");
+    fs::write(&extra, "unrecognized file").unwrap();
+    assert!(fixture.stage().is_err());
+    fs::remove_file(&extra).unwrap();
+    let alias = candidate.binary(svode_install::LEGACY_SERVER_BINARY);
+    fs::remove_file(&alias).unwrap();
+    symlink("svode", &alias).unwrap();
+    assert!(fixture.stage().is_err());
+    fs::remove_file(&alias).unwrap();
+    symlink(SERVER_BINARY, &alias).unwrap();
+
+    // A previously unselected generation is not a valid staging result if
+    // some other component already changed the stable namespace to name it.
+    for selection in ["current", "standalone"] {
+        let link = fixture.layout.root().join(selection);
+        let old = fs::read_link(&link).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&candidate.dir, &link).unwrap();
+        assert!(fixture.stage().is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), candidate.dir);
+        fs::remove_file(&link).unwrap();
+        symlink(old, &link).unwrap();
+    }
+    assert_eq!(fixture.stage().unwrap().dir, candidate.dir);
+    assert_eq!(fs::read(fixture.journal()).unwrap(), bound);
+    assert_eq!(runtime_dirs(&fixture.layout), count);
+
+    fs::remove_dir_all(&candidate.dir).unwrap();
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read(fixture.journal()).unwrap(), bound);
+    assert_eq!(runtime_dirs(&fixture.layout), count - 1);
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn legacy_candidate_creates_owned_directories_under_group_writable_umask() {
+    const CHILD: &str = "SVODE_TEST_LEGACY_CANDIDATE_UMASK";
+    if let Some(root) = std::env::var_os(CHILD) {
+        // Only this isolated child starts under umask 0002. Its input is a
+        // trusted fixture already created in the parent with normal modes.
+        let layout = Layout::at(root);
+        let binding: LegacyTransitionBinding =
+            serde_json::from_str(&std::env::var("SVODE_TEST_LEGACY_BINDING").unwrap()).unwrap();
+        let inventory: LegacyRetiredInventory =
+            serde_json::from_str(&std::env::var("SVODE_TEST_LEGACY_INVENTORY").unwrap()).unwrap();
+        let binaries = PathBuf::from(std::env::var_os("SVODE_TEST_LEGACY_BIN").unwrap());
+        let payload = PathBuf::from(std::env::var_os("SVODE_TEST_LEGACY_PAYLOAD").unwrap());
+        let candidate = layout
+            .prepare_legacy_candidate(
+                &binding,
+                &inventory,
+                &DesktopRuntime {
+                    binaries: &binaries,
+                    payload: &payload,
+                    version: "0.0.8",
+                },
+            )
+            .unwrap();
+        for name in [
+            "",
+            "bin",
+            "plugins",
+            "plugins/svode",
+            "plugins/svode/.claude-plugin",
+            "plugins/svode/skills",
+            "plugins/svode/skills/svode",
+            "runtime.json",
+        ] {
+            let path = candidate.dir.join(name);
+            assert_eq!(
+                fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o022,
+                0,
+                "{}",
+                path.display()
+            );
+        }
+        return;
+    }
+    let fixture = LegacyCandidateFixture::new();
+    fixture.begin();
+    let count = runtime_dirs(&fixture.layout);
+    let result = Command::new("/bin/sh")
+        .args(["-c", "umask 0002; exec \"$@\"", "legacy-candidate-umask"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "legacy_candidate_creates_owned_directories_under_group_writable_umask",
+            "--nocapture",
+        ])
+        .env(CHILD, fixture.layout.root())
+        .env(
+            "SVODE_TEST_LEGACY_BINDING",
+            serde_json::to_string(&fixture.binding).unwrap(),
+        )
+        .env(
+            "SVODE_TEST_LEGACY_INVENTORY",
+            serde_json::to_string(&fixture.inventory).unwrap(),
+        )
+        .env("SVODE_TEST_LEGACY_BIN", &fixture.bin)
+        .env("SVODE_TEST_LEGACY_PAYLOAD", &fixture.payload)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        stdout(&result),
+        stderr(&result)
+    );
+    let candidate = fixture.stage().unwrap();
+    assert_image(&candidate, &companion_bytes(&fixture.bin), "candidate");
+    assert_eq!(runtime_dirs(&fixture.layout), count + 1);
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn legacy_candidate_never_stages_through_a_substituted_runtime_parent() {
+    let fixture = LegacyCandidateFixture::new();
+    fixture.begin();
+    let initial = fs::read(fixture.journal()).unwrap();
+    let path = fixture.layout.root().join("runtimes");
+    let original_mode = fs::metadata(&path).unwrap().permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(fixture.stage().is_err());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o775
+    );
+    assert_eq!(fs::read(fixture.journal()).unwrap(), initial);
+    fs::set_permissions(&path, original_mode).unwrap();
+    let moved = fixture.machine.home.join("unrecognized-runtime-namespace");
+    fs::rename(&path, &moved).unwrap();
+    symlink(&moved, &path).unwrap();
+    let count = fs::read_dir(&moved).unwrap().count();
+    assert!(fixture.stage().is_err());
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), count);
+    assert_eq!(fs::read(fixture.journal()).unwrap(), initial);
+    // The guard does not attempt to repair or retire the substituted path.
+    assert_eq!(fs::read_link(&path).unwrap(), moved);
+    fs::remove_file(&path).unwrap();
+    fs::rename(&moved, &path).unwrap();
+    fixture.assert_unpublished();
+}
+
 #[test]
 fn immutable_desktop_same_path_same_version_replacement_retains_exact_leased_image() {
     let machine = Machine::new();

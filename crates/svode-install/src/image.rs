@@ -1,14 +1,14 @@
 //! Content identity of a copied Desktop runtime generation, independent of
 //! the mutable bundle path. Source and copy must describe the same image.
 
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::{InstallError, PAYLOAD, RUNTIME_BINARIES, layout};
+use crate::{InstallError, LEGACY_SERVER_BINARY, PAYLOAD, RUNTIME_BINARIES, SERVER_BINARY, layout};
 
 pub(crate) fn digest(binaries: &Path, payload: &Path) -> Result<String, InstallError> {
     let bin = directory(binaries)?;
@@ -32,8 +32,9 @@ pub(crate) fn fill(
     binaries: &Path,
     payload: &Path,
     expected: &str,
+    directories: layout::RuntimeDirectoryMode,
 ) -> Result<(), InstallError> {
-    layout::fill_runtime(target, binaries, payload, false)?;
+    layout::fill_runtime(target, binaries, payload, false, directories)?;
     layout::check_source(&target.join("bin"), &target.join(PAYLOAD))?;
     if digest(&target.join("bin"), &target.join(PAYLOAD))? != expected
         || digest(binaries, payload)? != expected
@@ -41,6 +42,89 @@ pub(crate) fn fill(
         return Err(changed(binaries));
     }
     Ok(())
+}
+
+/// Complete the durability barrier for a legacy candidate before the
+/// journal can name it. Verify the builder's exact namespace and never
+/// follow a symlink (only the generated server alias is expected).
+pub(crate) fn sync_unpublished_candidate(dir: &Path) -> Result<(), InstallError> {
+    require_entries(dir, &["bin", "plugins", "runtime.json"])?;
+    let mut bin_names = RUNTIME_BINARIES.to_vec();
+    bin_names.push(LEGACY_SERVER_BINARY);
+    require_entries(&dir.join("bin"), &bin_names)?;
+    require_entries(&dir.join("plugins"), &["svode"])?;
+    sync_candidate_tree(dir, &dir.join("bin").join(LEGACY_SERVER_BINARY))
+}
+
+fn require_entries(dir: &Path, expected: &[&str]) -> Result<(), InstallError> {
+    directory(dir)?;
+    let entries = fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| InstallError::io(dir, error))?;
+    if entries.len() != expected.len()
+        || entries.iter().any(|entry| {
+            !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| expected.contains(&name))
+        })
+    {
+        return Err(changed(dir));
+    }
+    Ok(())
+}
+
+fn sync_candidate_tree(path: &Path, alias: &Path) -> Result<(), InstallError> {
+    let before = metadata(path)?;
+    if before.is_symlink() {
+        if path != alias
+            || fs::read_link(path).map_err(|error| InstallError::io(path, error))?
+                != Path::new(SERVER_BINARY)
+        {
+            return Err(changed(path));
+        }
+        return require_same(path, &before, &metadata(path)?);
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    if before.uid() != uid || before.mode() & 0o022 != 0 {
+        return Err(changed(path));
+    }
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(if before.is_dir() {
+            flags | libc::O_DIRECTORY
+        } else if before.is_file() && before.nlink() == 1 {
+            flags
+        } else {
+            return Err(not_regular(path));
+        })
+        .open(path)
+        .map_err(|error| InstallError::io(path, error))?;
+    require_same(
+        path,
+        &before,
+        &file
+            .metadata()
+            .map_err(|error| InstallError::io(path, error))?,
+    )?;
+    if before.is_dir() {
+        for entry in fs::read_dir(path).map_err(|error| InstallError::io(path, error))? {
+            let entry = entry.map_err(|error| InstallError::io(path, error))?;
+            sync_candidate_tree(&entry.path(), alias)?;
+        }
+    }
+    file.sync_all()
+        .map_err(|error| InstallError::io(path, error))?;
+    require_same(
+        path,
+        &before,
+        &file
+            .metadata()
+            .map_err(|error| InstallError::io(path, error))?,
+    )?;
+    require_same(path, &before, &metadata(path)?)
 }
 
 fn hash_tree(digest: &mut Sha256, path: &Path, name: &Path) -> Result<(), InstallError> {
@@ -191,9 +275,20 @@ mod tests {
             binaries: Some(bin.clone()),
             ssh_bridge: true,
         };
-        let result = layout.create_runtime(&record, Some(&observed), |staging| {
-            fill(staging, &bin, &payload, &observed)
-        });
+        let result = layout.create_runtime(
+            &record,
+            Some(&observed),
+            layout::RuntimeDirectoryMode::Ordinary,
+            |staging| {
+                fill(
+                    staging,
+                    &bin,
+                    &payload,
+                    &observed,
+                    layout::RuntimeDirectoryMode::Ordinary,
+                )
+            },
+        );
         assert_eq!(result.unwrap_err().code, "INSTALL_IMAGE_CHANGED");
         assert!(layout.active().is_none());
         assert_eq!(

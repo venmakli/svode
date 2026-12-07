@@ -18,10 +18,13 @@ use crate::host_inspection::{
 };
 use crate::layout::{self, Launchers, Layout, Runtime};
 use crate::legacy_transition::{
-    LegacyLayoutIdentity, LegacyPendingRecord, LegacyRetiredInventory, LegacyTransition,
-    LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory,
+    LegacyCandidate, LegacyLayoutIdentity, LegacyPendingRecord, LegacyRetiredInventory,
+    LegacyTransition, LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory,
 };
-use crate::{InstallError, LAUNCHER_BINARY, PendingUpdate, RuntimeKind, RuntimeRecord};
+use crate::{
+    BUNDLE_HAS_SSH_BRIDGE, DesktopRuntime, InstallError, LAUNCHER_BINARY, PendingUpdate,
+    RuntimeKind, RuntimeRecord,
+};
 
 const PENDING: &str = "pending-install.json";
 
@@ -545,6 +548,174 @@ impl Layout {
         Ok(progress)
     }
 
+    /// Stage an immutable candidate in an existing exact Retiring intent.
+    /// The source and intent come from the trusted installing owner; this
+    /// operation neither recognizes a supported installed legacy package
+    /// nor proves that its processes have drained. It never selects a
+    /// runtime, edits launchers, or retires legacy paths.
+    pub fn prepare_legacy_candidate(
+        &self,
+        binding: &LegacyTransitionBinding,
+        expected_retired: &LegacyRetiredInventory,
+        desktop: &DesktopRuntime<'_>,
+    ) -> Result<Runtime, InstallError> {
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        let Some(PendingJournal::Legacy(pending)) = self.read_pending_journal_at(&idle)? else {
+            return Err(update_changed());
+        };
+        let mut transition = pending.legacy_transition;
+        transition.require_exact(binding, &identity, expected_retired)?;
+        if transition.progress != LegacyTransitionProgress::Retiring {
+            return Err(update_changed());
+        }
+        parse_version(desktop.version)?;
+        if !desktop.binaries.is_absolute() || !desktop.payload.is_absolute() {
+            return Err(update_changed());
+        }
+        if let Some(candidate) = &transition.candidate
+            && (candidate.version != desktop.version
+                || candidate.binaries != desktop.binaries
+                || candidate.payload != desktop.payload)
+        {
+            return Err(update_changed());
+        }
+
+        let expected = &binding.candidate_content_sha256;
+        layout::check_source(desktop.binaries, desktop.payload)?;
+        if desktop.immutable_image_sha256()? != *expected {
+            return Err(legacy_candidate_changed());
+        }
+        let record = RuntimeRecord {
+            kind: RuntimeKind::Desktop,
+            version: desktop.version.to_owned(),
+            binaries: Some(desktop.binaries.to_owned()),
+            ssh_bridge: BUNDLE_HAS_SSH_BRIDGE,
+        };
+
+        if self.legacy_layout_identity(&transaction, &idle)? != identity {
+            return Err(legacy_layout_changed());
+        }
+        let runtimes = self.legacy_runtime_parent(&idle, transition.candidate.is_none())?;
+        let dir = match &transition.candidate {
+            Some(candidate) => self.runtime_dir(&candidate.id),
+            None => {
+                // Each attempt creates a fresh generation; never adopt an
+                // unbound leftover merely because its content matches.
+                self.create_runtime(
+                    &record,
+                    Some(expected),
+                    layout::RuntimeDirectoryMode::Owned,
+                    |dir| {
+                        crate::image::fill(
+                            dir,
+                            desktop.binaries,
+                            desktop.payload,
+                            expected,
+                            layout::RuntimeDirectoryMode::Owned,
+                        )
+                    },
+                )?
+                .dir
+            }
+        };
+        self.require_legacy_runtime_parent(&runtimes)?;
+        self.require_unselected_candidate(&dir)?;
+        crate::image::sync_unpublished_candidate(&dir)?;
+        runtimes
+            .sync_all()
+            .map_err(|error| InstallError::io(&self.root().join(layout::RUNTIMES), error))?;
+        let runtime = self.read_runtime_record(dir)?;
+        layout::verify_unpublished_image(&runtime, &record, expected)?;
+        if desktop.immutable_image_sha256()? != *expected {
+            return Err(legacy_candidate_changed());
+        }
+        self.require_unselected_candidate(&runtime.dir)?;
+        self.require_legacy_runtime_parent(&runtimes)?;
+        transition.candidate = Some(LegacyCandidate {
+            id: runtime_id(&runtime)?.to_owned(),
+            version: desktop.version.to_owned(),
+            binaries: desktop.binaries.to_owned(),
+            payload: desktop.payload.to_owned(),
+        });
+        transition.validate()?;
+        // Sync candidate files and containing directories before binding
+        // the generation in the exact same persistent transaction record.
+        // A crash before the rename leaves only an unreachable generation.
+        self.write_legacy_transition(&transaction, &idle, transition)?;
+        self.require_legacy_runtime_parent(&runtimes)?;
+        self.require_unselected_candidate(&runtime.dir)?;
+        Ok(runtime)
+    }
+
+    fn legacy_runtime_parent(&self, idle: &File, create: bool) -> Result<File, InstallError> {
+        let path = self.root().join(layout::RUNTIMES);
+        let name = CString::new(layout::RUNTIMES).expect("constant");
+        let open = || {
+            open_at(
+                idle,
+                &name,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                0,
+            )
+        };
+        let directory = match open() {
+            Ok(file) => file,
+            Err(error) if create && error.kind() == ErrorKind::NotFound => {
+                // SAFETY: name is a constant leaf inside the leased root.
+                if unsafe { libc::mkdirat(idle.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+                    return Err(InstallError::io(&path, std::io::Error::last_os_error()));
+                }
+                open().map_err(|error| InstallError::io(&path, error))?
+            }
+            Err(error) => return Err(InstallError::io(&path, error)),
+        };
+        self.require_legacy_runtime_parent(&directory)?;
+        Ok(directory)
+    }
+
+    fn require_legacy_runtime_parent(&self, directory: &File) -> Result<(), InstallError> {
+        let path = self.root().join(layout::RUNTIMES);
+        let opened = directory
+            .metadata()
+            .map_err(|error| InstallError::io(&path, error))?;
+        let actual = fs::symlink_metadata(&path).map_err(|error| InstallError::io(&path, error))?;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        if !actual.is_dir()
+            || actual.uid() != user
+            || actual.mode() & 0o022 != 0
+            || physical_directory(&opened) != physical_directory(&actual)
+        {
+            return Err(legacy_layout_changed());
+        }
+        Ok(())
+    }
+
+    fn require_unselected_candidate(&self, candidate: &Path) -> Result<(), InstallError> {
+        let candidate =
+            fs::canonicalize(candidate).map_err(|error| InstallError::io(candidate, error))?;
+        for name in [layout::CURRENT, layout::STANDALONE] {
+            let path = self.root().join(name);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Ok(metadata) if metadata.is_symlink() => {
+                    let selected =
+                        fs::canonicalize(&path).map_err(|error| InstallError::io(&path, error))?;
+                    if selected == candidate {
+                        return Err(update_changed());
+                    }
+                }
+                _ => return Err(update_changed()),
+            }
+        }
+        Ok(())
+    }
+
     /// Report freshly observed retired topology; also use this operation to
     /// reconcile a previously recorded RetiredTopology after interruption.
     /// Re-observe the exact candidate/source/host/account and retained
@@ -1012,6 +1183,13 @@ fn legacy_layout_changed() -> InstallError {
     InstallError::new(
         "INSTALL_LEGACY_TRANSITION_CHANGED",
         "The physical installation layout changed during the legacy transition",
+    )
+}
+
+fn legacy_candidate_changed() -> InstallError {
+    InstallError::new(
+        "INSTALL_IMAGE_CHANGED",
+        "The legacy transition candidate does not match the recorded content",
     )
 }
 

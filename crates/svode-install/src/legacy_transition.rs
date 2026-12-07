@@ -77,6 +77,36 @@ pub(crate) struct LegacyLayoutIdentity {
     pub transaction_parent: PhysicalDirectory,
 }
 
+/// The exact unpublished generation and source description bound to the
+/// already recorded content identity. None preserves the original prepared
+/// journal format; an unbound directory is not a prepared candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacyCandidate {
+    pub id: String,
+    pub version: String,
+    pub binaries: PathBuf,
+    pub payload: PathBuf,
+}
+
+impl LegacyCandidate {
+    fn validate(&self) -> Result<(), InstallError> {
+        if semver::Version::parse(&self.version).is_err()
+            || !self.binaries.is_absolute()
+            || !self.payload.is_absolute()
+            || !self
+                .id
+                .strip_prefix(&format!("desktop-{}-", self.version))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyTransition {
@@ -85,6 +115,8 @@ pub(crate) struct LegacyTransition {
     pub layout: LegacyLayoutIdentity,
     pub expected_retired: LegacyRetiredInventory,
     pub progress: LegacyTransitionProgress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<LegacyCandidate>,
 }
 
 impl LegacyTransition {
@@ -100,6 +132,7 @@ impl LegacyTransition {
             layout,
             expected_retired,
             progress: LegacyTransitionProgress::Retiring,
+            candidate: None,
         }
     }
 
@@ -108,7 +141,11 @@ impl LegacyTransition {
             return Err(invalid());
         }
         self.binding.validate()?;
-        self.expected_retired.validate()
+        self.expected_retired.validate()?;
+        if let Some(candidate) = &self.candidate {
+            candidate.validate()?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
