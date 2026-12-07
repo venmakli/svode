@@ -332,6 +332,40 @@ pub(super) async fn has_pending_intent(
     ).bind(owner_path).bind(routine_id).fetch_one(connection).await?)
 }
 
+/// The same journal must not contain an automatic claim/intent belonging
+/// to a proposed manual run. Even a pending CAS has no committed run row
+/// yet, so absence from routine_runs alone is not sufficient evidence.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn conflicts_with_manual_no_effect(
+    connection: &mut SqliteConnection,
+    owner_path: &str,
+    routine_id: &str,
+    run_id: &str,
+) -> Result<bool, RoutineStoreError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {JOURNAL_PROJECTION} FROM routine_automatic_admissions WHERE routine_run_id = ? OR phase IN ('prepared', 'intent')"
+    ))
+    .bind(run_id)
+    .fetch_all(connection)
+    .await?;
+    for row in rows {
+        let row = journal_row(row)?;
+        if row.run_id.as_deref() == Some(run_id) {
+            return Ok(true);
+        }
+        let intent = row
+            .intent
+            .as_ref()
+            .ok_or_else(|| invalid("missing automatic intent"))?;
+        if (row.owner_path == owner_path && row.routine_id == routine_id)
+            || intent.routine_run_id == run_id
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn verify_scope(row: &JournalRow, request: &AutomaticAdmission) -> Result<(), RoutineStoreError> {
     if row.owner_path != request.owner_path() || row.routine_id != request.routine_id {
         return Err(invalid("automatic claim key belongs to a different scope"));

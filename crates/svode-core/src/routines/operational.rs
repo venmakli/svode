@@ -469,6 +469,7 @@ async fn insert_run(
 
 /// The definition and the caller have been checked by the execution owner.
 /// There is no action or process launch until the admission transaction commits.
+#[derive(Clone)]
 pub struct NewAdmittedRoutineRun<'a> {
     pub routine_run_id: &'a str,
     pub routine_id: &'a str,
@@ -592,6 +593,58 @@ pub async fn admit_run(
     let result = admit_run_in_transaction(&mut transaction, run).await?;
     transaction.commit().await?;
     Ok(result)
+}
+
+/// Explicit prepared admission uses the very same atomic admission
+/// owner. Only a definite returned non-admission, with the proposed *new*
+/// run/launch absent and no matching automatic claim in this transaction,
+/// can establish no-effect evidence. A failed commit returns no evidence.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn admit_marked_manual(
+    pool: &SqlitePool,
+    run: NewAdmittedRoutineRun<'_>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(RoutineRunAdmitResult, bool), RoutineStoreError> {
+    validate_admission(&run)?;
+    let admission = run.admission;
+    let run_id = run.routine_run_id;
+    let routine_id = run.routine_id;
+    let launch_id = run.launch_id;
+    if !matches!(admission.trigger, RoutineExecutionTrigger::Manual)
+        || !matches!(admission.initiator, RoutineRunInitiator::Explicit { .. })
+        || !matches!(
+            &admission.executor,
+            RoutineExecutionAgent::Agent { agent: Some(_), .. }
+        )
+        || admission.boot_witness.is_none()
+        || admission.execution_scope_id.is_none()
+    {
+        return Err(RoutineStoreError::General(
+            "invalid prepared manual admission".into(),
+        ));
+    }
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Acquiring SQLite's writer transaction may have waited. The host's
+    // exact physical/source/marker/Work observation must still hold here.
+    recheck()?;
+    let result = admit_run_in_transaction(&mut transaction, run).await?;
+    let no_effect = !matches!(&result, RoutineRunAdmitResult::Admitted(_))
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE routine_run_id = ? OR launch_id = ?)",
+        )
+        .bind(run_id)
+        .bind(launch_id)
+        .fetch_one(&mut *transaction)
+        .await?
+        && !super::automatic_admission::conflicts_with_manual_no_effect(
+            &mut transaction,
+            &admission.owner.owner_path,
+            routine_id,
+            run_id,
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok((result, no_effect))
 }
 
 /// The caller may combine this admission with its local claim/checkpoint or

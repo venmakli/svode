@@ -19,7 +19,9 @@ use svode_core::routines::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
         RoutineOwnerKind,
     },
-    operational::{DiscoveryRunIdentity, NewAdmittedRoutineRun, validate_admission},
+    operational::{
+        DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunAdmitResult, validate_admission,
+    },
     store_state::DatabaseIncarnation,
 };
 use svode_core::runtime::identity::RuntimeIdentity;
@@ -597,6 +599,19 @@ impl LocalOwner {
         intent: &RoutineDiscoveryIntent,
         run: &NewAdmittedRoutineRun<'_>,
     ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
+        self.prepare_routine_discovery_at_incarnation(host, lease, runtime, intent, run, None)
+            .await
+    }
+
+    pub(crate) async fn prepare_routine_discovery_at_incarnation(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        intent: &RoutineDiscoveryIntent,
+        run: &NewAdmittedRoutineRun<'_>,
+        expected_database: Option<DatabaseIncarnation>,
+    ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
         validate_admission(run)?;
         let admission = run.admission;
         if admission.runtime.instance_id != host.identity().instance_id
@@ -627,6 +642,9 @@ impl LocalOwner {
         let database = store
             .observe_verified_incarnation(&source.index_key, &source.space_path)
             .await?;
+        if expected_database.is_some_and(|expected| expected != database) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
         let recheck_source = || -> Result<(), RoutineDiscoveryError> {
             let (current, current_physical) = observe()?;
             if current.index_key != source.index_key
@@ -680,6 +698,174 @@ impl LocalOwner {
         Ok(marker)
     }
 
+    /// Re-resolve the exact protected store of this previously observed
+    /// marker without reopening or accepting a new source.
+    fn observe_marker_source(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+    ) -> Result<svode_core::routines::model::ResolvedRoutineOwner, RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        let (source, physical) = resolve_registered_routine_source(
+            host,
+            self,
+            lease,
+            &binding.project_id,
+            binding.runtime.machine_id,
+            &binding.owner,
+        )?;
+        if physical != binding.physical
+            || !runtime.routines().is_protected()
+            || !runtime.owns_project_lease(&source.project_path, lease)
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(source)
+    }
+
+    fn try_discovery_transaction(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<LockedFile, RoutineDiscoveryError> {
+        let (dir, _, _) = self.verified_namespace(host, host.config_dir())?;
+        let lock = dir.lock_file("p", false)?;
+        if !try_exclusive(&lock)? {
+            return Err(LocalError::OwnershipBusy.into());
+        }
+        Ok(LockedFile::new(lock))
+    }
+
+    /// Check the still-current, original marker/DB/claim before the same
+    /// already admitted manual execution can pass its scoped launch gate.
+    pub(crate) async fn verify_routine_discovery(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let source = self.observe_marker_source(host, lease, runtime, marker)?;
+        let verified = runtime
+            .routines()
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await?;
+        if verified.incarnation() != marker.database_incarnation() {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let transaction = self.try_discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let current = self.observe_marker_source(host, lease, runtime, marker)?;
+        if current.index_key != source.index_key || current.space_path != source.space_path {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let (observed, _) = namespace.read(&marker_name(marker.intent_id()), false)?;
+        if observed != marker.0 {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        verified.recheck_incarnation()?;
+        let current = self.observe_marker_source(host, lease, runtime, marker)?;
+        if current.index_key != source.index_key || current.space_path != source.space_path {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
+    }
+
+    /// Exactly one explicit admission attempt with a durably observed
+    /// marker. Only its own definite non-admission proof from this same
+    /// verified store/transaction can clear this marker here. No generic
+    /// deletion or absent-row recovery API is provided.
+    pub(crate) async fn admit_marked_routine_manual(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        run: NewAdmittedRoutineRun<'_>,
+        current_work: impl Fn() -> bool,
+    ) -> Result<(RoutineRunAdmitResult, bool), RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        if binding.runtime.instance_id != host.identity().instance_id
+            || binding.project_id != run.admission.project_id
+            || binding.routine_id != run.routine_id
+            || binding.routine_run_id != run.routine_run_id
+            || binding.owner != run.admission.owner
+            || binding.runtime != run.admission.runtime
+            || binding.action != run.definition.action.kind()
+            || binding.execution_scope_id != run.admission.execution_scope_id
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let source = self.observe_marker_source(host, lease, runtime, marker)?;
+        let verified = runtime
+            .routines()
+            .hold_verified_discovery_store(&source.index_key, &source.space_path)
+            .await?;
+        if verified.incarnation() != binding.database {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let recheck = || -> Result<(), RoutineDiscoveryError> {
+            let current = self.observe_marker_source(host, lease, runtime, marker)?;
+            if current.index_key != source.index_key
+                || current.space_path != source.space_path
+                || !current_work()
+            {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            verified.recheck_incarnation()?;
+            Ok(())
+        };
+
+        // As for exact settled-row clearance, retain the same cache
+        // generation and descriptor ownership transaction across the
+        // atomic admission and any permitted marker removal.
+        let transaction = self.try_discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        recheck()?;
+        let name = marker_name(binding.intent_id);
+        let (current, observed) = namespace.read(&name, false)?;
+        if current != marker.0 {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let snapshot = observed.metadata()?;
+        let (result, no_effect) = verified
+            .admit_marked_manual(binding.intent_id, run.clone(), || {
+                let check = || -> Result<(), RoutineDiscoveryError> {
+                    self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+                    recheck()?;
+                    let (actual, file) = namespace.read(&name, false)?;
+                    if actual != current || !same_snapshot(&snapshot, &file.metadata()?) {
+                        return Err(RoutineDiscoveryError::Unverified);
+                    }
+                    Ok(())
+                };
+                check().map_err(|_| {
+                    RoutineStoreError::General(
+                        "prepared manual admission evidence changed before the write".into(),
+                    )
+                })
+            })
+            .await?;
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        recheck()?;
+        if let Some(proof) = no_effect {
+            if !proof.matches(binding.database, binding.intent_id, &run) {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            namespace.unlink_observed(&name, &current, &observed, &snapshot)?;
+            self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+            recheck()?;
+            return Ok((result, true));
+        }
+        let (after, after_file) = namespace.read(&name, false)?;
+        if after != current || !same_snapshot(&snapshot, &after_file.metadata()?) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok((result, false))
+    }
+
     /// Clear only this opaque observed marker after confirming the exact
     /// immutable row is definitively settled (including independent ACP
     /// scope release). Neither absent evidence nor a terminal outcome
@@ -693,23 +879,7 @@ impl LocalOwner {
         marker: &RoutineDiscoveryMarker,
     ) -> Result<(), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
-        let observe = || -> Result<_, RoutineDiscoveryError> {
-            let (source, physical) = resolve_registered_routine_source(
-                host,
-                self,
-                lease,
-                &binding.project_id,
-                binding.runtime.machine_id,
-                &binding.owner,
-            )?;
-            if physical != binding.physical
-                || !runtime.routines().is_protected()
-                || !runtime.owns_project_lease(&source.project_path, lease)
-            {
-                return Err(RoutineDiscoveryError::Unverified);
-            }
-            Ok(source)
-        };
+        let observe = || self.observe_marker_source(host, lease, runtime, marker);
         let source = observe()?;
         // Acquire the existing per-key cache lock and ready space hold
         // before entering the namespace transaction; never wait for a
@@ -733,12 +903,7 @@ impl LocalOwner {
         // This path keeps the same namespace transaction over the read
         // snapshot. Acquire it without blocking a Tokio worker on an OS
         // lock while another async clearance owns it; busy is a refusal.
-        let (dir, _, _) = self.verified_namespace(host, host.config_dir())?;
-        let lock = dir.lock_file("p", false)?;
-        if !try_exclusive(&lock)? {
-            return Err(LocalError::OwnershipBusy.into());
-        }
-        let transaction = LockedFile::new(lock);
+        let transaction = self.try_discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
         recheck()?;
         let name = marker_name(binding.intent_id);

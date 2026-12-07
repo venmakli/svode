@@ -15,6 +15,8 @@ use crate::error::AppError;
 use crate::identity::ProjectAddress;
 use crate::local::ProjectLease;
 use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
 use crate::routine_execution::boot_witness::VerifiedRoutineScopeRelease;
 use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
 
@@ -865,14 +867,30 @@ impl RoutineWorkProtection {
         if !self.same_generation(proof.protection()) {
             return false;
         }
+        self.release_generation(proof.scope(), proof.scope_id())
+    }
+
+    /// Distinct from a terminal outcome or positive cessation, this is the
+    /// same never-started manual intent's definite non-admission and
+    /// durable marker clearance. No other retained Work can be released.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn release_never_started(&self, proof: &VerifiedNeverStartedRoutine<'_>) -> bool {
+        if !self.same_generation(proof.protection()) {
+            return false;
+        }
+        self.release_generation(proof.scope(), proof.scope_id())
+    }
+
+    fn release_generation(&self, scope: &RoutineBootScope, scope_id: Uuid) -> bool {
         let Some(owner) = self.owner.upgrade() else {
             return false;
         };
         let removed = {
             let mut state = owner.state.lock().unwrap();
-            if self.entry(&state).is_none_or(|entry| {
-                entry.scope != *proof.scope() || entry.scope_id != proof.scope_id()
-            }) {
+            if self
+                .entry(&state)
+                .is_none_or(|entry| entry.scope != *scope || entry.scope_id != scope_id)
+            {
                 return false;
             }
             state.work_projects.remove(&self.work_id);

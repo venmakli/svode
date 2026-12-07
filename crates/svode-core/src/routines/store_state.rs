@@ -40,8 +40,8 @@ struct CachedRoutinePool {
     protected_dir: Option<Arc<same_file::Handle>>,
 }
 
-/// Narrow discovery read guard, retaining the actual protected cache
-/// entry, not a new pool or an execution capability.
+/// Narrow discovery guard retaining the actual protected cache entry,
+/// not a second pool or an independent dispatch/marker authority.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct VerifiedDiscoveryStore<'a> {
     store: &'a RoutineStoreState,
@@ -73,6 +73,45 @@ impl VerifiedDiscoveryStore<'_> {
         Ok(())
     }
 
+    /// Admit once through the existing core transaction while retaining
+    /// this store's verified incarnation. The optional non-admission proof
+    /// is bound to the host's exact durable marker and intended run.
+    pub async fn admit_marked_manual(
+        &self,
+        intent_id: uuid::Uuid,
+        run: super::operational::NewAdmittedRoutineRun<'_>,
+        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    ) -> Result<
+        (
+            super::operational::RoutineRunAdmitResult,
+            Option<ManualAdmissionNoEffect>,
+        ),
+        RoutineStoreError,
+    > {
+        if intent_id.is_nil() {
+            return Err(unavailable_file());
+        }
+        self.recheck_incarnation()?;
+        let proof = ManualAdmissionNoEffect {
+            database: self.identity,
+            intent_id,
+            run_id: run.routine_run_id.to_owned(),
+            routine_id: run.routine_id.to_owned(),
+            definition_fingerprint: run.definition_fingerprint.to_owned(),
+            operation_key: run.operation_key,
+            launch_id: run.launch_id.map(str::to_owned),
+            admission: run.admission.clone(),
+        };
+        let (result, no_effect) =
+            super::operational::admit_marked_manual(&self.entry.pool, run, || {
+                self.recheck_incarnation()?;
+                recheck()
+            })
+            .await?;
+        self.recheck_incarnation()?;
+        Ok((result, no_effect.then_some(proof)))
+    }
+
     pub async fn read_exact_settlement(
         &self,
         expected: &super::operational::DiscoveryRunIdentity<'_>,
@@ -82,6 +121,40 @@ impl VerifiedDiscoveryStore<'_> {
             super::operational::read_exact_discovery_settlement(&self.entry.pool, expected).await?;
         self.recheck_incarnation()?;
         Ok(settled)
+    }
+}
+
+/// Opaque observation produced only by the definite non-admission branch
+/// of the existing manual transaction in the exact verified database.
+/// A later absent-row read cannot construct this observation.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct ManualAdmissionNoEffect {
+    database: DatabaseIncarnation,
+    intent_id: uuid::Uuid,
+    run_id: String,
+    routine_id: String,
+    definition_fingerprint: String,
+    operation_key: Option<uuid::Uuid>,
+    launch_id: Option<String>,
+    admission: super::model::RoutineRunAdmission,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ManualAdmissionNoEffect {
+    pub fn matches(
+        self,
+        database: DatabaseIncarnation,
+        intent_id: uuid::Uuid,
+        run: &super::operational::NewAdmittedRoutineRun<'_>,
+    ) -> bool {
+        self.database == database
+            && self.intent_id == intent_id
+            && self.run_id == run.routine_run_id
+            && self.routine_id == run.routine_id
+            && self.definition_fingerprint == run.definition_fingerprint
+            && self.operation_key == run.operation_key
+            && self.launch_id.as_deref() == run.launch_id
+            && &self.admission == run.admission
     }
 }
 

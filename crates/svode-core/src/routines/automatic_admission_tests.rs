@@ -1765,3 +1765,134 @@ async fn terminal_scope_fences_local_and_remote_automatic_admission_until_exact_
     // No external CAS or new action is triggered in this fixture.
     assert_eq!(run_count(&db).await, 1);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn manual_no_effect_rechecks_own_automatic_intent_inside_definite_nonadmission() {
+    use crate::runtime::identity::CallerIdentity;
+    let dir = tempfile::tempdir().unwrap();
+    let db = pool(&dir.path().join("manual.db")).await;
+    let owner = runtime();
+    let template = schedule_request("repo", "template", owner);
+    let key = Uuid::new_v4();
+    let caller = CallerIdentity {
+        participant_id: Uuid::new_v4(),
+        device_id: Uuid::new_v4(),
+    };
+    let admitted_metadata = |id: &str| {
+        let mut metadata = template.admission.clone();
+        metadata.trigger = RoutineExecutionTrigger::Manual;
+        metadata.initiator = RoutineRunInitiator::Explicit { caller };
+        let scope = RoutineBootScope {
+            project_id: metadata.project_id.clone(),
+            owner: metadata.owner.clone(),
+            runtime: owner,
+            routine_id: "routine".into(),
+            routine_run_id: id.into(),
+            launch_id: id.into(),
+        };
+        #[cfg(target_os = "macos")]
+        let boot = LocalBootObservation::from_macos_read(owner.machine_id, Uuid::new_v4()).unwrap();
+        #[cfg(target_os = "linux")]
+        let boot = LocalBootObservation::from_linux_read(owner.machine_id, Uuid::new_v4()).unwrap();
+        metadata.boot_witness =
+            Some(RoutineBootWitness::new_bound(scope, boot, physical_binding()).unwrap());
+        metadata.execution_scope_id = Some(Uuid::new_v4());
+        metadata
+    };
+    fn manual<'a>(
+        id: &'a str,
+        metadata: &'a RoutineRunAdmission,
+        definition: &'a RoutineDefinition,
+        key: Uuid,
+    ) -> NewAdmittedRoutineRun<'a> {
+        NewAdmittedRoutineRun {
+            routine_run_id: id,
+            routine_id: "routine",
+            definition_fingerprint: "fp",
+            definition,
+            admission: metadata,
+            operation_key: Some(key),
+            launch_id: Some(id),
+            accepted_at: date(CLAIM).unwrap(),
+        }
+    }
+    let first = admitted_metadata("original");
+    assert!(
+        operational::admit_marked_manual(
+            &db,
+            manual("original", &first, &template.definition, key),
+            || Err(invalid(
+                "fixture: source changed while acquiring write lock"
+            )),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(run_count(&db).await, 0);
+    let (result, no_effect) = operational::admit_marked_manual(
+        &db,
+        manual("original", &first, &template.definition, key),
+        || Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, RoutineRunAdmitResult::Admitted(_)));
+    assert!(!no_effect);
+
+    let retry = admitted_metadata("retry");
+    let (result, no_effect) = operational::admit_marked_manual(
+        &db,
+        manual("retry", &retry, &template.definition, key),
+        || Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, RoutineRunAdmitResult::Existing(_)));
+    assert!(no_effect);
+
+    // Old persisted writers can have an unresolved prepared/CAS intent
+    // alongside a blocking row. A manual key replay still returns its
+    // existing result, but cannot establish new no-effect clearance.
+    let same_routine = schedule_request("repo", "pending-other-run", owner);
+    let conflicting_run = AutomaticAdmission::new(
+        "repo",
+        template.coordination.clone(),
+        NewAdmittedRoutineRun {
+            routine_run_id: "retry",
+            routine_id: "other",
+            launch_id: Some("retry"),
+            ..template.run().unwrap()
+        },
+    )
+    .unwrap();
+    for pending in [same_routine, conflicting_run] {
+        let attempt = RoutineClaimAttempt::new(
+            pending.repository_id.clone(),
+            pending.routine_id.clone(),
+            pending.run_key.clone(),
+            pending.definition_fingerprint.clone(),
+            "fixture-owner".into(),
+            date(CLAIM).unwrap().timestamp(),
+        );
+        sqlx::query("INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, attempt_json, intent_json, phase) VALUES (?, ?, ?, ?, ?, 'intent')")
+            .bind(pending.run_key()).bind(pending.owner_path()).bind(pending.routine_id())
+            .bind(encode(&attempt).unwrap()).bind(encode(&pending).unwrap())
+            .execute(&db).await.unwrap();
+        let (result, no_effect) = operational::admit_marked_manual(
+            &db,
+            manual("retry", &retry, &template.definition, key),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, RoutineRunAdmitResult::Existing(_)));
+        assert!(!no_effect);
+        assert_eq!(run_count(&db).await, 1);
+        sqlx::query("DELETE FROM routine_automatic_admissions WHERE run_key = ?")
+            .bind(pending.run_key())
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+}

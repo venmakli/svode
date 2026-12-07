@@ -21,6 +21,9 @@ use svode_core::{
 };
 use uuid::Uuid;
 
+#[path = "boot_witness/manual_admission_tests.rs"]
+mod manual_admission_tests;
+
 struct Fixture {
     _root: tempfile::TempDir,
     config: PathBuf,
