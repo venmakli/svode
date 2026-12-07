@@ -15,6 +15,9 @@ use uuid::Uuid;
 use crate::outcomes::OperationOutcomes;
 use crate::{Connection, Kind, Projection, RuntimeError};
 
+mod host_work;
+pub use host_work::AcceptedHostWorkWitness;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectAddress {

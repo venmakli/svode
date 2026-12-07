@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use svode_agents::identity::SessionKey;
@@ -165,6 +165,33 @@ impl State {
     fn has_pending_work(&self) -> bool {
         !self.work.is_empty() || !self.observations.is_empty()
     }
+
+    // Only the existing interruptible agent-turn record is a candidate:
+    // readback, maintenance and operations are not managed agent work.
+    fn agent_work(&self, id: u64) -> Option<(&ProjectAddress, &Work)> {
+        let project = self.work_projects.get(&id)?;
+        let work = self.work.get(&id)?;
+        let Work::AgentTurn {
+            agent,
+            session,
+            cwd,
+        } = work
+        else {
+            return None;
+        };
+        if self.stopping
+            || self.retiring.contains(project)
+            || self.retired.contains(project)
+            || agent.trim().is_empty()
+            || !cwd.is_absolute()
+            || session
+                .as_ref()
+                .is_some_and(|key| key.agent != *agent || key.session_id.is_empty())
+        {
+            return None;
+        }
+        Some((project, work))
+    }
 }
 
 /// One fence for admitted operations, accepted work and runtime teardown.
@@ -216,6 +243,34 @@ impl Lifecycle {
         Ok(WorkLease {
             owner: self.clone(),
             id,
+        })
+    }
+
+    /// Observe an existing accepted work lease; do not derive a claim
+    /// from the public lifecycle inventory or acquire another work hold.
+    pub(crate) fn observe_agent_work(&self, lease: &WorkLease) -> Option<AgentWorkWitness> {
+        if !Arc::ptr_eq(&self.0, &lease.owner.0) {
+            return None;
+        }
+        let state = self.0.state.lock().ok()?;
+        let (project, work) = state.agent_work(lease.id)?;
+        Some(AgentWorkWitness {
+            lifecycle: Arc::downgrade(&self.0),
+            instance_id: self.0.instance_id,
+            id: lease.id,
+            project: project.clone(),
+            work: work.clone(),
+        })
+    }
+
+    pub(crate) fn matches_agent_work(&self, witness: &AgentWorkWitness) -> bool {
+        if !witness.lifecycle.ptr_eq(&Arc::downgrade(&self.0))
+            || witness.instance_id != self.0.instance_id
+        {
+            return false;
+        }
+        self.0.state.lock().ok().is_some_and(|state| {
+            state.agent_work(witness.id) == Some((&witness.project, &witness.work))
         })
     }
 
@@ -515,6 +570,16 @@ impl Drop for ProjectRetirement {
         state.work_projects.remove(&self.id);
         state.work_revision += 1;
     }
+}
+
+/// Non-persistable, non-owning observation of one exact accepted agent
+/// work. IDs are unique inside a lifecycle generation, not across hosts.
+pub(crate) struct AgentWorkWitness {
+    lifecycle: Weak<Inner>,
+    pub(crate) instance_id: Uuid,
+    pub(crate) id: u64,
+    pub(crate) project: ProjectAddress,
+    pub(crate) work: Work,
 }
 
 /// Keeps admitted work under the lifecycle fence for its lifetime.

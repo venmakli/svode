@@ -70,7 +70,19 @@ pub struct ProjectLease {
     _claim: Arc<Claim>,
 }
 
+/// Weak generation of the existing physical claim; never extends its
+/// lock or instance lifetime, even during comparison.
+pub(crate) struct ProjectLeaseWitness(Weak<Claim>);
+
 impl ProjectLease {
+    pub(crate) fn observe_generation(&self) -> ProjectLeaseWitness {
+        ProjectLeaseWitness(Arc::downgrade(&self._claim))
+    }
+
+    pub(crate) fn matches_generation(&self, witness: &ProjectLeaseWitness) -> bool {
+        witness.0.ptr_eq(&Arc::downgrade(&self._claim))
+    }
+
     /// Recheck that the registered directory still has this physical owner.
     pub fn validate(&self, project: &Path) -> Result<(), LocalError> {
         if Folder::read(project)? != self._claim.folder {
@@ -158,13 +170,6 @@ impl LocalOwner {
     /// standalone owner and project lease. Replacing an ownership directory
     /// or any of the held lock files does not carry the former lease to the
     /// replacement. No claim is taken or reconstructed here.
-    #[cfg_attr(
-        windows,
-        allow(
-            dead_code,
-            reason = "Prepared Windows observation; no boot or managed caller authority yet"
-        )
-    )]
     pub(crate) fn physical_project_keys(
         &self,
         host: &RuntimeHost,
@@ -207,6 +212,12 @@ impl LocalOwner {
             project_key,
             space_folder.lock_name(),
         ])
+    }
+
+    /// Physical incarnation of an already resolved directory, using the
+    /// same native Folder identity as project leases. Not a claim.
+    pub(crate) fn physical_directory_key(path: &Path) -> Result<String, LocalError> {
+        Ok(Folder::read(path)?.lock_name())
     }
 
     pub fn claim_project(&self, project: &Path) -> Result<ProjectLease, LocalError> {
