@@ -219,6 +219,51 @@ pub(crate) struct Pending {
     pub error: Option<String>,
 }
 
+/// The one pending installation record has two mutually exclusive forms.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum PendingJournal {
+    Ordinary(Pending),
+    Legacy(crate::legacy_transition::LegacyPendingRecord),
+}
+
+impl PendingJournal {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, InstallError> {
+        fn invalid(error: serde_json::Error) -> InstallError {
+            InstallError::new("INSTALL_UPDATE_INVALID", error.to_string())
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        if value.get("legacy_transition").is_some() {
+            // Parse the original bytes again, so duplicate fields and mixed
+            // ordinary/legacy envelopes are rejected, never downgraded.
+            let record: crate::legacy_transition::LegacyPendingRecord =
+                serde_json::from_slice(bytes).map_err(invalid)?;
+            record.legacy_transition.validate()?;
+            Ok(Self::Legacy(record))
+        } else {
+            // Preserve ordinary readers' existing tolerance for extra
+            // metadata. Only the explicit legacy discriminator reserves
+            // that shape for the separate transition.
+            let pending = serde_json::from_slice(bytes).map_err(invalid)?;
+            Ok(Self::Ordinary(pending))
+        }
+    }
+
+    pub(crate) fn ordinary(self) -> Result<Pending, InstallError> {
+        match self {
+            Self::Ordinary(pending) => Ok(pending),
+            Self::Legacy(_) => Err(legacy_transition_pending()),
+        }
+    }
+}
+
+pub(crate) fn legacy_transition_pending() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_TRANSITION_PENDING",
+        "A legacy installation transition is pending. Its recorded progress is not activation evidence.",
+    )
+}
+
 impl Pending {
     pub(crate) fn fail(&mut self, error: &InstallError) {
         self.phase = Phase::Failed;

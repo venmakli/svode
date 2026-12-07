@@ -482,7 +482,7 @@ fn remove_file(path: &Path) -> Result<(), InstallError> {
 }
 
 /// Name suffix no other step of this or another process uses.
-fn unique() -> String {
+pub(crate) fn unique() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());

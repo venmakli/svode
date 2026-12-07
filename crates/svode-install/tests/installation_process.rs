@@ -13,8 +13,10 @@ use std::process::{Child, Command, Output, Stdio};
 use serde_json::Value;
 use svode_install::host_inspection::{HostInspection, HostInstallation};
 use svode_install::{
-    DesktopRuntime, Layout, Ownership, RuntimeKind, SERVER_BINARY, ServingBundle,
+    DesktopRuntime, Layout, LegacyRetiredInventory, LegacyTransitionBinding,
+    LegacyTransitionProgress, Ownership, RuntimeKind, SERVER_BINARY, ServingBundle,
     StandaloneInstall, install_delivered, install_standalone, take_desktop_ownership,
+    uninstall_standalone,
 };
 use tempfile::TempDir;
 
@@ -295,6 +297,107 @@ fn host_inspection_distinguishes_clean_legacy_bridged_desktop_and_unknown_instal
     ));
     assert_eq!(machine.inspect_portable(), machine.inspect_host());
     assert_eq!(fs::read(&manifest).unwrap(), bridged);
+}
+
+#[test]
+fn legacy_journal_is_neither_an_ordinary_update_nor_activation_evidence() {
+    let machine = Machine::new();
+    let layout = machine.layout();
+    let a = machine.archive("A");
+    let b = machine.archive("B");
+    install_standalone(&layout, &a, "1.1.0").unwrap();
+    let executable = layout.active_binary(SERVER_BINARY).canonicalize().unwrap();
+    let binding = LegacyTransitionBinding {
+        legacy_source_sha256: "a".repeat(64),
+        candidate_content_sha256: "b".repeat(64),
+        host_identity_sha256: "c".repeat(64),
+        account_identity_sha256: "d".repeat(64),
+    };
+    let inventory = LegacyRetiredInventory {
+        topology_sha256: "e".repeat(64),
+        rollback_sha256: "f".repeat(64),
+    };
+    // An ordinary serving lease and a pending update still exclude a new
+    // legacy operation. The lack of a lease later will not prove drainage.
+    let ServingBundle::Installed(lease) = layout.serving_bundle(&executable, None).unwrap() else {
+        panic!("expected ordinary serving lease");
+    };
+    assert!(
+        layout
+            .begin_legacy_transition(&binding, &inventory)
+            .is_err()
+    );
+    drop(lease);
+    assert_eq!(
+        layout
+            .begin_legacy_transition(&binding, &inventory)
+            .unwrap(),
+        LegacyTransitionProgress::Retiring
+    );
+    layout
+        .record_legacy_retired_topology(&binding, &inventory)
+        .unwrap();
+
+    let journal = layout.root().join("pending-install.json");
+    let saved = fs::read(&journal).unwrap();
+    let active = layout.active().unwrap().dir;
+    let runtimes = fs::read_dir(layout.root().join("runtimes"))
+        .unwrap()
+        .count();
+    assert_eq!(
+        layout.install_status().unwrap_err().code,
+        "INSTALL_LEGACY_TRANSITION_PENDING"
+    );
+    assert!(matches!(
+        machine.inspect_host().installation,
+        HostInstallation::Unknown { code, .. } if code == "INSTALL_LEGACY_TRANSITION_PENDING"
+    ));
+    assert_eq!(machine.inspect_host(), machine.inspect_portable());
+
+    assert!(layout.serving_bundle(&executable, None).is_err());
+    assert!(install_delivered(&layout, &b, "1.2.0").is_err());
+    assert!(layout.apply_idle_update().is_err());
+    assert!(
+        layout
+            .reserve_restart(|_| panic!("never reserve"), || false)
+            .is_err()
+    );
+    assert!(
+        layout
+            .confirm_update("standalone-next", "confirmation".to_string())
+            .is_err()
+    );
+    assert!(
+        layout
+            .cancel_restart("standalone-next", "cancelled")
+            .is_err()
+    );
+    assert!(layout.finish_restart("standalone-next").is_err());
+    assert!(uninstall_standalone(&layout, |_| panic!("never run removal callback")).is_err());
+    let (bin, payload) = machine.desktop("desktop");
+    assert!(
+        take_desktop_ownership(
+            &layout,
+            &DesktopRuntime {
+                binaries: &bin,
+                payload: &payload,
+                version: "1.2.0"
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&journal).unwrap(), saved);
+    assert_eq!(layout.active().unwrap().dir, active);
+    assert_eq!(
+        layout.active_binary(SERVER_BINARY).canonicalize().unwrap(),
+        executable
+    );
+    assert_eq!(
+        fs::read_dir(layout.root().join("runtimes"))
+            .unwrap()
+            .count(),
+        runtimes
+    );
 }
 
 #[test]

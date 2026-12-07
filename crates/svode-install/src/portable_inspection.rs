@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::InstallError;
 use crate::archive::StandaloneTarget;
 use crate::host_inspection::{
-    HostInspection, HostInstallation, InspectionSource, Pending, RuntimeEvidence,
+    HostInspection, HostInstallation, InspectionSource, Pending, PendingJournal, RuntimeEvidence,
     inspect_installation, update_in_progress,
 };
 
@@ -176,7 +176,11 @@ impl InspectionSource for Snapshot<'_> {
             return Err(unreadable());
         };
         pending
-            .map(|record| serde_json::from_str(record).map_err(|_| unreadable()))
+            .map(|record| {
+                PendingJournal::decode(record.as_bytes())
+                    .map_err(|_| unreadable())?
+                    .ordinary()
+            })
             .transpose()
     }
 

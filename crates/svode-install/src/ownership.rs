@@ -272,6 +272,7 @@ pub fn uninstall_standalone(
     before_removal: impl FnOnce(&Layout),
 ) -> Result<StandaloneRemoval, InstallError> {
     let _transaction = layout.installation_lock()?;
+    layout.guard_ordinary_pending()?;
     let idle = layout.try_idle_installation()?;
     if let Some(desktop) = active_desktop(layout) {
         let desktop = desktop.record.version;

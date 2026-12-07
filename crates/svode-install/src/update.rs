@@ -1,7 +1,10 @@
 //! Durable installation updates shared by the launcher and the serving host.
 
-use std::fs::{self, File, TryLockError};
-use std::io::ErrorKind;
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, Metadata, TryLockError};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -10,10 +13,14 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::host_inspection::{
-    HostInstallation, InspectionSource, Pending, Phase, RuntimeEvidence, inspect_installation,
-    reserve_update, update_in_progress,
+    HostInstallation, InspectionSource, Pending, PendingJournal, Phase, RuntimeEvidence,
+    inspect_installation, reserve_update, update_in_progress,
 };
 use crate::layout::{self, Launchers, Layout, Runtime};
+use crate::legacy_transition::{
+    LegacyLayoutIdentity, LegacyPendingRecord, LegacyRetiredInventory, LegacyTransition,
+    LegacyTransitionBinding, LegacyTransitionProgress, PhysicalDirectory,
+};
 use crate::{InstallError, LAUNCHER_BINARY, PendingUpdate, RuntimeKind, RuntimeRecord};
 
 const PENDING: &str = "pending-install.json";
@@ -504,34 +511,310 @@ impl Layout {
         ))
     }
 
-    fn read_pending(&self) -> Result<Option<Pending>, InstallError> {
-        let path = self.root().join(PENDING);
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|error| InstallError::new("INSTALL_UPDATE_INVALID", error.to_string())),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(InstallError::io(&path, error)),
+    /// Begin or resume planning the first legacy transition under the same
+    /// lock and in the same journal as ordinary installation updates. The
+    /// inputs must reflect trusted source/host/account inspection by the
+    /// installing owner. No part of this operation retires a path or grants
+    /// permission to serve. The returned value is recorded progress only.
+    pub fn begin_legacy_transition(
+        &self,
+        binding: &LegacyTransitionBinding,
+        expected_retired: &LegacyRetiredInventory,
+    ) -> Result<LegacyTransitionProgress, InstallError> {
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        binding.validate()?;
+        expected_retired.validate()?;
+        let transition = match self.read_pending_journal_at(&idle)? {
+            None => LegacyTransition::new(binding.clone(), identity, expected_retired.clone()),
+            Some(PendingJournal::Ordinary(_)) => return Err(update_in_progress()),
+            Some(PendingJournal::Legacy(record)) => {
+                let transition = record.legacy_transition;
+                transition.require_exact(binding, &identity, expected_retired)?;
+                transition
+            }
+        };
+        let progress = transition.progress;
+        // A repeated attempt also crosses the durable write barrier; a
+        // previous failed directory sync may have left the record visible.
+        self.write_legacy_transition(&transaction, &idle, transition)?;
+        Ok(progress)
+    }
+
+    /// Report freshly observed retired topology; also use this operation to
+    /// reconcile a previously recorded RetiredTopology after interruption.
+    /// Re-observe the exact candidate/source/host/account and retained
+    /// rollback data, rather than supplying the saved journal's fields.
+    /// It remains the native owner's job to observe all retired paths and
+    /// establish actual cessation independently.
+    pub fn record_legacy_retired_topology(
+        &self,
+        observed_binding: &LegacyTransitionBinding,
+        observed_inventory: &LegacyRetiredInventory,
+    ) -> Result<(), InstallError> {
+        let transaction = self.installation_lock()?;
+        self.check_not_project()?;
+        let idle = self
+            .try_idle_installation()?
+            .ok_or_else(update_in_progress)?;
+        let identity = self.legacy_layout_identity(&transaction, &idle)?;
+        let Some(PendingJournal::Legacy(record)) = self.read_pending_journal_at(&idle)? else {
+            return Err(update_changed());
+        };
+        let mut transition = record.legacy_transition;
+        transition.require_exact(observed_binding, &identity, observed_inventory)?;
+        transition.progress = LegacyTransitionProgress::RetiredTopology;
+        self.write_legacy_transition(&transaction, &idle, transition)
+    }
+
+    fn legacy_layout_identity(
+        &self,
+        transaction: &File,
+        idle: &File,
+    ) -> Result<LegacyLayoutIdentity, InstallError> {
+        let path = self.root();
+        let metadata = fs::symlink_metadata(path).map_err(|error| InstallError::io(path, error))?;
+        let root_lease = idle
+            .metadata()
+            .map_err(|error| InstallError::io(path, error))?;
+        let parent_path = path.parent().ok_or_else(legacy_layout_changed)?;
+        let parent_path_metadata = fs::symlink_metadata(parent_path)
+            .map_err(|error| InstallError::io(parent_path, error))?;
+        let parent = transaction
+            .metadata()
+            .map_err(|error| InstallError::io(parent_path, error))?;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        let owned_directory = |metadata: &Metadata| {
+            metadata.is_dir() && metadata.uid() == user && metadata.mode() & 0o022 == 0
+        };
+        let root = physical_directory(&metadata);
+        let transaction_parent = physical_directory(&parent);
+        if !owned_directory(&metadata)
+            || !owned_directory(&root_lease)
+            || !owned_directory(&parent)
+            || !owned_directory(&parent_path_metadata)
+            || root != physical_directory(&root_lease)
+            || transaction_parent != physical_directory(&parent_path_metadata)
+        {
+            return Err(legacy_layout_changed());
         }
+        let canonical = fs::canonicalize(path).map_err(|error| InstallError::io(path, error))?;
+        let canonical_parent = canonical.parent().ok_or_else(legacy_layout_changed)?;
+        let canonical_metadata = fs::symlink_metadata(canonical_parent)
+            .map_err(|error| InstallError::io(canonical_parent, error))?;
+        let canonical_root_metadata = fs::symlink_metadata(&canonical)
+            .map_err(|error| InstallError::io(&canonical, error))?;
+        if !owned_directory(&canonical_metadata)
+            || !owned_directory(&canonical_root_metadata)
+            || transaction_parent != physical_directory(&canonical_metadata)
+            || root != physical_directory(&canonical_root_metadata)
+        {
+            return Err(legacy_layout_changed());
+        }
+        Ok(LegacyLayoutIdentity {
+            path: canonical,
+            directory: root,
+            transaction_parent,
+        })
+    }
+
+    fn write_legacy_transition(
+        &self,
+        transaction: &File,
+        idle: &File,
+        transition: LegacyTransition,
+    ) -> Result<(), InstallError> {
+        let expected = transition.layout.clone();
+        if self.legacy_layout_identity(transaction, idle)? != expected {
+            return Err(legacy_layout_changed());
+        }
+        // Anchor persistence to the exact leased directory, not a path
+        // that a legacy process might have substituted during the write.
+        self.write_pending_journal_at(
+            idle,
+            &PendingJournal::Legacy(LegacyPendingRecord {
+                legacy_transition: transition,
+            }),
+        )?;
+        if self.legacy_layout_identity(transaction, idle)? != expected {
+            return Err(legacy_layout_changed());
+        }
+        Ok(())
+    }
+
+    fn read_pending(&self) -> Result<Option<Pending>, InstallError> {
+        self.read_pending_journal()?
+            .map(PendingJournal::ordinary)
+            .transpose()
+    }
+
+    /// Ordinary writers cannot replace or remove legacy transition progress.
+    /// Check before callbacks as well as before any durable mutation.
+    pub(crate) fn guard_ordinary_pending(&self) -> Result<(), InstallError> {
+        self.read_pending()?;
+        Ok(())
+    }
+
+    fn read_pending_journal(&self) -> Result<Option<PendingJournal>, InstallError> {
+        let Some(directory) = self.open_journal_directory()? else {
+            return Ok(None);
+        };
+        self.read_pending_journal_at(&directory)
+    }
+
+    fn open_journal_directory(&self) -> Result<Option<File>, InstallError> {
+        match File::open(self.root()) {
+            Ok(directory) => Ok(Some(directory)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(InstallError::io(self.root(), error)),
+        }
+    }
+
+    fn read_pending_journal_at(
+        &self,
+        directory: &File,
+    ) -> Result<Option<PendingJournal>, InstallError> {
+        let path = self.root().join(PENDING);
+        let name = CString::new(PENDING).expect("constant");
+        let mut file = match open_at(
+            directory,
+            &name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(invalid_pending());
+            }
+            Err(error) => return Err(InstallError::io(&path, error)),
+        };
+        let before = file
+            .metadata()
+            .map_err(|error| InstallError::io(&path, error))?;
+        if !before.is_file() {
+            return Err(invalid_pending());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| InstallError::io(&path, error))?;
+        let journal = PendingJournal::decode(&bytes)?;
+        if let PendingJournal::Legacy(_) = &journal {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            let user = unsafe { libc::geteuid() };
+            let after = open_at(
+                directory,
+                &name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0,
+            )
+            .and_then(|file| file.metadata())
+            .map_err(|error| InstallError::io(&path, error))?;
+            // A copy of a receipt in another file is not the record that
+            // was just read. Legacy journal metadata must also be owned,
+            // non-shared, and unchanged while being observed.
+            if before.uid() != user
+                || before.mode() & 0o022 != 0
+                || before.nlink() != 1
+                || !same_journal_metadata(
+                    &before,
+                    &file
+                        .metadata()
+                        .map_err(|error| InstallError::io(&path, error))?,
+                )
+                || !same_journal_metadata(&before, &after)
+            {
+                return Err(invalid_pending());
+            }
+        }
+        Ok(Some(journal))
     }
 
     fn write_pending(&self, pending: &Pending) -> Result<(), InstallError> {
-        let path = self.root().join(PENDING);
-        let temporary = path.with_extension("next");
+        let directory = open(self.root())?;
+        if let Some(journal) = self.read_pending_journal_at(&directory)? {
+            journal.ordinary()?;
+        }
+        self.write_pending_journal_at(&directory, &PendingJournal::Ordinary(pending.clone()))
+    }
+
+    // One durable write path for both forms, called under installation_lock.
+    // A crash before rename leaves only an unreferenced unique temporary file;
+    // the next attempt cannot mistake that file for committed progress.
+    fn write_pending_journal_at(
+        &self,
+        directory: &File,
+        pending: &PendingJournal,
+    ) -> Result<(), InstallError> {
+        let root = self.root();
+        let path = root.join(PENDING);
+        let name = CString::new(PENDING).expect("constant");
+        let temporary_name = format!(".{PENDING}.{}", layout::unique());
+        let temporary = root.join(&temporary_name);
+        let temporary_name = CString::new(temporary_name).expect("generated name");
         let bytes = serde_json::to_vec(pending)
             .map_err(|error| InstallError::new("INSTALL_UPDATE_INVALID", error.to_string()))?;
-        fs::write(&temporary, bytes).map_err(|error| InstallError::io(&temporary, error))?;
-        fs::rename(&temporary, &path).map_err(|error| InstallError::io(&path, error))
+        let mut file = open_at(
+            directory,
+            &temporary_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            0o600,
+        )
+        .map_err(|error| InstallError::io(&temporary, error))?;
+        let result = (|| {
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| InstallError::io(&temporary, error))?;
+            // SAFETY: both C strings are valid leaf names and the same
+            // open directory is held for the transaction and the rename.
+            if unsafe {
+                libc::renameat(
+                    directory.as_raw_fd(),
+                    temporary_name.as_ptr(),
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(InstallError::io(&path, std::io::Error::last_os_error()));
+            }
+            directory
+                .sync_all()
+                .map_err(|error| InstallError::io(root, error))
+        })();
+        if result.is_err() {
+            // SAFETY: leaf name was uniquely created by this transaction.
+            unsafe { libc::unlinkat(directory.as_raw_fd(), temporary_name.as_ptr(), 0) };
+        }
+        result
     }
 
     pub(crate) fn remove_pending(&self) -> Result<(), InstallError> {
-        let path = self.root().join(PENDING);
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                Err(InstallError::io(&path, error))
-            }
-            _ => Ok(()),
+        let Some(directory) = self.open_journal_directory()? else {
+            return Ok(());
+        };
+        if let Some(journal) = self.read_pending_journal_at(&directory)? {
+            journal.ordinary()?;
         }
+        let path = self.root().join(PENDING);
+        let name = CString::new(PENDING).expect("constant");
+        // SAFETY: the constant name is a leaf within this open directory.
+        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != ErrorKind::NotFound {
+                return Err(InstallError::io(&path, error));
+            }
+        }
+        // Repeating a removal after a failed directory sync must still
+        // make the recorded absence durable. Do not create an absent layout.
+        directory
+            .sync_all()
+            .map_err(|error| InstallError::io(self.root(), error))
     }
 
     pub(crate) fn promote_standalone(&self, name: &str) -> Result<(), InstallError> {
@@ -665,6 +948,80 @@ impl InspectionSource for Layout {
     }
 }
 
+fn open_at(
+    directory: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<File> {
+    // SAFETY: directory is valid for the duration of the call and name
+    // is a NUL-terminated leaf. Open returns a new descriptor or -1.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: this descriptor was just opened and is owned by this call.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+fn same_journal_metadata(before: &Metadata, after: &Metadata) -> bool {
+    after.is_file()
+        && (
+            before.dev(),
+            before.ino(),
+            before.uid(),
+            before.mode(),
+            before.nlink(),
+            before.size(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) == (
+            after.dev(),
+            after.ino(),
+            after.uid(),
+            after.mode(),
+            after.nlink(),
+            after.size(),
+            after.mtime(),
+            after.mtime_nsec(),
+            after.ctime(),
+            after.ctime_nsec(),
+        )
+}
+
+fn physical_directory(metadata: &Metadata) -> PhysicalDirectory {
+    PhysicalDirectory {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+    }
+}
+
+fn legacy_layout_changed() -> InstallError {
+    InstallError::new(
+        "INSTALL_LEGACY_TRANSITION_CHANGED",
+        "The physical installation layout changed during the legacy transition",
+    )
+}
+
+fn invalid_pending() -> InstallError {
+    InstallError::new(
+        "INSTALL_UPDATE_INVALID",
+        "The pending installation is not a recognized regular journal",
+    )
+}
+
 fn update_changed() -> InstallError {
     InstallError::new(
         "INSTALL_UPDATE_CHANGED",
@@ -738,6 +1095,390 @@ fn open(path: &Path) -> Result<File, InstallError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn legacy_binding() -> LegacyTransitionBinding {
+        LegacyTransitionBinding {
+            legacy_source_sha256: "a".repeat(64),
+            candidate_content_sha256: "b".repeat(64),
+            host_identity_sha256: "c".repeat(64),
+            account_identity_sha256: "d".repeat(64),
+        }
+    }
+
+    fn legacy_inventory(alias: &Path, rollback: &Path) -> LegacyRetiredInventory {
+        use sha2::{Digest, Sha256};
+        LegacyRetiredInventory {
+            topology_sha256: format!(
+                "{:x}",
+                Sha256::digest(if alias.exists() {
+                    b"fixture-alias-present".as_slice()
+                } else {
+                    b"fixture-alias-absent".as_slice()
+                })
+            ),
+            rollback_sha256: format!("{:x}", Sha256::digest(fs::read(rollback).unwrap())),
+        }
+    }
+
+    #[test]
+    fn legacy_journal_reopens_and_reconciles_only_exact_retired_topology() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::at(tmp.path().join(".svode"));
+        fs::create_dir_all(layout.root()).unwrap();
+        let alias = layout.root().join("fixture-legacy-alias");
+        let rollback = tmp.path().join("fixture-rollback");
+        fs::write(&rollback, "kept exact bytes").unwrap();
+        let binding = legacy_binding();
+        let inventory = legacy_inventory(&alias, &rollback);
+        fs::write(&alias, "old source").unwrap();
+
+        assert_eq!(
+            layout
+                .begin_legacy_transition(&binding, &inventory)
+                .unwrap(),
+            LegacyTransitionProgress::Retiring
+        );
+        let path = layout.root().join(PENDING);
+        let retiring = fs::read(&path).unwrap();
+        // A crash before rename may leave a complete temporary record. Only
+        // the renamed journal is authoritative for progress on the next read.
+        let mut staged: serde_json::Value = serde_json::from_slice(&retiring).unwrap();
+        staged["legacy_transition"]["progress"] = "retired_topology".into();
+        fs::write(
+            layout.root().join(".pending-install.json.interrupted"),
+            serde_json::to_vec(&staged).unwrap(),
+        )
+        .unwrap();
+        let reopened = Layout::at(layout.root().to_path_buf());
+        assert_eq!(
+            reopened
+                .begin_legacy_transition(&binding, &inventory)
+                .unwrap(),
+            LegacyTransitionProgress::Retiring
+        );
+        assert!(
+            reopened
+                .record_legacy_retired_topology(&binding, &legacy_inventory(&alias, &rollback))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), retiring);
+        assert_eq!(fs::read(&alias).unwrap(), b"old source");
+
+        // Only the test (not the prepared journal) retires a fixture path.
+        fs::remove_file(&alias).unwrap();
+        reopened
+            .record_legacy_retired_topology(&binding, &legacy_inventory(&alias, &rollback))
+            .unwrap();
+        let retired = fs::read(&path).unwrap();
+        assert_ne!(retired, retiring);
+        let restarted = Layout::at(layout.root().to_path_buf());
+        assert_eq!(
+            restarted
+                .begin_legacy_transition(&binding, &inventory)
+                .unwrap(),
+            LegacyTransitionProgress::RetiredTopology
+        );
+        // Repeat compares fresh evidence even when the journal already says
+        // RetiredTopology. A reappeared alias/changed rollback cannot
+        // authorize anything by relying on that marker.
+        fs::write(&alias, "reappeared").unwrap();
+        assert_eq!(
+            restarted
+                .record_legacy_retired_topology(&binding, &legacy_inventory(&alias, &rollback))
+                .unwrap_err()
+                .code,
+            "INSTALL_LEGACY_TRANSITION_CHANGED"
+        );
+        fs::remove_file(&alias).unwrap();
+        fs::write(&rollback, "different bytes").unwrap();
+        assert!(
+            restarted
+                .record_legacy_retired_topology(&binding, &legacy_inventory(&alias, &rollback))
+                .is_err()
+        );
+        fs::write(&rollback, "kept exact bytes").unwrap();
+        restarted
+            .record_legacy_retired_topology(&binding, &legacy_inventory(&alias, &rollback))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), retired);
+        assert!(layout.active().is_none());
+        assert!(layout.standalone().is_none());
+        assert!(!layout.launcher("svode").exists());
+    }
+
+    #[test]
+    fn legacy_journal_refuses_changed_source_account_host_and_physical_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::at(tmp.path().join(".svode"));
+        fs::create_dir_all(layout.root()).unwrap();
+        let binding = legacy_binding();
+        let inventory = LegacyRetiredInventory {
+            topology_sha256: "e".repeat(64),
+            rollback_sha256: "f".repeat(64),
+        };
+        layout
+            .begin_legacy_transition(&binding, &inventory)
+            .unwrap();
+        let path = layout.root().join(PENDING);
+        let bytes = fs::read(&path).unwrap();
+        for change in 0..4 {
+            let mut wrong = binding.clone();
+            match change {
+                0 => wrong.legacy_source_sha256 = "1".repeat(64),
+                1 => wrong.candidate_content_sha256 = "1".repeat(64),
+                2 => wrong.host_identity_sha256 = "1".repeat(64),
+                _ => wrong.account_identity_sha256 = "1".repeat(64),
+            }
+            assert_eq!(
+                layout
+                    .begin_legacy_transition(&wrong, &inventory)
+                    .unwrap_err()
+                    .code,
+                "INSTALL_LEGACY_TRANSITION_CHANGED"
+            );
+            assert_eq!(
+                layout
+                    .record_legacy_retired_topology(&wrong, &inventory)
+                    .unwrap_err()
+                    .code,
+                "INSTALL_LEGACY_TRANSITION_CHANGED"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // Same path, owner and journal bytes but a different physical layout.
+        fs::rename(layout.root(), tmp.path().join("displaced")).unwrap();
+        fs::create_dir(layout.root()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            layout
+                .record_legacy_retired_topology(&binding, &inventory)
+                .unwrap_err()
+                .code,
+            "INSTALL_LEGACY_TRANSITION_CHANGED"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn legacy_journal_refuses_shared_or_linked_layout_and_journal_without_repair() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("home");
+        let layout = Layout::at(parent.join(".svode"));
+        fs::create_dir_all(layout.root()).unwrap();
+        let binding = legacy_binding();
+        let inventory = LegacyRetiredInventory {
+            topology_sha256: "e".repeat(64),
+            rollback_sha256: "f".repeat(64),
+        };
+        let journal = layout.root().join(PENDING);
+        for shared in [layout.root(), parent.as_path()] {
+            fs::set_permissions(shared, fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(
+                layout
+                    .begin_legacy_transition(&binding, &inventory)
+                    .is_err()
+            );
+            assert!(!journal.exists());
+            assert_eq!(fs::metadata(shared).unwrap().mode() & 0o777, 0o775);
+            fs::set_permissions(shared, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let alias = tmp.path().join("alias");
+        symlink(&parent, &alias).unwrap();
+        let via_parent_link = Layout::at(alias.join(".svode"));
+        assert!(
+            via_parent_link
+                .begin_legacy_transition(&binding, &inventory)
+                .is_err()
+        );
+        let root_link = parent.join("root-link");
+        symlink(layout.root(), &root_link).unwrap();
+        assert!(
+            Layout::at(root_link)
+                .begin_legacy_transition(&binding, &inventory)
+                .is_err()
+        );
+        assert!(!journal.exists());
+
+        layout
+            .begin_legacy_transition(&binding, &inventory)
+            .unwrap();
+        let bytes = fs::read(&journal).unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(
+            layout
+                .record_legacy_retired_topology(&binding, &inventory)
+                .is_err()
+        );
+        assert_eq!(fs::metadata(&journal).unwrap().mode() & 0o777, 0o660);
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+        let copied = parent.join("copied-journal");
+        fs::rename(&journal, &copied).unwrap();
+        symlink(&copied, &journal).unwrap();
+        assert!(
+            layout
+                .record_legacy_retired_topology(&binding, &inventory)
+                .is_err()
+        );
+        assert_eq!(fs::read(&copied).unwrap(), bytes);
+        fs::remove_file(&journal).unwrap();
+        fs::hard_link(&copied, &journal).unwrap();
+        assert!(
+            layout
+                .record_legacy_retired_topology(&binding, &inventory)
+                .is_err()
+        );
+        assert_eq!(fs::read(&copied).unwrap(), bytes);
+        fs::remove_file(&copied).unwrap();
+        layout
+            .record_legacy_retired_topology(&binding, &inventory)
+            .unwrap();
+    }
+
+    #[test]
+    fn ordinary_pending_schema_and_legacy_progress_are_mutually_exclusive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::at(tmp.path().join(".svode"));
+        fs::create_dir(layout.root()).unwrap();
+        let path = layout.root().join(PENDING);
+        let pending = Pending {
+            candidate: "standalone-next".to_owned(),
+            previous: None,
+            standalone: None,
+            phase: Phase::Waiting,
+            confirmation: None,
+            error: None,
+        };
+        let binding = legacy_binding();
+        let inventory = LegacyRetiredInventory {
+            topology_sha256: "e".repeat(64),
+            rollback_sha256: "f".repeat(64),
+        };
+        // Ordinary shape remains exactly the previous serialized form.
+        {
+            let _transaction = layout.installation_lock().unwrap();
+            layout.write_pending(&pending).unwrap();
+        }
+        let ordinary = fs::read(&path).unwrap();
+        assert_eq!(ordinary, serde_json::to_vec(&pending).unwrap());
+        // Existing pre-field journal records remain readable too.
+        fs::write(
+            &path,
+            br#"{"candidate":"standalone-next","previous":null,"standalone":null,"phase":"waiting","extra_ordinary_metadata":123}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            layout.read_pending().unwrap().unwrap().candidate,
+            pending.candidate
+        );
+        let before = fs::read(&path).unwrap();
+        assert!(
+            layout
+                .begin_legacy_transition(&binding, &inventory)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        {
+            let _transaction = layout.installation_lock().unwrap();
+            layout.remove_pending().unwrap();
+        }
+
+        layout
+            .begin_legacy_transition(&binding, &inventory)
+            .unwrap();
+        let legacy = fs::read(&path).unwrap();
+        {
+            let _transaction = layout.installation_lock().unwrap();
+            assert_eq!(
+                layout.write_pending(&pending).unwrap_err().code,
+                "INSTALL_LEGACY_TRANSITION_PENDING"
+            );
+            assert_eq!(
+                layout.remove_pending().unwrap_err().code,
+                "INSTALL_LEGACY_TRANSITION_PENDING"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        // A mixed, corrupt or unknown journal cannot be used by either path.
+        let mut mixed: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        mixed.as_object_mut().unwrap().extend(
+            serde_json::to_value(&pending)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let mut invalid_version: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        invalid_version["legacy_transition"]["version"] = 2.into();
+        let mut invalid_digest: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        invalid_digest["legacy_transition"]["binding"]["candidate_content_sha256"] =
+            "not-a-digest".into();
+        for bytes in [
+            serde_json::to_vec(&mixed).unwrap(),
+            serde_json::to_vec(&invalid_version).unwrap(),
+            serde_json::to_vec(&invalid_digest).unwrap(),
+            b"{broken".to_vec(),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                layout
+                    .begin_legacy_transition(&binding, &inventory)
+                    .unwrap_err()
+                    .code,
+                "INSTALL_UPDATE_INVALID"
+            );
+            assert_eq!(
+                layout
+                    .record_legacy_retired_topology(&binding, &inventory)
+                    .unwrap_err()
+                    .code,
+                "INSTALL_UPDATE_INVALID"
+            );
+            assert_eq!(
+                layout.guard_ordinary_pending().unwrap_err().code,
+                "INSTALL_UPDATE_INVALID"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn failed_pending_rename_leaves_no_progress_and_write_can_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::at(tmp.path().join(".svode"));
+        fs::create_dir(layout.root()).unwrap();
+        let path = layout.root().join(PENDING);
+        // Force a real filesystem rename failure after the temporary file
+        // has been written. The helper must not remove an unrelated object.
+        fs::create_dir(&path).unwrap();
+        let _transaction = layout.installation_lock().unwrap();
+        let pending = PendingJournal::Ordinary(Pending {
+            candidate: "standalone-next".to_owned(),
+            previous: None,
+            standalone: None,
+            phase: Phase::Waiting,
+            confirmation: None,
+            error: None,
+        });
+        assert_eq!(
+            layout
+                .write_pending_journal_at(&open(layout.root()).unwrap(), &pending)
+                .unwrap_err()
+                .code,
+            "INSTALL_IO_ERROR"
+        );
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(layout.root()).unwrap().count(), 1);
+        fs::remove_dir(&path).unwrap();
+        layout
+            .write_pending_journal_at(&open(layout.root()).unwrap(), &pending)
+            .unwrap();
+        assert_eq!(
+            layout.read_pending().unwrap().unwrap().candidate,
+            "standalone-next"
+        );
+        assert_eq!(fs::read_dir(layout.root()).unwrap().count(), 1);
+    }
 
     #[test]
     fn releasing_a_retiring_lease_preserves_independent_runtime_fences() {

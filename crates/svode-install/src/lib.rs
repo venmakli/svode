@@ -33,6 +33,7 @@ pub mod host_inspection;
 mod image;
 #[cfg(unix)]
 mod layout;
+mod legacy_transition;
 #[cfg(unix)]
 mod ownership;
 pub mod portable_inspection;
@@ -47,6 +48,9 @@ pub use error::InstallError;
 pub use host_inspection::{PendingUpdate, RuntimeKind, RuntimeRecord};
 #[cfg(unix)]
 pub use layout::{Layout, Runtime};
+pub use legacy_transition::{
+    LegacyRetiredInventory, LegacyTransitionBinding, LegacyTransitionProgress,
+};
 #[cfg(unix)]
 pub use ownership::{
     DesktopRuntime, Ownership, StandaloneInstall, StandaloneRemoval, Unavailable,

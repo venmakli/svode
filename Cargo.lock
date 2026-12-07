@@ -5302,6 +5302,7 @@ dependencies = [
 name = "svode-install"
 version = "0.0.11"
 dependencies = [
+ "libc",
  "semver",
  "serde",
  "serde_json",
