@@ -119,8 +119,9 @@ fn verify_owned_list<'a>(
     let mut expected = expected.collect::<BTreeSet<_>>();
     let text = std::str::from_utf8(bytes).map_err(|_| error)?;
     let mut root = false;
-    // The actual dpkg root is spelled /. and appears in the list exactly
-    // once. No other normalization, aliases, diversions or unknown entries.
+    // dpkg may omit the archive's implicit root directory. If it emits a
+    // root entry, only a single /. is accepted. The native root itself is
+    // independently verified by authority_record.
     for line in text.strip_suffix('\n').ok_or(error)?.split('\n') {
         if line == "/." && !root {
             root = true;
@@ -128,7 +129,7 @@ fn verify_owned_list<'a>(
             return Err(error);
         }
     }
-    if !root || !expected.is_empty() {
+    if !expected.is_empty() {
         return Err(error);
     }
     Ok(())
@@ -227,9 +228,11 @@ mod tests {
         let expected = ["usr", "usr/bin", "usr/bin/svode"];
         let exact = b"/.\n/usr/bin/svode\n/usr\n/usr/bin\n";
         assert!(verify_owned_list(exact, expected.into_iter()).is_ok());
+        assert!(
+            verify_owned_list(b"/usr\n/usr/bin\n/usr/bin/svode\n", expected.into_iter()).is_ok()
+        );
         for bad in [
-            b"/usr\n/usr/bin\n/usr/bin/svode\n".as_slice(),
-            b"/\n/usr\n/usr/bin\n/usr/bin/svode\n",
+            b"/\n/usr\n/usr/bin\n/usr/bin/svode\n".as_slice(),
             b"/.\n/.\n/usr\n/usr/bin\n/usr/bin/svode\n",
             b"/.\n/usr\n/usr/bin\n",
             b"/.\n/usr\n/usr/bin\n/usr/bin/svode\n/usr/bin/extra\n",
