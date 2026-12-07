@@ -28,12 +28,25 @@ pub(crate) fn inspect(
     binaries: &Path,
     candidate: Option<&str>,
 ) -> Result<StableRetirement, InstallError> {
-    let paths = recognize(layout, binaries, candidate, NamespacePermissions::Strict)?;
+    inspect_with_permissions(layout, binaries, candidate, NamespacePermissions::Strict)
+}
+
+fn inspect_with_permissions(
+    layout: &Layout,
+    binaries: &Path,
+    candidate: Option<&str>,
+    permissions: NamespacePermissions,
+) -> Result<StableRetirement, InstallError> {
+    let paths = recognize(layout, binaries, candidate, permissions)?;
     let root = layout.root();
     let entries = paths
         .into_iter()
         .map(|path| {
-            let digest = fingerprint(&root.join(&path), true)?;
+            let digest = fingerprint_with_permissions(
+                &root.join(&path),
+                permissions == NamespacePermissions::Strict,
+                permissions,
+            )?;
             Ok(StableRetirementEntry { path, digest })
         })
         .collect::<Result<Vec<_>, InstallError>>()?;
@@ -44,31 +57,49 @@ pub(crate) fn inspect(
 
 /// The same structural legacy recognition used by strict retirement, but
 /// with a conservative observation-only permission policy. This path never
-/// grants ownership or admits a retirement; it is restricted to preflight
-/// before any journal or new generation exists.
+/// grants ownership or admits a retirement; an optional pending entry
+/// is allowed only by a caller holding the exact validated journal.
 pub(crate) fn recognize_for_permission_preflight(
     layout: &Layout,
     binaries: &Path,
+    has_exact_pending: bool,
 ) -> Result<Vec<PathBuf>, InstallError> {
     recognize(
         layout,
         binaries,
         None,
-        NamespacePermissions::LegacyObservation,
+        NamespacePermissions::LegacyObservation { has_exact_pending },
     )
+}
+
+/// Predict the exact strict inventory after only the sanctioned removal of
+/// group write. This uses the same tree fingerprint as actual retirement,
+/// but is an observation, not a retirement proof or a mode change.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn projected_inventory(
+    layout: &Layout,
+    binaries: &Path,
+    has_exact_pending: bool,
+) -> Result<LegacyRetiredInventory, InstallError> {
+    inventory(&inspect_with_permissions(
+        layout,
+        binaries,
+        None,
+        NamespacePermissions::LegacyObservation { has_exact_pending },
+    )?)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NamespacePermissions {
     Strict,
-    LegacyObservation,
+    LegacyObservation { has_exact_pending: bool },
 }
 
 impl NamespacePermissions {
     fn accepts(self, metadata: &Metadata) -> bool {
         match self {
             Self::Strict => owned(metadata),
-            Self::LegacyObservation => crate::legacy_permissions::observable_mode(metadata),
+            Self::LegacyObservation { .. } => crate::legacy_permissions::observable_mode(metadata),
         }
     }
 }
@@ -108,10 +139,13 @@ fn recognize(
         }
     }
 
-    if permissions == NamespacePermissions::LegacyObservation {
+    if let NamespacePermissions::LegacyObservation { has_exact_pending } = permissions {
         let mut names = vec!["bin", CURRENT, RUNTIMES];
         if standby.is_some() {
             names.push(STANDALONE);
+        }
+        if has_exact_pending {
+            names.push(crate::update::PENDING);
         }
         exact_children_with_permissions(root, &names, permissions)?;
     }
@@ -701,14 +735,28 @@ fn field(hash: &mut Sha256, bytes: &[u8]) {
 }
 
 fn fingerprint(path: &Path, sync: bool) -> Result<String, InstallError> {
+    fingerprint_with_permissions(path, sync, NamespacePermissions::Strict)
+}
+
+fn fingerprint_with_permissions(
+    path: &Path,
+    sync: bool,
+    permissions: NamespacePermissions,
+) -> Result<String, InstallError> {
     let mut hash = Sha256::new();
-    hash_tree(path, Path::new(""), &mut hash, sync)?;
+    hash_tree(path, Path::new(""), &mut hash, sync, permissions)?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn hash_tree(path: &Path, name: &Path, hash: &mut Sha256, sync: bool) -> Result<(), InstallError> {
+fn hash_tree(
+    path: &Path,
+    name: &Path,
+    hash: &mut Sha256,
+    sync: bool,
+    permissions: NamespacePermissions,
+) -> Result<(), InstallError> {
     let before = metadata(path)?;
-    if !owned(&before) {
+    if !permissions.accepts(&before) {
         return Err(changed());
     }
     field(hash, name.as_os_str().as_encoded_bytes());
@@ -716,7 +764,13 @@ fn hash_tree(path: &Path, name: &Path, hash: &mut Sha256, sync: bool) -> Result<
     field(hash, &before.ino().to_le_bytes());
     field(hash, &before.uid().to_le_bytes());
     field(hash, &before.gid().to_le_bytes());
-    field(hash, &before.mode().to_le_bytes());
+    let mode = match permissions {
+        NamespacePermissions::LegacyObservation { .. } if !before.is_symlink() => {
+            before.mode() & !0o020
+        }
+        _ => before.mode(),
+    };
+    field(hash, &mode.to_le_bytes());
     // Renaming updates the entry's ctime, not its mtime. Include mtime
     // and link count to distinguish a recreated entry even if an inode was
     // recycled after unlinking it.
@@ -731,7 +785,7 @@ fn hash_tree(path: &Path, name: &Path, hash: &mut Sha256, sync: bool) -> Result<
         field(hash, target.as_os_str().as_encoded_bytes());
     } else {
         let mut file = if before.is_dir() {
-            open_directory(path)?
+            open_directory_with_permissions(path, permissions)?
         } else if before.is_file() && before.nlink() == 1 {
             OpenOptions::new()
                 .read(true)
@@ -753,7 +807,13 @@ fn hash_tree(path: &Path, name: &Path, hash: &mut Sha256, sync: bool) -> Result<
                 .map_err(|e| InstallError::io(path, e))?;
             children.sort_by_key(|child| child.file_name());
             for child in children {
-                hash_tree(&child.path(), &name.join(child.file_name()), hash, sync)?;
+                hash_tree(
+                    &child.path(),
+                    &name.join(child.file_name()),
+                    hash,
+                    sync,
+                    permissions,
+                )?;
             }
         } else {
             let mut content = Sha256::new();
@@ -783,7 +843,7 @@ fn hash_tree(path: &Path, name: &Path, hash: &mut Sha256, sync: bool) -> Result<
     Ok(())
 }
 
-fn rename_exclusive(
+pub(crate) fn rename_exclusive(
     src: &File,
     src_name: &CString,
     dst: &File,

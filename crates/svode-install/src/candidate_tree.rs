@@ -639,7 +639,7 @@ fn compare_with_readback(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::release_catalog::{ReleaseAssetIdentity, verify_desktop_release_catalog};
     use serde_json::{Value, json};
@@ -654,10 +654,10 @@ mod tests {
         DesktopReleaseTarget::LinuxAmd64
     }
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         _temp: tempfile::TempDir,
-        root: PathBuf,
-        catalog: VerifiedDesktopReleaseCatalog,
+        pub(crate) root: PathBuf,
+        pub(crate) catalog: VerifiedDesktopReleaseCatalog,
     }
 
     impl Fixture {
@@ -776,7 +776,7 @@ mod tests {
                 catalog,
             }
         }
-        fn compare(&self) -> Result<CandidateTreeObservation, InstallError> {
+        pub(crate) fn compare(&self) -> Result<CandidateTreeObservation, InstallError> {
             compare_candidate_tree(
                 &self.catalog,
                 &self.root,
@@ -809,11 +809,11 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn receipt_fixture() -> Fixture {
+    pub(crate) fn receipt_fixture() -> Fixture {
         Fixture::new(DesktopReleaseTarget::native().expect("native receipt target"))
     }
 
-    fn receipt_desktop(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    pub(crate) fn receipt_desktop(fixture: &Fixture) -> (PathBuf, PathBuf) {
         (
             fixture
                 .root
@@ -831,7 +831,7 @@ mod tests {
         (tmp, layout)
     }
 
-    fn receipt_intent(
+    pub(crate) fn receipt_intent(
         desktop: &crate::DesktopRuntime<'_>,
     ) -> (
         crate::LegacyTransitionBinding,
@@ -851,7 +851,7 @@ mod tests {
         )
     }
 
-    fn replace_fixture_catalog_bytes(fixture: &mut Fixture, bytes: &[u8]) {
+    pub(crate) fn replace_fixture_catalog_bytes(fixture: &mut Fixture, bytes: &[u8]) {
         fixture.catalog = verify_desktop_release_catalog(
             bytes,
             fixture.catalog.version(),

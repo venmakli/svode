@@ -34,7 +34,10 @@ use crate::{
     release_catalog::VerifiedDesktopReleaseCatalog,
 };
 
-const PENDING: &str = "pending-install.json";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod legacy_permission_receipt;
+
+pub(crate) const PENDING: &str = "pending-install.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1332,6 +1335,15 @@ impl Layout {
         transaction: &File,
         idle: &File,
     ) -> Result<LegacyLayoutIdentity, InstallError> {
+        self.legacy_layout_identity_with_root(transaction, idle, false)
+    }
+
+    fn legacy_layout_identity_with_root(
+        &self,
+        transaction: &File,
+        idle: &File,
+        allow_bootstrap_root: bool,
+    ) -> Result<LegacyLayoutIdentity, InstallError> {
         let path = self.root();
         let metadata = fs::symlink_metadata(path).map_err(|error| InstallError::io(path, error))?;
         let root_lease = idle
@@ -1348,10 +1360,17 @@ impl Layout {
         let owned_directory = |metadata: &Metadata| {
             metadata.is_dir() && metadata.uid() == user && metadata.mode() & 0o022 == 0
         };
+        let owned_root = |metadata: &Metadata| {
+            owned_directory(metadata)
+                || (allow_bootstrap_root
+                    && metadata.is_dir()
+                    && metadata.uid() == user
+                    && metadata.mode() & 0o7777 == 0o775)
+        };
         let root = physical_directory(&metadata);
         let transaction_parent = physical_directory(&parent);
-        if !owned_directory(&metadata)
-            || !owned_directory(&root_lease)
+        if !owned_root(&metadata)
+            || !owned_root(&root_lease)
             || !owned_directory(&parent)
             || !owned_directory(&parent_path_metadata)
             || root != physical_directory(&root_lease)
@@ -1366,7 +1385,7 @@ impl Layout {
         let canonical_root_metadata = fs::symlink_metadata(&canonical)
             .map_err(|error| InstallError::io(&canonical, error))?;
         if !owned_directory(&canonical_metadata)
-            || !owned_directory(&canonical_root_metadata)
+            || !owned_root(&canonical_root_metadata)
             || transaction_parent != physical_directory(&canonical_metadata)
             || root != physical_directory(&canonical_root_metadata)
         {
@@ -1385,6 +1404,16 @@ impl Layout {
         idle: &File,
         transition: LegacyTransition,
     ) -> Result<(), InstallError> {
+        self.write_legacy_transition_with(transaction, idle, transition, false)
+    }
+
+    fn write_legacy_transition_with(
+        &self,
+        transaction: &File,
+        idle: &File,
+        transition: LegacyTransition,
+        initial_only: bool,
+    ) -> Result<(), InstallError> {
         transition.validate()?;
         let expected = transition.layout.clone();
         if self.legacy_layout_identity(transaction, idle)? != expected {
@@ -1396,7 +1425,7 @@ impl Layout {
         let pending = PendingJournal::Legacy(Box::new(LegacyPendingRecord {
             legacy_transition: transition,
         }));
-        self.write_pending_journal_at(idle, &pending)?;
+        self.write_pending_journal_at_with(idle, &pending, initial_only)?;
         if require_readback {
             // Success requires reading the actual renamed record, not just
             // a completed fsync of the caller's in-process value.
@@ -1518,6 +1547,15 @@ impl Layout {
         directory: &File,
         pending: &PendingJournal,
     ) -> Result<(), InstallError> {
+        self.write_pending_journal_at_with(directory, pending, false)
+    }
+
+    fn write_pending_journal_at_with(
+        &self,
+        directory: &File,
+        pending: &PendingJournal,
+        initial_only: bool,
+    ) -> Result<(), InstallError> {
         let root = self.root();
         let path = root.join(PENDING);
         let name = CString::new(PENDING).expect("constant");
@@ -1540,18 +1578,30 @@ impl Layout {
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|error| InstallError::io(&temporary, error))?;
-            // SAFETY: both C strings are valid leaf names and the same
-            // open directory is held for the transaction and the rename.
-            if unsafe {
-                libc::renameat(
-                    directory.as_raw_fd(),
-                    temporary_name.as_ptr(),
-                    directory.as_raw_fd(),
-                    name.as_ptr(),
+            if initial_only {
+                // A nonparticipating legacy writer must not be able to
+                // introduce a record which this first receipt replaces.
+                crate::legacy_retirement::rename_exclusive(
+                    directory,
+                    &temporary_name,
+                    directory,
+                    &name,
                 )
-            } != 0
-            {
-                return Err(InstallError::io(&path, std::io::Error::last_os_error()));
+                .map_err(|error| InstallError::io(&path, error))?;
+            } else {
+                // SAFETY: both C strings are valid leaf names and the same
+                // open directory is held for the transaction and rename.
+                if unsafe {
+                    libc::renameat(
+                        directory.as_raw_fd(),
+                        temporary_name.as_ptr(),
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                    )
+                } != 0
+                {
+                    return Err(InstallError::io(&path, std::io::Error::last_os_error()));
+                }
             }
             directory
                 .sync_all()

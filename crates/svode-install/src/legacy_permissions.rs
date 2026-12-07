@@ -84,7 +84,7 @@ pub struct ObservedEntry {
 }
 
 impl ObservedEntry {
-    fn needs_tightening(&self) -> bool {
+    pub(crate) fn needs_tightening(&self) -> bool {
         !matches!(self.content, ObservedContent::Link { .. }) && self.identity.mode & 0o020 != 0
     }
 }
@@ -113,7 +113,7 @@ pub(crate) fn normalize(
     idle: &File,
     mut verify_source: impl FnMut(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
 ) -> Result<LegacyRetiredInventory, InstallError> {
-    let capture = || observe(layout, desktop, transaction, idle);
+    let capture = || observe(layout, desktop, transaction, idle, None);
     let mut observed = capture()?;
     authorize(&observed, &capture, &mut verify_source)?;
     let mut checkpointed = false;
@@ -159,16 +159,16 @@ pub(crate) fn inspect_released_retirement(
     transaction: &File,
     idle: &File,
 ) -> Result<LegacyRetiredInventory, InstallError> {
-    let before = observe(layout, desktop, transaction, idle)?;
+    let before = observe(layout, desktop, transaction, idle, None)?;
     before.verify_released_predecessor()?;
     let plan = crate::legacy_retirement::inspect(layout, desktop.binaries, None)?;
-    if observe(layout, desktop, transaction, idle)? != before {
+    if observe(layout, desktop, transaction, idle, None)? != before {
         return Err(changed());
     }
     crate::legacy_retirement::inventory(&plan)
 }
 
-fn authorize(
+pub(crate) fn authorize(
     observed: &LegacyStablePermissionObservation,
     capture: &impl Fn() -> Result<LegacyStablePermissionObservation, InstallError>,
     verifier: &mut impl FnMut(&LegacyStablePermissionObservation) -> Result<(), InstallError>,
@@ -183,11 +183,12 @@ fn authorize(
     Ok(())
 }
 
-fn observe(
+pub(crate) fn observe(
     layout: &Layout,
     desktop: &DesktopRuntime<'_>,
     transaction: &File,
     idle: &File,
+    exact_pending: Option<&ObservedEntry>,
 ) -> Result<LegacyStablePermissionObservation, InstallError> {
     let root = layout.root();
     let parent = safe_parent(root, transaction)?;
@@ -205,8 +206,11 @@ fn observe(
         return Err(changed());
     }
 
-    let paths =
-        crate::legacy_retirement::recognize_for_permission_preflight(layout, desktop.binaries)?;
+    let paths = crate::legacy_retirement::recognize_for_permission_preflight(
+        layout,
+        desktop.binaries,
+        exact_pending.is_some(),
+    )?;
     let mut allowed_links = HashSet::new();
     for path in &paths {
         if path == Path::new("current") || path == Path::new("standalone") {
@@ -227,11 +231,15 @@ fn observe(
         allowed_links,
         seen: HashSet::new(),
         entries: Vec::new(),
+        exact_pending,
     };
     let file = idle.try_clone().map_err(|e| InstallError::io(root, e))?;
     scan.directory(Path::new(""), file)?;
-    if crate::legacy_retirement::recognize_for_permission_preflight(layout, desktop.binaries)?
-        != paths
+    if crate::legacy_retirement::recognize_for_permission_preflight(
+        layout,
+        desktop.binaries,
+        exact_pending.is_some(),
+    )? != paths
         || safe_parent(root, transaction)? != parent
     {
         return Err(changed());
@@ -252,6 +260,7 @@ struct Scan<'a> {
     root: &'a Path,
     device: u64,
     allowed_links: HashSet<PathBuf>,
+    exact_pending: Option<&'a ObservedEntry>,
     seen: HashSet<(u64, u64)>,
     entries: Vec<ObservedEntry>,
 }
@@ -329,7 +338,20 @@ impl Scan<'_> {
                     self.directory(&child, opened)?;
                 } else {
                     let entry = observe_open(self.root, &child, &mut opened)?;
-                    self.push(entry)?;
+                    if child == Path::new(crate::update::PENDING) {
+                        // The caller validated exactly this receipt-bearing
+                        // journal. It is not part of the old pin inventory.
+                        if self.exact_pending != Some(&entry)
+                            || entry.identity.device != self.device
+                            || !self
+                                .seen
+                                .insert((entry.identity.device, entry.identity.inode))
+                        {
+                            return Err(changed());
+                        }
+                    } else {
+                        self.push(entry)?;
+                    }
                 }
             }
         }
@@ -341,6 +363,37 @@ impl Scan<'_> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn observe_pending(
+    root: &Path,
+    idle: &File,
+    sync: bool,
+) -> Result<ObservedEntry, InstallError> {
+    let relative = Path::new(crate::update::PENDING);
+    let path = root.join(relative);
+    let mut file = open_child(idle, relative.as_os_str().as_encoded_bytes(), &path, false)?;
+    let observed = observe_open(root, relative, &mut file)?;
+    if observed.identity.mode & 0o7777 != 0o600
+        || observed.identity.device
+            != idle
+                .metadata()
+                .map_err(|e| InstallError::io(root, e))?
+                .dev()
+        || !matches!(observed.content, ObservedContent::File { .. })
+    {
+        return Err(changed());
+    }
+    if sync {
+        file.sync_all()
+            .and_then(|()| idle.sync_all())
+            .map_err(|e| InstallError::io(&path, e))?;
+        if observe_open(root, relative, &mut file)? != observed {
+            return Err(changed());
+        }
+    }
+    Ok(observed)
+}
+
 fn observe_open(
     root: &Path,
     relative: &Path,
@@ -350,6 +403,10 @@ fn observe_open(
     let before = require_open(&path, file)?;
     no_acl(&path, file)?;
     let identity = ObservedIdentity::from(&before);
+    let is_pending = relative == Path::new(crate::update::PENDING);
+    if is_pending && before.len() > crate::host_inspection::MAX_PENDING_JOURNAL_BYTES as u64 {
+        return Err(changed());
+    }
     let content = if before.is_dir() {
         ObservedContent::Directory
     } else if before.is_file() {
@@ -357,12 +414,19 @@ fn observe_open(
             .map_err(|e| InstallError::io(&path, e))?;
         let mut hash = Sha256::new();
         let mut buf = [0; 64 * 1024];
+        let mut total = 0;
         loop {
             let count = file
                 .read(&mut buf)
                 .map_err(|e| InstallError::io(&path, e))?;
             if count == 0 {
                 break;
+            }
+            if is_pending {
+                total += count;
+                if total > crate::host_inspection::MAX_PENDING_JOURNAL_BYTES {
+                    return Err(changed());
+                }
             }
             hash.update(&buf[..count]);
         }
@@ -383,7 +447,7 @@ fn observe_open(
     })
 }
 
-fn tighten(
+pub(crate) fn tighten(
     layout: &Layout,
     transaction: &File,
     idle: &File,
@@ -805,7 +869,7 @@ fn ambiguous_acl(path: &Path) -> InstallError {
     )
 }
 
-fn changed() -> InstallError {
+pub(crate) fn changed() -> InstallError {
     InstallError::new(
         "INSTALL_LEGACY_PERMISSIONS_UNVERIFIED",
         "The exact same-account legacy stable namespace or its safe parent is unknown or changed",

@@ -263,6 +263,66 @@ fn unverified() -> InstallError {
     )
 }
 
+// Fixed synthetic byte pins for actual filesystem transaction tests. No
+// fixture can replace the compiled released pins outside the test crate.
+#[cfg(test)]
+pub(crate) mod test_predecessor {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const LAUNCHER: &[u8] = b"fixed synthetic old launcher";
+    const PAYLOAD: &[u8] = b"fixed synthetic copied old payload";
+
+    fn create(path: &Path, bytes: &[u8], mode: u32) {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode | 0o020)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    pub(crate) fn write(launchers: &Path, payload: &Path) {
+        for name in LAUNCHERS {
+            create(&launchers.join(name), LAUNCHER, 0o755);
+        }
+        for relative in PAYLOAD_DIRS {
+            fs::create_dir_all(payload.join(relative)).unwrap();
+        }
+        for pin in PAYLOAD_FILES {
+            create(&payload.join(pin.path), PAYLOAD, pin.mode);
+        }
+    }
+
+    pub(crate) fn verify(observed: &LegacyStablePermissionObservation) -> Result<(), InstallError> {
+        let launcher_sha = "2615ed4871ef8b554f092b55912064823cb6bedcf85bd09383c1e93df85a90a8";
+        let payload_sha = "5fc68c565025f5f22ed107c0677797bba3c7e0579a186ccb55cd948a26147454";
+        let payload = PAYLOAD_FILES
+            .iter()
+            .map(|pin| PayloadPin {
+                size: PAYLOAD.len() as u64,
+                sha256: payload_sha,
+                ..*pin
+            })
+            .collect::<Vec<_>>();
+        compare(
+            observed,
+            &Catalog {
+                launcher: FilePin {
+                    mode: 0o755,
+                    size: LAUNCHER.len() as u64,
+                    sha256: launcher_sha,
+                },
+                payload: &payload,
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
