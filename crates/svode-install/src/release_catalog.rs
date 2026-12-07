@@ -157,6 +157,7 @@ pub struct VerifiedDesktopReleaseCatalog {
     catalog: ReleaseAssetIdentity,
     archive: ReleaseAssetIdentity,
     entries: Vec<CatalogEntry>,
+    original_bytes: Vec<u8>,
 }
 
 impl std::fmt::Debug for VerifiedDesktopReleaseCatalog {
@@ -187,6 +188,13 @@ impl VerifiedDesktopReleaseCatalog {
     }
     pub fn entries(&self) -> &[CatalogEntry] {
         &self.entries
+    }
+
+    /// The exact bounded asset bytes whose digest was verified, not a
+    /// re-encoding of parsed JSON. A later durable receipt owner needs this
+    /// immutable representation to reproduce the official asset identity.
+    pub fn original_bytes(&self) -> &[u8] {
+        &self.original_bytes
     }
 }
 
@@ -357,6 +365,7 @@ pub fn verify_desktop_release_catalog(
         catalog: catalog_asset.clone(),
         archive: archive_asset.clone(),
         entries,
+        original_bytes: bytes.to_vec(),
     })
 }
 
@@ -493,6 +502,28 @@ mod tests {
             DesktopReleaseTarget::LinuxAmd64.catalog_name(VERSION),
             "svode-0.0.12-linux-amd64-installed-catalog-v1.json"
         );
+    }
+
+    #[test]
+    fn exact_original_asset_bytes_survive_validation_without_json_reencoding() {
+        let value = fixture(mac());
+        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+        bytes.extend_from_slice(b"\n\n");
+        let asset = catalog(mac(), &bytes);
+        let receipt =
+            verify_desktop_release_catalog(&bytes, VERSION, mac(), &asset, &archive(mac()))
+                .unwrap();
+        assert_eq!(receipt.original_bytes(), bytes);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(receipt.original_bytes())),
+            asset.sha256
+        );
+        assert_ne!(
+            receipt.original_bytes(),
+            serde_json::to_vec(&value).unwrap()
+        );
+        bytes.fill(0);
+        assert_ne!(receipt.original_bytes(), bytes);
     }
 
     #[test]
