@@ -665,6 +665,10 @@ impl Layout {
         desktop: &DesktopRuntime<'_>,
         verify_source: impl FnMut(&crate::LegacyStablePermissionObservation) -> Result<(), InstallError>,
     ) -> Result<LegacyRetiredInventory, InstallError> {
+        parse_version(desktop.version)?;
+        if !desktop.binaries.is_absolute() || !desktop.payload.is_absolute() {
+            return Err(update_changed());
+        }
         let transaction = self.installation_lock()?;
         self.check_not_project()?;
         let idle = self
@@ -673,13 +677,18 @@ impl Layout {
         if self.read_pending_journal_at(&idle)?.is_some() {
             return Err(update_in_progress());
         }
-        crate::legacy_permissions::normalize(self, desktop, &transaction, &idle, verify_source)?;
-        let identity = self.legacy_layout_identity(&transaction, &idle)?;
-        let plan = crate::legacy_retirement::inspect(self, desktop.binaries, None)?;
-        if self.legacy_layout_identity(&transaction, &idle)? != identity {
-            return Err(legacy_layout_changed());
-        }
-        crate::legacy_retirement::inventory(&plan)
+        let inventory = crate::legacy_permissions::normalize(
+            self,
+            desktop,
+            &transaction,
+            &idle,
+            verify_source,
+        )?;
+        self.legacy_layout_identity(&transaction, &idle)?;
+        // This exact inventory was read between the authorized final
+        // observation and its reread. Do not replace it with a new,
+        // unobserved inventory from a nonparticipating legacy writer.
+        Ok(inventory)
     }
 
     /// Observe the exact legacy v0.0.11 stable namespace before binding an
