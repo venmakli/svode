@@ -428,13 +428,16 @@ impl RoutineStoreState {
         Ok(())
     }
 
-    pub async fn get_or_create(
-        &self,
-        key: &IndexKey,
-        space_dir: &Path,
-    ) -> Result<SqlitePool, RoutineStoreError> {
-        self.open_inner(key, space_dir, ReopenPolicy::OrdinaryCreate)
-            .await
+    pub fn get_or_create<'a>(
+        &'a self,
+        key: &'a IndexKey,
+        space_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<SqlitePool, RoutineStoreError>> + Send + 'a>> {
+        // Index publication uses this owner inside deeply nested mutation
+        // futures. Keep the single shared open/verification state machine
+        // behind this async boundary rather than embedding it in every
+        // consumer's future layout.
+        Box::pin(self.open_inner(key, space_dir, ReopenPolicy::OrdinaryCreate))
     }
 
     /// Reconnect a lifecycle sink to the current operational store without
