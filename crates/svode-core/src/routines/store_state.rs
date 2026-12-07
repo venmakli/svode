@@ -54,6 +54,22 @@ pub struct VerifiedDiscoveryStore<'a> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn verify_marked_property_intent(
+    admission: &super::model::RoutineRunAdmission,
+    intent_id: uuid::Uuid,
+) -> Result<(), RoutineStoreError> {
+    if admission.executor == super::model::RoutineExecutionAgent::Runtime
+        && !admission
+            .property_owner_boot_witness
+            .as_ref()
+            .is_some_and(|witness| witness.matches_intent(intent_id))
+    {
+        return Err(unavailable_file());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl VerifiedDiscoveryStore<'_> {
     pub fn incarnation(&self) -> DatabaseIncarnation {
         self.identity
@@ -100,6 +116,7 @@ impl VerifiedDiscoveryStore<'_> {
             return Err(unavailable_file());
         }
         let run = request.run()?;
+        verify_marked_property_intent(run.admission, intent_id)?;
         self.recheck_incarnation()?;
         let proof = MarkedAdmissionNoEffect {
             database: self.identity,
@@ -198,6 +215,7 @@ impl VerifiedDiscoveryStore<'_> {
         if intent_id.is_nil() {
             return Err(unavailable_file());
         }
+        verify_marked_property_intent(request.run()?.admission, intent_id)?;
         let check = async || {
             self.recheck_incarnation()?;
             recheck().await?;
@@ -246,6 +264,7 @@ impl VerifiedDiscoveryStore<'_> {
         recheck: impl AsyncFn() -> Result<(), RoutineStoreError>,
     ) -> Result<MarkedRemoteResolveStoreResult, RoutineStoreError> {
         use super::automatic_admission::remote_marked::MarkedRemoteResolved;
+        verify_marked_property_intent(submitted.request().run()?.admission, intent_id)?;
         if !submitted.matches_marker(self.identity, intent_id)
             || !submitted.matches_repository(repository)
         {

@@ -23,7 +23,7 @@ use svode_core::routines::{
         MarkedRemoteObservation, MarkedRemoteSubmission, MarkedRemoteSubmitted,
         PermittedPropertyAction, PrepareRemoteResult,
     },
-    boot_witness::{LocalBootObservation, RoutinePhysicalBootBinding},
+    boot_witness::{LocalBootObservation, PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
     model::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
         RoutineOwnerKind,
@@ -48,7 +48,7 @@ use crate::{
     local::LocalError,
     project_runtime::ProjectRuntime,
     routine_execution::boot_witness::{
-        RoutineBootRecoveryError, resolve_registered_routine_source,
+        RoutineBootRecoveryError, observe_local_boot_session, resolve_registered_routine_source,
     },
 };
 
@@ -146,6 +146,9 @@ impl RoutineDiscoveryMarker {
     pub fn execution_scope_id(&self) -> Option<Uuid> {
         self.0.binding.execution_scope_id
     }
+    pub fn property_owner_boot_witness(&self) -> Option<&PropertyOwnerBootWitness> {
+        self.0.binding.property_owner_boot_witness.as_deref()
+    }
     pub fn physical_binding(&self) -> &RoutinePhysicalBootBinding {
         &self.0.binding.physical
     }
@@ -165,12 +168,20 @@ struct MarkerBinding {
     runtime: RoutineExecutionOwner,
     action: RoutineActionType,
     execution_scope_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    property_owner_boot_witness: Option<Box<PropertyOwnerBootWitness>>,
     physical: RoutinePhysicalBootBinding,
     database: DatabaseIncarnation,
 }
 
 impl MarkerBinding {
-    fn valid(&self, installation: Folder, namespace: Folder, machine: Uuid) -> bool {
+    fn valid(
+        &self,
+        installation: Folder,
+        namespace: Folder,
+        machine: Uuid,
+        account: CallerIdentity,
+    ) -> bool {
         let valid_id = |id: &str| {
             !id.is_empty()
                 && id.len() <= 512
@@ -201,6 +212,22 @@ impl MarkerBinding {
                 (RoutineActionType::UpdateProperties, None) => true,
                 _ => false,
             }
+            && self
+                .property_owner_boot_witness
+                .as_ref()
+                .is_none_or(|witness| {
+                    witness.matches_marker(
+                        self.intent_id,
+                        &self.project_id,
+                        &self.owner,
+                        self.runtime,
+                        &self.routine_id,
+                        &self.routine_run_id,
+                        self.action,
+                        account,
+                        &self.physical,
+                    ) && self.execution_scope_id.is_none()
+                })
             && self.database.is_complete_for_discovery()
             && self
                 .physical
@@ -300,7 +327,7 @@ struct Namespace {
 
 impl Namespace {
     fn valid_binding(&self, binding: &MarkerBinding) -> bool {
-        binding.valid(self.installation, self.identity, self.machine)
+        binding.valid(self.installation, self.identity, self.machine, self.account)
     }
 
     fn open_entry(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
@@ -598,6 +625,7 @@ impl MarkerBinding {
             action: binding.action,
             execution_scope_id: binding.execution_scope_id,
             physical: &binding.physical,
+            property_owner_boot_witness: binding.property_owner_boot_witness.as_deref(),
         }
     }
 }
@@ -772,6 +800,26 @@ impl LocalOwner {
             {
                 return Err(RoutineDiscoveryError::Unverified);
             }
+            if let Some(witness) = admission.property_owner_boot_witness.as_deref() {
+                if !witness.matches_marker(
+                    intent.id(),
+                    &admission.project_id,
+                    &admission.owner,
+                    admission.runtime,
+                    run.routine_id,
+                    run.routine_run_id,
+                    run.definition.action.kind(),
+                    host.identity().owner(),
+                    &physical,
+                ) || !witness.matches_current(
+                    admission.runtime,
+                    host.identity().owner(),
+                    &physical,
+                    observe_local_boot_session(host).map_err(RoutineBootRecoveryError::from)?,
+                ) {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+            }
             Ok((source, physical))
         };
         let (source, physical) = observe()?;
@@ -801,6 +849,7 @@ impl LocalOwner {
             runtime: admission.runtime,
             action: run.definition.action.kind(),
             execution_scope_id: admission.execution_scope_id,
+            property_owner_boot_witness: admission.property_owner_boot_witness.clone(),
             physical: physical.clone(),
             database,
         };
@@ -880,6 +929,32 @@ impl LocalOwner {
         Ok(LockedFile::new(lock))
     }
 
+    fn verify_live_property_marker(
+        &self,
+        host: &RuntimeHost,
+        marker: &RoutineDiscoveryMarker,
+    ) -> Result<(), RoutineDiscoveryError> {
+        if marker.action() != RoutineActionType::UpdateProperties {
+            return Ok(());
+        }
+        let witness = marker
+            .property_owner_boot_witness()
+            .ok_or(RoutineDiscoveryError::Unverified)?;
+        let current_runtime = RoutineExecutionOwner {
+            machine_id: host.identity().machine.id,
+            instance_id: host.identity().instance_id,
+        };
+        if !witness.matches_current(
+            current_runtime,
+            host.identity().owner(),
+            marker.physical_binding(),
+            observe_local_boot_session(host).map_err(RoutineBootRecoveryError::from)?,
+        ) {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
+    }
+
     /// Check the still-current, original marker/DB/claim before the same
     /// already admitted marked execution can pass its scoped launch gate.
     pub(crate) async fn verify_routine_discovery(
@@ -889,6 +964,7 @@ impl LocalOwner {
         runtime: &ProjectRuntime,
         marker: &RoutineDiscoveryMarker,
     ) -> Result<(), RoutineDiscoveryError> {
+        self.verify_live_property_marker(host, marker)?;
         let source = self.observe_marker_source(host, lease, runtime, marker)?;
         let verified = runtime
             .routines()
@@ -900,6 +976,7 @@ impl LocalOwner {
         let transaction = self.try_discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
         let inventory = namespace.verify_continuity()?;
+        self.verify_live_property_marker(host, marker)?;
         let current = self.observe_marker_source(host, lease, runtime, marker)?;
         if current.index_key != source.index_key || current.space_path != source.space_path {
             return Err(RoutineDiscoveryError::Unverified);
@@ -915,6 +992,7 @@ impl LocalOwner {
             &inventory.anchor,
         )?;
         verified.recheck_incarnation()?;
+        self.verify_live_property_marker(host, marker)?;
         let current = self.observe_marker_source(host, lease, runtime, marker)?;
         if current.index_key != source.index_key || current.space_path != source.space_path {
             return Err(RoutineDiscoveryError::Unverified);
@@ -983,6 +1061,9 @@ impl LocalOwner {
             || binding.runtime != run.admission.runtime
             || binding.action != run.definition.action.kind()
             || binding.execution_scope_id != run.admission.execution_scope_id
+            || binding.property_owner_boot_witness != run.admission.property_owner_boot_witness
+            || (binding.action == RoutineActionType::UpdateProperties
+                && binding.property_owner_boot_witness.is_none())
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
@@ -1234,6 +1315,9 @@ impl LocalOwner {
         if (binding.runtime.instance_id == host.identity().instance_id) == prior_boot.is_some() {
             return Err(RoutineDiscoveryError::Unverified);
         }
+        if prior_boot.is_none() {
+            self.verify_live_property_marker(host, marker)?;
+        }
         let source = self.observe_marker_source(host, lease, runtime, marker)?;
         let verified = runtime
             .routines()
@@ -1243,6 +1327,9 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let recheck = || -> Result<(), RoutineDiscoveryError> {
+            if prior_boot.is_none() {
+                self.verify_live_property_marker(host, marker)?;
+            }
             let current = self.observe_marker_source(host, lease, runtime, marker)?;
             if current.index_key != source.index_key
                 || current.space_path != source.space_path

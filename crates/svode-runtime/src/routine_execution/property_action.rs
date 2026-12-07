@@ -51,7 +51,9 @@ use crate::{
         MarkedPropertySettlement, MarkedRemoteResolution, RoutineDiscoveryError,
         RoutineDiscoveryIntent, RoutineDiscoveryMarker,
     },
-    routine_execution::boot_witness::PreparedRemoteRefusal,
+    routine_execution::boot_witness::{
+        BootSessionReadError, PreparedRemoteRefusal, observe_local_boot_session,
+    },
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
@@ -61,6 +63,7 @@ use svode_core::routines::{
         AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination,
         MarkedAdmittedPropertyAction,
     },
+    boot_witness::{LocalBootObservation, PropertyOwnerBootWitness, RoutinePhysicalBootBinding},
     model::{RoutineExecutionAgent, RoutineOwnerKind, RoutineRunInitiator},
     operational::{NewAdmittedRoutineRun, validate_admission},
     store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult, RoutineStoreState},
@@ -97,6 +100,9 @@ pub enum PropertyActionError {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error(transparent)]
     Git(#[from] GitError),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[error(transparent)]
+    Boot(#[from] BootSessionReadError),
 }
 
 impl From<PageError> for PropertyActionError {
@@ -123,6 +129,18 @@ struct PropertySpace {
     physical: [String; 4],
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PropertySpace {
+    fn physical_binding(&self) -> Option<RoutinePhysicalBootBinding> {
+        let [installation, ownership, project, space] = self.physical.clone();
+        RoutinePhysicalBootBinding::new(installation, ownership, project, space)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type PropertyBootObserver<'a> =
+    &'a (dyn Fn() -> Result<LocalBootObservation, BootSessionReadError> + Sync);
+
 #[derive(PartialEq, Eq)]
 struct LiveEntry {
     path: String,
@@ -140,6 +158,8 @@ struct AcceptingSource<'a> {
     retained: Option<&'a RetainedProperty<'a>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     unmarked_run_id: Option<&'a str>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    read_boot: PropertyBootObserver<'a>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -277,6 +297,39 @@ impl AdmittedPreparedPropertyExecution<'_> {
         F: Fn(Vec<PathBuf>) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
     {
+        self.execute_with_boot(
+            host,
+            owner,
+            lease,
+            runtime,
+            project,
+            space_id,
+            nonces,
+            git_dates,
+            authorize,
+            &|| observe_local_boot_session(host),
+        )
+        .await
+    }
+
+    async fn execute_with_boot<E, F, Fut>(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        project: &ProjectAddress,
+        space_id: Option<&str>,
+        nonces: &WriteNonceRegistry,
+        git_dates: Option<&E>,
+        authorize: F,
+        read_boot: PropertyBootObserver<'_>,
+    ) -> Result<RoutineRunTerminalStatus, PropertyActionError>
+    where
+        E: GitDateExecutor,
+        F: Fn(Vec<PathBuf>) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
+    {
         let source = AcceptingSource {
             host,
             owner,
@@ -286,6 +339,7 @@ impl AdmittedPreparedPropertyExecution<'_> {
             space_id,
             retained: Some(&self.retained),
             unmarked_run_id: None,
+            read_boot,
         };
         let space = source.observe_space()?;
         source.verify_retained().await?;
@@ -337,6 +391,7 @@ pub async fn admit_prepared_local_property_action(
             repository_id: repository_id.to_owned(),
             expires_at,
         },
+        &|| observe_local_boot_session(host),
     )
     .await?
     {
@@ -388,6 +443,7 @@ pub async fn admit_prepared_remote_property_action<'a>(
             cli,
             snapshot: Box::new(snapshot.clone()),
         },
+        &|| observe_local_boot_session(host),
     )
     .await?
     {
@@ -418,6 +474,7 @@ async fn admit_prepared_property_action<'a>(
     run: NewAdmittedRoutineRun<'_>,
     coordination: AutomaticCoordination,
     kind: PreparedPropertyKind<'a>,
+    read_boot: PropertyBootObserver<'_>,
 ) -> Result<PreparedPropertyResult<'a>, PropertyActionError> {
     validate_admission(&run)?;
     let source = AcceptingSource {
@@ -429,6 +486,7 @@ async fn admit_prepared_property_action<'a>(
         space_id,
         retained: None,
         unmarked_run_id: None,
+        read_boot,
     };
     let space = source.observe_space()?;
     let admission = run.admission;
@@ -439,6 +497,7 @@ async fn admit_prepared_property_action<'a>(
         || admission.owner.kind != RoutineOwnerKind::Collection
         || admission.boot_witness.is_some()
         || admission.execution_scope_id.is_some()
+        || admission.property_owner_boot_witness.is_some()
         || !matches!(&admission.initiator, RoutineRunInitiator::Automatic { participant_id } if *participant_id == host.identity().owner().participant_id)
         || !matches!(
             run.definition.action,
@@ -447,7 +506,7 @@ async fn admit_prepared_property_action<'a>(
     {
         return Err(PropertyActionError::Unavailable);
     }
-    let (request, expires_at, repository) = match kind {
+    let (repository_id, expires_at, repository) = match kind {
         PreparedPropertyKind::Local {
             repository_id,
             expires_at,
@@ -455,11 +514,7 @@ async fn admit_prepared_property_action<'a>(
             if expires_at < run.accepted_at {
                 return Err(PropertyActionError::Unavailable);
             }
-            (
-                AutomaticAdmission::new(&repository_id, coordination, run.clone())?,
-                Some(expires_at),
-                None,
-            )
+            (repository_id, Some(expires_at), None)
         }
         PreparedPropertyKind::Remote {
             access,
@@ -481,7 +536,7 @@ async fn admit_prepared_property_action<'a>(
                 return Err(PropertyActionError::Unavailable);
             }
             (
-                AutomaticAdmission::new(repository.repository_id(), coordination, run.clone())?,
+                repository.repository_id().to_owned(),
                 None,
                 Some(Box::new(repository)),
             )
@@ -500,8 +555,32 @@ async fn admit_prepared_property_action<'a>(
     }
     let collection_key = LocalOwner::physical_directory_key(&collection.owner_root)
         .map_err(|_| PropertyActionError::Unavailable)?;
+    let discovery = RoutineDiscoveryIntent::generate();
+    let physical = space
+        .physical_binding()
+        .ok_or(PropertyActionError::Unavailable)?;
+    let mut admission = admission.clone();
+    let witness = PropertyOwnerBootWitness::new(
+        &admission,
+        run.routine_id,
+        run.routine_run_id,
+        discovery.id(),
+        host.identity().owner(),
+        physical.clone(),
+        read_boot()?,
+    )
+    .ok_or(PropertyActionError::Unavailable)?;
+    admission.property_owner_boot_witness = Some(Box::new(witness));
+    let run = NewAdmittedRoutineRun {
+        admission: &admission,
+        ..run
+    };
+    validate_admission(&run)?;
+    let admission = run.admission;
+    let request = AutomaticAdmission::new(&repository_id, coordination, run.clone())?;
     let exact_source = || {
         source.observe_space().is_ok_and(|current| current == space)
+            && source.matches_property_boot(admission, &space)
             && resolve_owner(
                 &space.project,
                 &space.space,
@@ -523,7 +602,6 @@ async fn admit_prepared_property_action<'a>(
     if !exact_source() {
         return Err(PropertyActionError::Unavailable);
     }
-    let discovery = RoutineDiscoveryIntent::generate();
     let intent = PropertyRoutineIntent {
         intent_id: discovery.id(),
         routine_id: run.routine_id.into(),
@@ -735,6 +813,27 @@ impl AcceptingSource<'_> {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn matches_property_boot(
+        &self,
+        admission: &svode_core::routines::model::RoutineRunAdmission,
+        space: &PropertySpace,
+    ) -> bool {
+        let Some(witness) = admission.property_owner_boot_witness.as_deref() else {
+            return false;
+        };
+        space.physical_binding().is_some_and(|physical| {
+            (self.read_boot)().is_ok_and(|observation| {
+                witness.matches_current(
+                    self.execution_owner(),
+                    self.host.identity().owner(),
+                    &physical,
+                    observation,
+                )
+            })
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn current_retained(&self) -> bool {
         self.retained.is_some_and(|retained| {
             retained
@@ -743,6 +842,13 @@ impl AcceptingSource<'_> {
                 && retained.intent.admission.project_id == self.address.project_id
                 && retained.intent.admission.runtime == self.execution_owner()
                 && Arc::ptr_eq(&retained.store, self.runtime.routines())
+                && retained
+                    .intent
+                    .admission
+                    .property_owner_boot_witness
+                    .as_deref()
+                    == retained.marker.property_owner_boot_witness()
+                && self.matches_property_boot(&retained.intent.admission, &retained.space)
                 && self
                     .observe_space()
                     .is_ok_and(|current| current == retained.space)
@@ -996,6 +1102,8 @@ where
         retained: None,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         unmarked_run_id: Some(run_id),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        read_boot: &|| observe_local_boot_session(host),
     };
     let space = source.observe_space()?;
     let pool = source.checked_pool(&space).await?;
@@ -1401,6 +1509,7 @@ mod tests {
                 runtime: self.writer(),
                 boot_witness: None,
                 execution_scope_id: None,
+                property_owner_boot_witness: None,
             };
             SeededAction {
                 definition,
@@ -3364,5 +3473,607 @@ mod tests {
             }
             assert_eq!(remote.claims().await.lines().count(), 1);
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn different_property_boot(host: &RuntimeHost) -> LocalBootObservation {
+        let machine = host.identity().machine.id;
+        #[cfg(target_os = "macos")]
+        return LocalBootObservation::from_macos_read(machine, uuid::Uuid::new_v4()).unwrap();
+        #[cfg(target_os = "linux")]
+        return LocalBootObservation::from_linux_read(machine, uuid::Uuid::new_v4()).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Fixture {
+        async fn prepared_with_boot(
+            &self,
+            lifecycle: &Lifecycle,
+            work: &WorkLease,
+            seed: &SeededAction,
+            read_boot: PropertyBootObserver<'_>,
+        ) -> Result<PreparedPropertyResult<'static>, PropertyActionError> {
+            admit_prepared_property_action(
+                &self.host,
+                &self.owner,
+                &self.claim,
+                &self.runtime,
+                lifecycle,
+                work,
+                &self.address,
+                None,
+                seed.run("run"),
+                SeededAction::coordination(),
+                PreparedPropertyKind::Local {
+                    repository_id: "fixture-repo".into(),
+                    expires_at: seed.expires(),
+                },
+                read_boot,
+            )
+            .await
+        }
+
+        async fn execute_with_boot<F, Fut>(
+            &self,
+            execution: Box<AdmittedPreparedPropertyExecution<'_>>,
+            authorize: F,
+            read_boot: PropertyBootObserver<'_>,
+        ) -> Result<RoutineRunTerminalStatus, PropertyActionError>
+        where
+            F: Fn(Vec<PathBuf>) -> Fut,
+            Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
+        {
+            execution
+                .execute_with_boot::<GitCli, _, _>(
+                    &self.host,
+                    &self.owner,
+                    &self.claim,
+                    &self.runtime,
+                    &self.address,
+                    None,
+                    &self.nonces,
+                    None,
+                    authorize,
+                    read_boot,
+                )
+                .await
+        }
+
+        fn assert_witness(&self, witness: &PropertyOwnerBootWitness, intent: uuid::Uuid) {
+            let [installation, ownership, project, space] = self
+                .owner
+                .physical_project_keys(&self.host, &self.claim, &self.project, &self.project)
+                .unwrap();
+            let physical =
+                RoutinePhysicalBootBinding::new(installation, ownership, project, space).unwrap();
+            assert!(witness.matches_intent(intent));
+            assert!(witness.matches_current(
+                self.writer(),
+                self.host.identity().owner(),
+                &physical,
+                observe_local_boot_session(&self.host).unwrap(),
+            ));
+        }
+
+        // Read the exact marker bytes independently while the admission
+        // owns the namespace transaction and is waiting for SQLite.
+        async fn await_durable_property_marker(&self) -> (uuid::Uuid, PropertyOwnerBootWitness) {
+            let directory = self.host.config_dir().join(".rt");
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(directory.join("p"))
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    for entry in fs::read_dir(&directory).unwrap() {
+                        let entry = entry.unwrap();
+                        if !entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("routine-discovery-v1-")
+                        {
+                            continue;
+                        }
+                        if let Ok(bytes) = fs::read(entry.path()) {
+                            if let Ok(marker) = serde_json::from_slice::<Value>(&bytes) {
+                                if let (Ok(intent), Ok(witness)) = (
+                                    serde_json::from_value(marker["binding"]["intentId"].clone()),
+                                    serde_json::from_value(
+                                        marker["binding"]["propertyOwnerBootWitness"].clone(),
+                                    ),
+                                ) {
+                                    match probe.try_lock() {
+                                        Err(std::fs::TryLockError::WouldBlock) => {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                40,
+                                            ))
+                                            .await;
+                                            match probe.try_lock() {
+                                                Err(std::fs::TryLockError::WouldBlock) => {
+                                                    return (intent, witness);
+                                                }
+                                                Ok(()) => probe.unlock().unwrap(),
+                                                Err(e) => panic!("lock probe: {e:?}"),
+                                            }
+                                        }
+                                        Ok(()) => probe.unlock().unwrap(),
+                                        Err(e) => panic!("lock probe: {e:?}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("durable witnessed marker before SQLite admission")
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn property_owner_boot_native_local_marker_before_claim_and_exact_readback() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let mut writer = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let (result, (intent, witness)) = tokio::join!(
+            f.prepared(&lifecycle, &work, &seed, "run", "fixture-repo"),
+            async {
+                let (intent, witness) = f.await_durable_property_marker().await;
+                f.assert_witness(&witness, intent);
+                f.assert_fenced(&lifecycle);
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+                        .fetch_one(&mut *writer)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+                        .fetch_one(&mut *writer)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                writer.commit().await.unwrap();
+                (intent, witness)
+            }
+        );
+        let PreparedPropertyAdmissionResult::Admitted(execution) = result.unwrap() else {
+            panic!("actual admission")
+        };
+        assert_eq!(
+            execution
+                .record()
+                .admission
+                .as_ref()
+                .unwrap()
+                .property_owner_boot_witness
+                .as_deref(),
+            Some(&witness)
+        );
+        assert!(
+            execution
+                .record()
+                .admission
+                .as_ref()
+                .unwrap()
+                .boot_witness
+                .is_none()
+        );
+        assert!(execution.record().execution_scope.is_none());
+        let markers = f.markers();
+        assert_eq!(markers[0].intent_id(), intent);
+        assert_eq!(markers[0].property_owner_boot_witness(), Some(&witness));
+        let reopened = f
+            .runtime
+            .routines()
+            .reopen_current_verified(&IndexKey::Root(f.project.clone()), &f.project)
+            .await
+            .unwrap();
+        let row = read_run_by_id(&reopened, "run").await.unwrap().unwrap();
+        assert_eq!(
+            row.admission
+                .as_ref()
+                .unwrap()
+                .property_owner_boot_witness
+                .as_deref(),
+            Some(&witness)
+        );
+        assert!(
+            read_admitted_property_action(&reopened, "run", f.writer())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(RemotePropertyFixture::phase(&f).await, "admitted");
+        let result = f
+            .execute_prepared(execution, |paths| {
+                let f = &f;
+                let witness = &witness;
+                async move {
+                    assert_eq!(RemotePropertyFixture::phase(f).await, "action_permitted");
+                    assert_eq!(f.markers()[0].property_owner_boot_witness(), Some(witness));
+                    let row = read_run_by_id(&f.pool, "run").await.unwrap().unwrap();
+                    assert_eq!(
+                        row.admission
+                            .as_ref()
+                            .unwrap()
+                            .property_owner_boot_witness
+                            .as_deref(),
+                        Some(witness)
+                    );
+                    Ok(paths)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, RoutineRunTerminalStatus::Done);
+        assert!(!lifecycle.has_pending_work());
+        assert!(f.markers().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn property_owner_boot_native_remote_pending_witness_before_actual_cas() {
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let ready = remote.bare.join("intent-ready");
+        let proceed = remote.bare.join("intent-proceed");
+        // Actual receiving hook, bounded: hold the real CAS outside SQLite
+        // while observing the already committed intent and marker together.
+        remote.hook(&format!(
+            r#"
+            printf ready > '{ready}'
+            i=0
+            while [ ! -f '{proceed}' ]; do
+                i=$((i+1))
+                test "$i" -lt 1000
+                sleep 0.01
+            done
+        "#,
+            ready = ready.display(),
+            proceed = proceed.display()
+        ));
+        let (result, witness) =
+            tokio::join!(remote.admit(true, &lifecycle, &work, &seed, "run"), async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                    while !ready.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let markers = f.markers();
+                assert_eq!(markers.len(), 1);
+                let marker = &markers[0];
+                let witness = marker.property_owner_boot_witness().unwrap().clone();
+                f.assert_witness(&witness, marker.intent_id());
+                f.assert_fenced(&lifecycle);
+                assert_eq!(RemotePropertyFixture::phase(f).await, "intent");
+                let pending: AutomaticAdmission = serde_json::from_str(
+                    &sqlx::query_scalar::<_, String>(
+                        "SELECT intent_json FROM routine_automatic_admissions WHERE phase='intent'",
+                    )
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    pending
+                        .run()
+                        .unwrap()
+                        .admission
+                        .property_owner_boot_witness
+                        .as_deref(),
+                    Some(&witness)
+                );
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+                        .fetch_one(&f.pool)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                fs::write(&proceed, b"continue").unwrap();
+                witness
+            });
+        let PreparedRemotePropertyAdmissionResult::Admitted(execution) = result.unwrap() else {
+            panic!("actual remote admission")
+        };
+        assert_eq!(
+            execution
+                .record()
+                .admission
+                .as_ref()
+                .unwrap()
+                .property_owner_boot_witness
+                .as_deref(),
+            Some(&witness)
+        );
+        assert!(execution.record().execution_scope.is_none());
+        assert_eq!(f.markers()[0].property_owner_boot_witness(), Some(&witness));
+        assert_eq!(RemotePropertyFixture::phase(f).await, "admitted");
+        let result = f
+            .execute_prepared(execution, |paths| {
+                let f = &f;
+                let witness = &witness;
+                async move {
+                    assert_eq!(RemotePropertyFixture::phase(f).await, "action_permitted");
+                    assert_eq!(f.markers()[0].property_owner_boot_witness(), Some(witness));
+                    Ok(paths)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, RoutineRunTerminalStatus::Done);
+        assert!(f.markers().is_empty());
+        assert!(!lifecycle.has_pending_work());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn property_owner_boot_native_unavailable_or_changed_before_writer_never_claims() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        assert!(
+            f.prepared_with_boot(&lifecycle, &work, &seed, &|| Err(
+                BootSessionReadError::InvalidIdentity
+            ))
+            .await
+            .is_err()
+        );
+        assert!(f.markers().is_empty());
+        assert!(read_run_by_id(&f.pool, "run").await.unwrap().is_none());
+        drop(work);
+        assert!(!lifecycle.has_pending_work());
+
+        // An in-process reader cannot substitute a different kernel
+        // generation at the independently validating marker owner.
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let wrong = different_property_boot(&f.host);
+        assert!(
+            f.prepared_with_boot(&lifecycle, &work, &seed, &|| Ok(wrong))
+                .await
+                .is_err()
+        );
+        assert!(f.markers().is_empty());
+        assert!(read_run_by_id(&f.pool, "run").await.unwrap().is_none());
+        drop(work);
+        f.assert_fenced(&lifecycle);
+
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let mut writer = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let prior = observe_local_boot_session(&f.host).unwrap();
+        let different = different_property_boot(&f.host);
+        let read = || {
+            Ok(if changed.load(std::sync::atomic::Ordering::SeqCst) {
+                different
+            } else {
+                prior
+            })
+        };
+        let (result, (_, witness)) = tokio::join!(
+            f.prepared_with_boot(&lifecycle, &work, &seed, &read),
+            async {
+                let observed = f.await_durable_property_marker().await;
+                f.assert_witness(&observed.1, observed.0);
+                changed.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_runs")
+                        .fetch_one(&mut *writer)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                writer.commit().await.unwrap();
+                observed
+            }
+        );
+        assert!(result.is_err());
+        assert!(read_run_by_id(&f.pool, "run").await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(f.markers()[0].property_owner_boot_witness(), Some(&witness));
+        drop(work);
+        f.assert_fenced(&lifecycle);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn property_owner_boot_native_changed_or_missing_observation_before_and_after_permit() {
+        for unavailable in [false, true] {
+            let f = Fixture::new().await;
+            let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+            let lifecycle = f.lifecycle();
+            let work = f.work(&lifecycle);
+            let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+            let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+            let different = different_property_boot(&f.host);
+            let read = || {
+                if unavailable {
+                    Err(BootSessionReadError::InvalidIdentity)
+                } else {
+                    Ok(different)
+                }
+            };
+            assert!(
+                f.execute_with_boot(
+                    execution,
+                    |_| -> std::future::Ready<Result<Vec<PathBuf>, AppError>> {
+                        panic!("cannot authorize without original boot")
+                    },
+                    &read
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(RemotePropertyFixture::phase(&f).await, "admitted");
+            assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+            assert_eq!(f.markers().len(), 1);
+            drop(work);
+            f.assert_fenced(&lifecycle);
+        }
+
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = remote.admitted(&lifecycle, &work, &seed).await;
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        let lost = std::sync::atomic::AtomicBool::new(false);
+        let prior = observe_local_boot_session(&f.host).unwrap();
+        let read = || {
+            if lost.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(BootSessionReadError::InvalidIdentity)
+            } else {
+                Ok(prior)
+            }
+        };
+        assert!(
+            f.execute_with_boot(
+                execution,
+                |paths| {
+                    lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(Ok(paths))
+                },
+                &read
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(RemotePropertyFixture::phase(f).await, "action_permitted");
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        assert!(
+            read_run_by_id(&f.pool, "run")
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal_status
+                .is_none()
+        );
+        assert_eq!(f.markers().len(), 1);
+        drop(work);
+        f.assert_fenced(&lifecycle);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn property_owner_boot_native_missing_or_changed_durable_witness_refuses_action() {
+        for tamper in [
+            "json_remove(admission_json,'$.propertyOwnerBootWitness')",
+            "json_set(admission_json,'$.propertyOwnerBootWitness.boot.generation','00000000-0000-0000-0000-000000000001')",
+        ] {
+            let f = Fixture::new().await;
+            let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+            let lifecycle = f.lifecycle();
+            let work = f.work(&lifecycle);
+            let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+            let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+            sqlx::query(&format!(
+                "UPDATE routine_runs SET admission_json={tamper} WHERE routine_run_id='run'"
+            ))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+            assert!(
+                f.execute_prepared(
+                    execution,
+                    |_| -> std::future::Ready<Result<Vec<PathBuf>, AppError>> {
+                        panic!("changed durable row cannot authorize")
+                    }
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(RemotePropertyFixture::phase(&f).await, "admitted");
+            assert_eq!(f.markers().len(), 1);
+            assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+            drop(work);
+            f.assert_fenced(&lifecycle);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn property_owner_boot_native_remote_changed_pending_witness_keeps_own_fence() {
+        let remote = RemotePropertyFixture::new().await;
+        let f = &remote.first;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let ready = remote.bare.join("intent-ready");
+        let proceed = remote.bare.join("intent-proceed");
+        remote.hook(&format!(
+            r#"
+            printf ready > '{ready}'
+            i=0
+            while [ ! -f '{proceed}' ]; do
+                i=$((i+1))
+                test "$i" -lt 1000
+                sleep 0.01
+            done
+        "#,
+            ready = ready.display(),
+            proceed = proceed.display()
+        ));
+        let (result, ()) = tokio::join!(
+            remote.admit(true, &lifecycle, &work, &seed, "run"),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                    while !ready.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(RemotePropertyFixture::phase(f).await, "intent");
+                let markers = f.markers();
+                f.assert_witness(
+                    markers[0].property_owner_boot_witness().unwrap(),
+                    markers[0].intent_id(),
+                );
+                // Change only the durable previous-owner boot identity;
+                // the actual submitted receipt must not resolve this row.
+                sqlx::query("UPDATE routine_automatic_admissions SET intent_json=json_set(intent_json,'$.admission.propertyOwnerBootWitness.boot.generation','00000000-0000-0000-0000-000000000001') WHERE phase='intent'")
+                    .execute(&f.pool).await.unwrap();
+                fs::write(&proceed, b"continue").unwrap();
+            }
+        );
+        assert!(result.is_err());
+        assert_eq!(RemotePropertyFixture::phase(f).await, "intent");
+        assert_eq!(
+            RemotePropertyFixture::queue(f).await,
+            ("pending".into(), None)
+        );
+        assert!(read_run_by_id(&f.pool, "run").await.unwrap().is_none());
+        assert_eq!(remote.claims().await.lines().count(), 1);
+        assert_eq!(f.markers().len(), 1);
+        drop(work);
+        f.assert_fenced(&lifecycle);
     }
 }

@@ -689,6 +689,10 @@ pub struct RoutineRunAdmission {
     /// scope can release its agent. Absence is a legacy admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_scope_id: Option<Uuid>,
+    /// Initial local property owner identity; distinct from an ACP scope.
+    /// An absent legacy witness has no positive property owner-loss proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_owner_boot_witness: Option<Box<super::boot_witness::PropertyOwnerBootWitness>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

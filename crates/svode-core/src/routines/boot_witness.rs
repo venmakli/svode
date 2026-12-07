@@ -6,6 +6,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod property_owner;
+pub use property_owner::PropertyOwnerBootWitness;
+
 use super::model::{
     RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor, RoutineOwnerKind,
     RoutineRunAdmission, RoutineRunLaunch, RoutineRunRecord,
@@ -57,7 +60,13 @@ impl RoutineBootScope {
 
 // Keep the platform in the identity, not just in the reader. A different
 // UUID from another kernel implementation is not a reboot observation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "platform",
+    content = "generation",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 enum BootSession {
     MacOs(Uuid),
     Linux(Uuid),

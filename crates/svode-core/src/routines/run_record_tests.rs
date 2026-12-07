@@ -68,6 +68,7 @@ fn metadata() -> RoutineRunAdmission {
         },
         boot_witness: None,
         execution_scope_id: None,
+        property_owner_boot_witness: None,
     }
 }
 

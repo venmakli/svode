@@ -252,6 +252,7 @@ async fn record_run(
         runtime: scope.runtime,
         boot_witness: Some(witness),
         execution_scope_id: None,
+        property_owner_boot_witness: None,
     };
     let definition = RoutineDefinition {
         name: Some("Routine".into()),
@@ -783,6 +784,7 @@ async fn prepared_local_execution_commits_exact_scope_before_agent_exec_and_deni
         runtime: scope.runtime,
         boot_witness: None,
         execution_scope_id: None,
+        property_owner_boot_witness: None,
     };
     prepared.bind_initial_admission(&mut admission).unwrap();
     let scope_id = admission.execution_scope_id.unwrap();
@@ -1051,6 +1053,7 @@ impl ScopedReceiptFixture {
             runtime: scope.runtime,
             boot_witness: None,
             execution_scope_id: None,
+            property_owner_boot_witness: None,
         };
         prepared.bind_initial_admission(&mut admission).unwrap();
         let definition = RoutineDefinition {

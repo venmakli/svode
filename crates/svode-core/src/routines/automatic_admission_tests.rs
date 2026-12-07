@@ -89,6 +89,7 @@ fn schedule_request(
         runtime: owner,
         boot_witness: None,
         execution_scope_id: None,
+        property_owner_boot_witness: None,
     };
     AutomaticAdmission::new(
         repository,
@@ -147,6 +148,7 @@ fn event_request(
         runtime: owner,
         boot_witness: None,
         execution_scope_id: None,
+        property_owner_boot_witness: None,
     };
     AutomaticAdmission::new(
         repository,
@@ -2135,18 +2137,43 @@ async fn marked_automatic_local_stale_legacy_consumed_and_pending_intent() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn property_test_witness(request: &AutomaticAdmission, intent: Uuid) -> RoutineRunAdmission {
+    use crate::routines::boot_witness::PropertyOwnerBootWitness;
+    use crate::runtime::identity::CallerIdentity;
+    let mut admission = request.admission.clone();
+    let witness = PropertyOwnerBootWitness::new(
+        &admission,
+        request.routine_id(),
+        &request.routine_run_id,
+        intent,
+        CallerIdentity {
+            participant_id: admission.initiator.participant_id(),
+            device_id: Uuid::new_v4(),
+        },
+        physical_binding(),
+        LocalBootObservation::from_linux_read(admission.runtime.machine_id, Uuid::new_v4())
+            .unwrap(),
+    )
+    .unwrap();
+    admission.property_owner_boot_witness = Some(Box::new(witness));
+    admission
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn marked_local_property_captures_actual_event_before_separate_permission() {
     let root = tempfile::tempdir().unwrap();
     let db = pool(&root.path().join("property.db")).await;
     seed_event(&db).await;
     let template = event_request("repo", "property", runtime());
+    let admission = property_test_witness(&template, Uuid::new_v4());
     let fingerprint = super::super::parser::execution_fingerprint(&template.definition);
     let request = AutomaticAdmission::new(
         "repo",
         template.coordination.clone(),
         NewAdmittedRoutineRun {
             definition_fingerprint: &fingerprint,
+            admission: &admission,
             ..template.run().unwrap()
         },
     )
@@ -2617,12 +2644,15 @@ async fn marked_remote_property_core_captures_exact_snapshot_before_one_permissi
         .unwrap();
     seed_event(&db).await;
     let template = event_request(original.repository_id(), "property", runtime());
+    let intent = Uuid::new_v4();
+    let admission = property_test_witness(&template, intent);
     let fingerprint = super::super::parser::execution_fingerprint(&template.definition);
     let request = AutomaticAdmission::new(
         original.repository_id(),
         template.coordination.clone(),
         NewAdmittedRoutineRun {
             definition_fingerprint: &fingerprint,
+            admission: &admission,
             ..template.run().unwrap()
         },
     )
@@ -2646,7 +2676,6 @@ async fn marked_remote_property_core_captures_exact_snapshot_before_one_permissi
         .hold_verified_discovery_store(&key, root.path())
         .await
         .unwrap();
-    let intent = Uuid::new_v4();
     let MarkedRemotePrepareStoreResult::Submit(submission) = verified
         .prepare_marked_remote(intent, &request, &candidate, &original, async || Ok(()))
         .await
@@ -2738,4 +2767,235 @@ async fn marked_remote_property_core_captures_exact_snapshot_before_one_permissi
             .is_none()
     );
     assert_eq!(local_claim_count(&db).await, 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn property_owner_boot_core_exact_immutable_metadata_and_legacy_ordinary() {
+    use crate::routines::boot_witness::PropertyOwnerBootWitness;
+    use crate::routines::{model::RoutineActionType, operational::validate_admission};
+    use crate::runtime::identity::CallerIdentity;
+
+    let root = tempfile::tempdir().unwrap();
+    let db = pool(&root.path().join("legacy.db")).await;
+    seed_event(&db).await;
+    let legacy_template = event_request("repo", "legacy", runtime());
+    let legacy_fingerprint =
+        super::super::parser::execution_fingerprint(&legacy_template.definition);
+    sqlx::query("UPDATE routine_event_queue SET definition_fingerprint=?")
+        .bind(&legacy_fingerprint)
+        .execute(&db)
+        .await
+        .unwrap();
+    let legacy = AutomaticAdmission::new(
+        "repo",
+        legacy_template.coordination.clone(),
+        NewAdmittedRoutineRun {
+            definition_fingerprint: &legacy_fingerprint,
+            ..legacy_template.run().unwrap()
+        },
+    )
+    .unwrap();
+    let original_json = serde_json::to_value(&legacy.admission).unwrap();
+    assert!(original_json.get("propertyOwnerBootWitness").is_none());
+    assert_eq!(
+        serde_json::from_value::<RoutineRunAdmission>(original_json.clone()).unwrap(),
+        legacy.admission
+    );
+    assert!(matches!(
+        admit_local_automatic(&db, &legacy, date(NEXT).unwrap())
+            .await
+            .unwrap(),
+        AutomaticAdmitResult::Admitted(_)
+    ));
+    assert!(
+        read_admitted_property_action(&db, "legacy", legacy.admission.runtime)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let db = pool(&root.path().join("bound.db")).await;
+    seed_event(&db).await;
+    let template = event_request("repo", "property", runtime());
+    let fingerprint = super::super::parser::execution_fingerprint(&template.definition);
+    sqlx::query("UPDATE routine_event_queue SET definition_fingerprint=?")
+        .bind(&fingerprint)
+        .execute(&db)
+        .await
+        .unwrap();
+    let unbound = AutomaticAdmission::new(
+        "repo",
+        template.coordination.clone(),
+        NewAdmittedRoutineRun {
+            definition_fingerprint: &fingerprint,
+            ..template.run().unwrap()
+        },
+    )
+    .unwrap();
+    assert!(
+        admit_marked_local_automatic(&db, &unbound, date(NEXT).unwrap(), || Ok(()))
+            .await
+            .is_err()
+    );
+    assert_eq!(run_count(&db).await, 0);
+    let intent = Uuid::new_v4();
+    let account = CallerIdentity {
+        participant_id: template.admission.initiator.participant_id(),
+        device_id: Uuid::new_v4(),
+    };
+    let boot = LocalBootObservation::from_linux_read(
+        template.admission.runtime.machine_id,
+        Uuid::new_v4(),
+    )
+    .unwrap();
+    let witness = PropertyOwnerBootWitness::new(
+        &template.admission,
+        template.routine_id(),
+        &template.routine_run_id,
+        intent,
+        account,
+        physical_binding(),
+        boot,
+    )
+    .unwrap();
+    assert!(witness.matches_current(
+        template.admission.runtime,
+        account,
+        &physical_binding(),
+        boot
+    ));
+    assert!(!witness.matches_current(
+        template.admission.runtime,
+        CallerIdentity {
+            device_id: Uuid::new_v4(),
+            ..account
+        },
+        &physical_binding(),
+        boot
+    ));
+    assert!(
+        !witness.matches_current(
+            template.admission.runtime,
+            account,
+            &physical_binding(),
+            LocalBootObservation::from_linux_read(
+                template.admission.runtime.machine_id,
+                Uuid::new_v4()
+            )
+            .unwrap()
+        )
+    );
+    assert!(!witness.matches_marker(
+        Uuid::new_v4(),
+        &template.admission.project_id,
+        &template.admission.owner,
+        template.admission.runtime,
+        template.routine_id(),
+        &template.routine_run_id,
+        RoutineActionType::UpdateProperties,
+        account,
+        &physical_binding()
+    ));
+    assert!(!witness.matches_marker(
+        intent,
+        &template.admission.project_id,
+        &template.admission.owner,
+        template.admission.runtime,
+        template.routine_id(),
+        &template.routine_run_id,
+        RoutineActionType::RunAgent,
+        account,
+        &physical_binding()
+    ));
+    let mut admission = template.admission.clone();
+    admission.property_owner_boot_witness = Some(Box::new(witness.clone()));
+    let original = serde_json::to_value(&admission).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RoutineRunAdmission>(original.clone()).unwrap(),
+        admission
+    );
+    let bound = AutomaticAdmission::new(
+        "repo",
+        template.coordination.clone(),
+        NewAdmittedRoutineRun {
+            definition_fingerprint: &fingerprint,
+            admission: &admission,
+            ..template.run().unwrap()
+        },
+    )
+    .unwrap();
+    let mut unknown = original.clone();
+    unknown["propertyOwnerBootWitness"]["boot"]["platform"] = serde_json::json!("unknown");
+    assert!(serde_json::from_value::<RoutineRunAdmission>(unknown).is_err());
+    let mut nil = original.clone();
+    nil["propertyOwnerBootWitness"]["boot"]["generation"] = serde_json::json!(Uuid::nil());
+    let nil: RoutineRunAdmission = serde_json::from_value(nil).unwrap();
+    assert!(
+        validate_admission(&NewAdmittedRoutineRun {
+            admission: &nil,
+            ..bound.run().unwrap()
+        })
+        .is_err()
+    );
+    let mut wrong_action = original.clone();
+    wrong_action["propertyOwnerBootWitness"]["action"] = serde_json::json!("run_agent");
+    let wrong_action: RoutineRunAdmission = serde_json::from_value(wrong_action).unwrap();
+    assert!(
+        validate_admission(&NewAdmittedRoutineRun {
+            admission: &wrong_action,
+            ..bound.run().unwrap()
+        })
+        .is_err()
+    );
+    assert!(
+        validate_admission(&NewAdmittedRoutineRun {
+            routine_run_id: "other",
+            ..bound.run().unwrap()
+        })
+        .is_err()
+    );
+    assert!(
+        PropertyOwnerBootWitness::new(
+            &admission,
+            template.routine_id(),
+            &template.routine_run_id,
+            intent,
+            account,
+            physical_binding(),
+            boot
+        )
+        .is_none()
+    );
+    let (AutomaticAdmitResult::Admitted(record), false, Some(action)) =
+        admit_marked_local_automatic(&db, &bound, date(NEXT).unwrap(), || Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("bound property admission")
+    };
+    assert_eq!(
+        record
+            .admission
+            .as_ref()
+            .unwrap()
+            .property_owner_boot_witness
+            .as_deref(),
+        Some(&witness)
+    );
+    assert_eq!(action.record(), record.as_ref());
+    assert!(record.execution_scope.is_none());
+    assert!(
+        read_admitted_property_action(&db, "property", bound.admission.runtime)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !permit_automatic_action(&db, "property", bound.admission.runtime)
+            .await
+            .unwrap()
+    );
+    assert_eq!(local_claim_count(&db).await, 1);
 }

@@ -565,6 +565,13 @@ pub fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), Routine
     let valid_boot_witness = metadata.boot_witness.as_ref().is_none_or(|witness| {
         witness.matches(metadata, run.routine_id, run.routine_run_id, run.launch_id)
     });
+    let valid_property_owner_boot =
+        metadata
+            .property_owner_boot_witness
+            .as_ref()
+            .is_none_or(|witness| {
+                witness.matches_admission(metadata, run.routine_id, run.routine_run_id)
+            });
     let valid_execution_scope = metadata.execution_scope_id.is_none_or(|id| {
         !id.is_nil() && matches!(metadata.executor, RoutineExecutionAgent::Agent { .. })
     });
@@ -573,6 +580,7 @@ pub fn validate_admission(run: &NewAdmittedRoutineRun<'_>) -> Result<(), Routine
         && valid_trigger
         && valid_action
         && valid_boot_witness
+        && valid_property_owner_boot
         && valid_execution_scope)
         || run.routine_id.is_empty()
         || run.routine_run_id.is_empty()
@@ -916,6 +924,7 @@ pub struct DiscoveryRunIdentity<'a> {
     pub action: RoutineActionType,
     pub execution_scope_id: Option<Uuid>,
     pub physical: &'a RoutinePhysicalBootBinding,
+    pub property_owner_boot_witness: Option<&'a super::boot_witness::PropertyOwnerBootWitness>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -945,6 +954,8 @@ fn matches_discovery_identity(
             && &admission.owner == expected.owner
             && admission.runtime == expected.runtime
             && admission.execution_scope_id == expected.execution_scope_id
+            && admission.property_owner_boot_witness.as_deref()
+                == expected.property_owner_boot_witness
     })
 }
 

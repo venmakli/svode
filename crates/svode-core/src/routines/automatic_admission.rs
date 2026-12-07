@@ -597,6 +597,17 @@ fn validate_marked_automatic_request(
         RoutineExecutionAgent::Runtime => {
             request.admission.boot_witness.is_none()
                 && request.admission.execution_scope_id.is_none()
+                && request
+                    .admission
+                    .property_owner_boot_witness
+                    .as_ref()
+                    .is_some_and(|witness| {
+                        witness.matches_admission(
+                            &request.admission,
+                            &request.routine_id,
+                            &request.routine_run_id,
+                        )
+                    })
                 && request.admission.owner.kind == RoutineOwnerKind::Collection
                 && matches!(request.coordination, AutomaticCoordination::Event { .. })
                 && matches!(
@@ -1279,6 +1290,17 @@ async fn permit_automatic_action_inner(
     {
         return Ok(false);
     }
+    // A witnessed property owner cannot use the ordinary saved-row
+    // action gate. Only its original marked handoff supplies expected
+    // immutable identity to this actual writer transaction.
+    if expected.is_none()
+        && record
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.property_owner_boot_witness.is_some())
+    {
+        return Ok(false);
+    }
     if row.event_queue_key.is_some()
         && admitted_event_state(&mut transaction, &row, &record.routine_run_id)
             .await?
@@ -1727,7 +1749,15 @@ pub async fn read_admitted_property_action(
     let mut transaction = pool.begin().await?;
     let action = read_property_action_on(&mut transaction, run_id, owner, "admitted").await?;
     transaction.commit().await?;
-    Ok(action)
+    // A newly witnessed marked action can only come from its original
+    // immutable in-process handoff, never from this ordinary row reader.
+    Ok(action.filter(|action| {
+        action
+            .record
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.property_owner_boot_witness.is_none())
+    }))
 }
 
 pub async fn permit_admitted_property_action(

@@ -554,6 +554,11 @@ impl Lifecycle {
             || expected_project.machine_id != intent.admission.runtime.machine_id
             || expected_project.project_id != intent.admission.project_id
             || intent.intent_id.is_nil()
+            || !intent
+                .admission
+                .property_owner_boot_witness
+                .as_ref()
+                .is_some_and(|witness| witness.matches_intent(intent.intent_id))
             || !matches!(expected_work, Work::Operation { operation, address: RequestAddress::Space { project, space_id } }
                 if operation == crate::routine_execution::property_action::PROPERTY_ACTION_WORK_OPERATION
                     && project == expected_project

@@ -144,6 +144,7 @@ impl Fixture {
             },
             boot_witness: None,
             execution_scope_id: scoped.then(Uuid::new_v4),
+            property_owner_boot_witness: None,
         };
         if !scoped {
             admission.executor = RoutineExecutionAgent::Runtime;
