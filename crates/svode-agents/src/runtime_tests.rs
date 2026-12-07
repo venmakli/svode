@@ -1238,6 +1238,306 @@ async fn a_new_session_holds_the_acp_writer_until_its_connection_closes() {
     assert_eq!(writers.writer(&key), None);
 }
 
+async fn confirm_session_writer(
+    runtime: &AgentRuntime,
+    id: ConnectionId,
+    key: &SessionKey,
+    agent: &mut ScriptedAgent,
+) -> SessionWriterWitness {
+    let mut subscription = runtime.watch(key).unwrap();
+    runtime.prompt(key, &[PromptPart::text("work")]).unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    let witness = runtime.observe_session_writer(id, key).unwrap();
+    assert!(runtime.is_current_session_writer(&witness, id, key));
+    agent
+        .reply(&prompt, json!({ "stopReason": "end_turn" }))
+        .await;
+    follow(&mut subscription, idle).await;
+    assert!(runtime.is_current_session_writer(&witness, id, key));
+    witness
+}
+
+#[tokio::test]
+async fn session_writer_witness_distinguishes_catalogue_drafts_and_two_sessions_on_one_connection()
+{
+    let runtime = AgentRuntime::default();
+    let launch = AcpLaunch {
+        lists_catalog: true,
+        draft_session: DraftSession::Traceless,
+        ..launch()
+    };
+    let (id, mut agent) = attached_with(&runtime, &launch);
+    let first = SessionKey::from_acp("scripted", "s1", false);
+    assert!(runtime.observe_session_writer(id, &first).is_none());
+    let (list, ()) = tokio::join!(runtime.list_sessions(id), async {
+        agent
+            .initialize(json!({ "loadSession": true, "sessionCapabilities": { "list": {} } }))
+            .await;
+        let list = agent.expect("session/list").await;
+        agent
+            .reply(
+                &list,
+                json!({ "sessions": [listed_entry("s1", "/project")] }),
+            )
+            .await;
+    });
+    assert_eq!(list.unwrap().sessions[0].key, first);
+    assert!(runtime.observe_session_writer(id, &first).is_none());
+
+    let (draft, ()) = tokio::join!(
+        runtime.new_draft_session(id, Path::new("/project")),
+        async {
+            let new = agent.expect("session/new").await;
+            agent.reply(&new, json!({ "sessionId": "s1" })).await;
+        }
+    );
+    assert_eq!(draft.unwrap(), first);
+    assert_eq!(runtime.writers().writer(&first), Some(Writer::Acp));
+    assert!(runtime.observe_session_writer(id, &first).is_none());
+    let first_witness = confirm_session_writer(&runtime, id, &first, &mut agent).await;
+
+    let (second, ()) = tokio::join!(runtime.new_session(id, Path::new("/project"), &[]), async {
+        let new = agent.expect("session/new").await;
+        agent.reply(&new, json!({ "sessionId": "s2" })).await;
+    });
+    let second = second.unwrap();
+    assert!(runtime.observe_session_writer(id, &second).is_none());
+    let second_witness = confirm_session_writer(&runtime, id, &second, &mut agent).await;
+    assert!(runtime.is_current_session_writer(&first_witness, id, &first));
+    assert!(runtime.is_current_session_writer(&second_witness, id, &second));
+    assert!(!runtime.is_current_session_writer(&first_witness, id, &second));
+    assert!(!runtime.is_current_session_writer(&second_witness, id, &first));
+
+    // A failure of a catalogue read is not release of either writer; the
+    // binding observation does not turn degraded into ready authority.
+    let (result, ()) = tokio::join!(runtime.list_sessions(id), async {
+        let list = agent.expect("session/list").await;
+        agent
+            .send(json!({
+                "jsonrpc": "2.0", "id": list["id"],
+                "error": { "code": -32603, "message": "Internal error" }
+            }))
+            .await;
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        runtime.connection_status(id).unwrap().state,
+        ConnectionState::Degraded
+    );
+    assert!(runtime.is_current_session_writer(&first_witness, id, &first));
+    assert!(runtime.is_current_session_writer(&second_witness, id, &second));
+
+    let (other_id, _other_agent) = attached(&runtime);
+    assert!(runtime.observe_session_writer(other_id, &first).is_none());
+    assert!(!runtime.is_current_session_writer(&first_witness, other_id, &first));
+    runtime.close_connection(id).await.unwrap();
+    assert!(runtime.observe_session_writer(id, &first).is_none());
+    assert!(!runtime.is_current_session_writer(&first_witness, id, &first));
+    assert!(!runtime.is_current_session_writer(&second_witness, id, &second));
+}
+
+#[tokio::test]
+async fn session_writer_witness_rejects_read_history_and_retired_generations_after_reopen() {
+    let runtime = AgentRuntime::default();
+    let key = SessionKey::from_acp("scripted", "s1", false);
+    let (id, mut agent) = attached_with(&runtime, &reading(None));
+    let (read, ()) = tokio::join!(
+        runtime.read_session(
+            id,
+            &key,
+            Path::new("/project"),
+            ExternalLiveness::Free,
+            false
+        ),
+        async {
+            agent
+                .initialize(json!({ "loadSession": true, "sessionCapabilities": { "close": {} } }))
+                .await;
+            let load = agent.expect("session/load").await;
+            assert!(runtime.observe_session_writer(id, &key).is_none());
+            agent.update("s1", user_chunk("History")).await;
+            agent.reply(&load, json!({})).await;
+            let close = agent.expect("session/close").await;
+            agent.reply(&close, json!({})).await;
+        }
+    );
+    read.unwrap();
+    assert!(runtime.observe_session_writer(id, &key).is_none());
+
+    let (opened, ()) = tokio::join!(
+        runtime.open_session(
+            id,
+            &key,
+            Path::new("/project"),
+            ExternalLiveness::Free,
+            UnknownLiveness::NotConfirmed,
+            &[]
+        ),
+        async {
+            let load = agent.expect("session/load").await;
+            // The writer slot is already taken, but the canonical opened
+            // object has not replaced the read projection yet.
+            assert_eq!(runtime.writers().writer(&key), Some(Writer::Acp));
+            assert!(runtime.observe_session_writer(id, &key).is_none());
+            agent.reply(&load, json!({})).await;
+        }
+    );
+    opened.unwrap();
+    let first = runtime.observe_session_writer(id, &key).unwrap();
+    let first_copy = first.clone();
+    assert!(runtime.is_current_session_writer(&first_copy, id, &key));
+
+    let (released, ()) = tokio::join!(runtime.release_session(&key), async {
+        let close = agent.expect("session/close").await;
+        agent.reply(&close, json!({})).await;
+    });
+    released.unwrap();
+    assert!(!runtime.is_current_session_writer(&first, id, &key));
+    assert!(runtime.observe_session_writer(id, &key).is_none());
+    {
+        let _pty = runtime
+            .writers()
+            .claim(
+                &key,
+                Writer::Pty,
+                ExternalLiveness::Free,
+                UnknownLiveness::NotConfirmed,
+            )
+            .unwrap();
+        assert!(runtime.observe_session_writer(id, &key).is_none());
+        assert!(!runtime.is_current_session_writer(&first_copy, id, &key));
+    }
+
+    let (reopened, ()) = tokio::join!(
+        runtime.open_session(
+            id,
+            &key,
+            Path::new("/project"),
+            ExternalLiveness::Free,
+            UnknownLiveness::NotConfirmed,
+            &[]
+        ),
+        async {
+            let load = agent.expect("session/load").await;
+            agent.reply(&load, json!({})).await;
+        }
+    );
+    reopened.unwrap();
+    let same_connection = runtime.observe_session_writer(id, &key).unwrap();
+    assert!(runtime.is_current_session_writer(&same_connection, id, &key));
+    assert!(!runtime.is_current_session_writer(&first_copy, id, &key));
+
+    runtime.close_connection(id).await.unwrap();
+    let (next_id, mut next) = attached_with(&runtime, &reading(None));
+    let (reopened, ()) = tokio::join!(
+        runtime.open_session(
+            next_id,
+            &key,
+            Path::new("/project"),
+            ExternalLiveness::Free,
+            UnknownLiveness::NotConfirmed,
+            &[]
+        ),
+        async {
+            next.initialize(json!({ "loadSession": true })).await;
+            let load = next.expect("session/load").await;
+            next.reply(&load, json!({})).await;
+        }
+    );
+    reopened.unwrap();
+    let new_connection = runtime.observe_session_writer(next_id, &key).unwrap();
+    assert!(runtime.is_current_session_writer(&new_connection, next_id, &key));
+    assert!(!runtime.is_current_session_writer(&same_connection, id, &key));
+    assert!(!runtime.is_current_session_writer(&same_connection, next_id, &key));
+    assert!(runtime.observe_session_writer(id, &key).is_none());
+}
+
+#[tokio::test]
+async fn session_writer_witness_is_weak_runtime_bound_and_rebinding_does_not_revive_it() {
+    let original = AgentRuntime::default();
+    let (id, key, mut agent) = session(&original).await;
+    let witness = confirm_session_writer(&original, id, &key, &mut agent).await;
+    let live_session = original.session(&key).unwrap();
+    let connection = original.connection(id).unwrap();
+    let counts = (
+        Arc::strong_count(&original.inner),
+        Arc::strong_count(&live_session),
+        Arc::strong_count(&connection),
+        connection.holds.load(Ordering::SeqCst),
+    );
+    let later_observation = original.observe_session_writer(id, &key).unwrap();
+    let copy = witness.clone();
+    assert_eq!(
+        counts,
+        (
+            Arc::strong_count(&original.inner),
+            Arc::strong_count(&live_session),
+            Arc::strong_count(&connection),
+            connection.holds.load(Ordering::SeqCst),
+        )
+    );
+    // Rebinding the same claim generation back to this canonical key does
+    // not restore its prior binding, even while both runtime objects stay.
+    {
+        let mut writer = live_session.writer.lock().unwrap();
+        let claim = writer.as_mut().unwrap();
+        claim
+            .bind(&SessionKey::from_acp("scripted", "other", false))
+            .unwrap();
+        assert!(!original.inner.writers.is_current_witness(
+            &copy.claim,
+            &WriterTarget::Session(key.clone()),
+            Writer::Acp
+        ));
+        claim.bind(&key).unwrap();
+    }
+    assert!(!original.is_current_session_writer(&witness, id, &key));
+    assert!(!original.is_current_session_writer(&later_observation, id, &key));
+    let current = original.observe_session_writer(id, &key).unwrap();
+    assert!(original.is_current_session_writer(&current, id, &key));
+
+    let replacement = AgentRuntime::default();
+    let (new_id, new_key, mut new_agent) = session(&replacement).await;
+    assert_eq!((new_id, &new_key), (id, &key));
+    let replacement_witness =
+        confirm_session_writer(&replacement, new_id, &new_key, &mut new_agent).await;
+    assert!(!replacement.is_current_session_writer(&current, new_id, &new_key));
+    assert!(!original.is_current_session_writer(&replacement_witness, id, &key));
+
+    original.close_connection(id).await.unwrap();
+    drop(live_session);
+    drop(connection);
+    drop(agent);
+    drop(original);
+    assert!(current.runtime.upgrade().is_none());
+    assert!(!replacement.is_current_session_writer(&current, new_id, &new_key));
+    assert!(replacement.is_current_session_writer(&replacement_witness, new_id, &new_key));
+}
+
+#[tokio::test]
+async fn session_writer_witness_refuses_a_claim_from_another_registry() {
+    let runtime = AgentRuntime::default();
+    let foreign = WriterRegistry::default();
+    let claim = foreign.claim_launch("foreign", Writer::Acp).unwrap();
+    let values = LaunchValues::default();
+    let (id, mut agent) = attached(&runtime);
+    let (launched, ()) = tokio::join!(
+        runtime.new_launch_session(id, Path::new("/project"), &values, claim),
+        agent.open_session()
+    );
+    let key = launched.unwrap();
+    let mut subscription = runtime.watch(&key).unwrap();
+    runtime.prompt(&key, &[PromptPart::text("work")]).unwrap();
+    let prompt = agent.expect("session/prompt").await;
+    agent
+        .reply(&prompt, json!({ "stopReason": "end_turn" }))
+        .await;
+    follow(&mut subscription, idle).await;
+    assert_eq!(foreign.writer(&key), Some(Writer::Acp));
+    assert_eq!(runtime.writers().writer(&key), None);
+    assert!(runtime.observe_session_writer(id, &key).is_none());
+}
+
 #[tokio::test]
 async fn acp_does_not_take_a_session_a_managed_pty_writes() {
     let runtime = AgentRuntime::default();

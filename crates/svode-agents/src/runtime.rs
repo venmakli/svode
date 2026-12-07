@@ -44,7 +44,8 @@ use crate::registry::AdapterRuntimeRegistry;
 use crate::status::{InteractionKind, StopReason};
 use crate::turns::{TurnBoundary, TurnEnded, TurnHold, TurnMark, TurnObserver};
 use crate::writer::{
-    ExternalLiveness, UnknownLiveness, Writer, WriterClaim, WriterRefusal, WriterRegistry,
+    ExternalLiveness, UnknownLiveness, Writer, WriterClaim, WriterClaimWitness, WriterRefusal,
+    WriterRegistry, WriterTarget,
 };
 
 /// Kept stderr of a starting agent, shown only when it fails to initialize.
@@ -361,6 +362,20 @@ pub struct SessionSubscription {
 #[derive(Clone, Default)]
 pub struct AgentRuntime {
     inner: Arc<Inner>,
+}
+
+/// An in-process observation of a confirmed canonical ACP session, its
+/// exact connection instance and its current writer claim. Cloning it does
+/// not keep the runtime, session, connection or writer alive. It is neither
+/// caller authority nor evidence that the native process is still alive.
+#[derive(Clone)]
+pub struct SessionWriterWitness {
+    runtime: Weak<Inner>,
+    key: SessionKey,
+    connection_id: ConnectionId,
+    session: Weak<Session>,
+    connection: Weak<Connection>,
+    claim: WriterClaimWitness,
 }
 
 /// Weak proof of one exact live projection and its observed file reference.
@@ -783,6 +798,106 @@ impl AgentRuntime {
     /// here, so ACP and PTY never write to one session at once.
     pub fn writers(&self) -> WriterRegistry {
         self.inner.writers.clone()
+    }
+
+    /// Observes only an actual confirmed session of this connection that
+    /// the runtime drives with its own ACP claim. Catalogue entries,
+    /// read-only history and drafts before their first accepted prompt
+    /// do not establish this binding.
+    pub fn observe_session_writer(
+        &self,
+        id: ConnectionId,
+        key: &SessionKey,
+    ) -> Option<SessionWriterWitness> {
+        self.with_session_writer(id, key, |session, connection, claim| {
+            let claim = claim.witness();
+            if !self.inner.writers.is_current_witness(
+                &claim,
+                &WriterTarget::Session(key.clone()),
+                Writer::Acp,
+            ) {
+                return None;
+            }
+            Some(SessionWriterWitness {
+                runtime: Arc::downgrade(&self.inner),
+                key: key.clone(),
+                connection_id: id,
+                session: Arc::downgrade(session),
+                connection: Arc::downgrade(connection),
+                claim,
+            })
+        })
+    }
+
+    /// Rechecks the exact binding in this runtime, including the actual
+    /// objects and writer generation. This is a point-in-time observation,
+    /// not an admission fence or authorization for a later operation.
+    pub fn is_current_session_writer(
+        &self,
+        witness: &SessionWriterWitness,
+        id: ConnectionId,
+        key: &SessionKey,
+    ) -> bool {
+        if !witness.runtime.ptr_eq(&Arc::downgrade(&self.inner))
+            || witness.connection_id != id
+            || witness.key != *key
+        {
+            return false;
+        }
+        self.with_session_writer(id, key, |session, connection, claim| {
+            Some(
+                witness.session.ptr_eq(&Arc::downgrade(session))
+                    && witness.connection.ptr_eq(&Arc::downgrade(connection))
+                    && witness.claim.same_claim_generation(&claim.witness())
+                    && self.inner.writers.is_current_witness(
+                        &witness.claim,
+                        &WriterTarget::Session(key.clone()),
+                        Writer::Acp,
+                    ),
+            )
+        })
+        .unwrap_or(false)
+    }
+
+    /// Inspect the existing owners under their locks, without an await or
+    /// the projection lock. The connection map precedes connection state
+    /// and routes; the session writer precedes its registry (as on drop).
+    fn with_session_writer<T>(
+        &self,
+        id: ConnectionId,
+        key: &SessionKey,
+        inspect: impl FnOnce(&Arc<Session>, &Arc<Connection>, &WriterClaim) -> Option<T>,
+    ) -> Option<T> {
+        let connections = self.inner.connections.lock().ok()?;
+        let connection = connections.get(&id)?;
+        let sessions = self.inner.sessions.lock().ok()?;
+        let session = sessions.get(key)?;
+        if !Arc::ptr_eq(&session.connection, connection)
+            || session.key() != *key
+            || !session.listed.load(Ordering::Acquire)
+            || session.unprompted.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let state = connection.state.lock().ok()?;
+        // A degraded call does not end the existing claim. Neither state
+        // here certifies native process liveness or settlement.
+        if !matches!(*state, ConnectionState::Ready | ConnectionState::Degraded) {
+            return None;
+        }
+        let routes = connection.sessions.lock().ok()?;
+        if !routes
+            .get(&session.acp_id)
+            .is_some_and(|routed| Arc::ptr_eq(routed, session))
+        {
+            return None;
+        }
+        let writer = session.writer.lock().ok()?;
+        let claim = writer.as_ref()?;
+        if claim.writer() != Writer::Acp || claim.target() != &WriterTarget::Session(key.clone()) {
+            return None;
+        }
+        inspect(session, connection, claim)
     }
 
     /// What the agent declared in its last `initialize` in this process,
