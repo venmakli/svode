@@ -5,6 +5,9 @@ pub(crate) mod operations;
 pub use operations::{
     Operation, TerminalOperations, TerminalPlacement, open_terminal_subscription,
 };
+mod managed_command;
+use managed_command::GeneratedResume;
+pub use managed_command::{ManagedTerminalCommandFacts, ManagedTerminalCommandWitness};
 mod process_tree;
 mod pty_ready;
 #[cfg(windows)]
@@ -310,6 +313,7 @@ struct TerminalProcess {
     input: TerminalInput,
     _project_claim: Option<TurnHold>,
     _work: Option<WorkLease>,
+    generated_resume: Option<GeneratedResume>,
 }
 
 /// The result of one write to a terminal, given to whoever queued it.
@@ -460,6 +464,8 @@ pub struct AgentTerminalSpawn {
     pub title: Option<String>,
     pub source: AgentId,
     pub source_session_id: String,
+    /// The native target selected by re-entry; a catalogue source ID can differ.
+    pub(crate) resume_session_id: String,
     pub command: AgentSessionResumeCommand,
     pub cwd: String,
     pub mcp_project_path: Option<String>,
@@ -554,6 +560,7 @@ impl TerminalManager {
                 attempt_id: None,
             }),
             work,
+            None,
         )?;
         self.panel_list(&project)?
             .into_iter()
@@ -699,6 +706,7 @@ impl TerminalManager {
                 attempt_id: Some(attempt_id),
             }),
             work,
+            None,
         )?;
         self.pending_sessions(&project)?
             .into_iter()
@@ -740,6 +748,7 @@ impl TerminalManager {
             project_claim,
             None,
             None,
+            None,
         )
     }
 
@@ -778,6 +787,7 @@ impl TerminalManager {
         project_claim: Option<TurnHold>,
         panel: Option<PanelOwner>,
         work: Option<WorkLease>,
+        generated_resume: Option<GeneratedResume>,
     ) -> Result<TerminalSession, AppError> {
         let cwd_path = canonical_cwd(&cwd)?;
         let cwd_display = system_path::user_facing_path(&cwd_path);
@@ -867,6 +877,7 @@ impl TerminalManager {
             input,
             _project_claim: project_claim.clone(),
             _work: work,
+            generated_resume,
         };
 
         self.sessions
@@ -956,6 +967,14 @@ impl TerminalManager {
             .unwrap_or_else(|| project.root.clone());
         let (_, space_id) =
             resolve_terminal_space(&project.root, &system_path::user_facing_path(&scope))?;
+        let generated_resume = GeneratedResume::prepare(
+            &self.writers,
+            &project,
+            &cwd,
+            space_id.as_deref(),
+            spawn,
+            &writer_claim,
+        );
         let session = self.spawn_with_mcp_context(
             host,
             spawn.cwd.clone(),
@@ -972,26 +991,9 @@ impl TerminalManager {
                 attempt_id: None,
             }),
             work,
+            generated_resume,
         )?;
         Ok(session)
-    }
-
-    pub(crate) fn start_agent_command(
-        &self,
-        session: TerminalSession,
-        spawn: AgentTerminalSpawn,
-    ) -> Result<(), AppError> {
-        let surface = agent_surface_from_spawn(
-            session.pty_id.clone(),
-            session.cwd,
-            spawn.clone(),
-            now_rfc3339(),
-        );
-        self.register_agent_surface(surface)?;
-        self.write(
-            &session.pty_id,
-            &agent_initial_shell_input(&spawn.command.program, &spawn.command.args),
-        )
     }
 
     pub(crate) fn register_addressed_session(
@@ -1137,10 +1139,18 @@ impl TerminalManager {
         fence: Option<Arc<AtomicBool>>,
         done: impl FnOnce(Result<(), AppError>) + Send + 'static,
     ) -> Result<(), AppError> {
-        let sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
         let process = sessions
-            .get(pty_id)
+            .get_mut(pty_id)
             .ok_or_else(|| session_not_found(pty_id))?;
+        if !data.is_empty()
+            && process
+                .generated_resume
+                .as_ref()
+                .is_some_and(GeneratedResume::is_pending)
+        {
+            process.generated_resume = None;
+        }
         process.input.send(pty_id, data, fence, Box::new(done))
     }
 
@@ -1344,11 +1354,12 @@ impl TerminalManager {
     /// listed. It waits for the state lock only a bounded moment, so a PTY
     /// write that does not progress under that lock cannot hold the exit.
     pub fn force_stop_all(&self) {
-        let Some(sessions) = lock_within(&self.sessions, FORCED_STOP_LOCK_WAIT) else {
+        let Some(mut sessions) = lock_within(&self.sessions, FORCED_STOP_LOCK_WAIT) else {
             tracing::warn!("terminals were not signalled at exit: their state stayed locked");
             return;
         };
-        for process in sessions.values() {
+        for process in sessions.values_mut() {
+            process.generated_resume = None;
             if let Err(error) = process.child.clone_killer().kill() {
                 tracing::warn!(
                     "Failed to signal terminal {}: {error}",
@@ -1497,11 +1508,11 @@ impl TerminalManager {
         for current in current {
             // Held until the claim is taken: the reader of an exiting PTY
             // removes it here before it releases the writer.
-            let sessions = self
+            let mut sessions = self
                 .sessions
                 .lock()
                 .map_err(|_| AppError::General("Terminal state lock poisoned".to_string()))?;
-            let Some(process) = sessions.get(&current.pty_id) else {
+            let Some(process) = sessions.get_mut(&current.pty_id) else {
                 continue;
             };
             {
@@ -1517,6 +1528,7 @@ impl TerminalManager {
                         {
                             continue;
                         }
+                        process.generated_resume = None;
                         tracing::info!(
                             pty_id = current.pty_id,
                             from = surface.agent_session_id,
@@ -1531,6 +1543,7 @@ impl TerminalManager {
                         surface.approximate_binding = current.approximate;
                     }
                     None => {
+                        process.generated_resume = None;
                         surfaces.insert(
                             current.pty_id.clone(),
                             agent_surface_from_existing_session(
@@ -1572,6 +1585,11 @@ impl TerminalManager {
         exit_code: Option<i32>,
         reason: &str,
     ) {
+        if let Ok(mut sessions) = self.sessions.lock()
+            && let Some(process) = sessions.get_mut(pty_id)
+        {
+            process.generated_resume = None;
+        }
         let observed_at = now_rfc3339();
         let outcome = AgentTerminalOutcomeEvidence {
             state,
@@ -1677,6 +1695,7 @@ impl TerminalManager {
             input,
             _project_claim: None,
             _work: None,
+            generated_resume: None,
         };
         self.sessions
             .lock()
@@ -2551,6 +2570,7 @@ mod tests {
             title: Some("Test session".to_string()),
             source: AgentAdapterKind::Codex.id(),
             source_session_id: "session".to_string(),
+            resume_session_id: "session".to_string(),
             command: AgentSessionResumeCommand {
                 display: "codex resume session".to_string(),
                 program: "/usr/local/bin/codex".to_string(),
