@@ -973,7 +973,7 @@ done
 // These fixtures use the actual native prepared gate, actual common host
 // lease and verified SQLite owner, and a scripted ACP peer. Only the later
 // changed-boot observation is synthetic; no reboot or provider is invoked.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct ScopedReceiptFixture {
     f: Fixture,
     host: Arc<RuntimeHost>,
@@ -985,6 +985,7 @@ struct ScopedReceiptFixture {
     agents: AgentSessionHost,
     execution: StartedLocalRoutineExecution,
     scope: RoutineBootScope,
+    #[cfg(target_os = "macos")]
     original_boot: LocalBootObservation,
     admission: RoutineRunAdmission,
     definition: RoutineDefinition,
@@ -992,7 +993,7 @@ struct ScopedReceiptFixture {
     trace: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl ScopedReceiptFixture {
     async fn new() -> Self {
         Self::start_fixture(false).await.unwrap()
@@ -1003,6 +1004,7 @@ impl ScopedReceiptFixture {
         use svode_agents::host::AgentSetupHost;
         let (f, host, owner, lease) = Fixture::new(true).await;
         let scope = f.scope(&host, "receipt-run");
+        #[cfg(target_os = "macos")]
         let original_boot = observe_local_boot_session(&host).unwrap();
         let prepared =
             PreparedLocalRoutineExecution::prepare(&host, &owner, &lease, scope.clone()).unwrap();
@@ -1081,7 +1083,11 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"scripted","version":"1"}}}\n' "$id";;
     *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"actual-receipt-session"}}\n' "$id";;
     *'"method":"session/prompt"'*)
-      value=$(/usr/bin/sqlite3 -readonly "$SVODE_DB" "SELECT source_session_id || '|' || agent_session_id || '|' || (first_prompt_at IS NULL) FROM routine_runs WHERE routine_run_id = 'receipt-run'")
+      if [ -x /usr/bin/sqlite3 ]; then
+        value=$(/usr/bin/sqlite3 -readonly "$SVODE_DB" "SELECT source_session_id || '|' || agent_session_id || '|' || (first_prompt_at IS NULL) FROM routine_runs WHERE routine_run_id = 'receipt-run'")
+      else
+        value=$(/usr/bin/python3 -c 'import pathlib, sqlite3, sys; db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True); row = db.execute("SELECT source_session_id, agent_session_id, first_prompt_at IS NULL FROM routine_runs WHERE routine_run_id = ?", ("receipt-run",)).fetchone(); print("|".join(str(value) for value in row))' "$SVODE_DB")
+      fi
       [ "$value" = 'actual-receipt-session|scripted:actual-receipt-session|1' ] || exit 72
       printf '%s\n' "$value" >> "$SVODE_TRACE"
       case "$line" in
@@ -1156,6 +1162,16 @@ done
         assert_eq!(lifecycle.status().work, former.work);
         assert_ne!(lifecycle.status().confirmation, former.confirmation);
         assert_eq!(execution.session().session_id, "actual-receipt-session");
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            &execution
+                .connection()
+                .execution_scope()
+                .unwrap()
+                .observation()
+                .kind,
+            svode_core::process::execution_scope::ExecutionScopeKind::LinuxSystemd(_)
+        ));
         Some(Self {
             f,
             host,
@@ -1167,6 +1183,7 @@ done
             agents,
             execution,
             scope,
+            #[cfg(target_os = "macos")]
             original_boot,
             admission,
             definition,
@@ -1238,7 +1255,7 @@ done
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn assert_retained_stop_refusal(
     lifecycle: &Lifecycle,
     host: &RuntimeHost,
@@ -1314,14 +1331,22 @@ async fn assert_retained_stop_refusal(
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
 async fn scoped_retained_work_rejects_existing_physical_retirement_before_process() {
     assert!(ScopedReceiptFixture::start_fixture(true).await.is_none());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
 async fn scoped_retained_work_survives_terminal_eof_consumer_drop_and_unknown_release() {
     for (message, terminal) in [
         ("complete", Some(RoutineRunTerminalStatus::Done)),
@@ -1470,10 +1495,14 @@ async fn scoped_retained_work_survives_terminal_eof_consumer_drop_and_unknown_re
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires an ordinary native Linux account and live systemd user manager"
+)]
 async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fence() {
-    for (text, status, reason, detail) in [
+    let cases = [
         (
             "complete",
             RoutineRunTerminalStatus::Done,
@@ -1510,7 +1539,16 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
             Some(RoutineRunReasonCode::Cancelled),
             "ACP turn ended: cancelled",
         ),
-    ] {
+    ];
+    // The native Linux acceptance exercises one representative exact
+    // normal outcome and unknown whole-scope cessation, without repeating
+    // the established macOS protocol mapping matrix.
+    let count = if cfg!(target_os = "linux") {
+        1
+    } else {
+        cases.len()
+    };
+    for (text, status, reason, detail) in cases.into_iter().take(count) {
         let mut x = ScopedReceiptFixture::new().await;
         assert!(x.record().await.source_session_id.is_none());
         assert!(!x.trace.exists());
@@ -1602,8 +1640,8 @@ async fn scoped_receipt_records_normal_protocol_mapping_and_does_not_release_fen
             Err(RoutineBootRecoveryError::TurnUnavailable)
         ));
         x.close_connection().await;
-        // The actual root/connection ending does not prove all
-        // detached descendants have ceased on macOS.
+        // Root/connection end on macOS or a stopped systemd invocation
+        // on Linux does not establish positive whole-scope cessation.
         assert_eq!(
             x.execution
                 .release_after_process_cessation(&x.host, &x.owner, &x.lease, &x.runtime)
