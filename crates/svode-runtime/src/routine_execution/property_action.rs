@@ -43,6 +43,33 @@ use crate::{
     project_runtime::ProjectRuntime,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::{
+    channel::RequestAddress,
+    lifecycle::{Lifecycle, PropertyRoutineIntent, RoutineWorkProtection, Work, WorkLease},
+    local::{
+        MarkedPropertySettlement, RoutineDiscoveryError, RoutineDiscoveryIntent,
+        RoutineDiscoveryMarker,
+    },
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_core::routines::{
+    automatic_admission::{
+        AutomaticAdmission, AutomaticAdmitResult, AutomaticCoordination,
+        MarkedAdmittedPropertyAction,
+    },
+    model::{RoutineExecutionAgent, RoutineOwnerKind, RoutineRunInitiator},
+    operational::{NewAdmittedRoutineRun, validate_admission},
+    store_state::{MarkedRoutineAdmission, MarkedRoutineAdmitResult, RoutineStoreState},
+};
+
+/// Internal operation identity for the actual accepted property Work, not a
+/// public command or an authority inferred from a connection/readback.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub const PROPERTY_ACTION_WORK_OPERATION: &str = "routine_update_properties";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PropertyActionError {
     #[error("The admitted Routine property action or its current source is unavailable")]
@@ -53,6 +80,9 @@ pub enum PropertyActionError {
     Store(#[from] RoutineStoreError),
     #[error(transparent)]
     Mutation(#[from] AppError),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[error(transparent)]
+    Discovery(#[from] RoutineDiscoveryError),
 }
 
 impl From<PageError> for PropertyActionError {
@@ -92,6 +122,315 @@ struct AcceptingSource<'a> {
     runtime: &'a ProjectRuntime,
     address: &'a ProjectAddress,
     space_id: Option<&'a str>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    retained: Option<&'a RetainedProperty>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    unmarked_run_id: Option<&'a str>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct RetainedProperty {
+    protection: RoutineWorkProtection,
+    intent: PropertyRoutineIntent,
+    marker: RoutineDiscoveryMarker,
+    space: PropertySpace,
+    collection_key: String,
+    store: Arc<RoutineStoreState>,
+}
+
+/// Created only after descriptor-bound clearance by the exact accepting
+/// owner, whether a definite non-admission or committed property terminal.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) struct VerifiedPropertyRoutineClearance<'a> {
+    protection: &'a RoutineWorkProtection,
+    intent: &'a PropertyRoutineIntent,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl VerifiedPropertyRoutineClearance<'_> {
+    pub(crate) fn protection(&self) -> &RoutineWorkProtection {
+        self.protection
+    }
+    pub(crate) fn intent(&self) -> &PropertyRoutineIntent {
+        self.intent
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl RetainedProperty {
+    fn release(&self) -> Result<(), PropertyActionError> {
+        if !self
+            .protection
+            .release_property(&VerifiedPropertyRoutineClearance {
+                protection: &self.protection,
+                intent: &self.intent,
+            })
+        {
+            return Err(PropertyActionError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub enum PreparedPropertyAdmissionResult {
+    Admitted(Box<AdmittedPreparedPropertyExecution>),
+    Refused {
+        result: AutomaticAdmitResult,
+        never_started_cleared: bool,
+    },
+}
+
+/// The one-shot actual admitted local property action, with its original
+/// operation Work and physical discovery identity. Dropping it retains the
+/// fence; an ordinary saved-row read cannot recreate this handoff.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct AdmittedPreparedPropertyExecution {
+    action: MarkedAdmittedPropertyAction,
+    retained: RetainedProperty,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl AdmittedPreparedPropertyExecution {
+    pub fn record(&self) -> &svode_core::routines::model::RoutineRunRecord {
+        self.action.action().record()
+    }
+
+    pub async fn execute<E, F, Fut>(
+        self,
+        host: &RuntimeHost,
+        owner: &LocalOwner,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        project: &ProjectAddress,
+        space_id: Option<&str>,
+        nonces: &WriteNonceRegistry,
+        git_dates: Option<&E>,
+        authorize: F,
+    ) -> Result<RoutineRunTerminalStatus, PropertyActionError>
+    where
+        E: GitDateExecutor,
+        F: Fn(Vec<PathBuf>) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
+    {
+        let source = AcceptingSource {
+            host,
+            owner,
+            lease,
+            runtime,
+            address: project,
+            space_id,
+            retained: Some(&self.retained),
+            unmarked_run_id: None,
+        };
+        let space = source.observe_space()?;
+        source.verify_retained().await?;
+        if !source.belongs(&space, self.action.action()) {
+            return Err(PropertyActionError::Unavailable);
+        }
+        execute_property_action_on(
+            source,
+            space,
+            PropertyAdmission::Marked(Box::new(self.action)),
+            nonces,
+            git_dates,
+            authorize,
+        )
+        .await
+    }
+}
+
+/// Prepare exactly the already accepted local automatic Collection action.
+/// The ordinary addressed Operation must already exist in Lifecycle; no
+/// additional Work/claim or process scope is invented here.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub async fn admit_prepared_local_property_action(
+    host: &RuntimeHost,
+    owner: &LocalOwner,
+    lease: &ProjectLease,
+    runtime: &ProjectRuntime,
+    lifecycle: &Lifecycle,
+    work: &WorkLease,
+    project: &ProjectAddress,
+    space_id: Option<&str>,
+    run: NewAdmittedRoutineRun<'_>,
+    repository_id: &str,
+    coordination: AutomaticCoordination,
+    expires_at: chrono::DateTime<Utc>,
+) -> Result<PreparedPropertyAdmissionResult, PropertyActionError> {
+    validate_admission(&run)?;
+    let source = AcceptingSource {
+        host,
+        owner,
+        lease,
+        runtime,
+        address: project,
+        space_id,
+        retained: None,
+        unmarked_run_id: None,
+    };
+    let space = source.observe_space()?;
+    let admission = run.admission;
+    if admission.project_id != project.project_id
+        || admission.owner.space_id != space.space_id
+        || admission.runtime != source.execution_owner()
+        || admission.executor != RoutineExecutionAgent::Runtime
+        || admission.owner.kind != RoutineOwnerKind::Collection
+        || admission.boot_witness.is_some()
+        || admission.execution_scope_id.is_some()
+        || !matches!(&admission.initiator, RoutineRunInitiator::Automatic { participant_id } if *participant_id == host.identity().owner().participant_id)
+        || !matches!(
+            run.definition.action,
+            RoutineAction::UpdateProperties { .. }
+        )
+        || expires_at < run.accepted_at
+    {
+        return Err(PropertyActionError::Unavailable);
+    }
+    let request = AutomaticAdmission::new(repository_id, coordination, run.clone())?;
+    let collection = resolve_owner(
+        &space.project,
+        &space.space,
+        &space.space_id,
+        &admission.owner.owner_path,
+        RoutineOwnerInputKind::CollectionDirectory,
+    )
+    .map_err(|_| PropertyActionError::Unavailable)?;
+    if collection.descriptor != admission.owner || collection.index_key != space.key {
+        return Err(PropertyActionError::Unavailable);
+    }
+    let collection_key = LocalOwner::physical_directory_key(&collection.owner_root)
+        .map_err(|_| PropertyActionError::Unavailable)?;
+    let exact_source = || {
+        source.observe_space().is_ok_and(|current| current == space)
+            && resolve_owner(
+                &space.project,
+                &space.space,
+                &space.space_id,
+                &admission.owner.owner_path,
+                RoutineOwnerInputKind::CollectionDirectory,
+            )
+            .is_ok_and(|current| {
+                current.descriptor == admission.owner
+                    && current.index_key == space.key
+                    && LocalOwner::physical_directory_key(&current.owner_root)
+                        .is_ok_and(|key| key == collection_key)
+            })
+    };
+    let database = runtime
+        .routines()
+        .observe_verified_incarnation(&space.key, &space.space)
+        .await?;
+    if !exact_source() {
+        return Err(PropertyActionError::Unavailable);
+    }
+    let discovery = RoutineDiscoveryIntent::generate();
+    let intent = PropertyRoutineIntent {
+        intent_id: discovery.id(),
+        routine_id: run.routine_id.into(),
+        run_id: run.routine_run_id.into(),
+        admission: admission.clone(),
+    };
+    let expected_work = Work::Operation {
+        operation: PROPERTY_ACTION_WORK_OPERATION.into(),
+        address: RequestAddress::Space {
+            project: project.clone(),
+            space_id: space_id.map(str::to_owned),
+        },
+    };
+    let protection = lifecycle
+        .protect_property_routine_work(
+            work,
+            project,
+            &expected_work,
+            lease,
+            &space.project,
+            &intent,
+        )
+        .ok_or(PropertyActionError::Unavailable)?;
+    let is_current = || protection.matches_property(lease, &intent) && exact_source();
+    if !is_current() {
+        return Err(PropertyActionError::Unavailable);
+    }
+    let marker = owner
+        .prepare_routine_discovery_at_incarnation(
+            host,
+            lease,
+            runtime,
+            &discovery,
+            &run,
+            Some(database),
+        )
+        .await?;
+    if marker.database_incarnation() != database || !is_current() {
+        return Err(PropertyActionError::Unavailable);
+    }
+    let (result, cleared) = owner
+        .admit_marked_routine(
+            host,
+            lease,
+            runtime,
+            &marker,
+            &MarkedRoutineAdmission::LocalAutomatic {
+                request: &request,
+                expires_at,
+            },
+            is_current,
+        )
+        .await?;
+    if !is_current() {
+        return Err(PropertyActionError::Unavailable);
+    }
+    let retained = RetainedProperty {
+        protection,
+        intent,
+        marker,
+        space,
+        collection_key,
+        store: runtime.routines().clone(),
+    };
+    match result {
+        MarkedRoutineAdmitResult::LocalPropertyAdmitted(action)
+            if !cleared && source.belongs(&retained.space, action.action()) =>
+        {
+            Ok(PreparedPropertyAdmissionResult::Admitted(Box::new(
+                AdmittedPreparedPropertyExecution {
+                    action: *action,
+                    retained,
+                },
+            )))
+        }
+        MarkedRoutineAdmitResult::LocalAutomatic(result)
+            if !matches!(result, AutomaticAdmitResult::Admitted(_)) =>
+        {
+            if cleared {
+                retained.release()?;
+            }
+            Ok(PreparedPropertyAdmissionResult::Refused {
+                result,
+                never_started_cleared: cleared,
+            })
+        }
+        _ => Err(PropertyActionError::Unavailable),
+    }
+}
+
+// Only one executor below handles the already accepted immutable action.
+// The old isolated unmarked path remains available until cutover.
+enum PropertyAdmission {
+    Ordinary(Box<AdmittedPropertyAction>),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Marked(Box<MarkedAdmittedPropertyAction>),
+}
+
+impl PropertyAdmission {
+    fn action(&self) -> &AdmittedPropertyAction {
+        match self {
+            Self::Ordinary(action) => action,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Marked(action) => action.action(),
+        }
+    }
 }
 
 impl AcceptingSource<'_> {
@@ -148,10 +487,60 @@ impl AcceptingSource<'_> {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn current_retained(&self) -> bool {
+        self.retained.is_some_and(|retained| {
+            retained
+                .protection
+                .matches_property(self.lease, &retained.intent)
+                && retained.intent.admission.project_id == self.address.project_id
+                && retained.intent.admission.runtime == self.execution_owner()
+                && Arc::ptr_eq(&retained.store, self.runtime.routines())
+                && self
+                    .observe_space()
+                    .is_ok_and(|current| current == retained.space)
+                && resolve_owner(
+                    &retained.space.project,
+                    &retained.space.space,
+                    &retained.space.space_id,
+                    &retained.intent.admission.owner.owner_path,
+                    RoutineOwnerInputKind::CollectionDirectory,
+                )
+                .is_ok_and(|current| {
+                    current.descriptor == retained.intent.admission.owner
+                        && current.index_key == retained.space.key
+                        && LocalOwner::physical_directory_key(&current.owner_root)
+                            .is_ok_and(|key| key == retained.collection_key)
+                })
+        })
+    }
+
+    async fn verify_retained(&self) -> Result<(), PropertyActionError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(retained) = self.retained {
+            if !self.current_retained() {
+                return Err(PropertyActionError::Unavailable);
+            }
+            self.owner
+                .verify_routine_discovery(self.host, self.lease, self.runtime, &retained.marker)
+                .await?;
+            if !self.current_retained() {
+                return Err(PropertyActionError::Unavailable);
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(run_id) = self.unmarked_run_id {
+            self.owner
+                .verify_unmarked_property_run(self.host, &self.address.project_id, run_id)?;
+        }
+        Ok(())
+    }
+
     async fn checked_pool(
         &self,
         expected: &PropertySpace,
     ) -> Result<SqlitePool, PropertyActionError> {
+        self.verify_retained().await?;
         if self.observe_space()? != *expected {
             return Err(PropertyActionError::Unavailable);
         }
@@ -163,6 +552,7 @@ impl AcceptingSource<'_> {
         if self.observe_space()? != *expected {
             return Err(PropertyActionError::Unavailable);
         }
+        self.verify_retained().await?;
         Ok(pool)
     }
 
@@ -266,26 +656,44 @@ impl AcceptingSource<'_> {
         {
             return Err(PropertyActionError::Unavailable);
         }
+        self.verify_retained().await?;
         Ok(())
     }
 
     async fn fail_before_action(
         &self,
         space: &PropertySpace,
-        action: AdmittedPropertyAction,
+        action: PropertyAdmission,
         detail: &str,
     ) -> Result<RoutineRunTerminalStatus, PropertyActionError> {
         let pool = self.checked_pool(space).await?;
-        require_settlement(
-            fail_admitted_property_action(
-                &pool,
-                action,
-                self.execution_owner(),
-                Utc::now(),
-                detail,
-            )
-            .await?,
-        )?;
+        match action {
+            PropertyAdmission::Ordinary(action) => require_settlement(
+                fail_admitted_property_action(
+                    &pool,
+                    *action,
+                    self.execution_owner(),
+                    Utc::now(),
+                    detail,
+                )
+                .await?,
+            )?,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            PropertyAdmission::Marked(action) => {
+                let retained = self.retained.ok_or(PropertyActionError::Unavailable)?;
+                self.owner
+                    .settle_marked_property_action(
+                        self.host,
+                        self.lease,
+                        self.runtime,
+                        &retained.marker,
+                        MarkedPropertySettlement::BeforeAction { action, detail },
+                        || self.current_retained(),
+                    )
+                    .await?;
+                retained.release()?;
+            }
+        }
         Ok(RoutineRunTerminalStatus::Failed)
     }
 }
@@ -326,6 +734,10 @@ where
         runtime,
         address: project,
         space_id,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        retained: None,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        unmarked_run_id: Some(run_id),
     };
     let space = source.observe_space()?;
     let pool = source.checked_pool(&space).await?;
@@ -333,7 +745,37 @@ where
         .await?
         .filter(|action| source.belongs(&space, action))
         .ok_or(PropertyActionError::Unavailable)?;
-    let live = match source.live_entry(&space, &action).await {
+    // A marker precedes the committed row. Recheck after the read too:
+    // a row admitted while the ordinary reader waited must not inherit
+    // the absent marker observation made before the read.
+    source.verify_retained().await?;
+    execute_property_action_on(
+        source,
+        space,
+        PropertyAdmission::Ordinary(Box::new(action)),
+        nonces,
+        git_dates,
+        authorize,
+    )
+    .await
+}
+
+async fn execute_property_action_on<E, F, Fut>(
+    source: AcceptingSource<'_>,
+    space: PropertySpace,
+    action: PropertyAdmission,
+    nonces: &WriteNonceRegistry,
+    git_dates: Option<&E>,
+    authorize: F,
+) -> Result<RoutineRunTerminalStatus, PropertyActionError>
+where
+    E: GitDateExecutor,
+    F: Fn(Vec<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
+{
+    let runtime = source.runtime;
+    let run_id = action.action().record().routine_run_id.clone();
+    let live = match source.live_entry(&space, action.action()).await {
         Ok(live) => live,
         Err(error) => {
             return source
@@ -344,16 +786,34 @@ where
     // A new physical observation before the single, committed permit.
     let pool = source.checked_pool(&space).await?;
     if source
-        .live_entry(&space, &action)
+        .live_entry(&space, action.action())
         .await
         .map_err(|_| PropertyActionError::Unavailable)?
         != live
     {
         return Err(PropertyActionError::Unavailable);
     }
-    let permit = permit_admitted_property_action(&pool, action, source.execution_owner())
-        .await?
-        .ok_or(PropertyActionError::Unavailable)?;
+    let permit = match action {
+        PropertyAdmission::Ordinary(action) => {
+            permit_admitted_property_action(&pool, *action, source.execution_owner()).await?
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        PropertyAdmission::Marked(action) => {
+            let retained = source.retained.ok_or(PropertyActionError::Unavailable)?;
+            source
+                .owner
+                .permit_marked_property_action(
+                    source.host,
+                    source.lease,
+                    runtime,
+                    &retained.marker,
+                    *action,
+                    || source.current_retained(),
+                )
+                .await?
+        }
+    }
+    .ok_or(PropertyActionError::Unavailable)?;
     // Only our successful one-use permit allows entry into the Page owner;
     // a committed-but-lost response cannot be reconstructed by a retry.
     source
@@ -384,7 +844,7 @@ where
             nonces,
             git_dates,
         },
-        run_id,
+        &run_id,
         |paths| {
             let (source, space, live, permit, authorize) =
                 (&source, &space, &live, &permit, &authorize);
@@ -415,6 +875,25 @@ where
         None => Ok(()),
         Some(error) => Err(error),
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(retained) = source.retained {
+        source
+            .owner
+            .settle_marked_property_action(
+                source.host,
+                source.lease,
+                runtime,
+                &retained.marker,
+                MarkedPropertySettlement::Permitted {
+                    permit: Box::new(permit),
+                    outcome,
+                },
+                || source.current_retained(),
+            )
+            .await?;
+        retained.release()?;
+        return Ok(status);
+    }
     require_settlement(
         settle_permitted_property_action(
             &pool,
@@ -476,6 +955,37 @@ mod tests {
         address: ProjectAddress,
         pool: SqlitePool,
         nonces: WriteNonceRegistry,
+    }
+
+    struct SeededAction {
+        definition: RoutineDefinition,
+        admission: RoutineRunAdmission,
+        fingerprint: String,
+        now: chrono::DateTime<Utc>,
+    }
+
+    impl SeededAction {
+        fn run<'a>(&'a self, run_id: &'a str) -> NewAdmittedRoutineRun<'a> {
+            NewAdmittedRoutineRun {
+                routine_run_id: run_id,
+                routine_id: "executing",
+                definition_fingerprint: &self.fingerprint,
+                definition: &self.definition,
+                admission: &self.admission,
+                operation_key: None,
+                launch_id: None,
+                accepted_at: self.now,
+            }
+        }
+        fn coordination() -> AutomaticCoordination {
+            AutomaticCoordination::Event {
+                queue_key: "queue".into(),
+                event_key: "event".into(),
+            }
+        }
+        fn expires(&self) -> chrono::DateTime<Utc> {
+            self.now + chrono::Duration::minutes(1)
+        }
     }
 
     impl Fixture {
@@ -557,7 +1067,11 @@ mod tests {
             }
         }
 
-        async fn admit(&self, fields: BTreeMap<String, Value>, event: CollectionEvent) {
+        async fn seed(
+            &self,
+            fields: BTreeMap<String, Value>,
+            event: CollectionEvent,
+        ) -> SeededAction {
             let definition = RoutineDefinition {
                 name: Some("Property action".into()),
                 description: None,
@@ -619,29 +1133,150 @@ mod tests {
                 boot_witness: None,
                 execution_scope_id: None,
             };
+            SeededAction {
+                definition,
+                admission,
+                fingerprint,
+                now,
+            }
+        }
+
+        async fn admit(&self, fields: BTreeMap<String, Value>, event: CollectionEvent) {
+            let seed = self.seed(fields, event).await;
             let request = AutomaticAdmission::new(
                 "fixture-repo",
-                AutomaticCoordination::Event {
-                    queue_key: "queue".into(),
-                    event_key: "event".into(),
-                },
-                NewAdmittedRoutineRun {
-                    routine_run_id: "run",
-                    routine_id: "executing",
-                    definition_fingerprint: &fingerprint,
-                    definition: &definition,
-                    admission: &admission,
-                    operation_key: None,
-                    launch_id: None,
-                    accepted_at: now,
-                },
+                SeededAction::coordination(),
+                seed.run("run"),
             )
             .unwrap();
             assert!(matches!(
-                admit_local_automatic(&self.pool, &request, now + chrono::Duration::minutes(1))
+                admit_local_automatic(&self.pool, &request, seed.expires())
                     .await
                     .unwrap(),
                 AutomaticAdmitResult::Admitted(_)
+            ));
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn lifecycle(&self) -> Lifecycle {
+            use crate::lifecycle::{
+                BootStart, Guarantees, HostCondition, LoginSurvival, OwnerAction, RuntimeMode,
+                Supervisor,
+            };
+            Lifecycle::new(
+                self.host.identity().instance_id,
+                Guarantees {
+                    mode: RuntimeMode::OnDemand,
+                    supervisor: Supervisor::Detached,
+                    last_logout: LoginSurvival::Unknown,
+                    boot_start: BootStart::NotStarted,
+                    condition: HostCondition::NoUserManager,
+                    action: OwnerAction::ConfigureSupervisor,
+                },
+            )
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn work_address(&self) -> RequestAddress {
+            RequestAddress::Space {
+                project: self.address.clone(),
+                space_id: None,
+            }
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn work(&self, lifecycle: &Lifecycle) -> WorkLease {
+            lifecycle
+                .admit(Work::Operation {
+                    operation: PROPERTY_ACTION_WORK_OPERATION.into(),
+                    address: self.work_address(),
+                })
+                .unwrap()
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn prepared(
+            &self,
+            lifecycle: &Lifecycle,
+            work: &WorkLease,
+            seed: &SeededAction,
+            id: &str,
+            repo: &str,
+        ) -> Result<PreparedPropertyAdmissionResult, PropertyActionError> {
+            admit_prepared_local_property_action(
+                &self.host,
+                &self.owner,
+                &self.claim,
+                &self.runtime,
+                lifecycle,
+                work,
+                &self.address,
+                None,
+                seed.run(id),
+                repo,
+                SeededAction::coordination(),
+                seed.expires(),
+            )
+            .await
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn admit_prepared(
+            &self,
+            lifecycle: &Lifecycle,
+            work: &WorkLease,
+            seed: &SeededAction,
+        ) -> Box<AdmittedPreparedPropertyExecution> {
+            let PreparedPropertyAdmissionResult::Admitted(execution) = self
+                .prepared(lifecycle, work, seed, "run", "fixture-repo")
+                .await
+                .unwrap()
+            else {
+                panic!("expected actual marked admission")
+            };
+            execution
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn markers(&self) -> Vec<RoutineDiscoveryMarker> {
+            self.owner.routine_discovery_inventory(&self.host).unwrap()
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn execute_prepared<F, Fut>(
+            &self,
+            execution: Box<AdmittedPreparedPropertyExecution>,
+            authorize: F,
+        ) -> Result<RoutineRunTerminalStatus, PropertyActionError>
+        where
+            F: Fn(Vec<PathBuf>) -> Fut,
+            Fut: std::future::Future<Output = Result<Vec<PathBuf>, AppError>>,
+        {
+            execution
+                .execute::<GitCli, _, _>(
+                    &self.host,
+                    &self.owner,
+                    &self.claim,
+                    &self.runtime,
+                    &self.address,
+                    None,
+                    &self.nonces,
+                    None,
+                    authorize,
+                )
+                .await
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fn assert_fenced(&self, lifecycle: &Lifecycle) {
+            assert!(lifecycle.has_pending_work());
+            assert!(!lifecycle.stop_if_idle());
+            assert!(!lifecycle.stop_for_update(Some(&lifecycle.status().confirmation)));
+            // Update uses the very same request_stop transaction; its
+            // exact current confirmation still cannot interrupt this Work.
+            assert!(matches!(
+                lifecycle.begin_project_retirement(self.address.clone(), &self.project),
+                Err(AppError::ProjectLiveWork { .. })
             ));
         }
 
@@ -1161,5 +1796,523 @@ mod tests {
         fixture
             .assert_history(RoutineRunTerminalStatus::Done, None, "completed")
             .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn prepared_property_native_actual_effect_and_terminal_clear_exact_operation() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let before = lifecycle.status();
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        assert_ne!(lifecycle.status().confirmation, before.confirmation);
+        assert_eq!(lifecycle.status().work, before.work);
+        assert_eq!(f.markers().len(), 1);
+        assert_eq!(f.markers()[0].execution_scope_id(), None);
+        assert!(
+            execution
+                .record()
+                .admission
+                .as_ref()
+                .unwrap()
+                .boot_witness
+                .is_none()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='run'"
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+            "admitted"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            1
+        );
+        f.assert_fenced(&lifecycle);
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        let result = f.execute_prepared(execution, |paths| { let (f, lifecycle, old) = (&f, &lifecycle, &old); async move {
+            f.assert_fenced(lifecycle);
+            assert_eq!(f.markers().len(), 1);
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='run'").fetch_one(&f.pool).await.unwrap(), "action_permitted");
+            assert_eq!(&fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+            assert!(paths.contains(&f.project.join("tasks/Item.md")));
+            assert!(paths.contains(&f.project.join("people/Person.md")));
+            Ok(paths)
+        }}).await.unwrap();
+        assert_eq!(result, RoutineRunTerminalStatus::Done);
+        f.assert_history(result, None, "completed").await;
+        let item = fs::read_to_string(f.project.join("tasks/Item.md")).unwrap();
+        assert!(item.contains("reviewed: true") && item.contains("Body"));
+        assert!(
+            fs::read_to_string(f.project.join("people/Person.md"))
+                .unwrap()
+                .contains("Item.md")
+        );
+        assert_eq!(
+            f.nonces
+                .take_metadata(&f.project.join("tasks/Item.md"))
+                .unwrap()
+                .routine_run_id
+                .as_deref(),
+            Some("run")
+        );
+        assert!(f.markers().is_empty());
+        assert!(!lifecycle.has_pending_work());
+        let duplicate = f.work(&lifecycle);
+        let PreparedPropertyAdmissionResult::Refused {
+            result: AutomaticAdmitResult::Consumed,
+            never_started_cleared: true,
+        } = f
+            .prepared(&lifecycle, &duplicate, &seed, "distinct", "fixture-repo")
+            .await
+            .unwrap()
+        else {
+            panic!("exact no-effect consumption")
+        };
+        assert!(f.markers().is_empty());
+        assert!(!lifecycle.has_pending_work());
+        assert_eq!(
+            fs::read_to_string(f.project.join("tasks/Item.md")).unwrap(),
+            item
+        );
+        drop(work);
+        drop(duplicate);
+        assert!(
+            lifecycle
+                .begin_project_retirement(f.address.clone(), &f.project)
+                .is_ok()
+        );
+        assert!(lifecycle.stop_if_idle());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn prepared_property_native_definite_refusal_and_before_action_failure_clear() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        let result = f
+            .execute_prepared(execution, |_| {
+                f.assert_fenced(&lifecycle);
+                std::future::ready(Err(AppError::General("refused".into())))
+            })
+            .await
+            .unwrap();
+        f.assert_history(result, Some(RoutineRunReasonCode::ActionError), "failed")
+            .await;
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        assert!(f.markers().is_empty());
+        assert!(!lifecycle.has_pending_work());
+
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        fs::remove_file(f.project.join("tasks/Item.md")).unwrap();
+        let result = f
+            .execute_prepared(
+                execution,
+                |_| -> std::future::Ready<Result<Vec<PathBuf>, AppError>> {
+                    panic!("missing entry cannot authorize")
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, RoutineRunTerminalStatus::Failed);
+        f.assert_history(result, Some(RoutineRunReasonCode::DispatchFailed), "failed")
+            .await;
+        assert!(f.markers().is_empty());
+        assert!(!lifecycle.has_pending_work());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn prepared_property_native_wrong_work_claim_and_dropped_handoff() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let wrong = lifecycle
+            .admit(Work::Operation {
+                operation: "page_update".into(),
+                address: f.work_address(),
+            })
+            .unwrap();
+        assert!(
+            f.prepared(&lifecycle, &wrong, &seed, "run", "fixture-repo")
+                .await
+                .is_err()
+        );
+        drop(wrong);
+        let wrong = lifecycle
+            .admit(Work::Operation {
+                operation: PROPERTY_ACTION_WORK_OPERATION.into(),
+                address: RequestAddress::Project {
+                    project: f.address.clone(),
+                },
+            })
+            .unwrap();
+        assert!(
+            f.prepared(&lifecycle, &wrong, &seed, "run", "fixture-repo")
+                .await
+                .is_err()
+        );
+        drop(wrong);
+        let observation = lifecycle
+            .admit_project_observation(PROPERTY_ACTION_WORK_OPERATION.into(), f.work_address())
+            .unwrap();
+        assert!(
+            f.prepared(&lifecycle, &observation, &seed, "run", "fixture-repo")
+                .await
+                .is_err()
+        );
+        drop(observation);
+        let maintenance = lifecycle
+            .admit_project_maintenance(f.address.clone(), PROPERTY_ACTION_WORK_OPERATION)
+            .unwrap();
+        assert!(
+            f.prepared(&lifecycle, &maintenance, &seed, "run", "fixture-repo")
+                .await
+                .is_err()
+        );
+        drop(maintenance);
+        let other = Fixture::new().await;
+        let work = f.work(&lifecycle);
+        assert!(
+            admit_prepared_local_property_action(
+                &f.host,
+                &f.owner,
+                &other.claim,
+                &f.runtime,
+                &lifecycle,
+                &work,
+                &f.address,
+                None,
+                seed.run("run"),
+                "fixture-repo",
+                SeededAction::coordination(),
+                seed.expires()
+            )
+            .await
+            .is_err()
+        );
+        assert!(f.markers().is_empty());
+        assert!(read_run_by_id(&f.pool, "run").await.unwrap().is_none());
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        drop(execution);
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        assert!(
+            f.execute(|_| std::future::ready(Err(AppError::General("must not run".into()))))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='run'"
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+            "admitted"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn prepared_property_native_exact_event_and_permit_loss_retain_no_effect() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.origin','changed') WHERE queue_key='queue'").execute(&f.pool).await.unwrap();
+        assert!(
+            f.execute_prepared(execution, |_| std::future::ready(Err(AppError::General(
+                "must not authorize".into()
+            ))))
+            .await
+            .is_err()
+        );
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='run'"
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+            "admitted"
+        );
+
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        assert!(f.execute_prepared(execution, |paths| { let f = &f; async move {
+            sqlx::query("UPDATE routine_automatic_admissions SET run_key='other' WHERE routine_run_id='run'").execute(&f.pool).await.unwrap();
+            Ok(paths)
+        }}).await.is_err());
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        assert!(
+            read_run_by_id(&f.pool, "run")
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal_status
+                .is_none()
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn prepared_property_native_unknown_settlement_keeps_fence_after_real_effect() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        sqlx::query("CREATE TRIGGER lose_settlement BEFORE UPDATE OF terminal_status ON routine_runs BEGIN SELECT RAISE(ABORT,'fixture lost outcome'); END").execute(&f.pool).await.unwrap();
+        assert!(
+            f.execute_prepared(execution, |paths| std::future::ready(Ok(paths)))
+                .await
+                .is_err()
+        );
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        let item = fs::read_to_string(f.project.join("tasks/Item.md")).unwrap();
+        assert!(item.contains("reviewed: true"));
+        assert!(
+            read_run_by_id(&f.pool, "run")
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal_status
+                .is_none()
+        );
+        assert!(
+            f.execute(|_| std::future::ready(Err(AppError::General("must not replay".into()))))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(f.project.join("tasks/Item.md")).unwrap(),
+            item
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn prepared_property_native_stale_distinct_blocked_same_id_and_sql_unknown() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        sqlx::query("UPDATE routine_event_queue SET state='failed' WHERE queue_key='queue'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let stale = f.work(&lifecycle);
+        assert!(matches!(
+            f.prepared(&lifecycle, &stale, &seed, "stale", "fixture-repo")
+                .await
+                .unwrap(),
+            PreparedPropertyAdmissionResult::Refused {
+                result: AutomaticAdmitResult::Stale,
+                never_started_cleared: true
+            }
+        ));
+        assert!(!lifecycle.has_pending_work());
+        assert!(f.markers().is_empty());
+        sqlx::query("UPDATE routine_event_queue SET state='pending' WHERE queue_key='queue'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        let blocked = f.work(&lifecycle);
+        assert!(matches!(
+            f.prepared(&lifecycle, &blocked, &seed, "blocked", "other-key")
+                .await
+                .unwrap(),
+            PreparedPropertyAdmissionResult::Refused {
+                result: AutomaticAdmitResult::Blocked,
+                never_started_cleared: true
+            }
+        ));
+        assert_eq!(f.markers().len(), 1);
+        let same = f.work(&lifecycle);
+        assert!(matches!(
+            f.prepared(&lifecycle, &same, &seed, "run", "fixture-repo")
+                .await
+                .unwrap(),
+            PreparedPropertyAdmissionResult::Refused {
+                result: AutomaticAdmitResult::Consumed,
+                never_started_cleared: false
+            }
+        ));
+        assert_eq!(f.markers().len(), 2);
+        drop(execution);
+        drop(work);
+        drop(same);
+        f.assert_fenced(&lifecycle);
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        sqlx::query("CREATE TRIGGER fail_claim BEFORE INSERT ON routine_automatic_admissions BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(&f.pool).await.unwrap();
+        assert!(
+            f.prepared(&lifecycle, &work, &seed, "run", "fixture-repo")
+                .await
+                .is_err()
+        );
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        assert!(read_run_by_id(&f.pool, "run").await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM routine_automatic_leases")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn prepared_property_native_retarget_during_claim_and_authorization_keeps_original_fence()
+    {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let writer = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let (admitted, _) = tokio::join!(
+            f.prepared(&lifecycle, &work, &seed, "run", "fixture-repo"),
+            async {
+                // A marker must exist before admission waits for SQLite, and
+                // the original Work must already be uninterruptible.
+                let directory = f.host.config_dir().join(".rt");
+                let probe = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(directory.join("p"))
+                    .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        let marker = fs::read_dir(&directory).unwrap().any(|entry| {
+                            entry
+                                .unwrap()
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("routine-discovery-v1-")
+                        });
+                        if marker {
+                            match probe.try_lock() {
+                                Err(std::fs::TryLockError::WouldBlock) => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                                    match probe.try_lock() {
+                                        Err(std::fs::TryLockError::WouldBlock) => break,
+                                        Ok(()) => probe.unlock().unwrap(),
+                                        Err(e) => panic!("lock probe failed: {e:?}"),
+                                    }
+                                }
+                                Ok(()) => probe.unlock().unwrap(),
+                                Err(e) => panic!("lock probe failed: {e:?}"),
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                f.assert_fenced(&lifecycle);
+                // The legacy fixture path must refuse a current marked
+                // namespace without blocking behind its SQLite writer.
+                assert!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        f.execute(|_| std::future::ready(Err(AppError::General(
+                            "must not authorize".into()
+                        ))))
+                    )
+                    .await
+                    .unwrap()
+                    .is_err()
+                );
+                fs::rename(f.project.join("tasks"), f.project.join("former-tasks")).unwrap();
+                fs::create_dir(f.project.join("tasks")).unwrap();
+                fs::copy(
+                    f.project.join("former-tasks/schema.yaml"),
+                    f.project.join("tasks/schema.yaml"),
+                )
+                .unwrap();
+                writer.commit().await.unwrap();
+            }
+        );
+        assert!(admitted.is_err());
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        assert!(read_run_by_id(&f.pool, "run").await.unwrap().is_none());
+
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        let old = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        assert!(
+            f.execute_prepared(execution, |paths| {
+                let f = &f;
+                async move {
+                    fs::rename(f.project.join("tasks"), f.project.join("former-tasks")).unwrap();
+                    fs::create_dir(f.project.join("tasks")).unwrap();
+                    fs::copy(
+                        f.project.join("former-tasks/schema.yaml"),
+                        f.project.join("tasks/schema.yaml"),
+                    )
+                    .unwrap();
+                    fs::copy(
+                        f.project.join("former-tasks/Item.md"),
+                        f.project.join("tasks/Item.md"),
+                    )
+                    .unwrap();
+                    Ok(paths)
+                }
+            })
+            .await
+            .is_err()
+        );
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(f.markers().len(), 1);
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), old);
+        assert_eq!(
+            fs::read(f.project.join("former-tasks/Item.md")).unwrap(),
+            old
+        );
     }
 }

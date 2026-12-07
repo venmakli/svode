@@ -574,13 +574,30 @@ fn validate_marked_local_request(
     expires_at: DateTime<Utc>,
 ) -> Result<(), RoutineStoreError> {
     validate_local_request(request, expires_at)?;
-    if !matches!(
-        &request.admission.executor,
-        RoutineExecutionAgent::Agent { agent: Some(_), .. }
-    ) || request.admission.boot_witness.is_none()
-        || request.admission.execution_scope_id.is_none()
-    {
-        return Err(invalid("invalid prepared local ACP admission"));
+    let valid = match &request.admission.executor {
+        RoutineExecutionAgent::Agent { agent: Some(_), .. } => {
+            request.admission.boot_witness.is_some()
+                && request.admission.execution_scope_id.is_some()
+        }
+        RoutineExecutionAgent::Runtime => {
+            request.admission.boot_witness.is_none()
+                && request.admission.execution_scope_id.is_none()
+                && request.admission.owner.kind == RoutineOwnerKind::Collection
+                && matches!(request.coordination, AutomaticCoordination::Event { .. })
+                && matches!(
+                    request.definition.action,
+                    RoutineAction::UpdateProperties {
+                        target: RoutineActionTarget::TriggerItem,
+                        ..
+                    }
+                )
+                && super::parser::execution_fingerprint(&request.definition)
+                    == request.definition_fingerprint
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(invalid("invalid prepared local automatic admission"));
     }
     Ok(())
 }
@@ -594,7 +611,7 @@ pub(super) async fn admit_marked_local_automatic(
     request: &AutomaticAdmission,
     expires_at: DateTime<Utc>,
     recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
-) -> Result<(AutomaticAdmitResult, bool), RoutineStoreError> {
+) -> Result<(AutomaticAdmitResult, bool, Option<AdmittedPropertyAction>), RoutineStoreError> {
     validate_marked_local_request(request, expires_at)?;
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     recheck()?;
@@ -605,12 +622,39 @@ pub(super) async fn admit_marked_local_automatic(
             request.owner_path(),
             request.routine_id(),
             &request.routine_run_id,
-            request.launch_id.as_deref(),
+            Some(
+                request
+                    .launch_id
+                    .as_deref()
+                    .unwrap_or(&request.routine_run_id),
+            ),
         )
         .await?
         && marked_local_nonadmission_is_known(&mut transaction, request, &result).await?;
+    // Capture the *actual* committed event snapshot, not a later row read
+    // that could substitute another payload between admission and execution.
+    let property = if let AutomaticAdmitResult::Admitted(record) = &result
+        && request.admission.executor == RoutineExecutionAgent::Runtime
+    {
+        let journal = journal_by_run(&mut transaction, &record.routine_run_id)
+            .await?
+            .ok_or_else(|| invalid("missing marked property journal"))?;
+        Some(
+            property_action_on(
+                &mut transaction,
+                &journal,
+                record,
+                request.admission.runtime,
+                "admitted",
+            )
+            .await?
+            .ok_or_else(|| invalid("invalid marked property admission"))?,
+        )
+    } else {
+        None
+    };
     transaction.commit().await?;
-    Ok((result, no_effect))
+    Ok((result, no_effect, property))
 }
 
 /// A consumed key cannot be cleared merely because no new run appeared:
@@ -993,7 +1037,7 @@ impl ExpectedLocalAutomatic<'_> {
             || record != self.record
             || record.routine_run_id != run.routine_run_id
             || record.routine_id != run.routine_id
-            || Some(record.launch_id.as_str()) != run.launch_id
+            || record.launch_id != run.launch_id.unwrap_or(run.routine_run_id)
             || record.definition_fingerprint != run.definition_fingerprint
             || record.definition_json != encode(run.definition)?
             || record.admission.as_ref() != Some(run.admission)
@@ -1022,6 +1066,12 @@ pub(super) async fn permit_marked_local_automatic_action(
     recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<bool, RoutineStoreError> {
     validate_marked_local_request(expected.request, expected.expires_at)?;
+    if !matches!(
+        expected.request.admission.executor,
+        RoutineExecutionAgent::Agent { .. }
+    ) {
+        return Ok(false);
+    }
     permit_automatic_action_inner(
         pool,
         &expected.record.routine_run_id,
@@ -1133,11 +1183,81 @@ impl AdmittedPropertyAction {
 
 /// A one-use in-process receipt from the exact committed permit. Dropping
 /// or losing it never allows a later read of the row to remake it.
-pub struct PermittedPropertyAction(AdmittedPropertyAction);
+pub struct PermittedPropertyAction(AdmittedPropertyAction, Option<Box<MarkedPropertyIdentity>>);
+
+/// Immutable local claim/marker identity carried through the original
+/// one-use property receipt. Never reconstructable from an admitted row.
+struct MarkedPropertyIdentity {
+    request: AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    database: super::store_state::DatabaseIncarnation,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    intent_id: uuid::Uuid,
+}
+
+impl MarkedPropertyIdentity {
+    fn expect<'a>(&'a self, action: &'a AdmittedPropertyAction) -> ExpectedLocalAutomatic<'a> {
+        ExpectedLocalAutomatic {
+            request: &self.request,
+            expires_at: self.expires_at,
+            record: action.record(),
+        }
+    }
+}
+
+/// Successful admission handoff from the actual marked transaction. The
+/// ordinary property reader cannot construct this owned value.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct MarkedAdmittedPropertyAction(AdmittedPropertyAction, MarkedPropertyIdentity);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl MarkedAdmittedPropertyAction {
+    pub(super) fn committed(
+        action: AdmittedPropertyAction,
+        request: AutomaticAdmission,
+        expires_at: DateTime<Utc>,
+        database: super::store_state::DatabaseIncarnation,
+        intent_id: uuid::Uuid,
+    ) -> Self {
+        Self(
+            action,
+            MarkedPropertyIdentity {
+                request,
+                expires_at,
+                database,
+                intent_id,
+            },
+        )
+    }
+
+    pub fn action(&self) -> &AdmittedPropertyAction {
+        &self.0
+    }
+
+    pub(super) fn matches_marker(
+        &self,
+        database: super::store_state::DatabaseIncarnation,
+        intent_id: uuid::Uuid,
+    ) -> bool {
+        self.1.database == database && self.1.intent_id == intent_id
+    }
+}
 
 impl PermittedPropertyAction {
     pub fn action(&self) -> &AdmittedPropertyAction {
         &self.0
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn matches_marker(
+        &self,
+        database: super::store_state::DatabaseIncarnation,
+        intent_id: uuid::Uuid,
+    ) -> bool {
+        self.1.as_ref().is_some_and(|identity| {
+            identity.database == database && identity.intent_id == intent_id
+        })
     }
 }
 
@@ -1347,7 +1467,26 @@ pub async fn permit_admitted_property_action(
         || Ok(()),
     )
     .await?;
-    Ok(permitted.then_some(PermittedPropertyAction(expected)))
+    Ok(permitted.then_some(PermittedPropertyAction(expected, None)))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn permit_marked_property_action(
+    pool: &SqlitePool,
+    expected: MarkedAdmittedPropertyAction,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<Option<PermittedPropertyAction>, RoutineStoreError> {
+    let MarkedAdmittedPropertyAction(action, identity) = expected;
+    let permitted = permit_automatic_action_inner(
+        pool,
+        &action.record.routine_run_id,
+        identity.request.admission.runtime,
+        Some(&action),
+        Some(&identity.expect(&action)),
+        recheck,
+    )
+    .await?;
+    Ok(permitted.then_some(PermittedPropertyAction(action, Some(Box::new(identity)))))
 }
 
 /// Recheck read-only evidence after the exact successful permit and before
@@ -1365,8 +1504,19 @@ pub async fn verify_permitted_property_action(
         "action_permitted",
     )
     .await?;
+    let current = current.is_some_and(|current| current.same_as(&permit.0));
+    let exact_local = if let Some(identity) = &permit.1 {
+        exact_marked_local_action_permitted(
+            &mut transaction,
+            permit.0.record(),
+            &identity.expect(&permit.0),
+        )
+        .await?
+    } else {
+        true
+    };
     transaction.commit().await?;
-    Ok(current.is_some_and(|current| current.same_as(&permit.0)))
+    Ok(current && exact_local)
 }
 
 pub async fn fail_admitted_property_action(
@@ -1385,6 +1535,32 @@ pub async fn fail_admitted_property_action(
         RoutineRunTerminalStatus::Failed,
         Some(RoutineRunReasonCode::DispatchFailed),
         Some(detail),
+        None,
+        || Ok(()),
+    )
+    .await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) async fn fail_marked_property_action(
+    pool: &SqlitePool,
+    expected: MarkedAdmittedPropertyAction,
+    observed_at: DateTime<Utc>,
+    detail: &str,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    let MarkedAdmittedPropertyAction(action, identity) = expected;
+    settle_property_action(
+        pool,
+        action,
+        identity.request.admission.runtime,
+        "admitted",
+        observed_at,
+        RoutineRunTerminalStatus::Failed,
+        Some(RoutineRunReasonCode::DispatchFailed),
+        Some(detail),
+        Some(&identity),
+        recheck,
     )
     .await
 }
@@ -1395,6 +1571,20 @@ pub async fn settle_permitted_property_action(
     owner: RoutineExecutionOwner,
     observed_at: DateTime<Utc>,
     outcome: Result<(), &str>,
+) -> Result<RoutineRunChangeResult, RoutineStoreError> {
+    if permit.1.is_some() {
+        return Ok(RoutineRunChangeResult::InvalidTransition);
+    }
+    settle_permitted_property_action_on(pool, permit, owner, observed_at, outcome, || Ok(())).await
+}
+
+pub(super) async fn settle_permitted_property_action_on(
+    pool: &SqlitePool,
+    permit: PermittedPropertyAction,
+    owner: RoutineExecutionOwner,
+    observed_at: DateTime<Utc>,
+    outcome: Result<(), &str>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     let (status, reason, detail) = match outcome {
         Ok(()) => (RoutineRunTerminalStatus::Done, None, None),
@@ -1413,6 +1603,8 @@ pub async fn settle_permitted_property_action(
         status,
         reason,
         detail,
+        permit.1.as_deref(),
+        recheck,
     )
     .await
 }
@@ -1426,8 +1618,11 @@ async fn settle_property_action(
     status: RoutineRunTerminalStatus,
     reason: Option<RoutineRunReasonCode>,
     detail: Option<&str>,
+    local: Option<&MarkedPropertyIdentity>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
 ) -> Result<RoutineRunChangeResult, RoutineStoreError> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    recheck()?;
     let Some(current) = read_property_action_on(
         &mut transaction,
         &expected.record.routine_run_id,
@@ -1438,6 +1633,20 @@ async fn settle_property_action(
     .filter(|current| current.same_as(&expected)) else {
         return Ok(RoutineRunChangeResult::InvalidTransition);
     };
+    if let Some(identity) = local {
+        let Some(journal) =
+            journal_by_run(&mut transaction, &current.record.routine_run_id).await?
+        else {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        };
+        if !identity
+            .expect(&expected)
+            .matches(&mut transaction, &journal, &current.record)
+            .await?
+        {
+            return Ok(RoutineRunChangeResult::InvalidTransition);
+        }
+    }
     let result = operational::apply_run_change(
         &mut transaction,
         &current.record,
@@ -1451,6 +1660,56 @@ async fn settle_property_action(
         false,
     )
     .await?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(identity) = local
+        && result == RoutineRunChangeResult::Applied
+    {
+        // Confirm the exact row and event outcome while still in the actual
+        // settlement writer. The ordinary Applied value alone is not a
+        // discovery clearance receipt (e.g. a refused/ignored SQL write).
+        let settled = operational::run_by_id(&mut transaction, &current.record.routine_run_id)
+            .await?
+            .ok_or_else(|| invalid("missing settled marked property row"))?;
+        let journal = journal_by_run(&mut transaction, &settled.routine_run_id)
+            .await?
+            .ok_or_else(|| invalid("missing settled marked property journal"))?;
+        let queue_state = if status == RoutineRunTerminalStatus::Done {
+            "completed"
+        } else {
+            "failed"
+        };
+        let snapshot = property_snapshot_on(
+            &mut transaction,
+            &journal,
+            &settled,
+            owner,
+            phase,
+            queue_state,
+        )
+        .await?
+        .ok_or_else(|| invalid("missing settled marked property event"))?;
+        let mut immutable = settled.clone();
+        immutable.terminal_status = expected.record.terminal_status;
+        immutable.terminal_reason = expected.record.terminal_reason.clone();
+        immutable.reason_code = expected.record.reason_code.clone();
+        immutable.terminal_observed_at = expected.record.terminal_observed_at.clone();
+        immutable.updated_at = expected.record.updated_at.clone();
+        immutable.session_status = expected.record.session_status.clone();
+        if settled.terminal_status != Some(status)
+            || settled.terminal_observed_at.as_deref()
+                != Some(operational::timestamp(observed_at).as_str())
+            || !definitive_property_settlement(&mut transaction, &settled).await?
+            || !identity
+                .expect(&expected)
+                .matches(&mut transaction, &journal, &immutable)
+                .await?
+            || snapshot.queue_key != expected.queue_key
+            || snapshot.event_key != expected.event_key
+            || snapshot.payload_json != expected.payload_json
+        {
+            return Err(invalid("marked property settlement not confirmed"));
+        }
+    }
     transaction.commit().await?;
     Ok(result)
 }

@@ -1932,6 +1932,19 @@ fn prepared_schedule(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn admit_marked_local_acp_fixture(
+    pool: &SqlitePool,
+    request: &AutomaticAdmission,
+    expires_at: DateTime<Utc>,
+    recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+) -> Result<(AutomaticAdmitResult, bool), RoutineStoreError> {
+    let (result, no_effect, property) =
+        admit_marked_local_automatic(pool, request, expires_at, recheck).await?;
+    assert!(property.is_none());
+    Ok((result, no_effect))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
     let root = tempfile::tempdir().unwrap();
@@ -1942,7 +1955,7 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
     let expiration = date(NEXT).unwrap();
 
     assert!(
-        admit_marked_local_automatic(&db, &request, expiration, || Err(invalid(
+        admit_marked_local_acp_fixture(&db, &request, expiration, || Err(invalid(
             "host changed after BEGIN"
         )))
         .await
@@ -1953,7 +1966,7 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
     assert_eq!(current_schedule(&db).await, schedule_state(BEFORE, DUE));
 
     let (AutomaticAdmitResult::Admitted(record), false) =
-        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &request, expiration, || Ok(()))
             .await
             .unwrap()
     else {
@@ -2013,20 +2026,20 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
 
     let replay = prepared_schedule("repo", "distinct", execution);
     assert_eq!(
-        admit_marked_local_automatic(&db, &replay, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &replay, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Consumed, true)
     );
     assert_eq!(
-        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &request, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Consumed, false)
     );
     let other_key = prepared_schedule("different-repo", "blocked", execution);
     assert_eq!(
-        admit_marked_local_automatic(&db, &other_key, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &other_key, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Blocked, true)
@@ -2040,7 +2053,7 @@ async fn marked_automatic_local_definite_claim_and_exact_one_use_permission() {
         },
     );
     assert_eq!(
-        admit_marked_local_automatic(&db, &foreign, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &foreign, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Blocked, false)
@@ -2059,7 +2072,7 @@ async fn marked_automatic_local_stale_legacy_consumed_and_pending_intent() {
     let request = prepared_schedule("repo", "candidate", owner);
     let expiration = date(NEXT).unwrap();
     assert_eq!(
-        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &request, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Stale, true)
@@ -2069,7 +2082,7 @@ async fn marked_automatic_local_stale_legacy_consumed_and_pending_intent() {
     sqlx::query("INSERT INTO routine_automatic_admissions (run_key, owner_path, routine_id, routine_run_id, phase) VALUES ('orphan', ?, ?, 'other-run', 'action_permitted')")
         .bind(request.owner_path()).bind(request.routine_id()).execute(&db).await.unwrap();
     assert_eq!(
-        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &request, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Stale, false)
@@ -2097,7 +2110,7 @@ async fn marked_automatic_local_stale_legacy_consumed_and_pending_intent() {
     ));
     // Existing persisted remote preparation, not a CAS or external action.
     assert_eq!(
-        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &request, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Blocked, false)
@@ -2112,11 +2125,104 @@ async fn marked_automatic_local_stale_legacy_consumed_and_pending_intent() {
         .bind(request.run_key()).bind(request.routine_id()).bind(CLAIM).bind(NEXT)
         .execute(&db).await.unwrap();
     assert_eq!(
-        admit_marked_local_automatic(&db, &request, expiration, || Ok(()))
+        admit_marked_local_acp_fixture(&db, &request, expiration, || Ok(()))
             .await
             .unwrap(),
         (AutomaticAdmitResult::Consumed, true)
     );
     assert_eq!(run_count(&db).await, 0);
     assert_eq!(current_schedule(&db).await, schedule_state(CLAIM, NEXT));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn marked_local_property_captures_actual_event_before_separate_permission() {
+    let root = tempfile::tempdir().unwrap();
+    let db = pool(&root.path().join("property.db")).await;
+    seed_event(&db).await;
+    let template = event_request("repo", "property", runtime());
+    let fingerprint = super::super::parser::execution_fingerprint(&template.definition);
+    let request = AutomaticAdmission::new(
+        "repo",
+        template.coordination.clone(),
+        NewAdmittedRoutineRun {
+            definition_fingerprint: &fingerprint,
+            ..template.run().unwrap()
+        },
+    )
+    .unwrap();
+    sqlx::query("UPDATE routine_event_queue SET definition_fingerprint=? WHERE queue_key='queue'")
+        .bind(&fingerprint)
+        .execute(&db)
+        .await
+        .unwrap();
+    let expires = date(NEXT).unwrap();
+    assert!(
+        admit_marked_local_automatic(&db, &request, expires, || Err(invalid(
+            "host changed after acquiring writer"
+        )))
+        .await
+        .is_err()
+    );
+    assert_eq!(run_count(&db).await, 0);
+    assert_eq!(local_claim_count(&db).await, 0);
+    let (AutomaticAdmitResult::Admitted(record), false, Some(action)) =
+        admit_marked_local_automatic(&db, &request, expires, || Ok(()))
+            .await
+            .unwrap()
+    else {
+        panic!("actual committed event admission")
+    };
+    assert_eq!(action.record(), record.as_ref());
+    assert_eq!(
+        event_state(&db).await,
+        ("active".into(), Some("property".into()))
+    );
+    assert_eq!(local_claim_count(&db).await, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='property'"
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        "admitted"
+    );
+    let expected = ExpectedLocalAutomatic {
+        request: &request,
+        expires_at: expires,
+        record: &record,
+    };
+    // The ACP permit wrapper may not consume the property's permission.
+    assert!(
+        !permit_marked_local_automatic_action(&db, expected, || Ok(()))
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE routine_event_queue SET payload_json=json_set(payload_json,'$.origin','other') WHERE queue_key='queue'").execute(&db).await.unwrap();
+    assert!(
+        !permit_automatic_action_inner(
+            &db,
+            "property",
+            request.admission.runtime,
+            Some(&action),
+            Some(&ExpectedLocalAutomatic {
+                request: &request,
+                expires_at: expires,
+                record: &record
+            }),
+            || Ok(())
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='property'"
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        "admitted"
+    );
 }

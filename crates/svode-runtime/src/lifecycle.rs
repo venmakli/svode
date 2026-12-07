@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 use svode_agents::identity::SessionKey;
 use svode_core::routines::boot_witness::RoutineBootScope;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use svode_core::routines::model::RoutineRunAdmission;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -18,6 +20,8 @@ use crate::registry::{ChannelReply, Invocation, decode_parameters, encode_result
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::routine_execution::boot_witness::VerifiedNeverStartedRoutine;
 use crate::routine_execution::boot_witness::VerifiedRoutineScopeRelease;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::routine_execution::property_action::VerifiedPropertyRoutineClearance;
 use crate::{Capability, ChannelCapability, Kind, RuntimeError, Scope};
 
 pub mod local_automation;
@@ -173,9 +177,35 @@ struct RetainedRoutineWork {
     generation: Arc<()>,
     claim: ProjectLease,
     project_root: PathBuf,
-    scope: RoutineBootScope,
-    scope_id: Uuid,
+    intent: RetainedRoutineIntent,
     actionable: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RetainedRoutineIntent {
+    Agent {
+        scope: RoutineBootScope,
+        scope_id: Uuid,
+    },
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Property(Box<PropertyRoutineIntent>),
+}
+
+impl RetainedRoutineIntent {
+    fn matches_agent(&self, scope: &RoutineBootScope, scope_id: Uuid) -> bool {
+        matches!(self, Self::Agent { scope: actual, scope_id: id } if actual == scope && *id == scope_id)
+    }
+}
+
+/// Distinct no-process identity of one exact property action. It is bound
+/// to the original ordinary addressed operation, marker and claim generation.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PropertyRoutineIntent {
+    pub(crate) intent_id: Uuid,
+    pub(crate) routine_id: String,
+    pub(crate) run_id: String,
+    pub(crate) admission: RoutineRunAdmission,
 }
 
 impl RetainedRoutineWork {
@@ -395,17 +425,87 @@ impl Lifecycle {
         scope: &RoutineBootScope,
         scope_id: Uuid,
     ) -> Option<RoutineWorkProtection> {
-        if !Arc::ptr_eq(&self.0, &work.owner.0)
-            || self.0.instance_id != scope.runtime.instance_id
+        if self.0.instance_id != scope.runtime.instance_id
             || expected_project.machine_id != scope.runtime.machine_id
             || expected_project.project_id != scope.project_id
             || scope_id.is_nil()
-            || claim.validate(project_root).is_err()
         {
             return None;
         }
+        self.protect_routine_intent(
+            work,
+            expected_project,
+            expected_work,
+            claim,
+            project_root,
+            RetainedRoutineIntent::Agent {
+                scope: scope.clone(),
+                scope_id,
+            },
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn protect_property_routine_work(
+        &self,
+        work: &WorkLease,
+        expected_project: &ProjectAddress,
+        expected_work: &Work,
+        claim: &ProjectLease,
+        project_root: &Path,
+        intent: &PropertyRoutineIntent,
+    ) -> Option<RoutineWorkProtection> {
+        if self.0.instance_id != intent.admission.runtime.instance_id
+            || expected_project.machine_id != intent.admission.runtime.machine_id
+            || expected_project.project_id != intent.admission.project_id
+            || intent.intent_id.is_nil()
+            || !matches!(expected_work, Work::Operation { operation, address: RequestAddress::Space { project, space_id } }
+                if operation == crate::routine_execution::property_action::PROPERTY_ACTION_WORK_OPERATION
+                    && project == expected_project
+                    && space_id.as_deref().unwrap_or("root") == intent.admission.owner.space_id)
+        {
+            return None;
+        }
+        self.protect_routine_intent(
+            work,
+            expected_project,
+            expected_work,
+            claim,
+            project_root,
+            RetainedRoutineIntent::Property(Box::new(intent.clone())),
+        )
+    }
+
+    fn protect_routine_intent(
+        &self,
+        work: &WorkLease,
+        expected_project: &ProjectAddress,
+        expected_work: &Work,
+        claim: &ProjectLease,
+        project_root: &Path,
+        intent: RetainedRoutineIntent,
+    ) -> Option<RoutineWorkProtection> {
+        if !Arc::ptr_eq(&self.0, &work.owner.0) || claim.validate(project_root).is_err() {
+            return None;
+        }
         let mut state = self.0.state.lock().ok()?;
-        if state.agent_work(work.id) != Some((expected_project, expected_work)) {
+        let current = match &intent {
+            RetainedRoutineIntent::Agent { .. } => {
+                state.agent_work(work.id) == Some((expected_project, expected_work))
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            RetainedRoutineIntent::Property(_) => {
+                !state.stopping
+                    && !state.retiring.contains_key(expected_project)
+                    && !state.retired.contains(expected_project)
+                    && state.work_projects.get(&work.id) == Some(expected_project)
+                    && state
+                        .work
+                        .get(&work.id)
+                        .is_some_and(|entry| entry.work == *expected_work)
+            }
+        };
+        if !current {
             return None;
         }
         if state
@@ -429,8 +529,7 @@ impl Lifecycle {
             generation,
             claim: claim.clone(),
             project_root: project_root.to_path_buf(),
-            scope: scope.clone(),
-            scope_id,
+            intent,
             actionable: true,
         });
         // Confirmation must not survive a change in interruptibility,
@@ -799,10 +898,24 @@ impl RoutineWorkProtection {
             };
             !state.stopping
                 && self.entry(&state).is_some_and(|entry| {
-                    entry.scope == *scope
-                        && entry.scope_id == scope_id
+                    entry.intent.matches_agent(scope, scope_id)
                         && entry.claim.matches_generation(&claim.observe_generation())
                 })
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_property(
+        &self,
+        claim: &ProjectLease,
+        intent: &PropertyRoutineIntent,
+    ) -> bool {
+        self.owner.upgrade().is_some_and(|owner| {
+            let Ok(state) = owner.state.lock() else { return false; };
+            !state.stopping && self.entry(&state).is_some_and(|entry| {
+                entry.actionable && matches!(&entry.intent, RetainedRoutineIntent::Property(actual) if actual.as_ref() == intent)
+                    && entry.claim.matches_generation(&claim.observe_generation())
+            })
         })
     }
 
@@ -826,8 +939,7 @@ impl RoutineWorkProtection {
         let state = owner.state.lock().ok()?;
         let protection = self.entry(&state)?;
         if state.agent_work(self.work_id) != Some((&work.project, &work.work))
-            || protection.scope != *scope
-            || protection.scope_id != scope_id
+            || !protection.intent.matches_agent(scope, scope_id)
             || !protection
                 .claim
                 .matches_generation(&claim.observe_generation())
@@ -867,7 +979,7 @@ impl RoutineWorkProtection {
         if !self.same_generation(proof.protection()) {
             return false;
         }
-        self.release_generation(proof.scope(), proof.scope_id())
+        self.release_generation(|intent| intent.matches_agent(proof.scope(), proof.scope_id()))
     }
 
     /// Distinct from a terminal outcome or positive cessation, this is the
@@ -878,10 +990,18 @@ impl RoutineWorkProtection {
         if !self.same_generation(proof.protection()) {
             return false;
         }
-        self.release_generation(proof.scope(), proof.scope_id())
+        self.release_generation(|intent| intent.matches_agent(proof.scope(), proof.scope_id()))
     }
 
-    fn release_generation(&self, scope: &RoutineBootScope, scope_id: Uuid) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn release_property(&self, proof: &VerifiedPropertyRoutineClearance<'_>) -> bool {
+        if !self.same_generation(proof.protection()) {
+            return false;
+        }
+        self.release_generation(|intent| matches!(intent, RetainedRoutineIntent::Property(actual) if actual.as_ref() == proof.intent()))
+    }
+
+    fn release_generation(&self, matches: impl FnOnce(&RetainedRoutineIntent) -> bool) -> bool {
         let Some(owner) = self.owner.upgrade() else {
             return false;
         };
@@ -889,7 +1009,7 @@ impl RoutineWorkProtection {
             let mut state = owner.state.lock().unwrap();
             if self
                 .entry(&state)
-                .is_none_or(|entry| entry.scope != *scope || entry.scope_id != scope_id)
+                .is_none_or(|entry| !matches(&entry.intent))
             {
                 return false;
             }

@@ -120,13 +120,31 @@ impl VerifiedDiscoveryStore<'_> {
                 request,
                 expires_at,
             } => {
-                let (result, no_effect) = automatic_admission::admit_marked_local_automatic(
-                    &self.entry.pool,
-                    request,
-                    *expires_at,
-                    &check,
-                )
-                .await?;
+                let (result, no_effect, property) =
+                    automatic_admission::admit_marked_local_automatic(
+                        &self.entry.pool,
+                        request,
+                        *expires_at,
+                        &check,
+                    )
+                    .await?;
+                if let Some(action) = property {
+                    // Property has its own existing one-use permit at the
+                    // actual Page executor. Do not consume it on admission.
+                    self.recheck_incarnation()?;
+                    return Ok((
+                        MarkedRoutineAdmitResult::LocalPropertyAdmitted(Box::new(
+                            automatic_admission::MarkedAdmittedPropertyAction::committed(
+                                action,
+                                (*request).clone(),
+                                *expires_at,
+                                self.identity,
+                                intent_id,
+                            ),
+                        )),
+                        None,
+                    ));
+                }
                 if let automatic_admission::AutomaticAdmitResult::Admitted(record) = &result {
                     // The admission transaction has committed. The existing
                     // separate automatic action-permission transaction must
@@ -151,6 +169,86 @@ impl VerifiedDiscoveryStore<'_> {
         };
         self.recheck_incarnation()?;
         Ok((result, no_effect.then_some(proof)))
+    }
+
+    /// The same marker-bound verified store and the actual admitted
+    /// handoff are both mandatory for the existing property writer gate.
+    pub async fn permit_marked_property_action(
+        &self,
+        intent_id: uuid::Uuid,
+        action: super::automatic_admission::MarkedAdmittedPropertyAction,
+        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    ) -> Result<Option<super::automatic_admission::PermittedPropertyAction>, RoutineStoreError>
+    {
+        if !action.matches_marker(self.identity, intent_id) {
+            return Err(unavailable_file());
+        }
+        self.recheck_incarnation()?;
+        let permit = super::automatic_admission::permit_marked_property_action(
+            &self.entry.pool,
+            action,
+            || {
+                self.recheck_incarnation()?;
+                recheck()
+            },
+        )
+        .await?;
+        self.recheck_incarnation()?;
+        Ok(permit)
+    }
+
+    pub async fn fail_marked_property_action(
+        &self,
+        intent_id: uuid::Uuid,
+        action: super::automatic_admission::MarkedAdmittedPropertyAction,
+        detail: &str,
+        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        if !action.matches_marker(self.identity, intent_id) {
+            return Err(unavailable_file());
+        }
+        self.recheck_incarnation()?;
+        let result = super::automatic_admission::fail_marked_property_action(
+            &self.entry.pool,
+            action,
+            chrono::Utc::now(),
+            detail,
+            || {
+                self.recheck_incarnation()?;
+                recheck()
+            },
+        )
+        .await?;
+        self.recheck_incarnation()?;
+        Ok(result)
+    }
+
+    pub async fn settle_marked_property_action(
+        &self,
+        intent_id: uuid::Uuid,
+        permit: super::automatic_admission::PermittedPropertyAction,
+        owner: super::model::RoutineExecutionOwner,
+        outcome: Result<(), &str>,
+        recheck: impl FnOnce() -> Result<(), RoutineStoreError>,
+    ) -> Result<super::operational::RoutineRunChangeResult, RoutineStoreError> {
+        if !permit.matches_marker(self.identity, intent_id) {
+            return Err(unavailable_file());
+        }
+        self.recheck_incarnation()?;
+        let result = super::automatic_admission::settle_permitted_property_action_on(
+            &self.entry.pool,
+            permit,
+            owner,
+            chrono::Utc::now(),
+            outcome,
+            || {
+                self.recheck_incarnation()?;
+                recheck()
+            },
+        )
+        .await?;
+        self.recheck_incarnation()?;
+        Ok(result)
     }
 
     pub async fn read_exact_settlement(
@@ -206,6 +304,7 @@ impl MarkedRoutineAdmission<'_> {
 pub enum MarkedRoutineAdmitResult {
     Manual(Box<super::operational::RoutineRunAdmitResult>),
     LocalAutomatic(super::automatic_admission::AutomaticAdmitResult),
+    LocalPropertyAdmitted(Box<super::automatic_admission::MarkedAdmittedPropertyAction>),
 }
 
 /// Opaque observation produced only by the definite non-admission branch

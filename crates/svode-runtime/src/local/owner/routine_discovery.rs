@@ -14,13 +14,19 @@ use serde::{Deserialize, Serialize};
 use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_core::routines::{
     RoutineStoreError,
+    automatic_admission::{MarkedAdmittedPropertyAction, PermittedPropertyAction},
     boot_witness::RoutinePhysicalBootBinding,
     model::{
         RoutineActionType, RoutineExecutionAgent, RoutineExecutionOwner, RoutineOwnerDescriptor,
         RoutineOwnerKind,
     },
-    operational::{DiscoveryRunIdentity, NewAdmittedRoutineRun, validate_admission},
-    store_state::{DatabaseIncarnation, MarkedRoutineAdmission, MarkedRoutineAdmitResult},
+    operational::{
+        DiscoveryRunIdentity, NewAdmittedRoutineRun, RoutineRunChangeResult, validate_admission,
+    },
+    store_state::{
+        DatabaseIncarnation, MarkedRoutineAdmission, MarkedRoutineAdmitResult,
+        VerifiedDiscoveryStore,
+    },
 };
 use svode_core::runtime::identity::RuntimeIdentity;
 use uuid::Uuid;
@@ -512,6 +518,33 @@ fn names_in(directory: &File) -> Result<BTreeSet<CString>, RoutineDiscoveryError
     Ok(result)
 }
 
+pub(crate) enum MarkedPropertySettlement<'a> {
+    BeforeAction {
+        action: Box<MarkedAdmittedPropertyAction>,
+        detail: &'a str,
+    },
+    Permitted {
+        permit: Box<PermittedPropertyAction>,
+        outcome: Result<(), &'a str>,
+    },
+}
+
+impl MarkerBinding {
+    fn discovery_identity(&self) -> DiscoveryRunIdentity<'_> {
+        let binding = self;
+        DiscoveryRunIdentity {
+            project_id: &binding.project_id,
+            owner: &binding.owner,
+            routine_id: &binding.routine_id,
+            run_id: &binding.routine_run_id,
+            runtime: binding.runtime,
+            action: binding.action,
+            execution_scope_id: binding.execution_scope_id,
+            physical: &binding.physical,
+        }
+    }
+}
+
 impl LocalOwner {
     fn discovery_transaction(
         &self,
@@ -782,7 +815,7 @@ impl LocalOwner {
         runtime: &ProjectRuntime,
         marker: &RoutineDiscoveryMarker,
         request: &MarkedRoutineAdmission<'_>,
-        current_work: impl Fn() -> bool,
+        current_work: impl Fn() -> bool + Sync,
     ) -> Result<(MarkedRoutineAdmitResult, bool), RoutineDiscoveryError> {
         let binding = &marker.0.binding;
         let run = request.run()?;
@@ -795,6 +828,49 @@ impl LocalOwner {
             || binding.action != run.definition.action.kind()
             || binding.execution_scope_id != run.admission.execution_scope_id
         {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        self.with_current_marked_store(
+            host,
+            lease,
+            runtime,
+            marker,
+            current_work,
+            async |verified, check| {
+                let (result, no_effect) = verified
+                    .admit_marked_routine(binding.intent_id, request, check)
+                    .await?;
+                let clear = if let Some(proof) = no_effect {
+                    if !proof.matches(binding.database, binding.intent_id, request) {
+                        return Err(RoutineDiscoveryError::Unverified);
+                    }
+                    true
+                } else {
+                    false
+                };
+                Ok((result, clear))
+            },
+        )
+        .await
+    }
+
+    /// Use the *same* marked store/namespace owner for admission, permit
+    /// and exact property settlement. Only its specific operations derive
+    /// clearance; no arbitrary marker deletion is exposed.
+    async fn with_current_marked_store<T>(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        current_work: impl Fn() -> bool + Sync,
+        operation: impl AsyncFnOnce(
+            &VerifiedDiscoveryStore<'_>,
+            &(dyn Fn() -> Result<(), RoutineStoreError> + Sync),
+        ) -> Result<(T, bool), RoutineDiscoveryError>,
+    ) -> Result<(T, bool), RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        if binding.runtime.instance_id != host.identity().instance_id {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let source = self.observe_marker_source(host, lease, runtime, marker)?;
@@ -829,30 +905,26 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let snapshot = observed.metadata()?;
-        let (result, no_effect) = verified
-            .admit_marked_routine(binding.intent_id, request, || {
-                let check = || -> Result<(), RoutineDiscoveryError> {
-                    self.recheck_discovery_namespace(host, &transaction, &namespace)?;
-                    recheck()?;
-                    let (actual, file) = namespace.read(&name, false)?;
-                    if actual != current || !same_snapshot(&snapshot, &file.metadata()?) {
-                        return Err(RoutineDiscoveryError::Unverified);
-                    }
-                    Ok(())
-                };
-                check().map_err(|_| {
-                    RoutineStoreError::General(
-                        "prepared marked admission evidence changed before the write".into(),
-                    )
-                })
+        let check = || {
+            let check = || -> Result<(), RoutineDiscoveryError> {
+                self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+                recheck()?;
+                let (actual, file) = namespace.read(&name, false)?;
+                if actual != current || !same_snapshot(&snapshot, &file.metadata()?) {
+                    return Err(RoutineDiscoveryError::Unverified);
+                }
+                Ok(())
+            };
+            check().map_err(|_| {
+                RoutineStoreError::General(
+                    "prepared marked action evidence changed before the write".into(),
+                )
             })
-            .await?;
+        };
+        let (result, clear) = operation(&verified, &check).await?;
         self.recheck_discovery_namespace(host, &transaction, &namespace)?;
         recheck()?;
-        if let Some(proof) = no_effect {
-            if !proof.matches(binding.database, binding.intent_id, request) {
-                return Err(RoutineDiscoveryError::Unverified);
-            }
+        if clear {
             namespace.unlink_observed(&name, &current, &observed, &snapshot)?;
             self.recheck_discovery_namespace(host, &transaction, &namespace)?;
             recheck()?;
@@ -863,6 +935,98 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok((result, false))
+    }
+
+    pub(crate) async fn permit_marked_property_action(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        action: MarkedAdmittedPropertyAction,
+        current_work: impl Fn() -> bool + Sync,
+    ) -> Result<Option<PermittedPropertyAction>, RoutineDiscoveryError> {
+        let (permit, _) = self
+            .with_current_marked_store(
+                host,
+                lease,
+                runtime,
+                marker,
+                current_work,
+                async |verified, check| {
+                    Ok((
+                        verified
+                            .permit_marked_property_action(marker.intent_id(), action, check)
+                            .await?,
+                        false,
+                    ))
+                },
+            )
+            .await?;
+        Ok(permit)
+    }
+
+    pub(crate) async fn settle_marked_property_action(
+        &self,
+        host: &RuntimeHost,
+        lease: &ProjectLease,
+        runtime: &ProjectRuntime,
+        marker: &RoutineDiscoveryMarker,
+        settlement: MarkedPropertySettlement<'_>,
+        current_work: impl Fn() -> bool + Sync,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let binding = &marker.0.binding;
+        if binding.action != RoutineActionType::UpdateProperties
+            || binding.execution_scope_id.is_some()
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let (_, cleared) = self
+            .with_current_marked_store(
+                host,
+                lease,
+                runtime,
+                marker,
+                current_work,
+                async |verified, check| {
+                    let result = match settlement {
+                        MarkedPropertySettlement::BeforeAction { action, detail } => {
+                            verified
+                                .fail_marked_property_action(
+                                    binding.intent_id,
+                                    *action,
+                                    detail,
+                                    check,
+                                )
+                                .await?
+                        }
+                        MarkedPropertySettlement::Permitted { permit, outcome } => {
+                            verified
+                                .settle_marked_property_action(
+                                    binding.intent_id,
+                                    *permit,
+                                    binding.runtime,
+                                    outcome,
+                                    check,
+                                )
+                                .await?
+                        }
+                    };
+                    if result != RoutineRunChangeResult::Applied
+                        || !verified
+                            .read_exact_settlement(&binding.discovery_identity())
+                            .await?
+                    {
+                        return Err(RoutineDiscoveryError::Unverified);
+                    }
+                    Ok(((), true))
+                },
+            )
+            .await?;
+        if !cleared {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        Ok(())
     }
 
     /// Clear only this opaque observed marker after confirming the exact
@@ -911,16 +1075,7 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let snapshot = observed.metadata()?;
-        let exact = DiscoveryRunIdentity {
-            project_id: &binding.project_id,
-            owner: &binding.owner,
-            routine_id: &binding.routine_id,
-            run_id: &binding.routine_run_id,
-            runtime: binding.runtime,
-            action: binding.action,
-            execution_scope_id: binding.execution_scope_id,
-            physical: &binding.physical,
-        };
+        let exact = binding.discovery_identity();
         if !verified.read_exact_settlement(&exact).await? {
             return Err(RoutineDiscoveryError::Unverified);
         }
@@ -928,6 +1083,30 @@ impl LocalOwner {
         recheck()?;
         namespace.unlink_observed(&name, &current, &observed, &snapshot)?;
         self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        Ok(())
+    }
+
+    /// Compatibility for the isolated unmarked property executor. Do
+    /// not reconstruct a prepared marked handoff from its admitted row;
+    /// absent inventory is not continuity evidence or production authority.
+    /// Busy/unreadable evidence refuses without waiting behind a marked
+    /// transaction that may itself be waiting for the SQLite writer.
+    pub(crate) fn verify_unmarked_property_run(
+        &self,
+        host: &RuntimeHost,
+        project_id: &str,
+        run_id: &str,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let transaction = self.try_discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let markers = namespace.inventory()?;
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        if markers
+            .iter()
+            .any(|marker| marker.project_id() == project_id && marker.routine_run_id() == run_id)
+        {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
         Ok(())
     }
 
