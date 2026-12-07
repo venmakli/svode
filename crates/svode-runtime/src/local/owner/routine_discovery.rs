@@ -28,7 +28,7 @@ use svode_core::routines::{
         VerifiedDiscoveryStore,
     },
 };
-use svode_core::runtime::identity::RuntimeIdentity;
+use svode_core::runtime::identity::{CallerIdentity, RuntimeIdentity};
 use uuid::Uuid;
 
 use super::{
@@ -43,6 +43,10 @@ use crate::{
         RoutineBootRecoveryError, resolve_registered_routine_source,
     },
 };
+
+#[path = "routine_discovery_continuity.rs"]
+mod continuity;
+use continuity::{AnchorObservation, InstallationDirectory, MAX_MARKERS};
 
 const RESERVED_PREFIX: &str = "routine-discovery-";
 const PREFIX: &str = "routine-discovery-v1-";
@@ -60,6 +64,15 @@ pub enum RoutineDiscoveryError {
     Unverified,
     #[error("Cannot access Routine discovery evidence: {0}")]
     Io(#[from] io::Error),
+}
+
+/// Read-only diagnostic observation, never a discovery inventory or a
+/// recovery/admission credential. `None` means even the currently visible
+/// reserved marker records could not all be read; `Some(empty)` without
+/// continuity is not proof that no original marker existed.
+pub struct RoutineDiscoveryDiagnostics {
+    pub continuity_verified: bool,
+    pub observed_intent_ids: Option<Vec<Uuid>>,
 }
 
 /// Host-generated identity of one intended admission; exact retries use the
@@ -251,8 +264,10 @@ struct Namespace {
     dir: StateDir,
     held: File,
     installation: Folder,
+    installation_root: InstallationDirectory,
     identity: Folder,
     machine: Uuid,
+    account: CallerIdentity,
 }
 
 impl Namespace {
@@ -320,9 +335,10 @@ impl Namespace {
         Ok((record, file))
     }
 
-    fn persist(
+    fn persist_marker(
         &self,
         binding: MarkerBinding,
+        existed: bool,
     ) -> Result<RoutineDiscoveryMarker, RoutineDiscoveryError> {
         if !self.valid_binding(&binding) {
             return Err(RoutineDiscoveryError::Unverified);
@@ -337,41 +353,38 @@ impl Namespace {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let name = marker_name(binding.intent_id);
-        let record = match self.open_entry(&name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) {
-            Ok(mut file) => {
-                self.require_private_permissions(&file)?;
-                let record = MarkerRecord {
-                    version: 1,
-                    file: MarkerFile::inspect(&file.metadata()?, self.dir.uid)?,
-                    binding: binding.clone(),
-                };
-                file.write_all(&encode(&record)?)?;
-                file.sync_all()?;
-                // No rename or overwrite. If any of these operations fail,
-                // the incomplete marker stays visible to discovery as a blocker.
-                self.held.sync_all()?;
-                let (readback, _) = self.read(&name, false)?;
-                if readback != record {
-                    return Err(RoutineDiscoveryError::Unverified);
-                }
-                record
+        let record = if existed {
+            // An idempotent retry must already be in the verified anchor;
+            // a lost known marker is not permission to create it again.
+            let (record, file) = self.read(&name, true)?;
+            if record.binding != binding {
+                return Err(RoutineDiscoveryError::Unverified);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let (record, file) = self.read(&name, true)?;
-                if record.binding != binding {
-                    return Err(RoutineDiscoveryError::Unverified);
-                }
-                // An earlier exact write might have failed its sync. An
-                // exact retry must establish durability again before success.
-                file.sync_all()?;
-                self.held.sync_all()?;
-                let (readback, _) = self.read(&name, false)?;
-                if readback != record {
-                    return Err(RoutineDiscoveryError::Unverified);
-                }
-                record
+            file.sync_all()?;
+            self.held.sync_all()?;
+            let (readback, _) = self.read(&name, false)?;
+            if readback != record {
+                return Err(RoutineDiscoveryError::Unverified);
             }
-            Err(error) => return Err(error.into()),
+            record
+        } else {
+            // Exclusive creation only. Unexpected existing data must not
+            // be silently adopted into the previously verified set.
+            let mut file = self.open_entry(&name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
+            self.require_private_permissions(&file)?;
+            let record = MarkerRecord {
+                version: 1,
+                file: MarkerFile::inspect(&file.metadata()?, self.dir.uid)?,
+                binding,
+            };
+            file.write_all(&encode(&record)?)?;
+            file.sync_all()?;
+            self.held.sync_all()?;
+            let (readback, _) = self.read(&name, false)?;
+            if readback != record {
+                return Err(RoutineDiscoveryError::Unverified);
+            }
+            record
         };
         Ok(RoutineDiscoveryMarker(record))
     }
@@ -379,7 +392,7 @@ impl Namespace {
     // Called only after the exact existing settled row was established
     // under this ownership transaction. The original read descriptor and
     // snapshot must still describe the canonical name in the held namespace.
-    fn unlink_observed(
+    fn unlink_observed_marker(
         &self,
         name: &CStr,
         expected: &MarkerRecord,
@@ -409,7 +422,7 @@ impl Namespace {
         Ok(())
     }
 
-    fn inventory(&self) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
+    fn collect_markers(&self) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
         let before = self.held.metadata()?;
         let names = names_in(&self.held)?;
         let mut markers = Vec::with_capacity(names.len());
@@ -511,7 +524,10 @@ fn names_in(directory: &File) -> Result<BTreeSet<CString>, RoutineDiscoveryError
             .and_then(|id| Uuid::parse_str(id).ok())
             .filter(|id| !id.is_nil())
             .ok_or(RoutineDiscoveryError::Unverified)?;
-        if marker_name(id).as_c_str() != name || !result.insert(name.to_owned()) {
+        if marker_name(id).as_c_str() != name
+            || result.len() >= MAX_MARKERS
+            || !result.insert(name.to_owned())
+        {
             return Err(RoutineDiscoveryError::Unverified);
         }
     }
@@ -583,12 +599,16 @@ impl LocalOwner {
         }
         svode_install::require_plain_unix_descriptor_permissions(dir.directory(), &held)
             .map_err(|_| RoutineDiscoveryError::Unverified)?;
+        let installation_root =
+            InstallationDirectory::open(host.config_dir(), installation, dir.uid)?;
         Ok(Namespace {
             dir,
             held,
             installation,
+            installation_root,
             identity,
             machine: machine.id,
+            account,
         })
     }
 
@@ -599,13 +619,17 @@ impl LocalOwner {
         namespace: &Namespace,
     ) -> Result<(), RoutineDiscoveryError> {
         let current = self.checked_discovery_namespace(host, transaction)?;
-        if (current.installation, current.identity, current.machine)
-            != (
-                namespace.installation,
-                namespace.identity,
-                namespace.machine,
-            )
-        {
+        if (
+            current.installation,
+            current.identity,
+            current.machine,
+            current.account,
+        ) != (
+            namespace.installation,
+            namespace.identity,
+            namespace.machine,
+            namespace.account,
+        ) {
             return Err(RoutineDiscoveryError::Unverified);
         }
         let metadata = namespace.held.metadata()?;
@@ -616,7 +640,48 @@ impl LocalOwner {
             return Err(RoutineDiscoveryError::Unverified);
         }
         namespace.require_private_permissions(&namespace.held)?;
+        namespace.installation_root.verify()?;
         Ok(())
+    }
+
+    fn recheck_verified_discovery_namespace(
+        &self,
+        host: &RuntimeHost,
+        transaction: &LockedFile,
+        namespace: &Namespace,
+        anchor: &AnchorObservation,
+    ) -> Result<(), RoutineDiscoveryError> {
+        self.recheck_discovery_namespace(host, transaction, namespace)?;
+        namespace.recheck_continuity(anchor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_fresh_routine_discovery_for_test(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<(), RoutineDiscoveryError> {
+        let transaction = self.discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        // Called only by fresh isolated prepared fixtures before project
+        // claims. Reject prior owner/claim evidence even in that fixture.
+        let expected = BTreeSet::from([
+            "d".to_owned(),
+            "p".to_owned(),
+            super::instance_file(self.identity().instance_id),
+        ]);
+        let actual = std::fs::read_dir(namespace.dir.directory())?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| io::Error::other("unknown owner evidence"))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if actual != expected {
+            return Err(RoutineDiscoveryError::Unverified);
+        }
+        let anchor = namespace.initialize_fresh()?;
+        self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &anchor)
     }
 
     /// Store the original claimed, registered source before durable
@@ -702,9 +767,9 @@ impl LocalOwner {
             let transaction = self.discovery_transaction(host)?;
             let namespace = self.checked_discovery_namespace(host, &transaction)?;
             recheck_source()?;
-            let marker = namespace.persist(validated_binding)?;
-            self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+            let (marker, anchor) = namespace.persist(validated_binding)?;
             recheck_source()?;
+            self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &anchor)?;
             marker
         };
         // No asynchronous wait while holding the ownership transaction.
@@ -720,12 +785,18 @@ impl LocalOwner {
         recheck_source()?;
         let transaction = self.discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let inventory = namespace.verify_continuity()?;
         let (current, _) = namespace.read(&marker_name(intent.id()), false)?;
         if current != marker.0 {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
         recheck_source()?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
         Ok(marker)
     }
 
@@ -787,6 +858,7 @@ impl LocalOwner {
         }
         let transaction = self.try_discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let inventory = namespace.verify_continuity()?;
         let current = self.observe_marker_source(host, lease, runtime, marker)?;
         if current.index_key != source.index_key || current.space_path != source.space_path {
             return Err(RoutineDiscoveryError::Unverified);
@@ -795,12 +867,23 @@ impl LocalOwner {
         if observed != marker.0 {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
         verified.recheck_incarnation()?;
         let current = self.observe_marker_source(host, lease, runtime, marker)?;
         if current.index_key != source.index_key || current.space_path != source.space_path {
             return Err(RoutineDiscoveryError::Unverified);
         }
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
         Ok(())
     }
 
@@ -898,6 +981,7 @@ impl LocalOwner {
         // atomic admission and any permitted marker removal.
         let transaction = self.try_discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let inventory = namespace.verify_continuity()?;
         recheck()?;
         let name = marker_name(binding.intent_id);
         let (current, observed) = namespace.read(&name, false)?;
@@ -907,7 +991,12 @@ impl LocalOwner {
         let snapshot = observed.metadata()?;
         let check = || {
             let check = || -> Result<(), RoutineDiscoveryError> {
-                self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+                self.recheck_verified_discovery_namespace(
+                    host,
+                    &transaction,
+                    &namespace,
+                    &inventory.anchor,
+                )?;
                 recheck()?;
                 let (actual, file) = namespace.read(&name, false)?;
                 if actual != current || !same_snapshot(&snapshot, &file.metadata()?) {
@@ -922,18 +1011,40 @@ impl LocalOwner {
             })
         };
         let (result, clear) = operation(&verified, &check).await?;
-        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
         recheck()?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
         if clear {
-            namespace.unlink_observed(&name, &current, &observed, &snapshot)?;
-            self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+            let after_anchor = namespace.unlink_observed(
+                &inventory.anchor,
+                &name,
+                &current,
+                &observed,
+                &snapshot,
+            )?;
             recheck()?;
+            self.recheck_verified_discovery_namespace(
+                host,
+                &transaction,
+                &namespace,
+                &after_anchor,
+            )?;
             return Ok((result, true));
         }
         let (after, after_file) = namespace.read(&name, false)?;
         if after != current || !same_snapshot(&snapshot, &after_file.metadata()?) {
             return Err(RoutineDiscoveryError::Unverified);
         }
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
         Ok((result, false))
     }
 
@@ -1068,6 +1179,7 @@ impl LocalOwner {
         // lock while another async clearance owns it; busy is a refusal.
         let transaction = self.try_discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let inventory = namespace.verify_continuity()?;
         recheck()?;
         let name = marker_name(binding.intent_id);
         let (current, observed) = namespace.read(&name, false)?;
@@ -1079,10 +1191,17 @@ impl LocalOwner {
         if !verified.read_exact_settlement(&exact).await? {
             return Err(RoutineDiscoveryError::Unverified);
         }
-        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
         recheck()?;
-        namespace.unlink_observed(&name, &current, &observed, &snapshot)?;
-        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
+        let after_anchor =
+            namespace.unlink_observed(&inventory.anchor, &name, &current, &observed, &snapshot)?;
+        recheck()?;
+        self.recheck_verified_discovery_namespace(host, &transaction, &namespace, &after_anchor)?;
         Ok(())
     }
 
@@ -1099,15 +1218,59 @@ impl LocalOwner {
     ) -> Result<(), RoutineDiscoveryError> {
         let transaction = self.try_discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
-        let markers = namespace.inventory()?;
-        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
-        if markers
+        let inventory = namespace.verify_continuity()?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
+        if inventory
+            .markers
             .iter()
             .any(|marker| marker.project_id() == project_id && marker.routine_run_id() == run_id)
         {
             return Err(RoutineDiscoveryError::Unverified);
         }
         Ok(())
+    }
+
+    pub fn routine_discovery_diagnostics(
+        &self,
+        host: &RuntimeHost,
+    ) -> Result<RoutineDiscoveryDiagnostics, RoutineDiscoveryError> {
+        let transaction = self.try_discovery_transaction(host)?;
+        let namespace = self.checked_discovery_namespace(host, &transaction)?;
+        let strict = namespace.verify_continuity();
+        if let Ok(inventory) = strict {
+            self.recheck_verified_discovery_namespace(
+                host,
+                &transaction,
+                &namespace,
+                &inventory.anchor,
+            )?;
+            return Ok(RoutineDiscoveryDiagnostics {
+                continuity_verified: true,
+                observed_intent_ids: Some(
+                    inventory
+                        .markers
+                        .iter()
+                        .map(RoutineDiscoveryMarker::intent_id)
+                        .collect(),
+                ),
+            });
+        }
+        let observed_intent_ids = namespace.collect_markers().ok().map(|markers| {
+            markers
+                .iter()
+                .map(RoutineDiscoveryMarker::intent_id)
+                .collect()
+        });
+        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
+        Ok(RoutineDiscoveryDiagnostics {
+            continuity_verified: false,
+            observed_intent_ids,
+        })
     }
 
     /// Inspect every reserved marker, including sources no longer present
@@ -1119,9 +1282,14 @@ impl LocalOwner {
     ) -> Result<Vec<RoutineDiscoveryMarker>, RoutineDiscoveryError> {
         let transaction = self.discovery_transaction(host)?;
         let namespace = self.checked_discovery_namespace(host, &transaction)?;
-        let markers = namespace.inventory()?;
-        self.recheck_discovery_namespace(host, &transaction, &namespace)?;
-        Ok(markers)
+        let inventory = namespace.verify_continuity()?;
+        self.recheck_verified_discovery_namespace(
+            host,
+            &transaction,
+            &namespace,
+            &inventory.anchor,
+        )?;
+        Ok(inventory.markers)
     }
 }
 

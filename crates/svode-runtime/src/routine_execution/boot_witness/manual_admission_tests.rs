@@ -28,7 +28,7 @@ impl AdmissionFixture {
     }
 
     async fn new_with_event_collection(event: bool) -> Self {
-        let (f, host, owner, lease) = Fixture::new(true).await;
+        let (f, host, owner, lease) = Fixture::new_with_discovery(true).await;
         let mut scope = f.scope(&host, "initial");
         if event {
             let tasks = f.space.join("tasks");
@@ -1420,4 +1420,127 @@ async fn automatic_admission_native_lost_action_permission_after_admitted_keeps_
     );
     drop(work);
     assert!(x.lifecycle.has_pending_work());
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_manual_start_refuses_missing_anchor_with_exact_row_and_marker()
+{
+    let x = AdmissionFixture::new().await;
+    let scope = x.scope("missing-anchor");
+    let work = x.work(&scope);
+    let PreparedManualAdmissionResult::Admitted(admitted) =
+        x.admit(&scope, &work, None, "fp").await.unwrap()
+    else {
+        panic!("expected marked admission")
+    };
+    let marker = x
+        .owner
+        .routine_discovery_inventory(&x.host)
+        .unwrap()
+        .remove(0);
+    let scope_id = admitted
+        .record()
+        .admission
+        .as_ref()
+        .unwrap()
+        .execution_scope_id
+        .unwrap();
+    fs::remove_file(x.f.config.join("routine-discovery-integrity-v1")).unwrap();
+    let agents = x.agents();
+    assert!(
+        admitted
+            .start(
+                &x.host,
+                &x.owner,
+                &x.lease,
+                &x.runtime,
+                &x.lifecycle,
+                &work,
+                &agents,
+                x.launch(&scope.routine_run_id, scope_id, marker.intent_id()),
+                &LaunchValues::default()
+            )
+            .await
+            .is_err()
+    );
+    assert!(!x.f.space.join("missing-anchor.entered").exists());
+    assert!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .execution_scope
+            .is_none()
+    );
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+    let diagnostic = x.owner.routine_discovery_diagnostics(&x.host).unwrap();
+    assert!(!diagnostic.continuity_verified);
+    assert_eq!(
+        diagnostic.observed_intent_ids,
+        Some(vec![marker.intent_id()])
+    );
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_anchor_loss_during_sql_writer_wait_never_admits() {
+    let x = AdmissionFixture::new().await;
+    let scope = x.scope("anchor-writer-wait");
+    let work = x.work(&scope);
+    let writer = x.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let accept = x.admit(&scope, &work, None, "fp");
+    let interrupt = async {
+        let dir = x.f.config.join(".rt");
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("p"))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let marker = fs::read_dir(&dir).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("routine-discovery-v1-")
+                });
+                if marker {
+                    match probe.try_lock() {
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            match probe.try_lock() {
+                                Err(std::fs::TryLockError::WouldBlock) => break,
+                                Ok(()) => probe.unlock().unwrap(),
+                                Err(e) => panic!("lock probe failed: {e:?}"),
+                            }
+                        }
+                        Ok(()) => probe.unlock().unwrap(),
+                        Err(e) => panic!("lock probe failed: {e:?}"),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The marker and anchor were durably written before this owner
+        // entered the actual SQLite transaction; lose only continuity.
+        fs::remove_file(x.f.config.join("routine-discovery-integrity-v1")).unwrap();
+        writer.rollback().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(accept, interrupt);
+    assert!(result.is_err());
+    assert!(
+        read_run_by_id(&x.pool, &scope.routine_run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(work);
+    assert!(x.lifecycle.has_pending_work());
+    let diagnostic = x.owner.routine_discovery_diagnostics(&x.host).unwrap();
+    assert!(!diagnostic.continuity_verified);
+    assert_eq!(diagnostic.observed_intent_ids.unwrap().len(), 1);
+    assert!(!x.f.config.join("routine-discovery-integrity-v1").exists());
 }

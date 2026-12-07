@@ -76,6 +76,10 @@ impl Fixture {
         let host = RuntimeHost::open(&config).unwrap();
         let project_id = registry::register(&config, &project).unwrap();
         let owner = LocalOwner::elect_for_test(&host).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .unwrap();
         let lease = owner.claim_project(&project).unwrap();
         let runtime = ProjectRuntime::prepared_routines();
         runtime
@@ -406,7 +410,13 @@ async fn discovery_marker_refuses_extended_acl_on_private_file_or_namespace() {
     f.prepare(&intent, "run", &admitted).await.unwrap();
     let path = f.path(&intent);
     let namespace = f.config.join(".rt");
-    for (entry, mode) in [(&path, 0o600), (&namespace, 0o700)] {
+    let anchor = integrity_anchor(&f.config);
+    for (entry, mode) in [
+        (&path, 0o600),
+        (&namespace, 0o700),
+        (&anchor, 0o600),
+        (&f.config, 0o700),
+    ] {
         let status = std::process::Command::new("/bin/chmod")
             .args(["+a", "everyone allow read"])
             .arg(entry)
@@ -435,7 +445,13 @@ async fn discovery_marker_refuses_extended_acl_on_private_file_or_namespace() {
     f.prepare(&intent, "run", &admitted).await.unwrap();
     let path = f.path(&intent);
     let namespace = f.config.join(".rt");
-    for (entry, mode, owner_perms) in [(&path, 0o600, 6u16), (&namespace, 0o700, 7u16)] {
+    let anchor = integrity_anchor(&f.config);
+    for (entry, mode, owner_perms) in [
+        (&path, 0o600, 6u16),
+        (&namespace, 0o700, 7u16),
+        (&anchor, 0o600, 6u16),
+        (&f.config, 0o700, 7u16),
+    ] {
         // Native POSIX ACL xattr with a zero mask retains exact private
         // mode but adds ambiguous named-account evidence.
         let mut acl = 2u32.to_le_bytes().to_vec();
@@ -969,13 +985,14 @@ async fn discovery_clearance_refuses_torn_replaced_or_interrupted_namespace_obse
         .owner
         .checked_discovery_namespace(&f.host, &transaction)
         .unwrap();
+    let inventory = namespace.verify_continuity().unwrap();
     let name = marker_name(intent.id());
     let (observed, descriptor) = namespace.read(&name, false).unwrap();
     let before = descriptor.metadata().unwrap();
     fs::write(&path, b"interruption").unwrap();
     assert!(
         namespace
-            .unlink_observed(&name, &observed, &descriptor, &before)
+            .unlink_observed(&inventory.anchor, &name, &observed, &descriptor, &before)
             .is_err()
     );
     assert_eq!(fs::read(&path).unwrap(), b"interruption");
@@ -1042,4 +1059,350 @@ async fn discovery_clearance_new_owner_can_clear_exact_existing_release() {
         before
     );
     assert!(root.path().exists());
+}
+
+fn integrity_anchor(config: &Path) -> PathBuf {
+    config.join("routine-discovery-integrity-v1")
+}
+
+#[test]
+fn discovery_continuity_native_fresh_initialization_is_explicit_and_not_a_missing_read() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let host = RuntimeHost::open(&config).unwrap();
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    let anchor = integrity_anchor(&config);
+    assert!(owner.routine_discovery_inventory(&host).is_err());
+    let diagnostic = owner.routine_discovery_diagnostics(&host).unwrap();
+    assert!(!diagnostic.continuity_verified);
+    assert_eq!(diagnostic.observed_intent_ids, Some(vec![]));
+    assert!(!anchor.exists());
+    owner
+        .initialize_fresh_routine_discovery_for_test(&host)
+        .unwrap();
+    let initial = fs::read(&anchor).unwrap();
+    assert!(owner.routine_discovery_inventory(&host).unwrap().is_empty());
+    assert!(
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .is_err()
+    );
+    assert_eq!(fs::read(&anchor).unwrap(), initial);
+    let metadata = fs::metadata(&anchor).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    assert_eq!(metadata.nlink(), 1);
+    drop((owner, host));
+    let host = RuntimeHost::open(&config).unwrap();
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    assert!(owner.routine_discovery_inventory(&host).unwrap().is_empty());
+    fs::remove_file(&anchor).unwrap();
+    assert!(owner.routine_discovery_inventory(&host).is_err());
+    assert!(
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .is_err()
+    );
+    assert!(!anchor.exists());
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_create_repeat_clear_and_reopen_exact_anchor() {
+    let f = Fixture::new().await;
+    let anchor = integrity_anchor(&f.config);
+    let empty = fs::read(&anchor).unwrap();
+    let initial = MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), f.owner.uid()).unwrap();
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, scope, _) = admit_marker_acp(&f, &intent, "bound", true).await;
+    let populated = fs::read(&anchor).unwrap();
+    assert_ne!(empty, populated);
+    assert_eq!(f.inventory().unwrap().len(), 1);
+    let second = RoutineDiscoveryIntent::generate();
+    let second_admission = f.admission(false, true);
+    let m = f
+        .prepare(&second, "other", &second_admission)
+        .await
+        .unwrap();
+    let both = fs::read(&anchor).unwrap();
+    assert_ne!(both, populated);
+    // An exact idempotent marker retry cannot rewrite or replace the anchor.
+    let same = f
+        .prepare(&second, "other", &second_admission)
+        .await
+        .unwrap();
+    assert!(same.0 == m.0);
+    assert!(
+        f.prepare(&second, "different", &second_admission)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&anchor).unwrap(), both);
+    assert!(
+        MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), f.owner.uid()).unwrap() == initial
+    );
+    release_marker_acp(&f, &marker, &scope).await;
+    f.clear(&marker).await.unwrap();
+    assert!(!f.path(&intent).exists());
+    assert_eq!(f.inventory().unwrap().len(), 1);
+    assert_ne!(fs::read(&anchor).unwrap(), both);
+    assert!(
+        MarkerFile::inspect(&fs::metadata(&anchor).unwrap(), f.owner.uid()).unwrap() == initial
+    );
+    f.runtime.close_project(&NoEffects, &f.project, false).await;
+    let Fixture {
+        root,
+        config,
+        owner,
+        host,
+        lease,
+        runtime,
+        ..
+    } = f;
+    drop((runtime, lease, owner, host));
+    let host = RuntimeHost::open(&config).unwrap();
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    let observed = owner.routine_discovery_inventory(&host).unwrap();
+    assert_eq!(observed.len(), 1);
+    assert!(observed[0].0 == m.0);
+    assert!(root.path().exists());
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_one_lost_or_replaced_marker_blocks_other_exact_clearance() {
+    let f = Fixture::new().await;
+    let first = RoutineDiscoveryIntent::generate();
+    let (marker, scope, _) = admit_marker_acp(&f, &first, "bound", true).await;
+    release_marker_acp(&f, &marker, &scope).await;
+    let second = RoutineDiscoveryIntent::generate();
+    let admission = f.admission(true, false);
+    f.prepare(&second, "other", &admission).await.unwrap();
+    let anchor = integrity_anchor(&f.config);
+    let original_anchor = fs::read(&anchor).unwrap();
+    let lost = f.path(&second);
+    let original = f.config.join("held-original-marker");
+    fs::rename(&lost, &original).unwrap();
+    assert!(f.inventory().is_err());
+    assert!(f.clear(&marker).await.is_err());
+    assert!(f.prepare(&second, "other", &admission).await.is_err());
+    assert!(!lost.exists());
+    assert!(f.path(&first).exists());
+    let diagnostic = f.owner.routine_discovery_diagnostics(&f.host).unwrap();
+    assert!(!diagnostic.continuity_verified);
+    assert_eq!(diagnostic.observed_intent_ids, Some(vec![first.id()]));
+    fs::copy(&original, &lost).unwrap();
+    assert!(f.inventory().is_err());
+    assert!(f.clear(&marker).await.is_err());
+    assert_eq!(fs::read(&anchor).unwrap(), original_anchor);
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_valid_looking_same_file_change_and_anchor_rollback_refuse() {
+    let f = Fixture::new().await;
+    let anchor = integrity_anchor(&f.config);
+    let empty = fs::read(&anchor).unwrap();
+    let intent = RoutineDiscoveryIntent::generate();
+    let admission = f.admission(false, true);
+    f.prepare(&intent, "run", &admission).await.unwrap();
+    let path = f.path(&intent);
+    let marker_bytes = fs::read(&path).unwrap();
+    let anchor_bytes = fs::read(&anchor).unwrap();
+    let mut changed: MarkerRecord = serde_json::from_slice(&marker_bytes).unwrap();
+    changed.binding.routine_run_id = "changed-but-well-formed".into();
+    fs::write(&path, encode(&changed).unwrap()).unwrap();
+    // The old marker self-binding alone would consider this another valid
+    // original file. The complete integrity anchor must detect byte drift.
+    let transaction = f.owner.discovery_transaction(&f.host).unwrap();
+    let namespace = f
+        .owner
+        .checked_discovery_namespace(&f.host, &transaction)
+        .unwrap();
+    assert!(namespace.read(&marker_name(intent.id()), false).is_ok());
+    drop((namespace, transaction));
+    assert!(f.inventory().is_err());
+    assert_eq!(fs::read(&anchor).unwrap(), anchor_bytes);
+    fs::write(&path, marker_bytes).unwrap();
+    // A retained old valid-looking empty anchor in the same inode cannot
+    // authorize absence/adopt a new set of present markers.
+    fs::write(&anchor, &empty).unwrap();
+    assert!(f.inventory().is_err());
+    assert!(f.prepare(&intent, "run", &admission).await.is_err());
+    assert!(f.path(&intent).exists());
+    assert_eq!(fs::read(&anchor).unwrap(), empty);
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_missing_copied_linked_and_foreign_anchor_refuse() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    let admission = f.admission(false, true);
+    f.prepare(&intent, "run", &admission).await.unwrap();
+    let anchor = integrity_anchor(&f.config);
+    let bytes = fs::read(&anchor).unwrap();
+    let extra = f.config.join("anchor-link");
+    fs::hard_link(&anchor, &extra).unwrap();
+    assert!(f.inventory().is_err());
+    fs::remove_file(&extra).unwrap();
+    fs::set_permissions(&anchor, Permissions::from_mode(0o644)).unwrap();
+    assert!(f.inventory().is_err());
+    fs::set_permissions(&anchor, Permissions::from_mode(0o600)).unwrap();
+    fs::write(&anchor, b"partial").unwrap();
+    assert!(f.inventory().is_err());
+    fs::write(&anchor, &bytes).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    changed["binding"]["machine"] = serde_json::json!(Uuid::new_v4());
+    fs::write(&anchor, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(f.inventory().is_err());
+    fs::write(&anchor, &bytes).unwrap();
+    let original = f.config.join("original-anchor");
+    fs::rename(&anchor, &original).unwrap();
+    assert!(f.inventory().is_err());
+    assert!(f.prepare(&intent, "run", &admission).await.is_err());
+    assert!(!anchor.exists());
+    symlink(&original, &anchor).unwrap();
+    assert!(f.inventory().is_err());
+    fs::remove_file(&anchor).unwrap();
+    fs::copy(&original, &anchor).unwrap();
+    assert!(f.inventory().is_err());
+    assert_eq!(fs::read(&anchor).unwrap(), bytes);
+    assert!(f.path(&intent).exists());
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_recreated_namespace_after_restart_is_not_empty_proof() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    f.prepare(&intent, "run", &f.admission(true, false))
+        .await
+        .unwrap();
+    f.runtime.close_project(&NoEffects, &f.project, false).await;
+    let Fixture {
+        root,
+        config,
+        host,
+        owner,
+        lease,
+        runtime,
+        ..
+    } = f;
+    drop((runtime, lease, owner, host));
+    let old = config.join("former-owner-namespace");
+    fs::rename(config.join(".rt"), &old).unwrap();
+    let host = RuntimeHost::open(&config).unwrap();
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    let before = fs::read(integrity_anchor(&config)).unwrap();
+    assert!(owner.routine_discovery_inventory(&host).is_err());
+    let diagnostic = owner.routine_discovery_diagnostics(&host).unwrap();
+    assert!(!diagnostic.continuity_verified);
+    assert_eq!(diagnostic.observed_intent_ids, Some(vec![]));
+    assert!(
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .is_err()
+    );
+    assert_eq!(fs::read(integrity_anchor(&config)).unwrap(), before);
+    assert!(
+        old.join(marker_name(intent.id()).to_str().unwrap())
+            .exists()
+    );
+    assert!(root.path().exists());
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_copied_installation_state_after_restart_refuses() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    f.prepare(&intent, "run", &f.admission(true, false))
+        .await
+        .unwrap();
+    f.runtime.close_project(&NoEffects, &f.project, false).await;
+    let Fixture {
+        root,
+        config,
+        host,
+        owner,
+        lease,
+        runtime,
+        ..
+    } = f;
+    let old_machine = host.identity().machine.id;
+    drop((runtime, lease, owner, host));
+    let old = root.path().join("former-installation");
+    fs::rename(&config, &old).unwrap();
+    fs::create_dir(&config).unwrap();
+    fs::set_permissions(&config, Permissions::from_mode(0o700)).unwrap();
+    // Copy the installation identity *and* anchor bytes, without the
+    // original physical installation/ownership directory or file identity.
+    for entry in fs::read_dir(&old).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), config.join(entry.file_name())).unwrap();
+        }
+    }
+    let host = RuntimeHost::open(&config).unwrap();
+    assert_eq!(host.identity().machine.id, old_machine);
+    let owner = LocalOwner::elect_for_test(&host).unwrap();
+    assert!(owner.routine_discovery_inventory(&host).is_err());
+    assert!(
+        owner
+            .initialize_fresh_routine_discovery_for_test(&host)
+            .is_err()
+    );
+    assert!(
+        old.join(".rt")
+            .join(marker_name(intent.id()).to_str().unwrap())
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn discovery_continuity_native_interrupted_create_and_clear_never_adopt_or_infer_absence() {
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    let admission = f.admission(false, true);
+    let marker = f.prepare(&intent, "run", &admission).await.unwrap();
+    let anchor = integrity_anchor(&f.config);
+    let before = fs::read(&anchor).unwrap();
+    let extra = RoutineDiscoveryIntent::generate();
+    let transaction = f.owner.discovery_transaction(&f.host).unwrap();
+    let namespace = f
+        .owner
+        .checked_discovery_namespace(&f.host, &transaction)
+        .unwrap();
+    let mut binding = marker.0.binding.clone();
+    binding.intent_id = extra.id();
+    binding.routine_run_id = "unpublished".into();
+    // Simulate interruption after actual durable marker creation but
+    // before publishing the exact new integrity set (not a recovery path).
+    namespace.persist_marker(binding, false).unwrap();
+    drop((namespace, transaction));
+    assert!(f.inventory().is_err());
+    assert!(f.prepare(&extra, "unpublished", &admission).await.is_err());
+    assert!(f.path(&extra).exists());
+    assert_eq!(fs::read(&anchor).unwrap(), before);
+
+    let f = Fixture::new().await;
+    let intent = RoutineDiscoveryIntent::generate();
+    let (marker, scope, _) = admit_marker_acp(&f, &intent, "bound", true).await;
+    release_marker_acp(&f, &marker, &scope).await;
+    let anchor = integrity_anchor(&f.config);
+    let before = fs::read(&anchor).unwrap();
+    let transaction = f.owner.discovery_transaction(&f.host).unwrap();
+    let namespace = f
+        .owner
+        .checked_discovery_namespace(&f.host, &transaction)
+        .unwrap();
+    let name = marker_name(intent.id());
+    let (record, file) = namespace.read(&name, false).unwrap();
+    let snapshot = file.metadata().unwrap();
+    // Simulate the other interrupted publication: exact observed marker
+    // was durably removed, but the original anchor is still present.
+    namespace
+        .unlink_observed_marker(&name, &record, &file, &snapshot)
+        .unwrap();
+    drop((namespace, transaction, file));
+    assert!(f.inventory().is_err());
+    assert!(f.clear(&marker).await.is_err());
+    let diagnostic = f.owner.routine_discovery_diagnostics(&f.host).unwrap();
+    assert!(!diagnostic.continuity_verified);
+    assert_eq!(diagnostic.observed_intent_ids, Some(vec![]));
+    assert_eq!(fs::read(&anchor).unwrap(), before);
 }

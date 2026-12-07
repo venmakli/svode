@@ -19,7 +19,8 @@ mod routine_discovery;
 pub(crate) use routine_discovery::MarkedPropertySettlement;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use routine_discovery::{
-    RoutineDiscoveryError, RoutineDiscoveryIntent, RoutineDiscoveryMarker,
+    RoutineDiscoveryDiagnostics, RoutineDiscoveryError, RoutineDiscoveryIntent,
+    RoutineDiscoveryMarker,
 };
 
 /// An acquired OS lock, including temporary inspection/transaction locks.

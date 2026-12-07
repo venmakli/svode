@@ -98,6 +98,17 @@ fn write_config(path: &Path, json: &str) {
 
 impl Fixture {
     async fn new(child: bool) -> (Self, Arc<RuntimeHost>, LocalOwner, ProjectLease) {
+        Self::new_fixture(child, false).await
+    }
+
+    async fn new_with_discovery(child: bool) -> (Self, Arc<RuntimeHost>, LocalOwner, ProjectLease) {
+        Self::new_fixture(child, true).await
+    }
+
+    async fn new_fixture(
+        child: bool,
+        fresh_discovery: bool,
+    ) -> (Self, Arc<RuntimeHost>, LocalOwner, ProjectLease) {
         let root = tempfile::Builder::new()
             .prefix("boot-r-")
             .tempdir_in("/tmp")
@@ -119,6 +130,12 @@ impl Fixture {
         let host = Arc::new(RuntimeHost::open(&config).unwrap());
         let project_id = registry::register(&config, &project).unwrap();
         let listener = LocalOwner::elect_for_test(&host).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if fresh_discovery {
+            listener
+                .initialize_fresh_routine_discovery_for_test(&host)
+                .unwrap();
+        }
         let lease = listener.claim_project(&project).unwrap();
         (
             Self {

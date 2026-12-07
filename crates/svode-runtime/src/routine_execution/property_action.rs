@@ -1026,6 +1026,10 @@ mod tests {
             let id = registry::register(&config, &project).unwrap();
             let address = host.local_project_address(id);
             let owner = LocalOwner::elect_for_test(&host).unwrap();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            owner
+                .initialize_fresh_routine_discovery_for_test(&host)
+                .unwrap();
             let claim = owner.claim_project(&project).unwrap();
             let runtime = ProjectRuntime::prepared_routines();
             runtime
@@ -2313,6 +2317,104 @@ mod tests {
         assert_eq!(
             fs::read(f.project.join("former-tasks/Item.md")).unwrap(),
             old
+        );
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn discovery_continuity_native_property_refuses_anchor_loss_before_permit_and_mutation() {
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        let marker = f.markers().remove(0);
+        let item = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        fs::remove_file(f.host.config_dir().join("routine-discovery-integrity-v1")).unwrap();
+        assert!(
+            f.execute_prepared(execution, |_| std::future::ready(Err(AppError::General(
+                "must not authorize".into()
+            ))))
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='run'"
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+            "admitted"
+        );
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), item);
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        let diagnostic = f.owner.routine_discovery_diagnostics(&f.host).unwrap();
+        assert!(!diagnostic.continuity_verified);
+        assert_eq!(
+            diagnostic.observed_intent_ids,
+            Some(vec![marker.intent_id()])
+        );
+
+        let f = Fixture::new().await;
+        let seed = f.seed(fields(), CollectionEvent::ItemCreated).await;
+        let lifecycle = f.lifecycle();
+        let work = f.work(&lifecycle);
+        let execution = f.admit_prepared(&lifecycle, &work, &seed).await;
+        let item = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        assert!(
+            f.execute_prepared(execution, |paths| {
+                fs::remove_file(f.host.config_dir().join("routine-discovery-integrity-v1"))
+                    .unwrap();
+                std::future::ready(Ok(paths))
+            })
+            .await
+            .is_err()
+        );
+        drop(work);
+        f.assert_fenced(&lifecycle);
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), item);
+        assert!(
+            read_run_by_id(&f.pool, "run")
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal_status
+                .is_none()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='run'"
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+            "action_permitted"
+        );
+        assert!(f.owner.routine_discovery_inventory(&f.host).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn discovery_continuity_native_unmarked_property_does_not_infer_empty_namespace() {
+        let f = Fixture::new().await;
+        f.admit(fields(), CollectionEvent::ItemCreated).await;
+        let before = fs::read(f.project.join("tasks/Item.md")).unwrap();
+        fs::remove_file(f.host.config_dir().join("routine-discovery-integrity-v1")).unwrap();
+        assert!(
+            f.execute(|paths| std::future::ready(Ok(paths)))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(f.project.join("tasks/Item.md")).unwrap(), before);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT phase FROM routine_automatic_admissions WHERE routine_run_id='run'"
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+            "admitted"
         );
     }
 }

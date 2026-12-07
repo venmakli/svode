@@ -44,7 +44,10 @@ pub use owner::{
     LocalOwner, LocalStartup, ProjectLease, lock_startup, server_lease_held, try_lock_startup,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use owner::{RoutineDiscoveryError, RoutineDiscoveryIntent, RoutineDiscoveryMarker};
+pub use owner::{
+    RoutineDiscoveryDiagnostics, RoutineDiscoveryError, RoutineDiscoveryIntent,
+    RoutineDiscoveryMarker,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(10);
