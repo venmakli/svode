@@ -57,6 +57,45 @@ pub fn mark_storage_ready(space_dir: &Path) -> Result<(), RoutineStoreError> {
     .map_err(Into::into)
 }
 
+/// The prepared execution owner may initialize an absent operational
+/// store only when the retained local authority has no evidence of an
+/// earlier store or unresolved recovery. Authority is not granted here.
+fn is_unused_storage(routines: &RoutinesLocalConfig) -> bool {
+    routines.storage_generation.is_none()
+        && routines.recovery.is_none()
+        && routines.automatic_authority.is_empty()
+}
+
+fn initial_storage_unavailable() -> RoutineStoreError {
+    RoutineStoreError::General(
+        "Cannot initialize a fresh Routines database with prior storage evidence".into(),
+    )
+}
+
+pub(super) fn require_unused_storage(space_dir: &Path) -> Result<(), RoutineStoreError> {
+    let routines = local::read(space_dir)?.routines.unwrap_or_default();
+    if !is_unused_storage(&routines) {
+        return Err(initial_storage_unavailable());
+    }
+    Ok(())
+}
+
+/// Recheck under the existing local config mutation lock before marking
+/// a newly initialized store ready. Do not overwrite a concurrent recovery
+/// marker or a previously established authority decision.
+pub(super) fn mark_initial_storage_ready(space_dir: &Path) -> Result<(), RoutineStoreError> {
+    local::mutate_with(space_dir, |local| {
+        let routines = local
+            .routines
+            .get_or_insert_with(RoutinesLocalConfig::default);
+        if !is_unused_storage(routines) {
+            return Err(initial_storage_unavailable());
+        }
+        routines.storage_generation = Some(STORAGE_GENERATION);
+        Ok(())
+    })
+}
+
 pub fn record_recovery(
     space_dir: &Path,
     evidence: RecoveryEvidence,

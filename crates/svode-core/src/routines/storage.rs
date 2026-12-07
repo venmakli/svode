@@ -114,6 +114,12 @@ async fn replace_unreadable(
     })
 }
 
+/// Open a file already reserved by the prepared store owner. The caller
+/// checks the file incarnation around this open and before schema changes.
+pub(super) async fn open_reserved_pool(db_path: &Path) -> Result<SqlitePool, RoutineStoreError> {
+    connect(db_path, false).await
+}
+
 async fn connect(db_path: &Path, create_if_missing: bool) -> Result<SqlitePool, RoutineStoreError> {
     if create_if_missing && let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;

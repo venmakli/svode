@@ -678,18 +678,12 @@ async fn prepared_local_execution_commits_exact_scope_before_agent_exec_and_deni
     .unwrap();
     let (source, _) = resolve_physical_source(&host, &owner, &lease, &scope).unwrap();
     let runtime = ProjectRuntime::default();
-    runtime
-        .routines()
-        .get_or_create(&source.index_key, &f.space)
-        .await
-        .unwrap();
-    // Initial creation does not establish a pre-open incarnation for a
-    // cached pool. Provision this fixture before any admitted work, close
-    // its initializer, then admit through the verified existing owner.
-    runtime.routines().close_key(&source.index_key).await;
+    // Prepare the new database's exact identity before any reader or
+    // admission is published. The same pool is verified throughout the
+    // actual scope binding; no provision/close/reopen workaround.
     let pool = runtime
         .routines()
-        .reopen_current_verified(&source.index_key, &f.space)
+        .prepare_verified_initial(&source.index_key, &f.space)
         .await
         .unwrap();
     let mut admission = RoutineRunAdmission {
