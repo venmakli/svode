@@ -369,12 +369,13 @@ impl Scan<'_> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn observe_pending(
+pub(crate) fn observe_journal(
     root: &Path,
     idle: &File,
+    slot: crate::update::JournalSlot,
     sync: bool,
 ) -> Result<ObservedEntry, InstallError> {
-    let relative = Path::new(crate::update::PENDING);
+    let relative = Path::new(slot.leaf());
     let path = root.join(relative);
     let mut file = open_child(idle, relative.as_os_str().as_encoded_bytes(), &path, false)?;
     let observed = observe_open(root, relative, &mut file)?;
@@ -408,8 +409,13 @@ fn observe_open(
     let before = require_open(&path, file)?;
     no_acl(&path, file)?;
     let identity = ObservedIdentity::from(&before);
-    let is_pending = relative == Path::new(crate::update::PENDING);
-    if is_pending && before.len() > crate::host_inspection::MAX_PENDING_JOURNAL_BYTES as u64 {
+    let is_journal = [
+        crate::update::JournalSlot::Pending,
+        crate::update::JournalSlot::Completed,
+    ]
+    .iter()
+    .any(|slot| relative == Path::new(slot.leaf()));
+    if is_journal && before.len() > crate::host_inspection::MAX_PENDING_JOURNAL_BYTES as u64 {
         return Err(changed());
     }
     let content = if before.is_dir() {
@@ -427,7 +433,7 @@ fn observe_open(
             if count == 0 {
                 break;
             }
-            if is_pending {
+            if is_journal {
                 total += count;
                 if total > crate::host_inspection::MAX_PENDING_JOURNAL_BYTES {
                     return Err(changed());

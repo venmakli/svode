@@ -1,12 +1,11 @@
-//! The receipt-bearing legacy preparation transaction. No runtime selection,
-//! app-config repair or admission.
+//! The receipt-bearing legacy preparation transaction, including the
+//! protected advancement and exact completion owner. No serving admission.
 
 mod advance;
 
 use super::*;
 use crate::legacy_permissions::{
-    LegacyStablePermissionObservation, ObservedEntry, authorize, changed, observe, observe_pending,
-    tighten,
+    LegacyStablePermissionObservation, ObservedEntry, authorize, changed, observe, tighten,
 };
 use crate::legacy_retirement;
 
@@ -89,6 +88,7 @@ struct LockedReceipt {
     idle: File,
     identity: LegacyLayoutIdentity,
     existing: Option<LegacyTransition>,
+    slot: JournalSlot,
 }
 
 struct ReceiptIntent<'a> {
@@ -306,6 +306,14 @@ impl Layout {
     }
 
     fn lock_receipt(&self, desktop: &DesktopRuntime<'_>) -> Result<LockedReceipt, InstallError> {
+        self.lock_receipt_inner(desktop, false)
+    }
+
+    fn lock_receipt_inner(
+        &self,
+        desktop: &DesktopRuntime<'_>,
+        allow_completed: bool,
+    ) -> Result<LockedReceipt, InstallError> {
         parse_version(desktop.version)?;
         if !desktop.binaries.is_absolute() || !desktop.payload.is_absolute() {
             return Err(update_changed());
@@ -315,7 +323,14 @@ impl Layout {
         let idle = self
             .try_idle_installation()?
             .ok_or_else(update_in_progress)?;
-        let existing = match self.read_pending_journal_at(&idle)? {
+        let (slot, journal) = match self.classify_installation_journal(&idle)? {
+            legacy_completion::JournalClassification::PreparedCompleted if allow_completed => (
+                JournalSlot::Completed,
+                self.read_journal_at(&idle, JournalSlot::Completed)?,
+            ),
+            classification => (JournalSlot::Pending, classification.pending()?),
+        };
+        let existing = match journal {
             None => None,
             Some(PendingJournal::Ordinary(_)) => return Err(update_in_progress()),
             Some(PendingJournal::Legacy(record)) => {
@@ -339,6 +354,7 @@ impl Layout {
             idle,
             identity,
             existing,
+            slot,
         })
     }
 
@@ -458,7 +474,11 @@ impl Layout {
             idle,
             identity,
             existing,
-        } = locked;
+            slot: JournalSlot::Pending,
+        } = locked
+        else {
+            return Err(receipt_changed());
+        };
         let PermissionPreflight {
             mut observed,
             pending,
@@ -601,12 +621,41 @@ impl Layout {
         expected: &LegacyTransition,
         sync: bool,
     ) -> Result<ObservedEntry, InstallError> {
-        let before = observe_pending(self.root(), idle, false)?;
-        match self.read_pending_journal_at(idle)? {
+        self.exact_receipt_journal(idle, JournalSlot::Pending, expected, sync)
+    }
+
+    // Only the private receipt owner can read the completed slot. Keep
+    // both-slot and ambiguous-state refusal in the same classifier.
+    fn read_receipt_journal_at(
+        &self,
+        idle: &File,
+        slot: JournalSlot,
+    ) -> Result<Option<PendingJournal>, InstallError> {
+        let classification = self.classify_installation_journal(idle)?;
+        match (slot, classification) {
+            (JournalSlot::Pending, classification) => classification.pending(),
+            (
+                JournalSlot::Completed,
+                legacy_completion::JournalClassification::PreparedCompleted,
+            ) => self.read_journal_at(idle, slot),
+            _ => Err(receipt_changed()),
+        }
+    }
+
+    fn exact_receipt_journal(
+        &self,
+        idle: &File,
+        slot: JournalSlot,
+        expected: &LegacyTransition,
+        sync: bool,
+    ) -> Result<ObservedEntry, InstallError> {
+        use crate::legacy_permissions::observe_journal;
+        let before = observe_journal(self.root(), idle, slot, false)?;
+        match self.read_receipt_journal_at(idle, slot)? {
             Some(PendingJournal::Legacy(record)) if record.legacy_transition == *expected => {}
             _ => return Err(receipt_changed()),
         }
-        if observe_pending(self.root(), idle, sync)? != before {
+        if observe_journal(self.root(), idle, slot, sync)? != before {
             return Err(receipt_changed());
         }
         Ok(before)
@@ -756,7 +805,13 @@ mod tests {
         fn exact_normalized(&self, inventory: &LegacyRetiredInventory) {
             let _transaction = self.layout.installation_lock().unwrap();
             let idle = self.layout.try_idle_installation().unwrap().unwrap();
-            let journal = observe_pending(self.layout.root(), &idle, false).unwrap();
+            let journal = crate::legacy_permissions::observe_journal(
+                self.layout.root(),
+                &idle,
+                JournalSlot::Pending,
+                false,
+            )
+            .unwrap();
             let actual = observe(
                 &self.layout,
                 &self.desktop(),

@@ -45,14 +45,14 @@ pub use legacy_permission_receipt::{
 pub(crate) const PENDING: &str = "pending-install.json";
 mod legacy_completion;
 
-#[derive(Clone, Copy)]
-enum JournalSlot {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalSlot {
     Pending,
     Completed,
 }
 
 impl JournalSlot {
-    fn leaf(self) -> &'static str {
+    pub(crate) fn leaf(self) -> &'static str {
         match self {
             Self::Pending => PENDING,
             Self::Completed => legacy_completion::COMPLETED_RECEIPT,

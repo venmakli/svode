@@ -16,7 +16,7 @@ const MAX_ROOT_ENTRIES: usize = 256;
 const MAX_RUNTIME_ENTRIES: usize = 128;
 const MAX_RUNTIME_RECORD_BYTES: usize = 64 * 1024;
 
-fn unverified() -> InstallError {
+pub(super) fn unverified() -> InstallError {
     InstallError::new(
         "INSTALL_LEGACY_COMPLETION_UNVERIFIED",
         "Legacy installation completion or migration lineage is unavailable or unverified",
@@ -32,8 +32,9 @@ impl JournalClassification {
     pub(super) fn pending(self) -> Result<Option<PendingJournal>, InstallError> {
         match self {
             Self::PendingOrOrdinary(pending) => Ok(pending),
-            // Even exact matching local metadata in the completed slot
-            // is not an initial final proof or historical authorization.
+            // Even a sealed completed receipt remains denied to ordinary
+            // callers. Only the locked receipt owner can verify the actual
+            // source and initial final proof; no serving authority here.
             Self::PreparedCompleted => Err(unverified()),
         }
     }
@@ -121,7 +122,7 @@ impl Layout {
         transition: &LegacyTransition,
     ) -> Result<(), InstallError> {
         // Structural validity is validated by the journal reader. Even
-        // a fully filled shape cannot establish the future final proof.
+        // an exact local shape cannot establish the actual final proof.
         let lineage = transition
             .migration_lineage_sha256
             .as_ref()

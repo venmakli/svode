@@ -36,11 +36,12 @@ impl StoredSourceObservation {
         )
     }
 
-    fn require_only_field_write(&self, after: &Self) -> Result<(), InstallError> {
+    pub(super) fn require_only_field_write(&self, after: &Self) -> Result<(), InstallError> {
         if self.binding != after.binding
             || self.inventory != after.inventory
             || self.tree != after.tree
             || self.topology != after.topology
+            || self.pending.path != after.pending.path
             || SealFileIdentity::from(&self.pending.identity)
                 != SealFileIdentity::from(&after.pending.identity)
         {
@@ -50,7 +51,7 @@ impl StoredSourceObservation {
     }
 }
 
-type FreshSelection = (
+pub(super) type FreshSelection = (
     StoredSourceObservation,
     LegacyBootGeneration,
     LegacyAppConfigTargetObservation,
@@ -320,7 +321,7 @@ impl Layout {
     }
 }
 
-fn require_final_config(
+pub(super) fn require_final_config(
     transition: &LegacyTransition,
     fresh: &FreshSelection,
 ) -> Result<(), InstallError> {
@@ -368,7 +369,7 @@ fn require_b0(
 /// The intent binds the exact B0 (including its original receipt and
 /// preselection topology), actual B1 and final config binding. This digest
 /// remains checkable after the authorized topology change.
-fn intent_value(
+pub(super) fn intent_value(
     record: &ReservedRecord,
     file: &SealFile,
     fresh: &FreshSelection,
@@ -386,7 +387,7 @@ fn intent_value(
     Ok(format!("{}{}", fresh.1.generation_sha256, proof))
 }
 
-fn selection_value(
+pub(super) fn selection_value(
     record: &ReservedRecord,
     file: &SealFile,
     fresh: &FreshSelection,
@@ -415,7 +416,7 @@ fn selection_value(
     Ok(proof)
 }
 
-fn proof_digest(
+pub(super) fn proof_digest(
     domain: &[u8],
     record: &ReservedRecord,
     file: &SealFile,

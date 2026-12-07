@@ -69,12 +69,16 @@ pub(super) enum ReservedField {
     Continuity,
     ActivationIntent,
     SelectionSeal,
+    CompletionDecision,
+    FinalSeal,
 }
 
 impl ReservedField {
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Continuity | Self::SelectionSeal => UNSEALED_CONTINUITY,
+            Self::Continuity | Self::SelectionSeal | Self::CompletionDecision | Self::FinalSeal => {
+                UNSEALED_CONTINUITY
+            }
             Self::ActivationIntent => UNSEALED_INTENT,
         }
     }
@@ -90,6 +94,11 @@ impl ReservedField {
                 .selection
                 .as_ref()
                 .map(|s| s.selection_seal.as_str()),
+            Self::CompletionDecision => transition.completion.as_ref().map(|c| c.decision.as_str()),
+            Self::FinalSeal => transition
+                .completion
+                .as_ref()
+                .map(|c| c.final_seal.as_str()),
         }
         .ok_or_else(continuity_seal_changed)
     }
@@ -114,6 +123,20 @@ impl ReservedField {
                     .as_mut()
                     .ok_or_else(continuity_seal_changed)?
                     .selection_seal = value
+            }
+            Self::CompletionDecision => {
+                transition
+                    .completion
+                    .as_mut()
+                    .ok_or_else(continuity_seal_changed)?
+                    .decision = value
+            }
+            Self::FinalSeal => {
+                transition
+                    .completion
+                    .as_mut()
+                    .ok_or_else(continuity_seal_changed)?
+                    .final_seal = value
             }
         }
         Ok(())
@@ -152,14 +175,28 @@ impl ReservedRecord {
                 ReservedField::ActivationIntent => {
                     selection.selection_seal = UNSEALED_CONTINUITY.to_owned();
                 }
-                ReservedField::SelectionSeal => {}
+                ReservedField::SelectionSeal
+                | ReservedField::CompletionDecision
+                | ReservedField::FinalSeal => {}
             }
         }
-        // Every earlier proof binds the presence and exact width of
-        // completion/history reservations, not their future proof values.
-        // No writer for those fields exists in this preparation.
-        if probe.completion.is_some() {
-            probe.completion = Some(crate::legacy_transition::LegacyCompletion::reserved());
+        // Earlier proofs retain the exact before-B0 reservation bytes.
+        // The decision excludes only its own and future field values; the
+        // final seal includes the actual decision and canonicalizes its
+        // own and the reserved historical authorization. No history writer.
+        if let Some(completion) = &mut probe.completion {
+            match field {
+                ReservedField::Continuity
+                | ReservedField::ActivationIntent
+                | ReservedField::SelectionSeal => {
+                    *completion = crate::legacy_transition::LegacyCompletion::reserved();
+                }
+                ReservedField::CompletionDecision => {
+                    completion.final_seal = UNSEALED_CONTINUITY.to_owned()
+                }
+                ReservedField::FinalSeal => {}
+            }
+            completion.historical_authorization = UNSEALED_CONTINUITY.to_owned();
         }
         let digest_record = canonical_record(&probe)?;
         let marker = "f".repeat(placeholder.len());
@@ -221,6 +258,7 @@ pub(super) fn canonical_record(transition: &LegacyTransition) -> Result<Vec<u8>,
 pub(super) struct SealFile {
     file: File,
     path: PathBuf,
+    slot: JournalSlot,
     pub(super) identity: SealFileIdentity,
 }
 
@@ -231,8 +269,23 @@ impl SealFile {
         pending: &ObservedEntry,
         writable: bool,
     ) -> Result<Self, InstallError> {
-        let name = CString::new(PENDING).expect("constant");
-        let path = layout.root().join(PENDING);
+        Self::open_at_slot(layout, idle, JournalSlot::Pending, pending, writable)
+    }
+
+    pub(super) fn open_at_slot(
+        layout: &Layout,
+        idle: &File,
+        slot: JournalSlot,
+        pending: &ObservedEntry,
+        writable: bool,
+    ) -> Result<Self, InstallError> {
+        // Completed recovery has no writer. Only a successful native
+        // move of this live pending descriptor can enable its final seal.
+        if slot == JournalSlot::Completed && writable {
+            return Err(continuity_seal_changed());
+        }
+        let name = CString::new(slot.leaf()).expect("constant");
+        let path = layout.root().join(slot.leaf());
         let flags = if writable {
             libc::O_RDWR
         } else {
@@ -243,9 +296,11 @@ impl SealFile {
         let result = Self {
             file,
             path,
+            slot,
             identity: SealFileIdentity::from(&pending.identity),
         };
-        if result.identity.size > MAX_PENDING_JOURNAL_BYTES as u64
+        if pending.path != Path::new(slot.leaf())
+            || result.identity.size > MAX_PENDING_JOURNAL_BYTES as u64
             || result.identity.device
                 != idle
                     .metadata()
@@ -302,7 +357,9 @@ impl SealFile {
         expected: &[u8],
         pending: &ObservedEntry,
     ) -> Result<(), InstallError> {
-        if self.read_exact(expected)? != pending.identity {
+        if pending.path != Path::new(self.slot.leaf())
+            || self.read_exact(expected)? != pending.identity
+        {
             return Err(continuity_seal_changed());
         }
         let hash = format!("{:x}", Sha256::digest(expected));
@@ -310,6 +367,59 @@ impl SealFile {
             return Err(continuity_seal_changed());
         }
         Ok(())
+    }
+
+    /// Move the same held journal descriptor, never copy/replace/reopen a
+    /// different inode. Return the immediate native root and moved receipt
+    /// snapshots for comparison with the following full observation.
+    pub(super) fn move_to_completed(
+        &mut self,
+        layout: &Layout,
+        idle: &File,
+        before_root: &crate::ObservedIdentity,
+        before_receipt: &ObservedEntry,
+        expected: &[u8],
+    ) -> Result<(crate::ObservedIdentity, ObservedEntry), InstallError> {
+        use crate::legacy_permissions::observe_journal;
+        let root = layout.root();
+        let completed = JournalSlot::Completed;
+        if self.slot != JournalSlot::Pending
+            || self.path != root.join(PENDING)
+            || before_receipt.path != Path::new(PENDING)
+        {
+            return Err(continuity_seal_changed());
+        }
+        self.require_observed(expected, before_receipt)?;
+        if legacy_retirement::root_observation(root, idle)? != *before_root {
+            return Err(continuity_seal_changed());
+        }
+        legacy_retirement::rename_exclusive(
+            idle,
+            &CString::new(PENDING).expect("constant"),
+            idle,
+            &CString::new(completed.leaf()).expect("constant"),
+        )
+        .map_err(|e| InstallError::io(&root.join(completed.leaf()), e))?;
+        // After this effect, any failure leaves the moved receipt untouched.
+        // Only this uninterrupted owner may write the final reserved seal.
+        self.path = root.join(completed.leaf());
+        self.slot = completed;
+        idle.sync_all().map_err(|e| InstallError::io(root, e))?;
+        let root_after = legacy_retirement::root_observation(root, idle)?;
+        let moved = observe_journal(root, idle, completed, false)?;
+        let mut expected_receipt = before_receipt.clone();
+        expected_receipt.path = PathBuf::from(completed.leaf());
+        expected_receipt.identity.changed = moved.identity.changed;
+        if expected_receipt != moved
+            || legacy_retirement::root_observation(root, idle)? != root_after
+            || layout
+                .read_journal_at(idle, JournalSlot::Pending)?
+                .is_some()
+        {
+            return Err(continuity_seal_changed());
+        }
+        self.require_observed(expected, &moved)?;
+        Ok((root_after, moved))
     }
 
     /// No write_all/retry: a short/failed write must never be completed by
@@ -322,7 +432,11 @@ impl SealFile {
         pending: &ObservedEntry,
         idle: &File,
     ) -> Result<Vec<u8>, InstallError> {
-        if record.actual != record.canonical_unsealed {
+        let required_slot = match record.field {
+            ReservedField::FinalSeal => JournalSlot::Completed,
+            _ => JournalSlot::Pending,
+        };
+        if self.slot != required_slot || record.actual != record.canonical_unsealed {
             return Err(continuity_seal_changed());
         }
         let expected = record.sealed_bytes(seal)?;

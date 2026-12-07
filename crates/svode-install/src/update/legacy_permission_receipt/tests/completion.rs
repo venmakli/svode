@@ -1,6 +1,6 @@
-//! Native refusal fixtures. A test-only rename/copy of the envelope into
-//! the reserved completed slot simulates storage shapes, not a completed
-//! transition, final seal, or a production completion operation.
+//! Native classifier refusal and exact initial completion fixtures. The
+//! classifier-only cases simulate storage shapes; the final-owner cases
+//! exercise the actual same-inode move and reserved-field seal.
 
 use super::*;
 use crate::LegacyReceiptAdvance;
@@ -558,4 +558,539 @@ fn legacy_completion_unknown_or_unbounded_metadata_never_assumes_lineage_absence
         assert_eq!(acquisitions.load(Ordering::SeqCst), 0);
         assert!(!fixture.journal().exists());
     }
+}
+
+// The remaining fixtures exercise the actual initial completion owner, not
+// a test-created completed shape. A returned success is still refusal-only.
+fn finish(
+    fixture: &Bootstrap,
+    provider: &mut impl LegacyConfigTargetProvider,
+    generation: char,
+) -> Result<(), InstallError> {
+    fixture.layout.complete_legacy_receipt_with_pins(
+        &fixture.desktop(),
+        provider,
+        || Ok(boot_generation(generation)),
+        test_predecessor::verify,
+    )
+}
+
+fn identity(path: &Path) -> crate::ObservedIdentity {
+    crate::ObservedIdentity::from(&fs::symlink_metadata(path).unwrap())
+}
+
+fn snapshot(path: &Path) -> (Vec<u8>, crate::ObservedIdentity) {
+    (fs::read(path).unwrap(), identity(path))
+}
+
+fn completed_record(fixture: &Bootstrap) -> LegacyTransition {
+    let record: LegacyPendingRecord =
+        serde_json::from_slice(&fs::read(completed(fixture)).unwrap()).unwrap();
+    record.legacy_transition
+}
+
+fn select(fixture: &Bootstrap, provider: &mut impl LegacyConfigTargetProvider) {
+    assert_eq!(
+        advance(fixture, provider, 'a').unwrap(),
+        LegacyReceiptAdvance::AwaitingRestart
+    );
+    assert_eq!(
+        advance(fixture, provider, 'b').unwrap(),
+        LegacyReceiptAdvance::PreparedSelected
+    );
+}
+
+#[test]
+fn legacy_completion_final_exact_native_move_and_read_only_reopen() {
+    if !isolated("legacy_completion_final_exact_native_move_and_read_only_reopen") {
+        return;
+    }
+    let fixture = Bootstrap::synthetic();
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    fs::create_dir(&provider.config_path).unwrap();
+    fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(finish(&fixture, &mut provider, 'b').is_err()); // not selected
+    select(&fixture, &mut provider);
+    let selected = transition(&fixture);
+    let journal = snapshot(&fixture.journal());
+    let root = identity(fixture.layout.root());
+    let current = identity(&fixture.layout.root().join("current"));
+    let candidate = snapshot(&candidate_record(&fixture, &selected));
+    let config = identity(&provider.config_path);
+
+    finish(&fixture, &mut provider, 'b').unwrap();
+    assert!(!fixture.journal().exists());
+    let after = snapshot(&completed(&fixture));
+    let mut expected_identity = journal.1;
+    expected_identity.modified = after.1.modified;
+    expected_identity.changed = after.1.changed;
+    assert_eq!(expected_identity, after.1);
+    let now_root = identity(fixture.layout.root());
+    let mut expected_root = root;
+    expected_root.modified = now_root.modified;
+    expected_root.changed = now_root.changed;
+    assert_eq!(expected_root, now_root);
+    assert_eq!(journal.0.len(), after.0.len());
+    assert_eq!(identity(&fixture.layout.root().join("current")), current);
+    assert_eq!(snapshot(&candidate_record(&fixture, &selected)), candidate);
+    assert_eq!(identity(&provider.config_path), config);
+    let original = selected.clone();
+    let mut sealed = completed_record(&fixture);
+    let fields = sealed.completion.as_ref().unwrap();
+    assert_ne!(fields.decision, UNSEALED_CONTINUITY);
+    assert_ne!(fields.final_seal, UNSEALED_CONTINUITY);
+    assert_eq!(fields.historical_authorization, UNSEALED_CONTINUITY);
+    sealed.completion = original.completion.clone();
+    assert_eq!(sealed, original);
+    assert_eq!(record_bytes(sealed), journal.0);
+
+    assert!(matches!(
+        classify_completed(&fixture).unwrap(),
+        JournalClassification::PreparedCompleted
+    ));
+    assert_denied(&fixture);
+    assert!(provider.prepare().is_err());
+    assert!(advance(&fixture, &mut provider, 'b').is_err());
+    finish(&fixture, &mut provider, 'b').unwrap();
+    assert_eq!(snapshot(&completed(&fixture)), after);
+    assert_eq!(identity(fixture.layout.root()), now_root);
+    assert_eq!(identity(&fixture.layout.root().join("current")), current);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    assert!(recovered.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn legacy_completion_final_exact_decision_no_effect_retry() {
+    if !isolated("legacy_completion_final_exact_decision_no_effect_retry") {
+        return;
+    }
+    let fixture = Bootstrap::synthetic();
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    fs::create_dir(&provider.config_path).unwrap();
+    fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o775)).unwrap();
+    select(&fixture, &mut provider);
+    let before = snapshot(&fixture.journal());
+    let root = identity(fixture.layout.root());
+    let mut offline = OfflineFixture {
+        provider,
+        before: |scope: &LegacyReceiptScope| {
+            assert!(
+                scope
+                    .old_executables()
+                    .contains(&fixture.layout.root().join("current/bin/svode"))
+            );
+            if transition(&fixture).completion.unwrap().decision != UNSEALED_CONTINUITY {
+                return Err(interrupted());
+            }
+            Ok(())
+        },
+    };
+    assert!(finish(&fixture, &mut offline, 'b').is_err());
+    let durable = snapshot(&fixture.journal());
+    let decision = transition(&fixture).completion.unwrap();
+    assert_ne!(decision.decision, UNSEALED_CONTINUITY);
+    assert_eq!(decision.final_seal, UNSEALED_CONTINUITY);
+    assert_eq!(before.1.inode, durable.1.inode);
+    assert_eq!(before.0.len(), durable.0.len());
+    assert_eq!(identity(fixture.layout.root()), root);
+    assert!(!completed(&fixture).exists());
+
+    let mut provider = offline.provider;
+    for boot in ['a', 'c'] {
+        assert!(finish(&fixture, &mut provider, boot).is_err());
+    }
+    provider.wrong_host = true;
+    assert!(finish(&fixture, &mut provider, 'b').is_err());
+    provider.wrong_host = false;
+    provider.wrong_account = true;
+    assert!(finish(&fixture, &mut provider, 'b').is_err());
+    provider.wrong_account = false;
+    provider.refuse_observation = true;
+    assert!(finish(&fixture, &mut provider, 'b').is_err());
+    provider.refuse_observation = false;
+    fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(finish(&fixture, &mut provider, 'b').is_err());
+    assert_eq!(mode(&provider.config_path), 0o775); // no repeat repair
+    fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(snapshot(&fixture.journal()), durable);
+    assert_eq!(identity(fixture.layout.root()), root);
+    assert!(advance(&fixture, &mut provider, 'b').is_err());
+    finish(&fixture, &mut provider, 'b').unwrap();
+    assert_eq!(
+        completed_record(&fixture).completion.unwrap().decision,
+        decision.decision
+    );
+    assert_eq!(identity(&completed(&fixture)).inode, before.1.inode);
+    assert_denied(&fixture);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_completion_final_known_move_without_seal_never_adopts() {
+    if !isolated("legacy_completion_final_known_move_without_seal_never_adopts") {
+        return;
+    }
+    let fixture = Bootstrap::synthetic();
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    select(&fixture, &mut provider);
+    let before = identity(&fixture.journal());
+    let mut offline = OfflineFixture {
+        provider,
+        before: |_: &LegacyReceiptScope| {
+            if completed(&fixture).exists() {
+                return Err(interrupted());
+            }
+            Ok(())
+        },
+    };
+    assert!(finish(&fixture, &mut offline, 'b').is_err());
+    assert!(!fixture.journal().exists());
+    assert_eq!(identity(&completed(&fixture)).inode, before.inode);
+    let fields = completed_record(&fixture).completion.unwrap();
+    assert_ne!(fields.decision, UNSEALED_CONTINUITY);
+    assert_eq!(fields.final_seal, UNSEALED_CONTINUITY);
+    let gap = snapshot(&completed(&fixture));
+    let root = identity(fixture.layout.root());
+    assert_denied(&fixture);
+    let mut provider = offline.provider;
+    assert!(finish(&fixture, &mut provider, 'b').is_err());
+    assert!(finish(&fixture, &mut provider, 'c').is_err());
+    assert!(provider.prepare().is_err());
+    assert_eq!(snapshot(&completed(&fixture)), gap);
+    assert_eq!(identity(fixture.layout.root()), root);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_completion_final_lost_readback_reopens_exact_seal_only() {
+    if !isolated("legacy_completion_final_lost_readback_reopens_exact_seal_only") {
+        return;
+    }
+    let fixture = Bootstrap::synthetic();
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    select(&fixture, &mut provider);
+    let mut offline = OfflineFixture {
+        provider,
+        before: |_: &LegacyReceiptScope| {
+            if completed(&fixture).exists()
+                && completed_record(&fixture).completion.unwrap().final_seal != UNSEALED_CONTINUITY
+            {
+                return Err(interrupted());
+            }
+            Ok(())
+        },
+    };
+    assert!(finish(&fixture, &mut offline, 'b').is_err());
+    let sealed = snapshot(&completed(&fixture));
+    let root = identity(fixture.layout.root());
+    assert_ne!(
+        completed_record(&fixture).completion.unwrap().final_seal,
+        UNSEALED_CONTINUITY
+    );
+    let mut provider = offline.provider;
+    assert!(finish(&fixture, &mut provider, 'a').is_err());
+    assert!(finish(&fixture, &mut provider, 'c').is_err());
+    provider.refuse_observation = true;
+    assert!(finish(&fixture, &mut provider, 'b').is_err());
+    provider.refuse_observation = false;
+    finish(&fixture, &mut provider, 'b').unwrap();
+    assert_denied(&fixture);
+    assert_eq!(snapshot(&completed(&fixture)), sealed);
+    assert_eq!(identity(fixture.layout.root()), root);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_completion_final_pending_unknown_foreign_or_old_schema_refuses() {
+    if !isolated("legacy_completion_final_pending_unknown_foreign_or_old_schema_refuses") {
+        return;
+    }
+    for case in [
+        "partial-decision",
+        "forged-decision",
+        "invalid-selection",
+        "old-schema",
+        "foreign-destination",
+        "both",
+        "transient-root",
+    ] {
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = prepare(&fixture, &acquisitions, &recovered);
+        select(&fixture, &mut provider);
+        let mut record = transition(&fixture);
+        match case {
+            "partial-decision" => record
+                .completion
+                .as_mut()
+                .unwrap()
+                .decision
+                .replace_range(..2, "aa"),
+            "forged-decision" => record.completion.as_mut().unwrap().decision = "f".repeat(64),
+            "invalid-selection" => {
+                record.selection.as_mut().unwrap().selection_seal = "f".repeat(64)
+            }
+            "old-schema" => record.completion = None,
+            "foreign-destination" => fs::write(completed(&fixture), b"foreign").unwrap(),
+            "both" => fs::copy(fixture.journal(), completed(&fixture))
+                .map(|_| ())
+                .unwrap(),
+            "transient-root" => {
+                let path = fixture.layout.root().join("transient");
+                std::thread::sleep(Duration::from_millis(2));
+                fs::write(&path, b"").unwrap();
+                fs::remove_file(path).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        if !["foreign-destination", "both", "transient-root"].contains(&case) {
+            record.validate().unwrap();
+            fs::write(fixture.journal(), record_bytes(record)).unwrap();
+        }
+        let pending = snapshot(&fixture.journal());
+        let root = identity(fixture.layout.root());
+        let maybe_completed = completed(&fixture)
+            .exists()
+            .then(|| snapshot(&completed(&fixture)));
+        assert!(finish(&fixture, &mut provider, 'b').is_err(), "{case}");
+        assert!(provider.prepare().is_err());
+        assert_denied(&fixture);
+        assert_eq!(snapshot(&fixture.journal()), pending, "{case}");
+        assert_eq!(identity(fixture.layout.root()), root, "{case}");
+        assert_eq!(
+            completed(&fixture)
+                .exists()
+                .then(|| snapshot(&completed(&fixture))),
+            maybe_completed,
+            "{case}"
+        );
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn legacy_completion_final_postmove_transient_topology_and_source_refuse() {
+    if !isolated("legacy_completion_final_postmove_transient_topology_and_source_refuse") {
+        return;
+    }
+    for case in ["root", "current", "source", "config", "known-live", "boot"] {
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = prepare(&fixture, &acquisitions, &recovered);
+        fs::create_dir(&provider.config_path).unwrap();
+        let config_path = provider.config_path.clone();
+        select(&fixture, &mut provider);
+        let before = identity(&fixture.journal());
+        let mut changed = false;
+        let mut offline = OfflineFixture {
+            provider,
+            before: |_: &LegacyReceiptScope| {
+                if !completed(&fixture).exists() || changed {
+                    return Ok(());
+                }
+                changed = true;
+                std::thread::sleep(Duration::from_millis(2));
+                match case {
+                    "root" => {
+                        let path = fixture.layout.root().join("transient");
+                        fs::write(&path, b"").unwrap();
+                        fs::remove_file(path).unwrap();
+                    }
+                    "current" => {
+                        let current = fixture.layout.root().join("current");
+                        let tmp = fixture.layout.root().join("transient");
+                        fs::rename(&current, &tmp).unwrap();
+                        fs::rename(&tmp, &current).unwrap();
+                    }
+                    "source" => fs::write(
+                        fixture.bin.join(crate::SERVER_BINARY),
+                        b"changed native source",
+                    )
+                    .unwrap(),
+                    "config" => {
+                        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o775))
+                            .unwrap()
+                    }
+                    "known-live" => return Err(interrupted()),
+                    "boot" => {}
+                    _ => unreachable!(),
+                }
+                Ok(())
+            },
+        };
+        let result = fixture.layout.complete_legacy_receipt_with_pins(
+            &fixture.desktop(),
+            &mut offline,
+            || {
+                Ok(boot_generation(
+                    if case == "boot" && completed(&fixture).exists() {
+                        'c'
+                    } else {
+                        'b'
+                    },
+                ))
+            },
+            test_predecessor::verify,
+        );
+        assert!(result.is_err(), "{case}");
+        assert!(completed(&fixture).exists(), "{case}");
+        assert_eq!(identity(&completed(&fixture)).inode, before.inode);
+        assert_eq!(
+            completed_record(&fixture).completion.unwrap().final_seal,
+            UNSEALED_CONTINUITY,
+            "{case}"
+        );
+        let gap = snapshot(&completed(&fixture));
+        let mut provider = offline.provider;
+        assert!(finish(&fixture, &mut provider, 'b').is_err(), "{case}");
+        assert_eq!(snapshot(&completed(&fixture)), gap);
+        assert_denied(&fixture);
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn legacy_completion_final_reopen_rejects_changed_proofs_and_native_topology() {
+    if !isolated("legacy_completion_final_reopen_rejects_changed_proofs_and_native_topology") {
+        return;
+    }
+    for case in [
+        "decision",
+        "selection",
+        "final",
+        "history",
+        "replacement",
+        "both",
+        "missing",
+        "root",
+        "current",
+        "config",
+        "source",
+        "retired",
+    ] {
+        let fixture = Bootstrap::synthetic();
+        let acquisitions = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
+        let mut provider = prepare(&fixture, &acquisitions, &recovered);
+        fs::create_dir(&provider.config_path).unwrap();
+        select(&fixture, &mut provider);
+        finish(&fixture, &mut provider, 'b').unwrap();
+        let mut record = completed_record(&fixture);
+        let leaf = completed(&fixture);
+        match case {
+            "decision" => record.completion.as_mut().unwrap().decision = "f".repeat(64),
+            "selection" => record.selection.as_mut().unwrap().selection_seal = "f".repeat(64),
+            "final" => {
+                let seal = &mut record.completion.as_mut().unwrap().final_seal;
+                let changed = if seal.starts_with('0') { "1" } else { "0" };
+                seal.replace_range(..1, changed);
+            }
+            "history" => {
+                record.completion.as_mut().unwrap().historical_authorization = "f".repeat(64)
+            }
+            "replacement" => {
+                let bytes = fs::read(&leaf).unwrap();
+                let old = fixture.layout.root().parent().unwrap().join("receipt-old");
+                fs::rename(&leaf, old).unwrap();
+                fs::write(&leaf, bytes).unwrap();
+                fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            "both" => fs::copy(&leaf, fixture.journal()).map(|_| ()).unwrap(),
+            "missing" => fs::remove_file(&leaf).unwrap(),
+            "root" => {
+                let tmp = fixture.layout.root().join("transient");
+                std::thread::sleep(Duration::from_millis(2));
+                fs::write(&tmp, b"").unwrap();
+                fs::remove_file(tmp).unwrap()
+            }
+            "current" => {
+                let current = fixture.layout.root().join("current");
+                let tmp = fixture.layout.root().join("transient");
+                std::thread::sleep(Duration::from_millis(2));
+                fs::rename(&current, &tmp).unwrap();
+                fs::rename(&tmp, &current).unwrap();
+            }
+            "config" => {
+                fs::set_permissions(&provider.config_path, fs::Permissions::from_mode(0o775))
+                    .unwrap()
+            }
+            "source" => fs::write(
+                fixture.bin.join(crate::SERVER_BINARY),
+                b"changed native source",
+            )
+            .unwrap(),
+            "retired" => {
+                let tmp = fixture.layout.root().join(".legacy-retired/transient");
+                fs::write(&tmp, b"").unwrap();
+                fs::remove_file(tmp).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        if ["decision", "selection", "final", "history"].contains(&case) {
+            fs::write(&leaf, record_bytes(record)).unwrap();
+        }
+        let after = leaf.exists().then(|| snapshot(&leaf));
+        let root = identity(fixture.layout.root());
+        assert!(finish(&fixture, &mut provider, 'b').is_err(), "{case}");
+        assert!(provider.prepare().is_err(), "{case}");
+        assert_denied(&fixture);
+        assert_eq!(leaf.exists().then(|| snapshot(&leaf)), after, "{case}");
+        assert_eq!(identity(fixture.layout.root()), root, "{case}");
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn legacy_completion_final_late_transient_after_seal_never_reseals() {
+    if !isolated("legacy_completion_final_late_transient_after_seal_never_reseals") {
+        return;
+    }
+    let fixture = Bootstrap::synthetic();
+    let acquisitions = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
+    let mut provider = prepare(&fixture, &acquisitions, &recovered);
+    select(&fixture, &mut provider);
+    let changed = std::cell::Cell::new(false);
+    let mut offline = OfflineFixture {
+        provider,
+        before: |_: &LegacyReceiptScope| {
+            if !changed.get()
+                && completed(&fixture).exists()
+                && completed_record(&fixture).completion.unwrap().final_seal != UNSEALED_CONTINUITY
+            {
+                changed.set(true);
+                std::thread::sleep(Duration::from_millis(2));
+                let temporary = fixture.layout.root().join("transient");
+                fs::write(&temporary, b"").unwrap();
+                fs::remove_file(temporary).unwrap();
+            }
+            Ok(())
+        },
+    };
+    // A native topology change after the seal write makes even a valid
+    // looking, fsynced field untrustworthy. Never refresh the seal.
+    assert!(finish(&fixture, &mut offline, 'b').is_err());
+    assert!(changed.get());
+    let sealed = snapshot(&completed(&fixture));
+    let root = identity(fixture.layout.root());
+    assert_ne!(
+        completed_record(&fixture).completion.unwrap().final_seal,
+        UNSEALED_CONTINUITY
+    );
+    let mut provider = offline.provider;
+    assert!(finish(&fixture, &mut provider, 'b').is_err());
+    assert_denied(&fixture);
+    assert_eq!(snapshot(&completed(&fixture)), sealed);
+    assert_eq!(identity(fixture.layout.root()), root);
+    assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
 }

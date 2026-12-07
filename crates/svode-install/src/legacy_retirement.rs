@@ -22,7 +22,9 @@ mod selection;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use selection::SelectionObservation;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use selection::{SelectionLocation, observe_selection, select_stage, stage_selection};
+pub(crate) use selection::{
+    SelectionLocation, observe_selection, root_observation, select_stage, stage_selection,
+};
 
 const BACKUP: &str = ".legacy-retired";
 pub(crate) const ORIGINAL_BINARIES: &[&str] =
@@ -704,6 +706,7 @@ pub(crate) struct ReceiptTopologyObservation {
     unchanged_subtrees_sha256: Option<String>,
     root_metadata: Option<crate::ObservedIdentity>,
     selection: Option<SelectionObservation>,
+    journal_slot: crate::update::JournalSlot,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -714,7 +717,8 @@ impl ReceiptTopologyObservation {
         before_location: Option<SelectionLocation>,
         after_location: SelectionLocation,
     ) -> Result<(), InstallError> {
-        if self.placements != after.placements
+        if self.journal_slot != after.journal_slot
+            || self.placements != after.placements
             || self.parents != after.parents
             || self.candidate_physical != after.candidate_physical
             || self.unchanged_subtrees_sha256.is_none()
@@ -726,6 +730,32 @@ impl ReceiptTopologyObservation {
                 != after.root_metadata.as_ref().map(|root| root.links)
             || self.selection_location() != before_location
             || after.selection_location() != Some(after_location)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    /// The only permitted completion topology change is the journal leaf.
+    /// Current (including its actual ctime), all unchanged subtrees, and
+    /// physical root metadata except native rename timestamps stay exact.
+    pub(crate) fn require_only_completion_change(&self, after: &Self) -> Result<(), InstallError> {
+        use crate::update::JournalSlot;
+        let (before_root, before_selection) = self.selection_snapshot()?;
+        let (after_root, after_selection) = after.selection_snapshot()?;
+        let mut expected_root = before_root.clone();
+        expected_root.modified = after_root.modified;
+        expected_root.changed = after_root.changed;
+        if self.journal_slot != JournalSlot::Pending
+            || after.journal_slot != JournalSlot::Completed
+            || self.placements != after.placements
+            || self.parents != after.parents
+            || self.candidate_physical != after.candidate_physical
+            || self.unchanged_subtrees_sha256.is_none()
+            || self.unchanged_subtrees_sha256 != after.unchanged_subtrees_sha256
+            || before_selection.location != SelectionLocation::Current
+            || before_selection != after_selection
+            || expected_root != *after_root
         {
             return Err(changed());
         }
@@ -758,6 +788,7 @@ pub(crate) fn observe_receipted_topology(
     candidate: Option<&str>,
     retired_only: bool,
     selection: Option<&crate::legacy_transition::LegacySelectionStage>,
+    journal_slot: crate::update::JournalSlot,
 ) -> Result<ReceiptTopologyObservation, InstallError> {
     let root = layout.root();
     let selected = selection
@@ -769,6 +800,11 @@ pub(crate) fn observe_receipted_topology(
         })
         .transpose()?;
     let selection_location = selected.as_ref().map(|observed| observed.location);
+    if journal_slot == crate::update::JournalSlot::Completed
+        && selection_location != Some(SelectionLocation::Current)
+    {
+        return Err(changed());
+    }
     let placements = match (replacement, candidate) {
         (Some(replacement), Some(candidate)) => observe_locations(
             layout,
@@ -790,7 +826,7 @@ pub(crate) fn observe_receipted_topology(
     let mut expected_root = std::collections::BTreeSet::from([
         RUNTIMES.to_owned(),
         "bin".to_owned(),
-        crate::update::PENDING.to_owned(),
+        journal_slot.leaf().to_owned(),
     ]);
     for placement in &placements {
         let first = placement
@@ -836,7 +872,7 @@ pub(crate) fn observe_receipted_topology(
         .transpose()?;
     let (continuity_sha256, unchanged_subtrees_sha256, root_metadata) = if retired_only {
         let (continuity, subtrees, metadata) =
-            post_retirement_fingerprint(root, &names, selection_leaf)?;
+            post_retirement_fingerprint(root, &names, selection_leaf, journal_slot)?;
         (Some(continuity), Some(subtrees), Some(metadata))
     } else {
         (None, None, None)
@@ -854,22 +890,24 @@ pub(crate) fn observe_receipted_topology(
         unchanged_subtrees_sha256,
         root_metadata,
         selection: selected,
+        journal_slot,
     })
 }
 
 /// After all stable moves, only the exact guarded bin, retained rollback
 /// and unselected candidate trees may remain. Hash their full physical
 /// metadata/content including native ctime, and the root's own metadata
-/// and exact names. The pending file is deliberately not traversed here:
-/// its exact bytes and fixed physical identity are bound by the seal owner.
+/// and exact names. The one journal slot is not traversed here: its exact
+/// bytes and fixed physical identity are bound by the seal owner.
 /// Never scan the account home or unrelated shared package directories.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn post_retirement_fingerprint(
     root: &Path,
     names: &[&str],
     selection_leaf: Option<&str>,
+    journal_slot: crate::update::JournalSlot,
 ) -> Result<(String, String, crate::ObservedIdentity), InstallError> {
-    let expected = [".legacy-retired", "bin", crate::update::PENDING, RUNTIMES];
+    let expected = [".legacy-retired", "bin", journal_slot.leaf(), RUNTIMES];
     if names.len() != expected.len() + usize::from(selection_leaf.is_some())
         || expected.iter().any(|entry| !names.contains(entry))
         || selection_leaf.is_some_and(|leaf| !names.contains(&leaf) || expected.contains(&leaf))
@@ -923,7 +961,7 @@ fn post_retirement_fingerprint(
     exact_children(root, names)?;
     for name in names {
         field(&mut digest, name.as_bytes());
-        if *name == crate::update::PENDING {
+        if *name == journal_slot.leaf() {
             continue;
         }
         if selection_leaf.is_none() || Some(*name) == selection_leaf {

@@ -1,10 +1,12 @@
-//! Offline candidate preparation, stable retirement, sealed B0 and guarded
-//! B1 selection in the same Layout owner. All progress remains pending.
+//! Offline candidate preparation, stable retirement, sealed B0, guarded B1
+//! selection and exact prepared completion in the same Layout owner.
+//! No progress grants serving admission.
 
 use super::*;
 use crate::legacy_transition::{LegacyReceiptAdvance, StableRetirement, selection_unverified};
 use legacy_retirement::SelectionLocation;
 
+mod completion;
 mod config;
 mod seal;
 mod selection;
@@ -324,12 +326,18 @@ impl Layout {
             &journal.expected_retired,
             journal.progress,
         )?;
-        // The exact pending inode/content must remain stable across the
-        // full native observation. Also complete any interrupted sync.
-        let pending = self.exact_permission_journal(&locked.idle, journal, true)?;
+        // The exact journal inode/content must remain stable across the
+        // full native observation. Complete interrupted pending syncs;
+        // completed recovery never opens a writer or syncs the receipt.
+        let pending = self.exact_receipt_journal(
+            &locked.idle,
+            locked.slot,
+            journal,
+            locked.slot == JournalSlot::Pending,
+        )?;
         let snapshot = || {
             if self.legacy_layout_identity(&locked.transaction, &locked.idle)? != locked.identity
-                || self.exact_permission_journal(&locked.idle, journal, false)? != pending
+                || self.exact_receipt_journal(&locked.idle, locked.slot, journal, false)? != pending
             {
                 return Err(receipt_changed());
             }
@@ -340,7 +348,7 @@ impl Layout {
             let observed =
                 self.stored_topology(locked, desktop, journal, topology, &pending, verify_pins)?;
             if self.legacy_layout_identity(&locked.transaction, &locked.idle)? != locked.identity
-                || self.exact_permission_journal(&locked.idle, journal, false)? != pending
+                || self.exact_receipt_journal(&locked.idle, locked.slot, journal, false)? != pending
             {
                 return Err(receipt_changed());
             }
@@ -500,6 +508,7 @@ impl Layout {
                 .selection
                 .as_ref()
                 .map(|selection| &selection.stage),
+            locked.slot,
         )?;
         if let Some(selection) = &topology.selection {
             if locations.selection_location() == Some(SelectionLocation::Current)

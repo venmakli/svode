@@ -120,7 +120,7 @@ pub(crate) fn select_stage(
     Ok((root_observation(root, idle)?, moved))
 }
 
-fn root_observation(root: &Path, idle: &File) -> Result<ObservedIdentity, InstallError> {
+pub(crate) fn root_observation(root: &Path, idle: &File) -> Result<ObservedIdentity, InstallError> {
     require_directory(root, idle)?;
     let opened = idle.metadata().map_err(|e| InstallError::io(root, e))?;
     if !unchanged(&opened, &metadata(root)?) {

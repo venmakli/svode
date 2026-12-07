@@ -430,7 +430,7 @@ pub(crate) struct LegacySelection {
     pub selection_seal: String,
 }
 
-/// Future completion proof fields, reserved before the actual sealed B0.
+/// Completion and future historical proof fields, reserved before sealed B0.
 /// Their presence or a well-formed digest is never admission authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
