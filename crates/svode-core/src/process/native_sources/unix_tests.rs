@@ -46,8 +46,12 @@ impl Drop for FixtureChild {
 
 fn make_fixture(source: &Path, executable: &Path, marker: u8) {
     let generation = format!("-DGEN={marker}");
+    #[cfg(target_os = "macos")]
+    let compiler = "/usr/bin/clang";
+    #[cfg(target_os = "linux")]
+    let compiler = "/usr/bin/cc";
     assert!(
-        Command::new("/usr/bin/clang")
+        Command::new(compiler)
             .args(["-O2", &generation])
             .arg(source)
             .arg("-o")
@@ -56,6 +60,7 @@ fn make_fixture(source: &Path, executable: &Path, marker: u8) {
             .unwrap()
             .success()
     );
+    #[cfg(target_os = "macos")]
     assert!(
         Command::new("/usr/bin/codesign")
             .args([
@@ -86,7 +91,7 @@ fn native_source_scope_refuses_nonabsolute_or_parent_paths() {
 }
 
 #[test]
-#[ignore = "requires native macOS clang, code-signing and own-account process observation"]
+#[ignore = "requires native Unix compiler and own-account process observation (macOS signing where applicable)"]
 fn native_source_observer_distinguishes_same_path_generations_and_keeps_children_live() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

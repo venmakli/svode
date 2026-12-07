@@ -233,6 +233,6 @@ pub(super) fn observe(
     Ok(NoObservedLiveSource { _private: () })
 }
 
-#[cfg(all(test, target_os = "macos"))]
-#[path = "macos_tests.rs"]
+#[cfg(test)]
+#[path = "unix_tests.rs"]
 mod tests;
